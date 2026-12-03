@@ -107,6 +107,10 @@ export function composerFindPanel(view: EditorView): Panel {
 
 /** Panel colours come from the app's tokens, so the bar reads correctly in light and dark. */
 export const composerFindTheme = EditorView.theme({
+  // CodeMirror's base theme paints the top panel with a light border and grey background under
+  // `&light` (specificity 0,3,0). Repeating the class matches that so this override wins.
+  ".cm-panels.cm-panels": { backgroundColor: "transparent", color: "inherit" },
+  ".cm-panels.cm-panels-top": { border: "none" },
   ".cm-composer-find": {
     display: "flex",
     alignItems: "center",
