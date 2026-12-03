@@ -688,10 +688,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var IDLE_ACTION_POLL_MS = 30000;
   // After a request from this page, the requested cadence holds this long even if the first answer shows no action.
   var ACTION_WAKE_WINDOW_MS = 60000;
-  var TERMINAL_ACTION_STATUSES = ['done', 'failed', 'cancelled', 'finished_unreported', 'interrupted'];
+  // Any other status an item reports, including not_found, counts as finished.
+  var OPEN_ACTION_STATUSES = ['pending', 'queued', 'running', 'needs_input'];
   function actionIsSettled(items, actionIds) {
     function settled(item) {
-      return item !== undefined && item !== null && TERMINAL_ACTION_STATUSES.indexOf(item.status) !== -1;
+      return item !== undefined && item !== null && OPEN_ACTION_STATUSES.indexOf(item.status) === -1;
     }
     if (actionIds.length === 0) {
       return items.every(settled);

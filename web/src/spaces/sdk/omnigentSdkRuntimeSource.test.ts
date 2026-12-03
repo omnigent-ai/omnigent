@@ -1003,13 +1003,17 @@ describe("omnigent SDK runtime", () => {
         await vi.advanceTimersByTimeAsync(3_000);
         expect(progressRequests()).toHaveLength(3);
 
-        // Past the window, the watch returns to idle. Each poll is answered in turn, 22 polls at 3 s.
-        const polls = Array.from({ length: 22 }, () => 0);
-        await polls.reduce(async (previous) => {
+        // Answers at 3 s to 57 s each schedule the next poll 3 s later, all inside the 60 s window.
+        const withinWindow = Array.from({ length: 19 }, () => 0);
+        await withinWindow.reduce(async (previous) => {
           await previous;
+          const before = progressRequests().length;
           await answer([]);
           await vi.advanceTimersByTimeAsync(3_000);
+          expect(progressRequests()).toHaveLength(before + 1);
         }, Promise.resolve());
+
+        // Answered at 60 s the window has closed, so the next poll waits for the idle cadence.
         await answer([]);
         const before = progressRequests().length;
         await vi.advanceTimersByTimeAsync(3_000);
@@ -1018,6 +1022,22 @@ describe("omnigent SDK runtime", () => {
         expect(progressRequests()).toHaveLength(before + 1);
         watch.dispose();
       });
+
+      it.each([["not_found"], ["a status a newer server reports"]])(
+        "treats a watched action reported as %s as finished",
+        async (status) => {
+          const watch = client.agent.watch(() => undefined, {
+            actionIds: ["a1"],
+            intervalMs: 3_000,
+          });
+          await answer([{ id: "a1", status }]);
+          await vi.advanceTimersByTimeAsync(3_000);
+          expect(progressRequests()).toHaveLength(1);
+          await vi.advanceTimersByTimeAsync(27_000);
+          expect(progressRequests()).toHaveLength(2);
+          watch.dispose();
+        },
+      );
 
       it("keeps the requested cadence for an action watched by id until that action settles", async () => {
         const watch = client.agent.watch(() => undefined, { actionIds: ["a1"], intervalMs: 3_000 });
