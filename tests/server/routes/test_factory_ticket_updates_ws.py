@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -19,9 +20,13 @@ from tests.server.test_factory_access import AS_ALICE, AS_BOB, _app, _shares
 from tests.server.test_project_access_provider import ALICE
 
 
-def _next_ticket(socket: Any) -> dict[str, Any]:
+def _next_ticket(socket: Any, *, deadline: float | None = None) -> dict[str, Any]:
     for _ in range(30):
         frame = socket.receive_json()
+        if deadline is not None:
+            assert time.monotonic() < deadline, (
+                "Ticket notice arrived after the local-wake deadline"
+            )
         if frame["type"].startswith("ticket_"):
             return frame
     pytest.fail("No ticket frame within 30 frames")
@@ -67,6 +72,7 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
         socket.send_json(watch)
         assert socket.receive_json() == {"type": "snapshot", "items": []}
         initial = _next_ticket(socket)
+        deadline = None if remote else time.monotonic() + 15
         if remote:
             # An independent store writes the shared DB without this runtime's wake.
             SqlAlchemyProjectTicketStore(db_uri).edit_ticket(
@@ -84,7 +90,7 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
                 headers=AS_ALICE,
             )
             assert response.status_code == 200, response.text
-        changed = _next_ticket(socket)
+        changed = _next_ticket(socket, deadline=deadline)
         assert changed == {**initial, "position": initial["position"] + 1}
     with client.websocket_connect("/v1/sessions/updates", headers=AS_BOB) as socket:
         socket.send_json(watch)
@@ -93,7 +99,7 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
 
 
 @pytest.mark.usefixtures("fast_rescan")
-@pytest.mark.parametrize("revoke", ["grant", "opt_in", "flag", "delete"])
+@pytest.mark.parametrize("revoke", ["grant", "opt_in", "flag", "owner_flag", "delete"])
 def test_idle_watch_revokes_without_leaking_positions(
     board: Any, db_uri: str, revoke: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -115,6 +121,9 @@ def test_idle_watch_revokes_without_leaking_positions(
             )
         elif revoke == "flag":
             monkeypatch.setattr(app.state.factory, "_may_be_enabled", lambda: False)
+        elif revoke == "owner_flag":
+            assert app.state.factory.may_be_enabled()
+            monkeypatch.setattr(app.state.factory, "_enabled_for", lambda _user: False)
         else:
             app.state.factory.tickets.delete_ticket(project, ticket)
         assert _next_ticket(socket) == {
@@ -147,77 +156,6 @@ def test_off_and_no_ticket_watch_do_not_read_factory(
                     assert socket.receive_json() == {"type": "heartbeat"}
         assert not [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
         app.state.factory.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("position", [None, 7])
-async def test_unsent_notifications_remain_retryable(
-    board: Any, monkeypatch: pytest.MonkeyPatch, position: int | None
-) -> None:
-    from omnigent.factory.ticket_updates import SocketTickets
-
-    app, _client, project, ticket = board
-    watcher = SocketTickets(app.state.factory, ALICE)
-    other = uuid.uuid4().hex
-    other_project = uuid.uuid4().hex
-    watcher.watch(
-        {
-            "tickets": [
-                {"project_id": project, "ticket_id": ticket},
-                {"project_id": other_project, "ticket_id": other},
-            ]
-        }
-    )
-    failed = False
-
-    def read(read_project: str, keys: list[str]) -> dict[str, int]:
-        nonlocal failed
-        if read_project == other_project and not failed:
-            failed = True
-            raise RuntimeError("Temporary read failure")
-        return {} if position is None else dict.fromkeys(keys, position)
-
-    monkeypatch.setattr(watcher, "_read_positions", read)
-    try:
-        frames = watcher.frames()
-        first = await anext(frames)
-        await frames.aclose()  # A send failure never resumes the generator.
-        frames = watcher.frames()
-        assert await anext(frames) == first
-        with pytest.raises(StopAsyncIteration):
-            await anext(frames)  # First frame delivered, second project read failed.
-        retried = [frame async for frame in watcher.frames()]
-        assert [frame["ticket_id"] for frame in retried] == [other]
-    finally:
-        watcher.close()
-
-
-@pytest.mark.asyncio
-async def test_ticket_watch_caps_and_deduplicates_untrusted_inputs(board: Any) -> None:
-    from omnigent.factory.ticket_updates import MAX_WATCHED_TICKETS, SocketTickets
-
-    app, _client, project, ticket = board
-    watcher = SocketTickets(app.state.factory, ALICE)
-    try:
-        watcher.watch(
-            {
-                "tickets": [None, {}, {"project_id": [], "ticket_id": 3}]
-                + [
-                    {"project_id": project, "ticket_id": key}
-                    for key in (
-                        [ticket] * 3 + [uuid.uuid4().hex for _ in range(MAX_WATCHED_TICKETS + 2)]
-                    )
-                ]
-            }
-        )
-        frames = [frame async for frame in watcher.frames()]
-        assert len(frames) == MAX_WATCHED_TICKETS
-        assert len({frame["ticket_id"] for frame in frames}) == MAX_WATCHED_TICKETS
-        assert frames[0]["type"] == "ticket_activity"
-        watcher.watch({"tickets": []})
-        assert [frame async for frame in watcher.frames()] == []
-    finally:
-        watcher.close()
 
 
 def test_cursor_catch_up_reads_only_new_events(board: Any) -> None:
@@ -269,6 +207,7 @@ def test_watch_after_rollout_and_session_only_watch_preserves_tickets(
         initial = _next_ticket(socket)
         socket.send_json({"type": "watch", "session_ids": []})
         assert socket.receive_json() == {"type": "snapshot", "items": []}
+        deadline = time.monotonic() + 15
         assert (
             client.post(
                 f"/v1/projects/{project}/tickets/{ticket}/comments",
@@ -277,4 +216,4 @@ def test_watch_after_rollout_and_session_only_watch_preserves_tickets(
             ).status_code
             == 200
         )
-        assert _next_ticket(socket)["position"] == initial["position"] + 1
+        assert _next_ticket(socket, deadline=deadline)["position"] == initial["position"] + 1

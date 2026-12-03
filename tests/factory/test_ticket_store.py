@@ -61,14 +61,22 @@ def test_activity_watermark_reads_only_the_ticket_counter(
     project: str,
 ) -> None:
     ticket = _create(store, project, "Slow page")
+    second = _create(store, project, "Another page")
     with _statements(store) as statements:
         assert store.newest_position(project, ticket.id) == ticket.next_event_position - 1
         assert store.newest_position(project, uuid.uuid4().hex) is None
         with workspace_scope(99):
             assert store.newest_position(project, ticket.id) is None
         assert store.newest_position(uuid.uuid4().hex, ticket.id) is None
+        assert store.newest_positions(project, [ticket.id, second.id]) == {
+            ticket.id: ticket.next_event_position - 1,
+            second.id: second.next_event_position - 1,
+        }
+    with _statements(store) as rejected, pytest.raises(ValueError, match="Too many"):
+        store.newest_positions(project, [ticket.id] * (ticket_store.EVENT_PAGE_MAX + 1))
+    assert rejected == []
     selects = _selects(statements)
-    assert len(selects) == 4
+    assert len(selects) == 5
     for query in selects:
         assert "project_tickets.next_event_position" in query
         assert "project_ticket_events" not in query
