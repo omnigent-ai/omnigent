@@ -10563,6 +10563,11 @@ def host(
     if ctx.invoked_subcommand is not None:
         return
     if reset_chrome_browser:
+        if server or background or chrome_browser:
+            raise click.UsageError(
+                "--reset-chrome-browser only resets this machine's Chrome browser profile; "
+                "run it on its own, without --server, --background or --chrome-browser."
+            )
         _reset_chrome_browser_command()
         return
     # Kept before the config fallback below: `--background` echoes a `host

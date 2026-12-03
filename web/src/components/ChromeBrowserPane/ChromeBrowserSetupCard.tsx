@@ -13,7 +13,7 @@ export const SETUP_NOT_SUPPORTED_TEXT =
 
 export interface ChromeBrowserSetupCardProps {
   profile: ChromeBrowserProfile;
-  /** Whether setup was started from this pane's session (or from an unknown one). */
+  /** Whether setup was started from this pane's session. */
   startedHere: boolean;
   /** Title of the session that started a running setup, when it is another one. */
   startedByTitle: string | null;
@@ -26,14 +26,26 @@ export interface ChromeBrowserSetupCardProps {
   onStart: () => void;
   onDismiss: () => void;
   onCancel: () => void;
+  /** Receives the card, so the pane can move focus off the page it covers. */
+  focusRef?: React.Ref<HTMLElement>;
 }
 
-function CardShell({ children, label }: { children: React.ReactNode; label: string }) {
+function CardShell({
+  children,
+  label,
+  focusRef,
+}: {
+  children: React.ReactNode;
+  label: string;
+  focusRef?: React.Ref<HTMLElement>;
+}) {
   return (
     <div className="absolute inset-0 flex items-center justify-center bg-background/70 p-6 backdrop-blur-[2px]">
       <section
+        ref={focusRef}
+        tabIndex={-1}
         aria-label={label}
-        className="max-w-sm rounded-xl border border-border bg-card p-5 text-card-foreground text-sm shadow-lg"
+        className="max-w-sm rounded-xl outline-none border border-border bg-card p-5 text-card-foreground text-sm shadow-lg"
       >
         {children}
       </section>
@@ -60,10 +72,11 @@ export function ChromeBrowserSetupCard({
   onStart,
   onDismiss,
   onCancel,
+  focusRef,
 }: ChromeBrowserSetupCardProps) {
   if (profile.status === "setting_up" && !startedHere) {
     return (
-      <CardShell label="Browser setup">
+      <CardShell label="Browser setup" focusRef={focusRef}>
         <p role="status" className="mb-1 font-semibold text-base">
           Browser setup is running (started from {startedByTitle ?? "another session"}).
         </p>
@@ -76,7 +89,7 @@ export function ChromeBrowserSetupCard({
   }
   if (profile.status === "setting_up") {
     return (
-      <CardShell label="Browser setup">
+      <CardShell label="Browser setup" focusRef={focusRef}>
         <p role="status" className="mb-1 flex items-center gap-2 font-semibold text-base">
           <LoaderCircleIcon aria-hidden className="size-4 shrink-0 animate-spin" />
           {profile.message ?? "Finish signing in in the Chrome window on this session's host."}
@@ -100,7 +113,7 @@ export function ChromeBrowserSetupCard({
   }
   const failed = profile.status === "setup_failed";
   return (
-    <CardShell label="Browser sign-in">
+    <CardShell label="Browser sign-in" focusRef={focusRef}>
       <p role="status" className="mb-1 font-semibold text-base">
         {failed
           ? (profile.message ?? "Browser setup didn't finish.")
