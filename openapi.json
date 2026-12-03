@@ -13287,6 +13287,18 @@
             "description": "Per-shell detail for the running tally above, so a reload can restore each shell's description/command. `None` when none are tracked (or when an older runner reported only the count).",
             "title": "Background Tasks"
           },
+          "blocked_on": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why a `\"running\"` session's agent is parked on a terminal prompt, e.g. `\"permission prompt\"`, as of the last status edge, so a reload still says where to answer. `None` when it is not parked or its runner is offline.",
+            "title": "Blocked On"
+          },
           "context_window": {
             "anyOf": [
               {

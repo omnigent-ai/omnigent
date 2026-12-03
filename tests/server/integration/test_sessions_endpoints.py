@@ -1673,6 +1673,44 @@ async def test_snapshot_names_the_agents_of_a_background_agent_hold(
         sessions_module._session_background_agents_cache.pop(sid, None)
 
 
+async def test_snapshot_reports_a_terminal_prompt_wait_until_the_next_edge(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A reload reads why the running agent is parked, even from another replica.
+
+    The parking status edge is SSE-only, so the snapshot carries its reason
+    from the cache or, on a replica that never saw the edge, from the row.
+    """
+    from omnigent.server.routes import sessions as sessions_module
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    sid = session["id"]
+
+    async def post_status(data: dict[str, Any]) -> dict[str, Any]:
+        """Post one native status edge and return the session snapshot after it."""
+        resp = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={"type": "external_session_status", "data": data},
+        )
+        assert resp.status_code == 202, resp.text
+        return (await client.get(f"/v1/sessions/{sid}")).json()
+
+    try:
+        parked = await post_status({"status": "running", "blocked_on": "permission prompt"})
+        sessions_module._session_blocked_on_cache.pop(sid, None)
+        other_replica = (await client.get(f"/v1/sessions/{sid}")).json()
+        resumed = await post_status({"status": "running"})
+
+        assert parked["blocked_on"] == "permission prompt"
+        assert other_replica["blocked_on"] == "permission prompt"
+        assert resumed.get("blocked_on") is None
+    finally:
+        sessions_module._session_status_cache.pop(sid, None)
+        sessions_module._session_blocked_on_cache.pop(sid, None)
+
+
 async def test_external_background_work_lists_tasks_for_the_composer(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

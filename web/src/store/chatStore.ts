@@ -5937,6 +5937,7 @@ async function bindStream(
   }
   const stateBeforeFetch = get();
   const launchBeforeFetch = mcpStartupBeforeSnapshot(id, stateBeforeFetch);
+  const turnEdgesBeforeFetch = streamTurnEdgeRevisions.get(id) ?? 0;
   try {
     // One larger page, so opening a session is a single round trip that then
     // stays still — rather than a small page followed by background growth
@@ -6149,7 +6150,11 @@ async function bindStream(
         backgroundTaskCount: session.backgroundTaskCount ?? 0,
         backgroundTasks: session.backgroundTasks ?? [],
         backgroundAgents: snapshotBackgroundAgents(session),
-        blockedOn: null,
+        // A live status edge during the fetch carries a newer reason than this snapshot.
+        blockedOn:
+          (streamTurnEdgeRevisions.get(id) ?? 0) !== turnEdgesBeforeFetch
+            ? state.blockedOn
+            : (session.blockedOn ?? null),
         // This conversation's own effective effort, which is what a warm switch
         // back re-projects (it does not re-bind, so it cannot recompute it).
         sessionReasoningEffort: effectiveEffort,
@@ -6446,6 +6451,8 @@ function reconnectStatusPatch(
   }
   if (!settleTurn) return patch;
   patch.sessionStatus = session.status;
+  // The edge that parked the turn on a terminal prompt is not replayed either.
+  patch.blockedOn = session.blockedOn ?? null;
   // `waiting` is a TURN-END snapshot (the turn finished; only background work
   // outlives it), so it settles the local send lifecycle like `idle` — it must
   // NOT reopen a streaming response. The server keeps `active_response_id`

@@ -169,6 +169,12 @@ interface SessionResponseWire {
    * Absent otherwise.
    */
   background_agents?: BackgroundTaskInfo[] | null;
+  /**
+   * Why a running session's agent is parked on a terminal prompt, e.g.
+   * ``"permission prompt"``, so a reload still says where to answer. Absent
+   * when it is not parked.
+   */
+  blocked_on?: string | null;
   created_at: number;
   /** Unix seconds of the last persisted change; absent on older servers. */
   updated_at?: number | null;
@@ -398,6 +404,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     backgroundTaskCount: wire.background_task_count ?? undefined,
     backgroundTasks: parseBackgroundTasks(wire.background_tasks),
     backgroundAgents: parseBackgroundTasks(wire.background_agents),
+    blockedOn: wire.blocked_on || undefined,
     createdAt: wire.created_at,
     updatedAt: wire.updated_at ?? null,
     title: wire.title ?? null,

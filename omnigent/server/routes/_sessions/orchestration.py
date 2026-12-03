@@ -1716,6 +1716,7 @@ def _build_session_response(
     agent: Agent | None = None,
     background_agents: list[BackgroundTaskInfo] | None = None,
     harness: str | _UnresolvedHarness | None = _UNRESOLVED_HARNESS,
+    blocked_on: str | None = None,
 ) -> SessionResponse:
     """
     Build a :class:`SessionResponse` from store-side entities.
@@ -1738,6 +1739,8 @@ def _build_session_response(
     :param background_agents: Background agents a finished claude-native turn
         left running while its session waits on them (the snapshot *status*
         still reads ``"running"``). ``None`` otherwise.
+    :param blocked_on: Why the running session's agent is parked on a terminal
+        prompt, e.g. ``"permission prompt"``. ``None`` when it is not parked.
     :param permission_level: The requesting user's numeric level
         on this session (1=read, 2=edit, 3=manage), or ``None``
         when permissions are disabled.
@@ -1842,6 +1845,7 @@ def _build_session_response(
         background_agents=background_agents or None,
         background_task_count=background_task_count,
         background_tasks=background_tasks,
+        blocked_on=blocked_on,
         created_at=conv.created_at,
         updated_at=conv.updated_at,
         title=title_without_closed_marker(conv.title),
@@ -16135,6 +16139,12 @@ async def _get_session_snapshot(
         background_agents=background_agents,
         background_task_count=_session_background_task_count_cache.get(session_id),
         background_tasks=_session_background_tasks_cache.get(session_id),
+        # Like the session list, an offline runner cannot still be parked.
+        blocked_on=(
+            _blocked_on_for(session_id, conv.blocked_on)
+            if status == "running" and runner_online is not False
+            else None
+        ),
         llm_model=llm_model,
         context_window=context_window,
         last_total_tokens=last_total_tokens,

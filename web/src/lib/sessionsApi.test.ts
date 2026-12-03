@@ -1380,6 +1380,25 @@ describe("getSession", () => {
     expect(session.sideChatAllowed).toBe(false);
   });
 
+  it.each([
+    ["permission prompt", "permission prompt"],
+    [null, undefined],
+    ["", undefined],
+  ])("maps blocked_on %j to blockedOn %j", async (blockedOn, expected) => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        id: "conv_abc",
+        agent_id: "agent_xyz",
+        status: "running",
+        created_at: 1704067200,
+        items: [],
+        blocked_on: blockedOn,
+      }),
+    );
+
+    expect((await getSession("conv_abc")).blockedOn).toBe(expected);
+  });
+
   // The server keeps a background-agent wait at "running" for released headless
   // clients and names the agents beside it; the web reads that pair as waiting.
   it.each([

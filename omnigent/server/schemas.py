@@ -2392,6 +2392,10 @@ class SessionResponse(BaseModel):
     :param background_tasks: Per-shell detail for the running tally above,
         so a reload can restore each shell's description/command. ``None`` when
         none are tracked (or when an older runner reported only the count).
+    :param blocked_on: Why a ``"running"`` session's agent is parked on a
+        terminal prompt, e.g. ``"permission prompt"``, as of the last status
+        edge, so a reload still says where to answer. ``None`` when it is not
+        parked or its runner is offline.
     :param created_at: Unix epoch seconds of creation.
     :param title: Optional human-readable title, e.g.
         ``"debugging auth flow"``. ``None`` when unset.
@@ -2647,6 +2651,7 @@ class SessionResponse(BaseModel):
     background_agents: list[BackgroundTaskInfo] | None = None
     background_task_count: int | None = None
     background_tasks: list[BackgroundTaskInfo] | None = None
+    blocked_on: str | None = None
     created_at: int
     updated_at: int | None = None
     title: str | None = None

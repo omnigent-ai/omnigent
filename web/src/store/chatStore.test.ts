@@ -1731,6 +1731,67 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
     });
   });
 
+  describe("terminal prompt wait", () => {
+    function serveParkedSnapshot(id: string, blockedOn: string | null): void {
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).split("?")[0] === `/v1/sessions/${id}` && !init?.method) {
+          return mockResponse({
+            id,
+            agent_id: "agent_xyz",
+            status: "running",
+            created_at: 0,
+            items: [],
+            labels: {},
+            pending_elicitations: [],
+            pending_inputs: [],
+            blocked_on: blockedOn,
+          });
+        }
+        return defaultFetchHandler(input, init);
+      });
+    }
+
+    it.each(["permission prompt", null])(
+      "restores the snapshot's wait reason (%s) when a session opens",
+      async (blockedOn) => {
+        await useChatStore.getState().switchTo(null);
+        useChatStore.setState({ blockedOn: "dialog open" });
+        seedSession("conv_wait");
+        serveParkedSnapshot("conv_wait", blockedOn);
+
+        await useChatStore.getState().switchTo("conv_wait");
+
+        expect(useChatStore.getState().blockedOn).toBe(blockedOn);
+      },
+    );
+
+    it("keeps a live status edge that lands while the snapshot is in flight", async () => {
+      await useChatStore.getState().switchTo(null);
+      seedSession("conv_wait");
+      serveParkedSnapshot("conv_wait", "permission prompt");
+      const release = holdNextSessionSnapshot("conv_wait");
+      const binding = useChatStore.getState().switchTo("conv_wait");
+      await tick();
+
+      const sink = pushableStream();
+      const pump = pumpStreamEvents(
+        "conv_wait",
+        sink.stream,
+        new AbortController(),
+        useChatStore.setState,
+        useChatStore.getState,
+      );
+      sink.push(sse("session.status", { conversation_id: "conv_wait", status: "running" }));
+      sink.push("data: [DONE]\n\n");
+      sink.close();
+      await pump;
+      release();
+      await binding;
+
+      expect(useChatStore.getState().blockedOn).toBeNull();
+    });
+  });
+
   describe("session.mcp_startup", () => {
     const starting: Record<string, McpServerStartup> = {
       safe: { status: "starting", error: null },
@@ -7440,6 +7501,56 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       await vi.advanceTimersByTimeAsync(3000);
       await drainAsync(2);
       expect(useChatStore.getState().sessionStatus).toBe("idle");
+    } finally {
+      controller.abort();
+      const last = sinks[sinks.length - 1];
+      if (last) {
+        last.push("data: [DONE]\n\n");
+        last.close();
+      }
+      await vi.advanceTimersByTimeAsync(20);
+      await loop;
+    }
+  });
+
+  it("restores a terminal prompt wait the reconnect's snapshot reports", async () => {
+    seedSession("conv_parked", [assistantMessage("resp_1", "answer")]);
+    const sinks = routeStreamOpens(["server-a", "server-b"]);
+    const normalFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split("?")[0]!;
+      if (path === "/v1/sessions/conv_parked" && (init?.method ?? "GET") === "GET") {
+        return Promise.resolve(
+          mockResponse({
+            id: "conv_parked",
+            agent_id: "agent_xyz",
+            status: "running",
+            created_at: 0,
+            items: sessionSnapshots.get("conv_parked") ?? [],
+            labels: {},
+            pending_elicitations: [],
+            pending_inputs: [],
+            blocked_on: "permission prompt",
+          }),
+        );
+      }
+      return normalFetch(input, init);
+    });
+    const controller = new AbortController();
+    useChatStore.setState({
+      conversationId: "conv_parked",
+      abortController: controller,
+      sessionStatus: "running",
+      blockedOn: null,
+      blocks: [],
+    });
+    const loop = startStreamPump("conv_parked", controller, setState, getState);
+    try {
+      await vi.advanceTimersByTimeAsync(1);
+      sinks[0]!.error();
+      await vi.advanceTimersByTimeAsync(50);
+      await drainAsync(2);
+      expect(useChatStore.getState().blockedOn).toBe("permission prompt");
     } finally {
       controller.abort();
       const last = sinks[sinks.length - 1];
