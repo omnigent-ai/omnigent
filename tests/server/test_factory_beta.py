@@ -545,14 +545,16 @@ async def test_a_closed_background_gate_stops_the_purge_and_the_sweep(
     async with app.router.lifespan_context(app):
         assert app.state.factory_retention_task is not None
         assert _registered(app.state.factory)[2]
-        # The gate is asked before each run: open once, then closed for good.
+        # The gate is asked before each run: open until one run happens, then closed for
+        # good. Notification delivery asks the same gate when it starts, so the test
+        # counts runs instead of calls.
         checks, done = itertools.count(), asyncio.Event()
 
         def gate() -> bool:
             check = next(checks)
-            if check >= 3:
+            if check >= 3 and runs:
                 done.set()
-            return check == 0
+            return not runs
 
         app.state.factory_background_gate = gate
         retention = asyncio.create_task(
