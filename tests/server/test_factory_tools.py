@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.tools import TOOLS, FactoryTools
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
 from omnigent.runner.identity import (
@@ -23,6 +24,7 @@ from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
@@ -232,6 +234,40 @@ async def test_each_tool_takes_the_level_its_service_requires(
     assert failed and "person created" in output, output
     failed, output = await _call(client, agent, "identity_session", identity_id=identity_id)
     assert failed and "owner" in output, output
+
+
+async def test_a_grantee_without_the_flag_uses_a_shared_factory_s_tools(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    factory = client._transport.app.state.factory
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    _as(db_uri, agent, BOB)
+    _share(db_uri, project_id, LEVEL_EDIT)
+    # The allowlist limits only who creates factories, so Bob's own flag being off
+    # doesn't stop his turns from working on the owner's board at his level.
+    monkeypatch.setattr(factory, "_enabled_for", lambda user_id: user_id != BOB)
+    failed, ticket = await _call(client, agent, "ticket_create", title="Plan")
+    assert not failed, ticket
+    failed, page = await _call(client, agent, "ticket_list")
+    assert not failed and [row["id"] for row in page["data"]] == [ticket["id"]], page
+    failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
+    assert not failed and events["data"][0]["user_id"] == BOB, events
+    # Taking the owner off the allowlist turns the tools off for everyone.
+    monkeypatch.setattr(factory, "_enabled_for", lambda user_id: user_id == BOB)
+    response = await _rpc(client, agent, "tools/call", {"name": "ticket_list", "arguments": {}})
+    assert response.status_code == 403, response.text
+    # With the owner back on, revoking Bob's grant refuses his turns.
+    monkeypatch.setattr(factory, "_enabled_for", lambda user_id: user_id != BOB)
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).revoke(project, BOB, actor=ALICE)
+    failed, output = await _call(client, agent, "ticket_list")
+    assert failed and "not found" in output.lower(), output
 
 
 async def test_the_identity_start_tool_works_like_its_route(

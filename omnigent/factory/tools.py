@@ -430,10 +430,16 @@ class FactoryTools:
         return _result(payload)
 
     def _caller(self, conversation: Conversation, actor: dict[str, str] | None) -> FactoryCaller:
-        """The turn's user on the session's project, as an agent working from the session."""
+        """The turn's user on the session's project, as an agent working from the session.
+
+        As on the board's routes, the project must be active, which needs the owner's
+        Factory flag, and the user needs a level on it. The user's own flag isn't
+        checked: it limits only who creates factories, so a grantee whose flag is off
+        still works on a shared factory at their level.
+        """
         user_id = (actor or {}).get("run_as") or None
         factory = self._factory
-        if not conversation.project_id or not factory.enabled_for(user_id):
+        if not conversation.project_id:
             raise not_found()
         project = factory.project(conversation.project_id)
         if project is None or not factory.project_active(project):
