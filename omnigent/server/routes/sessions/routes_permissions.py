@@ -33,7 +33,6 @@ from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
-    RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
     AuthProvider,
 )
@@ -66,6 +65,7 @@ from omnigent.server.schemas import (
 from omnigent.server.session_sharing import (
     require_public_grant_allowed,
     require_sharing_mode_allows_grant,
+    resolve_share_grantee,
 )
 from omnigent.spec.types import (
     FunctionPolicySpec,
@@ -85,10 +85,6 @@ class _PermissionListResponse(TypedDict):
     next_cursor: str | None
     # The caller's automation that overwrites this session's sharing on each run.
     managed_by_automation: _ManagingAutomation | None
-
-
-# Sentinel grantees a share must name exactly, never by a letter-case match.
-_RESERVED_GRANTEES = frozenset({RESERVED_USER_PUBLIC, RESERVED_USER_LOCAL})
 
 
 def _session_workspace(conversation_store: ConversationStore, session_id: str) -> str | None:
@@ -151,14 +147,9 @@ def register_permissions_routes(
                 "Permissions not enabled",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        # Grants match sign-ins exactly, so a share typed in other letter case is
-        # stored under the account someone uses; reserved names never match by case.
-        grantee = body.user_id
-        grantee_in_use = grantee in _RESERVED_GRANTEES
-        if not grantee_in_use:
-            found = await asyncio.to_thread(permission_store.find_account, grantee)
-            if found is not None and found.id not in _RESERVED_GRANTEES:
-                grantee, grantee_in_use = found.id, found.in_use
+        grantee, grantee_in_use = await asyncio.to_thread(
+            resolve_share_grantee, permission_store, body.user_id
+        )
         if grantee == user_id:
             raise OmnigentError(
                 "Cannot modify your own permissions",

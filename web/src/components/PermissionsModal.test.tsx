@@ -1976,6 +1976,22 @@ describe("PermissionsModal", () => {
       expect(screen.getByRole("button", { name: "Done" })).toBeInTheDocument();
     });
 
+    it("warns when an automation share went to an address nobody has used", async () => {
+      listAutomationMock.mockResolvedValue(grantList([]));
+      grantShareMock.mockResolvedValue({ ...grantee("carol.lee@example.com"), new_account: true });
+
+      renderAutomationDialog();
+
+      await screen.findByText("No grants yet.");
+      fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
+        target: { value: "carol.lee@example.com" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /grant/i }));
+      const warning = await screen.findByTestId("share-unknown-grantee");
+      expect(warning.textContent).toContain("carol.lee@example.com");
+      expect(warning.textContent).toContain("this automation's runs");
+    });
+
     it("adds and removes grantees through the automation's endpoints", async () => {
       listAutomationMock.mockResolvedValue(grantList([grantee("bob@example.com")]));
       grantShareMock.mockResolvedValue(grantee("carol@example.com"));

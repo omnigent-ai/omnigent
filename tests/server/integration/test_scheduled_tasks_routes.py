@@ -35,7 +35,7 @@ from omnigent.runner.identity import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import SharingMode
+from omnigent.server.auth import LEVEL_OWNER, SharingMode
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
 from omnigent.server.routes import scheduled_tasks as scheduled_tasks_routes
@@ -5073,6 +5073,7 @@ async def test_owner_shares_lists_and_revokes_an_automation(
             "scheduled_task_id": task_id,
             "level": 1,
             "display_name": user,
+            "new_account": True,
         }
 
     # Paged like a session's grants, in grantee order.
@@ -5119,6 +5120,32 @@ async def test_owner_shares_lists_and_revokes_an_automation(
     revoked = await auth_client.delete(_permissions_url(task_id, slashed), headers=_headers())
     assert revoked.status_code == 204, revoked.text
     assert _task_grantees(db_uri, task_id) == ["carol@example.com", "dave@example.com"]
+
+
+@_SHARING
+async def test_automation_share_reaches_the_person_whatever_letter_case_was_typed(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    task_id = await _create_task(auth_client)
+    # Bob uses the app: he owns a session.
+    store = SqlAlchemyPermissionStore(db_uri)
+    store.ensure_user("bob@example.com")
+    store.grant("bob@example.com", uuid.uuid4().hex, LEVEL_OWNER)
+
+    shared = await _share(auth_client, task_id, "Bob@Example.com")
+    assert shared.status_code == 200, shared.text
+    assert (shared.json()["user_id"], shared.json()["new_account"]) == ("bob@example.com", False)
+    # A mistyped address is kept as typed, and flagged so the dialog can warn.
+    typo = await _share(auth_client, task_id, "bob.smith@example.com")
+    assert typo.status_code == 200, typo.text
+    assert (typo.json()["user_id"], typo.json()["new_account"]) == ("bob.smith@example.com", True)
+    assert _task_grantees(db_uri, task_id) == ["bob.smith@example.com", "bob@example.com"]
+
+    # The owner in other letter case is still the owner, and reserved names never match.
+    for refused in ("Alice@Example.com", "LOCAL"):
+        response = await _share(auth_client, task_id, refused)
+        assert response.status_code == 400, (refused, response.text)
+    assert _task_grantees(db_uri, task_id) == ["bob.smith@example.com", "bob@example.com"]
 
 
 @_SHARING

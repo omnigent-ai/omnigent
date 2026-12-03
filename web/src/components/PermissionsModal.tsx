@@ -547,8 +547,8 @@ export function PermissionsModal(props: PermissionsModalProps) {
         {unknownGrantee && !visibleError && (
           <p role="status" className="text-sm text-warning" data-testid="share-unknown-grantee">
             Nobody has used this app as <span className="font-medium">{unknownGrantee}</span> yet.
-            They&apos;ll see this session once they sign in with exactly that address. If it&apos;s
-            not right, remove it below and share again.
+            They&apos;ll see {automation ? "this automation's runs" : "this session"} once they sign
+            in with exactly that address. If it&apos;s not right, remove it below and share again.
           </p>
         )}
 

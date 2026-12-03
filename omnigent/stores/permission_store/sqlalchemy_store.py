@@ -10,7 +10,18 @@ from collections.abc import Callable, Sequence
 from functools import partial
 from typing import TypeVar, cast
 
-from sqlalchemy import String, case, delete, exists, func, literal, select, union_all, update
+from sqlalchemy import (
+    String,
+    case,
+    delete,
+    exists,
+    func,
+    literal,
+    or_,
+    select,
+    union_all,
+    update,
+)
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -851,20 +862,21 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 return None
             candidates = [row.id for row in rows]
             used = {row.id for row in rows if row.is_admin or row.last_login_at is not None}
-            used.update(
-                session.scalars(
-                    select(SqlSessionPermission.user_id).where(
-                        SqlSessionPermission.workspace_id == workspace,
-                        SqlSessionPermission.user_id.in_(candidates),
-                        SqlSessionPermission.level >= LEVEL_OWNER,
-                    )
-                ).all()
+            # One existence check per candidate, however many sessions they own.
+            owns_session = exists().where(
+                SqlSessionPermission.workspace_id == workspace,
+                SqlSessionPermission.user_id == SqlUser.id,
+                SqlSessionPermission.level >= LEVEL_OWNER,
+            )
+            owns_project = exists().where(
+                SqlProject.workspace_id == workspace, SqlProject.user_id == SqlUser.id
             )
             used.update(
                 session.scalars(
-                    select(SqlProject.user_id).where(
-                        SqlProject.workspace_id == workspace,
-                        SqlProject.user_id.in_(candidates),
+                    select(SqlUser.id).where(
+                        SqlUser.workspace_id == workspace,
+                        SqlUser.id.in_(candidates),
+                        or_(owns_session, owns_project),
                     )
                 ).all()
             )

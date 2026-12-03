@@ -8,7 +8,7 @@ plain values, not a request, so background paths can call them too.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import (
@@ -19,6 +19,9 @@ from omnigent.server.auth import (
     workspace_sharing_blocked,
 )
 from omnigent.server.sharing_settings import PublicSharingMaxLevel
+
+if TYPE_CHECKING:
+    from omnigent.stores.permission_store import PermissionStore
 
 # Levels a read-only sharing mode allows. Downstream deployments may patch this to add levels.
 READ_ONLY_MODE_LEVELS: frozenset[int] = frozenset({LEVEL_READ})
@@ -34,6 +37,36 @@ def is_reserved_grantee(user_id: str) -> bool:
     A database collation can match more variants, such as accented ones on MySQL.
     """
     return user_id.strip().casefold() in (RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC)
+
+
+# Sentinel grantees a share must name exactly, never by a letter-case match.
+_EXACT_ONLY_GRANTEES = frozenset({RESERVED_USER_PUBLIC, RESERVED_USER_LOCAL})
+
+
+class ShareGrantee(NamedTuple):
+    """Who a share reaches: the account ID to store, and whether anyone uses it yet."""
+
+    user_id: str
+    in_use: bool
+
+
+def resolve_share_grantee(store: PermissionStore, typed: str) -> ShareGrantee:
+    """The account a share typed as *typed* reaches.
+
+    Grants match sign-ins exactly, so a share in other letter case is stored under
+    the account someone uses (see :meth:`PermissionStore.find_account`). The public
+    and local user are never matched by case. Blocking: call off the event loop.
+
+    :param typed: The ID as typed, e.g. ``"Ann@Example.com"``.
+    :returns: The matched account, or *typed* with ``in_use=False`` when nothing
+        matches, such as someone new or a mistyped address.
+    """
+    if typed in _EXACT_ONLY_GRANTEES:
+        return ShareGrantee(typed, in_use=True)
+    found = store.find_account(typed)
+    if found is None or found.id in _EXACT_ONLY_GRANTEES:
+        return ShareGrantee(typed, in_use=False)
+    return ShareGrantee(found.id, in_use=found.in_use)
 
 
 def _sharing_mode(state: Any) -> SharingMode:

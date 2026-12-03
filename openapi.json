@@ -11290,6 +11290,12 @@
             "title": "Level",
             "type": "integer"
           },
+          "new_account": {
+            "default": false,
+            "description": "Set on a new share when nobody uses the server under `user_id` yet (no session or project owned, no sign-in recorded).",
+            "title": "New Account",
+            "type": "boolean"
+          },
           "scheduled_task_id": {
             "description": "The automation.",
             "title": "Scheduled Task Id",
@@ -32849,7 +32855,7 @@
         ]
       },
       "put": {
-        "description": "Share one of the caller's automations with a user or group.\n\nRead is the only level, and an automation is never public. A\ncontinue-session automation's session is shared with them too. Auto-creates\nthe grantee user if they don't exist yet.\n\n**Parameters**\n\n- `body` \u2014 The grant request with `user_id` and `level`.\n\n**Returns:** The resulting grant.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 when the caller does not own the automation, 403 for an agent, a server that cannot share automations or the sharing policy, 400 for an empty or over-long ID, the owner, `__public__` or a level other than read.",
+        "description": "Share one of the caller's automations with a user or group.\n\nRead is the only level, and an automation is never public. A\ncontinue-session automation's session is shared with them too. An ID typed\nin other letter case goes to the account someone uses. Auto-creates the\ngrantee user if they don't exist yet.\n\n**Parameters**\n\n- `body` \u2014 The grant request with `user_id` and `level`.\n\n**Returns:** The resulting grant.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 when the caller does not own the automation, 403 for an agent, a server that cannot share automations or the sharing policy, 400 for an empty or over-long ID, the owner, `__public__` or a level other than read.",
         "operationId": "grant_scheduled_task_permission_v1_scheduled_tasks__scheduled_task_id__permissions_put",
         "parameters": [
           {
