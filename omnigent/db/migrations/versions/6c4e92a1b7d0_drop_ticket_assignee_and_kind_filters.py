@@ -141,15 +141,12 @@ def downgrade() -> None:
     for name, value in _INDEXES:
         columns = ["workspace_id", "project_id", value, "stage_id", "created_at", "id"]
         if op.get_bind().dialect.name == "postgresql":
-            # Inspect inside the block so the read cannot start an unowned transaction.
-            with op.get_context().autocommit_block():
-                index = _postgres_index(name)
-                if index is not None and not index[0]:
-                    op.drop_index(
-                        name, table_name=_TABLE, schema=index[1], postgresql_concurrently=True
-                    )
-                if index is None or not index[0]:
-                    op.create_index(name, _TABLE, columns, postgresql_concurrently=True)
+            # Keep index DDL inside the transaction, including one owned by the caller.
+            index = _postgres_index(name)
+            if index is not None and not index[0]:
+                op.drop_index(name, table_name=_TABLE, schema=index[1])
+            if index is None or not index[0]:
+                op.create_index(name, _TABLE, columns)
         elif not sa.inspect(op.get_bind()).has_index(_TABLE, name):
             op.create_index(name, _TABLE, columns)
             _publish_schema_changes()

@@ -7,13 +7,14 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
-from alembic import op
+from alembic import command, op
 from alembic.runtime.migration import HeadMaintainer
 
 from omnigent.db.db_models import SqlProjectTicket
-from omnigent.db.utils import _get_current_db_revision
+from omnigent.db.utils import _build_alembic_config, _get_current_db_revision
 from tests._helpers.statements import recorded_statements
 from tests.db.test_migration_ticket_filter_columns import (
+    _CONFIGURED_DIALECT,
     _migrate,
 )
 from tests.db.test_migration_ticket_filter_columns import (
@@ -335,3 +336,40 @@ def test_downgrade_ignores_indexes_added_to_the_live_model(engine: sa.Engine) ->
         assert indexes >= _INDEXES
     finally:
         table.indexes.remove(probe)
+
+
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+def test_migration_respects_a_caller_owned_postgres_transaction(
+    request: pytest.FixtureRequest, direction: str
+) -> None:
+    if _CONFIGURED_DIALECT != "postgresql":
+        pytest.skip("requires PostgreSQL transactional DDL")
+    engine: sa.Engine = request.getfixturevalue("engine")
+    if direction == "downgrade":
+        _migrate(engine, "upgrade", _REVISION)
+    start = _PREVIOUS if direction == "upgrade" else _REVISION
+    target = _REVISION if direction == "upgrade" else _PREVIOUS
+    before = _shape(engine)
+    preserved = _preserved_shape(engine)
+    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
+
+    for roll_back in (True, False):
+        with engine.begin() as connection:
+            config.attributes["connection"] = connection
+            getattr(command, direction)(config, target)
+            inspector = sa.inspect(connection)
+            columns = {column["name"] for column in inspector.get_columns(_TABLE)}
+            indexes = {index["name"] for index in inspector.get_indexes(_TABLE)}
+            assert columns & _REMOVED == (_REMOVED if direction == "downgrade" else set())
+            assert indexes & _INDEXES == (_INDEXES if direction == "downgrade" else set())
+            assert (
+                connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
+                == target
+            )
+            if roll_back:
+                connection.rollback()
+        if roll_back:
+            assert _shape(engine) == before
+            assert _get_current_db_revision(engine) == start
+    assert _get_current_db_revision(engine) == target
+    assert _preserved_shape(engine) == preserved
