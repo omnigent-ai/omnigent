@@ -214,6 +214,11 @@ def _overrides(overrides: Mapping[str, Any]) -> str | None:
     require_role_launch_flags(overrides.get("terminal_launch_args"))
     if overrides.get("permission_mode") in APPROVAL_SKIPPING_PERMISSION_MODES:
         raise _invalid("an identity's sessions can't use a mode that skips approval")
+    return _serialized_overrides(overrides)
+
+
+def _serialized_overrides(overrides: Mapping[str, Any]) -> str | None:
+    """Encode retained or validated values while enforcing the combined size limit."""
     if not overrides:
         return None
     try:
@@ -670,7 +675,7 @@ class SqlAlchemyProjectIdentityStore:
             remaining = _stored_overrides(row.session_overrides)
             if "agent_id" in remaining:
                 remaining.pop("agent_id")
-                row.session_overrides = _overrides(remaining)
+                row.session_overrides = _serialized_overrides(remaining)
             if agent_id is not UNCHANGED_AGENT:
                 _require_owner_in_person(project, actor_user_id, by_agent, ["agent_id"], "set")
                 row.agent_id = _agent_reference(agent_id)
@@ -682,7 +687,7 @@ class SqlAlchemyProjectIdentityStore:
                         for key, value in _stored_overrides(row.session_overrides).items()
                         if key in OWNER_ONLY_OVERRIDE_KEYS and key not in session_overrides
                     }
-                    next_overrides = _overrides({**kept, **session_overrides})
+                    next_overrides = _serialized_overrides({**kept, **session_overrides})
                 _require_owner_in_person(
                     project,
                     actor_user_id,
