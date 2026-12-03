@@ -807,6 +807,22 @@ def test_an_agents_label_values_are_stored_redacted_and_audited(
         assert secret not in _stored(factory, project, filed["id"])
         previous_ask = refreshed["ask"]
 
+    next_secret = "sk-" + "TestKey123" * 2
+    before_events = _events(factory, project, filed["id"])
+    previous_labels = refreshed["labels"]
+    refreshed = tickets.update_ticket(
+        factory,
+        agent,
+        filed["id"],
+        add_labels=[{"key": "needs-human", "value": f"{next_secret}?"}],
+    )
+    assert refreshed["labels"] == previous_labels
+    assert refreshed["ask"]["position"] > previous_ask["position"]
+    new_events = _events(factory, project, filed["id"])[len(before_events) :]
+    assert len(new_events) == 1 and new_events[0]["kind"] == "ask"
+    assert new_events[0]["payload"]["redacted"] == _audit("label:0", rule="sk_api_key")
+    assert next_secret not in _stored(factory, project, filed["id"])
+
     keyed = tickets.update_ticket(
         factory, agent, filed["id"], add_labels=[{"key": SECRET, "value": SECRET}]
     )

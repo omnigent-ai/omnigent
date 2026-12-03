@@ -635,8 +635,15 @@ def _marked(
     return comment
 
 
-def _ask_events(settled: _Settled) -> tuple[tuple[str, dict[str, Any]], ...]:
-    return ((ASK_EVENT, settled.raised.payload()),) if settled.raised is not None else ()
+def _ask_events(
+    settled: _Settled, *, redacted: Sequence[dict[str, Any]] = ()
+) -> tuple[tuple[str, dict[str, Any]], ...]:
+    if settled.raised is None:
+        return ()
+    payload = settled.raised.payload()
+    if redacted:
+        payload["redacted"] = list(redacted)
+    return ((ASK_EVENT, payload),)
 
 
 # ── Writes ──────────────────────────────────────────────────────────────────
@@ -768,6 +775,14 @@ def update_ticket(
         return get_ticket(factory, caller, ticket_key)
     reads = _reads(factory, caller, added, removed)
     explicit = NEEDS_HUMAN_LABEL in removed | {label["key"] for label in added}
+    ask_field = next(
+        (
+            f"label:{index}"
+            for index, label in enumerate(added)
+            if label["key"] == NEEDS_HUMAN_LABEL
+        ),
+        None,
+    )
 
     def edit(project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
         stages = _stages(project) if project is not None else None
@@ -790,6 +805,8 @@ def update_ticket(
         )
         comment_payload = _marked(posted, settled, audience, caller)
         labels = settled.labels if settled.labels != ticket.labels else None
+        # A refreshed ask can be the only write when sanitized labels are unchanged.
+        ask_redacted = [entry for entry in found if labels is None and entry["field"] == ask_field]
         changes: dict[str, Any] = {
             name: value
             for name, value, current in (
@@ -824,7 +841,7 @@ def update_ticket(
             comment=comment_payload,
             comment_with_move=final and moved_to is not None,
             settles_handoffs_for=_settles_handoffs(caller, comment_payload, answering),
-            events=_ask_events(settled),
+            events=_ask_events(settled, redacted=ask_redacted),
         )
 
     with _store_errors():
