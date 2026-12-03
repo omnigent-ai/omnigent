@@ -470,6 +470,9 @@ def test_the_list_runs_as_the_account_saved_for_the_repository(
     assert fake.envs[1] is not None and fake.envs[1]["GH_TOKEN"] == TOKEN
 
 
+_AMBIENT_TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+
+
 @pytest.mark.parametrize(
     ("case", "gh_commands"),
     [
@@ -490,6 +493,9 @@ def test_without_a_readable_saved_account_the_list_runs_as_ghs_active_one(
         monkeypatch.setattr(github._config, "github_account_preference", lambda _key: "octocat")
     if case == "sandbox":
         monkeypatch.setattr(github, "_in_sandbox", lambda: True)
+        # A stray token in the sandbox's own environment must not reach gh either.
+        for name in _AMBIENT_TOKENS:
+            monkeypatch.setenv(name, "ambient-token")
     if case == "unreadable-token":
         fake.token_exit_code = 1
     root = _checkout(tmp_path, origin=f"https://github.com/{REPOSITORY}")
@@ -500,9 +506,10 @@ def test_without_a_readable_saved_account_the_list_runs_as_ghs_active_one(
     assert [row["number"] for row in rows] == [7]
     assert [call[0] for call in fake.calls] == gh_commands
     if case == "sandbox":
-        # A sandbox hands gh its own environment, never the saved account's token.
+        # A sandbox hands gh its own environment, with every ambient token taken out.
         list_env = fake.envs[-1]
-        assert list_env is not None and list_env.get("GH_TOKEN") != TOKEN
+        assert list_env is not None
+        assert [name for name in _AMBIENT_TOKENS if name in list_env] == []
     else:
         assert fake.envs == [None] * len(gh_commands)
 
