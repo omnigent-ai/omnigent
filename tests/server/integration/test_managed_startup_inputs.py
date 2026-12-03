@@ -1827,6 +1827,75 @@ async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(
     ]
 
 
+@pytest.mark.parametrize("failed_reads", [False, True])
+async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, failed_reads: bool
+) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from omnigent.server import startup_inputs
+
+    env = startup_env
+    session_id = await _create(env, initial_input=None)
+    conversation = env.conv_store.get_conversation(session_id)
+    assert conversation is not None
+    startup = env.app.state.startup_inputs
+    tunnels = Mock()
+    tunnels.get.return_value = object()
+    monkeypatch.setattr(env.app.state, "tunnel_registry", tunnels)
+    delays: list[float] = []
+    first_page = [replace(conversation, id=f"{index:032x}") for index in range(1, 33)]
+    completed_scans = 0
+
+    def read_page(*_: Any, after: str | None, limit: int) -> list[Any]:
+        nonlocal completed_scans
+        assert limit == 32
+        if failed_reads and completed_scans < 8:
+            completed_scans += 1
+            raise RuntimeError("temporarily unavailable")
+        if after is None:
+            return first_page
+        assert after == first_page[-1].id
+        completed_scans += 1
+        return [conversation]
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+        if completed_scans == 10:
+            tunnels.get.return_value = None
+        await asyncio.sleep(0)
+
+    reads = Mock(side_effect=read_page)
+    deliver = AsyncMock(return_value=True)
+    monkeypatch.setattr(env.conv_store, "list_conversations_by_runner_id", reads)
+    monkeypatch.setattr(startup, "drains_here", Mock(return_value=True))
+    monkeypatch.setattr(startup_inputs, "restore_pending_inputs", AsyncMock())
+    monkeypatch.setattr(
+        startup,
+        "has_undelivered",
+        AsyncMock(
+            side_effect=lambda session_id: completed_scans == 8 and session_id == first_page[0].id
+        ),
+    )
+    monkeypatch.setattr(startup, "deliver_pending", deliver)
+    monkeypatch.setattr(
+        startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": sleep})
+    )
+    startup.runner_changed(env.app, "runner-recovery")
+    [(_, worker)] = startup._runner_workers.values()
+    await asyncio.wait_for(worker, timeout=5)
+
+    idle_delays = [0.5, 1, 2, 4, 8, 16, 30, 30]
+    expected_idle = (
+        idle_delays if failed_reads else [delay for idle in idle_delays for delay in (0.25, idle)]
+    )
+    assert delays == [*expected_idle, 0.25, 0.25, 0.25, 0.5]
+    assert reads.call_count == len(delays)
+    deliver.assert_awaited_once_with(env.app, first_page[0].id, first_page[0])
+    assert not startup._runner_workers
+
+
 async def test_waking_a_host_worker_sets_its_event(startup_env: _Env) -> None:
     env = startup_env
     host_id = uuid4().hex

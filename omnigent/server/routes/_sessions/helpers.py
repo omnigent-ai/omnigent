@@ -2529,6 +2529,10 @@ def _record_daily_cost(
         # Sub-agent: no direct owner grant — fall back to the root session's
         # owner so sub-agent spend is attributed rather than silently dropped.
         owner = conversation_store.get_session_owner_authority(conv.root_conversation_id)
+    from omnigent.server.session_hooks import notify_cost_delta
+
+    # Also for sessions without an owner grant, such as a single-user server's.
+    notify_cost_delta(conv, owner.user_id if owner is not None else None, delta_usd)
     if owner is None:
         return
     from omnigent.db.account_authority import target_account_scope
@@ -3133,6 +3137,16 @@ async def _persist_external_permission_mode_change(
             f"{sorted(_CLAUDE_NATIVE_READABLE_PERMISSION_MODES)}; got {mode!r}",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.factory.role_launch import (
+        role_permission_args,
+        role_relaunch_args,
+        role_requires_approval,
+    )
+
+    if role_requires_approval(conv.labels):
+        role_permission_args("claude-native", mode)
+        role_relaunch_args("claude-native", conv.labels, conv.terminal_launch_args)
+
     # Legacy forwarders omit provenance; their reports may be passive startup
     # observations, so only explicitly observed transitions add a launch flag.
     initial_observation = body.data.get("initial_observation", True)
@@ -3184,6 +3198,17 @@ async def _persist_external_codex_approval_mode_change(
             "or data.approval_mode",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.factory.role_launch import (
+        role_codex_report_args,
+        role_permission_args,
+        role_relaunch_args,
+        role_requires_approval,
+    )
+
+    is_role = role_requires_approval(conv.labels)
+    if is_role and raw_mode is not None:
+        role_permission_args("codex-native", raw_mode)
+
     if raw_args is not None:
         if not isinstance(raw_args, list):
             raise OmnigentError(
@@ -3192,6 +3217,9 @@ async def _persist_external_codex_approval_mode_change(
             )
         try:
             permission_args = _validate_terminal_launch_args(raw_args)
+            if is_role:
+                permission_args = role_codex_report_args(conv.labels, permission_args or [])
+                role_relaunch_args("codex-native", conv.labels, conv.terminal_launch_args)
             terminal_launch_args = _validate_terminal_launch_args(
                 _merge_codex_permission_launch_args(
                     conv.terminal_launch_args, permission_args or []
@@ -3202,6 +3230,10 @@ async def _persist_external_codex_approval_mode_change(
                 f"invalid terminal_launch_args: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
+        if is_role:
+            terminal_launch_args = role_relaunch_args(
+                "codex-native", conv.labels, terminal_launch_args
+            )
         if conv.terminal_launch_args != terminal_launch_args:
             await asyncio.to_thread(
                 conversation_store.update_conversation,
@@ -11785,8 +11817,13 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
+    from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
     from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_PREFIX
 
+    if ROLE_CONTINUATION_SOURCE_LABEL_KEY in labels:
+        raise OmnigentError(
+            "Role continuation requires a validated source", code=ErrorCode.INVALID_INPUT
+        )
     if any(key.startswith(PROFILE_LABEL_PREFIX) for key in labels):
         raise OmnigentError(
             "Sandbox profile labels are server-owned", code=ErrorCode.INVALID_INPUT
@@ -11819,6 +11856,23 @@ def _reject_server_reserved_label_seed(
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    )
+
+    if any(
+        key in labels
+        for key in (
+            PROJECT_IDENTITY_LABEL_KEY,
+            PROJECT_IDENTITY_PENDING_LABEL_KEY,
+            ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+        )
+    ):
+        raise OmnigentError(
+            "The project identity label is server-owned", code=ErrorCode.INVALID_INPUT
+        )
     for key in list(labels):
         if key.startswith(LOOP_TIMER_LABEL_PREFIX):
             if not at_creation:

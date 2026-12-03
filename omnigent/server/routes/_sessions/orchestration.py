@@ -26,6 +26,7 @@ from fastapi import (
 )
 from fastapi.responses import Response
 from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.db.utils import (
@@ -430,6 +431,7 @@ from omnigent.server.schemas import (
     SessionStatusEvent,
     SessionUsageEvent,
 )
+from omnigent.server.session_hooks import notify_turn_end
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_mcp_selection import (
     mcp_selection_for,
@@ -459,6 +461,9 @@ from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
@@ -1385,6 +1390,7 @@ def _build_session_list_item(
     harness: str | None = None,
     pull_request: SessionPullRequestSummary | None = None,
     pull_requests_synced: bool | None = None,
+    project_level: int | None = None,
 ) -> SessionListItem:
     """
     Assemble one :class:`SessionListItem` from a conversation row and
@@ -1431,12 +1437,15 @@ def _build_session_list_item(
         from the server's PR store; ``None`` when it has none.
     :param pull_requests_synced: Whether the server has imported the
         conversation's PRs, or ``None`` without PR storage.
+    :param project_level: The level the session's project gives *user_id*, if any.
     :returns: The assembled :class:`SessionListItem`.
     """
     # ``conv.agent_id`` is guaranteed non-None by the caller (sessions
     # only); assert for the type checker without a runtime branch.
     assert conv.agent_id is not None
     level = _permission_level_from_grants(user_id, grants, user_is_admin)
+    if project_level is not None:
+        level = project_level if level is None else max(level, project_level)
     owner = _owner_from_grants(grants) if permissions_enabled else None
     # Owner-only, and the public link doesn't count: deployments can make every
     # new session public by default, which would mark every row.
@@ -11372,6 +11381,7 @@ async def _relay_runner_stream_once(
                         )
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _turn_status = evt_type.split(".", 1)[1]  # "completed" etc.
+                        notify_turn_end(session_id, _turn_status)
                         _latency_ms: float | None = None
                         if _turn_start_s is not None:
                             _latency_ms = (time.monotonic() - _turn_start_s) * 1000
@@ -13234,6 +13244,7 @@ async def _create_session_from_existing_agent(
     on_persisted: (
         Callable[[str, Conversation | None, Callable[[], Awaitable[None]] | None], None] | None
     ) = None,
+    identity_source_session_id: str | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -13278,6 +13289,8 @@ async def _create_session_from_existing_agent(
         coroutine function removing a worktree made for it, right after the insert.
         The caller then undoes a create that fails or is cancelled, so this
         function leaves that cleanup to it.
+    :param identity_source_session_id: The verified agent session a server route
+        starts a project identity's session for, when it isn't the creator above.
     :returns: The newly created session snapshot, its conversation row, and
         the request body after project defaults were applied.
     :raises OmnigentError: 404 if no agent matches ``body.agent_id``;
@@ -13285,9 +13298,12 @@ async def _create_session_from_existing_agent(
         fails authorization.
     """
     from omnigent.server.routes._session_create_validation import (
+        IdentitySessionTaken,
+        authorize_role_continuation,
         resolve_project_session_create,
         server_sandbox_providers,
     )
+    from omnigent.server.routes.scheduled_task_permissions import request_from_agent
     from omnigent.server.session_journal import initialize_workflow_plan, load_workflow_for_run
     from omnigent.server.workflows import require_workflows
 
@@ -13301,14 +13317,70 @@ async def _create_session_from_existing_agent(
             permission_store=getattr(request.app.state, "permission_store", None),
         )
 
+    continuation = await authorize_role_continuation(
+        request,
+        body,
+        user_id=user_id,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+    )
+    if continuation is not None:
+        continuation_harness = await asyncio.to_thread(
+            _resolve_harness, continuation, agent_store=agent_store, agent_cache=agent_cache
+        )
+        if continuation_harness not in ("claude-native", "codex-native"):
+            raise OmnigentError(
+                "Only native role sessions can continue this way", code=ErrorCode.INVALID_INPUT
+            )
+        source_project = (
+            await asyncio.to_thread(project_store.get, continuation.project_id, user_id=user_id)
+            if project_store is not None and continuation.project_id is not None
+            else None
+        )
+        body = body.model_copy(
+            update={
+                "sub_agent_name": continuation.sub_agent_name,
+                "harness_override": continuation.harness_override,
+                "project_id": source_project.id if source_project is not None else None,
+            }
+        )
+        # Continuations retain live filing, without applying new-project launch defaults.
+        body.model_fields_set.discard("project_id")
+    factory = getattr(request.app.state, "factory", None)
     project_resolution = await resolve_project_session_create(
         body=body,
         user_id=user_id,
         project_store=project_store,
         launchable_sandbox_providers=server_sandbox_providers(request),
+        factory=factory,
+        # Only the start route's caller: an agent creating sessions itself is refused.
+        source_session_id=identity_source_session_id,
+        from_agent=request_from_agent(request),
     )
     body = project_resolution.body
     project_id = project_resolution.project_id
+    project_identity_id = project_resolution.project_identity_id
+    identity_expected = project_resolution.project_identity_active_session_id
+    if (
+        continuation is not None
+        and project_id is not None
+        and factory is not None
+        and factory.may_be_enabled()
+    ):
+        project_identity_id = continuation.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+        identity_expected = continuation.id
+        if project_identity_id is not None:
+            identity = await asyncio.to_thread(
+                factory.identities.get_identity, project_id, project_identity_id
+            )
+            if identity is None:
+                project_identity_id = None
+            elif identity.active_session_id != continuation.id:
+                raise OmnigentError(
+                    "Role continuation source is no longer active", code=ErrorCode.CONFLICT
+                )
+    # Set when another start of the same identity bound its session first.
+    taken_by: str | None = None
     if (
         project_id is None
         and created_by_project_id is not None
@@ -13434,6 +13506,26 @@ async def _create_session_from_existing_agent(
             conversation_store,
         )
 
+    from omnigent.factory.role_launch import (
+        require_role_labels,
+        require_role_launch_flags,
+        role_requires_approval,
+    )
+
+    _parent_for_routing = (
+        await asyncio.to_thread(conversation_store.get_conversation, body.parent_session_id)
+        if body.parent_session_id is not None
+        else None
+    )
+    approval_required = project_identity_id is not None or any(
+        session is not None and role_requires_approval(session.labels)
+        for session in (_parent_for_routing, created_by, continuation)
+    )
+    inherits_modes = not approval_required
+    if approval_required:
+        require_role_labels(body.labels)
+        require_role_launch_flags(body.terminal_launch_args)
+
     sandbox_profile = await prepare_profile(
         request, body, user_id=user_id, inherited_session_id=body.parent_session_id
     )
@@ -13453,6 +13545,19 @@ async def _create_session_from_existing_agent(
             agent=agent,
             sub_agent_name=body.sub_agent_name,
             agent_cache=agent_cache,
+        )
+    # An identity's session runs with the owner's credentials, so whatever runs in it,
+    # the named sub-agent or the agent, must keep approval, whoever named it.
+    approval_spec: AgentSpec | None = None
+    if approval_required:
+        from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
+
+        approval_spec = await asyncio.to_thread(
+            require_cached_agent_keeps_approval,
+            agent_cache,
+            agent,
+            "an identity's session",
+            sub_agent_name=body.sub_agent_name,
         )
 
     # The persisted override reaches a native CLI as a ``--model`` argv
@@ -13507,11 +13612,7 @@ async def _create_session_from_existing_agent(
     # lost its terminal labels (skipped for forced-auto children below). Those
     # children route in their own family instead.
     _force_auto_for_child = False
-    _parent_for_routing: Conversation | None = None
     if body.parent_session_id is not None:
-        _parent_for_routing = await asyncio.to_thread(
-            conversation_store.get_conversation, body.parent_session_id
-        )
         if (
             _parent_for_routing is not None
             and subagent_routing_enabled(_parent_for_routing.subagent_routing_override)
@@ -13754,6 +13855,12 @@ async def _create_session_from_existing_agent(
             _create_resolved_harness, agent, harness_override, agent_cache
         )
     )
+    if approval_spec is not None:
+        from omnigent.factory.agent_rules import require_spec_keeps_approval
+
+        require_spec_keeps_approval(
+            approval_spec, "an identity's session", harness_override=selected_harness
+        )
     await validate_create_harness_readiness(
         harness=selected_harness,
         host_id=body.host_id,
@@ -13787,40 +13894,10 @@ async def _create_session_from_existing_agent(
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
 
-    # Git worktree options (optional). Two modes on body.git:
-    #  - create (default): make a worktree; it becomes the stored
-    #    workspace and its branch is recorded.
-    #  - bind (existing_worktree): workspace already IS the worktree;
-    #    record its branch only, create nothing.
-    git_branch: str | None = None
-    # Set to the created worktree path ONLY when Omnigent creates one.
-    # Gates create-rollback: an existing worktree bound via
-    # existing_worktree must never be force-removed on failure — it is
-    # the user's, not an Omnigent orphan.
-    created_worktree_path: str | None = None
-    if body.git is not None:
-        if body.git.existing_worktree:
-            # Starting in a pre-existing worktree: no worktree is created, but
-            # record its branch so the sidebar shows it and the opt-in delete
-            # flow can offer to remove it. Validate the name (the host never
-            # runs git for this path, so the server is the only gate).
-            from omnigent.host.git_worktree import WorktreeError, validate_branch_name
+    if approval_required and body.permission_mode is not None:
+        from omnigent.factory.role_launch import role_permission_args
 
-            try:
-                validate_branch_name(body.git.branch_name)
-            except WorktreeError as exc:
-                raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
-            git_branch = body.git.branch_name
-        else:
-            created_worktree = await _create_session_worktree(
-                host_id=body.host_id,
-                source_repo=canonical_workspace,
-                git=body.git,
-                request=request,
-            )
-            canonical_workspace = created_worktree.workspace or created_worktree.worktree_path
-            git_branch = created_worktree.branch
-            created_worktree_path = created_worktree.worktree_path
+        permission_launch_args = role_permission_args(selected_harness, body.permission_mode)
 
     # Native-terminal pass-through args.
     #
@@ -13854,7 +13931,9 @@ async def _create_session_from_existing_agent(
         )
         try:
             validated_launch_args = (
-                _derive_terminal_launch_args_from_spec(sub_spec)
+                _derive_terminal_launch_args_from_spec(
+                    sub_spec, headless_defaults=not approval_required
+                )
                 if sub_spec is not None and _spec_harness(sub_spec) == selected_harness
                 else None
             )
@@ -13878,7 +13957,12 @@ async def _create_session_from_existing_agent(
     # use the automation's permission mode instead of their agent's default. A mode
     # the request names wins.
     automation_launch_options: tuple[list[str] | None, dict[str, str]] | None = None
-    if not body.sub_agent_name and validated_launch_args is None and body.permission_mode is None:
+    if (
+        inherits_modes
+        and not body.sub_agent_name
+        and validated_launch_args is None
+        and body.permission_mode is None
+    ):
         from omnigent.server.scheduled.harness_settings import automation_session_launch_options
 
         automation_launch_options = await automation_session_launch_options(
@@ -13941,7 +14025,7 @@ async def _create_session_from_existing_agent(
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
     # A sub-agent nothing above configured starts in its parent's current mode.
-    if needs_launch_args_from_spec and validated_launch_args is None:
+    if inherits_modes and needs_launch_args_from_spec and validated_launch_args is None:
         validated_launch_args = await asyncio.to_thread(
             _inherited_parent_permission_launch_args,
             _parent_for_routing,
@@ -13953,7 +14037,8 @@ async def _create_session_from_existing_agent(
     # select none.
     creator_permission_labels: dict[str, str] = {}
     if (
-        needs_launch_args_from_spec
+        inherits_modes
+        and needs_launch_args_from_spec
         and validated_launch_args is None
         and created_by is not None
         and _spec_leaves_permission_mode_open(own_spec)
@@ -13970,6 +14055,49 @@ async def _create_session_from_existing_agent(
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
 
+    # No Factory role's session, the Lead's included, runs in a mode that skips
+    # approval, even when the owner asks for it in person. Auto is as hands-off as a
+    # role's session gets.
+    if approval_required:
+        from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+        from omnigent.server.scheduled.fire import launch_args_skip_approval
+
+        role_spec = sub_spec if sub_spec is not None else own_spec
+        if (
+            body.permission_mode is None
+            and role_spec is not None
+            and _spec_harness(role_spec) == selected_harness
+            and (sub_spec is not None or needs_launch_args_from_spec)
+        ):
+            stored_mode = role_spec.executor.config.get("permission_mode")
+            if stored_mode is not None:
+                from omnigent.factory.role_launch import role_permission_args
+
+                validated_launch_args = role_permission_args(selected_harness, stored_mode)
+
+        modes = {body.permission_mode, *automation_permission_labels.values()}
+        modes |= set(creator_permission_labels.values())
+        if launch_args_skip_approval(validated_launch_args or []) or (
+            modes & APPROVAL_SKIPPING_PERMISSION_MODES
+        ):
+            raise OmnigentError(
+                "An identity's session can't start in a mode that skips approval",
+                code=ErrorCode.INVALID_INPUT,
+            )
+
+    if approval_required and selected_harness is not None:
+        from omnigent.factory.role_launch import role_relaunch_args
+
+        validated_launch_args = role_relaunch_args(
+            selected_harness,
+            continuation.labels
+            if continuation is not None
+            else {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"},
+            continuation.terminal_launch_args
+            if continuation is not None
+            else validated_launch_args,
+        )
+
     if reasoning_effort is None:
         effort_spec: AgentSpec | None = sub_spec if sub_spec is not None else own_spec
         spec_effort = effort_spec.executor.reasoning_effort if effort_spec is not None else None
@@ -13978,6 +14106,41 @@ async def _create_session_from_existing_agent(
                 model_override=None,
                 reasoning_effort=spec_effort,
             )
+
+    # Git worktree options (optional). Two modes on body.git:
+    #  - create (default): make a worktree; it becomes the stored
+    #    workspace and its branch is recorded.
+    #  - bind (existing_worktree): workspace already IS the worktree;
+    #    record its branch only, create nothing.
+    git_branch: str | None = None
+    # Set to the created worktree path ONLY when Omnigent creates one.
+    # Gates create-rollback: an existing worktree bound via
+    # existing_worktree must never be force-removed on failure — it is
+    # the user's, not an Omnigent orphan.
+    created_worktree_path: str | None = None
+    if body.git is not None:
+        if body.git.existing_worktree:
+            # Starting in a pre-existing worktree: no worktree is created, but
+            # record its branch so the sidebar shows it and the opt-in delete
+            # flow can offer to remove it. Validate the name (the host never
+            # runs git for this path, so the server is the only gate).
+            from omnigent.host.git_worktree import WorktreeError, validate_branch_name
+
+            try:
+                validate_branch_name(body.git.branch_name)
+            except WorktreeError as exc:
+                raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
+            git_branch = body.git.branch_name
+        else:
+            created_worktree = await _create_session_worktree(
+                host_id=body.host_id,
+                source_repo=canonical_workspace,
+                git=body.git,
+                request=request,
+            )
+            canonical_workspace = created_worktree.workspace or created_worktree.worktree_path
+            git_branch = created_worktree.branch
+            created_worktree_path = created_worktree.worktree_path
 
     native_agent = native_coding_agent_for_agent_name(agent.name)
     initial_labels = dict(body.labels) if body.labels else {}
@@ -13988,6 +14151,15 @@ async def _create_session_from_existing_agent(
         requested_labels=initial_labels,
     )
     initial_labels[CLIENT_SURFACE_LABEL_KEY] = client_surface
+    if approval_required:
+        initial_labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
+    if project_identity_id is not None:
+        initial_labels[PROJECT_IDENTITY_LABEL_KEY] = project_identity_id
+        initial_labels[PROJECT_IDENTITY_PENDING_LABEL_KEY] = "1"
+    if continuation is not None and CREATED_BY_SESSION_LABEL_KEY in continuation.labels:
+        initial_labels[CREATED_BY_SESSION_LABEL_KEY] = continuation.labels[
+            CREATED_BY_SESSION_LABEL_KEY
+        ]
     if created_by_session_id is not None:
         initial_labels[CREATED_BY_SESSION_LABEL_KEY] = created_by_session_id
     if launched_by_scheduled_task_id is not None:
@@ -14128,6 +14300,30 @@ async def _create_session_from_existing_agent(
                     await asyncio.to_thread(conversation_store.get_conversation, conv.id)
                 ) or conv
             await record_profile(request, conv.id, sandbox_profile, conversation_store)
+            if project_identity_id is not None and project_id is not None and factory is not None:
+                # The newest session started as an identity is the one working as it,
+                # unless another start bound one after this one read the identity.
+                bound = await asyncio.to_thread(
+                    factory.identities.set_active_session,
+                    project_id,
+                    project_identity_id,
+                    conv.id,
+                    expected=identity_expected,
+                )
+                if not bound:
+                    if continuation is not None:
+                        raise OmnigentError(
+                            "Role continuation source is no longer active", code=ErrorCode.CONFLICT
+                        )
+                    identity = await asyncio.to_thread(
+                        factory.identities.get_identity, project_id, project_identity_id
+                    )
+                    taken_by = identity.active_session_id if identity is not None else None
+                    if taken_by is None:
+                        raise OmnigentError(
+                            "Identity changed before its session could bind",
+                            code=ErrorCode.CONFLICT,
+                        )
     except NameAlreadyExistsError as exc:
         await remove_created_worktree()
         raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
@@ -14278,11 +14474,12 @@ async def _create_session_from_existing_agent(
     except Exception:  # noqa: BLE001
         pass
 
-    if body.initial_items:
+    async def deliver_initial_items(target: Conversation, items: list[Any]) -> None:
+        """Send *items* to *target*'s runner, or seed its history when it has none."""
         runner_client = await _get_runner_client(
-            conv.id,
+            target.id,
             runner_router,
-            conversation=conv,
+            conversation=target,
         )
         if runner_client is None:
             # No runner bound — persist initial items as history-only
@@ -14295,32 +14492,32 @@ async def _create_session_from_existing_agent(
             # this on first turn via a normal append path.
             new_items = [
                 _build_new_item(item, "seed", created_by=_attribution_user(user_id))
-                for item in body.initial_items
+                for item in items
             ]
             # Joined, so a create undone after a cancellation deletes these items too.
-            await to_thread_joined(conversation_store.append, conv.id, new_items)
+            await to_thread_joined(conversation_store.append, target.id, new_items)
         else:
             await _ensure_runner_relay_ready(
-                conv.id,
-                conv.runner_id,
+                target.id,
+                target.runner_id,
                 runner_client,
                 conversation_store,
-                conversation=conv,
+                conversation=target,
             )
             # Dispatch (not a plain forward) so native-terminal sessions take the
             # single-writer bypass — otherwise the forwarder's echo duplicates the kickoff.
-            for item in body.initial_items:
+            for item in items:
                 pending_background_title = prepare_background_session_title(
                     coordinator=background_title_coordinator,
-                    conversation=conv,
+                    conversation=target,
                     event=item,
                     enabled=background_session_titles_enabled(request.headers),
                 )
                 # Joined, so the dispatched item lands before an undo after a cancellation.
                 await await_joined(
                     _dispatch_session_event_to_runner(
-                        conv.id,
-                        conv,
+                        target.id,
+                        target,
                         item,
                         conversation_store,
                         runner_client,
@@ -14333,11 +14530,34 @@ async def _create_session_from_existing_agent(
                         background_titles_enabled=background_session_titles_enabled(
                             request.headers
                         ),
-                        agent_revision=mcp_selection_revision(agent.bundle_location, conv.labels),
+                        agent_revision=mcp_selection_revision(
+                            agent.bundle_location, target.labels
+                        ),
                     )
                 )
                 if pending_background_title is not None:
-                    pending_background_title.schedule(expected_seed_title=conv.title)
+                    pending_background_title.schedule(expected_seed_title=target.title)
+
+    if taken_by is not None and taken_by != conv.id:
+        assert factory is not None
+        winner = await factory.wait_identity_session_ready(taken_by)
+        # Another start won. This session has had no turn, grant or runner, so it goes;
+        # the winner gets this request's input.
+        try:
+            await conversation_store.delete_conversation(conv.id)
+        except (SQLAlchemyError, OSError):
+            _logger.warning(
+                "Couldn't delete session %s that lost its identity's start; archiving it",
+                conv.id,
+                exc_info=True,
+            )
+            await asyncio.to_thread(conversation_store.update_conversation, conv.id, archived=True)
+        if body.initial_items:
+            await deliver_initial_items(winner, body.initial_items)
+        raise IdentitySessionTaken(taken_by)
+
+    if body.initial_items:
+        await deliver_initial_items(conv, body.initial_items)
         with creation_stage("create_persistence_ms"):
             refreshed = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
         if refreshed is None:
@@ -14432,7 +14652,21 @@ def _create_session_from_bundle(
         )
         metadata = metadata.model_copy(update={"reasoning_effort": seeded_effort})
 
-    if metadata.parent_session_id is not None:
+    from omnigent.factory.role_launch import role_requires_approval
+
+    if metadata.parent_session_id is not None and parent is None:
+        parent = conversation_store.get_conversation(metadata.parent_session_id)
+    if parent is not None and role_requires_approval(parent.labels):
+        from omnigent.factory.agent_rules import role_spec_launch_args
+
+        metadata = metadata.model_copy(
+            update={
+                "terminal_launch_args": role_spec_launch_args(
+                    spec, metadata.labels or {}, metadata.terminal_launch_args, "This role's child"
+                )
+            }
+        )
+    elif metadata.parent_session_id is not None:
         try:
             terminal_launch_args = _derive_terminal_launch_args_from_spec(spec)
         except ValueError as exc:

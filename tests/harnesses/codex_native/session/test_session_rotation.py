@@ -121,6 +121,9 @@ def test_forwarder_rotates_session_on_new_codex_thread_and_posts_to_new_session(
                     "labels": {
                         "omnigent.wrapper": "codex-native-ui",
                         "omnigent.codex_native.bridge_id": "bridge_shared",
+                        "omnigent.project_identity_id": "identity_role",
+                        "omnigent.role_approval_required": "1",
+                        "omnigent.role_continuation_source": "conv_old",
                     },
                     "title": "Fix login flow",
                     "project_id": "proj_alpha",
@@ -244,6 +247,9 @@ def test_forwarder_rotates_session_on_new_codex_thread_and_posts_to_new_session(
             "labels": {
                 "omnigent.wrapper": "codex-native-ui",
                 "omnigent.codex_native.bridge_id": "bridge_shared",
+                "omnigent.project_identity_id": "identity_role",
+                "omnigent.role_approval_required": "1",
+                "omnigent.role_continuation_source": "conv_old",
             },
             "title": "Fix login flow",
             "project_id": "proj_alpha",

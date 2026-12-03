@@ -206,6 +206,10 @@ def test_listings_page_by_key_and_skip_grants_that_dont_apply(
         provider.shared_with_me(VIEWER, after=None, limit=0)
 
     monkeypatch.setattr(share_provider, "DELETE_BATCH", 2)
+    with pytest.raises(OmnigentError) as retry:
+        provider.on_project_deleted(project)
+    assert retry.value.code == ErrorCode.CONFLICT
+    assert len(provider.grants(project, after=None, limit=10).items) == 1
     provider.on_project_deleted(project)
     assert provider.grants(project, after=None, limit=10).items == []
     assert provider.level(shared[1], VIEWER) == LEVEL_READ
@@ -289,15 +293,16 @@ def test_a_manager_is_refused_every_owner_only_write_the_owner_can_make(
         project.id, actor_user_id=OWNER, name="Runner", session_overrides={"agent_id": "a1"}
     )
     retiree = identities.create_identity(project.id, actor_user_id=OWNER, name="Retiree")
+    assert identities.update_identity(
+        project.id, LEAD_IDENTITY_UUID, actor_user_id=MANAGER, instructions="Coordinate reviews."
+    )
+    assert identities.delete_identity(project.id, retiree.id, actor_user_id=MANAGER)
 
     owner_only_writes: list[Any] = [
         lambda actor: settings.update(
             project.id, actor_user_id=actor, changes={"board_readers": [uuid.uuid4().hex]}
         ),
         lambda actor: identities.get_lead(project.id, actor_user_id=actor),
-        lambda actor: identities.update_identity(
-            project.id, LEAD_IDENTITY_UUID, actor_user_id=actor, instructions=f"From {actor}."
-        ),
         lambda actor: identities.create_identity(
             project.id,
             actor_user_id=actor,
@@ -307,7 +312,6 @@ def test_a_manager_is_refused_every_owner_only_write_the_owner_can_make(
         lambda actor: identities.update_identity(
             project.id, runner.id, actor_user_id=actor, session_overrides={"agent_id": actor}
         ),
-        lambda actor: identities.delete_identity(project.id, retiree.id, actor_user_id=actor),
         # Last, since it ends the Manager's grant.
         lambda actor: settings.update(project.id, actor_user_id=actor, changes={"enabled": False}),
     ]

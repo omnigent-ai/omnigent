@@ -68,7 +68,7 @@ import contextlib
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -131,6 +131,7 @@ from omnigent.server.scheduled.harness_settings import (
     launch_args_contain,
     note_unrecorded_legacy_run_session,
     permission_mode_launch_options,
+    role_source_launch_options,
     scheduled_agent_harness,
     validate_scheduled_permission_mode,
 )
@@ -1514,6 +1515,13 @@ _APPROVAL_SKIPPING_LAUNCH_ARGS: tuple[tuple[str, ...], ...] = (
 )
 
 
+def launch_args_skip_approval(launch_args: Sequence[str]) -> bool:
+    """Whether *launch_args* start a native CLI without an approval gate."""
+    return any(
+        launch_args_contain(list(launch_args), needle) for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS
+    )
+
+
 def session_approval_skipping_mode(conv: Conversation) -> str | None:
     """The approval-skipping permission mode *conv* is running in, or ``None``.
 
@@ -1977,6 +1985,22 @@ async def _permission_mode_launch_options(
     deps: FireDeps, task: ScheduledTask
 ) -> tuple[list[str] | None, dict[str, str]]:
     """Translate a saved mode, failing if its harness or launch options cannot be resolved."""
+    if task.source_session_id is not None:
+        source = await asyncio.to_thread(
+            deps.conversation_store.get_conversation, task.source_session_id
+        )
+        if source is not None:
+            agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+            try:
+                role_options = await role_source_launch_options(
+                    source, agent, task.permission_mode, deps.agent_cache
+                )
+            except OmnigentError as exc:
+                raise _CannotLaunchScheduledFire(
+                    exc.message, error_code="permission_mode_not_allowed"
+                ) from exc
+            if role_options is not None:
+                return role_options
     if task.permission_mode is None:
         return None, {}
     agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)

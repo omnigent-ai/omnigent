@@ -76,6 +76,29 @@ def _granted(level: int | None, owner_id: str | None, user_id: str, turned_on: b
     return level if turned_on else None
 
 
+def delete_project_shares_batch(session: Session, project_id: str) -> int:
+    """Delete one indexed batch inside the caller's transaction."""
+    users = list(
+        session.scalars(
+            select(SqlProjectShare.user_id)
+            .where(
+                SqlProjectShare.workspace_id == current_workspace_id(),
+                SqlProjectShare.project_id == project_id,
+            )
+            .limit(DELETE_BATCH)
+        )
+    )
+    if users:
+        session.execute(
+            delete(SqlProjectShare).where(
+                SqlProjectShare.workspace_id == current_workspace_id(),
+                SqlProjectShare.project_id == project_id,
+                SqlProjectShare.user_id.in_(users),
+            )
+        )
+    return len(users)
+
+
 class SqlProjectShareProvider:
     """Per-user project grants, stored in ``project_shares``.
 
@@ -318,35 +341,17 @@ class SqlProjectShareProvider:
         del project
 
     def on_project_deleted(self, project: Project) -> None:
-        """Delete the project's grants in batches of ``DELETE_BATCH``."""
-        while True:
-
-            def write(session: Session) -> int:
-                users = list(
-                    session.scalars(
-                        select(SqlProjectShare.user_id)
-                        .where(
-                            SqlProjectShare.workspace_id == current_workspace_id(),
-                            SqlProjectShare.project_id == project.id,
-                        )
-                        .limit(DELETE_BATCH)
-                    )
-                )
-                if users:
-                    session.execute(
-                        delete(SqlProjectShare).where(
-                            SqlProjectShare.workspace_id == current_workspace_id(),
-                            SqlProjectShare.project_id == project.id,
-                            SqlProjectShare.user_id.in_(users),
-                        )
-                    )
-                return len(users)
-
-            if (
-                run_write_transaction(self._session_immediate, "delete_project_shares", write)
-                < DELETE_BATCH
-            ):
-                return
+        """Commit one batch of grant cleanup; ask the caller to retry a full batch."""
+        deleted = run_write_transaction(
+            self._session_immediate,
+            "delete_project_shares",
+            lambda session: delete_project_shares_batch(session, project.id),
+        )
+        if deleted == DELETE_BATCH:
+            raise OmnigentError(
+                "Project share cleanup is incomplete; try deleting it again",
+                code=ErrorCode.CONFLICT,
+            )
 
     @staticmethod
     def _project_of_share() -> Any:

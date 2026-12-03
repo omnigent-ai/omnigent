@@ -13,6 +13,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 from importlib import import_module
 from itertools import batched, groupby
 from pathlib import Path
@@ -66,6 +67,12 @@ from omnigent.extensions.assets import (
     parse_dev_bundle_overrides,
 )
 from omnigent.extensions.registry import plugin_state as load_extension_plugin_state
+from omnigent.factory import module as factory_module
+from omnigent.factory.access import FactoryAccess
+from omnigent.factory.instructions import FactoryInstructionsProvider
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.harness_plugins import (
     NativeHarnessProvider,
     native_provider_for_key,
@@ -135,6 +142,7 @@ from omnigent.server.performance_metrics import (
     set_request_session_id_for_access_log,
     set_request_user_agent_for_access_log,
 )
+from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import routed_slice_key
@@ -196,6 +204,7 @@ from omnigent.server.server_config import (
     RESTRICT_TO_AGENT_NAMES_KEY,
     PickerCuration,
 )
+from omnigent.server.session_instructions import register_session_instructions_provider
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
 from omnigent.spaces.accounts import DeletedAccountSpaces
@@ -2060,7 +2069,12 @@ def create_app(
         everything and everyone else their space grants in ``permission_store``.
     :param project_access_provider: Project access beyond ownership (levels, shares and
         project-derived session access), consulted only while ``factory`` is on for the
-        caller. ``None`` uses the default, which gives the owner MANAGE and shares nothing.
+        caller. ``None`` uses the ``project_shares`` table with a ``project_store``,
+        and otherwise the default, which gives the owner MANAGE and shares nothing.
+        Either is capped by the sharing mode (``factory_sharing_mode`` on
+        ``app.state`` when set, else ``sharing_mode``). Read-only modes cap project
+        levels too, unless a deployment sets ``factory_cap_project_levels`` on
+        ``app.state`` to ``False``, read on each call.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -2533,6 +2547,16 @@ def create_app(
                 await asyncio.to_thread(deleted_account_spaces.resume)
             except Exception:
                 _logger.exception("Space cleanup of deleted accounts deferred at startup")
+        # Embedded deployments supply a background gate for per-user rollouts.
+        app.state.factory_retention_task = (
+            app.state.factory.start_beta_retention(
+                enabled=lambda: deployment_gate_enabled(
+                    app.state.factory_background_gate, "factory_background_gate"
+                )
+            )
+            if app.state.factory is not None
+            else None
+        )
         # Runner ``runner_last_seen`` is refreshed per-tunnel from each
         # runner tunnel's ping loop (``runner_tunnel._ping_loop``), inside
         # that handler's ``workspace_scope`` — not from a lifespan sweep,
@@ -2681,13 +2705,27 @@ def create_app(
 
         session_pull_requests.install_refresher(pull_request_refresher)
         install_background_title_coordinator(background_title_coordinator)
+        # Gated per project inside the provider; it reads nothing with the flag off.
+        unregister_factory_instructions = (
+            register_session_instructions_provider(FactoryInstructionsProvider(app.state.factory))
+            if app.state.factory is not None
+            else None
+        )
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if unregister_factory_instructions is not None:
+                unregister_factory_instructions()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
             await pull_request_refresher.aclose()
+            if app.state.factory_retention_task is not None:
+                app.state.factory_retention_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await app.state.factory_retention_task
+            if app.state.factory is not None:
+                app.state.factory.close()
             if scheduler_start_retry is not None:
                 scheduler_start_retry.cancel()
                 with suppress(asyncio.CancelledError):
@@ -2822,10 +2860,20 @@ def create_app(
     app.state.branding_snapshot = branding_snapshot
     app.state.picker_curation = picker_curation
     app.state.feature_flags = resolved_feature_flags
-    app.state.project_access_provider = (
-        project_access_provider
-        if project_access_provider is not None
-        else DefaultProjectAccessProvider()
+    if project_access_provider is None:
+        # Only consulted under the Factory gate, which also needs a project store.
+        project_access_provider = (
+            SqlProjectShareProvider(project_store.storage_location)
+            if project_store is not None
+            else DefaultProjectAccessProvider()
+        )
+    # The one place the sharing mode caps project access, for every caller.
+    app.state.project_access_provider = SharingPolicyProvider(
+        project_access_provider,
+        state=app.state,
+        conversations=conversation_store,
+        # A deployment setting, read on each call so it can be set after create_app.
+        cap_project_levels=lambda: getattr(app.state, "factory_cap_project_levels", True),
     )
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
@@ -2885,18 +2933,32 @@ def create_app(
             return False
         return all(proactive_agent_settings_store.read(user_id))
 
-    def factory_enabled_for(_owner_id: str | None) -> bool:
-        """Whether Factory is on for the user *_owner_id*.
-
-        Embedded deployments may turn flags on per user, so call this as that user:
-        in their request, or in their identity scope for background work.
-        *_owner_id* is unused here.
-        """
-        return factory_enabled(app.state.feature_flags)
+    def factory_enabled_for(owner_id: str | None) -> bool:
+        """Resolve the owner's Factory flag without inheriting the caller's identity."""
+        return deployment_gate_enabled(
+            lambda: app.state.feature_flags.enabled_for(Feature.FACTORY, owner_id), "factory"
+        )
 
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
     app.state.factory_enabled_for = factory_enabled_for
+    app.state.factory_background_gate = lambda: factory_enabled(app.state.feature_flags)
+    # Factory's stores open lazily, only once a gated path asks for them.
+    app.state.factory = (
+        FactoryRuntime(
+            project_store.storage_location,
+            enabled_for=factory_enabled_for,
+            may_be_enabled=lambda: app.state.feature_flags.may_be_enabled(Feature.FACTORY),
+            access_provider=app.state.project_access_provider,
+            conversation_store=conversation_store,
+            session_owner=partial(session_owner_id, conversation_store, permission_store),
+            project_store=project_store,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+        )
+        if project_store is not None
+        else None
+    )
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
@@ -4548,6 +4610,7 @@ def create_app(
             register_runner_ingest=lambda handler: setattr(
                 app.state, "runner_event_ingest", handler
             ),
+            register_session_create=lambda handler: setattr(app.state, "session_create", handler),
         ),
         prefix="/v1",
         tags=["sessions"],
@@ -4839,6 +4902,15 @@ def create_app(
             prefix="/v1",
             tags=["projects"],
         )
+    # Mounted on every server; each Factory route answers 404 while Factory is gated off.
+    factory_module.register(
+        app,
+        FactoryAccess(
+            auth_provider=auth_provider,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+        ),
+    )
 
     if user_settings_store is not None:
         app.include_router(
@@ -5501,6 +5573,8 @@ def create_app(
             "Runner connected",
             extra=debug_event("runner_connected", runner_id=runner_id),
         )
+        if startup_inputs is not None:
+            startup_inputs.runner_changed(app, runner_id)
         # A runner back on this replica is this replica's to reconcile again.
         shutdown_state.clear_runner_handoff(runner_id)
         # Other replicas must see the runner online before the first liveness sweep.
@@ -6283,6 +6357,8 @@ def create_app(
 
     app.add_middleware(AccountAuthorityMiddleware, auth_provider=auth_provider)
     app.add_middleware(PublicSharingPolicyMiddleware, max_level=app.state.public_sharing_max_level)
+    if app.state.factory is not None:
+        app.add_middleware(ProjectSessionAccessMiddleware, access=app.state.factory)
     if resolved_base_path:
         # Added last → outermost ASGI layer, so the prefix is stripped before
         # routing and every other middleware sees canonical `/v1/...` paths.

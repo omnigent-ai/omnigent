@@ -83,6 +83,9 @@ async def test_clear_hook_rotates_active_session_without_reprocessing(
                     "labels": {
                         "omnigent.ui": "terminal",
                         BRIDGE_ID_LABEL_KEY: "bridge_shared",
+                        "omnigent.project_identity_id": "identity_role",
+                        "omnigent.role_approval_required": "1",
+                        "omnigent.role_continuation_source": "conv_old",
                     },
                     "title": "Fix login flow",
                     "project_id": "proj_alpha",
@@ -142,7 +145,13 @@ async def test_clear_hook_rotates_active_session_without_reprocessing(
     assert (bridge_dir / "hook_forwarder.json").exists()
     unfiled_body = {
         "agent_id": "ag_claude",
-        "labels": {"omnigent.ui": "terminal", BRIDGE_ID_LABEL_KEY: "bridge_shared"},
+        "labels": {
+            "omnigent.ui": "terminal",
+            BRIDGE_ID_LABEL_KEY: "bridge_shared",
+            "omnigent.project_identity_id": "identity_role",
+            "omnigent.role_approval_required": "1",
+            "omnigent.role_continuation_source": "conv_old",
+        },
         "title": "Fix login flow",
     }
     filed_body = {**unfiled_body, "project_id": "proj_alpha", "workspace": None, "git": None}
