@@ -1,5 +1,5 @@
 // A role's session settings: a sparse overlay on the project's session defaults.
-// Managers change how its sessions think and spend; only the owner sees or changes
+// Managers change how its sessions think and spend; only the owner changes
 // what runs with their credentials and where, and no mode that skips approval.
 
 import { Button } from "@/components/ui/button";
@@ -17,6 +17,7 @@ import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { CLAUDE_NATIVE_PERMISSION_MODES } from "@/lib/claudePermissionMode";
 import {
   AGY_NATIVE_SKIP_MODES,
+  APPROVAL_SKIPPING_PERMISSION_MODES,
   CODEX_NATIVE_APPROVAL_MODES,
   CURSOR_NATIVE_EXEC_MODES,
   DEVIN_NATIVE_PERMISSION_MODES,
@@ -39,15 +40,7 @@ export const OWNER_ONLY_OVERRIDE_KEYS = [
 ];
 
 /** Modes that skip approval, as the server lists them; none is ever offered. */
-export const APPROVAL_SKIPPING_MODES = new Set([
-  "bypassPermissions",
-  "dontAsk",
-  "full-access",
-  "bypass",
-  "yolo",
-  "skip",
-  "dangerous",
-]);
+export const APPROVAL_SKIPPING_MODES = APPROVAL_SKIPPING_PERMISSION_MODES;
 
 /**
  * The modes offered for each native harness, from most to least careful. Auto, or
@@ -95,6 +88,16 @@ function withOverride(overrides: SessionOverrides, key: string, value: unknown):
   return Object.fromEntries(kept);
 }
 
+/** Normalize free-text settings at submission, including keyboard submission without blur. */
+export function normalizedOverrides(overrides: SessionOverrides): SessionOverrides {
+  let normalized = overrides;
+  for (const key of ["model", "effort"]) {
+    if (typeof overrides[key] === "string")
+      normalized = withOverride(normalized, key, overrides[key].trim());
+  }
+  return normalized;
+}
+
 /** Whether two overlays hold the same settings, whatever their key order. */
 export function sameOverrides(first: SessionOverrides, second: SessionOverrides): boolean {
   const canonical = (overrides: SessionOverrides) =>
@@ -115,6 +118,7 @@ export function IdentitySessionSettings({
   onChange,
   agentId,
   onAgentChange,
+  agentSelectionSupported,
   owner,
   canEdit,
 }: {
@@ -123,6 +127,7 @@ export function IdentitySessionSettings({
   onChange: (next: SessionOverrides) => void;
   agentId: string | null;
   onAgentChange: (next: string | null) => void;
+  agentSelectionSupported: boolean;
   owner: boolean;
   canEdit: boolean;
 }) {
@@ -137,13 +142,13 @@ export function IdentitySessionSettings({
           label="Model"
           value={text("model")}
           readOnly={!canEdit}
-          onChange={(value) => set("model", value.trim())}
+          onChange={(value) => set("model", value)}
         />
         <TextSetting
           label="Effort"
           value={text("effort")}
           readOnly={!canEdit}
-          onChange={(value) => set("effort", value.trim())}
+          onChange={(value) => set("effort", value)}
         />
         <SwitchSetting
           label="Cost control"
@@ -158,12 +163,22 @@ export function IdentitySessionSettings({
           onChange={(value) => set("subagent_routing", value)}
         />
       </div>
+      {typeof overrides.permission_mode === "string" &&
+        APPROVAL_SKIPPING_MODES.has(overrides.permission_mode) && (
+          <p role="alert" className="text-destructive">
+            {owner
+              ? "Choose a supported permission mode before saving session settings."
+              : "Ask the project owner to choose a supported permission mode before saving session settings."}{" "}
+            Instructions can still be saved separately.
+          </p>
+        )}
       {owner && (
         <OwnerSettings
           projectId={projectId}
           overrides={overrides}
           agentId={agentId}
           onAgentChange={onAgentChange}
+          agentSelectionSupported={agentSelectionSupported}
           onChange={onChange}
           canEdit={canEdit}
         />
@@ -193,6 +208,9 @@ function TextSetting({
         readOnly={readOnly}
         placeholder="Project default"
         onChange={(event) => onChange(event.target.value)}
+        onBlur={() => {
+          if (!readOnly && value !== value.trim()) onChange(value.trim());
+        }}
       />
     </label>
   );
@@ -267,6 +285,7 @@ function OwnerSettings({
   onChange,
   agentId: ownAgentId,
   onAgentChange,
+  agentSelectionSupported,
   canEdit,
 }: {
   projectId: string;
@@ -274,6 +293,7 @@ function OwnerSettings({
   onChange: (next: SessionOverrides) => void;
   agentId: string | null;
   onAgentChange: (next: string | null) => void;
+  agentSelectionSupported: boolean;
   canEdit: boolean;
 }) {
   const project = useProjectConfig(projectId);
@@ -313,10 +333,10 @@ function OwnerSettings({
     agentOptions.push({ value: ownAgent, label: ownAgent });
   }
   const others = OWNER_ONLY_OVERRIDE_KEYS.filter(
-    (key) => key !== "agent_id" && key !== "permission_mode" && key in overrides,
+    (key) => (key !== "permission_mode" || APPROVAL_SKIPPING_MODES.has(mode)) && key in overrides,
   );
   function chooseAgent(next: string) {
-    if (!resolved) return;
+    if (!resolved || !agentSelectionSupported) return;
     let changed = overrides;
     onAgentChange(next || null);
     // A mode belongs to its agent's harness, so one the new agent doesn't offer goes.
@@ -333,13 +353,13 @@ function OwnerSettings({
   return (
     <div className="flex flex-col gap-3 border-t border-border/60 pt-3">
       <p className="text-muted-foreground">
-        Only you see these: they choose what runs as you, and where.
+        Only you can change these settings: they choose what runs as you, and where.
       </p>
       <div className="grid gap-3 sm:grid-cols-2">
         <SettingSelect
           label="Agent"
           value={ownAgent}
-          disabled={!canEdit || !resolved}
+          disabled={!canEdit || !resolved || !agentSelectionSupported}
           onChange={chooseAgent}
           options={agentOptions}
         />
@@ -351,6 +371,9 @@ function OwnerSettings({
           options={modeOptions}
         />
       </div>
+      {!agentSelectionSupported && (
+        <p className="text-muted-foreground">Agent selection is unavailable on this server.</p>
+      )}
       {!resolved && (
         <p role="status" className="text-muted-foreground">
           {settingsFailed

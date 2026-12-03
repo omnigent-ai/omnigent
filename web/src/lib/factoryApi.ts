@@ -246,7 +246,7 @@ export interface ProjectIdentity {
   is_lead: boolean;
   /** What this identity does in this project. */
   instructions: string;
-  agent_id: string | null;
+  agent_id?: string | null;
   /** A sparse overlay on the project's session defaults. */
   session_overrides: Record<string, unknown>;
   /** The session bound to the identity; it may have ended since. */
@@ -256,13 +256,13 @@ export interface ProjectIdentity {
   /** Whether it receives the project's routed events. */
   router: boolean;
   /** Whether it's the Reviewer the owner chose. */
-  reviewer: boolean;
+  reviewer?: boolean;
   retired: { retired_at: number; reason: string } | null;
 }
 
 export interface IdentityPage extends Page<ProjectIdentity> {
   router_identity_id: string | null;
-  reviewer_identity_id: string | null;
+  reviewer_identity_id?: string | null;
 }
 
 /** A change to an identity; `session_overrides` replaces the whole overlay. */
@@ -304,20 +304,22 @@ export async function listIdentities(projectId: string): Promise<IdentityPage> {
   const page = await request<IdentityPage>(
     projectPath(projectId, `/identities${query({ limit: IDENTITY_PAGE })}`),
   );
-  // The server resolves legacy nested agents into agent_id; don't resend them as an edit.
+  return { ...page, data: page.data.map(normalizeIdentity) };
+}
+
+function normalizeIdentity(identity: ProjectIdentity): ProjectIdentity {
+  if (identity.agent_id !== null && typeof identity.agent_id !== "string") return identity;
+  // New servers resolve the legacy alias; older servers still require it in the overlay.
   return {
-    ...page,
-    data: page.data.map((identity) => ({
-      ...identity,
-      session_overrides: Object.fromEntries(
-        Object.entries(identity.session_overrides).filter(([key]) => key !== "agent_id"),
-      ),
-    })),
+    ...identity,
+    session_overrides: Object.fromEntries(
+      Object.entries(identity.session_overrides).filter(([key]) => key !== "agent_id"),
+    ),
   };
 }
 
 /** Add an identity (Manager or owner). */
-export function createIdentity(
+export async function createIdentity(
   projectId: string,
   identity: {
     name: string;
@@ -326,16 +328,20 @@ export function createIdentity(
     session_overrides?: Record<string, unknown>;
   },
 ): Promise<ProjectIdentity> {
-  return send(projectPath(projectId, "/identities"), "POST", identity);
+  return normalizeIdentity(
+    await send<ProjectIdentity>(projectPath(projectId, "/identities"), "POST", identity),
+  );
 }
 
 /** Managers edit roles; only the owner changes agent and credential-bearing settings. */
-export function updateIdentity(
+export async function updateIdentity(
   projectId: string,
   identityId: string,
   edit: IdentityEdit,
 ): Promise<ProjectIdentity> {
-  return send(identityPath(projectId, identityId), "PATCH", edit);
+  return normalizeIdentity(
+    await send<ProjectIdentity>(identityPath(projectId, identityId), "PATCH", edit),
+  );
 }
 
 /** Retire a non-Lead role (Manager in person). */

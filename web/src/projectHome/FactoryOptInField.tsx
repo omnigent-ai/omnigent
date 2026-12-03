@@ -4,11 +4,12 @@ import { Switch } from "@/components/ui/switch";
 import { useProjects } from "@/hooks/useConversations";
 import { getFactorySettings, setFactoryEnabled, writeErrorMessage } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
-import { useFactoryFeature } from "./useFactoryProject";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 
-/** Mount the Factory request only for the owner while the feature is available. */
+/** Mount the Factory request only for the owner while their personal rollout is enabled. */
 export function FactoryOptInField({ projectId }: { projectId: string }) {
-  const featureOn = useFactoryFeature();
+  const featureOn = isFeatureEnabled(useServerInfo(), "factory");
   const projects = useProjects({ enabled: featureOn });
   const own = projects.data?.some((project) => project.id === projectId) === true;
   return featureOn && own ? <OwnerFactorySwitch projectId={projectId} /> : null;
@@ -54,7 +55,7 @@ function OwnerFactorySwitch({ projectId }: { projectId: string }) {
       )}
       {(settings.isError || toggle.isError) && (
         <p role="alert" className="text-destructive">
-          {writeErrorMessage(settings.error ?? toggle.error)}
+          {writeErrorMessage(toggle.error ?? settings.error)}
         </p>
       )}
     </div>

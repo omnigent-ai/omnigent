@@ -253,25 +253,25 @@ function FactoryTicketBoard({
   const counts = new Map((summary.data?.stages ?? []).map((stage) => [stage.id, stage]));
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      {(teamButton || searchTerm !== "") && (
-        <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
+      <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
+        {searchTerm !== "" && (
           <p className="text-sm text-muted-foreground" aria-live="polite">
             {searchStatus}
           </p>
-          {search.isError && (
-            <Button
-              variant="outline"
-              size="xs"
-              onClick={() =>
-                void (search.isFetchNextPageError ? search.fetchNextPage() : search.refetch())
-              }
-            >
-              Try again
-            </Button>
-          )}
-          {teamButton}
-        </div>
-      )}
+        )}
+        {searchTerm !== "" && search.isError && (
+          <Button
+            variant="outline"
+            size="xs"
+            onClick={() =>
+              void (search.isFetchNextPageError ? search.fetchNextPage() : search.refetch())
+            }
+          >
+            Try again
+          </Button>
+        )}
+        {teamButton}
+      </div>
       <div
         role="region"
         aria-label={`${projectName} ticket board`}

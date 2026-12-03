@@ -40,8 +40,10 @@ import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { Link, useNavigate } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import {
+  APPROVAL_SKIPPING_MODES,
   IdentitySessionSettings,
   sameOverrides,
+  normalizedOverrides,
   type SessionOverrides,
 } from "./FactoryIdentitySettings";
 
@@ -68,7 +70,7 @@ export interface TeamAccess {
 }
 
 export function teamAccess(owner: boolean, level: number): TeamAccess {
-  return { owner, canManage: owner || level === LEVEL_MANAGE };
+  return { owner, canManage: owner || level >= LEVEL_MANAGE };
 }
 
 /** Opens the project's Team. */
@@ -123,15 +125,18 @@ export function FactoryTeamDialog({
   const [selected, setSelected] = useState<string>(LEAD_IDENTITY_ID);
   const all = identities.data?.data ?? [];
   const lead = all.find((identity) => identity.is_lead);
+  const agentSelectionSupported =
+    all.length > 0 &&
+    all.every((identity) => identity.agent_id === null || typeof identity.agent_id === "string");
+  const reviewerSupported =
+    identities.data?.reviewer_identity_id === null ||
+    typeof identities.data?.reviewer_identity_id === "string";
   const roles = all.filter((identity) => !identity.is_lead);
   const current = all.find((identity) => identity.id === selected);
   // A missing selection falls back to the mandate.
-  const pane =
-    selected === NEW_ROLE && access.canManage
-      ? NEW_ROLE
-      : current !== undefined
-        ? current.id
-        : MANDATE;
+  let pane = MANDATE;
+  if (selected === NEW_ROLE && access.canManage) pane = NEW_ROLE;
+  else if (current !== undefined) pane = current.id;
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
       <DialogContent
@@ -153,16 +158,18 @@ export function FactoryTeamDialog({
             </Button>
           </div>
         )}
-        {identities.isPending ? (
+        {identities.isPending && (
           <Spinner className="size-5 text-muted-foreground" aria-label="Loading team" />
-        ) : identities.isError && identities.data === undefined ? (
+        )}
+        {identities.isError && identities.data === undefined && (
           <div role="alert" className="flex flex-col items-start gap-2 text-sm">
             <span className="text-muted-foreground">Couldn’t load this project’s team.</span>
             <Button variant="outline" size="sm" onClick={() => void identities.refetch()}>
               Try again
             </Button>
           </div>
-        ) : (
+        )}
+        {identities.data !== undefined && (
           <div className="flex flex-col gap-4 sm:flex-row">
             <nav aria-label="Team" className="flex shrink-0 flex-col gap-1 sm:w-48">
               <TeamNavItem active={pane === MANDATE} onClick={() => setSelected(MANDATE)}>
@@ -192,12 +199,24 @@ export function FactoryTeamDialog({
               )}
             </nav>
             <div className="flex min-w-0 flex-1 flex-col gap-3">
-              <RoutingChoices projectId={projectId} identities={all} access={access} />
-              {pane === MANDATE ? (
+              <RoutingChoices
+                projectId={projectId}
+                identities={all}
+                access={access}
+                reviewerSupported={reviewerSupported}
+              />
+              {pane === MANDATE && (
                 <MandateEditor projectId={projectId} settings={settings} access={access} />
-              ) : pane === NEW_ROLE ? (
-                <NewRoleForm projectId={projectId} owner={access.owner} onCreated={setSelected} />
-              ) : current ? (
+              )}
+              {pane === NEW_ROLE && (
+                <NewRoleForm
+                  projectId={projectId}
+                  owner={access.owner}
+                  agentSelectionSupported={agentSelectionSupported}
+                  onCreated={setSelected}
+                />
+              )}
+              {pane !== MANDATE && pane !== NEW_ROLE && current && (
                 <IdentityPane
                   key={current.id}
                   projectId={projectId}
@@ -205,7 +224,7 @@ export function FactoryTeamDialog({
                   access={access}
                   onDeleted={() => setSelected(MANDATE)}
                 />
-              ) : null}
+              )}
             </div>
           </div>
         )}
@@ -270,6 +289,11 @@ function MandateEditor({
 }) {
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState(settings.mandate);
+  const [baseline, setBaseline] = useState(settings.mandate);
+  if (settings.mandate !== baseline) {
+    if (draft === baseline) setDraft(settings.mandate);
+    setBaseline(settings.mandate);
+  }
   const [saved, setSaved] = useState(false);
   const save = useMutation({
     mutationFn: () => updateMandate(projectId, draft),
@@ -281,7 +305,7 @@ function MandateEditor({
   });
   function submit(event: FormEvent) {
     event.preventDefault();
-    save.mutate();
+    if (!save.isPending) save.mutate();
   }
   return (
     <form onSubmit={submit} className="flex flex-col gap-3">
@@ -295,7 +319,7 @@ function MandateEditor({
           value={draft}
           rows={8}
           maxLength={MANDATE_MAX_CHARS}
-          readOnly={!access.canManage}
+          readOnly={!access.canManage || save.isPending}
           placeholder={access.canManage ? "e.g. Keep the payments service fast and safe." : ""}
           onChange={(event) => {
             setDraft(event.target.value);
@@ -328,10 +352,12 @@ function MandateEditor({
 function NewRoleForm({
   projectId,
   owner,
+  agentSelectionSupported,
   onCreated,
 }: {
   projectId: string;
   owner: boolean;
+  agentSelectionSupported: boolean;
   onCreated: (identityId: string) => void;
 }) {
   const refresh = useRefreshTeam(projectId);
@@ -339,13 +365,16 @@ function NewRoleForm({
   const [instructions, setInstructions] = useState("");
   const [overrides, setOverrides] = useState<SessionOverrides>({});
   const [agentId, setAgentId] = useState<string | null>(null);
+  const submittedOverrides = normalizedOverrides(overrides);
   const create = useMutation({
     mutationFn: () =>
       createIdentity(projectId, {
         name: name.trim(),
         instructions,
-        ...(owner && agentId !== null && { agent_id: agentId }),
-        ...(Object.keys(overrides).length > 0 && { session_overrides: overrides }),
+        ...(owner && agentSelectionSupported && agentId !== null && { agent_id: agentId }),
+        ...(Object.keys(submittedOverrides).length > 0 && {
+          session_overrides: submittedOverrides,
+        }),
       }),
     onSuccess: async (identity) => {
       await refresh();
@@ -354,21 +383,26 @@ function NewRoleForm({
   });
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (name.trim()) create.mutate();
+    if (!create.isPending && name.trim()) create.mutate();
   }
   return (
     <form onSubmit={submit} className="flex flex-col gap-3">
       <h3 className="text-base font-medium">New role</h3>
-      <NameField value={name} onChange={setName} readOnly={false} />
-      <InstructionsField value={instructions} onChange={setInstructions} readOnly={false} />
+      <NameField value={name} onChange={setName} readOnly={create.isPending} />
+      <InstructionsField
+        value={instructions}
+        onChange={setInstructions}
+        readOnly={create.isPending}
+      />
       <IdentitySessionSettings
         projectId={projectId}
         overrides={overrides}
         agentId={agentId}
         onAgentChange={setAgentId}
+        agentSelectionSupported={agentSelectionSupported}
         onChange={setOverrides}
         owner={owner}
-        canEdit
+        canEdit={!create.isPending}
       />
       <InlineError error={create.error} />
       <div>
@@ -432,6 +466,35 @@ function InstructionsField({
   );
 }
 
+function identityAgentId(identity: ProjectIdentity): string | null {
+  return (
+    identity.agent_id ??
+    (typeof identity.session_overrides.agent_id === "string"
+      ? identity.session_overrides.agent_id
+      : null)
+  );
+}
+
+/** Apply only locally changed keys to a refreshed overlay, including explicit removals. */
+function refreshedOverrides(
+  draft: SessionOverrides,
+  baseline: SessionOverrides,
+  latest: SessionOverrides,
+): SessionOverrides {
+  const comparableDraft = normalizedOverrides(draft);
+  const comparableBaseline = normalizedOverrides(baseline);
+  const keys = new Set([...Object.keys(latest), ...Object.keys(draft), ...Object.keys(baseline)]);
+  return Object.fromEntries(
+    [...keys].flatMap((key) => {
+      const source =
+        JSON.stringify(comparableDraft[key]) === JSON.stringify(comparableBaseline[key])
+          ? latest
+          : draft;
+      return key in source ? [[key, source[key]]] : [];
+    }),
+  );
+}
+
 function IdentityPane({
   projectId,
   identity,
@@ -449,14 +512,33 @@ function IdentityPane({
   const [name, setName] = useState(identity.name);
   const [instructions, setInstructions] = useState(identity.instructions);
   const [overrides, setOverrides] = useState<SessionOverrides>(identity.session_overrides);
-  const [agentId, setAgentId] = useState(identity.agent_id);
+  const [agentId, setAgentId] = useState(identityAgentId(identity));
+  const [baseline, setBaseline] = useState(identity);
+  if (identity !== baseline) {
+    if (name.trim() === baseline.name) setName(identity.name);
+    if (instructions === baseline.instructions) setInstructions(identity.instructions);
+    if (agentId === identityAgentId(baseline)) setAgentId(identityAgentId(identity));
+    setOverrides(
+      refreshedOverrides(overrides, baseline.session_overrides, identity.session_overrides),
+    );
+    setBaseline(identity);
+  }
+  const agentSelectionSupported =
+    identity.agent_id === null || typeof identity.agent_id === "string";
   const [saved, setSaved] = useState<string | null>(null);
   const edit: IdentityEdit = {};
-  if (access.owner && agentId !== identity.agent_id) edit.agent_id = agentId;
+  if (access.owner && agentSelectionSupported && agentId !== identity.agent_id)
+    edit.agent_id = agentId;
   if (!identity.is_lead && name.trim() !== identity.name) edit.name = name.trim();
   if (instructions !== identity.instructions) edit.instructions = instructions;
   // The overlay replaces the stored one, so it goes only when it changed.
-  if (!sameOverrides(overrides, identity.session_overrides)) edit.session_overrides = overrides;
+  const submittedOverrides = normalizedOverrides(overrides);
+  if (!sameOverrides(submittedOverrides, normalizedOverrides(identity.session_overrides)))
+    edit.session_overrides = submittedOverrides;
+  const blockedSettings =
+    edit.session_overrides !== undefined &&
+    typeof overrides.permission_mode === "string" &&
+    APPROVAL_SKIPPING_MODES.has(overrides.permission_mode);
   const save = useMutation({
     mutationFn: (change: IdentityEdit) => updateIdentity(projectId, identity.id, change),
     onSuccess: async (next, change) => {
@@ -468,7 +550,8 @@ function IdentityPane({
       setName(next.name);
       setInstructions(next.instructions);
       setOverrides(next.session_overrides);
-      setAgentId(next.agent_id);
+      setAgentId(identityAgentId(next));
+      setBaseline(next);
       const textChanged = change.name !== undefined || change.instructions !== undefined;
       setSaved(textChanged ? SNAPSHOT_NOTE : SETTINGS_NOTE);
       await refresh();
@@ -476,7 +559,8 @@ function IdentityPane({
   });
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (Object.keys(edit).length > 0 && name.trim()) save.mutate(edit);
+    if (!save.isPending && !blockedSettings && Object.keys(edit).length > 0 && name.trim())
+      save.mutate(edit);
   }
   return (
     <>
@@ -504,7 +588,7 @@ function IdentityPane({
               setName(value);
               setSaved(null);
             }}
-            readOnly={!canEdit}
+            readOnly={!canEdit || save.isPending}
           />
         )}
         <InstructionsField
@@ -513,12 +597,13 @@ function IdentityPane({
             setInstructions(value);
             setSaved(null);
           }}
-          readOnly={!canEdit}
+          readOnly={!canEdit || save.isPending}
         />
         <IdentitySessionSettings
           projectId={projectId}
           overrides={overrides}
           agentId={agentId}
+          agentSelectionSupported={agentSelectionSupported}
           onAgentChange={(next) => {
             setAgentId(next);
             setSaved(null);
@@ -528,7 +613,7 @@ function IdentityPane({
             setSaved(null);
           }}
           owner={access.owner}
-          canEdit={canEdit}
+          canEdit={canEdit && !save.isPending}
         />
         {identity.created_by_session_id && (
           <p className="text-sm text-muted-foreground">
@@ -541,7 +626,7 @@ function IdentityPane({
               type="submit"
               size="sm"
               loading={save.isPending}
-              disabled={Object.keys(edit).length === 0 || !name.trim()}
+              disabled={blockedSettings || Object.keys(edit).length === 0 || !name.trim()}
             >
               Save
             </Button>
@@ -673,16 +758,14 @@ function ManagerIdentityActions({
             Restore
           </Button>
         ) : (
-          !identity.is_lead && (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onClick={() => setConfirming("retire")}
-            >
-              Retire…
-            </Button>
-          )
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => setConfirming("retire")}
+          >
+            Retire…
+          </Button>
         )}
         <Button
           size="sm"
@@ -746,10 +829,12 @@ function RoutingChoices({
   projectId,
   identities,
   access,
+  reviewerSupported,
 }: {
   projectId: string;
   identities: ProjectIdentity[];
   access: TeamAccess;
+  reviewerSupported: boolean;
 }) {
   const refresh = useRefreshTeam(projectId);
   const router = useMutation({
@@ -780,23 +865,25 @@ function RoutingChoices({
           ))}
         </select>
       </label>
-      <label className="flex flex-col gap-1">
-        Reviews changes
-        <select
-          aria-label="Reviews changes"
-          className="rounded-md border bg-background p-2"
-          value={identities.find((identity) => identity.reviewer)?.id ?? ""}
-          disabled={!access.owner || reviewer.isPending}
-          onChange={(event) => reviewer.mutate(event.target.value)}
-        >
-          <option value="">Project owner</option>
-          {available.map((identity) => (
-            <option key={identity.id} value={identity.id}>
-              {identity.name}
-            </option>
-          ))}
-        </select>
-      </label>
+      {reviewerSupported && (
+        <label className="flex flex-col gap-1">
+          Reviews changes
+          <select
+            aria-label="Reviews changes"
+            className="rounded-md border bg-background p-2"
+            value={identities.find((identity) => identity.reviewer)?.id ?? ""}
+            disabled={!access.owner || reviewer.isPending}
+            onChange={(event) => reviewer.mutate(event.target.value)}
+          >
+            <option value="">Project owner</option>
+            {available.map((identity) => (
+              <option key={identity.id} value={identity.id}>
+                {identity.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       <InlineError error={router.error ?? reviewer.error} />
     </section>
   );
