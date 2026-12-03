@@ -1,11 +1,11 @@
 """Tests for scheduled-task schemas and the dispatch-field migration.
 
-Verifies the migration creates both tables with the expected shape, that
-neither carries a database-level foreign key (schema Rule R032 — the
-``agent_id`` / ``conversation_id`` / ``scheduled_task_id`` relationships are
-application-owned), that ``scheduled_tasks.rrule`` is NOT NULL and the
-``scheduled_task_runs.status`` CHECK is enforced, and that a downgrade drops both
-tables cleanly. Dispatch coverage includes occurrence deduplication,
+Verifies the migrations create the task tables and the ``scheduled_task_shares``
+table with the expected shape, that none carries a database-level foreign key
+(schema Rule R032 — the ``agent_id`` / ``conversation_id`` / ``scheduled_task_id``
+relationships are application-owned), that ``scheduled_tasks.rrule`` is NOT NULL
+and the ``scheduled_task_runs.status`` CHECK is enforced, and that a downgrade
+drops the task tables cleanly. Dispatch coverage includes occurrence deduplication,
 legacy writers, history preservation, and guarded rollback.
 """
 
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
+from importlib import import_module
 from io import StringIO
 from pathlib import Path
 from uuid import uuid4
@@ -20,10 +21,18 @@ from uuid import uuid4
 import pytest
 import sqlalchemy as sa
 from alembic import command
+from packaging.version import Version
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
-from omnigent.db.db_models import SqlScheduledTask, SqlScheduledTaskRun
+from omnigent.db.cockroachdb import _crdb_server_version, _prepare_crdb_schema_transaction
+from omnigent.db.db_models import (
+    ConversationBase,
+    OmnigentBase,
+    SqlScheduledTask,
+    SqlScheduledTaskRun,
+    SqlScheduledTaskShare,
+)
 from omnigent.db.utils import (
     _build_alembic_config,
     clear_engine_cache,
@@ -38,6 +47,20 @@ _SESSION_MODE_PREVIOUS = "b2e4f6a8c013"
 _SESSION_MODE_REVISION = "d0a1f879a01d"
 _MCP_SERVICES_PREVIOUS = "1ad1db53f99d"
 _MCP_SERVICES_REVISION = "f2c6a9d1b3e8"
+_COMMENT_ANCHOR_REVISION = "f9b3e6c2a401"
+_MCP_SERVICES_MERGE_REVISION = "a7d4c2e9f610"
+_KIND_PREVIOUS = "b4e2d7a91c35"
+_KIND_REVISION = "27d16059fab9"
+_SHARES_PREVIOUS = "a7d4c2e9f610"
+_SHARES_REVISION = "a8be64286ffc"
+_SMART_ROUTING_PREVIOUS = "d3bda6dbade3"
+_SMART_ROUTING_REVISION = "5ab01aaca219"
+_TIMER_KIND_REVISION = "bf30d7cbda61"
+_RUN_SETTINGS_PREVIOUS = "3fd40a1aedd8"
+_RUN_SETTINGS_REVISION = "130b0e8d0e13"
+_TIMER_KIND_MIGRATION = "omnigent.db.migrations.versions.bf30d7cbda61_allow_scheduled_task_timers"
+_WORKFLOW_ID_REVISION = "47d3e8fc3e25"
+_NOTIFICATIONS_REVISION = "8e1a06fad781"
 _SCHEMA_PATHS = [
     "migration",
     "metadata",
@@ -62,6 +85,7 @@ def db_engine(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Engine
         engine = sa.create_engine(uri)
         SqlScheduledTask.__table__.create(engine)
         SqlScheduledTaskRun.__table__.create(engine)
+        SqlScheduledTaskShare.__table__.create(engine)
     else:
         engine = get_or_create_engine(uri)
     try:
@@ -90,7 +114,13 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     assert columns["session_mode"]["nullable"] is False
     assert columns["session_id"]["nullable"] is True
     assert columns["source_session_id"]["nullable"] is True
+    assert columns["workflow_id"]["nullable"] is True
     assert columns["mcp_services"]["nullable"] is True
+    assert columns["kind"]["nullable"] is False
+    assert columns["smart_routing"]["nullable"] is True
+    assert columns["notifications"]["nullable"] is False
+    for name in ("max_retries", "overlap_mode"):
+        assert columns[name]["nullable"] is False
     cols = set(columns)
     assert cols == {
         "workspace_id",
@@ -122,6 +152,12 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
         "session_mode",
         "session_id",
         "source_session_id",
+        "workflow_id",
+        "kind",
+        "smart_routing",
+        "notifications",
+        "max_retries",
+        "overlap_mode",
     }
 
 
@@ -134,6 +170,8 @@ def test_scheduled_task_runs_columns(db_engine: Engine) -> None:
         timestamp_type = sa.Integer if db_engine.dialect.name == "cockroachdb" else sa.BigInteger
         assert isinstance(columns[name]["type"], timestamp_type)
         assert columns[name]["nullable"] is (name != "scheduled_at")
+    for name in ("trigger_kind", "prompt_dispatch"):
+        assert columns[name]["nullable"] is True
     cols = set(columns)
     assert cols == {
         "workspace_id",
@@ -149,6 +187,8 @@ def test_scheduled_task_runs_columns(db_engine: Engine) -> None:
         "trigger_key",
         "host_id",
         "lease_expires_at",
+        "trigger_kind",
+        "prompt_dispatch",
     }
 
 
@@ -166,7 +206,7 @@ def test_workspace_id_leads_primary_keys(db_engine: Engine) -> None:
 
 
 def test_no_foreign_keys(db_engine: Engine) -> None:
-    """Neither table carries a DB-level FK (schema Rule R032).
+    """None of the scheduled-task tables carries a DB-level FK (schema Rule R032).
 
     ``agent_id`` / ``last_run_conversation_id`` / ``scheduled_task_id`` /
     ``conversation_id`` are plain columns; referential cleanup is
@@ -176,11 +216,94 @@ def test_no_foreign_keys(db_engine: Engine) -> None:
     insp = sa.inspect(db_engine)
     assert insp.get_foreign_keys("scheduled_tasks") == []
     assert insp.get_foreign_keys("scheduled_task_runs") == []
+    assert insp.get_foreign_keys("scheduled_task_shares") == []
+
+
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_scheduled_task_shares_columns(db_engine: Engine) -> None:
+    """``scheduled_task_shares`` has the expected columns, all NOT NULL with no DB default."""
+    columns = {c["name"]: c for c in sa.inspect(db_engine).get_columns("scheduled_task_shares")}
+    assert set(columns) == {"workspace_id", "scheduled_task_id", "user_id", "level"}
+    assert all(column["nullable"] is False for column in columns.values())
+    assert all(column["default"] is None for column in columns.values())
+    assert columns["user_id"]["type"].length == 128
+    if db_engine.dialect.name == "cockroachdb":
+        # CockroachDB reflects INT2 as INTEGER and drops the width, so read the stored type.
+        with db_engine.connect() as conn:
+            stored_type = conn.execute(
+                sa.text(
+                    "SELECT data_type FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() "
+                    "AND table_name = 'scheduled_task_shares' AND column_name = 'level'"
+                )
+            ).scalar_one()
+        assert stored_type == "smallint"
+    else:
+        assert str(columns["level"]["type"]).upper().startswith(("SMALLINT", "INT2"))
+
+
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_scheduled_task_shares_primary_key(db_engine: Engine) -> None:
+    """The PK is (workspace_id, scheduled_task_id, user_id): one row per grantee per task."""
+    pk = sa.inspect(db_engine).get_pk_constraint("scheduled_task_shares")
+    assert pk["constrained_columns"] == ["workspace_id", "scheduled_task_id", "user_id"]
+
+
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_scheduled_task_shares_rejects_duplicate_grantee(db_engine: Engine) -> None:
+    """A second share for the same (workspace, task, user) is rejected; another user is ok."""
+    shares = sa.Table("scheduled_task_shares", sa.MetaData(), autoload_with=db_engine)
+
+    def share(user_id: str, level: int) -> sa.Insert:
+        return shares.insert().values(
+            workspace_id=1, scheduled_task_id=b"a" * 16, user_id=user_id, level=level
+        )
+
+    with db_engine.begin() as conn:
+        conn.execute(share("alice@example.com", 1))
+    with pytest.raises(IntegrityError), db_engine.begin() as conn:
+        conn.execute(share("alice@example.com", 2))
+    with db_engine.begin() as conn:
+        conn.execute(share("bob@example.com", 2))
+
+
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_scheduled_task_shares_bounds_grantee_bytes(db_engine: Engine) -> None:
+    """Enforces each dialect's grantee size bound.
+
+    SQLite and D1 ignore VARCHAR(128) and cap stored bytes at 512 instead, so
+    128 characters of four-byte text (exactly 512 bytes) must still be accepted.
+    """
+    shares = sa.Table("scheduled_task_shares", sa.MetaData(), autoload_with=db_engine)
+
+    def share(user_id: str) -> sa.Insert:
+        return shares.insert().values(
+            workspace_id=1, scheduled_task_id=b"a" * 16, user_id=user_id, level=1
+        )
+
+    with pytest.raises(DBAPIError), db_engine.begin() as conn:
+        conn.execute(share("a" * 513))
+    # 129 characters and 513 bytes: over the width everywhere, and over the byte cap on SQLite.
+    with pytest.raises(DBAPIError), db_engine.begin() as conn:
+        conn.execute(share("😀" * 128 + "a"))
+    with db_engine.begin() as conn:
+        conn.execute(share("😀" * 128))
+
+
+@pytest.mark.parametrize("column", ["workspace_id", "level"])
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_scheduled_task_shares_rejects_non_integer_codes(db_engine: Engine, column: str) -> None:
+    """A non-integer value in an integer column is rejected, even where SQLite would store it."""
+    shares = sa.Table("scheduled_task_shares", sa.MetaData(), autoload_with=db_engine)
+    row = {"workspace_id": 1, "scheduled_task_id": b"a" * 16, "user_id": "alice", "level": 1}
+    row[column] = "not-a-number"
+    with pytest.raises(DBAPIError), db_engine.begin() as conn:
+        conn.execute(shares.insert().values(**row))
 
 
 @pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
 def test_expected_indexes(db_engine: Engine) -> None:
-    """Both tables expose the indexes that back the read paths."""
+    """The scheduled-task tables expose the indexes that back the read paths."""
     insp = sa.inspect(db_engine)
     scheduled_tasks_idx = {i["name"] for i in insp.get_indexes("scheduled_tasks")}
     assert "ix_scheduled_tasks_user_scope" in scheduled_tasks_idx
@@ -188,6 +311,13 @@ def test_expected_indexes(db_engine: Engine) -> None:
         i["name"]: list(i["column_names"]) for i in insp.get_indexes("scheduled_tasks")
     }
     assert scheduled_tasks_idx_cols["ix_scheduled_tasks_user_scope"] == [
+        "workspace_id",
+        "user_id",
+        "created_at",
+        "id",
+    ]
+    assert scheduled_tasks_idx_cols["ix_scheduled_tasks_kind_scope"] == [
+        "kind",
         "workspace_id",
         "user_id",
         "created_at",
@@ -225,6 +355,14 @@ def test_expected_indexes(db_engine: Engine) -> None:
         "workspace_id",
         "id",
     ]
+    # Backs the per-user "shared with me" lookup; non-unique, so it keeps the PK's columns.
+    shares_idx = {i["name"]: i for i in insp.get_indexes("scheduled_task_shares")}
+    assert shares_idx["ix_scheduled_task_shares_user_id"]["column_names"] == [
+        "workspace_id",
+        "user_id",
+        "scheduled_task_id",
+    ]
+    assert not shares_idx["ix_scheduled_task_shares_user_id"]["unique"]
     assert runs_idx_cols["ix_scheduled_task_runs_conversation_id"] == [
         "workspace_id",
         "conversation_id",
@@ -233,6 +371,14 @@ def test_expected_indexes(db_engine: Engine) -> None:
         "workspace_id",
         "conversation_id",
         "status",
+        "id",
+    ]
+    assert runs_idx_cols["ix_scheduled_task_runs_task_status"] == [
+        "workspace_id",
+        "scheduled_task_id",
+        "status",
+        "trigger_kind",
+        "scheduled_at",
         "id",
     ]
     unique_keys = {
@@ -249,12 +395,12 @@ def test_expected_indexes(db_engine: Engine) -> None:
 @pytest.mark.parametrize("db_engine", ["migration", "metadata"], indirect=True)
 def test_state_default_on_omitted_insert(db_engine: Engine) -> None:
     """A raw insert omitting ``state`` / ``workspace_id`` / ``execution_target``
-    / ``session_mode`` picks up their defaults.
+    / ``session_mode`` / ``kind`` and the retry and overlap settings picks up
+    their defaults.
 
-    Only the integer server_defaults (``state`` / ``workspace_id`` /
-    ``execution_target`` / ``session_mode``) are exercised here — all are
-    omitted from the insert and must fall back to their defaults, on both the
-    migrated and the model-built schema.
+    Only the integer server_defaults are exercised here — all are omitted from
+    the insert and must fall back to their defaults, on both the migrated and
+    the model-built schema.
     """
     with db_engine.begin() as conn:
         conn.execute(
@@ -266,9 +412,15 @@ def test_state_default_on_omitted_insert(db_engine: Engine) -> None:
                 "'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', 'u', 'ag_1', 'UTC', 1)"
             )
         )
-        state, workspace_id, execution_target, session_mode, session_id = conn.execute(
+        state, workspace_id, execution_target, session_mode, session_id, kind = conn.execute(
             sa.text(
-                "SELECT state, workspace_id, execution_target, session_mode, session_id "
+                "SELECT state, workspace_id, execution_target, session_mode, session_id, kind "
+                "FROM scheduled_tasks WHERE id = X'00000000000000000000000000000de1'"
+            )
+        ).one()
+        run_settings = conn.execute(
+            sa.text(
+                "SELECT max_retries, overlap_mode "
                 "FROM scheduled_tasks WHERE id = X'00000000000000000000000000000de1'"
             )
         ).one()
@@ -277,6 +429,8 @@ def test_state_default_on_omitted_insert(db_engine: Engine) -> None:
     assert execution_target == 1  # 1 = 'connected_host'
     assert session_mode == 1  # 1 = 'new'
     assert session_id is None
+    assert kind == 1  # 1 = 'automation'
+    assert tuple(run_settings) == (0, 1)  # no retries, 1 = 'allow'
 
 
 def test_execution_target_check_rejects_bad_code(db_engine: Engine) -> None:
@@ -317,6 +471,106 @@ def test_session_mode_check_rejects_bad_code(db_engine: Engine) -> None:
                 created_at=1,
             )
         )
+
+
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_kind_check_rejects_bad_code(db_engine: Engine) -> None:
+    """Migrated and model-built ``kind`` CHECKs both accept a timer (3) and reject 4."""
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
+    values = {
+        "name": "kind",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    with db_engine.begin() as conn:
+        conn.execute(tasks.insert().values(id=b"t" * 16, kind=3, **values))
+    # MySQL reports CHECK violations as OperationalError (3819).
+    with pytest.raises((IntegrityError, sa.exc.OperationalError)), db_engine.begin() as conn:
+        conn.execute(tasks.insert().values(id=b"k" * 16, kind=4, **values))
+
+
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_smart_routing_check_rejects_bad_code(db_engine: Engine) -> None:
+    """Migrated and model-built ``smart_routing`` CHECKs both reject codes outside 1-2."""
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
+    # MySQL reports CHECK violations as OperationalError (3819).
+    with pytest.raises((IntegrityError, sa.exc.OperationalError)), db_engine.begin() as conn:
+        conn.execute(
+            tasks.insert().values(
+                id=b"r" * 16,
+                name="bad smart routing",
+                prompt=b"p",
+                rrule="FREQ=DAILY;BYHOUR=9",
+                agent_id=b"g" * 16,
+                timezone="UTC",
+                smart_routing=3,
+                created_at=1,
+            )
+        )
+
+
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_overlap_mode_check_rejects_bad_code(db_engine: Engine) -> None:
+    """Migrated and model-built ``overlap_mode`` CHECKs both reject codes outside 1-3."""
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
+    # MySQL reports CHECK violations as OperationalError (3819).
+    with pytest.raises((IntegrityError, sa.exc.OperationalError)), db_engine.begin() as conn:
+        conn.execute(
+            tasks.insert().values(
+                id=b"o" * 16,
+                name="bad overlap mode",
+                prompt=b"p",
+                rrule="FREQ=DAILY;BYHOUR=9",
+                agent_id=b"g" * 16,
+                timezone="UTC",
+                overlap_mode=4,
+                created_at=1,
+            )
+        )
+
+
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_max_retries_rejects_non_integers(db_engine: Engine) -> None:
+    """A non-integer ``max_retries`` is rejected, even where SQLite would store it."""
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
+    row = {
+        "id": b"n" * 16,
+        "name": "bad retry count",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+        "max_retries": "not-a-number",
+    }
+    with pytest.raises(DBAPIError), db_engine.begin() as conn:
+        conn.execute(tasks.insert().values(**row))
+
+
+@pytest.mark.parametrize(
+    ("column", "codes", "bad_code"),
+    [("trigger_kind", (1, 2, 3), 4), ("prompt_dispatch", (1, 2), 3)],
+)
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_run_code_columns_accept_only_their_codes(
+    db_engine: Engine, column: str, codes: tuple[int, ...], bad_code: int
+) -> None:
+    """A run stores no code, or one of the column's codes; any other value is rejected."""
+    runs = sa.Table("scheduled_task_runs", sa.MetaData(), autoload_with=db_engine)
+    row = {"scheduled_task_id": b"a" * 16, "status": 1, "scheduled_at": 1}
+    with db_engine.begin() as conn:
+        conn.execute(runs.insert().values(id=b"0" * 16, **row))
+        for code in codes:
+            conn.execute(runs.insert().values(id=bytes([code]) * 16, **row, **{column: code}))
+        stored = conn.execute(sa.select(runs.c[column]).order_by(runs.c.id)).scalars().all()
+        assert stored == [*codes, None]
+    for value in (bad_code, "not-a-number"):
+        # MySQL reports CHECK violations as OperationalError (3819).
+        with pytest.raises(DBAPIError), db_engine.begin() as conn:
+            conn.execute(runs.insert().values(id=b"b" * 16, **row, **{column: value}))
 
 
 @pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
@@ -508,8 +762,9 @@ def test_occurrence_uniqueness_is_scoped_to_workspace_and_task(
 
 
 @pytest.fixture
-def dispatch_migration_engine(tmp_path: Path) -> Iterator[Engine]:
+def dispatch_migration_engine(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Engine]:
     """Pin rollback tests without rewinding the shared, head-migrated worker DB."""
+    starting_revision = getattr(request, "param", _DISPATCH_REVISION)
     root_uri = os.environ.get("OMNIGENT_TEST_DB_URI")
     admin = sa.create_engine(root_uri, isolation_level="AUTOCOMMIT") if root_uri else None
     uri = f"sqlite:///{tmp_path / 'dispatch.db'}"
@@ -526,12 +781,20 @@ def dispatch_migration_engine(tmp_path: Path) -> Iterator[Engine]:
         engine = sa.create_engine(uri)
         config = _build_alembic_config(uri)
         if engine.dialect.name == "cockroachdb":
-            # CRDB bootstraps metadata at head; pin rollback tests to this revision.
+            if _crdb_server_version(engine) >= Version("24.1"):
+                # Create indexes with their new tables instead of separate schema-change jobs.
+                with engine.connect().execution_options(isolation_level="SERIALIZABLE") as conn:
+                    conn.execute(sa.text("SET autocommit_before_ddl = false"))
+                    conn.commit()
+                    with conn.begin():
+                        OmnigentBase.metadata.create_all(bind=conn)
+                        ConversationBase.metadata.create_all(bind=conn)
+                command.stamp(config, "head")
             engine.dispose()
             engine = get_or_create_engine(uri).execution_options(isolation_level="SERIALIZABLE")
-            command.downgrade(config, _DISPATCH_REVISION)
+            command.downgrade(config, starting_revision)
         else:
-            command.upgrade(config, _DISPATCH_REVISION)
+            command.upgrade(config, starting_revision)
         yield engine
     finally:
         if engine is not None:
@@ -809,6 +1072,27 @@ def test_downgrade_drops_both_tables(tmp_path: Path) -> None:
     clear_engine_cache()
 
 
+def test_scheduled_task_shares_downgrade_and_reupgrade(tmp_path: Path) -> None:
+    """Downgrading the shares migration drops its table; re-upgrading restores it."""
+    uri = f"sqlite:///{tmp_path / 'shares.db'}"
+    engine = get_or_create_engine(uri)
+    assert "scheduled_task_shares" in sa.inspect(engine).get_table_names()
+
+    config = _build_alembic_config(uri)
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, _SHARES_PREVIOUS)
+    assert "scheduled_task_shares" not in sa.inspect(engine).get_table_names()
+
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.upgrade(config, _SHARES_REVISION)
+    assert "scheduled_task_shares" in sa.inspect(engine).get_table_names()
+
+    engine.dispose()
+    clear_engine_cache()
+
+
 def test_completed_state_downgrade_requires_live_connection() -> None:
     config = _build_alembic_config("postgresql://")
     config.output_buffer = StringIO()
@@ -872,14 +1156,12 @@ def _conversation_indexes(engine: Engine) -> dict[str, list[str]]:
     }
 
 
+@pytest.mark.parametrize("dispatch_migration_engine", [_SESSION_MODE_PREVIOUS], indirect=True)
 def test_session_mode_migration_defaults_existing_tasks_and_round_trips(
     dispatch_migration_engine: Engine,
 ) -> None:
     engine = dispatch_migration_engine
     config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
-    with engine.begin() as conn:
-        config.attributes["connection"] = conn
-        command.upgrade(config, _SESSION_MODE_PREVIOUS)
     values = {
         "name": "nightly",
         "prompt": b"p",
@@ -933,14 +1215,12 @@ def test_session_mode_migration_defaults_existing_tasks_and_round_trips(
     }
 
 
+@pytest.mark.parametrize("dispatch_migration_engine", [_MCP_SERVICES_PREVIOUS], indirect=True)
 def test_mcp_services_migration_keeps_existing_tasks_and_round_trips(
     dispatch_migration_engine: Engine,
 ) -> None:
     engine = dispatch_migration_engine
     config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
-    # Later migrations open their own autocommit blocks on PostgreSQL, so this
-    # upgrade cannot run inside an outer transaction.
-    command.upgrade(config, _MCP_SERVICES_PREVIOUS)
     values = {
         "name": "nightly",
         "prompt": b"p",
@@ -976,3 +1256,297 @@ def test_mcp_services_migration_keeps_existing_tasks_and_round_trips(
         command.upgrade(config, _MCP_SERVICES_REVISION)
     with engine.begin() as conn:
         assert conn.execute(sa.select(tasks.c.mcp_services)).scalars().all() == [None, None]
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_KIND_PREVIOUS], indirect=True)
+def test_kind_migration_makes_existing_tasks_automations_and_round_trips(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
+    values = {
+        "name": "nightly",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(before.insert().values(id=b"a" * 16, **values))
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.upgrade(config, _KIND_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        # A task saved before the migration is an ordinary automation.
+        assert conn.execute(sa.select(tasks.c.kind)).scalar_one() == 1
+        conn.execute(tasks.insert().values(id=b"b" * 16, kind=2, **values))
+        kinds = dict(conn.execute(sa.select(tasks.c.id, tasks.c.kind)).tuples().all())
+    assert kinds == {b"a" * 16: 1, b"b" * 16: 2}
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, _KIND_PREVIOUS)
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert "kind" not in columns
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(before)).scalar_one() == 2
+        config.attributes["connection"] = conn
+        command.upgrade(config, _KIND_REVISION)
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.kind)).scalars().all() == [1, 1]
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_SMART_ROUTING_PREVIOUS], indirect=True)
+def test_smart_routing_migration_leaves_existing_tasks_unset_and_round_trips(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
+    values = {
+        "name": "nightly",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(before.insert().values(id=b"a" * 16, **values))
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.upgrade(config, _SMART_ROUTING_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        # A task saved before the migration has no choice yet.
+        assert conn.execute(sa.select(tasks.c.smart_routing)).scalar_one() is None
+        conn.execute(tasks.insert().values(id=b"b" * 16, smart_routing=1, **values))
+        conn.execute(tasks.insert().values(id=b"c" * 16, smart_routing=2, **values))
+        choices = dict(conn.execute(sa.select(tasks.c.id, tasks.c.smart_routing)).tuples().all())
+    assert choices == {b"a" * 16: None, b"b" * 16: 1, b"c" * 16: 2}
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, _SMART_ROUTING_PREVIOUS)
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert "smart_routing" not in columns
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(before)).scalar_one() == 3
+        config.attributes["connection"] = conn
+        command.upgrade(config, _SMART_ROUTING_REVISION)
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.smart_routing)).scalars().all() == [None] * 3
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_RUN_SETTINGS_PREVIOUS], indirect=True)
+def test_retry_and_overlap_migration_defaults_existing_tasks_and_round_trips(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
+    values = {
+        "name": "nightly",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+
+    def run_index_names() -> set[str]:
+        return {index["name"] for index in sa.inspect(engine).get_indexes("scheduled_task_runs")}
+
+    def run_column_names() -> set[str]:
+        return {c["name"] for c in sa.inspect(engine).get_columns("scheduled_task_runs")}
+
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    runs_before = sa.Table("scheduled_task_runs", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(before.insert().values(id=b"a" * 16, **values))
+        # 4 = 'failed'
+        conn.execute(
+            runs_before.insert().values(
+                id=b"r" * 16, scheduled_task_id=b"a" * 16, status=4, scheduled_at=7
+            )
+        )
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.upgrade(config, _RUN_SETTINGS_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    runs = sa.Table("scheduled_task_runs", sa.MetaData(), autoload_with=engine)
+    settings = (tasks.c.max_retries, tasks.c.overlap_mode)
+    history = (runs.c.status, runs.c.scheduled_at, runs.c.trigger_kind, runs.c.prompt_dispatch)
+    with engine.begin() as conn:
+        # A task saved before the migration never retries and starts every occurrence.
+        assert conn.execute(sa.select(*settings)).one() == (0, 1)
+        # Its run keeps its history, with neither marker recorded.
+        assert conn.execute(sa.select(*history)).all() == [(4, 7, None, None)]
+        conn.execute(tasks.insert().values(id=b"b" * 16, max_retries=3, overlap_mode=3, **values))
+        saved = conn.execute(sa.select(*settings).order_by(tasks.c.max_retries)).all()
+        assert saved == [(0, 1), (3, 3)]
+    assert "ix_scheduled_task_runs_task_status" in run_index_names()
+    assert {"trigger_kind", "prompt_dispatch"} <= run_column_names()
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, _RUN_SETTINGS_PREVIOUS)
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert not columns & {"max_retries", "overlap_mode"}
+    assert "ix_scheduled_task_runs_task_status" not in run_index_names()
+    assert not run_column_names() & {"trigger_kind", "prompt_dispatch"}
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(before)).scalar_one() == 2
+        assert conn.execute(sa.select(sa.func.count()).select_from(runs_before)).scalar_one() == 1
+        config.attributes["connection"] = conn
+        command.upgrade(config, _RUN_SETTINGS_REVISION)
+    # The downgrade dropped the saved settings, so both rows come back on the defaults.
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(*settings)).all() == [(0, 1)] * 2
+        assert conn.execute(sa.select(*history)).all() == [(4, 7, None, None)]
+
+
+@pytest.mark.parametrize(
+    "starting_revision",
+    [_MCP_SERVICES_PREVIOUS, _MCP_SERVICES_REVISION, _COMMENT_ANCHOR_REVISION],
+    ids=["before-both", "mcp-services-branch", "comment-anchor-branch"],
+)
+def test_merge_reconciles_mcp_services_and_comment_anchor_branches(
+    dispatch_migration_engine: Engine, starting_revision: str
+) -> None:
+    """A database on either branch, or neither, gains both columns and one head."""
+    engine = dispatch_migration_engine
+    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
+    command.upgrade(config, starting_revision)
+    command.upgrade(config, _MCP_SERVICES_MERGE_REVISION)
+
+    inspector = sa.inspect(engine)
+    assert "mcp_services" in {c["name"] for c in inspector.get_columns("scheduled_tasks")}
+    assert "anchor_metadata" in {c["name"] for c in inspector.get_columns("comments")}
+    with engine.connect() as conn:
+        assert conn.execute(
+            sa.text("SELECT version_num FROM alembic_version")
+        ).scalars().all() == [_MCP_SERVICES_MERGE_REVISION]
+
+    command.downgrade(config, _MCP_SERVICES_REVISION)
+    with engine.connect() as conn:
+        assert set(conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalars()) == {
+            _MCP_SERVICES_REVISION,
+            _COMMENT_ANCHOR_REVISION,
+        }
+
+
+def test_timer_kind_downgrade_requires_live_connection() -> None:
+    config = _build_alembic_config("postgresql://")
+    config.output_buffer = StringIO()
+    with pytest.raises(RuntimeError, match="Downgrade requires a live connection"):
+        command.downgrade(config, f"{_TIMER_KIND_REVISION}:{_SMART_ROUTING_REVISION}", sql=True)
+    assert "ALTER TABLE" not in config.output_buffer.getvalue()
+
+
+def _migrate_on_one_connection(engine: Engine, revision: str, *, downgrade: bool = False) -> None:
+    """Migrate the way startup does: one connection, committed once the run finishes.
+
+    The timer-kind migration commits part way on CockroachDB, which a connection
+    opened with ``engine.begin()`` refuses.
+    """
+    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
+    with engine.connect() as connection:
+        if engine.dialect.name == "cockroachdb":
+            _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
+        config.attributes["connection"] = connection
+        (command.downgrade if downgrade else command.upgrade)(config, revision)
+        connection.commit()
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_SMART_ROUTING_REVISION], indirect=True)
+def test_timer_kind_migration_round_trips_once_timers_are_gone(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    values = {
+        "name": "Timer",
+        "prompt": b"p",
+        "rrule": "FREQ=SECONDLY;INTERVAL=120",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    # Before the migration a timer cannot be stored.
+    with pytest.raises((IntegrityError, sa.exc.OperationalError)), engine.begin() as conn:
+        conn.execute(before.insert().values(id=b"t" * 16, kind=3, **values))
+    _migrate_on_one_connection(engine, _TIMER_KIND_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(tasks.insert().values(id=b"t" * 16, kind=3, **values))
+        conn.execute(tasks.insert().values(id=b"a" * 16, kind=1, **values))
+    with pytest.raises(RuntimeError, match="Cancel or delete"):
+        _migrate_on_one_connection(engine, _SMART_ROUTING_REVISION, downgrade=True)
+    with engine.connect() as conn:
+        assert (
+            conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
+            == _TIMER_KIND_REVISION
+        )
+    with engine.begin() as conn:
+        conn.execute(tasks.delete().where(tasks.c.kind == 3))
+    _migrate_on_one_connection(engine, _SMART_ROUTING_REVISION, downgrade=True)
+    indexes = {index["name"] for index in sa.inspect(engine).get_indexes("scheduled_tasks")}
+    assert "ix_scheduled_tasks_kind_scope" not in indexes
+    with pytest.raises((IntegrityError, sa.exc.OperationalError)), engine.begin() as conn:
+        conn.execute(tasks.insert().values(id=b"t" * 16, kind=3, **values))
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.kind)).scalars().all() == [1]
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_SMART_ROUTING_REVISION], indirect=True)
+def test_timer_kind_downgrade_finds_timers_through_the_kind_index(
+    dispatch_migration_engine: Engine,
+) -> None:
+    """The downgrade's check for timers reads one index entry, not the table."""
+    engine = dispatch_migration_engine
+    _migrate_on_one_connection(engine, _TIMER_KIND_REVISION)
+    check = import_module(_TIMER_KIND_MIGRATION)._TIMER_EXISTS.compile(engine)
+    assert "LIMIT" in str(check)
+    if engine.dialect.name != "sqlite":
+        return
+    with engine.connect() as connection:
+        plan = str(
+            connection.exec_driver_sql(
+                f"EXPLAIN QUERY PLAN {check}", tuple(check.params.values())
+            ).all()
+        )
+    assert "ix_scheduled_tasks_kind_scope" in plan and "SEARCH" in plan, plan
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_WORKFLOW_ID_REVISION], indirect=True)
+def test_notifications_migration_keeps_existing_tasks_notifying_and_round_trips(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    values = {
+        "name": "nightly",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(before.insert().values(id=b"a" * 16, **values))
+    _migrate_on_one_connection(engine, _NOTIFICATIONS_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        # A task saved before the migration, and one written without the column, keep notifying.
+        conn.execute(tasks.insert().values(id=b"b" * 16, **values))
+        conn.execute(tasks.insert().values(id=b"c" * 16, notifications=False, **values))
+        choices = dict(conn.execute(sa.select(tasks.c.id, tasks.c.notifications)).tuples().all())
+    assert choices == {b"a" * 16: True, b"b" * 16: True, b"c" * 16: False}
+    _migrate_on_one_connection(engine, _WORKFLOW_ID_REVISION, downgrade=True)
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert "notifications" not in columns
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(before)).scalar_one() == 3
+    _migrate_on_one_connection(engine, _NOTIFICATIONS_REVISION)
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.notifications)).scalars().all() == [True] * 3

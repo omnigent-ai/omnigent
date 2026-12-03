@@ -32,6 +32,7 @@ from omnigent.db.db_models import (
     SqlSessionPermission,
     SqlUser,
     SqlUserDailyCost,
+    SqlWorkflow,
 )
 from omnigent.db.enum_codecs import (
     encode_account_token_kind,
@@ -160,6 +161,31 @@ class TestSqlAgent:
             assert loaded is not None
             assert loaded.description == "A test agent"
             assert loaded.updated_at is not None
+
+    def test_description_caps_stored_size_only_on_mysql(self, db_uri: str) -> None:
+        """A description compressing past MySQL's 65,535-byte BLOB is refused before the write."""
+        column_type = SqlAgent.__table__.c.description.type
+        assert column_type.compile(dialect=mysql.dialect()) == "BLOB"
+        value = _incompressible_text(100_000)
+        with pytest.raises(ValueError, match="size limit"):
+            column_type.dialect_impl(mysql.dialect()).process_bind_param(value, None)
+
+        managed = make_managed_session_maker(get_or_create_engine(db_uri))
+        agent = _make_agent()
+        agent.description = value
+        if make_url(db_uri).get_backend_name() == "mysql":
+            # Rejected while binding parameters, before MySQL sees the statement.
+            with pytest.raises(StatementError) as raised, managed() as session:
+                session.add(agent)
+            assert isinstance(raised.value.orig, ValueError)
+            return
+
+        with managed() as session:
+            session.add(agent)
+        with managed() as session:
+            loaded = session.get(SqlAgent, (0, "0ecf75a6ff1ff86bcc1902eb0951ef45"))
+            assert loaded is not None
+            assert loaded.description == value
 
     def test_session_scoped_agent_kind(self, db_uri: str) -> None:
         """A session-scoped agent is stored with kind='session'."""
@@ -1044,3 +1070,42 @@ class TestSqlUserDailyCost:
         with managed() as session:
             rows = session.query(SqlUserDailyCost).filter_by(user_id="u1").all()
             assert len(rows) == 2
+
+
+# ── SqlWorkflow ───────────────────────────────────────
+
+
+class TestSqlWorkflow:
+    @pytest.mark.parametrize(("column_name", "limit"), [("description", 2000), ("plan", 16_383)])
+    def test_user_content_writes_enforce_the_column_stored_limit(
+        self, column_name: str, limit: int
+    ) -> None:
+        table = SqlWorkflow.__table__
+        assert table.c[column_name].type.max_bytes == limit
+        plan = b'{"steps":[{"id":"build","name":"Build","goal":null,"depends_on":[]}]}'
+        engine = sa.create_engine("sqlite://")
+        try:
+            table.create(engine)
+            with engine.begin() as connection:
+                connection.execute(
+                    table.insert().values(
+                        workspace_id=0,
+                        id="0123456789abcdef0123456789abcdef",
+                        user_id="alice@example.com",
+                        name="nightly-build",
+                        description=b"Build and test main every night.",
+                        plan=plan,
+                        created_at=1_762_534_860,
+                        updated_at=1_762_534_860,
+                    )
+                )
+                assert connection.execute(sa.select(table.c.plan)).scalar_one() == plan
+            # The column bounds the encoded bytes, including any encryption envelope.
+            oversized = b"x" * (limit + 1)
+            with (
+                pytest.raises(StatementError, match="stored value exceeds"),
+                engine.begin() as connection,
+            ):
+                connection.execute(table.update().values({column_name: oversized}))
+        finally:
+            engine.dispose()

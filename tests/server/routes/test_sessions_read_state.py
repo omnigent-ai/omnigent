@@ -163,6 +163,29 @@ def test_list_item_reports_a_booting_session_as_running() -> None:
     assert _build_item("u1", conv).status == "idle"  # type: ignore[attr-defined]
 
 
+@pytest.mark.parametrize(
+    ("startup", "live_status", "expected"),
+    [
+        ("pending", None, "running"),
+        ("pending", "failed", "failed"),
+        ("ready", None, "idle"),
+        ("failed", None, "idle"),
+        ("withdrawn", None, "idle"),
+        ("cancelled", None, "idle"),
+    ],
+)
+def test_list_item_reports_a_launching_sandbox_session_as_running(
+    startup: str, live_status: str | None, expected: str
+) -> None:
+    """A startup still waiting on its sandbox reads as ``running`` without local launch state."""
+    from omnigent.server.startup_inputs import STARTUP_LABEL
+
+    conv = _make_conversation("conv_launch")
+    conv.labels[STARTUP_LABEL] = startup
+    conv.live_status = live_status
+    assert _build_item("u1", conv).status == expected  # type: ignore[attr-defined]
+
+
 def test_list_item_defaults_when_user_never_saw_session() -> None:
     """A session the user never touched has no baseline and reads as seen."""
     item = _build_item(None, _make_conversation("conv_untouched"))

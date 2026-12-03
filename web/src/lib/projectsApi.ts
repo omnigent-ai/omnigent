@@ -24,10 +24,24 @@ export interface ProjectConfig {
   host_id?: string;
   /** Default working directory / repo path on that host. */
   workspace?: string;
+  /**
+   * Repository the project was created with. A connected-host project has it
+   * checked out at `workspace`; a sandbox project clones it into each new session.
+   */
+  repository?: { url: string; branch?: string };
+  /** Sandbox provider a sandbox project runs on, e.g. "modal". */
+  sandbox_provider?: string;
   /** Default agent id for new sessions. */
   agent_id?: string;
+  /** Harness inherited by Factory role sessions unless the role overrides it. */
+  harness?: string;
   /** Chosen emoji icon (a unicode grapheme, e.g. "🔥"). Unset → default folder. */
   icon?: string;
+  /**
+   * The owner muted every session in the project: no notifications, unread
+   * dots, or badge counts, as if each were muted. Unset = not muted.
+   */
+  muted?: boolean;
   /**
    * Per-project worktree default. When `true`, a new session in a git workspace
    * starts in a fresh randomly-named worktree; when `false`, it starts directly
@@ -153,6 +167,69 @@ export async function deleteProject(id: string): Promise<void> {
   if (!res.ok) throw new Error(await readError(res));
 }
 
+export interface TicketDeletionProgress {
+  deleted: number;
+  removed_rows: number;
+  remaining: number | "unknown";
+}
+
+/** Preview or remove one bounded batch; preview never changes the project. */
+export async function deleteProjectTickets(
+  id: string,
+  dryRun = false,
+): Promise<TicketDeletionProgress> {
+  const res = await authenticatedFetch(
+    `/v1/projects/${encodeURIComponent(id)}/tickets:delete-all${dryRun ? "?dry_run=true" : ""}`,
+    { method: "POST" },
+  );
+  if (dryRun && res.status === 404) {
+    // API-only and bundled-UI servers have different missing-route response bodies.
+    const infoResponse = await authenticatedFetch("/v1/info");
+    if (infoResponse.ok) {
+      const info = await infoResponse.json();
+      if (
+        typeof info?.accounts_enabled === "boolean" &&
+        (info.factory_ticket_cleanup === undefined || info.factory_ticket_cleanup === false)
+      ) {
+        return { deleted: 0, removed_rows: 0, remaining: "unknown" };
+      }
+    }
+  }
+  if (!res.ok) throw new Error(await readError(res));
+  const progress = (await res.json()) as TicketDeletionProgress;
+  if (
+    ![progress.deleted, progress.removed_rows, progress.remaining].every(
+      (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0,
+    )
+  ) {
+    throw new Error("Invalid ticket cleanup response; the project was not deleted.");
+  }
+  return progress;
+}
+
+/** Clear tickets with bounded retries, including tickets spanning several batches. */
+export async function clearProjectTickets(
+  id: string,
+  onProgress?: (remaining: number) => void,
+): Promise<void> {
+  async function nextBatch(batch: number, stalled: number): Promise<void> {
+    const progress = await deleteProjectTickets(id);
+    if (progress.remaining === "unknown") {
+      throw new Error("Ticket cleanup is unavailable on this server.");
+    }
+    onProgress?.(progress.remaining);
+    if (progress.remaining === 0) return;
+    const noProgress = progress.removed_rows > 0 ? 0 : stalled + 1;
+    if (batch >= 499 || noProgress >= 10) {
+      throw new Error(
+        "Ticket cleanup is incomplete. Try again to continue; the project was not deleted.",
+      );
+    }
+    return nextBatch(batch + 1, noProgress);
+  }
+  return nextBatch(0, 0);
+}
+
 export interface ProjectOrder {
   ordered_project_ids: string[] | null;
   sort_mode: "alphabetical" | "manual";
@@ -172,4 +249,12 @@ export async function saveProjectOrder(ids: string[] | null): Promise<ProjectOrd
   });
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as ProjectOrder;
+}
+
+/** The project was renamed, but some of its sessions weren't moved to the new name. */
+export class ProjectMembersNotMovedError extends Error {
+  constructor(reason: string) {
+    super(`Renamed the project, but some of its sessions weren't moved: ${reason}`);
+    this.name = "ProjectMembersNotMovedError";
+  }
 }
