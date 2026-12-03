@@ -231,12 +231,15 @@ describe("SpacePendingInputPopover", () => {
       await waitFor(() => expect(armed()).toBe(false));
       await waitUntilArmed();
 
+      // Pick an answer (a press once armed goes through, and its change re-arms the popover).
+      press(screen.getByLabelText(/^Vue/));
+      await waitFor(() => expect(screen.getByLabelText(/^Vue/)).toBeChecked());
+      await waitUntilArmed();
+
       // Next turns into Submit in the same place: the change re-arms, so the second press
-      // (inside the quiet interval) submits nothing.
+      // (inside the quiet interval) submits nothing, though Submit is enabled.
       press(screen.getByTestId("ask-user-question-next"));
-      await waitFor(() =>
-        expect(screen.getByTestId("ask-user-question-submit")).toBeInTheDocument(),
-      );
+      await waitFor(() => expect(screen.getByTestId("ask-user-question-submit")).toBeEnabled());
       press(screen.getByTestId("ask-user-question-submit"));
       expect(sessionsApi.approve).not.toHaveBeenCalled();
 
@@ -246,6 +249,18 @@ describe("SpacePendingInputPopover", () => {
       expect(armed()).toBe(false);
       press(screen.getByTestId("ask-user-question-submit"));
       expect(sessionsApi.approve).not.toHaveBeenCalled();
+
+      // Down on one control and up on another counts for neither.
+      await waitUntilArmed();
+      fireEvent.pointerDown(screen.getByTestId("ask-user-question-submit"));
+      fireEvent.pointerUp(screen.getByTestId("ask-user-question-prev"));
+      fireEvent.click(screen.getByTestId("ask-user-question-submit"), { detail: 1 });
+      expect(sessionsApi.approve).not.toHaveBeenCalled();
+
+      // Only the guard held those presses: a quiet press on Submit answers.
+      await waitUntilArmed();
+      press(screen.getByTestId("ask-user-question-submit"));
+      await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalledTimes(1));
     } finally {
       vi.unstubAllGlobals();
     }
