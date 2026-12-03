@@ -242,6 +242,10 @@ _CLAUDE_RESUME_ITEMS_PAGE_LIMIT = 1000
 _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR = 100
 # Configured launchers may bootstrap credentials and settings before Claude starts.
 _CLAUDE_MODEL_PROBE_TIMEOUT_S = 60.0
+#: How long a failed or timed-out catalog probe answers "no catalog" without
+#: re-running: long enough to absorb a picker's ~22 s retry burst, short enough
+#: that a recovered CLI is re-probed by the next poll.
+_CLAUDE_MODEL_PROBE_FAILURE_TTL_S = 30.0
 #: Wall-clock cap for the per-alias resolution fan-out as a whole; aliases
 #: still unresolved when it expires keep their bare rows (the cache's
 #: revalidation retries them later). Allow one full probe wave, including
@@ -1620,7 +1624,9 @@ async def claude_launch_catalog(
 
     The store read is what keeps launches fast once the host's boot probe
     (or a previous launch) has run; a cold miss pays one probe and persists
-    the answer for every later consumer.
+    the answer for every later consumer. A failed probe is remembered for
+    :data:`_CLAUDE_MODEL_PROBE_FAILURE_TTL_S`, so repeated misses answer
+    ``None`` at once instead of re-running the CLI.
 
     :param claude_config: The resolved launch config, or ``None``.
     :returns: Catalog rows, or ``None`` when no catalog could be obtained.
@@ -1629,7 +1635,10 @@ async def claude_launch_catalog(
 
     fingerprint = claude_catalog_fingerprint(claude_config)
     return await model_catalog_store.ensure_catalog(
-        "claude-native", fingerprint, lambda: claude_model_catalog(claude_config)
+        "claude-native",
+        fingerprint,
+        lambda: claude_model_catalog(claude_config),
+        failure_ttl_s=_CLAUDE_MODEL_PROBE_FAILURE_TTL_S,
     )
 
 

@@ -446,6 +446,22 @@ def _reset_runner_catalog_cache() -> Generator[None, None, None]:
 
 
 @pytest.fixture(autouse=True)
+def _forget_failed_catalog_probes() -> Generator[None, None, None]:
+    """
+    Forget remembered catalog-probe failures after every test.
+
+    They are process-global and keyed by fingerprint, which unrelated tests can share,
+    so one test's failed probe would answer another test's miss.
+
+    :returns: None.
+    """
+    yield
+    module = sys.modules.get("omnigent.models.model_catalog_store")
+    if module is not None:
+        module._failed_until.clear()
+
+
+@pytest.fixture(autouse=True)
 def _reset_databricks_auth_memory() -> None:
     """
     Start every test without shared Databricks token sources or remembered profiles.

@@ -543,6 +543,24 @@ async def test_legacy_catalog_failure_preserves_probe_failure(
     assert await claude_native.claude_model_catalog(None) is None
 
 
+@pytest.mark.parametrize("control_failure", ["exit", "timeout"])
+async def test_failed_launch_catalog_probe_is_not_rerun_within_its_ttl(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, control_failure: str
+) -> None:
+    """A failed or timed-out probe answers the next picker read without relaunching the CLI."""
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(claude_native, "claude_catalog_fingerprint", lambda _: "test-failed-probe")
+    launches = _stub_picker(
+        monkeypatch, None, control_failure=control_failure, legacy_failure=True
+    )
+    assert await claude_native.claude_launch_catalog(None) is None
+    failed_probe_launches = len(launches)
+    assert failed_probe_launches > 0
+
+    assert await claude_native.claude_launch_catalog(None) is None
+    assert len(launches) == failed_probe_launches
+
+
 async def test_cancelled_catalog_probe_never_starts_a_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

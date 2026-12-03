@@ -192,6 +192,50 @@ async def test_ensure_catalog_caches_a_successful_empty_probe() -> None:
     assert probes == [1]
 
 
+async def test_ensure_catalog_remembers_a_failed_miss_probe_until_its_ttl_lapses() -> None:
+    answers: list[list[dict[str, object]] | None] = [None, _ROWS]
+    probes: list[str] = []
+
+    async def _probe() -> list[dict[str, object]] | None:
+        probes.append("abc123")
+        return answers.pop(0)
+
+    async def _other_probe() -> list[dict[str, object]] | None:
+        probes.append("abc124")
+        return None
+
+    assert (
+        await store.ensure_catalog("claude-native", "abc123", _probe, failure_ttl_s=30.0) is None
+    )
+    assert (
+        await store.ensure_catalog("claude-native", "abc123", _probe, failure_ttl_s=30.0) is None
+    )
+    assert probes == ["abc123"]
+    # The remembered failure belongs to its fingerprint only.
+    await store.ensure_catalog("claude-native", "abc124", _other_probe, failure_ttl_s=30.0)
+    assert probes == ["abc123", "abc124"]
+
+    store._failed_until[("claude-native", "abc123")] = time.monotonic() - 1.0
+    assert await store.ensure_catalog("claude-native", "abc123", _probe, failure_ttl_s=30.0) == (
+        _ROWS
+    )
+    assert probes == ["abc123", "abc124", "abc123"]
+    assert store.read_catalog("claude-native", "abc123") == _ROWS
+    assert ("claude-native", "abc123") not in store._failed_until
+
+
+async def test_ensure_catalog_without_a_failure_ttl_reprobes_every_miss() -> None:
+    probes: list[int] = []
+
+    async def _probe() -> list[dict[str, object]] | None:
+        probes.append(1)
+        return None
+
+    assert await store.ensure_catalog("codex-native", "abc123", _probe) is None
+    assert await store.ensure_catalog("codex-native", "abc123", _probe) is None
+    assert probes == [1, 1]
+
+
 async def test_reprobe_catalog_failure_returns_none_and_keeps_serving() -> None:
     """
     A failed awaited refresh reports ``None`` and leaves the stored rows alone.
