@@ -23,7 +23,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import hooks, kinds, routes, tools, workers
 from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
-from omnigent.factory.beta.store import BetaCapError
+from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
 from omnigent.factory.beta.tools import BetaTool, BetaToolCall, BetaToolProvider
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
@@ -149,9 +149,9 @@ async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator
 
 @pytest.mark.asyncio
 async def test_store_refusals_map_to_409_and_429_and_are_never_retried(
-    make: Any, attempts: list[str]
+    make: Any, attempts: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _, client, project, _ = await make("factory", opted_in=True)
+    app, client, project, _ = await make("factory", opted_in=True)
     url = f"/v1/projects/{project}/beta-sample"
     assert (await client.put(f"{url}/k1")).json() == {"written": True}
     capped = await client.put(f"{url}/k2")
@@ -168,6 +168,19 @@ async def test_store_refusals_map_to_409_and_429_and_are_never_retried(
     # A key holding free text is refused as bad input before any rate or cap.
     refused = await client.put(f"{url}/Q4 revenue goal")
     assert refused.status_code == 400 and "Q4" not in refused.text
+    for error, status, message in (
+        (BetaRateLimitError("private details", retry_after_seconds=5), 429, "Try again in 5s"),
+        (BetaStoreError("private details"), 400, "The beta request could not be completed"),
+    ):
+
+        def refuse(*_args: Any, failure: BetaStoreError = error) -> None:
+            raise failure
+
+        monkeypatch.setattr(app.state.factory.beta, "put_doc", refuse)
+        response = await client.put(f"{url}/k1")
+        assert response.status_code == status
+        assert response.json()["error"]["message"] == message
+        assert "private details" not in response.text
 
 
 @pytest.mark.asyncio

@@ -108,8 +108,8 @@ class BetaGate:
         return caller
 
 
-def _refusal(status: int, code: str, exc: BetaStoreError, **headers: str) -> JSONResponse:
-    body = {"error": {"code": code, "message": str(exc)}}
+def _refusal(status: int, code: str, message: str, **headers: str) -> JSONResponse:
+    body = {"error": {"code": code, "message": message}}
     return JSONResponse(status_code=status, content=body, headers=headers or None)
 
 
@@ -123,12 +123,23 @@ class BetaRoute(APIRoute):
             try:
                 return await handler(request)
             except BetaCapError as exc:
-                return _refusal(409, ErrorCode.CONFLICT, exc)
+                what = (
+                    "documents of all kinds" if exc.limit == "total" else f"{exc.limit} documents"
+                )
+                message = f"at most {exc.cap:,} {what} in one project or scope"
+                return _refusal(409, ErrorCode.CONFLICT, message)
             except BetaRateLimitError as exc:
                 retry_after = str(exc.retry_after_seconds)
-                return _refusal(429, "rate_limited", exc, **{"Retry-After": retry_after})
+                return _refusal(
+                    429,
+                    "rate_limited",
+                    f"Try again in {retry_after}s",
+                    **{"Retry-After": retry_after},
+                )
             except BetaStoreError as exc:
-                raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+                raise OmnigentError(
+                    "The beta request could not be completed", code=ErrorCode.INVALID_INPUT
+                ) from exc
 
         return handle
 
