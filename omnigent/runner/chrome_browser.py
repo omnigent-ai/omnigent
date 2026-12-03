@@ -37,7 +37,7 @@ _logger = logging.getLogger(__name__)
 
 CHROME_BROWSER_CDP_URL_ENV: Final[str] = "OMNIGENT_CHROME_BROWSER_CDP_URL"
 
-# Application close codes; the web pane retries everything except "not configured".
+# Application close codes; the web pane stops on "not configured" and retries the rest.
 WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED: Final[int] = 4404
 WS_CLOSE_CHROME_BROWSER_PAGE_GONE: Final[int] = 4405
 WS_CLOSE_CHROME_BROWSER_UNREACHABLE: Final[int] = 4502
@@ -423,6 +423,8 @@ class ChromeBrowserSession:
         self._frames = _ViewerFrames()
         self._send_lock = asyncio.Lock()
         self._tabs: dict[str, dict[str, Any]] = {}
+        # Tabs Chrome refused to attach to, with the URL they showed then.
+        self._refused: dict[str, str] = {}
         self._target_id: str | None = None
         self._session_id: str | None = None
         self._main_frame_id: str | None = None
@@ -435,12 +437,8 @@ class ChromeBrowserSession:
         targets = (await self._cdp.command("Target.getTargets")).get("targetInfos", [])
         for target in targets:
             self._note_tab(target)
-        first = next(iter(self._tabs), None)
-        if first is None:
-            created = await self._cdp.command("Target.createTarget", {"url": "about:blank"})
-            first = str(created["targetId"])
         await self._send_json({"type": "ready", "read_only": self._read_only})
-        await self._attach(first)
+        await self._attach_first_usable()
 
         events = asyncio.create_task(self._pump_events())
         inputs = asyncio.create_task(self._pump_viewer())
@@ -460,7 +458,11 @@ class ChromeBrowserSession:
         target_id = str(target.get("targetId", ""))
         if not target_id:
             return
-        if is_viewable_tab(target):
+        refused_url = self._refused.get(target_id)
+        if refused_url is not None and str(target.get("url", "")) != refused_url:
+            # Chrome may allow the tab once it shows another page.
+            del self._refused[target_id]
+        if is_viewable_tab(target) and target_id not in self._refused:
             self._tabs[target_id] = {
                 "id": target_id,
                 "title": str(target.get("title", "")),
@@ -469,15 +471,45 @@ class ChromeBrowserSession:
         else:
             self._tabs.pop(target_id, None)
 
-    async def _attach(self, target_id: str) -> None:
-        if self._session_id is not None:
-            with contextlib.suppress(Exception):
-                await self._cdp.command("Target.detachFromTarget", {"sessionId": self._session_id})
-        attached = await self._cdp.command(
-            "Target.attachToTarget", {"targetId": target_id, "flatten": True}
-        )
+    async def _attach_first_usable(self) -> None:
+        """Show the first tab Chrome lets the bridge attach to, or a new blank one."""
+        for target_id in list(self._tabs):
+            if await self._attach(target_id):
+                return
+        created = await self._cdp.command("Target.createTarget", {"url": "about:blank"})
+        if not await self._attach(str(created["targetId"])):
+            raise ChromeBrowserError(
+                "Chrome refused to show any tab", close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE
+            )
+
+    def _refuse(self, target_id: str) -> None:
+        # Managed-profile policy can block debugging a page, such as a force-installed
+        # extension's New Tab page; such a tab is skipped until it shows another page.
+        tab = self._tabs.pop(target_id, None)
+        self._refused[target_id] = str(tab.get("url", "")) if tab else ""
+        _logger.info("Chrome refused to attach to a tab; skipping it")
+
+    async def _attach(self, target_id: str) -> bool:
+        """
+        Move the stream to *target_id*.
+
+        :returns: ``False`` when Chrome refuses the tab; the current tab stays shown.
+        """
+        try:
+            attached = await self._cdp.command(
+                "Target.attachToTarget", {"targetId": target_id, "flatten": True}
+            )
+        except CdpCommandError:
+            self._refuse(target_id)
+            return False
+        previous_session_id = self._session_id
         self._target_id = target_id
         self._session_id = str(attached["sessionId"])
+        if previous_session_id is not None:
+            with contextlib.suppress(Exception):
+                await self._cdp.command(
+                    "Target.detachFromTarget", {"sessionId": previous_session_id}
+                )
         self._loading = False
         await self._page("Page.enable")
         frame_tree = await self._page("Page.getFrameTree")
@@ -487,11 +519,21 @@ class ChromeBrowserSession:
             await self._cdp.command("Target.activateTarget", {"targetId": target_id})
         if self._viewport is not None:
             await self._apply_viewport()
+        await self._start_screencast()
+        await self._send_state()
+        return True
+
+    async def _start_screencast(self) -> None:
         await self._page(
             "Page.startScreencast",
             {"format": "jpeg", "quality": _JPEG_QUALITY, "everyNthFrame": 1},
         )
-        await self._send_state()
+
+    async def _restart_screencast(self) -> None:
+        # A running screencast keeps the frame size it started with.
+        with contextlib.suppress(CdpCommandError):
+            await self._page("Page.stopScreencast")
+        await self._start_screencast()
 
     async def _page(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         return await self._cdp.command(method, params, session_id=self._session_id)
@@ -557,6 +599,7 @@ class ChromeBrowserSession:
             return
         if method == "Target.targetDestroyed":
             self._tabs.pop(str(params.get("targetId", "")), None)
+            self._refused.pop(str(params.get("targetId", "")), None)
             if params.get("targetId") == self._target_id:
                 raise ChromeBrowserError(
                     "the page was closed", close_code=WS_CLOSE_CHROME_BROWSER_PAGE_GONE
@@ -670,6 +713,7 @@ class ChromeBrowserSession:
             if viewport is not None and viewport != self._viewport:
                 self._viewport = viewport
                 await self._apply_viewport()
+                await self._restart_screencast()
         elif kind == "navigate":
             url = navigable_url(payload.get("url"))
             if url is None:
@@ -685,7 +729,11 @@ class ChromeBrowserSession:
         elif kind == "select_tab":
             tab_id = payload.get("id")
             if isinstance(tab_id, str) and tab_id in self._tabs and tab_id != self._target_id:
-                await self._attach(tab_id)
+                if not await self._attach(tab_id):
+                    await self._send_json(
+                        {"type": "notice", "message": "Chrome doesn't allow showing that tab."}
+                    )
+                    await self._send_state()
 
     async def _step_history(self, offset: int) -> None:
         history = await self._page("Page.getNavigationHistory")

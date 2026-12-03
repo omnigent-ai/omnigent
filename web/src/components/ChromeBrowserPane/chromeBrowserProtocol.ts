@@ -1,7 +1,11 @@
 /** Wire protocol of the Chrome browser stream; the runner's `chrome_browser.py` is its other end. */
 
 /** The host has no Chrome browser configured; retrying cannot help. */
-export const WS_CLOSE_NOT_CONFIGURED = 4404;
+const WS_CLOSE_NOT_CONFIGURED = 4404;
+/** Only the session's owner may see its Chrome browser. */
+const WS_CLOSE_OWNER_ONLY = 4403;
+/** The session's runner isn't connected to the server. */
+const WS_CLOSE_RUNNER_OFFLINE = 4503;
 /** The server refused the viewer. */
 const WS_CLOSE_POLICY_VIOLATION = 1008;
 
@@ -139,9 +143,16 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
   return null;
 }
 
-/** Whether a dropped connection is worth dialing again. */
-export function isRetryableClose(code: number): boolean {
-  return code !== WS_CLOSE_NOT_CONFIGURED && code !== WS_CLOSE_POLICY_VIOLATION;
+/** Why a connection closed for good; the pane waits for the user instead of dialing again. */
+export type ChromeBrowserStopReason = "not-configured" | "owner-only" | "offline" | "refused";
+
+/** The stop reason for a close code, or null when the connection is worth dialing again. */
+export function stopReasonForClose(code: number): ChromeBrowserStopReason | null {
+  if (code === WS_CLOSE_NOT_CONFIGURED) return "not-configured";
+  if (code === WS_CLOSE_OWNER_ONLY) return "owner-only";
+  if (code === WS_CLOSE_RUNNER_OFFLINE) return "offline";
+  if (code === WS_CLOSE_POLICY_VIOLATION) return "refused";
+  return null;
 }
 
 interface ModifierKeys {

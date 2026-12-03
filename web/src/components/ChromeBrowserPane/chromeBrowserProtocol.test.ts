@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   decodeFrame,
   fitPage,
-  isRetryableClose,
+  stopReasonForClose,
   keyMessage,
   modifierMask,
   mouseButtonName,
@@ -90,13 +90,18 @@ describe("parseServerMessage", () => {
   });
 });
 
-describe("isRetryableClose", () => {
-  it("gives up only when the host has no browser or the viewer is refused", () => {
-    expect(isRetryableClose(4404)).toBe(false);
-    expect(isRetryableClose(1008)).toBe(false);
-    expect(isRetryableClose(4405)).toBe(true);
-    expect(isRetryableClose(4502)).toBe(true);
-    expect(isRetryableClose(1006)).toBe(true);
+describe("stopReasonForClose", () => {
+  it("stops for a missing browser, a non-owner, an offline session or a refusal", () => {
+    expect(stopReasonForClose(4404)).toBe("not-configured");
+    expect(stopReasonForClose(4403)).toBe("owner-only");
+    expect(stopReasonForClose(4503)).toBe("offline");
+    expect(stopReasonForClose(1008)).toBe("refused");
+  });
+
+  it("dials again after any other close", () => {
+    expect(stopReasonForClose(4405)).toBeNull();
+    expect(stopReasonForClose(4502)).toBeNull();
+    expect(stopReasonForClose(1006)).toBeNull();
   });
 });
 

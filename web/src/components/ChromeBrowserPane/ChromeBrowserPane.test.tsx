@@ -192,6 +192,39 @@ describe("ChromeBrowserPane", () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
+  it("tells a viewer who isn't the owner that the browser is owner-only", async () => {
+    vi.useFakeTimers();
+    render(<ChromeBrowserPane conversationId="conv_1" readOnly />);
+
+    act(() => socket().drop(4403));
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Only the session owner can see this browser.",
+    );
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("says when the session isn't running, and dials again on Retry", async () => {
+    vi.useFakeTimers();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+
+    act(() => socket().drop(4503));
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+    expect(screen.getByRole("status")).toHaveTextContent("This session isn't running right now.");
+    expect(FakeWebSocket.instances).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(screen.getByRole("status")).toHaveTextContent("Connecting to the Chrome browser…");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
   it("dials again after the stream drops", async () => {
     vi.useFakeTimers();
     render(<ChromeBrowserPane conversationId="conv_1" />);

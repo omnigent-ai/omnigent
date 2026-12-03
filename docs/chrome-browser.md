@@ -1,9 +1,9 @@
 # Chrome browser
 
 The Chrome browser tab shows a Chrome that runs on a session's host as a live
-picture in the workspace. The session's owner can click, type, scroll and
-navigate in it; people the session is shared with can watch. It works in a
-plain browser tab and in the desktop app.
+picture in the workspace. Only the session's owner can see it, and they can
+click, type, scroll and navigate in it. It works in a plain browser tab and in
+the desktop app.
 
 It is separate from the desktop app's embedded Browser tab, and the agent's
 `browser_*` tools do not drive it. An agent can still use the same Chrome
@@ -35,17 +35,43 @@ Both halves are needed.
 Then open a session on that host and choose **+** > **Chrome browser** in the
 workspace.
 
+## Signing the browser in
+
+Some sites admit a sign-in only from a managed browser: the identity provider
+checks the Chrome profile itself, for example whether it is signed in to a
+managed work account and carries the organization's policy. Signing in on a web
+page inside the tab does not satisfy that check. For such sites, sign the
+Chrome profile in to your managed work account: start the same Chrome command
+without `--headless`, sign in to Chrome with the work account, accept the
+managed-profile prompt, then restart Chrome with the profile it moved the
+account into (`--profile-directory`).
+
+A signed-in profile is shared with everything on the host. Every agent in every
+session on the host can reach this Chrome over the DevTools protocol and act as
+whoever it is signed in as: read their mail and documents, and send or edit as
+them. Nothing stops an agent from doing so. Only sign it in on a host whose
+sessions you trust with that account.
+
 ## Limits and safety
 
 - The DevTools protocol has no sign-in, so the runner only accepts an address
   on `localhost`, `127.0.0.1` or `[::1]`. To reach a Chrome on another machine,
   forward its port to the host yourself.
+- The tab is owner-only. The host has one Chrome for all its sessions, so a
+  viewer of one session would also see pages from the others; people a session
+  is shared with see "Only the session owner can see this browser."
 - Anyone who owns a session on the host can drive this Chrome, including any
   site it is signed in to. Use a dedicated profile, not your everyday one.
 - The address bar opens `http` and `https` addresses only.
 - Chrome's own dialogs cannot be shown in the picture. Alerts and leave-page
   prompts are accepted, confirm and prompt dialogs are dismissed, and the pane
   says which happened.
+- When the session's runner isn't connected, the tab says the session isn't
+  running and offers **Retry** instead of reconnecting on its own.
+- A managed profile's policy can stop the tab showing some pages, such as a
+  force-installed extension's New Tab page. Those tabs are left out of the
+  picker until they show another page; if no other tab is open, the pane opens
+  a blank one.
 - The pane follows one tab at a time; pick another from the toolbar when Chrome
   has several. When the same Chrome is open in several windows, the last one
   resized sets the page size for all of them.

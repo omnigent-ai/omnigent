@@ -23,19 +23,19 @@ import { cn } from "@/lib/utils";
 import {
   decodeFrame,
   fitPage,
-  isRetryableClose,
   keyMessage,
   modifierMask,
   mouseButtonName,
   pagePoint,
   parseServerMessage,
   chromeBrowserAttachPath,
-  WS_CLOSE_NOT_CONFIGURED,
+  stopReasonForClose,
   type ChromeBrowserClientMessage,
   type ChromeBrowserState,
+  type ChromeBrowserStopReason,
 } from "./chromeBrowserProtocol";
 
-type Status = "connecting" | "live" | "reconnecting" | "not-configured" | "refused";
+type Status = "connecting" | "live" | "reconnecting" | ChromeBrowserStopReason;
 
 /** Wait this long after the pane stops resizing before asking Chrome to lay out again. */
 const RESIZE_SETTLE_MS = 150;
@@ -47,6 +47,8 @@ const STATUS_TEXT: Record<Exclude<Status, "live">, string> = {
   connecting: "Connecting to the Chrome browser…",
   reconnecting: "Reconnecting to the Chrome browser…",
   "not-configured": "No Chrome browser is set up on this session's host.",
+  "owner-only": "Only the session owner can see this browser.",
+  offline: "This session isn't running right now.",
   refused: "You don't have access to this session's Chrome browser.",
 };
 
@@ -85,6 +87,8 @@ export function ChromeBrowserPane({
   const [address, setAddress] = useState("");
   const [pageSize, setPageSize] = useState({ width: 0, height: 0 });
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
+  // Bumped by Retry to dial again after the connection stopped.
+  const [attempt, setAttempt] = useState(0);
 
   const socketRef = useRef<WebSocket | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -168,8 +172,9 @@ export function ChromeBrowserPane({
       socket.addEventListener("close", (event) => {
         if (disposed || socketRef.current !== socket) return;
         socketRef.current = null;
-        if (!isRetryableClose(event.code)) {
-          setStatus(event.code === WS_CLOSE_NOT_CONFIGURED ? "not-configured" : "refused");
+        const stopReason = stopReasonForClose(event.code);
+        if (stopReason !== null) {
+          setStatus(stopReason);
           return;
         }
         failedAttempts += 1;
@@ -186,7 +191,7 @@ export function ChromeBrowserPane({
       socketRef.current?.close(1000);
       socketRef.current = null;
     };
-  }, [active, conversationId, readOnly, drawFrame, sendViewport]);
+  }, [active, attempt, conversationId, readOnly, drawFrame, sendViewport]);
 
   // Lay the remote page out at the size of the space it is shown in.
   useEffect(() => {
@@ -427,12 +432,18 @@ export function ChromeBrowserPane({
           }
         />
         {status !== "live" && (
-          <p
-            role="status"
-            className="absolute inset-0 flex items-center justify-center px-6 text-center text-muted-foreground text-sm"
-          >
-            {STATUS_TEXT[status]}
-          </p>
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-6 text-center text-muted-foreground text-sm">
+            <p role="status">{STATUS_TEXT[status]}</p>
+            {status === "offline" && (
+              <button
+                type="button"
+                onClick={() => setAttempt((count) => count + 1)}
+                className="rounded-md border border-input px-2 py-1 text-foreground text-xs hover:bg-card"
+              >
+                Retry
+              </button>
+            )}
+          </div>
         )}
       </div>
     </div>

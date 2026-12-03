@@ -1,15 +1,15 @@
 # Chrome browser
 
-A workspace tab that shows a Chrome running on the session's host as a live picture. The session's owner can click, type, scroll and navigate in it; other viewers watch. It is off unless the server enables `chrome_browser` and the host's runner is given a Chrome DevTools address; see the [operator guide](../docs/chrome-browser.md).
+A workspace tab that shows a Chrome running on the session's host as a live picture. Only the session's owner can see it, and they can click, type, scroll and navigate in it. It is off unless the server enables `chrome_browser` and the host's runner is given a Chrome DevTools address; see the [operator guide](../docs/chrome-browser.md).
 
 ## Sub-features
 
 - `chrome-browser-open`: with the feature on, **+** > **Chrome browser** opens one closable tab per session, remembered on this device.
 - `chrome-browser-view`: the page appears as a live picture sized to the pane, and follows pane resizes.
 - `chrome-browser-input`: clicks, drags, wheel scrolling, typing and paste reach the page; the address bar, Back, Forward and Reload navigate it.
-- `chrome-browser-tabs`: when Chrome has several tabs, a toolbar picker switches the picture between them.
-- `chrome-browser-view-only`: a viewer who does not own the session sees the picture with a "View only" badge and cannot act on it.
-- `chrome-browser-unavailable`: a host with no browser configured says so and stops retrying; a dropped stream says it is reconnecting and reattaches on its own.
+- `chrome-browser-tabs`: when Chrome has several tabs, a toolbar picker switches the picture between them. Tabs Chrome refuses to attach to (a managed extension's New Tab page) are left out until they show another page; with only those open, a blank tab is opened.
+- `chrome-browser-owner-only`: a viewer who does not own the session gets "Only the session owner can see this browser." and no picture.
+- `chrome-browser-unavailable`: a host with no browser configured says so and stops retrying; a session whose runner isn't connected says "This session isn't running right now." with **Retry**; a dropped stream says it is reconnecting and reattaches on its own.
 
 ## How to get to it (user POV)
 
@@ -20,8 +20,8 @@ A workspace tab that shows a Chrome running on the session's host as a live pict
 
 Preconditions: a server started with `OMNIGENT_FEATURES=chrome_browser`, and a host whose runner has `OMNIGENT_CHROME_BROWSER_CDP_URL` pointing at a Chrome started with `--remote-debugging-port` and its own `--user-data-dir`.
 
-- Runner bridge (frame pacing, input translation, navigation rules, tab switching, dialogs): `uv run --no-sync pytest tests/runner/test_chrome_browser.py`.
-- Server relay and access levels: `uv run --no-sync pytest tests/server/routes/test_chrome_browser_attach.py`.
+- Runner bridge (frame pacing, input translation, navigation rules, tab switching, refused tabs, screencast restart on resize, dialogs): `uv run --no-sync pytest tests/runner/test_chrome_browser.py`.
+- Server relay, owner-only access and the offline close: `uv run --no-sync pytest tests/server/routes/test_chrome_browser_attach.py`.
 - Pane, protocol and rail wiring: `pnpm --filter web test src/components/ChromeBrowserPane src/shell/WorkspacePanel.test.tsx src/shell/workspaceActiveView.test.ts`.
 - Human check: open the tab, load a page from the address bar, click a link, type into a field, scroll, resize the rail, and confirm each shows in the picture. Stop Chrome and confirm the pane says it is reconnecting, then start it again and confirm the picture returns.
 
