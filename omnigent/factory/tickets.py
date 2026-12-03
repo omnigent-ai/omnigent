@@ -1081,8 +1081,19 @@ def _completion(
         before, page = events[-1].position, COMPLETION_PAGE
 
 
-def _view_roles(project: Project, names: dict[str, str]) -> Roles:
-    return Roles(names, frozenset(retired_identities(factory_settings(project.config))))
+def _view_roles(
+    project: Project,
+    names: dict[str, str | EnvelopeDecodeError],
+    label_lists: Sequence[Sequence[Mapping[str, Any]]],
+) -> Roles:
+    if not any(names_a_role(labels) for labels in label_lists):
+        return Roles()
+    decoded: dict[str, str] = {}
+    for identity_id, name in names.items():
+        if isinstance(name, EnvelopeDecodeError):
+            raise name
+        decoded[identity_id] = name
+    return Roles(decoded, frozenset(retired_identities(factory_settings(project.config))))
 
 
 def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> dict[str, Any]:
@@ -1108,7 +1119,7 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
         else None
     )
     return {
-        **ticket_view(ticket, _view_roles(caller.project, names)),
+        **ticket_view(ticket, _view_roles(caller.project, names, [ticket.labels])),
         "ask": ask.view() if ask is not None else None,
         "completed_at": completed_at(factory, ticket, _stages(caller.project)),
     }
@@ -1148,7 +1159,7 @@ def list_tickets(
             page, names = factory.tickets.list_tickets_with_roles(
                 caller.project.id, stage_id=stage_id, after=after, limit=_page(limit)
             )
-            roles = _view_roles(caller.project, names)
+            roles = _view_roles(caller.project, names, [ticket.labels for ticket in page.items])
     return {
         "data": [ticket_view(ticket, roles) for ticket in page.items],
         "next_cursor": page.next_cursor,

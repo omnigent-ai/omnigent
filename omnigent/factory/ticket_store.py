@@ -506,7 +506,11 @@ class SqlAlchemyProjectTicketStore:
         self,
         project_id: str,
         ticket_id: str,
-    ) -> tuple[Ticket | None, dict[str, str], TicketEvent | EnvelopeDecodeError | None]:
+    ) -> tuple[
+        Ticket | None,
+        dict[str, str | EnvelopeDecodeError],
+        TicketEvent | EnvelopeDecodeError | None,
+    ]:
         """Read a ticket, role names and its latest ask through one cipher batch."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
@@ -527,7 +531,11 @@ class SqlAlchemyProjectTicketStore:
         project_id: str,
         *,
         ask_key: tuple[int, str, str] | None = None,
-    ) -> tuple[list[SqlProjectTicket], dict[str, str], TicketEvent | EnvelopeDecodeError | None]:
+    ) -> tuple[
+        list[SqlProjectTicket],
+        dict[str, str | EnvelopeDecodeError],
+        TicketEvent | EnvelopeDecodeError | None,
+    ]:
         from omnigent.factory.identity_store import IDENTITY_MAX_COUNT
 
         raw = list(session.execute(envelope_row_query(query, SqlProjectTicket)))
@@ -565,15 +573,9 @@ class SqlAlchemyProjectTicketStore:
         )
         extras.extend((row[1], payload_type) for row in ask_rows)
         rows, opened = open_envelope_rows_with_values(raw, SqlProjectTicket, extras)
-        for row, value in zip(names, opened[: len(names)], strict=True):
-            if isinstance(value, EnvelopeDecodeError):
-                _logger.error(
-                    "Unreadable stored content in %s at %s", identity.__tablename__, row[0]
-                )
-                raise value
-        role_names: dict[str, str] = {}
+        role_names: dict[str, str | EnvelopeDecodeError] = {}
         for row, name in zip(names, opened[: len(names)], strict=True):
-            assert isinstance(name, str)
+            assert isinstance(name, str | EnvelopeDecodeError)
             role_names[row[0]] = name
         latest: TicketEvent | EnvelopeDecodeError | None = None
         if ask_rows and isinstance(opened[-1], EnvelopeDecodeError):
@@ -602,7 +604,7 @@ class SqlAlchemyProjectTicketStore:
         stage_id: str | None = None,
         after: str | None = None,
         limit: int = 50,
-    ) -> tuple[Page[Ticket], dict[str, str]]:
+    ) -> tuple[Page[Ticket], dict[str, str | EnvelopeDecodeError]]:
         """Open a board page and role names through one cipher batch."""
         return self._list_tickets(
             project_id,
@@ -620,7 +622,7 @@ class SqlAlchemyProjectTicketStore:
         after: str | None = None,
         limit: int = 50,
         include_roles: bool = False,
-    ) -> tuple[Page[Ticket], dict[str, str]]:
+    ) -> tuple[Page[Ticket], dict[str, str | EnvelopeDecodeError]]:
         """A project's tickets newest first, optionally in one stage.
 
         Served by ``ix_project_tickets_stage`` or ``ix_project_tickets_created``.
@@ -646,7 +648,7 @@ class SqlAlchemyProjectTicketStore:
         stmt = stmt.order_by(SqlProjectTicket.created_at.desc(), SqlProjectTicket.id.desc()).limit(
             limit + 1
         )
-        names: dict[str, str] = {}
+        names: dict[str, str | EnvelopeDecodeError] = {}
         with self._session("list_tickets") as session:
             if include_roles:
                 rows, names, _ = self._open_project_page(session, stmt, project_id)

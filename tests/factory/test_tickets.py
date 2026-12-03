@@ -1369,3 +1369,44 @@ def test_damaged_ask_only_blocks_a_ticket_with_an_open_ask(
     else:
         with pytest.raises(envelope.EnvelopeDecodeError):
             tickets.get_ticket(factory, caller, filed["id"])
+
+
+@pytest.mark.parametrize("assigned", [False, True])
+def test_damaged_role_name_only_blocks_views_that_need_roles(
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch, assigned: bool
+) -> None:
+    from sqlalchemy import LargeBinary, literal, update
+
+    from omnigent.db import envelope
+    from omnigent.db.db_models import SqlProjectIdentity
+    from tests.db.test_envelope import _BatchCipher
+
+    monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+    role = factory.identities.create_identity(project.id, name="Builder", actor_user_id=OWNER)
+    caller = _as(project)
+    filed = tickets.create_ticket(
+        factory,
+        caller,
+        title="Readable ticket",
+        labels=[{"key": "assignee", "value": role.name}] if assigned else [],
+    )
+    with factory.tickets._session("damage_role_name") as session:
+        session.execute(
+            update(SqlProjectIdentity)
+            .where(
+                SqlProjectIdentity.project_id == project.id,
+                SqlProjectIdentity.id == role.id,
+            )
+            .values(name=literal(b"invalid-envelope", type_=LargeBinary))
+        )
+    for read in (
+        lambda: tickets.get_ticket(factory, caller, filed["id"]),
+        lambda: tickets.list_tickets(factory, caller),
+    ):
+        if assigned:
+            with pytest.raises(envelope.EnvelopeDecodeError):
+                read()
+        else:
+            result = read()
+            view = result["data"][0] if "data" in result else result
+            assert view["title"] == "Readable ticket"
