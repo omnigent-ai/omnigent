@@ -543,9 +543,6 @@ def test_pr_references_show_one_hover_card_at_a_time(
     page.mouse.move(0, 0)
     second.hover()
     expect(cards.last).to_contain_text("Trim tabs as well as spaces", timeout=10_000)
-    capture = os.environ.get("HOVER_CARD_CAPTURE")
-    if capture:
-        page.screenshot(path=capture)
     expect(cards).to_have_count(1)
 
 

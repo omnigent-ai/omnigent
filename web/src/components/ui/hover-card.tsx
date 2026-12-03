@@ -4,20 +4,20 @@ import * as HoverCardPrimitive from "radix-ui/hover-card";
 import { getEmbedRoot } from "@/lib/host";
 import { cn } from "@/lib/utils";
 
-/** Closes the hover card that's open now, if any. */
-let closeOpenHoverCard: (() => void) | null = null;
+/** How to ask each open hover card to close. */
+const openHoverCards = new Set<() => void>();
 
 /**
- * Makes `close` the open card's, closing the one open before it, so moving between triggers
- * never stacks cards. Radix keeps a card open past pointer leave while the page has a text
- * selection. Returns a release for when this card closes.
+ * Asks every other open card to close, so moving between triggers never stacks cards: Radix
+ * keeps a card open past pointer leave while the page has a text selection. A controlled card
+ * may refuse, as one its menu holds open does; it stays tracked and is asked again when the
+ * next card opens. Returns a release for when this card closes.
  */
 function claimOpenHoverCard(close: () => void): () => void {
-  const previous = closeOpenHoverCard;
-  closeOpenHoverCard = close;
-  previous?.();
+  for (const other of [...openHoverCards]) other();
+  openHoverCards.add(close);
   return () => {
-    if (closeOpenHoverCard === close) closeOpenHoverCard = null;
+    openHoverCards.delete(close);
   };
 }
 
@@ -39,7 +39,9 @@ function HoverCard({
     [controlled, onOpenChange],
   );
   const latestChangeOpen = React.useRef(changeOpen);
-  latestChangeOpen.current = changeOpen;
+  React.useLayoutEffect(() => {
+    latestChangeOpen.current = changeOpen;
+  });
   // Before paint, so the card it replaces never shows beside it.
   React.useLayoutEffect(() => {
     if (!open) return;
