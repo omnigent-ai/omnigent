@@ -372,6 +372,190 @@ def test_a_ticket_finishes_in_a_done_or_cancelled_end_stage_and_can_be_reopened(
     assert "only for a ticket in an end stage" in refused.message
 
 
+def test_a_ticket_finished_when_it_entered_the_end_stages_it_is_in(
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = iter(range(1_800_000_000, 1_800_100_000, 7))
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: next(clock))
+    # Two moves a page, so the latest run of moves into end stages spans pages.
+    monkeypatch.setattr(tickets, "COMPLETION_FIRST_PAGE", 2)
+    monkeypatch.setattr(tickets, "COMPLETION_PAGE", 2)
+    edited = _end_stage_project(factory, project)
+    owner = _as(edited)
+
+    def moved(ticket: str, *stages: str) -> int:
+        for stage in stages:
+            tickets.update_ticket(factory, owner, ticket, stage_id=stage)
+        latest = factory.tickets.latest_event(project.id, ticket, "updated")
+        assert latest is not None
+        return latest.created_at
+
+    def finished(ticket: str) -> int | None:
+        return tickets.get_ticket(factory, owner, ticket)["completed_at"]
+
+    def since(at: int) -> list[str]:
+        page = tickets.list_tickets(factory, owner, completed_since=at)
+        return [row["id"] for row in page["data"]]
+
+    ticket = _file(factory, edited)
+    moved(ticket, "review")
+    assert finished(ticket) is None
+    first = moved(ticket, "merged")
+    assert finished(ticket) == first
+    old = _file(factory, edited, "Old work")
+    old_finish = moved(old, "merged")
+    # Other edits, comments and moves between end stages keep the date.
+    tickets.update_ticket(factory, owner, ticket, add_labels=[{"key": "kind", "value": "fix"}])
+    tickets.comment_on_ticket(factory, owner, ticket, text="Shipped")
+    moved(ticket, "dropped", "merged", "dropped")
+    assert finished(ticket) == first
+    # Reopening clears it, and finishing again starts a new one.
+    moved(ticket, "open")
+    assert finished(ticket) is None
+    second = moved(ticket, "merged")
+    assert finished(ticket) == second > first
+    # Merged before then and cancelled since doesn't count as finishing since then.
+    moved(old, "dropped")
+    assert finished(old) == old_finish
+    created_done = tickets.create_ticket(factory, owner, title="Filed done", stage_id="merged")
+    assert created_done["completed_at"] is None
+    assert since(second) == [ticket]
+    assert since(old_finish) == [old, ticket]
+    assert since(second + 1) == []
+
+
+def _end_stage_project(factory: FactoryRuntime, project: Project) -> Project:
+    """*project* with Review, Merged (done) and Dropped (cancelled) after Open."""
+    factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        document={
+            "stages": [
+                {"id": "open", "name": "Open"},
+                {"id": "review", "name": "Review"},
+                {"id": "merged", "name": "Merged", "is_complete": True, "outcome": "done"},
+                {"id": "dropped", "name": "Dropped", "is_complete": True, "outcome": "cancelled"},
+            ]
+        },
+        moves={},
+    )
+    edited = factory.project(project.id)
+    assert edited is not None
+    return edited
+
+
+def test_finished_since_pages_through_a_bounded_read_of_the_board(
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = iter(range(1_800_000_000, 1_800_100_000, 7))
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: next(clock))
+    project = _end_stage_project(factory, project)
+    owner = _as(project)
+    finished = []
+    for index in range(6):
+        ticket = _file(factory, project, f"Ticket {index}")
+        if index % 2 == 0:
+            tickets.update_ticket(factory, owner, ticket, stage_id="merged")
+            finished.append(ticket)
+    # An activity budget of one read: each call still gets past one ticket, then stops.
+    monkeypatch.setattr(tickets, "COMPLETED_SINCE_EVENT_BUDGET", 1)
+    listed, sizes, cursor = [], [], None
+    while True:
+        page = tickets.list_tickets(factory, owner, completed_since=0, after=cursor, limit=10)
+        listed += [row["id"] for row in page["data"]]
+        sizes.append(len(page["data"]))
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert listed == finished[::-1]
+    # The budget lets each call finish one ticket before it stops.
+    assert max(sizes) == 1
+
+
+def test_finished_since_stops_reading_a_ticket_once_it_finished_too_early(
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = iter(range(1_800_000_000, 1_800_100_000, 7))
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: next(clock))
+    project = _end_stage_project(factory, project)
+    owner = _as(project)
+    ticket = _file(factory, project)
+    tickets.update_ticket(factory, owner, ticket, stage_id="merged")
+    for index in range(30):
+        tickets.update_ticket(
+            factory, owner, ticket, add_labels=[{"key": "kind", "value": f"k{index}"}]
+        )
+    since = next(clock)
+    tickets.update_ticket(factory, owner, ticket, add_labels=[{"key": "kind", "value": "late"}])
+    read: list[int] = []
+    recent = factory.tickets.recent_events
+
+    def counted(*args: Any, **kwargs: Any) -> list[ticket_store.TicketEvent]:
+        events = recent(*args, **kwargs)
+        read.append(len(events))
+        return events
+
+    monkeypatch.setattr(factory.tickets, "recent_events", counted)
+    assert tickets.list_tickets(factory, owner, completed_since=since)["data"] == []
+    # Only the first page: an edit before *since* with no move yet settles it.
+    assert read == [tickets.COMPLETION_FIRST_PAGE]
+
+
+def test_a_finish_date_follows_stage_edits(
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = iter(range(1_800_000_000, 1_800_100_000, 7))
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: next(clock))
+    project = _end_stage_project(factory, project)
+    owner = _as(project)
+    merged, reviewing = _file(factory, project, "Merged"), _file(factory, project, "Review")
+    tickets.update_ticket(factory, owner, merged, stage_id="merged")
+    merged_at = tickets.get_ticket(factory, owner, merged)["completed_at"]
+    tickets.update_ticket(factory, owner, reviewing, stage_id="review")
+    review_move = factory.tickets.latest_event(project.id, reviewing, "updated")
+    assert review_move is not None and merged_at is not None
+    # Removing Merged moves its tickets to Dropped, which keeps the date; making Review
+    # an end stage finishes its tickets when they moved there.
+    factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        document={
+            "stages": [
+                {"id": "open", "name": "Open"},
+                {"id": "review", "name": "Review", "is_complete": True, "outcome": "done"},
+                {"id": "dropped", "name": "Dropped", "is_complete": True, "outcome": "cancelled"},
+            ]
+        },
+        moves={"merged": "dropped"},
+    )
+    edited = factory.project(project.id)
+    assert edited is not None
+    owner = _as(edited)
+    assert tickets.get_ticket(factory, owner, merged)["completed_at"] == merged_at
+    assert tickets.get_ticket(factory, owner, reviewing)["completed_at"] == review_move.created_at
+    listed = tickets.list_tickets(factory, owner, completed_since=0)["data"]
+    assert [row["id"] for row in listed] == [reviewing, merged]
+    # A ticket at its activity limit moves without an entry, and shows no date.
+    tickets.update_ticket(factory, owner, merged, stage_id="review")
+    full = factory.tickets.get_ticket(project.id, merged)
+    assert full is not None
+    monkeypatch.setattr(ticket_store, "TICKET_EVENT_CAP", full.next_event_position)
+    factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        document={
+            "stages": [
+                {"id": "open", "name": "Open"},
+                {"id": "dropped", "name": "Dropped", "is_complete": True, "outcome": "cancelled"},
+            ]
+        },
+        moves={"review": "dropped"},
+    )
+    edited = factory.project(project.id)
+    assert edited is not None
+    assert tickets.get_ticket(factory, _as(edited), merged)["completed_at"] is None
+
+
 def test_assignees_store_the_role_id_and_show_its_current_name(
     factory: FactoryRuntime, project: Project
 ) -> None:
@@ -593,13 +777,13 @@ def test_search_reads_titles_and_descriptions_in_bounded_pages(
     )
 
     # Each call reads a bounded window; its cursor resumes the scan, even mid-page.
-    full_scan = tickets.SEARCH_SCAN_MAX
-    monkeypatch.setattr(tickets, "SEARCH_SCAN_MAX", 2)
+    full_scan = tickets.SCAN_MAX
+    monkeypatch.setattr(tickets, "SCAN_MAX", 2)
     first = tickets.search_tickets(factory, owner, "login")
     assert first["data"] == [] and first["next_cursor"] is not None
     second = tickets.search_tickets(factory, owner, "login", after=first["next_cursor"])
     assert [item["id"] for item in second["data"]] == [described, title_hit]
-    monkeypatch.setattr(tickets, "SEARCH_SCAN_MAX", full_scan)
+    monkeypatch.setattr(tickets, "SCAN_MAX", full_scan)
     one = tickets.search_tickets(factory, owner, "login", limit=1)
     assert [item["id"] for item in one["data"]] == [described]
     rest = tickets.search_tickets(factory, owner, "login", after=one["next_cursor"])

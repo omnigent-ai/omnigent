@@ -364,6 +364,23 @@ async def test_end_stages_and_outcomes_round_trip_and_an_edit_leaving_them_out_k
     refused = await client.put(url, json=misplaced, headers=AS_ALICE)
     assert refused.status_code == 400
     assert "end stages must come after every active stage" in refused.text
+    # A ticket moved into an end stage reads with when it finished, and lists by it.
+    tickets_url = f"/v1/projects/{project_id}/tickets"
+    filed = await client.post(tickets_url, json={"title": "Ship it"}, headers=AS_ALICE)
+    ticket_id = filed.json()["id"]
+    assert filed.json()["completed_at"] is None
+    await client.patch(
+        f"{tickets_url}/{ticket_id}", json={"stage_id": "dropped"}, headers=AS_ALICE
+    )
+    read = (await client.get(f"{tickets_url}/{ticket_id}", headers=AS_ALICE)).json()
+    assert isinstance(read["completed_at"], int)
+    since = read["completed_at"]
+    listed = await client.get(tickets_url, params={"completed_since": since}, headers=AS_ALICE)
+    assert [(row["id"], row["completed_at"]) for row in listed.json()["data"]] == [
+        (ticket_id, since)
+    ]
+    later = await client.get(tickets_url, params={"completed_since": since + 1}, headers=AS_ALICE)
+    assert later.json()["data"] == []
 
 
 def _actor() -> Any:

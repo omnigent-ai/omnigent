@@ -22,10 +22,10 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, TypeVar
 
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -69,6 +69,7 @@ from omnigent.factory.signoffs import (
 )
 from omnigent.factory.stages import Stage, Stages, project_stages
 from omnigent.factory.ticket_store import (
+    EVENT_PAGE_MAX,
     HANDOFF_PAYLOAD_KEY,
     RELATED_IDS_MAX,
     TICKET_PAGE_MAX,
@@ -100,11 +101,20 @@ FINAL_UPDATE_MIN_CHARS = 160
 FINAL_UPDATE_MIN_PROSE_WORDS = 25
 #: Most tickets the board summary counts in one stage; it says "more" past that.
 SUMMARY_STAGE_COUNT_MAX = 500
-#: Most tickets one search call reads, newest first; its cursor resumes the scan.
-SEARCH_SCAN_MAX = 500
+#: Most tickets one search or ``completed_since`` call reads, newest first; its cursor
+#: resumes the scan.
+SCAN_MAX = 500
 SEARCH_PAGE_DEFAULT = 20
 SEARCH_TERMS_MAX = 8
 SEARCH_SNIPPET_CHARS = 160
+#: Stage moves a completion-date read takes at a time, newest first: a few, then pages.
+COMPLETION_FIRST_PAGE = 10
+COMPLETION_PAGE = EVENT_PAGE_MAX
+#: Activity reads one ``completed_since`` listing makes before it stops at a ticket:
+#: each history read counts one, plus one per entry it returns.
+COMPLETED_SINCE_EVENT_BUDGET = 1_000
+
+_Hit = TypeVar("_Hit")
 
 _CODE_OR_LINK = re.compile(r"`[^`]*`|https?://\S+|\S*/\S+")
 _IDENTIFIER = re.compile(r"\b(?=[0-9a-f]*\d)[0-9a-f]{7,}\b", re.IGNORECASE)
@@ -467,9 +477,11 @@ def _with_ask(
     ticket: Ticket,
     raised: TicketEvent | None = None,
 ) -> dict[str, Any]:
-    """*ticket* with its open ask: why, who it's routed to and its question.
+    """*ticket* with its open ask, why, who it's routed to and its question, and when it
+    finished (see :func:`completed_at`).
 
-    Reads the latest ``ask`` event, by index, only while ``needs-human`` is set.
+    Reads the latest ``ask`` event, by index, only while ``needs-human`` is set, and its
+    stage moves only while it's in an end stage.
     """
     ask = None
     if needs_human(ticket.labels) is not None:
@@ -483,6 +495,7 @@ def _with_ask(
     return {
         **_shown(factory, caller.project, ticket),
         "ask": ask.view() if ask is not None else None,
+        "completed_at": completed_at(factory, ticket, _stages(caller.project)),
     }
 
 
@@ -998,8 +1011,76 @@ def _found(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> Ti
     return ticket
 
 
+def completed_at(factory: FactoryRuntime, ticket: Ticket, stages: Stages) -> int | None:
+    """When *ticket* entered the end stages it's in now, or ``None`` outside them.
+
+    That's the first move of its latest run of moves into end stages, so moving between
+    end stages keeps the date and reopening starts a new one. A move counts by its
+    stage as the project defines it now, or as the move recorded it for a stage since
+    removed, so a stage made an end stage later dates its tickets from when they moved
+    there, not from the edit. The moves are read newest first, a page at a time, back to the move
+    before that run. A ticket created in an end stage and never moved into one has no
+    date. A stage edit moves a ticket at its activity limit without an entry, so such
+    a ticket may show no date, or the date it last entered the end stages on record.
+    """
+    return _completion(factory, ticket, stages)
+
+
+@dataclass
+class _EventBudget:
+    """Activity reads a listing may still make, counting each read and its entries."""
+
+    left: int
+
+
+def _ends_tickets(stages: Stages, moved_to: Mapping[str, Any]) -> bool:
+    stage = stages.get(str(moved_to.get("id")))
+    return stage.is_complete if stage is not None else moved_to.get("is_complete") is True
+
+
+def _completion(
+    factory: FactoryRuntime,
+    ticket: Ticket,
+    stages: Stages,
+    *,
+    since: int | None = None,
+    budget: _EventBudget | None = None,
+) -> int | None:
+    """:func:`completed_at`, or with *since*, ``None`` as soon as the date is known to be
+    earlier than it. The entries it reads count against *budget*."""
+    stage = stages.get(ticket.stage_id)
+    if stage is None or not stage.is_complete:
+        return None
+    first: int | None = None
+    before, page = ticket.next_event_position, COMPLETION_FIRST_PAGE
+    while True:
+        events = factory.tickets.recent_events(
+            ticket.project_id, ticket.id, "updated", before=before, limit=page
+        )
+        if budget is not None:
+            budget.left -= 1 + len(events)
+        for event in events:
+            older = since is not None and event.created_at < since
+            moved_to = event.payload.get("stage")
+            if not isinstance(moved_to, Mapping):
+                # Its move into its stage is older still, so it finished before *since*.
+                if older and first is None:
+                    return None
+                continue
+            if first is None and moved_to.get("id") != ticket.stage_id:
+                return None
+            if not _ends_tickets(stages, moved_to):
+                return first
+            if older:
+                return None
+            first = event.created_at
+        if len(events) < page:
+            return first
+        before, page = events[-1].position, COMPLETION_PAGE
+
+
 def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> dict[str, Any]:
-    """A ticket, with its open ask: why, who it's routed to and its question."""
+    """A ticket, with its open ask and when it finished (see :func:`completed_at`)."""
     require_level(caller, LEVEL_READ)
     return _with_ask(factory, caller, _found(factory, caller, ticket_id))
 
@@ -1011,9 +1092,23 @@ def list_tickets(
     stage_id: str | None = None,
     after: str | None = None,
     limit: int = 50,
+    completed_since: int | None = None,
 ) -> dict[str, Any]:
-    """One page of the project's tickets, newest first, optionally in one stage."""
+    """One page of the project's tickets, newest first, optionally in one stage.
+
+    With *completed_since*, only tickets that finished at or after it (see
+    :func:`completed_at`), each with its ``completed_at``, still newest filed first. A
+    call reads at most :data:`SCAN_MAX` tickets and about
+    :data:`COMPLETED_SINCE_EVENT_BUDGET` activity reads, so a page can hold few or none
+    while ``next_cursor`` continues. A ticket with only comments since then still costs
+    one indexed read of up to :data:`COMPLETION_FIRST_PAGE` entries, so a call may make
+    one per ticket it reads.
+    """
     require_level(caller, LEVEL_READ)
+    if completed_since is not None:
+        return _finished_since(
+            factory, caller, completed_since, stage_id=stage_id, after=after, limit=limit
+        )
     with _store_errors():
         page = factory.tickets.list_tickets(
             caller.project.id, stage_id=stage_id, after=after, limit=_page(limit)
@@ -1147,6 +1242,84 @@ def _match(ticket: Ticket, terms: list[str]) -> dict[str, str] | None:
     return {"field": "description", "snippet": search_snippet(ticket.description, terms[0])}
 
 
+class _ScanStop(Exception):
+    """Raised by a scan's *hit* to end the call before the ticket it was given."""
+
+
+def _scan(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    hit: Callable[[Ticket], _Hit | None],
+    *,
+    stage_id: str | None,
+    after: str | None,
+    limit: int,
+) -> tuple[list[tuple[Ticket, _Hit]], str | None]:
+    """Up to *limit* of the project's tickets, newest first, that *hit* finds something
+    in, reading at most :data:`SCAN_MAX` of them; the cursor resumes after the last one
+    read, or is ``None`` when none are left. *hit* may raise :class:`_ScanStop` to end
+    the call before a ticket, which the cursor then resumes at."""
+    found: list[tuple[Ticket, _Hit]] = []
+    cursor, scanned, more = after, 0, True
+    while more and scanned < SCAN_MAX and len(found) < limit:
+        with _store_errors():
+            page = factory.tickets.list_tickets(
+                caller.project.id,
+                stage_id=stage_id,
+                after=cursor,
+                limit=min(TICKET_PAGE_MAX, SCAN_MAX - scanned),
+            )
+        more = page.next_cursor is not None
+        for index, ticket in enumerate(page.items):
+            try:
+                found_in = hit(ticket)
+            except _ScanStop:
+                return found, cursor
+            scanned += 1
+            cursor = ticket_cursor(ticket)
+            if found_in is not None:
+                found.append((ticket, found_in))
+                if len(found) == limit:
+                    more = more or index < len(page.items) - 1
+                    break
+    return found, cursor if more else None
+
+
+def _finished_since(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    since: int,
+    *,
+    stage_id: str | None,
+    after: str | None,
+    limit: int,
+) -> dict[str, Any]:
+    stages = _stages(caller.project)
+    end_ids = {stage.id for stage in stages.end_stages}
+    budget = _EventBudget(COMPLETED_SINCE_EVENT_BUDGET)
+
+    def finished(ticket: Ticket) -> int | None:
+        # A ticket that finished since then has changed since then, so the rest are skipped.
+        if ticket.stage_id not in end_ids or ticket.updated_at < since:
+            return None
+        # A ticket that has begun always ends, so each call gets past at least one.
+        if budget.left <= 0:
+            raise _ScanStop
+        return _completion(factory, ticket, stages, since=since, budget=budget)
+
+    found, cursor = _scan(
+        factory, caller, finished, stage_id=stage_id, after=after, limit=_page(limit)
+    )
+    roles = _roles_for(factory, caller.project, [ticket.labels for ticket, _ in found])
+    return {
+        "data": [
+            {**ticket_view(ticket, roles), "completed_at": finished_at}
+            for ticket, finished_at in found
+        ],
+        "next_cursor": cursor,
+    }
+
+
 def search_tickets(
     factory: FactoryRuntime,
     caller: FactoryCaller,
@@ -1158,35 +1331,23 @@ def search_tickets(
 ) -> dict[str, Any]:
     """Tickets whose title or description holds every word of *query*, newest first.
 
-    One call reads at most :data:`SEARCH_SCAN_MAX` tickets; ``next_cursor`` resumes
+    One call reads at most :data:`SCAN_MAX` tickets; ``next_cursor`` resumes
     from the last one it read, so a long board is searched page by page.
     """
     require_level(caller, LEVEL_READ)
     terms = search_terms(query)
     if not terms:
         raise _invalid("Search for at least one word")
-    limit = _page(limit)
-    found: list[tuple[Ticket, dict[str, str]]] = []
-    cursor, scanned, more = after, 0, True
-    while more and scanned < SEARCH_SCAN_MAX and len(found) < limit:
-        with _store_errors():
-            page = factory.tickets.list_tickets(
-                caller.project.id,
-                stage_id=stage_id,
-                after=cursor,
-                limit=min(TICKET_PAGE_MAX, SEARCH_SCAN_MAX - scanned),
-            )
-        more = page.next_cursor is not None
-        for index, ticket in enumerate(page.items):
-            scanned += 1
-            cursor = ticket_cursor(ticket)
-            if (hit := _match(ticket, terms)) is not None:
-                found.append((ticket, hit))
-                if len(found) == limit:
-                    more = more or index < len(page.items) - 1
-                    break
+    found, cursor = _scan(
+        factory,
+        caller,
+        lambda ticket: _match(ticket, terms),
+        stage_id=stage_id,
+        after=after,
+        limit=_page(limit),
+    )
     roles = _roles_for(factory, caller.project, [ticket.labels for ticket, _ in found])
     return {
         "data": [{**ticket_view(ticket, roles), "match": hit} for ticket, hit in found],
-        "next_cursor": cursor if more else None,
+        "next_cursor": cursor,
     }
