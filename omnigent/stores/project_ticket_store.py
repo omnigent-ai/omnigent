@@ -700,13 +700,23 @@ class ProjectTicketStore:
 
     @staticmethod
     def _project(
-        session: Session, project_id: str, user_id: str | None, *, write: bool = False
+        session: Session,
+        project_id: str,
+        user_id: str | None,
+        *,
+        write: bool = False,
+        lock: bool = False,
     ) -> SqlProject:
+        """The project, if *user_id* may see it.
+
+        :param write: Lock the row and require an active account, for a write.
+        :param lock: Lock the row without the account check, for upkeep done on a read.
+        """
         stmt = select(SqlProject).where(
             SqlProject.workspace_id == current_workspace_id(),
             SqlProject.id == _identifier(project_id),
         )
-        project = session.scalar(stmt.with_for_update() if write else stmt)
+        project = session.scalar(stmt.with_for_update() if write or lock else stmt)
         if project is None or project_role(session, project, user_id) is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if write:
@@ -798,7 +808,10 @@ class ProjectTicketStore:
                 return True
 
         def build(session: Session) -> bool:
-            project = self._project(session, project_id, user_id)
+            # Lock the project row first, as ticket writes do. Two first reads then build
+            # one after the other, and the second finds the first's marker. A ticket move
+            # runs wholly before or after a build, so neither side misses it.
+            project = self._project(session, project_id, user_id, lock=True)
             key = (project.workspace_id, project.id)
             if session.get(SqlProjectTicketStageMoveBuild, key) is not None:
                 return True

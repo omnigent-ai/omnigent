@@ -1,4 +1,8 @@
+import contextvars
 import random
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from uuid import uuid4
 
@@ -11,6 +15,7 @@ from omnigent.db.db_models import (
     SqlProject,
     SqlProjectTicket,
     SqlProjectTicketEvent,
+    SqlProjectTicketStageMoveBuild,
     workspace_scope,
 )
 from omnigent.db.utils import get_or_create_engine
@@ -40,6 +45,45 @@ def board(db_uri):
     projects = SqlAlchemyProjectStore(db_uri)
     project = projects.create(uuid4().hex, "Board", "alice")
     return ProjectTicketStore(db_uri), projects, project
+
+
+def test_two_first_reads_at_once_build_the_stage_moves_once(board):
+    """Reads that both find the moves unbuilt don't collide: the second waits, then sees them."""
+    tickets, _, project = board
+    actor = TicketActor("alice")
+    for title in ("One", "Two"):
+        made = tickets.create(project.id, CreateTicket(title=title), actor)
+        for stage_id in ("in_progress", "done"):
+            tickets.update(project.id, made["id"], UpdateTicket(stage_id=stage_id), actor)
+    replayed = tickets.stage_histories(project.id, user_id="alice")
+
+    def slow_resolver(_project):
+        # Hold each build open, so the second read arrives while the first is building.
+        time.sleep(0.5)
+        return lambda _move: "user:alice@example.com"
+
+    tickets.set_move_member_resolver(slow_resolver)
+    gate = threading.Barrier(2)
+
+    def first_read():
+        gate.wait(timeout=10)
+        return tickets.stage_histories(project.id, user_id="alice")
+
+    with ThreadPoolExecutor(2) as pool:
+        reads = [pool.submit(contextvars.copy_context().run, first_read) for _ in range(2)]
+        built = [read.result(timeout=60) for read in reads]
+    for histories in built:
+        assert {
+            ticket_id: [{k: v for k, v in entry.items() if k != "member_key"} for entry in history]
+            for ticket_id, history in histories.items()
+        } == replayed
+    with tickets._session("count_stage_move_builds") as session:
+        markers = session.scalars(
+            select(SqlProjectTicketStageMoveBuild).where(
+                SqlProjectTicketStageMoveBuild.project_id == project.id
+            )
+        ).all()
+    assert len(markers) == 1
 
 
 def test_only_a_real_edit_or_a_note_for_people_changes_the_card_summary(board):
