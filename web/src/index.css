@@ -1498,11 +1498,6 @@ html[data-electron-mac] .breadcrumb-folder {
   overflow: hidden;
 }
 
-/* A phone conversation's title row sits under the header's controls, so content clears both. */
-:root:has(.chat-header[data-session-title-row]) {
-  --omnigent-header-height: calc(76px + 3.5rem);
-}
-
 /* Native shells render beneath the status bar at every width. Keep floating
  * chat controls and the pinned task preview below its safe area. Wide headers
  * have too little space around 44px controls to overlap the status-bar inset. */

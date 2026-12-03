@@ -59,7 +59,6 @@ import { SidebarOpenButton } from "./SidebarOpenButton";
 import { MobileHeaderButton, MobileHeaderButtonGroup } from "./MobileHeaderButton";
 import { MobileHeaderControlsSlot } from "./MobileHeaderControlsSlot";
 import { SessionMenuHeader } from "./SessionMenuHeader";
-import { PhoneSessionTitle } from "./PhoneSessionTitle";
 
 /**
  * Gating flags + handlers for the mobile workspace-rail entries (Files ·
@@ -593,15 +592,8 @@ export function ChatHeader({
         title={conversationTitle ?? UNTITLED_CONVERSATION_LABEL}
       />
     ) : null;
-  // Phones have no room for the breadcrumb beside the controls, so a top-level session's title
-  // and project get their own row below them; a sub-agent keeps its Back link instead.
-  const phoneTitle =
-    isMobile && !settingsMode && !canvas && !titleLinkTo && conversationId && conversationTitle
-      ? conversationTitle
-      : null;
   return (
     <header
-      data-session-title-row={phoneTitle ? "" : undefined}
       className={cn(
         // Desktop sessions fade scrolling content behind the header.
         // Mobile keeps only the individual glass button surfaces.
@@ -678,9 +670,6 @@ export function ChatHeader({
         )}
         {hasPageTitle && pageTitle}
       </div>
-      {phoneTitle && (
-        <PhoneSessionTitle title={phoneTitle} projectName={projectName} projectIcon={projectIcon} />
-      )}
 
       <MobileHeaderButtonGroup className="flex items-center gap-2 max-md:empty:hidden">
         {isMobile && !settingsMode && (

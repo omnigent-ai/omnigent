@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
@@ -450,30 +450,26 @@ describe("ChatHeader — conversation breadcrumb", () => {
     expect(screen.queryByRole("navigation", { name: "Conversation" })).toBeNull();
   });
 
-  it.each([false, true])(
-    "shows the top-level title in the breadcrumb on desktop (mobile=%s)",
-    (mobile) => {
-      isMobileMock.mockReturnValue(mobile);
-      renderHeader({
-        sidebarOpen: true,
-        conversationId: "conv-1",
-        conversationTitle: "Fix the login bug",
-      });
-      if (mobile) {
-        // Phones keep the breadcrumb out of the header row; the title gets its own row.
-        expect(screen.queryByRole("navigation", { name: "Conversation" })).toBeNull();
-        expect(screen.getByTestId("phone-session-title")).toHaveTextContent("Fix the login bug");
-        return;
-      }
-      const title = screen.getByText("Fix the login bug");
-      expect(title).toBeInTheDocument();
-      // Top-level has nowhere to climb, so the title is not a link.
-      expect(title.closest("a")).toBeNull();
-      expect(screen.queryByLabelText(/^Project:/)).toBeNull();
-      // No sub-agent segment.
-      expect(screen.queryByText("Sub-agent")).toBeNull();
-    },
-  );
+  it.each([false, true])("shows the top-level title only on desktop (mobile=%s)", (mobile) => {
+    isMobileMock.mockReturnValue(mobile);
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: "conv-1",
+      conversationTitle: "Fix the login bug",
+    });
+    if (mobile) {
+      expect(screen.queryByText("Fix the login bug")).toBeNull();
+      expect(screen.queryByRole("navigation", { name: "Conversation" })).toBeNull();
+      return;
+    }
+    const title = screen.getByText("Fix the login bug");
+    expect(title).toBeInTheDocument();
+    // Top-level has nowhere to climb, so the title is not a link.
+    expect(title.closest("a")).toBeNull();
+    expect(screen.queryByLabelText(/^Project:/)).toBeNull();
+    // No sub-agent segment.
+    expect(screen.queryByText("Sub-agent")).toBeNull();
+  });
 
   it("prefixes a folder with the project name in its tooltip when filed", () => {
     renderHeader({
@@ -975,11 +971,7 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
     expect(trigger.closest("nav.conversation-breadcrumb")).toBeNull();
     // Rightmost control in the header's action cluster.
     expect(trigger.parentElement?.lastElementChild).toBe(trigger);
-    // The title shows in the phone title row, not a breadcrumb.
-    expect(screen.queryByRole("navigation", { name: "Conversation" })).toBeNull();
-    expect(screen.getByTestId("phone-session-title")).toHaveTextContent(
-      conversation.title as string,
-    );
+    expect(screen.queryByText(conversation.title as string)).toBeNull();
   });
 
   it("keeps the mobile Share / Agent info analytics on the owner-managed path", () => {
@@ -1283,59 +1275,5 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
     expect(screen.queryByRole("button", { name: "Conversation actions" })).toBeNull();
     expect(screen.getByRole("link", { name: "Back to parent session" })).toBeInTheDocument();
     expect(screen.getByText("reviewer")).toBeInTheDocument();
-  });
-});
-
-describe("ChatHeader — phone session title", () => {
-  const LONG_TITLE = "Investigate duplicate retry jobs in the background worker";
-
-  it("names the session and its project under the phone controls, in full on tap", async () => {
-    isMobileMock.mockReturnValue(true);
-    const { container } = renderHeader({
-      sidebarOpen: false,
-      conversationId: "c1",
-      conversationTitle: LONG_TITLE,
-      projectName: "Background jobs",
-    });
-    const row = screen.getByTestId("phone-session-title");
-    expect(row).toHaveAccessibleName(`Session: ${LONG_TITLE}, in Background jobs. Show full names`);
-    expect(row).toHaveTextContent("Background jobs");
-    expect(row).toHaveTextContent(LONG_TITLE);
-    // The page reserves room for the row through this marker.
-    expect(container.querySelector("header")).toHaveAttribute("data-session-title-row");
-
-    fireEvent.click(row);
-    const card = await screen.findByRole("dialog", { name: "Session and project" });
-    expect(card).toHaveTextContent(LONG_TITLE);
-    expect(screen.getByRole("link", { name: "Open project" })).toHaveAttribute(
-      "href",
-      "/projects/Background%20jobs",
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  });
-
-  it("shows only the title for a session outside a project", () => {
-    isMobileMock.mockReturnValue(true);
-    renderHeader({ sidebarOpen: false, conversationId: "c1", conversationTitle: "Scratch notes" });
-    expect(screen.getByTestId("phone-session-title")).toHaveAccessibleName(
-      "Session: Scratch notes. Show full names",
-    );
-  });
-
-  it("leaves desktop, sub-agents and settings to their own headers", () => {
-    const base = { sidebarOpen: false, conversationId: "c1", conversationTitle: LONG_TITLE };
-    isMobileMock.mockReturnValue(false);
-    const desktop = renderHeader(base);
-    expect(screen.queryByTestId("phone-session-title")).toBeNull();
-    desktop.unmount();
-
-    isMobileMock.mockReturnValue(true);
-    const child = renderHeader({ ...base, isChildSession: true, titleLinkTo: "/c/parent" });
-    expect(screen.queryByTestId("phone-session-title")).toBeNull();
-    child.unmount();
-
-    renderHeader({ ...base, settingsMode: true });
-    expect(screen.queryByTestId("phone-session-title")).toBeNull();
   });
 });
