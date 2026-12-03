@@ -1334,5 +1334,14 @@ describe("SpaceFrame", () => {
         expect.stringContaining("702 weekly signups"),
       ]);
     });
+
+    it("announces the selection's actions, which a keyboard user reaches from the frame", () => {
+      selectInFrame("conv_story");
+
+      expect(screen.getByRole("status").textContent).toBe(
+        "Text selected. Actions: Reply, Ask in side chat.",
+      );
+      expect(screen.getByRole("button", { name: /Reply/ })).toBeInTheDocument();
+    });
   });
 });

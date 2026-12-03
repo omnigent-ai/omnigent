@@ -191,6 +191,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   // selected (with [data-omnigent-label]); \`occurrence\` tells repeated text in it apart.
   var lastSelection = null;
   var selectionTimer = null;
+  // Whether the current pointer gesture has already reported the selection it left behind.
+  var reportedThisGesture = false;
+  // A selection that is still changing (a drag, a handle, Shift+arrows) is reported once it pauses.
+  var SELECTION_PAUSE_MS = 250;
   function selectionScope(node) {
     var element = node && node.nodeType === 1 ? node : node && node.parentElement;
     return element && element.closest ? element.closest('[data-omnigent-ref]') : null;
@@ -222,6 +226,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       return;
     }
     lastSelection = key;
+    reportedThisGesture = true;
     call('ui.v1.selection', { selection: selection }, {}).then(null, function () {});
   }
   function describe(scope, text, rect, occurrence) {
@@ -255,28 +260,45 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     clearTimeout(selectionTimer);
     selectionTimer = setTimeout(reportSelection, delay);
   }
+  // A pointer release reports a selection that is still waiting for its pause. With nothing pending
+  // it sends nothing, so the release does not repeat what selectionchange already reported.
+  function flushSelectionReport() {
+    if (selectionTimer !== null) scheduleSelectionReport(0);
+  }
   function startSelectionReports() {
     if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
       return;
     }
-    // A new mouse or keyboard selection is reported even when it matches the last one, so the
-    // host shows its buttons again after it dismissed them; "nothing selected" is not repeated.
-    function forgetSelection() {
-      if (lastSelection !== 'null') lastSelection = null;
+    // A new mouse selection is reported even when it matches the last one, so the host shows its
+    // buttons again after it dismissed them; a gesture that already reported its selection does not
+    // repeat it, and "nothing selected" is not repeated either.
+    function beginPointerGesture() {
+      reportedThisGesture = false;
     }
+    function forgetSelection() {
+      if (!reportedThisGesture && lastSelection !== 'null') lastSelection = null;
+    }
+    document.addEventListener('pointerdown', beginPointerGesture, true);
     document.addEventListener('mouseup', function () {
       forgetSelection();
       scheduleSelectionReport(0);
     });
+    document.addEventListener('pointerup', flushSelectionReport);
+    document.addEventListener('touchend', flushSelectionReport);
+    // A keyboard selection (Ctrl+A, Shift+arrows) reaches here through selectionchange, which fires
+    // without any key release. A Shift release only reports a change still waiting for its pause.
     document.addEventListener('keyup', function (event) {
       if (event.shiftKey || event.key === 'Shift') {
-        forgetSelection();
-        scheduleSelectionReport(0);
+        flushSelectionReport();
       }
     });
     document.addEventListener('selectionchange', function () {
       var selected = window.getSelection ? window.getSelection() : null;
-      if (!selected || selected.isCollapsed) scheduleSelectionReport(100);
+      if (!selected || selected.isCollapsed) {
+        scheduleSelectionReport(100);
+      } else {
+        scheduleSelectionReport(SELECTION_PAUSE_MS);
+      }
     });
     document.addEventListener(
       'scroll',

@@ -1376,6 +1376,199 @@ describe("omnigent SDK while the space session starts", () => {
   });
 });
 
+// Selections reach the host on every route a viewer makes one: a mouse release, a touch lift, a
+// keyboard change that never releases a key, or a selection handle dragged after a long press.
+describe("omnigent SDK selection reports", () => {
+  // jsdom has no Selection, so this keeps one document's selected range the way a browser does.
+  function selectionOf() {
+    let range: Range | null = null;
+    return {
+      get rangeCount() {
+        return range ? 1 : 0;
+      },
+      get isCollapsed() {
+        return range === null || range.collapsed;
+      },
+      toString: () => (range ? range.toString() : ""),
+      getRangeAt: () => {
+        if (range === null) throw new Error("The selection has no range");
+        return range;
+      },
+      removeAllRanges: () => {
+        range = null;
+      },
+      addRange: (next: Range) => {
+        range = next;
+      },
+    };
+  }
+
+  // The frame's window has getSelection, which the runtime reads through window.
+  function page(html: string) {
+    const doc = document.implementation.createHTMLDocument("space");
+    doc.body.innerHTML = html;
+    const selection = selectionOf();
+    const runtime = loadRuntime({
+      document: doc,
+      MutationObserver,
+      globals: { getSelection: () => selection },
+    });
+    return { doc, runtime, selection };
+  }
+
+  // Selects `text` as the page's own code would, without any pointer or key event.
+  function selectText(doc: Document, selection: ReturnType<typeof selectionOf>, text: string) {
+    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    while (node && !(node.textContent ?? "").includes(text)) {
+      node = walker.nextNode();
+    }
+    if (!node) throw new Error(`No text node holds ${text}`);
+    const range = doc.createRange();
+    const start = (node.textContent ?? "").indexOf(text);
+    range.setStart(node, start);
+    range.setEnd(node, start + text.length);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  const pause = (ms: number) =>
+    new Promise<void>((resolve) => {
+      setTimeout(resolve, ms);
+    });
+
+  function selectionReports(hostPort: FakePort): string[] {
+    return (hostPort.peer?.posted ?? [])
+      .filter((message) => (message as { method?: string }).method === "ui.v1.selection")
+      .map((message) => {
+        const selection = (message as { params: { selection: { text: string } | null } }).params
+          .selection;
+        return selection === null ? "" : selection.text;
+      });
+  }
+
+  it("reports a selection that changes without a mouse or key release, as a touch long-press does", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await pause(400);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("reports a keyboard selection, such as Ctrl+A, that never gets a keyup", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    doc.dispatchEvent(new KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true }));
+    selectText(doc, selection, "Quarterly signups climbed sharply");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await pause(400);
+
+    expect(selectionReports(hostPort)).toEqual(["Quarterly signups climbed sharply"]);
+  });
+
+  it("waits for a pause before reporting a selection that is still changing", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "Quarterly");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await pause(60);
+    selectText(doc, selection, "Quarterly signups");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await pause(60);
+    selectText(doc, selection, "Quarterly signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await pause(60);
+    expect(selectionReports(hostPort)).toEqual([]);
+
+    await pause(400);
+    expect(selectionReports(hostPort)).toEqual(["Quarterly signups climbed"]);
+  });
+
+  it.each(["pointerup", "touchend"])(
+    "reports a pending selection on %s without waiting for the pause",
+    async (release) => {
+      const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+      const { hostPort } = await connected(runtime);
+
+      selectText(doc, selection, "signups climbed");
+      doc.dispatchEvent(new Event("selectionchange"));
+      doc.dispatchEvent(new Event(release, { bubbles: true }));
+      await pause(0);
+
+      expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+      await pause(400);
+      expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+    },
+  );
+
+  it("reports a selection once for a mouse gesture, however many of its events see it", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    doc.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await pause(400);
+    doc.dispatchEvent(new Event("pointerup", { bubbles: true }));
+    doc.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    await pause(400);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("does not repeat a selection while the page keeps reporting the same one", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    // The page re-applies the same range three times, as a re-rendered selection would.
+    const reapply = async () => {
+      selectText(doc, selection, "signups climbed");
+      doc.dispatchEvent(new Event("selectionchange"));
+      await pause(300);
+    };
+    await reapply();
+    await reapply();
+    await reapply();
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("reports the same selection again after a new mouse gesture, so the host can show its actions again", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await pause(400);
+    doc.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    doc.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    await pause(0);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed", "signups climbed"]);
+  });
+
+  it("reports an empty selection once when the selection changes to nothing", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await pause(400);
+    selection.removeAllRanges();
+    doc.dispatchEvent(new Event("selectionchange"));
+    await pause(300);
+    doc.dispatchEvent(new Event("selectionchange"));
+    await pause(300);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed", ""]);
+  });
+});
+
 describe("buildOmnigentSdkBootstrapScript", () => {
   it("escapes markup in its configuration so it cannot close the script element", () => {
     const script = buildOmnigentSdkBootstrapScript({ frameId: "</script><img>", nonce: NONCE });
