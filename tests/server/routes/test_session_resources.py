@@ -1755,6 +1755,78 @@ async def test_create_terminal_rejects_shell_absent_from_native_host(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("level", "host_bound", "terminal", "allowed"),
+    [
+        (LEVEL_OWNER, True, "zsh", True),
+        (LEVEL_OWNER, True, "fish", False),
+        (LEVEL_OWNER, False, "bash", False),
+        (LEVEL_EDIT, True, "zsh", False),
+    ],
+    ids=["owner", "shell-not-on-host", "not-host-bound", "edit-collaborator"],
+)
+async def test_create_terminal_offers_host_shells_to_owner_when_agent_declares_none(
+    runner_globals_reset: None,
+    monkeypatch: pytest.MonkeyPatch,
+    level: int,
+    host_bound: bool,
+    terminal: str,
+    allowed: bool,
+) -> None:
+    """Only the owner of a host-bound session may open the host's shells."""
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.spec.types import AgentSpec
+
+    del runner_globals_reset
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    conversations = _ConversationStore()
+    conv = conversations._conversations[session_id]
+    if host_bound:
+        conv.host_id = "host_shells"
+        conv.workspace = "/workspace"
+    permissions = _StubPermissionStore()
+    permissions.add_grant("alice@example.com", session_id, level)
+    app = _sessions_app(
+        conversations,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    app.state.test_host_registry.register(
+        "host_shells",
+        object(),  # type: ignore[arg-type]
+        HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name="shells",
+            interactive_shells=["zsh", "bash"],
+        ),
+        owner=None,
+    )
+    spec = AgentSpec(spec_version=1, name="custom-agent")
+    monkeypatch.setattr(
+        sessions_module, "_load_agent_spec_for_session", lambda conv, agent_store: spec
+    )
+    fake_runner = _FakeRunnerClient(payload={"id": f"terminal_{terminal}_u-1"})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/resources/terminals",
+            json={"terminal": terminal, "session_key": "u-1"},
+            headers={"X-Forwarded-Email": "alice@example.com"},
+        )
+
+    if allowed:
+        assert resp.status_code == 200, resp.text
+        assert fake_runner.calls == [("POST", f"/v1/sessions/{session_id}/resources/terminals")]
+    else:
+        assert resp.status_code == 400, resp.text
+        assert fake_runner.calls == []
+
+
+@pytest.mark.asyncio
 async def test_create_terminal_rejected_without_agent_terminal_access(
     client: httpx.AsyncClient,
 ) -> None:

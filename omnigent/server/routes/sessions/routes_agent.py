@@ -195,12 +195,9 @@ def register_agent_routes(
             conversation_store,
             conversation=conv,
         )
+        is_native = native_coding_agent_for_agent_name(agent.name) is not None
         terminals_override = None
-        if (
-            conv.host_id is not None
-            and host_registry is not None
-            and native_coding_agent_for_agent_name(agent.name) is not None
-        ):
+        if conv.host_id is not None and host_registry is not None and is_native:
             normalized = host_interactive_shells_for_request(
                 conv.host_id,
                 host_registry=host_registry,
@@ -214,18 +211,32 @@ def register_agent_routes(
             mcp_servers_editable=mcp_servers_editable,
             mcp_selection=conv.labels,
         )
-        result.mcp_registry_editable = not conv.sub_agent_name and (
-            mcp_servers_editable
-            or permission_store is None
-            or await asyncio.to_thread(
-                check_session_access,
-                user_id,
-                session_id,
-                LEVEL_OWNER,
-                permission_store,
-                conversation_store,
-                conversation=conv,
+        caller_is_owner = permission_store is None or await asyncio.to_thread(
+            check_session_access,
+            user_id,
+            session_id,
+            LEVEL_OWNER,
+            permission_store,
+            conversation_store,
+            conversation=conv,
+        )
+        # An agent that declares no terminals still offers its owner the
+        # host's own shells; ``harness`` is None when the spec failed to load.
+        if (
+            conv.host_id is not None
+            and host_registry is not None
+            and not is_native
+            and not result.terminals
+            and result.harness is not None
+            and caller_is_owner
+        ):
+            result.terminals = host_interactive_shells_for_request(
+                conv.host_id,
+                host_registry=host_registry,
+                runner_router=runner_router or get_server_runner_router(),
             )
+        result.mcp_registry_editable = not conv.sub_agent_name and (
+            mcp_servers_editable or caller_is_owner
         )
         return result
 

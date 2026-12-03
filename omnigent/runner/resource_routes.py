@@ -25,7 +25,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.responses import RangeNotSatisfiable
 
-from omnigent._platform import normalize_interactive_shells
+from omnigent._platform import _resolve_interactive_shell, normalize_interactive_shells
 from omnigent.entities.session_resources import (
     DEFAULT_ENVIRONMENT_ID,
     SessionResourceView,
@@ -574,6 +574,18 @@ def register_resource_routes(
         if agent_spec is not None:
             terminals_map = getattr(agent_spec, "terminals", None) or {}
             declared_terminal = terminals_map.get(terminal_name)
+            if (
+                not terminals_map
+                and native_coding_agent_for_agent_name(getattr(agent_spec, "name", None)) is None
+            ):
+                from omnigent.runner._entry import _host_interactive_shells_from_env
+
+                # The server offers the session owner the host's shells for an
+                # agent declaring none; launch them under the agent's own os_env.
+                if terminal_name in (_host_interactive_shells_from_env() or []):
+                    declared_terminal = TerminalEnvSpec(
+                        command=_resolve_interactive_shell(terminal_name) or terminal_name
+                    )
 
         if (
             declared_terminal is None

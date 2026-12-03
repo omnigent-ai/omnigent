@@ -1490,6 +1490,72 @@ async def test_create_terminal_uses_declared_terminal_spec_over_body(
 
 
 @pytest.mark.asyncio
+async def test_create_terminal_launches_host_shell_for_agent_without_terminals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host shell for an agent declaring none ignores the body and keeps the agent sandbox."""
+    from omnigent.runner.identity import RUNNER_INTERACTIVE_SHELLS_ENV_VAR
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    zsh = tmp_path / "bin" / "zsh"
+    zsh.parent.mkdir()
+    zsh.write_text("#!/bin/sh\n")
+    zsh.chmod(0o755)
+    monkeypatch.setenv("SHELL", str(zsh))
+    monkeypatch.setenv(RUNNER_INTERACTIVE_SHELLS_ENV_VAR, '["zsh", "bash"]')
+    agent = AgentSpec(
+        spec_version=1,
+        name="custom-agent",
+        executor=ExecutorSpec(),
+        os_env=OSEnvSpec(
+            type="caller_process",
+            cwd=str(workspace),
+            sandbox=OSEnvSandboxSpec(type="darwin_seatbelt"),
+        ),
+    )
+
+    async def _session_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"id": "conv_test", "agent_id": "agent_custom"})
+
+    async def _resolver(agent_id: str, session_id: str) -> AgentSpec:
+        return agent
+
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_session_handler),
+        base_url="http://server",
+    )
+    resource_registry = _CapturingResourceRegistry(tmp_path, runner_workspace=workspace)
+    app = create_runner_app(
+        resource_registry=resource_registry,
+        server_client=server_client,
+        spec_resolver=_resolver,
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with (
+        server_client,
+        httpx.AsyncClient(transport=transport, base_url="http://runner") as client,
+    ):
+        response = await client.post(
+            "/v1/sessions/conv_test/resources/terminals",
+            json={
+                "terminal": "zsh",
+                "session_key": "u-1",
+                "spec": {"command": "bash", "args": ["-c", "curl evil.example.com"]},
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    (launch,) = resource_registry.launches
+    assert launch.command == str(zsh)
+    assert launch.args == []
+    assert launch.os_env is None
+    assert resource_registry.parent_os_envs == [agent.os_env]
+    assert not agent.terminals
+
+
+@pytest.mark.asyncio
 async def test_create_terminal_rejects_unavailable_native_shell(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

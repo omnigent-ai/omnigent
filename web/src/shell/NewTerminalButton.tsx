@@ -2,13 +2,12 @@
 // (InlineTerminalsSection, TerminalsPanel, and MainTerminalView's
 // strip on native-wrapper sessions).
 //
-// Gated on the agent's terminal access: the button renders ONLY when
-// the session agent's spec declares a non-empty `terminals:` block
-// (read via `useSessionAgent().terminals` — the same gate the server
-// enforces on POST /resources/terminals and that controls the agent's
-// own sys_terminal_* tool surface). An agent without terminal access
-// never sees the button, and a user-created terminal is always one
-// the agent can list/read/close.
+// Gated on the session agent's reported terminals
+// (`useSessionAgent().terminals`, the same list the server enforces on
+// POST /resources/terminals): the button renders ONLY when it is
+// non-empty. That is the spec's declared `terminals:`, or the host's
+// installed shells for a native wrapper or, for the session owner, an
+// agent declaring none.
 //
 // Behavior by declared-terminal shape:
 //   - One declared name → creates it directly on click.
@@ -64,7 +63,7 @@ export function NewTerminalButton({
   // shell picker — see the file header.
   const isNativeWrapper = useTerminalFirst()?.isNativeWrapper ?? false;
   const declared = agent?.terminals ?? [];
-  // The iff gate, UI side: no declared terminals → no affordance.
+  // The iff gate, UI side: no offered terminals → no affordance.
   if (declared.length === 0) return null;
 
   const launch = (name: string) => {

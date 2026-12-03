@@ -1802,7 +1802,9 @@ def register_resources_routes(
 
         User-initiated creates are gated on the agent's terminal
         access: the requested ``terminal`` must be one of the names
-        declared in the agent spec's ``terminals:`` block. Native
+        declared in the agent spec's ``terminals:`` block. A native
+        wrapper, or an agent declaring no terminals when the caller owns
+        the session, offers the host's installed shells instead. Native
         harness bootstrap requests (marked ``ensure_native_terminal``
         or ``bridge_inject_dir`` — the ``omnigent claude`` / ``codex``
         wrappers launching the session's own CLI terminal) are exempt:
@@ -1838,7 +1840,10 @@ def register_resources_routes(
                 spec is not None
                 and conv.host_id is not None
                 and host_registry is not None
-                and native_coding_agent_for_agent_name(spec.name) is not None
+                and (
+                    native_coding_agent_for_agent_name(spec.name) is not None
+                    or (not declared and await _caller_owns_session(session_id, request))
+                )
             ):
                 reported = host_interactive_shells_for_request(
                     conv.host_id,
