@@ -1,3 +1,11 @@
+import {
+  PROJECT_PANEL_LIST,
+  PROJECT_PANEL_ROW,
+  ProjectPanelMessage,
+  ProjectPanelError,
+  useProjectPanelCount,
+} from "./ProjectPanelLayout";
+import { ProjectSidebarContent } from "./ProjectSidebarContent";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CalendarClockIcon, FileTextIcon, PauseIcon, PlayIcon, ZapIcon } from "lucide-react";
@@ -18,7 +26,6 @@ import {
   type ProjectAutomation,
 } from "@/lib/scheduledTasksApi";
 import { describeRunFailure, describeSchedule, formatNextRunAt } from "@/lib/scheduleText";
-import { TicketLoadError } from "./TicketControls";
 
 export const projectAutomationsQueryKey = (projectId: string) => ["project-automations", projectId];
 
@@ -46,7 +53,13 @@ export function automationHealth(automation: ProjectAutomation): string {
 }
 
 /** The project's recurring work: who runs it, when, how it's doing and what it costs. */
-export function ProjectAutomations({ projectId }: { projectId: string | null }) {
+export function ProjectAutomations({
+  projectId,
+  inline = false,
+}: {
+  projectId: string | null;
+  inline?: boolean;
+}) {
   const automationsEnabled = useAutomationsEnabled();
   const info = useServerInfo();
   if (
@@ -55,12 +68,14 @@ export function ProjectAutomations({ projectId }: { projectId: string | null }) 
     info === "loading" ||
     !info.scheduled_task_projects
   ) {
-    return null;
+    return inline ? (
+      <ProjectPanelMessage>Automations are unavailable for this project.</ProjectPanelMessage>
+    ) : null;
   }
-  return <ProjectAutomationsControl projectId={projectId} />;
+  return <ProjectAutomationsControl projectId={projectId} inline={inline} />;
 }
 
-function ProjectAutomationsControl({ projectId }: { projectId: string }) {
+function ProjectAutomationsControl({ projectId, inline }: { projectId: string; inline: boolean }) {
   const isMobile = useIsMobileViewport();
   const [open, setOpen] = useState(false);
   const automations = useQuery({
@@ -68,59 +83,82 @@ function ProjectAutomationsControl({ projectId }: { projectId: string }) {
     queryFn: () => listProjectAutomations(projectId),
     staleTime: 60_000,
   });
+  useProjectPanelCount(inline ? automations.data?.length : undefined);
   const attention = automations.data?.filter(needsAttention).length ?? 0;
   const label =
     attention > 0
       ? `Automations: ${attention} need${attention === 1 ? "s" : ""} attention`
       : "Automations";
+  const Content = inline ? ProjectSidebarContent : PopoverContent;
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <Button
-          variant="ghost"
-          size={isMobile ? "icon" : "sm"}
-          aria-label={label}
-          title={label}
-          data-testid="project-automations-trigger"
-          className="relative"
-        >
-          <CalendarClockIcon />
-          {!isMobile && <span className="@max-[76rem]/topbar:hidden">Automations</span>}
-          {attention > 0 && (
-            <span
-              aria-hidden
-              className="absolute top-1 right-1 size-2 rounded-full bg-destructive"
-            />
-          )}
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent
+      {!inline && (
+        <PopoverTrigger asChild>
+          <Button
+            variant="ghost"
+            size={isMobile ? "icon" : "sm"}
+            aria-label={label}
+            title={label}
+            data-testid="project-automations-trigger"
+            className="relative"
+          >
+            <CalendarClockIcon />
+            {!isMobile && <span className="@max-[76rem]/topbar:hidden">Automations</span>}
+            {attention > 0 && (
+              <span
+                aria-hidden
+                className="absolute top-1 right-1 size-2 rounded-full bg-destructive"
+              />
+            )}
+          </Button>
+        </PopoverTrigger>
+      )}
+      <Content
         align="end"
         collisionPadding={12}
-        className="menu-surface w-[min(30rem,calc(100vw-24px))] gap-0 bg-card-solid! p-0"
+        className={
+          inline
+            ? "flex min-h-0 flex-col"
+            : "menu-surface w-[min(30rem,calc(100vw-24px))] gap-0 bg-card-solid! p-0"
+        }
         data-testid="project-automations"
       >
-        <div className="border-b border-border/60 px-4 py-3">
-          <div className="flex items-baseline gap-2">
-            <span className="text-sm font-semibold">Automations</span>
-            {automations.data && automations.data.length > 0 && (
-              <span className="text-xs text-muted-foreground tabular-nums">
-                {automations.data.length}
-              </span>
-            )}
+        {!inline && (
+          <div className="border-b border-border/60 px-4 py-3">
+            <div className="flex items-baseline gap-2">
+              <span className="text-sm font-semibold">Automations</span>
+              {automations.data && automations.data.length > 0 && (
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {automations.data.length}
+                </span>
+              )}
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Recurring work this project runs, such as a daily report.
+            </p>
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Recurring work this project runs, such as a daily report.
-          </p>
-        </div>
+        )}
+        {automations.error && automations.data && (
+          <ProjectPanelError
+            error={automations.error}
+            hasData
+            onRetry={() => void automations.refetch()}
+          />
+        )}
         {automations.isLoading ? (
           <div className="flex justify-center p-4">
             <Spinner />
           </div>
         ) : automations.error && !automations.data ? (
-          <TicketLoadError error={automations.error} className="m-3" />
+          <ProjectPanelError error={automations.error} onRetry={() => void automations.refetch()} />
         ) : automations.data?.length ? (
-          <ul className="max-h-[min(30rem,70vh)] divide-y divide-border/60 overflow-y-auto">
+          <ul
+            className={
+              inline
+                ? PROJECT_PANEL_LIST
+                : "max-h-[min(30rem,70vh)] divide-y divide-border/60 overflow-y-auto"
+            }
+          >
             {automations.data.map((automation) => (
               <ProjectAutomationRow
                 key={automation.id}
@@ -130,12 +168,12 @@ function ProjectAutomationsControl({ projectId }: { projectId: string }) {
             ))}
           </ul>
         ) : (
-          <p className="px-4 py-3 text-sm text-muted-foreground">
+          <ProjectPanelMessage>
             No automations yet. Recurring work set up for this project shows up here with how
             it&apos;s doing.
-          </p>
+          </ProjectPanelMessage>
         )}
-      </PopoverContent>
+      </Content>
     </Popover>
   );
 }
@@ -173,20 +211,21 @@ function ProjectAutomationRow({
   const attention = needsAttention(automation);
   const busy = toggle.isPending || runNow.isPending;
   return (
-    <li className="flex flex-col gap-1.5 px-4 py-3" data-testid="project-automation-row">
-      <div className="flex items-start gap-2">
+    <li className={`${PROJECT_PANEL_ROW} flex-col gap-1.5`} data-testid="project-automation-row">
+      <div className="flex items-start gap-3">
+        <CalendarClockIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
         <div className="min-w-0 flex-1">
           {automation.canManage ? (
             <Link
               to={`/tasks/${encodeURIComponent(automation.id)}`}
-              className="block truncate text-sm font-semibold text-foreground hover:underline"
+              className="block truncate text-sm font-medium text-foreground hover:underline"
             >
               {automation.name}
             </Link>
           ) : (
-            <span className="block truncate text-sm font-semibold">{automation.name}</span>
+            <span className="block truncate text-sm font-medium">{automation.name}</span>
           )}
-          <span className="block truncate text-xs text-muted-foreground">
+          <span className="block text-xs text-muted-foreground wrap-anywhere">
             {[automation.role, describeSchedule(automation.rrule, automation.timezone), next]
               .filter(Boolean)
               .join(" · ")}

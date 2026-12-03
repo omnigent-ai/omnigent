@@ -15,6 +15,7 @@ import {
   ProjectBoardSearch,
   ProjectHomeHeaderActions,
   ProjectHomeTitle,
+  ProjectEditStagesButton,
   ProjectNewSessionButton,
   useProjectBoardSearchStore,
   useProjectComposerStore,
@@ -171,7 +172,12 @@ function renderNavigation(
               <ProjectHomeTitle projectName="Billing & Payments" />
               <ProjectHomeHeaderActions projectName="Billing & Payments" />
             </header>
-            {viewToolbar && <ProjectViewTools projectName="Billing & Payments" />}
+            {viewToolbar && (
+              <>
+                <ProjectViewTools projectName="Billing & Payments" />
+                <ProjectEditStagesButton projectName="Billing & Payments" />
+              </>
+            )}
             {extra}
           </TooltipProvider>
           <LocationProbe />
@@ -204,21 +210,26 @@ afterEach(() => {
 
 describe("ProjectHomeTitle", () => {
   function renderTitle(stagesEnabled = false, ticketsEnabled = true, projectName = "Payments") {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    clients.push(client);
     render(
-      <CapabilitiesProvider
-        info={{
-          ...FALLBACK_SERVER_INFO,
-          project_ticket_stages: stagesEnabled,
-          project_tickets: ticketsEnabled,
-        }}
-      >
-        <MemoryRouter initialEntries={[`/projects/${encodeURIComponent(projectName)}`]}>
-          <TooltipProvider>
-            <ProjectHomeTitle projectName={projectName} />
-          </TooltipProvider>
-          <LocationProbe />
-        </MemoryRouter>
-      </CapabilitiesProvider>,
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider
+          info={{
+            ...FALLBACK_SERVER_INFO,
+            project_ticket_stages: stagesEnabled,
+            project_tickets: ticketsEnabled,
+          }}
+        >
+          <MemoryRouter initialEntries={[`/projects/${encodeURIComponent(projectName)}`]}>
+            <TooltipProvider>
+              <ProjectHomeTitle projectName={projectName} />
+              <ProjectHomeHeaderActions projectName={projectName} />
+            </TooltipProvider>
+            <LocationProbe />
+          </MemoryRouter>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
     );
   }
 
@@ -229,23 +240,22 @@ describe("ProjectHomeTitle", () => {
     expect(screen.queryByLabelText(/needs? a response/)).toBeNull();
     expect(ticketsApi.getTicketSummary).not.toHaveBeenCalled();
     const actions = within(header).getByRole("group", { name: "Project actions" });
-    expect(within(actions).getByRole("link", { name: "Lead" })).toHaveAttribute(
-      "href",
-      "/projects/project-2/orchestrator",
-    );
-    // Sources sit in the view toolbar on desktop; New session in New ticket's menu.
+    expect(within(actions).queryByRole("link", { name: "Lead" })).toBeNull();
+    expect(screen.queryByTestId("project-identity-roster")).toBeNull();
+    // Source connections live in the project sidebar.
     expect(within(actions).queryByRole("button", { name: "Connect source" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Connect source" })).toBeVisible();
-    expect(within(actions).getByRole("button", { name: "More ways to start" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Connect source" })).toBeNull();
+    expect(within(actions).getByRole("link", { name: "New Session" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "More ways to start" })).toBeNull();
     expect(within(actions).getByRole("link", { name: "New ticket" })).toBeVisible();
   });
 
-  it("keeps sources and files in the top bar while no view toolbar shows them", () => {
+  it("leaves source connections out of the top bar", () => {
     renderNavigation("board", true, false, false);
     const actions = within(screen.getByRole("banner")).getByRole("group", {
       name: "Project actions",
     });
-    expect(within(actions).getAllByRole("button", { name: "Connect source" })).toHaveLength(1);
+    expect(within(actions).queryByRole("button", { name: "Connect source" })).toBeNull();
   });
 
   it("keeps all project actions accessible in the phone header", () => {
@@ -253,9 +263,9 @@ describe("ProjectHomeTitle", () => {
     renderNavigation();
     const header = screen.getByRole("banner");
     expect(screen.queryByRole("tablist")).toBeNull();
-    // Phones reach the Lead and personas through one Team menu.
+    // The team is reached through the project sidebar.
     expect(within(header).queryByRole("link", { name: "Lead" })).toBeNull();
-    expect(within(header).getByRole("button", { name: "Team" })).toBeVisible();
+    expect(within(header).queryByRole("button", { name: "Team" })).toBeNull();
     expect(within(header).getByRole("button", { name: "New session" })).toBeVisible();
     expect(within(header).getByRole("link", { name: "New ticket" })).toBeVisible();
     expect(
@@ -287,12 +297,9 @@ describe("ProjectHomeTitle", () => {
       [...header.querySelectorAll("button")].map((button) => button.getAttribute("aria-label")),
     ).toEqual(["Project actions for Billing & Payments"]);
     const row = screen.getByRole("group", { name: "Project actions" });
-    expect(within(row).getByRole("button", { name: "Team" })).toHaveTextContent("Team");
+    expect(within(row).queryByRole("button", { name: "Team" })).toBeNull();
     expect(within(row).getByRole("link", { name: "New ticket" })).toHaveTextContent("New ticket");
-    fireEvent.pointerDown(within(row).getByRole("button", { name: "More ways to start" }), {
-      button: 0,
-    });
-    expect(screen.getByRole("menuitem", { name: "New session" })).toBeVisible();
+    expect(within(row).getByRole("link", { name: "New Session" })).toBeVisible();
   });
 
   it("opens the project's Rules page and offers only rename and delete in the overflow menu", () => {
@@ -343,17 +350,16 @@ describe("ProjectHomeTitle", () => {
     expect(screen.getByTestId("location")).toHaveTextContent(/^\/$/);
   });
 
-  it("opens the project stage editor from the menu and hands it focus", async () => {
+  it("opens the project stage editor from the toolbar and hands it focus", async () => {
     const user = userEvent.setup();
     renderNavigation();
-    const trigger = screen.getByRole("button", { name: "Project actions for Billing & Payments" });
+    await user.click(
+      screen.getByRole("button", { name: "Project actions for Billing & Payments" }),
+    );
+    expect(screen.queryByRole("menuitem", { name: "Edit stages" })).toBeNull();
+    await user.keyboard("{Escape}");
+    const trigger = screen.getByRole("button", { name: "Edit stages" });
     await user.click(trigger);
-    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
-      "Edit stages",
-      "Rename project",
-      "Delete project",
-    ]);
-    await user.click(screen.getByRole("menuitem", { name: "Edit stages" }));
     expect(
       screen.getByRole("dialog", { name: "Edit Billing & Payments stages" }),
     ).toBeInTheDocument();
@@ -372,6 +378,7 @@ describe("ProjectHomeTitle", () => {
           <MemoryRouter initialEntries={["/projects/Payments"]}>
             <TooltipProvider>
               <ProjectHomeTitle projectName="Payments" />
+              <ProjectHomeHeaderActions projectName="Payments" />
             </TooltipProvider>
           </MemoryRouter>
         </CapabilitiesProvider>
@@ -395,9 +402,8 @@ describe("ProjectHomeTitle", () => {
     ];
     renderMandateHeader();
     expect(screen.queryByRole("button", { name: /proposed mandate/ })).toBeNull();
-    expect(
-      screen.getAllByRole("button").map((button) => button.getAttribute("aria-label")),
-    ).toEqual(["Project settings", "Project actions for Payments"]);
+    expect(screen.getByRole("button", { name: "Project settings" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Project actions for Payments" })).toBeVisible();
   });
 
   it("hides the title and keeps phone header actions to New session and one menu", () => {
@@ -419,7 +425,7 @@ describe("ProjectHomeTitle", () => {
     const actions = screen.getByRole("navigation", { name: "Header actions" });
     expect(
       [...actions.querySelectorAll("button")].map((button) => button.getAttribute("aria-label")),
-    ).toEqual(["New session", "Project actions for Payments"]);
+    ).toEqual(["Project actions for Payments", "New session"]);
     // Settings moves into the menu so the phone header's buttons fit beside the sidebar button.
     fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
       button: 0,
@@ -462,12 +468,9 @@ describe("ProjectBoardSearch", () => {
 });
 
 describe("ProjectNewSessionButton", () => {
-  it("starts a session from New ticket's menu, in the full project composer", () => {
+  it("starts a session from its own button, in the full project composer", () => {
     renderNavigation();
-    expect(screen.getByRole("link", { name: "Lead" })).toHaveAttribute(
-      "href",
-      "/projects/project-2/orchestrator",
-    );
+    expect(screen.queryByRole("link", { name: "Lead" })).toBeNull();
     const newTicket = screen.getByRole("link", { name: "New ticket" });
     expect(newTicket).toHaveAttribute(
       "href",
@@ -475,13 +478,12 @@ describe("ProjectNewSessionButton", () => {
     );
     expect(screen.queryByRole("searchbox")).toBeNull();
     expect(screen.queryByRole("combobox")).toBeNull();
-    const source = screen.getByRole("button", { name: "Connect source" });
-    expect(source).toHaveAttribute("data-project-id", "project-2");
-    expect(source).toHaveAttribute("data-project-name", "Billing & Payments");
-    const menu = screen.getByRole("button", { name: "More ways to start" });
-    expect(newTicket.nextElementSibling).toBe(menu);
-    fireEvent.pointerDown(menu, { button: 0 });
-    fireEvent.click(screen.getByRole("menuitem", { name: "New session" }));
+    expect(screen.queryByRole("button", { name: "Connect source" })).toBeNull();
+    const newSession = screen.getByRole("link", { name: "New Session" });
+    expect(newSession.querySelector(".lucide-message-circle-plus")).not.toBeNull();
+    expect(newSession.nextElementSibling).toBe(newTicket);
+    expect(newSession).toHaveAttribute("data-variant", "outline");
+    fireEvent.click(newSession);
     expect(screen.getByTestId("location")).toHaveTextContent(
       /^\/\?project=Billing%20%26%20Payments$/,
     );
@@ -504,6 +506,7 @@ describe("ProjectNewSessionButton", () => {
       { button: 0 },
     );
     expect(screen.queryByRole("menuitem", { name: "Edit stages" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit stages" })).toBeNull();
     expect(screen.getByRole("menuitem", { name: "Rename project" })).toBeVisible();
   });
 
@@ -619,10 +622,12 @@ describe("New ticket from anywhere on the project page", () => {
     );
   });
 
-  it("opens New ticket's menu through a covering dialog", async () => {
+  it("starts a new session through a covering dialog", async () => {
     renderNavigation("board", true, false, true, undefined, <OpenDialog closes />);
-    await pressOverlayOver("More ways to start", "button");
-    expect(screen.getByRole("menuitem", { name: "New session" })).toBeVisible();
+    await pressOverlayOver("New Session", "link");
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      /^\/\?project=Billing%20%26%20Payments$/,
+    );
   });
 
   it("leaves a dialog that stays open, such as one with unsaved edits", async () => {

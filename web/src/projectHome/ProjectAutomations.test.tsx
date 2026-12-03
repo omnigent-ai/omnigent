@@ -1,3 +1,4 @@
+import { ProjectPanelLayout } from "./ProjectPanelLayout";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -79,14 +80,20 @@ function serve(rows: Record<string, unknown>[]) {
   });
 }
 
-function renderAutomations() {
+function renderAutomations(inline = false) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={["/workspace/projects/Shipping"]}>
         <RoutingProvider value={basenamedRouting("/workspace")}>
           <CapabilitiesProvider info={INFO}>
-            <ProjectAutomations projectId="proj_1" />
+            {inline ? (
+              <ProjectPanelLayout title="Automations" onClose={() => {}}>
+                <ProjectAutomations projectId="proj_1" inline />
+              </ProjectPanelLayout>
+            ) : (
+              <ProjectAutomations projectId="proj_1" />
+            )}
           </CapabilitiesProvider>
         </RoutingProvider>
       </MemoryRouter>
@@ -164,4 +171,15 @@ describe("ProjectAutomations", () => {
     );
     expect(await screen.findByRole("button", { name: /Resume/ })).toBeTruthy();
   });
+});
+
+it("renders automation controls directly in the project sidebar", async () => {
+  serve([wire()]);
+  renderAutomations(true);
+  expect(await screen.findByText("Daily report")).toBeVisible();
+  expect(screen.queryByTestId("project-automations-trigger")).toBeNull();
+  expect(screen.getByRole("heading", { name: "Automations (1)" })).toBeVisible();
+  expect(
+    screen.queryByText("Recurring work this project runs, such as a daily report."),
+  ).toBeNull();
 });

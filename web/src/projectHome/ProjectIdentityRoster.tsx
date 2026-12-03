@@ -1,6 +1,14 @@
+import {
+  PROJECT_PANEL_ROW,
+  PROJECT_PANEL_LIST,
+  ProjectPanelToolbar,
+  ProjectPanelMessage,
+  ProjectPanelError,
+  useProjectPanelCount,
+} from "./ProjectPanelLayout";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { UserPlusIcon, UsersIcon } from "lucide-react";
+import { ChevronRightIcon, UserPlusIcon, UsersIcon } from "lucide-react";
 import { PersonaAvatar } from "@/components/PersonaAvatar";
 import { RunningDot } from "@/components/RunningDot";
 import { Button } from "@/components/ui/button";
@@ -49,7 +57,9 @@ export function ProjectIdentityRoster({
   projectName,
   leadPath,
   labelled = false,
+  inline = false,
 }: {
+  inline?: boolean;
   projectId: string | null;
   projectName: string;
   /** Phones: the Team menu's trigger names itself, beside the Lead's avatar. */
@@ -74,6 +84,12 @@ export function ProjectIdentityRoster({
     },
     onError: () => void client.invalidateQueries({ queryKey: projectIdentitiesKey(projectId) }),
   });
+  useProjectPanelCount(
+    inline && identities.data
+      ? identities.data.filter((identity) => !identity.builtin).length +
+          (leadPath !== undefined ? 1 : 0)
+      : undefined,
+  );
   if (projectId === null) return null;
   const roles = (identities.data ?? []).filter((identity) => !identity.builtin);
   const leadName = identities.data?.find((identity) => identity.builtin)?.name;
@@ -82,6 +98,94 @@ export function ProjectIdentityRoster({
     ...roles.filter((identity) => identity.active_session_state === "busy"),
     ...roles.filter((identity) => identity.active_session_state !== "busy"),
   ];
+  if (inline) {
+    return (
+      <div aria-label="Agent team">
+        <ProjectPanelToolbar label="Team actions">
+          <Button variant="outline" size="sm" onClick={() => setEditing(true)}>
+            <UserPlusIcon />
+            Edit team
+            {proposed > 0 && <ProposalBadge count={proposed} />}
+          </Button>
+        </ProjectPanelToolbar>
+        {identities.isLoading && <ProjectPanelMessage>Loading team…</ProjectPanelMessage>}
+        {identities.isError && (
+          <ProjectPanelError
+            error={identities.error}
+            hasData={identities.data !== undefined}
+            message="Couldn't load the team."
+            onRetry={() => void identities.refetch()}
+          />
+        )}
+        <div className={PROJECT_PANEL_LIST}>
+          {leadPath !== undefined && (
+            <Button
+              asChild
+              variant="ghost"
+              className={cn(
+                "h-auto w-full justify-start rounded-none whitespace-normal",
+                PROJECT_PANEL_ROW,
+              )}
+            >
+              <Link to={leadPath} aria-label="Lead">
+                <PersonaAvatar name={leadName ?? "Lead"} size="md" />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-medium">{leadName ?? "Lead"}</span>
+                  <span className="block text-xs font-normal text-muted-foreground">
+                    Coordinates the project
+                  </span>
+                </span>
+                <ChevronRightIcon aria-hidden className="mt-1 size-4 text-muted-foreground" />
+              </Link>
+            </Button>
+          )}
+          {ordered.map((identity) => (
+            <Button
+              key={identity.id}
+              variant="ghost"
+              className={cn(
+                "h-auto w-full justify-start rounded-none whitespace-normal",
+                PROJECT_PANEL_ROW,
+              )}
+              aria-label={`Talk to ${identity.name}`}
+              disabled={open.isPending && open.variables?.id === identity.id}
+              onClick={() => open.mutate(identity)}
+            >
+              <PersonaAvatar name={identity.name} size="md" />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-medium">{identity.name}</span>
+                <span className="flex items-center gap-1.5 text-xs font-normal text-muted-foreground">
+                  {identity.active_session_state === "busy" && <RunningDot />}
+                  {identity.active_session_state === "busy"
+                    ? "Working"
+                    : identity.active_session_id
+                      ? "Idle"
+                      : "Ready"}
+                </span>
+              </span>
+              <ChevronRightIcon aria-hidden className="mt-1 size-4 text-muted-foreground" />
+            </Button>
+          ))}
+        </div>
+        {!identities.isLoading &&
+          !identities.isError &&
+          ordered.length === 0 &&
+          leadPath === undefined && (
+            <ProjectPanelMessage>No agents yet. Use Edit team to add one.</ProjectPanelMessage>
+          )}
+        {open.error && (
+          <ProjectPanelMessage error>Could not open: {open.error.message}</ProjectPanelMessage>
+        )}
+        {editing && (
+          <ProjectTeamDialog
+            projectId={projectId}
+            projectName={projectName}
+            onClose={() => setEditing(false)}
+          />
+        )}
+      </div>
+    );
+  }
   if (isMobile) {
     return (
       <>

@@ -127,11 +127,11 @@ function RulesNav({ sections }: { sections: SectionKey[] }) {
       aria-label="Rules sections"
       className={cn(
         "sticky top-0 z-10 -mx-1 bg-background/95 px-1 py-2 backdrop-blur",
-        "lg:top-4 lg:mx-0 lg:self-start lg:bg-transparent lg:p-0 lg:backdrop-blur-none",
+        "@min-[48rem]/rules:top-4 @min-[48rem]/rules:mx-0 @min-[48rem]/rules:self-start @min-[48rem]/rules:bg-transparent @min-[48rem]/rules:p-0 @min-[48rem]/rules:backdrop-blur-none",
       )}
       data-testid="project-rules-nav"
     >
-      <ul className="flex gap-1.5 overflow-x-auto lg:flex-col lg:gap-0.5 lg:overflow-visible">
+      <ul className="flex gap-1.5 overflow-x-auto @min-[48rem]/rules:flex-col @min-[48rem]/rules:gap-0.5 @min-[48rem]/rules:overflow-visible">
         {sections.map((key) => (
           <li key={key} className="shrink-0">
             <a
@@ -140,7 +140,7 @@ function RulesNav({ sections }: { sections: SectionKey[] }) {
               className={cn(
                 "block rounded-full border border-border px-3 py-1 text-xs whitespace-nowrap text-muted-foreground",
                 "hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                "lg:rounded-md lg:border-0 lg:px-2 lg:py-1.5 lg:text-sm",
+                "@min-[48rem]/rules:rounded-md @min-[48rem]/rules:border-0 @min-[48rem]/rules:px-2 @min-[48rem]/rules:py-1.5 @min-[48rem]/rules:text-sm",
               )}
             >
               {SECTION_LABELS[key]}
@@ -282,7 +282,7 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
         {(stages.data?.stages ?? []).map((stage, index) => (
           <li
             key={stage.id}
-            className="grid grid-cols-[2rem_1fr] gap-x-2 py-2.5 sm:grid-cols-[2rem_9rem_1fr_auto]"
+            className="grid grid-cols-[2rem_1fr] gap-x-2 py-2.5 @min-[40rem]/rules:grid-cols-[2rem_9rem_1fr_auto]"
             data-testid="project-rules-stage"
           >
             <span aria-hidden className="pt-px text-xs text-muted-foreground tabular-nums">
@@ -292,7 +292,7 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
               <span className="sr-only">{index + 1}. </span>
               {stage.name}
               {stage.is_complete && (
-                <span className="rounded-full border border-border px-2 py-px text-xs font-normal text-muted-foreground sm:hidden">
+                <span className="rounded-full border border-border px-2 py-px text-xs font-normal text-muted-foreground @min-[40rem]/rules:hidden">
                   {endStageTag(stage)}
                 </span>
               )}
@@ -306,7 +306,7 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
                 </span>
               )}
             </p>
-            <div className="col-start-2 min-w-0 sm:col-start-3">
+            <div className="col-start-2 min-w-0 @min-[40rem]/rules:col-start-3">
               {stage.instructions.trim() ? (
                 <TicketMarkdown className="text-sm text-muted-foreground">
                   {stage.instructions}
@@ -318,7 +318,7 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
             {stage.is_complete && (
               <span
                 aria-hidden
-                className="hidden self-start rounded-full border border-border px-2 py-px text-xs whitespace-nowrap text-muted-foreground sm:block"
+                className="hidden self-start rounded-full border border-border px-2 py-px text-xs whitespace-nowrap text-muted-foreground @min-[40rem]/rules:block"
               >
                 {endStageTag(stage)}
               </span>
@@ -432,10 +432,10 @@ export function ProjectRules({ projectName }: { projectName: string }) {
   ];
   return (
     <div
-      className="mx-auto w-full max-w-5xl px-1 pt-2 pb-10 max-sm:px-4"
+      className="@container/rules mx-auto w-full max-w-5xl px-1 pt-2 pb-10 max-sm:px-4"
       data-testid="project-rules"
     >
-      <header className="space-y-1 pb-4 lg:pb-6">
+      <header className="space-y-1 pb-4 @min-[48rem]/rules:pb-6">
         <h1 className="text-[length:calc(var(--text-ui)+8px)] font-bold tracking-tight">
           How this project works
         </h1>
@@ -443,9 +443,9 @@ export function ProjectRules({ projectName }: { projectName: string }) {
           The rules every agent here follows, and who can change them.
         </p>
       </header>
-      <div className="lg:grid lg:grid-cols-[10rem_minmax(0,48rem)] lg:gap-10">
+      <div className="@min-[48rem]/rules:grid @min-[48rem]/rules:grid-cols-[10rem_minmax(0,48rem)] @min-[48rem]/rules:gap-10">
         <RulesNav sections={sections} />
-        <div className="mt-4 space-y-8 lg:mt-0">
+        <div className="mt-4 space-y-8 @min-[48rem]/rules:mt-0">
           {mandateEnabled && <MandateRules projectName={projectName} projectId={projectId} />}
           {stagesEnabled && <StageRules projectName={projectName} projectId={projectId} />}
           <ApprovalRules projectId={projectId} />

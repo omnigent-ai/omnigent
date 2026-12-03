@@ -1,3 +1,12 @@
+import {
+  PROJECT_PANEL_ROW,
+  PROJECT_PANEL_LIST,
+  ProjectPanelToolbar,
+  ProjectPanelMessage,
+  ProjectPanelError,
+  useProjectPanelCount,
+} from "./ProjectPanelLayout";
+import { ProjectSidebarContent } from "./ProjectSidebarContent";
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -88,6 +97,7 @@ export function projectTicketSourcePreset(source: TriggerSource, projectName: st
 }
 
 interface ProjectTicketSourcesProps {
+  inline?: boolean;
   projectId: string | null;
   projectName: string;
 }
@@ -102,13 +112,19 @@ export function ProjectTicketSources(props: ProjectTicketSourcesProps) {
     !info.scheduled_task_session_modes ||
     !isFeatureEnabled(info, "session_orchestration")
   ) {
-    return null;
+    return props.inline ? (
+      <ProjectPanelMessage>Source connections are unavailable on this server.</ProjectPanelMessage>
+    ) : null;
   }
 
   return <ProjectSourcesControl {...props} />;
 }
 
-function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesProps) {
+function ProjectSourcesControl({
+  projectId,
+  projectName,
+  inline = false,
+}: ProjectTicketSourcesProps) {
   const info = useServerInfo();
   const rebasePath = useRebasePath();
   const queryClient = useQueryClient();
@@ -116,11 +132,12 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
   const [view, setView] = useState<"sources" | "add">("sources");
   const [source, setSource] = useState<TriggerSource | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const sourceTriggerRef = useRef<HTMLButtonElement | null>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const titleId = useId();
   const descriptionId = useId();
   // Route-scoped: polling stops on leaving the board; creating a source invalidates it.
-  const { data, isError, refetch } = useScheduledTasks();
+  const { data, isError, error: sourcesError, refetch } = useScheduledTasks();
   const sources = useMemo(
     () =>
       (data ?? []).flatMap((task) => {
@@ -151,6 +168,7 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
   const linkedCount = sources.length + (bridge ? 1 : 0);
   const loading = projectId !== null && data === undefined && !isError;
   const loadError = projectId !== null && isError;
+  useProjectPanelCount(inline && !loading && !loadError ? linkedCount : undefined);
   const showPicker = view === "add" || (!linkedCount && !loading && !loadError);
   const showBack = view === "add" && (linkedCount > 0 || loading || loadError);
   const providers = [
@@ -167,8 +185,12 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
     if (open) headingRef.current?.focus();
   }, [open, showPicker]);
 
+  const Content = inline ? ProjectSidebarContent : PopoverContent;
   return (
-    <section aria-label="Project sources" className="flex shrink-0">
+    <section
+      aria-label="Project sources"
+      className={inline ? "flex min-h-0 flex-col" : "flex shrink-0"}
+    >
       <Popover
         open={open}
         onOpenChange={(nextOpen) => {
@@ -176,49 +198,58 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
           if (nextOpen) setView("sources");
         }}
       >
-        <PopoverTrigger asChild>
-          <Button
-            ref={triggerRef}
-            variant="outline"
-            size="sm"
-            aria-label={triggerLabel}
-            title={triggerLabel}
-            className="h-8 gap-2 max-md:min-h-10"
-          >
-            {loading ? (
-              <Spinner aria-label="Loading source automations" className="size-4" />
-            ) : providers.length ? (
-              <span aria-hidden className="flex items-center gap-1">
-                {providers.slice(0, 3).map((provider) => {
-                  const { icon: Icon, iconClassName } = TRIGGER_TEMPLATES[provider];
-                  return <Icon key={provider} className={cn("size-3.5", iconClassName)} />;
-                })}
+        {!inline && (
+          <PopoverTrigger asChild>
+            <Button
+              ref={triggerRef}
+              variant="outline"
+              size="sm"
+              aria-label={triggerLabel}
+              title={triggerLabel}
+              className="h-8 gap-2 max-md:min-h-10"
+            >
+              {loading ? (
+                <Spinner aria-label="Loading source automations" className="size-4" />
+              ) : providers.length ? (
+                <span aria-hidden className="flex items-center gap-1">
+                  {providers.slice(0, 3).map((provider) => {
+                    const { icon: Icon, iconClassName } = TRIGGER_TEMPLATES[provider];
+                    return <Icon key={provider} className={cn("size-3.5", iconClassName)} />;
+                  })}
+                </span>
+              ) : (
+                <PlugIcon aria-hidden className="size-4 text-muted-foreground" />
+              )}
+              <span className="@max-[76rem]/topbar:hidden">
+                {linkedCount || loading || loadError ? "Sources" : "Connect source"}
               </span>
-            ) : (
-              <PlugIcon aria-hidden className="size-4 text-muted-foreground" />
-            )}
-            <span className="@max-[76rem]/topbar:hidden">
-              {linkedCount || loading || loadError ? "Sources" : "Connect source"}
-            </span>
-            {linkedCount > 0 && (
-              <span className="rounded bg-muted px-1.5 text-xs leading-5 tabular-nums">
-                {linkedCount}
-              </span>
-            )}
-            {(loadError || failedCount > 0) && (
-              <TriangleAlertIcon aria-hidden className="size-3.5 text-status-yellow" />
-            )}
-            {/* Phones drop the chevron so every header action fits on screen. */}
-            <ChevronDownIcon aria-hidden className="size-3.5 text-muted-foreground max-md:hidden" />
-          </Button>
-        </PopoverTrigger>
-        <PopoverContent
+              {linkedCount > 0 && (
+                <span className="rounded bg-muted px-1.5 text-xs leading-5 tabular-nums">
+                  {linkedCount}
+                </span>
+              )}
+              {(loadError || failedCount > 0) && (
+                <TriangleAlertIcon aria-hidden className="size-3.5 text-status-yellow" />
+              )}
+              {/* Phones drop the chevron so every header action fits on screen. */}
+              <ChevronDownIcon
+                aria-hidden
+                className="size-3.5 text-muted-foreground max-md:hidden"
+              />
+            </Button>
+          </PopoverTrigger>
+        )}
+        <Content
           align="end"
           sideOffset={8}
           collisionPadding={16}
-          aria-labelledby={titleId}
-          aria-describedby={descriptionId}
-          className="max-h-[min(36rem,var(--radix-popover-content-available-height))] w-96 max-w-[calc(100vw-2rem)] gap-0 overflow-hidden rounded-xl p-0 whitespace-normal"
+          aria-labelledby={inline ? undefined : titleId}
+          aria-describedby={inline ? undefined : descriptionId}
+          className={
+            inline
+              ? "flex min-h-0 flex-col whitespace-normal"
+              : "max-h-[min(36rem,var(--radix-popover-content-available-height))] w-96 max-w-[calc(100vw-2rem)] gap-0 overflow-hidden rounded-xl p-0 whitespace-normal"
+          }
           onOpenAutoFocus={(event) => {
             event.preventDefault();
             headingRef.current?.focus();
@@ -227,45 +258,81 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
             if (source) event.preventDefault();
           }}
         >
-          <div className="shrink-0 border-b border-border/60 px-4 py-3.5">
-            <div className="flex items-center gap-2">
-              {showBack && (
+          {inline && (!showPicker || showBack) && (
+            <ProjectPanelToolbar label="Source actions">
+              {showBack ? (
                 <Button
-                  variant="ghost"
-                  size="icon-xs"
+                  variant="outline"
+                  size="sm"
                   aria-label="Back to linked sources"
-                  className="-ml-1 max-md:size-10"
                   onClick={() => setView("sources")}
                 >
-                  <ArrowLeftIcon aria-hidden className="size-4" />
+                  <ArrowLeftIcon />
+                  Back
+                </Button>
+              ) : (
+                <Button variant="outline" size="sm" onClick={() => setView("add")}>
+                  <PlusIcon />
+                  Add source
                 </Button>
               )}
-              <h2
-                ref={headingRef}
-                id={titleId}
-                tabIndex={-1}
-                className="text-sm font-medium outline-none"
-              >
-                {showPicker ? "Connect a source" : "Ticket sources"}
-              </h2>
-              {!showPicker && linkedCount > 0 && (
-                <span className="ml-auto text-xs text-muted-foreground">{linkedCount} linked</span>
-              )}
+            </ProjectPanelToolbar>
+          )}
+          {!inline && (
+            <div className="shrink-0 border-b border-border/60 px-4 py-3.5">
+              <div className="flex items-center gap-2">
+                {showBack && (
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="Back to linked sources"
+                    className="-ml-1 max-md:size-10"
+                    onClick={() => setView("sources")}
+                  >
+                    <ArrowLeftIcon aria-hidden className="size-4" />
+                  </Button>
+                )}
+                <h2
+                  ref={headingRef}
+                  id={titleId}
+                  tabIndex={-1}
+                  className="text-sm font-medium outline-none"
+                >
+                  {showPicker ? "Connect a source" : "Ticket sources"}
+                </h2>
+                {!showPicker && linkedCount > 0 && (
+                  <span className="ml-auto text-xs text-muted-foreground">
+                    {linkedCount} linked
+                  </span>
+                )}
+              </div>
+              <p id={descriptionId} className="mt-1 text-sm leading-relaxed text-muted-foreground">
+                {showPicker
+                  ? "Create tickets from external sources."
+                  : "Open a source to view its settings and runs."}
+              </p>
             </div>
-            <p id={descriptionId} className="mt-1 text-sm leading-relaxed text-muted-foreground">
-              {showPicker
-                ? "Create tickets from external sources."
-                : "Open a source to view its settings and runs."}
-            </p>
-          </div>
-          <div className="min-h-0 overflow-y-auto overscroll-contain p-2">
+          )}
+          <div
+            className={
+              inline ? PROJECT_PANEL_LIST : "min-h-0 overflow-y-auto overscroll-contain p-2"
+            }
+          >
             {!showPicker && bridge && (
-              <MenuItem asChild className="w-full items-start gap-3 rounded-lg p-2.5 text-left">
+              <MenuItem
+                asChild
+                className={cn(
+                  "w-full items-start gap-3 rounded-lg p-2.5 text-left",
+                  inline && PROJECT_PANEL_ROW,
+                  inline && "rounded-none",
+                )}
+              >
                 <button
                   type="button"
                   aria-label={`Open Slack channel bridge: ${slackChannelLabel(bridge)}`}
                   data-testid="project-source-slack-bridge"
-                  onClick={() => {
+                  onClick={(event) => {
+                    sourceTriggerRef.current = event.currentTarget;
                     setBridgeOpen(true);
                     setOpen(false);
                   }}
@@ -297,10 +364,20 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
               </MenuItem>
             )}
             {!showPicker && sources.length > 0 && (
-              <ul aria-label="Source automations" className="space-y-1">
+              <ul
+                aria-label="Source automations"
+                className={inline ? PROJECT_PANEL_LIST : "space-y-1"}
+              >
                 {sources.map(({ task, source: provider, scope, filter }) => (
                   <li key={task.id}>
-                    <MenuItem asChild className="group/source items-start gap-3 rounded-lg p-2.5">
+                    <MenuItem
+                      asChild
+                      className={cn(
+                        "group/source items-start gap-3 rounded-lg p-2.5",
+                        inline && PROJECT_PANEL_ROW,
+                        inline && "rounded-none",
+                      )}
+                    >
                       <Link
                         to={automationPagePath(info, task)}
                         aria-label={`Open source automation: ${task.name}`}
@@ -347,22 +424,33 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
               </ul>
             )}
             {loadError ? (
-              <div role="status" className="px-2.5 py-2 text-sm leading-5 text-muted-foreground">
-                {data
-                  ? "Couldn’t refresh source automations."
-                  : "Couldn’t load source automations."}{" "}
-                <button
-                  type="button"
-                  className="cursor-pointer rounded underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-ring"
-                  onClick={() => void refetch()}
-                >
-                  Try again
-                </button>
-              </div>
+              inline ? (
+                <ProjectPanelError
+                  error={sourcesError}
+                  hasData={data !== undefined}
+                  message={
+                    data
+                      ? "Couldn’t refresh source automations."
+                      : "Couldn’t load source automations."
+                  }
+                  onRetry={() => void refetch()}
+                />
+              ) : (
+                <div role="status" className="px-2.5 py-2 text-sm leading-5 text-muted-foreground">
+                  {data
+                    ? "Couldn’t refresh source automations."
+                    : "Couldn’t load source automations."}{" "}
+                  <button
+                    type="button"
+                    className="cursor-pointer rounded underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-ring"
+                    onClick={() => void refetch()}
+                  >
+                    Try again
+                  </button>
+                </div>
+              )
             ) : loading ? (
-              <p role="status" className="px-2.5 py-2 text-sm text-muted-foreground">
-                Loading linked sources…
-              </p>
+              <ProjectPanelMessage>Loading linked sources…</ProjectPanelMessage>
             ) : null}
             {showPicker &&
               SOURCES.map(({ id, label, description }) => {
@@ -373,13 +461,18 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
                   <MenuItem
                     key={id}
                     asChild
-                    className="w-full gap-3 rounded-lg p-2.5 text-left whitespace-normal"
+                    className={cn(
+                      "w-full gap-3 rounded-lg p-2.5 text-left whitespace-normal",
+                      inline && PROJECT_PANEL_ROW,
+                      inline && "rounded-none",
+                    )}
                   >
                     <button
                       type="button"
                       aria-label={label}
                       aria-describedby={`${descriptionId}-${id}`}
-                      onClick={() => {
+                      onClick={(event) => {
+                        sourceTriggerRef.current = event.currentTarget;
                         // A Slack channel connects to the Lead through the bridge, not intake.
                         if (id === "slack") setBridgeOpen(true);
                         else setSource(id);
@@ -398,7 +491,10 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
                         </span>
                         <span
                           id={`${descriptionId}-${id}`}
-                          className="mt-0.5 block text-sm leading-5 text-muted-foreground wrap-anywhere"
+                          className={cn(
+                            "mt-0.5 block leading-5 text-muted-foreground wrap-anywhere",
+                            inline ? "text-xs" : "text-sm",
+                          )}
                         >
                           {description}
                         </span>
@@ -412,7 +508,7 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
                 );
               })}
           </div>
-          {!showPicker && (
+          {!inline && !showPicker && (
             <div className="shrink-0 border-t border-border/60 bg-muted/20 p-3">
               <Button
                 variant="outline"
@@ -424,7 +520,7 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
               </Button>
             </div>
           )}
-        </PopoverContent>
+        </Content>
       </Popover>
       {projectId !== null && (
         <Dialog open={bridgeOpen} onOpenChange={setBridgeOpen}>
@@ -455,7 +551,8 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
             }}
             onCloseAutoFocus={(event) => {
               event.preventDefault();
-              if (open) headingRef.current?.focus();
+              if (inline) sourceTriggerRef.current?.focus();
+              else if (open) headingRef.current?.focus();
               else triggerRef.current?.focus();
             }}
             onCreated={(created) => {

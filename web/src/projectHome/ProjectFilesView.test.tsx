@@ -1,3 +1,4 @@
+import { ProjectPanelLayout } from "./ProjectPanelLayout";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -55,7 +56,9 @@ function renderView(entry = "/projects/Launch?tab=files") {
       client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
     >
       <MemoryRouter initialEntries={[entry]}>
-        <ProjectFilesView projectId="p" projectName="Launch" />
+        <ProjectPanelLayout title="Files" onClose={() => {}}>
+          <ProjectFilesView projectId="p" projectName="Launch" />
+        </ProjectPanelLayout>
         <Location />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -135,6 +138,21 @@ describe("folder paths", () => {
 });
 
 describe("ProjectFilesView", () => {
+  it("keeps actions in the title bar and navigates folders from the panel picker", async () => {
+    const user = userEvent.setup();
+    renderView();
+    const heading = await screen.findByRole("heading", { name: "Files (5)" });
+    const header = heading.parentElement!;
+    expect(within(header).getByRole("button", { name: "Upload" })).toBeVisible();
+    expect(within(header).getByRole("button", { name: "New" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Folders" }));
+    const picker = screen.getByRole("dialog", { name: "Choose folder" });
+    await user.click(within(picker).getByRole("button", { name: "design" }));
+    expect(screen.queryByRole("dialog", { name: "Choose folder" })).toBeNull();
+    expect(screen.getByLabelText("location")).toHaveTextContent("folder=design");
+    expect(screen.getByRole("region", { name: "Files in this folder" })).toHaveTextContent("spec");
+  });
+
   it("shows the open folder's subfolders and files, and opens a folder in the link", async () => {
     const user = userEvent.setup();
     renderView();

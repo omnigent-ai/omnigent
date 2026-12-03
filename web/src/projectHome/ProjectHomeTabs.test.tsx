@@ -5,14 +5,12 @@ import { ProjectHomeTabs } from "./ProjectSummary";
 afterEach(cleanup);
 
 describe("ProjectHomeTabs", () => {
-  it("flags mandate proposals waiting on the viewer on the Rules tab", () => {
-    const { rerender } = render(
-      <ProjectHomeTabs view="board" onChange={() => {}} rulesBadge={2} />,
-    );
-    expect(screen.getByRole("tab", { name: "Rules, 2 proposed mandate changes" })).toBeVisible();
-    rerender(<ProjectHomeTabs view="board" onChange={() => {}} />);
+  it("shows Rules beside Board and Summary, keeping Files in the sidebar", () => {
+    render(<ProjectHomeTabs view="board" onChange={() => {}} />);
+    expect(screen.queryByRole("tab", { name: "Files" })).toBeNull();
     expect(screen.getByRole("tab", { name: "Rules" })).toBeVisible();
-    expect(screen.queryByTestId("project-rules-tab-badge")).toBeNull();
+    expect(screen.getByRole("tab", { name: "Board" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Summary" })).toBeVisible();
   });
 
   it("wraps a crowded row instead of scrolling its tools out of reach", () => {

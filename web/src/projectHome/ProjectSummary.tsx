@@ -1,14 +1,14 @@
+import { ProjectViewTabsPortal } from "./ProjectHeaderPortal";
 import { useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlignLeftIcon,
-  FolderOpenIcon,
   ArrowDownIcon,
   ArrowUpIcon,
   HouseIcon,
   PencilIcon,
-  ScrollTextIcon,
   SquareKanbanIcon,
+  ScrollTextIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -821,7 +821,7 @@ function NumberCell({
 
 /**
  * The project's view toolbar, in the same place on every view: the Board /
- * Summary / Rules switch, an optional control after it (the board's ticket
+ * Summary switch, an optional control after it (the board's ticket
  * filter) and optional tools at the right end.
  */
 export function ProjectHomeTabs({
@@ -830,18 +830,17 @@ export function ProjectHomeTabs({
   className,
   trailing,
   end,
-  rulesBadge = 0,
   showHome = false,
+  rulesBadge = 0,
 }: {
   view: ProjectHomeView;
   onChange: (view: ProjectHomeView) => void;
   className?: string;
   trailing?: ReactNode;
   end?: ReactNode;
-  /** Mandate proposals waiting on the viewer, flagged on the Rules tab. */
-  rulesBadge?: number;
   /** The project has a Home page, which comes first. */
   showHome?: boolean;
+  rulesBadge?: number;
 }) {
   return (
     <div
@@ -853,63 +852,59 @@ export function ProjectHomeTabs({
         className,
       )}
     >
-      <div
-        role="tablist"
-        aria-label="Project views"
-        className="flex shrink-0 rounded-[9px] bg-muted p-0.5"
-      >
-        {(
-          [
-            ...(showHome ? [{ id: "home", label: "Home", Icon: HouseIcon } as const] : []),
-            { id: "board", label: "Board", Icon: SquareKanbanIcon },
-            { id: "summary", label: "Summary", Icon: AlignLeftIcon },
-            { id: "files", label: "Files", Icon: FolderOpenIcon },
-            { id: "rules", label: "Rules", Icon: ScrollTextIcon },
-          ] as const
-        ).map(({ id, label, Icon }) => {
-          const selected = view === id;
-          return (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={selected}
-              aria-label={
-                id === "rules" && rulesBadge > 0
-                  ? `Rules, ${rulesBadge} proposed mandate ${rulesBadge === 1 ? "change" : "changes"}`
-                  : undefined
-              }
-              className={cn(
-                "inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 text-[13px] font-medium whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                selected
-                  ? "bg-background text-foreground shadow-xs dark:bg-white/12"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-              onClick={() => onChange(id)}
-            >
-              {/* Narrow rows and phones drop the icons so the tools keep their room. */}
-              <Icon aria-hidden className="size-3.5 @max-[62rem]/topbar:hidden max-sm:hidden" />
-              <span className="text-optical">{label}</span>
-              {id === "rules" && rulesBadge > 0 && (
-                <span
-                  aria-hidden
-                  data-testid="project-rules-tab-badge"
-                  className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-brand-accent px-1 text-[10px] leading-none font-semibold text-white tabular-nums"
-                >
-                  {rulesBadge}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
+      <ProjectViewTabsPortal>
+        <div
+          role="tablist"
+          aria-label="Project views"
+          className="flex shrink-0 rounded-[9px] bg-muted p-0.5"
+        >
+          {(
+            [
+              ...(showHome ? [{ id: "home", label: "Home", Icon: HouseIcon } as const] : []),
+              { id: "board", label: "Board", Icon: SquareKanbanIcon },
+              { id: "summary", label: "Summary", Icon: AlignLeftIcon },
+              { id: "rules", label: "Rules", Icon: ScrollTextIcon },
+            ] as const
+          ).map(({ id, label, Icon }) => {
+            const selected = view === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-label={
+                  id === "rules" && rulesBadge > 0
+                    ? `Rules, ${rulesBadge} proposed mandate changes`
+                    : undefined
+                }
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 text-[13px] font-medium whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                  selected
+                    ? "bg-background text-foreground shadow-xs dark:bg-white/12"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => onChange(id)}
+              >
+                {/* Narrow rows and phones drop the icons so the tools keep their room. */}
+                <Icon aria-hidden className="size-3.5 @max-[62rem]/topbar:hidden max-sm:hidden" />
+                <span className="text-optical">{label}</span>
+                {id === "rules" && rulesBadge > 0 && (
+                  <span
+                    aria-hidden
+                    data-testid="project-rules-tab-badge"
+                    className="size-2 rounded-full bg-brand-accent"
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </ProjectViewTabsPortal>
       {trailing && (
-        <>
-          <span aria-hidden className="h-4 w-px shrink-0 bg-border max-sm:hidden" />
-          <div className="flex shrink-0 items-center max-sm:order-last max-sm:basis-full">
-            {trailing}
-          </div>
-        </>
+        <div className="flex shrink-0 items-center max-sm:order-last max-sm:basis-full">
+          {trailing}
+        </div>
       )}
       {end && <div className="ml-auto flex min-w-0 items-center gap-1">{end}</div>}
     </div>

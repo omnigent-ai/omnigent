@@ -117,6 +117,8 @@ describe("projectHomeView", () => {
     expect(view("", true)).toBe("home");
     // A file open in the viewer rides over the Home page.
     expect(view("artifact=f1&full=1", true)).toBe("home");
+    expect(view("panel=files&folder=notes", true)).toBe("home");
+    expect(view("tab=summary&panel=rules", true)).toBe("rules");
     for (const search of ["tab=board", "ticket=t1", "session=s1", "needs_you=1", "group=kind"])
       expect(view(search, true)).toBe("board");
     expect(view("tab=files", true)).toBe("files");

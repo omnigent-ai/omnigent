@@ -1,7 +1,15 @@
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import {
+  PROJECT_PANEL_ROW,
+  PROJECT_PANEL_LIST,
+  ProjectPanelToolbar,
+  ProjectPanelMessage,
+  ProjectPanelError,
+  useProjectPanelCount,
+} from "./ProjectPanelLayout";
 import { useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowLeftIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   ExternalLinkIcon,
@@ -33,7 +41,6 @@ import {
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast";
-import { useIsPhoneViewport } from "@/hooks/useIsPhoneViewport";
 import {
   createProjectFolder,
   deleteProjectFile,
@@ -54,7 +61,6 @@ import { externalUrl, linkLabel } from "./externalLinks";
 import { FileUploadTime } from "./ProjectFiles";
 import { isHtmlProjectFile, useProjectHomeSetting } from "./projectHomeFile";
 import { PROJECT_FOLDER_PARAM, ticketPanelSearch } from "./projectHomeNavigation";
-import { TicketLoadError } from "./TicketControls";
 
 /** The project's Files, by folder; the ticket panel's add control shares this key. */
 export function projectLibraryQueryKey(projectId: string | null) {
@@ -91,7 +97,6 @@ export function ProjectFilesView({
   projectName: string;
 }) {
   const [search, setSearch] = useSearchParams();
-  const isPhone = useIsPhoneViewport();
   const queryClient = useQueryClient();
   const homeSetting = useProjectHomeSetting(projectId);
   const library = useQuery({
@@ -107,6 +112,7 @@ export function ProjectFilesView({
   const subfolders = childFolders(folders, folder);
   const upload = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
+  const [foldersOpen, setFoldersOpen] = useState(false);
   const [dialog, setDialog] = useState<FilesDialog | null>(null);
 
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["project-files", projectId] });
@@ -134,14 +140,81 @@ export function ProjectFilesView({
     }
   };
 
+  useProjectPanelCount(
+    library.data ? library.data.files.length + library.data.folders.length : undefined,
+  );
   if (projectId === null) return null;
   return (
-    <div
-      data-testid="project-files-view"
-      className="mx-4 mb-6 flex min-h-[28rem] overflow-hidden rounded-xl border border-border/70 bg-card"
-    >
-      {!isPhone && (
-        <nav aria-label="Folders" className="w-56 shrink-0 border-r border-border/60 p-2">
+    <div data-testid="project-files-view" className="@container/files flex min-w-0 flex-col">
+      <ProjectPanelToolbar label="File actions">
+        <Button
+          variant="outline"
+          size="sm"
+          loading={uploading}
+          onClick={() => upload.current?.click()}
+        >
+          <UploadIcon />
+          Upload
+        </Button>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button variant="outline" size="sm">
+              New
+              <ChevronDownIcon aria-hidden />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onSelect={() => setDialog({ kind: "new-folder" })}>
+              <FolderPlusIcon aria-hidden />
+              Folder…
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => setDialog({ kind: "new-link" })}>
+              <LinkIcon aria-hidden />
+              Link…
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+        <input
+          ref={upload}
+          type="file"
+          multiple
+          hidden
+          data-testid="project-files-upload"
+          onChange={(event) => void uploadFiles(event.target.files)}
+        />
+      </ProjectPanelToolbar>
+      <div className="flex min-w-0 items-center gap-2 border-b border-border/60 px-4 py-2">
+        <Popover open={foldersOpen} onOpenChange={setFoldersOpen}>
+          <PopoverTrigger asChild>
+            <Button variant="outline" size="sm" className="shrink-0 @min-[40rem]/files:hidden">
+              <FolderIcon />
+              Folders
+              <ChevronDownIcon />
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent
+            align="start"
+            aria-label="Choose folder"
+            className="max-h-80 w-64 overflow-y-auto p-2"
+          >
+            <FolderTree
+              projectName={projectName}
+              folders={folders}
+              current={folder}
+              onOpen={(path) => {
+                openFolder(path);
+                setFoldersOpen(false);
+              }}
+            />
+          </PopoverContent>
+        </Popover>
+        <Breadcrumbs projectName={projectName} folder={folder} onOpen={openFolder} />
+      </div>
+      <div className="flex min-w-0 flex-1">
+        <nav
+          aria-label="Folders"
+          className="hidden w-44 shrink-0 border-r border-border/60 p-2 @min-[40rem]/files:block"
+        >
           <FolderTree
             projectName={projectName}
             folders={folders}
@@ -149,102 +222,63 @@ export function ProjectFilesView({
             onOpen={openFolder}
           />
         </nav>
-      )}
-      <section aria-label="Files in this folder" className="flex min-w-0 flex-1 flex-col">
-        <div className="flex flex-wrap items-center gap-2 border-b border-border/60 px-4 py-2.5">
-          {isPhone && folder ? (
-            <Button
-              variant="ghost"
-              size="icon"
-              aria-label="Up one folder"
-              onClick={() => openFolder(parentFolder(folder))}
-            >
-              <ArrowLeftIcon />
-            </Button>
-          ) : null}
-          <Breadcrumbs projectName={projectName} folder={folder} onOpen={openFolder} />
-          <div className="ml-auto flex items-center gap-2">
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button variant="outline" size="sm">
-                  New
-                  <ChevronDownIcon aria-hidden />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem onSelect={() => setDialog({ kind: "new-folder" })}>
-                  <FolderPlusIcon aria-hidden />
-                  Folder…
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => setDialog({ kind: "new-link" })}>
-                  <LinkIcon aria-hidden />
-                  Link…
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-            <Button size="sm" loading={uploading} onClick={() => upload.current?.click()}>
-              <UploadIcon />
-              Upload
-            </Button>
-            <input
-              ref={upload}
-              type="file"
-              multiple
-              hidden
-              data-testid="project-files-upload"
-              onChange={(event) => void uploadFiles(event.target.files)}
+        <section aria-label="Files in this folder" className="flex min-w-0 flex-1 flex-col">
+          {library.error && library.data && (
+            <ProjectPanelError
+              error={library.error}
+              hasData
+              onRetry={() => void library.refetch()}
             />
-          </div>
-        </div>
-        {library.isLoading ? (
-          <div className="flex justify-center p-6">
-            <Spinner aria-label="Loading files" />
-          </div>
-        ) : library.error ? (
-          <TicketLoadError
-            error={library.error}
-            hasData={library.data !== undefined}
-            onRetry={() => void library.refetch()}
-            className="m-4"
-          />
-        ) : subfolders.length === 0 && files.length === 0 ? (
-          <p className="px-4 py-8 text-center text-sm text-muted-foreground">
-            {folder
-              ? "This folder is empty. Upload a file, add a link, or move one here."
-              : "No files yet. Upload a design doc or plan, add a link to one kept elsewhere, or ask an agent to save one here. Screenshots and logs saved for a ticket stay on that ticket."}
-          </p>
-        ) : (
-          <ul className="divide-y divide-border/60">
-            {subfolders.map((path) => (
-              <FolderRow
-                key={path}
-                path={path}
-                count={countInside(library.data!, path)}
-                onOpen={() => openFolder(path)}
-                onRename={() => setDialog({ kind: "rename-folder", path })}
-                onDelete={() => setDialog({ kind: "delete-folder", path })}
-              />
-            ))}
-            {files.map((file) => (
-              <FileRow
-                key={file.id}
-                file={file}
-                compact={isPhone}
-                isHome={file.id === homeSetting.homePageId}
-                onSetHome={
-                  homeSetting.canChoose && isHtmlProjectFile(file)
-                    ? (on) => homeSetting.setHomePage(on ? file.id : null)
-                    : undefined
-                }
-                onRename={() => setDialog({ kind: "rename-file", file })}
-                onMove={() => setDialog({ kind: "move-file", file })}
-                onRemove={() => setDialog({ kind: "remove-file", file })}
-                onDelete={() => setDialog({ kind: "delete-file", file })}
-              />
-            ))}
-          </ul>
-        )}
-      </section>
+          )}
+          {library.isLoading ? (
+            <div className="flex justify-center p-6">
+              <Spinner aria-label="Loading files" />
+            </div>
+          ) : library.error && !library.data ? (
+            <ProjectPanelError
+              error={library.error}
+              hasData={library.data !== undefined}
+              onRetry={() => void library.refetch()}
+            />
+          ) : subfolders.length === 0 && files.length === 0 ? (
+            <ProjectPanelMessage>
+              {folder
+                ? "This folder is empty. Upload a file, add a link, or move one here."
+                : "No files yet. Upload a design doc or plan, add a link to one kept elsewhere, or ask an agent to save one here. Screenshots and logs saved for a ticket stay on that ticket."}
+            </ProjectPanelMessage>
+          ) : (
+            <ul className={PROJECT_PANEL_LIST}>
+              {subfolders.map((path) => (
+                <FolderRow
+                  key={path}
+                  path={path}
+                  count={countInside(library.data!, path)}
+                  onOpen={() => openFolder(path)}
+                  onRename={() => setDialog({ kind: "rename-folder", path })}
+                  onDelete={() => setDialog({ kind: "delete-folder", path })}
+                />
+              ))}
+              {files.map((file) => (
+                <FileRow
+                  key={file.id}
+                  file={file}
+                  compact
+                  isHome={file.id === homeSetting.homePageId}
+                  onSetHome={
+                    homeSetting.canChoose && isHtmlProjectFile(file)
+                      ? (on) => homeSetting.setHomePage(on ? file.id : null)
+                      : undefined
+                  }
+                  onRename={() => setDialog({ kind: "rename-file", file })}
+                  onMove={() => setDialog({ kind: "move-file", file })}
+                  onRemove={() => setDialog({ kind: "remove-file", file })}
+                  onDelete={() => setDialog({ kind: "delete-file", file })}
+                />
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
       {dialog && (
         <FilesDialogs
           dialog={dialog}
@@ -382,16 +416,18 @@ function FolderRow({
 }) {
   const name = folderName(path);
   return (
-    <li className="flex items-center gap-3 px-4 py-2" data-testid="project-folder-row">
+    <li className={PROJECT_PANEL_ROW} data-testid="project-folder-row">
       <button
         type="button"
         onClick={onOpen}
         className="flex min-w-0 flex-1 items-center gap-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <FolderIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-        <span className="truncate text-sm font-medium hover:underline">{name}</span>
-        <span className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums">
-          {count === 0 ? "Empty" : `${count} ${count === 1 ? "item" : "items"}`}
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-sm font-medium hover:underline">{name}</span>
+          <span className="block text-xs text-muted-foreground tabular-nums">
+            {count === 0 ? "Empty" : `${count} ${count === 1 ? "item" : "items"}`}
+          </span>
         </span>
       </button>
       <RowMenu label={`Actions for folder ${name}`}>
@@ -430,7 +466,7 @@ function FileRow({
   const updated = file.updated_at ?? file.created_at;
   const link = file.kind === "link" ? externalUrl(file.link_url) : null;
   return (
-    <li className="flex items-center gap-3 px-4 py-2" data-testid="project-file-row">
+    <li className={PROJECT_PANEL_ROW} data-testid="project-file-row">
       {link ? (
         <LinkRowTarget url={link} name={name} updated={updated} compact={compact} />
       ) : (
@@ -538,7 +574,7 @@ function LinkRowTarget({
         </span>
         {compact && (
           <span className="block truncate text-xs text-muted-foreground">
-            {kind} · <FileUploadTime createdAt={updated} />
+            <span>{kind}</span> · <FileUploadTime createdAt={updated} />
           </span>
         )}
       </span>

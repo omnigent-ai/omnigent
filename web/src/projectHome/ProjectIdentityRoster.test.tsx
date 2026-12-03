@@ -1,3 +1,4 @@
+import { ProjectPanelLayout } from "./ProjectPanelLayout";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -96,17 +97,32 @@ describe("ProjectIdentityRoster on phones", () => {
 });
 
 describe("ProjectIdentityRoster side chat", () => {
-  it("opens a persona in the project's side chat instead of leaving the board", async () => {
+  it.each([false, true])("opens a persona beside the board with inline=%s", async (inline) => {
     render(
       <QueryClientProvider client={new QueryClient()}>
         <MemoryRouter initialEntries={["/projects/P?tickets=a"]}>
           <TooltipProvider>
-            <ProjectIdentityRoster projectId="p1" projectName="P" />
+            {inline ? (
+              <ProjectPanelLayout title="Agent team" onClose={() => {}}>
+                <ProjectIdentityRoster projectId="p1" projectName="P" inline />
+              </ProjectPanelLayout>
+            ) : (
+              <ProjectIdentityRoster projectId="p1" projectName="P" />
+            )}
           </TooltipProvider>
           <LocationProbe />
         </MemoryRouter>
       </QueryClientProvider>,
     );
+    if (inline) {
+      expect(screen.getAllByRole("button", { name: /^Talk to/ })).toHaveLength(names.length);
+      const heading = screen.getByRole("heading", { name: `Agent team (${names.length})` });
+      expect(
+        within(heading.parentElement!).getByRole("button", { name: "Edit team" }),
+      ).toBeVisible();
+      expect(screen.queryByText("Talk to an agent or manage this project's team.")).toBeNull();
+      expect(screen.queryByRole("button", { name: "2 more team members" })).toBeNull();
+    }
     fireEvent.click(screen.getByRole("button", { name: "Talk to Reviewer" }));
     expect(
       await screen.findByText("/projects/p1?tickets=a&persona=s-reviewer"),

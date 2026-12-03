@@ -1,3 +1,4 @@
+import { ProjectPanelLayout } from "./ProjectPanelLayout";
 import type { ComponentProps } from "react";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -64,7 +65,11 @@ function CurrentPage() {
   return <span data-testid="current-page">{useLocation().pathname}</span>;
 }
 
-function renderSources(info: typeof INFO | "loading" = INFO, projectId: string | null = "proj_1") {
+function renderSources(
+  info: typeof INFO | "loading" = INFO,
+  projectId: string | null = "proj_1",
+  inline = false,
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   clients.push(client);
   const view = render(
@@ -72,7 +77,13 @@ function renderSources(info: typeof INFO | "loading" = INFO, projectId: string |
       <MemoryRouter initialEntries={["/workspace/projects/Shipping"]}>
         <RoutingProvider value={basenamedRouting("/workspace")}>
           <CapabilitiesProvider info={info}>
-            <ProjectTicketSources projectId={projectId} projectName="Shipping" />
+            {inline ? (
+              <ProjectPanelLayout title="Source connections" onClose={() => {}}>
+                <ProjectTicketSources projectId={projectId} projectName="Shipping" inline />
+              </ProjectPanelLayout>
+            ) : (
+              <ProjectTicketSources projectId={projectId} projectName="Shipping" />
+            )}
             <CurrentPage />
           </CapabilitiesProvider>
         </RoutingProvider>
@@ -429,4 +440,23 @@ describe("project ticket sources", () => {
     expect(preset.initialPrompt).not.toContain("Open ticket");
     expect(preset.initialPrompt).toContain("Leave follow-up work to the project's orchestrator.");
   });
+});
+
+it("renders the source picker directly in the project sidebar", async () => {
+  renderSources(INFO, null, true);
+  expect(await screen.findByRole("button", { name: /Jira board/ })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Connect source" })).toBeNull();
+});
+
+it("keeps source actions in the shared header while switching between connections and providers", async () => {
+  mockSources([sourceRecord("jira", "jira", "OPS")]);
+  renderSources(INFO, "proj_1", true);
+  const heading = await screen.findByRole("heading", { name: "Source connections (1)" });
+  const header = heading.parentElement!;
+  expect(screen.queryByText("Ticket sources")).toBeNull();
+  expect(screen.queryByText("Open a source to view its settings and runs.")).toBeNull();
+  await userEvent.click(within(header).getByRole("button", { name: "Add source" }));
+  expect(screen.getByRole("button", { name: "Jira board" })).toBeVisible();
+  await userEvent.click(within(header).getByRole("button", { name: "Back to linked sources" }));
+  expect(screen.getByRole("list", { name: "Source automations" })).toBeVisible();
 });

@@ -1,3 +1,4 @@
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import {
@@ -11,7 +12,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ProjectHomePage } from "./ProjectHomePage";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
-import { writePanelSizePreference } from "@/lib/panelSizePreferences";
+import { readPanelSizePreference, writePanelSizePreference } from "@/lib/panelSizePreferences";
 import { useProjectComposerStore } from "@/projectHome/ProjectHomeHeader";
 import {
   OPEN_TICKET_PAGE_STATE,
@@ -49,6 +50,7 @@ vi.mock("@/shell/NewChatDialog", () => ({
 }));
 vi.mock("@/projectHome/useProjectTickets", () => ({
   useProjectTicketsEnabled: () => mocks.ticketsEnabled,
+  useTicketStagesEnabled: () => false,
   // No project row by default, so the board's seen marker and file viewer stay idle.
   useTicketProject: () => ({
     projectId: mocks.projectId,
@@ -189,21 +191,23 @@ function renderPage(entry: string | InitialEntry[], projects?: ProjectSummary[])
   const entries = typeof entry === "string" ? [entry] : entry;
   render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={entries} initialIndex={entries.length - 1}>
-        <Routes>
-          <Route path="/inbox" element={<output data-testid="inbox">Inbox</output>} />
-          <Route path="/projects/:projectName" element={<ProjectHomePage />} />
-          <Route
-            path="/projects/:projectName/orchestrator"
-            element={<ProjectHomePage orchestrator />}
-          />
-          <Route
-            path="/c/:sessionId"
-            element={<output data-testid="full-session">Session</output>}
-          />
-        </Routes>
-        <LocationProbe />
-      </MemoryRouter>
+      <TooltipProvider>
+        <MemoryRouter initialEntries={entries} initialIndex={entries.length - 1}>
+          <Routes>
+            <Route path="/inbox" element={<output data-testid="inbox">Inbox</output>} />
+            <Route path="/projects/:projectName" element={<ProjectHomePage />} />
+            <Route
+              path="/projects/:projectName/orchestrator"
+              element={<ProjectHomePage orchestrator />}
+            />
+            <Route
+              path="/c/:sessionId"
+              element={<output data-testid="full-session">Session</output>}
+            />
+          </Routes>
+          <LocationProbe />
+        </MemoryRouter>
+      </TooltipProvider>
     </QueryClientProvider>,
   );
 }
@@ -215,6 +219,7 @@ beforeEach(() => {
   mocks.hasHome = false;
   mocks.projectId = null;
   writePanelSizePreference("projectSessionPanelWidthPx", null);
+  writePanelSizePreference("projectToolsPanelWidthPx", null);
   resetSharedWidthStoreForTesting();
   useProjectComposerStore.setState({ open: false });
 });
@@ -234,7 +239,7 @@ function expectBoardTabs() {
 }
 
 describe("ProjectHomePage views", () => {
-  it.each(["summary", "files", "rules"])(
+  it.each(["summary", "rules"])(
     "keeps the tab bar fixed and scrolls only the %s view below it",
     (tab) => {
       mocks.ticketsEnabled = true;
@@ -260,6 +265,65 @@ describe("ProjectHomePage views", () => {
       expect(frame).not.toHaveClass("overflow-y-auto");
     },
   );
+
+  it.each(["files"])("opens legacy %s links beside the board", (tab) => {
+    mocks.ticketsEnabled = true;
+    renderPage(`/projects/Payments?tab=${tab}`);
+    expect(screen.getByTestId("ticket-board")).toBeVisible();
+    expect(screen.getByTestId("project-sidebar-scroll")).toContainElement(
+      screen.getByText(new RegExp(`^${tab} body$`, "i")),
+    );
+  });
+
+  it("resizes the tools panel by dragging and keyboard, retaining the width between tabs", () => {
+    mocks.ticketsEnabled = true;
+    renderPage("/projects/Payments?panel=files");
+    const sidebar = screen.getByRole("complementary", { name: "Project sidebar" });
+    const handle = screen.getByRole("separator", { name: "Resize project sidebar" });
+    fireEvent.mouseDown(handle, { clientX: 1000 });
+    fireEvent.mouseMove(window, { clientX: 900 });
+    fireEvent.mouseUp(window);
+    expect(sidebar).toHaveStyle({ width: "540px" });
+    expect(readPanelSizePreference("projectToolsPanelWidthPx")).toBe(540);
+    fireEvent.keyDown(handle, { key: "ArrowLeft" });
+    expect(sidebar).toHaveStyle({ width: "560px" });
+    fireEvent.click(screen.getByRole("tab", { name: "Agent team" }));
+    expect(sidebar).toHaveStyle({ width: "560px" });
+    fireEvent.click(screen.getByRole("button", { name: "Close project sidebar" }));
+    expect(screen.queryByRole("separator", { name: "Resize project sidebar" })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+    expect(sidebar).toHaveStyle({ width: "560px" });
+  });
+
+  it("opens, switches and collapses project tools while keeping Summary selected", () => {
+    mocks.ticketsEnabled = true;
+    renderPage("/projects/Payments?tab=summary");
+    const tools = screen.getByRole("tablist", { name: "Project tools" });
+    expect(screen.queryByRole("tabpanel")).toBeNull();
+    fireEvent.click(within(tools).getByRole("tab", { name: "Files" }));
+    expect(screen.getByRole("tabpanel", { name: "Files" })).toContainElement(
+      screen.getByText("Files body"),
+    );
+    expect(screen.getByText("Summary body")).toBeVisible();
+    expect(within(tools).queryByRole("tab", { name: "Rules" })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Rules" }));
+    expect(screen.getByText("Rules body")).toBeVisible();
+    expect(screen.getByRole("tabpanel", { name: "Files" })).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: "Summary" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close project sidebar" }));
+    expect(screen.queryByRole("tabpanel")).toBeNull();
+    fireEvent.click(within(tools).getByRole("tab", { name: "Files" }));
+    fireEvent.click(within(tools).getByRole("tab", { name: "Files" }));
+    expect(screen.queryByRole("tabpanel")).toBeNull();
+    fireEvent.keyDown(within(tools).getByRole("tab", { name: "Files" }), { key: "ArrowDown" });
+    expect(within(tools).getByRole("tab", { name: "Automations" })).toHaveFocus();
+    fireEvent.click(within(tools).getByRole("tab", { name: "Agent team" }));
+    expect(screen.getByRole("tabpanel", { name: "Agent team" })).toBeVisible();
+    expect(screen.getByText("Summary body")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Close project sidebar" }));
+    expect(screen.queryByRole("tabpanel")).toBeNull();
+  });
 });
 
 describe("ProjectHomePage agent side chats", () => {
@@ -272,7 +336,7 @@ describe("ProjectHomePage agent side chats", () => {
     ["/orchestrator?tab=summary", "Lead side chat", "Close orchestrator", "Summary"],
     ["/orchestrator?tab=rules", "Lead side chat", "Close orchestrator", "Rules"],
     ["?tab=summary&persona=s1", "Team member side chat", "Close team member chat", "Summary"],
-    ["?tab=files&persona=s1", "Team member side chat", "Close team member chat", "Files"],
+    ["?tab=rules&persona=s1", "Team member side chat", "Close team member chat", "Rules"],
   ])("opens %s beside the tab it was opened from", (target, panel, close, tab) => {
     mocks.ticketsEnabled = true;
     renderPage(`/projects/Payments${target}`);
@@ -326,7 +390,11 @@ describe("ProjectHomePage tickets", () => {
     expect(screen.getByTestId("ticket-board")).toBeVisible();
     expectBoardTabs();
     expect(screen.queryByTestId("project-orchestrator")).toBeNull();
-    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(
+      screen.queryByRole("complementary", {
+        name: /^(Ticket details|Orchestrator|Lead side chat)$/,
+      }),
+    ).toBeNull();
   });
 
   it.each(["?orchestrator=1", "?view=chat", "?agent=primary"])(
@@ -336,7 +404,7 @@ describe("ProjectHomePage tickets", () => {
       renderPage(`/projects/Payments${target}`);
       expect(screen.getByTestId("project-orchestrator")).toBeVisible();
       expect(screen.queryByTestId("ticket-board")).toBeNull();
-      expect(screen.queryByRole("tablist")).toBeNull();
+      expect(screen.queryByRole("tablist", { name: "Project views" })).toBeNull();
     },
   );
 
@@ -358,7 +426,11 @@ describe("ProjectHomePage tickets", () => {
       expect(screen.getByTestId("location")).toHaveTextContent(
         /^\/projects\/Payments\?tickets=one$/,
       );
-      expect(screen.queryByRole("complementary")).toBeNull();
+      expect(
+        screen.queryByRole("complementary", {
+          name: /^(Ticket details|Orchestrator|Lead side chat)$/,
+        }),
+      ).toBeNull();
       expect(screen.getByTestId("ticket-board")).toBeVisible();
     },
   );
@@ -371,7 +443,11 @@ describe("ProjectHomePage tickets", () => {
     expect(screen.queryByTestId("project-orchestrator")).toBeNull();
     expect(screen.getByTestId("ticket-board")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Close ticket ticket-1" }));
-    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(
+      screen.queryByRole("complementary", {
+        name: /^(Ticket details|Orchestrator|Lead side chat)$/,
+      }),
+    ).toBeNull();
     expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
   });
 
@@ -450,7 +526,11 @@ describe("ProjectHomePage tickets", () => {
     expect(panel.style.width).not.toBe("100%");
     expect(screen.getByTestId("location")).toHaveTextContent("?ticket=ticket-1");
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(
+      screen.queryByRole("complementary", {
+        name: /^(Ticket details|Orchestrator|Lead side chat)$/,
+      }),
+    ).toBeNull();
   });
 
   describe("closing a ticket on a project with a Home page", () => {
@@ -577,7 +657,11 @@ describe("ProjectHomePage tickets", () => {
       expect(screen.queryByTestId("project-floating-composer")).toBeNull();
       expect(screen.getByTestId("location")).toHaveTextContent(`/projects/Payments${search}`);
       fireEvent.click(screen.getByRole("button", { name: close }));
-      expect(screen.queryByRole("complementary")).toBeNull();
+      expect(
+        screen.queryByRole("complementary", {
+          name: /^(Ticket details|Orchestrator|Lead side chat)$/,
+        }),
+      ).toBeNull();
       expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
     },
   );
@@ -603,7 +687,11 @@ describe("ProjectHomePage session navigation", () => {
     fireEvent.click(screen.getByRole("link", { name: "Open session" }));
     expect(screen.getByTestId("location")).toHaveTextContent("/c/session-1");
     expect(screen.getByTestId("full-session")).toBeVisible();
-    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(
+      screen.queryByRole("complementary", {
+        name: /^(Ticket details|Orchestrator|Lead side chat)$/,
+      }),
+    ).toBeNull();
   });
 
   it.each([
@@ -620,7 +708,11 @@ describe("ProjectHomePage session navigation", () => {
       renderPage(`/projects/Payments?${query}`);
       expect(screen.getByTestId("location")).toHaveTextContent("/c/session-1");
       expect(screen.getByTestId("full-session")).toBeVisible();
-      expect(screen.queryByRole("complementary")).toBeNull();
+      expect(
+        screen.queryByRole("complementary", {
+          name: /^(Ticket details|Orchestrator|Lead side chat)$/,
+        }),
+      ).toBeNull();
       expect(screen.queryByRole("link", { name: "Back to ticket" })).toBeNull();
     },
   );

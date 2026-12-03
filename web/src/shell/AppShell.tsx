@@ -138,6 +138,7 @@ import {
 import { useResizableInlinePanel } from "@/hooks/useResizableInlinePanel";
 import { useResizableSidebar } from "@/hooks/useResizableSidebar";
 import { ChatHeader } from "./ChatHeader";
+import { ProjectHeaderPortal } from "@/projectHome/ProjectHeaderPortal";
 import { ProjectHomeHeaderActions, ProjectHomeTitle } from "@/projectHome/ProjectHomeHeader";
 import { projectRefFromHomePath } from "@/projectHome/projectHomeNavigation";
 import { useRoutedProject } from "@/projectHome/projectRoute";
@@ -3166,108 +3167,110 @@ function AppShellImpl() {
                 }
               >
                 {!extensionOwnsHeader && (
-                  <ChatHeader
-                    sessionOverviewControl={
-                      sessionOverviewEnabled && (
-                        <SessionCostButton
-                          docked={sessionOverviewDocked}
-                          open={sessionOverviewOpen}
-                          onOpenChange={setSessionOverviewOpen}
-                        >
-                          {sessionOverviewCard}
-                        </SessionCostButton>
-                      )
-                    }
-                    // Real docked state — deliberately NOT `|| sidebarPeek`. Peek
-                    // is a transient card floating over the collapsed layout (the
-                    // docked sidebar stays w-0), so the header must keep its
-                    // collapsed left slot. Treating peek as open relaid it out —
-                    // the toggle unmounted and the breadcrumb slid left into its
-                    // spot — shifting the title sideways the instant the peek card
-                    // appeared. Left collapsed, the breadcrumb stays put beneath
-                    // the floating card (and in the title-bar strip on mac).
-                    sidebarOpen={sidebarOpen}
-                    settingsMode={inSettings}
-                    onOpenSidebar={handleSidebarOpen}
-                    isChildSession={isChildSession}
-                    subAgentName={activeSession?.subAgentName ?? null}
-                    conversationId={conversationId}
-                    workingDirectory={activeSession?.workspace ?? activeConv?.workspace}
-                    createdBySessionId={activeSession?.labels?.[CREATED_BY_SESSION_LABEL_KEY]}
-                    permissionLevel={permissionLevel}
-                    actionConversation={actionConversation}
-                    conversationTitle={headerConversationTitle}
-                    projectName={headerProjectName}
-                    projectIcon={headerProjectIcon}
-                    titleLinkTo={headerTitleLinkTo}
-                    pageTitle={
-                      projectHomeName !== null ? (
-                        <ProjectHomeTitle projectName={projectHomeName} />
-                      ) : undefined
-                    }
-                    pageActions={
-                      projectHomeName !== null ? (
-                        <ProjectHomeHeaderActions projectName={projectHomeName} />
-                      ) : undefined
-                    }
-                    boundAgent={boundAgent}
-                    wrapperLabel={wrapperLabel}
-                    canShare={canShare}
-                    canFork={canClone}
-                    forkDisabledReason={forkDisabledReason}
-                    shareDisabled={shareDisabled}
-                    shareDisabledReason={shareDisabledReason}
-                    onShare={() => {
-                      setSharedFilePath(undefined);
-                      setShareOpen(true);
-                    }}
-                    onFork={() => forkDialogContextValue.openForkDialog()}
-                    hasAgentInfo={hasAgentInfo}
-                    onAgentInfo={() => setAgentInfoOpen(true)}
-                    hasHeaderMenu={hasHeaderMenu}
-                    showFilesPanel={showFilesPanel}
-                    hasRailContent={hasRailContent}
-                    rightPanelOpen={rightPanelOpen}
-                    onToggleRightPanel={toggleRightPanel}
-                    pending={pendingConversation}
-                    mobileMenu={{
-                      fileViewerOpen,
-                      panelOpen,
-                      terminalFirst,
-                      executionLogsOpen,
-                      filesPanelOpen,
-                      subagentsPanelOpen,
-                      shellsPanelOpen,
-                      githubPanelOpen,
-                      tasksPanelOpen,
-                      contentSearchPanelOpen,
-                      sideChatsPanelOpen,
-                      showSideChats: showSideChats || hasSideChatTabs,
-                      hideTerminalsTab,
-                      // Mobile: reachable when a shell exists OR the agent
-                      // declares shell access (so the drawer's "+ New shell" row
-                      // can create the first one). Desktop rail tab stays gated
-                      // on an existing shell (railTabsAvailable.terminals).
-                      showShellsTab:
-                        !hideTerminalsTab && (openTerminals.length > 0 || agentSupportsShells),
-                      terminalsLength: openTerminals.length,
-                      debugMode,
-                      changedCount,
-                      subagentsWorking,
-                      agentCount,
-                      onOpenFiles: openFilesPanel,
-                      onOpenChanges: openChangesPanel,
-                      onOpenShells: openShellsPanel,
-                      onOpenSubagents: openSubagentsPanel,
-                      onOpenGithub: openGithubPanel,
-                      showTasks: railTabsAvailable.tasks,
-                      onOpenTasks: openTasksPanel,
-                      showContentSearch: railTabsAvailable["content-search"],
-                      onOpenContentSearch: openContentSearchPanel,
-                      onOpenSideChats: openSideChatsPanel,
-                      onOpenMainExecutionLog: openMainExecutionLog,
-                    }}
-                  />
+                  <ProjectHeaderPortal enabled={projectHomeName !== null}>
+                    <ChatHeader
+                      sessionOverviewControl={
+                        sessionOverviewEnabled && (
+                          <SessionCostButton
+                            docked={sessionOverviewDocked}
+                            open={sessionOverviewOpen}
+                            onOpenChange={setSessionOverviewOpen}
+                          >
+                            {sessionOverviewCard}
+                          </SessionCostButton>
+                        )
+                      }
+                      // Real docked state — deliberately NOT `|| sidebarPeek`. Peek
+                      // is a transient card floating over the collapsed layout (the
+                      // docked sidebar stays w-0), so the header must keep its
+                      // collapsed left slot. Treating peek as open relaid it out —
+                      // the toggle unmounted and the breadcrumb slid left into its
+                      // spot — shifting the title sideways the instant the peek card
+                      // appeared. Left collapsed, the breadcrumb stays put beneath
+                      // the floating card (and in the title-bar strip on mac).
+                      sidebarOpen={sidebarOpen}
+                      settingsMode={inSettings}
+                      onOpenSidebar={handleSidebarOpen}
+                      isChildSession={isChildSession}
+                      subAgentName={activeSession?.subAgentName ?? null}
+                      conversationId={conversationId}
+                      workingDirectory={activeSession?.workspace ?? activeConv?.workspace}
+                      createdBySessionId={activeSession?.labels?.[CREATED_BY_SESSION_LABEL_KEY]}
+                      permissionLevel={permissionLevel}
+                      actionConversation={actionConversation}
+                      conversationTitle={headerConversationTitle}
+                      projectName={headerProjectName}
+                      projectIcon={headerProjectIcon}
+                      titleLinkTo={headerTitleLinkTo}
+                      pageTitle={
+                        projectHomeName !== null ? (
+                          <ProjectHomeTitle projectName={projectHomeName} />
+                        ) : undefined
+                      }
+                      pageActions={
+                        projectHomeName !== null ? (
+                          <ProjectHomeHeaderActions projectName={projectHomeName} />
+                        ) : undefined
+                      }
+                      boundAgent={boundAgent}
+                      wrapperLabel={wrapperLabel}
+                      canShare={canShare}
+                      canFork={canClone}
+                      forkDisabledReason={forkDisabledReason}
+                      shareDisabled={shareDisabled}
+                      shareDisabledReason={shareDisabledReason}
+                      onShare={() => {
+                        setSharedFilePath(undefined);
+                        setShareOpen(true);
+                      }}
+                      onFork={() => forkDialogContextValue.openForkDialog()}
+                      hasAgentInfo={hasAgentInfo}
+                      onAgentInfo={() => setAgentInfoOpen(true)}
+                      hasHeaderMenu={hasHeaderMenu}
+                      showFilesPanel={showFilesPanel}
+                      hasRailContent={hasRailContent}
+                      rightPanelOpen={rightPanelOpen}
+                      onToggleRightPanel={toggleRightPanel}
+                      pending={pendingConversation}
+                      mobileMenu={{
+                        fileViewerOpen,
+                        panelOpen,
+                        terminalFirst,
+                        executionLogsOpen,
+                        filesPanelOpen,
+                        subagentsPanelOpen,
+                        shellsPanelOpen,
+                        githubPanelOpen,
+                        tasksPanelOpen,
+                        contentSearchPanelOpen,
+                        sideChatsPanelOpen,
+                        showSideChats: showSideChats || hasSideChatTabs,
+                        hideTerminalsTab,
+                        // Mobile: reachable when a shell exists OR the agent
+                        // declares shell access (so the drawer's "+ New shell" row
+                        // can create the first one). Desktop rail tab stays gated
+                        // on an existing shell (railTabsAvailable.terminals).
+                        showShellsTab:
+                          !hideTerminalsTab && (openTerminals.length > 0 || agentSupportsShells),
+                        terminalsLength: openTerminals.length,
+                        debugMode,
+                        changedCount,
+                        subagentsWorking,
+                        agentCount,
+                        onOpenFiles: openFilesPanel,
+                        onOpenChanges: openChangesPanel,
+                        onOpenShells: openShellsPanel,
+                        onOpenSubagents: openSubagentsPanel,
+                        onOpenGithub: openGithubPanel,
+                        showTasks: railTabsAvailable.tasks,
+                        onOpenTasks: openTasksPanel,
+                        showContentSearch: railTabsAvailable["content-search"],
+                        onOpenContentSearch: openContentSearchPanel,
+                        onOpenSideChats: openSideChatsPanel,
+                        onOpenMainExecutionLog: openMainExecutionLog,
+                      }}
+                    />
+                  </ProjectHeaderPortal>
                 )}
                 <GridSessionMain
                   className="relative flex min-h-0 min-w-0 flex-1 flex-col"

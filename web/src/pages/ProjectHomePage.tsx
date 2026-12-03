@@ -1,3 +1,5 @@
+import { ProjectRules } from "@/projectHome/ProjectRules";
+import { usePendingMandateProposals } from "@/projectHome/ProjectMandateDialog";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { PageScroll } from "@/components/PageScroll";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -19,6 +21,7 @@ import { useViewerId } from "@/hooks/useViewerId";
 import { projectRef, resolveProjectRef } from "@/projectHome/projectRoute";
 import { cn } from "@/lib/utils";
 import {
+  ProjectEditStagesButton,
   projectNewSessionPath,
   useProjectBoardSearch,
   useProjectComposerStore,
@@ -27,9 +30,8 @@ import {
   closedPanelSearch,
   PROJECT_PANEL_PERSONA_PARAM,
   PROJECT_PANEL_SESSION_PARAM,
-  PROJECT_FILES_TAB,
-  PROJECT_RULES_TAB,
   PROJECT_SUMMARY_TAB,
+  PROJECT_RULES_TAB,
   type ProjectHomeView,
   projectHomeView,
   PROJECT_BOARD_TAB,
@@ -58,11 +60,10 @@ import {
   useProjectHomeFile,
   useProjectHomeSetting,
 } from "@/projectHome/projectHomeFile";
-import { ProjectFilesView } from "@/projectHome/ProjectFilesView";
+import { ProjectHeaderHost } from "@/projectHome/ProjectHeaderPortal";
+import { ProjectSidebar } from "@/projectHome/ProjectSidebar";
 import { ProjectBoardActions, ProjectViewTools } from "@/projectHome/ProjectBoardActions";
 import { usePhoneHeaderBack } from "@/shell/phoneHeaderBack";
-import { ProjectRules } from "@/projectHome/ProjectRules";
-import { usePendingMandateProposals } from "@/projectHome/ProjectMandateDialog";
 import { ProjectHomeTabs, ProjectSummary } from "@/projectHome/ProjectSummary";
 import {
   TicketBoardRequesterFilter,
@@ -201,7 +202,27 @@ function ProjectNameChooser({
   );
 }
 
-function ProjectHomeContent({
+function ProjectHomeContent(props: {
+  orchestrator: boolean;
+  projectName: string;
+  linkRef: string;
+}) {
+  const tickets = useProjectTicketsEnabled();
+  return (
+    <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
+      <div
+        className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+        data-testid="project-main-section"
+      >
+        <ProjectHeaderHost />
+        <ProjectHomeMain {...props} />
+      </div>
+      {tickets && <ProjectSidebar key={props.projectName} projectName={props.projectName} />}
+    </div>
+  );
+}
+
+function ProjectHomeMain({
   orchestrator,
   projectName,
   linkRef,
@@ -331,12 +352,27 @@ function ProjectHomeContent({
     replaceSearchParams(next);
   };
   // The Lead's and team members' side chats open beside whichever view is showing.
-  const view: ProjectHomeView = tickets ? projectHomeView(searchParams, { hasHome }) : "board";
-  // Summary and Rules replace the board, so they drop its ticket and panel selection.
+  const selectedView: ProjectHomeView = tickets
+    ? projectHomeView(searchParams, { hasHome })
+    : "board";
+  // Files opens among the project's side tools, beside the board.
+  const view = selectedView === "files" ? "board" : selectedView;
+  const rulesBadge = usePendingMandateProposals(tickets ? (projectId ?? null) : null);
+  // Main views drop the board selection while retaining an open project tool.
   const showTab = (nextView: ProjectHomeView) => {
+    if (nextView === "files") {
+      const next = new URLSearchParams(searchParams);
+      next.set("panel", nextView);
+      if (next.get(PROJECT_TAB_PARAM) === "files" || next.get(PROJECT_TAB_PARAM) === "rules")
+        next.delete(PROJECT_TAB_PARAM);
+      replaceSearchParams(next);
+      return;
+    }
     const next = nextView === "board" ? new URLSearchParams(searchParams) : new URLSearchParams();
+    const tool = searchParams.get("panel");
+    if (tool && tool !== "rules") next.set("panel", tool);
+    else next.delete("panel");
     if (nextView === "summary") next.set(PROJECT_TAB_PARAM, PROJECT_SUMMARY_TAB);
-    else if (nextView === "files") next.set(PROJECT_TAB_PARAM, PROJECT_FILES_TAB);
     else if (nextView === "rules") next.set(PROJECT_TAB_PARAM, PROJECT_RULES_TAB);
     // A bare link opens the Home page, so the board names itself.
     else if (nextView === "board" && hasHome) next.set(PROJECT_TAB_PARAM, PROJECT_BOARD_TAB);
@@ -348,7 +384,6 @@ function ProjectHomeContent({
   const ticketSearch = useTicketSearchEnabled() && tickets;
   const settledSearch = useSettledTicketSearch(ticketSearch ? searchQuery : "");
   const searching = settledSearch !== "";
-  const rulesBadge = usePendingMandateProposals(tickets ? (projectId ?? null) : null);
   // The member an ownership offer waits on sees it above every view but Rules, which holds it.
   const transferBanner =
     projectId && view !== "rules" ? (
@@ -445,10 +480,10 @@ function ProjectHomeContent({
         >
           {phoneActions}
           <ProjectHomeTabs
+            rulesBadge={rulesBadge}
             view="home"
             onChange={showTab}
             end={viewTools}
-            rulesBadge={rulesBadge}
             showHome
           />
           {transferBanner}
@@ -487,10 +522,10 @@ function ProjectHomeContent({
         >
           {phoneActions}
           <ProjectHomeTabs
+            rulesBadge={rulesBadge}
             view={view}
             onChange={showTab}
             end={viewTools}
-            rulesBadge={rulesBadge}
             showHome={hasHome}
           />
           {transferBanner}
@@ -501,16 +536,10 @@ function ProjectHomeContent({
               style={{ paddingBottom: "calc(2rem + var(--omnigent-inset-bottom))" }}
               data-testid="project-view-scroll"
             >
-              {view === "summary" ? (
-                <ProjectSummary key={projectName} projectName={projectName} />
-              ) : view === "files" ? (
-                <ProjectFilesView
-                  key={projectName}
-                  projectId={projectId ?? null}
-                  projectName={projectName}
-                />
-              ) : (
+              {view === "rules" ? (
                 <ProjectRules key={projectName} projectName={projectName} />
+              ) : (
+                <ProjectSummary key={projectName} projectName={projectName} />
               )}
             </div>
             {sidePanel}
@@ -537,12 +566,13 @@ function ProjectHomeContent({
           <ProjectHomeTabs
             view="board"
             onChange={showTab}
-            end={viewTools}
             rulesBadge={rulesBadge}
+            end={viewTools}
             showHome={hasHome}
             trailing={
               <div className="flex items-center gap-2 max-sm:w-full max-sm:flex-col max-sm:items-stretch">
                 {ticketSearch && <TicketSearchBox value={searchQuery} onChange={setSearchQuery} />}
+                <ProjectEditStagesButton projectName={projectName} />
                 {/* The chips don't narrow search results, so they hide while it shows. */}
                 {!searching && (
                   <TicketBoardRequesterFilter

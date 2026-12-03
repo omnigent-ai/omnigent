@@ -78,6 +78,11 @@ import {
 
 const NO_TICKET_FILTER: string[] = [];
 const NOT_NEW = () => false;
+const TICKET_CARD_SURFACE_CLASS =
+  "flex min-w-0 flex-col gap-1.5 rounded-xl border border-border bg-card p-3 text-ui text-foreground shadow-[0_3px_5px_-3px_rgb(var(--ui-shadow-neutral-rgb)/0.1),0_6px_20px_-14px_rgb(var(--ui-shadow-neutral-rgb)/0.12)]";
+const LANE_DIVIDER_CLASS =
+  "before:pointer-events-none before:absolute before:inset-y-0 before:-left-1.5 before:w-px before:bg-border-weak first:before:hidden";
+const LANE_STAGE_BADGE_CLASS = "h-6 rounded-md px-2.5";
 
 // Whether a card is new since the viewer last opened the board (see useNewTicketsOnOpen).
 const NewTicketContext = createContext<(ticket: ProjectTicket) => boolean>(NOT_NEW);
@@ -354,7 +359,7 @@ function TicketBoard({
             role="region"
             aria-label={`${projectName} ticket board`}
             data-testid="project-ticket-board"
-            className="flex min-h-0 flex-1 gap-4 overflow-x-auto px-4 pt-1 pb-4"
+            className="flex min-h-0 flex-1 gap-3 overflow-x-auto px-[calc(0.5rem-1px)] pt-1 pb-4"
           >
             {stages.map((stage) => (
               <TicketColumn
@@ -401,7 +406,7 @@ function TicketBoard({
         <DragOverlay dropAnimation={null}>
           {dragged && (
             <div className="relative">
-              <div className="flex flex-col gap-3 rounded-xl border bg-card p-3.5 shadow-lg">
+              <div className={TICKET_CARD_SURFACE_CLASS}>
                 <TicketCardContent ticket={dragged} />
               </div>
               <TicketCardCorner ticket={dragged} nowMs={Date.now()} />
@@ -574,7 +579,7 @@ function GroupedTicketBoard({
   return (
     <div
       data-testid="ticket-board-lanes"
-      className="min-h-0 flex-1 overflow-auto px-4 pb-4"
+      className="min-h-0 flex-1 overflow-auto px-[calc(0.5rem-1px)] pb-4"
       style={{ paddingBottom: overlayClearance }}
     >
       {stages.map((stage) => (
@@ -618,12 +623,17 @@ function GroupedTicketBoard({
               <h2
                 key={stage.id}
                 className={cn(
-                  "group/stage flex items-center justify-between px-1.5 py-1.5 text-sm font-medium text-muted-foreground",
+                  "group/stage relative flex items-center justify-between border-b border-border-weak px-2 pt-2 pb-3 text-sm font-medium text-muted-foreground",
+                  LANE_DIVIDER_CLASS,
                   phoneStageId && "sr-only",
                 )}
               >
-                <TicketStageBadge stage={stage} showInstructionsOnHover />
-                <span className="flex h-5 items-center gap-1 tabular-nums">
+                <TicketStageBadge
+                  stage={stage}
+                  showInstructionsOnHover
+                  className={LANE_STAGE_BADGE_CLASS}
+                />
+                <span className="flex h-6 items-center gap-1 tabular-nums">
                   {stageCount(stage)}
                   {!phoneStageId && (
                     <Button
@@ -667,7 +677,7 @@ function GroupedTicketBoard({
               key={lane.key}
               aria-label={`${lane.label} lane`}
               data-testid="ticket-board-lane"
-              className="rounded-xl bg-muted/30"
+              className="border-b border-border-weak"
             >
               <h3 className="sticky left-0 w-fit">
                 <button
@@ -779,7 +789,10 @@ function FinishedStrip({
     <section
       aria-label="Finished"
       data-testid="finished-stages-strip"
-      className="flex w-12 shrink-0 flex-col items-center gap-3 rounded-xl border border-transparent bg-muted/30 py-2"
+      className={cn(
+        "relative flex w-12 shrink-0 flex-col items-center gap-3 rounded-xl border border-transparent py-2",
+        LANE_DIVIDER_CLASS,
+      )}
     >
       <Button
         variant="ghost"
@@ -880,7 +893,8 @@ function LaneCell({
       ref={setNodeRef}
       aria-label={stage.name}
       className={cn(
-        "flex min-h-12 min-w-0 flex-col gap-3 rounded-xl border border-transparent p-0.5 transition-colors",
+        "relative flex min-h-12 min-w-0 flex-col gap-3 rounded-xl border border-transparent p-0.5 transition-colors",
+        LANE_DIVIDER_CLASS,
         tickets.length === 0 && "border-dashed border-muted-foreground/25",
         dragging && "border-dashed border-muted-foreground/50",
         dragging && isOver && "border-primary bg-primary/10",
@@ -1057,7 +1071,8 @@ function TicketColumn({
         ref={setNodeRef}
         aria-label={stage.name}
         className={cn(
-          "flex w-12 shrink-0 flex-col items-center gap-3 rounded-xl border border-transparent bg-muted/30 py-2 transition-colors",
+          "relative flex w-12 shrink-0 flex-col items-center gap-3 rounded-xl border border-transparent py-2 transition-colors",
+          LANE_DIVIDER_CLASS,
           dragging && "border-dashed border-muted-foreground/50",
           dragging && isOver && "border-primary bg-primary/10",
         )}
@@ -1103,7 +1118,9 @@ function TicketColumn({
       aria-label={stage.name}
       hidden={phone !== undefined && !phone.shown}
       className={cn(
-        "group/lane flex min-w-52 flex-1 basis-0 flex-col rounded-xl border border-transparent bg-muted/30 px-2 pt-2 transition-colors",
+        "group/lane relative flex min-w-52 flex-1 basis-0 flex-col rounded-xl border border-transparent px-2 pt-2 transition-colors",
+        !phone && LANE_DIVIDER_CLASS,
+        phone && "bg-muted/30",
         dragging && "border-dashed border-muted-foreground/50",
         dragging && isOver && "border-primary bg-primary/10",
         phone && !phone.shown && "hidden",
@@ -1111,13 +1128,17 @@ function TicketColumn({
     >
       <h2
         className={cn(
-          "flex shrink-0 items-center justify-between px-1.5 pt-1.5 pb-3 text-sm font-medium text-muted-foreground",
+          "flex shrink-0 items-center justify-between text-sm font-medium text-muted-foreground",
           phone && "sr-only",
         )}
       >
-        <TicketStageBadge stage={stage} showInstructionsOnHover />
+        <TicketStageBadge
+          stage={stage}
+          showInstructionsOnHover
+          className={LANE_STAGE_BADGE_CLASS}
+        />
         {/* Pinned to the badge's height so a complete stage's collapse button can't lower its row. */}
-        <span className="flex h-5 items-center gap-1 tabular-nums">
+        <span className="flex h-6 items-center gap-1 tabular-nums">
           {count}
           {!filteredTickets && !phone && (
             <Button
@@ -1137,6 +1158,7 @@ function TicketColumn({
           )}
         </span>
       </h2>
+      {!phone && <div aria-hidden className="my-3 shrink-0 border-t border-border-weak" />}
       <div
         className="-mx-2 flex min-h-0 flex-1 flex-col gap-3 overflow-x-hidden overflow-y-auto px-2 pt-0.5 pb-2"
         style={{ paddingBottom: overlayClearance }}
@@ -1241,7 +1263,8 @@ function TicketCard({
           if (suppressClick()) event.preventDefault();
         }}
         className={cn(
-          "flex min-w-0 flex-col gap-3 rounded-xl border border-border/60 bg-card p-3.5 text-left shadow-xs outline-none transition-colors hover:border-primary/70 hover:bg-primary/5 hover:ring-2 hover:ring-primary/20 focus-visible:bg-primary/5 focus-visible:ring-2 focus-visible:ring-ring",
+          TICKET_CARD_SURFACE_CLASS,
+          "text-left outline-none transition-colors hover:border-primary/70 hover:bg-primary/5 hover:ring-2 hover:ring-primary/20 focus-visible:bg-primary/5 focus-visible:ring-2 focus-visible:ring-ring",
           related && "border-muted-foreground/50",
           // Cards waiting on the viewer stand out in a lane, until they answer.
           needsWhom(ticket.waiting_on, getCurrentUserId())?.kind === "you" &&
@@ -1261,7 +1284,7 @@ function TicketCard({
 /** The card's footer corner: its status icon, then its agents. */
 function TicketCardCorner({ ticket, nowMs }: { ticket: ProjectTicket; nowMs: number }) {
   return (
-    <div className="absolute right-3.5 bottom-3 z-10 flex items-center gap-2">
+    <div className="absolute right-3 bottom-3 z-10 flex items-center gap-2">
       <TicketCardStatus ticket={ticket} nowMs={nowMs} />
       <TicketAgentIcons ticket={ticket} />
     </div>
@@ -1347,7 +1370,7 @@ function TicketStatusLine({ ticket }: { ticket: ProjectTicket }) {
     (ticket.latest_update && !isSystemUpdate(ticket.latest_update, ticket.comment_count)
       ? ticket.latest_update
       : null);
-  // A two-line preview: Markdown marks would show as literal characters.
+  // Strip Markdown marks from the single-line preview.
   const text = source ? markdownPlainText(source) : null;
   if (!text) return null;
   const author = comment
@@ -1363,7 +1386,7 @@ function TicketStatusLine({ ticket }: { ticket: ProjectTicket }) {
           ? `Latest comment${author ? ` by ${author}` : ""}, ${absoluteTime(comment.created_at * 1000)}`
           : undefined
       }
-      className="line-clamp-2 text-sm leading-relaxed text-muted-foreground wrap-anywhere"
+      className="line-clamp-1 text-sm leading-relaxed text-muted-foreground wrap-anywhere"
     >
       {text}
     </p>
@@ -1384,7 +1407,7 @@ function TicketOpenQuestion({
       data-testid="ticket-status-line"
       data-open-question=""
       title={raisedAt ? `Open question, asked ${absoluteTime(raisedAt * 1000)}` : "Open question"}
-      className="line-clamp-2 text-sm leading-relaxed text-muted-foreground wrap-anywhere"
+      className="line-clamp-1 text-sm leading-relaxed text-muted-foreground wrap-anywhere"
     >
       {text}
     </p>

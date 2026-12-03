@@ -1,5 +1,5 @@
+import { ProjectViewTabsHost } from "./ProjectHeaderPortal";
 import {
-  Columns3Icon,
   MessageCirclePlusIcon,
   ScrollTextIcon,
   FileTextIcon,
@@ -94,8 +94,8 @@ function useProjectHomeConfig(projectName: string) {
 
 /**
  * The project home's header title: its editable icon tile and name, with the
- * project actions beside it. Phones show the name on one line; tablets keep it for
- * screen readers only. Their actions sit in the header's right-hand group.
+ * view switch beside it. Phones show the name on one line; tablets keep it for
+ * screen readers only.
  */
 export function ProjectHomeTitle({ projectName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
@@ -121,22 +121,20 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
       />
       {/* The name keeps a readable minimum; the actions to its right collapse first. */}
       <h1 className="min-w-24 truncate text-lg font-medium text-foreground">{projectName}</h1>
-      <div className="flex shrink-0 items-center">
-        <ProjectHomeActions projectName={projectName} />
-      </div>
+      <ProjectViewTabsHost />
     </div>
   );
 }
 
 /** The header's right-hand actions; phones add the project actions as the session page's icon buttons. */
 export function ProjectHomeHeaderActions({ projectName }: { projectName: string }) {
-  const isMobile = useIsMobileViewport();
   const isPhone = useIsPhoneViewport();
   const tickets = useProjectTicketsEnabled();
   // Phone ticket boards keep only the menu here; the page's action row holds the rest.
   if (tickets && isPhone) return <ProjectHomeActions projectName={projectName} />;
   return (
     <>
+      <ProjectHomeActions projectName={projectName} />
       {tickets ? (
         <ProjectBoardActions
           projectName={projectName}
@@ -150,7 +148,6 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
           <ProjectNewSessionButton projectName={projectName} />
         </>
       )}
-      {isMobile && <ProjectHomeActions projectName={projectName} />}
     </>
   );
 }
@@ -162,7 +159,6 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
   const info = useServerInfo();
   const mandateEnabled = info !== "loading" && info.project_mandate === true;
   const descriptionEnabled = info !== "loading" && info.project_description === true;
-  const [editingStages, setEditingStages] = useState(false);
   const [editingMandate, setEditingMandate] = useState(false);
   const [editingDescription, setEditingDescription] = useState(false);
   const menuTrigger = useRef<HTMLButtonElement>(null);
@@ -177,8 +173,6 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
   const viewerId = useViewerId();
   const mandate = useProjectMandate(projectId, mandateEnabled || stagesEnabled).data;
   const mandateReadOnly = !canEditMandate(mandate, viewerId);
-  // Members other than the owner and product approvers don't get the stage editor.
-  const stagesEditable = stagesEnabled && canEditStages(mandate, viewerId);
   const { actions, dialogs } = useProjectFolderMenu(
     projectName,
     projectId,
@@ -192,29 +186,6 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
   const itemClass = cn("mobile-touch-target", isMobile && "gap-2.5 px-2.5 py-2");
   return (
     <div className={isMobile ? "contents" : "flex shrink-0 items-center gap-0.5"}>
-      {/* Phones keep settings in the menu below: the header has no room beside the sidebar button. */}
-      {!isMobile && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <MobileHeaderButton
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              aria-label={settingsLabel}
-              data-testid="project-home-settings"
-              className={buttonClass}
-              onClick={
-                rulesPage
-                  ? () => navigate(projectRulesPath(projectId ?? projectName))
-                  : actions.openSettings
-              }
-            >
-              <Settings2Icon className={iconClass} />
-            </MobileHeaderButton>
-          </TooltipTrigger>
-          <TooltipContent side="bottom">{settingsLabel}</TooltipContent>
-        </Tooltip>
-      )}
       {/* Non-modal on phones, as in the session header: a modal menu leaves itself the only touch target. */}
       <DropdownMenu
         modal={!isMobile}
@@ -246,7 +217,7 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
             isMobile && "w-[calc(100vw-2rem)] max-w-[calc(100vw-2rem)]",
           )}
           onCloseAutoFocus={(event) => {
-            if (editingStages || editingMandate || editingDescription) event.preventDefault();
+            if (editingMandate || editingDescription) event.preventDefault();
             else actions.onCloseAutoFocus(event);
           }}
         >
@@ -266,12 +237,6 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
             </DropdownMenuItem>
           )}
           {isMobile && <DropdownMenuSeparator />}
-          {stagesEditable && (
-            <DropdownMenuItem className={itemClass} onSelect={() => setEditingStages(true)}>
-              <Columns3Icon className="size-3.5" />
-              Edit stages
-            </DropdownMenuItem>
-          )}
           {mandateEnabled && (
             <DropdownMenuItem
               className={itemClass}
@@ -292,7 +257,7 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
               Project description
             </DropdownMenuItem>
           )}
-          {(stagesEditable || mandateEnabled || descriptionEnabled) && <DropdownMenuSeparator />}
+          {(mandateEnabled || descriptionEnabled) && <DropdownMenuSeparator />}
           <DropdownMenuItem className={itemClass} onSelect={actions.openRename}>
             <PencilIcon className="size-3.5" />
             Rename project
@@ -308,6 +273,29 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+      {/* Phones keep settings in the menu below: the header has no room beside the sidebar button. */}
+      {!isMobile && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <MobileHeaderButton
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={settingsLabel}
+              data-testid="project-home-settings"
+              className={buttonClass}
+              onClick={
+                rulesPage
+                  ? () => navigate(projectRulesPath(projectId ?? projectName))
+                  : actions.openSettings
+              }
+            >
+              <Settings2Icon className={iconClass} />
+            </MobileHeaderButton>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">{settingsLabel}</TooltipContent>
+        </Tooltip>
+      )}
       {dialogs}
       {editingMandate && (
         <ProjectMandateDialog
@@ -329,17 +317,46 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
           }}
         />
       )}
-      {editingStages && (
+    </div>
+  );
+}
+
+/** Stage editing lives with the board's search and filters. */
+export function ProjectEditStagesButton({ projectName }: { projectName: string }) {
+  const enabled = useTicketStagesEnabled();
+  const { projectId } = useProjectHomeConfig(projectName);
+  const viewerId = useViewerId();
+  const mandate = useProjectMandate(projectId, enabled).data;
+  const [editing, setEditing] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  if (!enabled || !canEditStages(mandate, viewerId)) return null;
+  return (
+    <>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            ref={trigger}
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Edit stages"
+            onClick={() => setEditing(true)}
+          >
+            <PencilIcon />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent side="bottom">Edit stages</TooltipContent>
+      </Tooltip>
+      {editing && (
         <ProjectTicketStagesDialog
           projectName={projectName}
-          onClose={() => setEditingStages(false)}
+          onClose={() => setEditing(false)}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
-            menuTrigger.current?.focus();
+            trigger.current?.focus();
           }}
         />
       )}
-    </div>
+    </>
   );
 }
 

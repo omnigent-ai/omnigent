@@ -44,8 +44,8 @@ export const PROJECT_FOLDER_PARAM = "folder";
 /** The project home's views: its Home page, the board, Summary, Files and the Rules. */
 export type ProjectHomeView = "home" | "board" | "summary" | "files" | "rules";
 
-// A file open in the viewer rides over any view, so it doesn't say which one.
-const VIEWER_PARAMS = new Set(["artifact", "attachment", "full", "comment"]);
+// Open files and sidebar tools do not change the main view.
+const VIEWER_PARAMS = new Set(["artifact", "attachment", "full", "comment", "panel", "folder"]);
 
 /**
  * The view a project home's search selects; anything unknown is the board. A project
@@ -57,6 +57,7 @@ export function projectHomeView(
 ): ProjectHomeView {
   // The ticket panel lives on the board; the tab says where to go once it closes.
   if (search.has("ticket")) return "board";
+  if (search.get("panel") === "rules") return "rules";
   const tab = search.get(PROJECT_TAB_PARAM);
   if (tab === PROJECT_SUMMARY_TAB) return "summary";
   if (tab === PROJECT_FILES_TAB) return "files";

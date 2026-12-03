@@ -15,6 +15,8 @@ export interface PanelSizePreferences {
   commentsPanelWidthPx?: number;
   /** Width for the session panel beside every project's board. */
   projectSessionPanelWidthPx?: number;
+  /** Width of the project tools panel and its vertical icon strip. */
+  projectToolsPanelWidthPx?: number;
 }
 
 export type PanelSizePreferenceKey = keyof PanelSizePreferences;
@@ -49,6 +51,8 @@ export function readPanelSizePreferences(): PanelSizePreferences {
       prefs.commentsPanelWidthPx = record.commentsPanelWidthPx;
     if (isValidWidth(record.projectSessionPanelWidthPx))
       prefs.projectSessionPanelWidthPx = record.projectSessionPanelWidthPx;
+    if (isValidWidth(record.projectToolsPanelWidthPx))
+      prefs.projectToolsPanelWidthPx = record.projectToolsPanelWidthPx;
     return prefs;
   } catch {
     return {};
