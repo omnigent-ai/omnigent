@@ -56,8 +56,9 @@ export type TicketGroup = "owner" | "assignee" | "kind";
 const TICKET_GROUPS: readonly TicketGroup[] = ["owner", "assignee", "kind"];
 
 /**
- * The groupings the board may offer. Owner needs the server to list it, since a database
- * that doesn't compare owner ids exactly would merge distinct owners into one lane.
+ * The groupings the board may offer: only those the server lists as compared exactly, since
+ * an inexact comparison (of owner ids, say) would merge distinct values into one lane. A
+ * server without the list offers none.
  */
 export function ticketGroupings(settings: FactorySettings): TicketGroup[] {
   if (settings.ticket_filters !== true) return [];

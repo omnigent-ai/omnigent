@@ -1784,6 +1784,9 @@ describe("Factory board groups", () => {
     await within(await laneCell("none", "Done")).findByRole("link", { name: /Kind called none/ });
     await within(await laneCell("No kind")).findByRole("link", { name: /Unlisted kind/ });
     expect(await within(await laneCell("Bug")).findByText("100+")).toBeInTheDocument();
+    await within(await laneCell("Bug")).findByRole("link", { name: /Fix the login redirect/ });
+    // A cell the counts show empty says so without a request.
+    expect(within(await laneCell("UX", "Done")).getByText("No tickets")).toBeInTheDocument();
     const bug = screen.getByRole("region", { name: "Bug lane" });
     expect(within(bug).getByRole("button", { name: /Bug/ })).toHaveTextContent("100+");
     expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
@@ -1793,9 +1796,15 @@ describe("Factory board groups", () => {
     expect(paths.filter((path) => path.includes("/tickets/counts"))).toEqual([
       `${PROJECT}/tickets/counts?group=kind&value=bug&value=none&value=ux&value=`,
     ]);
-    for (const kind of ["bug", "none", "ux", ""])
-      for (const stage of STAGE_IDS)
-        expect(paths).toContain(`${PROJECT}/tickets?stage_id=${stage}&kind=${kind}&limit=10`);
+    const cellQueries = [
+      "stage_id=done&kind=none",
+      "stage_id=open&kind=",
+      "stage_id=open&kind=bug",
+      "stage_id=open&kind=ux",
+    ];
+    expect(paths.filter((path) => path.includes("kind=")).toSorted()).toEqual(
+      cellQueries.map((query) => `${PROJECT}/tickets?${query}&limit=10`).toSorted(),
+    );
   });
 
   it("pages each cell on its own and starts every cell again when the grouping changes", async () => {
@@ -1861,7 +1870,8 @@ describe("Factory board groups", () => {
     // A value that names an Object property still starts collapsed past the eighth lane.
     roles[9] = { ...roles[9], value: "constructor" };
     const recorded = serveGroups({
-      lanePages: [roles.slice(0, 9), [roles[9], { value: "", no_value: true }]],
+      // The second page repeats the ninth lane, as a refetch over shifted pages can.
+      lanePages: [roles.slice(0, 9), [roles[8], roles[9], { value: "", no_value: true }]],
       cells: { [`${hexId(8)}|open`]: [[ticket({ id: hexId(20), title: "Ninth role's ticket" })]] },
     });
     const client = renderHome(true);
@@ -1922,6 +1932,41 @@ describe("Factory board groups", () => {
     expect(paths().filter((path) => path.includes("constructor"))).toEqual([]);
   });
 
+  it("keeps each lane open or collapsed as it was when a refresh adds a lane", async () => {
+    const roles: TicketGroupLane[] = Array.from({ length: 9 }, (_, index) => ({
+      value: hexId(index + 1),
+      name: `Role ${index + 1}`,
+    }));
+    const lanePages = [roles];
+    const recorded = serveGroups({ lanePages });
+    const client = renderHome(true);
+    await chooseGroup("Group tickets into lanes", "Assignee");
+    await screen.findByRole("region", { name: "Role 9 lane" });
+    const expanded = (name: string) =>
+      within(screen.getByRole("region", { name: `${name} lane` }))
+        .getByRole("button", { name: new RegExp(name) })
+        .getAttribute("aria-expanded");
+    expect([expanded("Role 8"), expanded("Role 9")]).toEqual(["true", "false"]);
+
+    // A new role sorts first, so the eighth lane moves to ninth place.
+    lanePages[0] = [{ value: hexId(0), name: "Role 0" }, ...roles];
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
+    });
+    await screen.findByRole("region", { name: "Role 0 lane" });
+    expect([expanded("Role 0"), expanded("Role 8"), expanded("Role 9")]).toEqual([
+      "true",
+      "true",
+      "false",
+    ]);
+    // The shared request still takes at most eight lanes; the one past it counts itself.
+    await waitFor(() =>
+      expect(recorded.map(({ path }) => path)).toContain(
+        `${PROJECT}/tickets/counts?group=assignee&value=${hexId(8)}`,
+      ),
+    );
+  });
+
   it.each([
     { filters: false, reported: "false" },
     { filters: null, reported: "omitted" },
@@ -1950,6 +1995,7 @@ describe("Factory board groups", () => {
       const message = "Filtering by owner isn't available on this database yet";
       const recorded = serveGroups({
         lanePages: [[{ value: "pat@example.com" }]],
+        cells: { "pat@example.com|open": [[ticket({ title: "Pat's ticket" })]] },
         groups: () => exact,
         override: (_method, path, url) =>
           !exact.includes("owner") && refuses(path, url)
@@ -1967,7 +2013,7 @@ describe("Factory board groups", () => {
       const refusals = recorded.filter(({ path }) =>
         refuses(path.split("?")[0], new URL(path, "http://localhost")),
       );
-      expect(refusals).toHaveLength({ lanes: 1, counts: 1, cell: 2 }[refused]);
+      expect(refusals).toHaveLength(1);
       const lane = await screen.findByRole("region", { name: "Open" });
       expect(
         within(lane).getByRole("link", { name: /Fix the login redirect/ }),
@@ -2017,6 +2063,7 @@ describe("Factory board groups", () => {
       cells: {
         "BuildBot|open": [[ticket({ title: "Upper-case owner" })]],
         "buildbot|open": [[ticket({ id: hexId(9), title: "Lower-case owner" })]],
+        "|open": [[ticket({ id: hexId(11), title: "Filed for no one" })]],
       },
       groups: () => ["kind", "owner", "assignee"],
     });

@@ -93,6 +93,16 @@ function sortLanes(group: TicketGroup, lanes: TicketGroupLane[]): TicketGroupLan
   );
 }
 
+/** Each lane once, where it first appears: a refetch can shift a value onto a second page. */
+function uniqueLanes(lanes: TicketGroupLane[]): TicketGroupLane[] {
+  const seen = new Set<string>();
+  return lanes.filter((lane) => {
+    if (seen.has(lane.value)) return false;
+    seen.add(lane.value);
+    return true;
+  });
+}
+
 /** A lane's counts from a counts response, joined on its exact value. */
 function countsFor(
   counted: TicketGroupCounts | undefined,
@@ -176,13 +186,30 @@ export function FactoryTicketGroups({
     getNextPageParam: (page) => page.next_cursor,
     ...GROUP_QUERY,
   });
-  const lanes = (lanePages.data?.pages ?? []).flatMap((page) => sortLanes(group, page.lanes));
-  // Keyed by exact lane value; a Map, since any text can be a value.
+  const lanes = uniqueLanes(
+    (lanePages.data?.pages ?? []).flatMap((page) => sortLanes(group, page.lanes)),
+  );
+  // Keyed by exact lane value; Maps, since any text can be a value.
   const [openedByHand, setOpenedByHand] = useState<ReadonlyMap<string, boolean>>(new Map());
-  // The first lanes count together while open; any later lane counts itself once opened.
+  // Whether a lane starts open is fixed when it first appears, so a refresh that adds a lane
+  // doesn't open or close the others.
+  const [startsOpen, setStartsOpen] = useState<ReadonlyMap<string, boolean>>(new Map());
+  if (lanes.some((lane) => !startsOpen.has(lane.value))) {
+    const next = new Map(startsOpen);
+    lanes.forEach((lane, index) => {
+      if (!next.has(lane.value)) next.set(lane.value, index < OPEN_LANES);
+    });
+    setStartsOpen(next);
+  }
+  const opensFirst = (lane: TicketGroupLane, index: number) =>
+    startsOpen.get(lane.value) ?? index < OPEN_LANES;
+  const isOpen = (lane: TicketGroupLane, index: number) =>
+    openedByHand.get(lane.value) ?? opensFirst(lane, index);
+  // Lanes that start open share one counts request while open; any other lane counts
+  // itself once opened.
   const sharedValues = lanes
-    .slice(0, OPEN_LANES)
-    .filter((lane) => openedByHand.get(lane.value) ?? true)
+    .filter((lane, index) => opensFirst(lane, index) && isOpen(lane, index))
+    .slice(0, TICKET_COUNTS_MAX_LANES)
     .map((lane) => lane.value);
   const sharedCounts = useQuery({
     queryKey: [...groupKey(projectId, group), "counts", "shared", sharedValues],
@@ -266,26 +293,23 @@ export function FactoryTicketGroups({
             </Button>
           </div>
         )}
-        {lanes.map((lane, index) => {
-          const batched = index < OPEN_LANES;
-          return (
-            <GroupLane
-              key={lane.value}
-              projectId={projectId}
-              group={group}
-              lane={lane}
-              stages={stages}
-              columns={columns}
-              open={openedByHand.get(lane.value) ?? batched}
-              onOpenChange={(open) =>
-                setOpenedByHand((current) => new Map(current).set(lane.value, open))
-              }
-              sharedCounts={batched ? sharedCounts : undefined}
-              onRefused={onRefused}
-              renderCards={renderCards}
-            />
-          );
-        })}
+        {lanes.map((lane, index) => (
+          <GroupLane
+            key={lane.value}
+            projectId={projectId}
+            group={group}
+            lane={lane}
+            stages={stages}
+            columns={columns}
+            open={isOpen(lane, index)}
+            onOpenChange={(open) =>
+              setOpenedByHand((current) => new Map(current).set(lane.value, open))
+            }
+            sharedCounts={sharedValues.includes(lane.value) ? sharedCounts : undefined}
+            onRefused={onRefused}
+            renderCards={renderCards}
+          />
+        ))}
         {status}
         {lanePages.hasNextPage && !lanePages.isFetchNextPageError && (
           <Button
@@ -334,8 +358,14 @@ function GroupLane({
     ...GROUP_QUERY,
   });
   useReportRefusal(ownCounts.error, onRefused);
-  const counts = countsFor((sharedCounts ?? ownCounts).data, lane.value);
+  const countsSource = sharedCounts ?? ownCounts;
+  const counts = countsFor(countsSource.data, lane.value);
   const byStage = new Map((counts ?? []).map((count) => [count.id, count]));
+  // Cells wait for the lane's counts, so a cell counted empty needs no request.
+  const countsPending =
+    counts === undefined &&
+    !countsSource.isError &&
+    (countsSource.isPending || countsSource.isFetching);
   const label = laneLabel(group, lane);
   return (
     <section
@@ -392,6 +422,7 @@ function GroupLane({
               value={lane.value}
               stage={stage}
               count={byStage.get(stage.id)}
+              countsPending={countsPending}
               onRefused={onRefused}
               renderCards={renderCards}
             />
@@ -409,6 +440,7 @@ function GroupCell({
   value,
   stage,
   count,
+  countsPending,
   onRefused,
   renderCards,
 }: {
@@ -417,28 +449,32 @@ function GroupCell({
   value: string;
   stage: FactoryStage;
   count: StageCount | undefined;
+  /** The lane's counts haven't arrived, so it isn't known yet whether this cell is empty. */
+  countsPending: boolean;
   onRefused: () => void;
   renderCards: RenderTicketCards;
 }) {
+  const empty = count !== undefined && count.count === 0 && !count.more;
   const cell = useInfiniteQuery({
     queryKey: [...groupKey(projectId, group), "cell", value, stage.id],
     queryFn: ({ pageParam }) => listCellTickets(projectId, stage.id, { group, value }, pageParam),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
+    enabled: !countsPending && !empty,
     ...GROUP_QUERY,
   });
   useReportRefusal(cell.error, onRefused);
   let content: ReactNode = renderCards(
-    (cell.data?.pages ?? []).flatMap((page) => page.data),
+    empty ? [] : (cell.data?.pages ?? []).flatMap((page) => page.data),
     // A page can come back short while the cell has more.
-    cell.hasNextPage ? "No tickets yet" : "No tickets",
+    !empty && cell.hasNextPage ? "No tickets yet" : "No tickets",
     stage,
   );
-  if (cell.isPending) {
+  if (!empty && (countsPending || cell.isPending)) {
     content = (
       <Spinner className="m-2 size-4 text-muted-foreground" aria-label={`Loading ${stage.name}`} />
     );
-  } else if (cell.isError && cell.data === undefined) {
+  } else if (!empty && cell.isError && cell.data === undefined) {
     content = (
       <div role="alert" className="flex flex-col items-start gap-2 px-1.5 text-sm">
         <span className="text-muted-foreground">Couldn’t load these tickets.</span>
@@ -456,7 +492,7 @@ function GroupCell({
         </span>
       )}
       {content}
-      {cell.isError && cell.data !== undefined && (
+      {!empty && cell.isError && cell.data !== undefined && (
         <div role="alert" className="px-1.5 text-sm text-muted-foreground">
           {cell.isFetchNextPageError
             ? "Couldn’t load more tickets."
@@ -470,7 +506,7 @@ function GroupCell({
           </Button>
         </div>
       )}
-      {cell.hasNextPage && (
+      {!empty && cell.hasNextPage && (
         <Button
           variant="ghost"
           size="xs"
