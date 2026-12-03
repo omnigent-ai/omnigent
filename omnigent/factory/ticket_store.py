@@ -873,7 +873,7 @@ class SqlAlchemyProjectTicketStore:
                     },
                 }
             handoff = row.payload.get(HANDOFF_PAYLOAD_KEY)
-            if state in (NOTIFICATION_HANDOFF_PENDING, NOTIFICATION_AWAITING_WORKER) and (
+            if state == NOTIFICATION_AWAITING_WORKER and (
                 handoff is not None and not handoff.get("pending")
             ):
                 row.notification_state = NOTIFICATION_QUEUED

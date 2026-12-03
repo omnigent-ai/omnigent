@@ -320,12 +320,17 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
     board.role(project, "Designer", running=False)
     worker = board.session(project)
     ticket = board.ticket(project, worker)
-    board.comment(project, ticket, "@builder and @Tester, see `@Lead` above.")
+    mention = (
+        "@builder and @Tester, see @Lead above."
+        if retry_after_retirement
+        else "@builder and @Tester, see `@Lead` above."
+    )
+    board.comment(project, ticket, mention)
     board.comment(project, ticket, "@Designer can you look?")
     if retry_after_retirement:
 
         async def partial(session: Any, text: str, **options: Any) -> bool | None:
-            if session.id == tester.active_session_id:
+            if session.id in (tester.active_session_id, lead) and MENTIONED in text:
                 return None
             return await board.sent(session, text, **options)
 
@@ -341,6 +346,12 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
             retirement={"retired_at": 1, "reason": "Done"},
         )
         await board.worker.run_pass()
+        assert board.states(project, ticket)[0] == NOTIFICATION_HANDOFF_PENDING
+        board.sent.turns.clear()
+        board.worker = FactoryNotifications(board.factory, board.sent)
+        await board.worker.run_pass()
+        assert board.sent.to() == [builder.active_session_id, lead]
+        assert MENTIONED in board.sent.turns[0].text
         assert board.states(project, ticket)[0] == NOTIFICATION_QUEUED
         assert not board.factory.tickets.awaiting_worker(project.id, ticket)
         return
