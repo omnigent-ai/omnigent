@@ -309,8 +309,7 @@ export function MainTerminalView({
     !isMobile &&
     isFeatureEnabled(serverInfo, "splittable_terminal_view_ui");
   const savedSplit = useTerminalSplitPanes(conversationId);
-  // A rail-opened shell takes over the view unsplit, and a hidden view
-  // reports only the agent pane it reopens on.
+  // A rail-opened shell takes over the view unsplit; a hidden view mounts no panes.
   const split = splitEnabled && visible && !isShellView ? savedSplit : undefined;
   // The divider being dragged; applied to the latest saved layout until release.
   const [drag, setDrag] = useState<{ path: number[]; ratio: number } | null>(null);
@@ -372,12 +371,13 @@ export function MainTerminalView({
   // Saved panes keep rendering while the agent terminal is missing but shells are live.
   const showPanes = activeTerminal !== null || (split !== undefined && terminals.length > 0);
   // The panes below render a terminal for each listed key; reported before paint.
-  const shownTerminalKeys = showPanes
-    ? geometry.panes
-        .map((pane) => pane.key)
-        .filter((key) => terminals.some((t) => terminalTabKey(t) === key))
-        .join("\n")
-    : "";
+  const shownTerminalKeys =
+    visible && showPanes
+      ? geometry.panes
+          .map((pane) => pane.key)
+          .filter((key) => terminals.some((t) => terminalTabKey(t) === key))
+          .join("\n")
+      : "";
   // What the current listener last heard: a new listener hears the keys, and the one it replaces
   // hears [], so each ends on what it's told last.
   const reported = useRef<{ listener: ShownTerminalKeysListener; keys: string } | null>(null);

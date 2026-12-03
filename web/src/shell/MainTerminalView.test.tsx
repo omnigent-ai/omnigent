@@ -202,7 +202,7 @@ describe("MainTerminalView — the terminals it shows", () => {
   const rendered = () =>
     screen.queryAllByTestId("terminal-view").map((view) => `terminal:${view.dataset.terminalId}`);
 
-  it("reports the shell it was opened on, then the agent's terminal once hidden, then none", async () => {
+  it("reports the shell it was opened on, none while hidden, then the agent's terminal", async () => {
     const shown = vi.fn();
     const props = { terminals: [REPL_TERMINAL, BASH_SHELL], onShownTerminalKeys: shown };
     const { rerender, unmount } = renderView({ ...props, initialTerminalKey: SHELL_KEY });
@@ -210,8 +210,12 @@ describe("MainTerminalView — the terminals it shows", () => {
     await waitFor(() => expect(rendered()).toEqual([SHELL_KEY]));
 
     rerender(viewTree({ ...props, initialTerminalKey: SHELL_KEY, visible: false }));
-    expect(shown).toHaveBeenLastCalledWith([REPL_KEY]);
+    expect(shown).toHaveBeenLastCalledWith([]);
     expect(rendered()).toEqual([]);
+
+    rerender(viewTree({ ...props, initialTerminalKey: SHELL_KEY }));
+    expect(shown).toHaveBeenLastCalledWith([REPL_KEY]);
+    await waitFor(() => expect(rendered()).toEqual([REPL_KEY]));
 
     unmount();
     expect(shown).toHaveBeenLastCalledWith([]);
