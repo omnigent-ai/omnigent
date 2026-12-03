@@ -251,6 +251,24 @@ def test_provision_waits_for_stopping_deployed_app_then_starts(tmp_path: Path) -
     ]
 
 
+def test_provision_rechecks_deployed_app_readiness_after_last_poll(tmp_path: Path) -> None:
+    deployed = {"active_deployment": {"deployment_id": "deployed"}}
+    result, commands, output = _run_provision(
+        tmp_path,
+        [
+            _reply("list", [_app("STOPPED", **deployed)]),
+            _reply("get", _app("STOPPED", **deployed)),
+            _reply("start", ""),
+            *[_reply("get", _app("STARTING", **deployed))] * 40,
+            _reply("get", _app("ACTIVE", **deployed)),
+        ],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output == f"url={APP_URL}\n"
+    assert not any(command.startswith(("apps delete", "apps create")) for command in commands)
+    assert len(commands) == 44
+
+
 @pytest.mark.parametrize(
     ("scenario", "replies", "expected_message"),
     [
