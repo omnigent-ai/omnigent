@@ -13,16 +13,23 @@ while Factory is in beta.
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, FastAPI, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta.memory import (
+    MemoryList,
+    MemorySearch,
+    MemorySizeError,
+    MemoryWrite,
+    ProjectMemory,
+)
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, AuthProvider
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 
@@ -144,8 +151,63 @@ class BetaRoute(APIRoute):
         return handle
 
 
+def memory_routes(router: APIRouter, gate: BetaGate) -> None:
+    """Project memory: readers browse it, and editors write and delete entries."""
+    base = "/v1/projects/{project_id}/memory"
+    reader = Annotated[BetaCaller, Depends(gate.project())]
+    editor = Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_EDIT))]
+
+    @router.put(f"{base}/entry")
+    async def memory_write(
+        request: Request,
+        body: MemoryWrite,
+        caller: editor,
+    ) -> dict[str, str]:
+        memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
+        try:
+            return await asyncio.to_thread(memory.write, body.path, body.text)
+        except MemorySizeError as exc:
+            # The router's message for a cap is about document counts, so report the size limit.
+            raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+
+    @router.get(f"{base}/entry")
+    async def memory_read(request: Request, path: str, caller: reader) -> dict[str, str]:
+        memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
+        entry = await asyncio.to_thread(memory.read, path)
+        if entry is None:
+            raise OmnigentError("Memory entry not found", code=ErrorCode.NOT_FOUND)
+        return entry
+
+    @router.delete(f"{base}/entry")
+    async def memory_delete(
+        request: Request,
+        path: str,
+        caller: editor,
+    ) -> dict[str, bool]:
+        memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
+        return {"deleted": await asyncio.to_thread(memory.delete, path)}
+
+    @router.get(f"{base}/entries")
+    async def memory_list(
+        request: Request,
+        options: Annotated[MemoryList, Depends()],
+        caller: reader,
+    ) -> dict[str, Any]:
+        memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
+        return await asyncio.to_thread(memory.list_entries, options)
+
+    @router.post(f"{base}/search")
+    async def memory_search(
+        request: Request,
+        body: MemorySearch,
+        caller: reader,
+    ) -> dict[str, Any]:
+        memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
+        return await asyncio.to_thread(memory.search, body)
+
+
 #: Functions that add a beta feature's routes to the beta router, given its gate.
-ROUTES: list[Callable[[APIRouter, BetaGate], None]] = []
+ROUTES: list[Callable[[APIRouter, BetaGate], None]] = [memory_routes]
 
 
 def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
