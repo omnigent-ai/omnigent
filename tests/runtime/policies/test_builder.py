@@ -1682,6 +1682,52 @@ class _MutateOnTreeLoad:
         return getattr(self._inner, name)
 
 
+def test_a_tree_of_hundreds_of_sessions_is_read_in_one_page(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    A spawn tree of a few hundred sessions is listed in one page, and every row is summed.
+
+    A long-lived Lead's tree holds thousands of sessions, and each page costs
+    several queries and pool checkouts, so 100-row pages made the cost badge's
+    read take seconds on a remote database.
+    """
+    from omnigent.runtime.policies.builder import load_session_tree, load_session_usage
+
+    root = conversation_store.create_conversation(title="root")
+    conversation_store.set_session_usage(root.id, {"total_cost_usd": 1.0})
+    children = []
+    for _ in range(150):
+        child = conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+        )
+        children.append(child.id)
+    conversation_store.set_session_usage(children[-1], {"total_cost_usd": 0.5})
+
+    class _CountPages:
+        """Counts the tree listing's pages."""
+
+        def __init__(self, inner: SqlAlchemyConversationStore) -> None:
+            self._inner = inner
+            self.pages = 0
+
+        def list_conversations(self, *args: object, **kwargs: object):
+            self.pages += 1
+            return self._inner.list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    counting = _CountPages(conversation_store)
+    tree = load_session_tree(root.id, counting, root.root_conversation_id)  # type: ignore[arg-type]
+    assert sorted(row.id for row in tree) == sorted([root.id, *children])
+    assert counting.pages == 1, f"a 151-session tree took {counting.pages} pages"
+    usage = load_session_usage(
+        root.id, conversation_store, root_conversation_id=root.root_conversation_id
+    )
+    assert usage["total_cost_usd"] == pytest.approx(1.5)
+
+
 @pytest.mark.parametrize("preloaded", [True, False], ids=["preload", "no-preload"])
 @pytest.mark.parametrize("hazard", ["switch", "delete"])
 def test_mid_build_change_fails_closed_on_every_provenance(

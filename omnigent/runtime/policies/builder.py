@@ -1219,10 +1219,11 @@ def _load_session_state(
     return dict(conv.session_state)
 
 
-# Page size for walking a spawn tree when summing sub-agent usage.
-# Sub-agent trees are small in practice, but we still paginate so a
-# large tree is not silently truncated (see load_session_usage).
-_SUBTREE_USAGE_PAGE_SIZE = 100
+# Page size for walking a spawn tree when summing sub-agent usage. A long-lived
+# Lead's tree holds thousands of sessions, and every page costs several queries
+# and pool checkouts, so pages are large. Paging still keeps a huge tree from
+# being silently truncated (see load_session_usage).
+_SUBTREE_USAGE_PAGE_SIZE = 1000
 
 # Usage counters summed across a conversation subtree. Restricted to the
 # known numeric keys the PolicyEngine reads so an unexpected key in one
