@@ -498,7 +498,7 @@ async def test_unknown_share_names_are_bad_input(server: Any, db_uri: str, name:
 
 
 @pytest.mark.asyncio
-async def test_shares_flag_a_grantee_without_factory_without_refusing(
+async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
     server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, _, app = await server("factory")
@@ -516,14 +516,16 @@ async def test_shares_flag_a_grantee_without_factory_without_refusing(
     assert response.json()["factory_enabled"] is False
     assert (await client.get(url, headers=AS_ALICE)).json()["data"][0]["factory_enabled"] is False
     assert BOB in checked
-    # The stored share is kept until the grantee's flag is turned on.
-    assert (
-        await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)
-    ).status_code == 404
-    monkeypatch.setattr(app.state.factory, "_enabled_for", lambda _: True)
+    # The allowlist limits only who creates factories: a grantee whose own flag is off
+    # still uses a shared one at their level, and the flag above only tells the owner.
     assert (
         await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)
     ).status_code == 200
+    # Taking the owner off the allowlist hides the factory from the grantee too.
+    monkeypatch.setattr(app.state.factory, "_enabled_for", lambda user_id: user_id == BOB)
+    assert (
+        await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)
+    ).status_code == 404
 
 
 @pytest.mark.asyncio
