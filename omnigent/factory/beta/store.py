@@ -36,7 +36,7 @@ from typing import Any, Generic, TypeVar
 
 import zstandard
 from sqlalchemy import LargeBinary, delete, select, tuple_, type_coerce, update
-from sqlalchemy.exc import IntegrityError, OperationalError, StatementError
+from sqlalchemy.exc import IntegrityError, OperationalError, StatementError, TimeoutError
 from sqlalchemy.orm import Session
 
 from omnigent.db.beta_factory_models import (
@@ -754,7 +754,7 @@ class SqlAlchemyBetaFactoryStore:
                     self._dead_letter(spec, item)
                 else:
                     items.append(item)
-            except OperationalError as exc:
+            except (OperationalError, TimeoutError) as exc:
                 _logger.warning(
                     "Deferred cleanup for beta work item %s of queue %s (%s)",
                     item.id,

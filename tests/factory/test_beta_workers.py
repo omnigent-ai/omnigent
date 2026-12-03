@@ -243,7 +243,16 @@ def test_failed_items_back_off_then_become_dead_letters(
     assert "private damaged counter" not in caplog.text and "queue payload" not in caplog.text
 
 
-@pytest.mark.parametrize("failure", ["unreadable", "drop_work", "dead_letter_work"])
+@pytest.mark.parametrize(
+    ("failure", "error_type"),
+    [
+        ("unreadable", None),
+        ("drop_work", sa.exc.OperationalError),
+        ("dead_letter_work", sa.exc.OperationalError),
+        ("drop_work", sa.exc.TimeoutError),
+        ("dead_letter_work", sa.exc.TimeoutError),
+    ],
+)
 def test_claims_delete_unreadable_items_and_return_healthy_neighbors(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
@@ -253,6 +262,7 @@ def test_claims_delete_unreadable_items_and_return_healthy_neighbors(
     clock: FakeClock,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
+    error_type: type[sa.exc.SQLAlchemyError] | None,
 ) -> None:
     damaged_project = uuid.uuid4().hex
     damaged = store.enqueue("jobs", damaged_project, {"v": 1, "secret": "private payload"})
@@ -278,6 +288,8 @@ def test_claims_delete_unreadable_items_and_return_healthy_neighbors(
     def fail_cleanup(operation: str, callback: Any) -> Any:
         if operation != failure:
             return write(operation, callback)
+        if error_type is sa.exc.TimeoutError:
+            raise sa.exc.TimeoutError("private checkout details")
 
         def failed_transaction(session: Any) -> Any:
             callback(session)
@@ -307,7 +319,7 @@ def test_claims_delete_unreadable_items_and_return_healthy_neighbors(
     assert pending is not None
     assert pending.attempts == (3 if failure == "dead_letter_work" else 1)
     assert pending.lease_until == pending.due_at == clock.now + 60
-    assert "OperationalError" in caplog.text
+    assert error_type is not None and error_type.__name__ in caplog.text
     assert _docs(db_uri, damaged_project, DEAD_LETTER_KIND_CODE) == {}
     assert store.ack(item)
     clock.now += 61
