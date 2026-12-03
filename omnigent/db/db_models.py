@@ -31,6 +31,7 @@ from sqlalchemy.dialects.mysql import BINARY as MySQLBinary
 from sqlalchemy.dialects.mysql import VARCHAR as MySQLVarchar
 from sqlalchemy.dialects.postgresql import VARCHAR as PGVarchar
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.types import TypeEngine
 
 from omnigent.db.bounded_binary import BoundedBinary
 from omnigent.db.compression import CompressedText
@@ -736,20 +737,24 @@ MEMORY_DESCRIPTION_MAX_STORED_BYTES = 2_100
 # The owner's id within its ``actor_type``: for a user, up to the 128 characters
 # other tables store for a user id.
 MEMORY_ACTOR_ID_MAX_LENGTH = 128
-# Exact comparison on MySQL, whose default collation ignores case and accents and
-# would let two owners share one memory.
-_MEMORY_ACTOR_ID = String(MEMORY_ACTOR_ID_MAX_LENGTH).with_variant(
-    MySQLVarchar(MEMORY_ACTOR_ID_MAX_LENGTH, charset="utf8mb4", collation="utf8mb4_0900_bin"),
-    "mysql",
-)
+
+
+def _exact_varchar(length: int) -> TypeEngine[str]:
+    """A string column that MySQL compares exactly, as every other engine does.
+
+    MySQL's default collation ignores case and accents, so ``Form`` would equal ``form``.
+    """
+    return String(length).with_variant(
+        MySQLVarchar(length, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql"
+    )
+
+
+# Exact, so two owners whose ids differ only in case or accents never share a memory.
+_MEMORY_ACTOR_ID = _exact_varchar(MEMORY_ACTOR_ID_MAX_LENGTH)
 # Byte-order comparison without trailing-space padding on every engine (SQLite and
 # CockroachDB compare bytes by default), so each distinct path is its own key and
 # the paths under a prefix form one contiguous primary-key range.
-_MEMORY_PATH = (
-    String(512)
-    .with_variant(MySQLVarchar(512, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql")
-    .with_variant(PGVarchar(512, collation="C"), "postgresql")
-)
+_MEMORY_PATH = _exact_varchar(512).with_variant(PGVarchar(512, collation="C"), "postgresql")
 
 
 class SqlMemory(OmnigentBase):
@@ -1604,10 +1609,8 @@ class SqlConversationItem(ConversationBase):
             "type",
             text("position DESC"),
         ),
-        CheckConstraint(
-            "type IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)",
-            name="ck_conversation_items_type",
-        ),
+        # No CHECK on type, so adding an item type needs no migration, except that split
+        # conversation databases created before a21c0e5f7a01 keep a CHECK on codes 1-11.
         CheckConstraint("status IN (1, 2, 3, 4)", name="ck_conversation_items_status"),
     )
 
@@ -2560,6 +2563,338 @@ class SqlSessionJournalHead(OmnigentBase):
     )
     conversation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     next_position: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+# Largest stored ``a2ui_surfaces`` envelopes, framing included; every value
+# stays under the 16 KB per-value limit and a row under MySQL's 64 KB.
+A2UI_SURFACE_STATE_MAX_STORED_BYTES = 16_383
+# Fifty ops of the longest op id, waiter id and fingerprint take about 8 KB; the
+# rest leaves room for a cipher's metadata, nonce and tag.
+A2UI_SURFACE_OPS_MAX_STORED_BYTES = 16_383
+A2UI_SESSION_MUTATION_TIMES_MAX_STORED_BYTES = 2_048
+A2UI_SURFACE_ID_MAX_CHARS = 128
+A2UI_PRODUCER_NAME_MAX_CHARS = 128
+A2UI_TITLE_MAX_CHARS = 200
+A2UI_TITLE_MAX_STORED_BYTES = 1_024
+
+
+class SqlA2uiSessionHead(OmnigentBase):
+    """
+    SQLAlchemy model for the ``a2ui_session_heads`` table.
+
+    A session's A2UI write lock and rate window. Staging a batch locks this
+    row first, so one session's surface writes run one at a time across server
+    replicas while the duplicate ``surface_id``, open-surface and rate checks
+    run. Created by the session's first render.
+
+    :param conversation_id: The session (relates to ``conversations.id``; no DB
+        foreign key, Rule R032).
+    :param created_at: Epoch seconds of the session's first render.
+    :param recent_mutation_times: Epoch seconds of the last minute's changes,
+        one per surface changed.
+    """
+
+    __tablename__ = "a2ui_session_heads"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    conversation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    recent_mutation_times: Mapped[Any] = mapped_column(
+        EnvelopedJSON(A2UI_SESSION_MUTATION_TIMES_MAX_STORED_BYTES), nullable=False
+    )
+    __table_args__ = sqlite_value_checks(
+        "a2ui_session_heads",
+        binary_bytes={"recent_mutation_times": A2UI_SESSION_MUTATION_TIMES_MAX_STORED_BYTES},
+        uuids=("conversation_id",),
+        integers=("workspace_id", "created_at"),
+    )
+
+
+class SqlA2uiSurface(OmnigentBase):
+    """
+    SQLAlchemy model for the ``a2ui_surfaces`` table.
+
+    The registry of a session's A2UI surface instances. The transcript's
+    ``a2ui_surface_mutation`` items are the record clients draw from; this row
+    keeps what the server needs to validate the next batch and actions on it.
+    A batch commits here first with its revision pending, then its items are
+    appended and the revision is marked committed.
+
+    :param conversation_id: The session (relates to ``conversations.id``; no DB
+        foreign key, Rule R032).
+    :param instance_id: Server-assigned instance UUID.
+    :param surface_id: The producer's ``surfaceId``; one live instance per id.
+    :param status: ``live`` (1) or ``closed`` (2).
+    :param revision: Latest accepted revision, possibly still pending.
+    :param committed_revision: Latest revision whose item is in the transcript.
+    :param producer_kind: ``tool`` (1) or ``mcp`` (2).
+    :param state: The surface state at ``revision``, as JSON.
+    :param committed_state: The state at ``committed_revision`` while a later
+        revision is pending, restored if that revision is rolled back.
+    :param op_ids: Recent ``[op_id, revision, waiter_id, fingerprint]`` entries,
+        for retries.
+    :param pending_since: Epoch seconds the pending revision was staged.
+    """
+
+    __tablename__ = "a2ui_surfaces"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    conversation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    instance_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    # Exact: agents and the renderer tell surface ids such as form and Form apart.
+    surface_id: Mapped[str] = mapped_column(
+        _exact_varchar(A2UI_SURFACE_ID_MAX_CHARS), nullable=False
+    )
+    # No CHECK, so adding a status needs no migration.
+    status: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    committed_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    producer_kind: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    producer_name: Mapped[str] = mapped_column(
+        String(A2UI_PRODUCER_NAME_MAX_CHARS), nullable=False
+    )
+    # Producer text, so it goes in an envelope like the state it is drawn from.
+    title: Mapped[str] = mapped_column(EnvelopedText(A2UI_TITLE_MAX_STORED_BYTES), nullable=False)
+    anchor_item_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    state: Mapped[Any] = mapped_column(
+        EnvelopedJSON(A2UI_SURFACE_STATE_MAX_STORED_BYTES), nullable=False
+    )
+    committed_state: Mapped[Any] = mapped_column(
+        EnvelopedJSON(A2UI_SURFACE_STATE_MAX_STORED_BYTES), nullable=True
+    )
+    op_ids: Mapped[Any] = mapped_column(
+        EnvelopedJSON(A2UI_SURFACE_OPS_MAX_STORED_BYTES), nullable=False
+    )
+    pending_since: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    closed_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    __table_args__ = (
+        *sqlite_value_checks(
+            "a2ui_surfaces",
+            text_chars={
+                "surface_id": A2UI_SURFACE_ID_MAX_CHARS,
+                "producer_name": A2UI_PRODUCER_NAME_MAX_CHARS,
+            },
+            binary_bytes={
+                "title": A2UI_TITLE_MAX_STORED_BYTES,
+                "state": A2UI_SURFACE_STATE_MAX_STORED_BYTES,
+                "committed_state": A2UI_SURFACE_STATE_MAX_STORED_BYTES,
+                "op_ids": A2UI_SURFACE_OPS_MAX_STORED_BYTES,
+            },
+            uuids=("conversation_id", "instance_id", "anchor_item_id"),
+            integers=(
+                "workspace_id",
+                "status",
+                "revision",
+                "committed_revision",
+                "producer_kind",
+                "pending_since",
+                "created_at",
+                "closed_at",
+            ),
+        ),
+        # A session's live surfaces, and its recently closed ones for the rate cap.
+        Index(
+            "ix_a2ui_surfaces_status",
+            "workspace_id",
+            "conversation_id",
+            "status",
+            "closed_at",
+            "instance_id",
+        ),
+    )
+
+
+# Largest stored ``a2ui_waiters`` / ``a2ui_actions`` envelopes, framing included.
+A2UI_WAITER_INSTANCES_MAX_STORED_BYTES = 2_048
+A2UI_ACTION_PAYLOAD_MAX_STORED_BYTES = 16_383
+A2UI_ACTION_LABELS_MAX_STORED_BYTES = 8_192
+A2UI_COMPONENT_ID_MAX_CHARS = 128
+A2UI_ACTION_NAME_MAX_CHARS = 128
+# The width other tables give a user id.
+A2UI_SUBMITTED_BY_MAX_CHARS = 128
+
+
+class SqlA2uiWaiter(OmnigentBase):
+    """
+    SQLAlchemy model for the ``a2ui_waiters`` table.
+
+    One ``wait=true`` render waiting for the user's first action on its
+    surfaces. The row is written in the render's staging transaction, so it
+    exists before any client can see the surface. The first accepted action
+    claims it; a timeout or interrupt closes it.
+
+    :param conversation_id: The session (relates to ``conversations.id``; no DB
+        foreign key, Rule R032).
+    :param waiter_id: Server-assigned waiter UUID.
+    :param instance_ids: The surface instances the render changed, as JSON.
+    :param status: ``open`` (1), ``claimed`` (2) or ``closed`` (3).
+    :param action_id: The action that claimed the waiter, once claimed.
+    :param expires_at: Epoch seconds after which no action claims it.
+    """
+
+    __tablename__ = "a2ui_waiters"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    conversation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    waiter_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    instance_ids: Mapped[Any] = mapped_column(
+        EnvelopedJSON(A2UI_WAITER_INSTANCES_MAX_STORED_BYTES), nullable=False
+    )
+    # No CHECK, so adding a status needs no migration.
+    status: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    action_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        *sqlite_value_checks(
+            "a2ui_waiters",
+            binary_bytes={"instance_ids": A2UI_WAITER_INSTANCES_MAX_STORED_BYTES},
+            uuids=("conversation_id", "waiter_id", "action_id"),
+            integers=("workspace_id", "status", "expires_at", "created_at"),
+        ),
+        # A session's open waiters, oldest first, for the first action on their surfaces.
+        Index(
+            "ix_a2ui_waiters_status",
+            "workspace_id",
+            "conversation_id",
+            "status",
+            "created_at",
+            "waiter_id",
+        ),
+        # Across sessions, the open waiters that expired, for the sweep to close.
+        Index(
+            "ix_a2ui_waiters_expiry",
+            "status",
+            "expires_at",
+            "workspace_id",
+            "conversation_id",
+            "waiter_id",
+        ),
+    )
+
+
+class SqlA2uiAction(OmnigentBase):
+    """
+    SQLAlchemy model for the ``a2ui_actions`` table.
+
+    The ledger of user actions on A2UI surfaces, keyed by the client's
+    ``action_id``. An action is ``accepted``, then ``claimed`` for delivery as a
+    tool result or a message until ``claim_expires_at``, then ``delivered``, or
+    ``undeliverable`` once its session won't take it.
+
+    :param conversation_id: The session (relates to ``conversations.id``; no DB
+        foreign key, Rule R032).
+    :param action_id: The client-minted action UUID; retries reuse it.
+    :param instance_id: The surface instance acted on.
+    :param revision: The surface revision the action was accepted at.
+    :param component_id: The component that declares the action.
+    :param name: The action's event name.
+    :param payload: The submitted context, as JSON.
+    :param field_labels: The producer's field labels at that revision, as JSON,
+        so every redelivery frames the same text.
+    :param submitted_by: The submitting user's identity; ``None`` in single-user mode.
+    :param status: ``accepted`` (1), ``claimed`` (2), ``delivered`` (3) or
+        ``undeliverable`` (4).
+    :param delivery: ``tool_result`` (1) or ``message`` (2), set when the action is accepted.
+    :param may_duplicate: The message notes it may repeat an earlier tool result.
+    :param failed_deliveries: Failed message posts so far, for the retry backoff.
+    :param claim_expires_at: Epoch seconds when an undelivered claim is due for
+        recovery; ``None`` once delivered or undeliverable.
+    :param lease: The claim's fencing token, bumped on every change of claim, so
+        only the latest holder completes or defers the action.
+    :param waiter_id: The waiter the action claimed, if any.
+    :param action_cursor: Actions accepted on the instance, this one included, for
+        the ``200`` body an exact retry gets again.
+    """
+
+    __tablename__ = "a2ui_actions"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    conversation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    action_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    instance_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    component_id: Mapped[str] = mapped_column(
+        _exact_varchar(A2UI_COMPONENT_ID_MAX_CHARS), nullable=False
+    )
+    name: Mapped[str] = mapped_column(_exact_varchar(A2UI_ACTION_NAME_MAX_CHARS), nullable=False)
+    payload: Mapped[Any] = mapped_column(
+        EnvelopedJSON(A2UI_ACTION_PAYLOAD_MAX_STORED_BYTES), nullable=False
+    )
+    field_labels: Mapped[Any] = mapped_column(
+        EnvelopedJSON(A2UI_ACTION_LABELS_MAX_STORED_BYTES), nullable=False
+    )
+    submitted_by: Mapped[str | None] = mapped_column(
+        String(A2UI_SUBMITTED_BY_MAX_CHARS), nullable=True
+    )
+    # No CHECK, so adding a status or delivery needs no migration.
+    status: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    delivery: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    may_duplicate: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    failed_deliveries: Mapped[int] = mapped_column(Integer, nullable=False)
+    claim_expires_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    lease: Mapped[int] = mapped_column(Integer, nullable=False)
+    waiter_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    action_cursor: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    delivered_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    __table_args__ = (
+        *sqlite_value_checks(
+            "a2ui_actions",
+            text_chars={
+                "component_id": A2UI_COMPONENT_ID_MAX_CHARS,
+                "name": A2UI_ACTION_NAME_MAX_CHARS,
+                "submitted_by": A2UI_SUBMITTED_BY_MAX_CHARS,
+            },
+            binary_bytes={
+                "payload": A2UI_ACTION_PAYLOAD_MAX_STORED_BYTES,
+                "field_labels": A2UI_ACTION_LABELS_MAX_STORED_BYTES,
+            },
+            uuids=("conversation_id", "action_id", "instance_id", "waiter_id"),
+            integers=(
+                "workspace_id",
+                "revision",
+                "status",
+                "delivery",
+                "failed_deliveries",
+                "claim_expires_at",
+                "lease",
+                "action_cursor",
+                "created_at",
+                "delivered_at",
+            ),
+        ),
+        # An instance's actions: the cursor, and the buttons consumed at a revision.
+        Index(
+            "ix_a2ui_actions_instance",
+            "workspace_id",
+            "conversation_id",
+            "instance_id",
+            "revision",
+            "component_id",
+            "action_id",
+        ),
+        # Across sessions, the undelivered claims due for recovery, soonest first.
+        Index(
+            "ix_a2ui_actions_due",
+            "claim_expires_at",
+            "workspace_id",
+            "conversation_id",
+            "action_id",
+        ),
+    )
 
 
 class SqlWorkflow(OmnigentBase):
