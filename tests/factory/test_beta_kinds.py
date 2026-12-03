@@ -29,6 +29,7 @@ DOC_KINDS = {
     "cost_day": (111, 20000, "day:session_id", "project", 2.0, 20, 400),
     "kpi_head": (112, 50, "'project' | id", "project", 2.0, 20, None),
     "merged_prs_refresh": (113, 1, "'refresh'", "project", 2.0, 20, None),
+    "board_read_window": (115, 500, "id", "project", 2.0, 20, 2),
 }
 # Document codes that later changes bring back with their kinds, so no other kind
 # may take them.
@@ -37,6 +38,7 @@ RESERVED_DOC_CODES = {105: "slack_binding", 109: "attention", 114: "slack_channe
 EVENT_STREAMS = {
     "usage": (100, 30, 50000, 5.0, 50),
     "slack_audit": (102, 90, 50000, 5.0, 50),
+    "board_reads": (103, 30, 50000, 5.0, 50),
 }
 # Stream codes of removed streams, so no other stream may take them.
 RESERVED_STREAM_CODES = {101: "cost"}

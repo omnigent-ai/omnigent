@@ -54,6 +54,10 @@ class McpPolicyAdapter:
         self, request: Request, session_id: str, service_id: str
     ) -> McpPolicyContext:
         caller = require_user(request, self.auth_provider)
+        if service_id == FACTORY_MCP_SERVICE:
+            factory = getattr(request.app.state, "factory", None)
+            if factory is not None:
+                await factory.preflight_tool_request(request)
         await require_access(
             caller, session_id, LEVEL_EDIT, self.permission_store, self.conversation_store
         )
@@ -102,6 +106,7 @@ class McpPolicyAdapter:
             raise HTTPException(404, "MCP service is unavailable")
         if not runner_authorized(request, conv):
             raise HTTPException(403, "Factory tools require the session's runner")
+        await factory.preflight_tool_request(request, conv)
         owner = await asyncio.to_thread(
             session_owner_id, self.conversation_store, self.permission_store, conv
         )

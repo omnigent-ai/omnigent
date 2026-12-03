@@ -214,6 +214,8 @@ DOC_KINDS: dict[str, DocKind] = {
         code=112, cap=50, key=one_of(key_format(literal("project")), key_format(ID))
     ),
     "merged_prs_refresh": DocKind(code=113, cap=1, key=key_format(literal("refresh"))),
+    # One rolling read window per source project, retained through a short outage.
+    "board_read_window": DocKind(code=115, cap=500, key=key_format(ID), ttl_days=2),
 }
 
 #: Feature event streams by name. Code 101 stays reserved: it held cost deltas, before
@@ -221,6 +223,7 @@ DOC_KINDS: dict[str, DocKind] = {
 EVENT_STREAMS: dict[str, EventStream] = {
     "usage": EventStream(code=100, ttl_days=30),
     "slack_audit": EventStream(code=102, ttl_days=90),
+    "board_reads": EventStream(code=103, ttl_days=30),
 }
 
 #: Feature work queues by name.

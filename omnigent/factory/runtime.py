@@ -402,6 +402,31 @@ class FactoryRuntime:
                 return await provider.call(conversation, name, arguments, actor, request=request)
         return {"result": {"output": f"Unknown Factory tool {name!r}"}, "isError": True}
 
+    async def preflight_tool_request(
+        self, request: Request, conversation: Conversation | None = None
+    ) -> None:
+        """Check a foreign board's core gate before MCP opens the source's Factory tables."""
+        from omnigent.factory.board_reads import preflight
+
+        try:
+            body = await request.json()
+        except ValueError:
+            return  # The gateway owns JSON-RPC validation.
+        if not isinstance(body, dict) or body.get("method") != "tools/call":
+            return
+        params = body.get("params")
+        if not isinstance(params, dict) or params.get("name") != "project_board_read":
+            return
+        if not self.may_be_enabled():
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        if conversation is None:
+            return
+        arguments = params.get("arguments")
+        target = arguments.get("project_id") if isinstance(arguments, dict) else None
+        await asyncio.to_thread(
+            preflight, self, conversation, target if isinstance(target, str) else ""
+        )
+
     # ── Session hooks ───────────────────────────────────────────────────────
 
     def on_cost_delta(

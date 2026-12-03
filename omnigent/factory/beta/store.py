@@ -935,6 +935,68 @@ class SqlAlchemyBetaFactoryStore:
 
     # ── Events ──────────────────────────────────────────────────────────────
 
+    def record_board_read(
+        self, project_id: str, source_project_id: str, payload: dict[str, Any]
+    ) -> bool:
+        """Atomically reserve one of 300 reads per hour and write its audit entry.
+
+        The target project row serializes writers across replicas, including the
+        first read of a source project. Unlike usage events, these entries cannot
+        be dropped: a quota, storage or encryption failure refuses the read.
+        """
+        project, source = _project(project_id), _project(source_project_id)
+        spec = _doc_kind("board_read_window", project)
+        stream = _stream("board_reads")
+        key = _key(spec, source)
+        _require_version(payload)
+        if not self._gate(project):
+            return False
+        workspace = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            exists = session.execute(
+                select(SqlProject.id)
+                .where(SqlProject.workspace_id == workspace, SqlProject.id == project)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if exists is None:
+                return False
+            now = int(self._clock())
+            stored = session.execute(
+                select(type_coerce(SqlBetaFactoryDoc.payload, LargeBinary))
+                .where(*_doc_pk(workspace, project, spec.code, key))
+                .with_for_update()
+            ).scalar_one_or_none()
+            previous = _payload(stored) if stored is not None else {"v": 1, "times": []}
+            times = previous.get("times")
+            if (
+                previous.get("v") != 1
+                or not isinstance(times, list)
+                or len(times) > 300
+                or any(type(value) is not int or value < 0 for value in times)
+            ):
+                raise BetaStoreError("the board read quota cannot be read")
+            recent = [value for value in times if value > now - 3600]
+            if len(recent) >= 300:
+                raise BetaRateLimitError("300 board reads per hour", retry_after_seconds=3600)
+            self._upsert(
+                session, workspace, project, spec, key, now, {"v": 1, "times": [*recent, now]}
+            )
+            session.add(
+                SqlBetaFactoryEvent(
+                    workspace_id=workspace,
+                    project_id=project,
+                    stream=stream.code,
+                    day=day_of(now),
+                    id=f"{now * 1000:012x}{os.urandom(10).hex()}",
+                    created_at=now,
+                    payload=payload,
+                )
+            )
+            return True
+
+        return self._write("record_board_read", write)
+
     def append_events(
         self, project_id: str, stream: str, payloads: Sequence[dict[str, Any]]
     ) -> int:
