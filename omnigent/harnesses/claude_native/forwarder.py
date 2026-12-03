@@ -200,6 +200,10 @@ _FORK_COMMAND_NAMES = frozenset({"/branch", "/fork"})
 _HTTP_POST_MAX_PERMANENT_FAILURES = 3
 _HTTP_POST_RETRY_BASE_DELAY_S = 1.0
 _HTTP_POST_RETRY_MAX_DELAY_S = 30.0
+# Mirroring Claude's session id isn't urgent, so a server that keeps failing the
+# PATCH is retried this rarely at most, instead of on every poll.
+_EXTERNAL_SESSION_ID_RETRY_MAX_DELAY_S = 300.0
+_EXTERNAL_SESSION_ID_RETRY_KEY = "external_session_id"
 # Ceiling for the backoff exponent. Transient failures retry with no give-up
 # budget (by design — see _PostRetryTracker), so ``attempts`` is unbounded, and
 # ``min()`` evaluates both operands: without this clamp ``2 ** attempts`` is
@@ -1377,6 +1381,9 @@ async def forward_claude_transcript_to_session(
     # lifetime of the forwarder task; the server's idempotence handles
     # the rare case where two forwarder processes race the same conv.
     external_session_id_mirrored = False
+    external_session_id_retries = _PostRetryTracker(
+        max_delay_s=_EXTERNAL_SESSION_ID_RETRY_MAX_DELAY_S
+    )
     # Native task system state: maps and ordered list accumulated from
     # TaskCreated / TaskCompleted / PostToolUse/TaskUpdate hook events.
     # Reset on /clear and /fork rotations alongside other session state.
@@ -1481,6 +1488,9 @@ async def forward_claude_transcript_to_session(
                         subagent_item_retries = _PostRetryTracker()
                         subagent_status_retries = _PostRetryTracker()
                         external_session_id_mirrored = False
+                        external_session_id_retries = _PostRetryTracker(
+                            max_delay_s=_EXTERNAL_SESSION_ID_RETRY_MAX_DELAY_S
+                        )
                         task_subjects = {}
                         task_statuses = {}
                         task_order = []
@@ -1523,6 +1533,9 @@ async def forward_claude_transcript_to_session(
                         subagent_item_retries = _PostRetryTracker()
                         subagent_status_retries = _PostRetryTracker()
                         external_session_id_mirrored = False
+                        external_session_id_retries = _PostRetryTracker(
+                            max_delay_s=_EXTERNAL_SESSION_ID_RETRY_MAX_DELAY_S
+                        )
                         task_subjects = {}
                         task_statuses = {}
                         task_order = []
@@ -1544,6 +1557,7 @@ async def forward_claude_transcript_to_session(
                             client=client,
                             session_id=current_session_id,
                             bridge_dir=bridge_dir,
+                            retries=external_session_id_retries,
                         )
                     # Normalize the statusLine shim's raw capture into
                     # context.json (one stat when nothing changed).
@@ -4139,11 +4153,25 @@ async def _fetch_session_snapshot(
     return _parse_json_response(resp, context=f"session {session_id!r} snapshot")
 
 
+def _note_external_session_id_failure(
+    retries: _PostRetryTracker | None, exc: httpx.HTTPError, session_id: str
+) -> float:
+    """Record a transient PATCH failure and return how long until the next try.
+
+    :returns: Seconds until the retry, or ``0`` without a tracker (next poll).
+    """
+    if retries is None:
+        return 0.0
+    decision = retries.record_failure(_EXTERNAL_SESSION_ID_RETRY_KEY, exc, session_id=session_id)
+    return decision.delay_s
+
+
 async def _maybe_mirror_external_session_id(
     *,
     client: httpx.AsyncClient,
     session_id: str,
     bridge_dir: Path,
+    retries: _PostRetryTracker | None = None,
 ) -> bool:
     """
     Mirror Claude's native session id onto the Omnigent conversation row.
@@ -4164,12 +4192,17 @@ async def _maybe_mirror_external_session_id(
     :param session_id: Omnigent session/conversation id.
     :param bridge_dir: Native Claude bridge directory; the source of
         the captured Claude session id.
+    :param retries: Backoff for transient failures: until a retry is due, the
+        PATCH is skipped, so a slow server isn't sent one every poll.
     :returns: ``True`` once mirroring is finished (or has been
         determined to be unrecoverable); ``False`` to retry next
         poll.
     """
     claude_sid = read_claude_session_id(bridge_dir)
     if claude_sid is None:
+        return False
+    key = _EXTERNAL_SESSION_ID_RETRY_KEY
+    if retries is not None and retries.retry_delay_s(key) is not None:
         return False
     try:
         await _patch_external_session_id(
@@ -4190,21 +4223,32 @@ async def _maybe_mirror_external_session_id(
                 extra={"session_id": session_id},
             )
             return True
+        delay_s = _note_external_session_id_failure(retries, exc, session_id)
         _logger.warning(
-            "Transient Omnigent error PATCHing external_session_id (%s); session=%s — will retry",
+            "Transient Omnigent error PATCHing external_session_id (%s); session=%s — "
+            "will retry in %.0fs",
             exc.response.status_code,
             session_id,
+            delay_s,
             extra={"session_id": session_id},
         )
         return False
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
+        first_failure = retries is None or not retries.has_retry_state(key)
+        delay_s = _note_external_session_id_failure(retries, exc, session_id)
+        # The traceback is the same on every retry; one is enough.
         _logger.warning(
-            "Transient transport error PATCHing external_session_id; session=%s — will retry",
+            "Transient transport error PATCHing external_session_id (%s); session=%s — "
+            "will retry in %.0fs",
+            type(exc).__name__,
             session_id,
-            exc_info=True,
+            delay_s,
+            exc_info=first_failure,
             extra={"session_id": session_id},
         )
         return False
+    if retries is not None:
+        retries.clear(key)
     return True
 
 
