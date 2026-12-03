@@ -310,14 +310,23 @@ async def test_project_delete_removes_folders_and_file_comments_in_batches(
             headers=AS_ALICE,
         )
     )
+    file_store = SqlAlchemyFileStore(db_uri)
+    folders = file_folders.folders_scope(project_id)
+    scope = files.files_scope(project_id)
+    tickets_url = f"/v1/projects/{project_id}/tickets"
+    _ok(await client.post(tickets_url, json={"title": "Open"}, headers=AS_ALICE))
+    # A remaining ticket refuses deletion before any folder or comment is drained.
+    refused = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
+    assert refused.status_code == 409, refused.text
+    assert sorted(row.filename for row in file_store.list(folders).data) == ["a", "b"]
+    assert len(store.list_page(scope)[0]) == 2 and file_store.get(doc["id"]) is not None
+    cleared = _ok(await client.post(f"{tickets_url}:delete-all", headers=AS_ALICE))
+    assert cleared["remaining"] == 0
     # With Factory turned off for the project, its deletion still cleans up.
     app.state.factory.settings.update(project_id, actor_user_id=ALICE, changes={"enabled": False})
     monkeypatch.setattr(file_folders, "FOLDER_DELETE_BATCH", 1)
     monkeypatch.setattr(file_comments, "COMMENT_DELETE_BATCH", 1)
     monkeypatch.setattr(runtime_module, "PROJECT_DELETE_MAX_BATCHES", 1)
-    file_store = SqlAlchemyFileStore(db_uri)
-    folders = file_folders.folders_scope(project_id)
-    scope = files.files_scope(project_id)
     # Each try deletes one folder or comment per batch, then retries until all are gone.
     statuses = [
         (await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)).status_code
