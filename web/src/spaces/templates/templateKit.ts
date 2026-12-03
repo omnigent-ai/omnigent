@@ -564,6 +564,20 @@ export const SPACE_INTERACTION_HELPERS = `
       return null;
     }
 
+    // The newest action of these kinds in the space's ledger, including ones this page did not send
+    // (after a reload), so a failure stays visible. belongs(action) keeps other targets' actions out.
+    function latestAction(names, belongs) {
+      if (hideProgress()) return null;
+      let found = null, foundAt = -Infinity;
+      for (const a of actions.values()) {
+        if (!names.includes(a.action) || (belongs && !belongs(a))) continue;
+        const at = Date.parse(a.requestedAt || a.requested_at || "");
+        const time = isFinite(at) ? at : -Infinity;
+        if (!found || time >= foundAt) { found = a; foundAt = time; }
+      }
+      return found;
+    }
+
     async function act(key, name, params, idem, onAccepted, retrying, originalBinding) {
       const preStart = isProtected(key);
       const keyProtected = isKeyProtected(key, name);
@@ -617,7 +631,7 @@ export const SPACE_INTERACTION_HELPERS = `
       if (onAccepted && (!preStart || samePreStartBinding(key, binding, theClimb()))) await onAccepted();
       return receipt;
     }
-    return { act, track, watchTracked, mergeActions, openAction, lastTracked, reconcileUnresolved };
+    return { act, track, watchTracked, mergeActions, openAction, lastTracked, latestAction, reconcileUnresolved };
   }
   function confirmInline(h, clearConfirmation, scheduleRender, prompt, yesLabel, onYes, disabled) {
     return h("span", { class: "confirm" }, prompt,
@@ -900,7 +914,7 @@ export function checkingForStallsGuide(options: StallCheckGuideOptions): string[
     "",
     "A copied " +
       work +
-      "'s source timer is not this session's: clear its ID without cancelling it. Only the owning space session may run, cancel, or restart its hourly stall check with sys_timer_set. Its timers are saved on the server and wake it after its runner stops; a child session's timer is kept only in that runner, so the " +
+      "'s source timer is not this session's: omit its ID from the record without cancelling it. Only the owning space session may run, cancel, or restart its hourly stall check with sys_timer_set. Its timers are saved on the server and wake it after its runner stops; a child session's timer is kept only in that runner, so the " +
       coordinator +
       " session must not own it.",
     "",
@@ -927,7 +941,7 @@ export function checkingForStallsGuide(options: StallCheckGuideOptions): string[
       work +
       " " +
       options.stopCondition +
-      ", including when a firing finds it so, cancel the timer and clear `stall_timer_id`.",
+      ", including when a firing finds it so, cancel the timer and omit `stall_timer_id` from the record (never null).",
     "",
   ];
 }

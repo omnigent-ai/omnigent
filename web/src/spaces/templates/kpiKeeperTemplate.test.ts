@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   KPI_KEEPER_CHANGES_COLLECTION,
   KPI_KEEPER_CHANGE_SCHEMA,
+  KPI_KEEPER_GUIDE,
   KPI_KEEPER_HTML,
   KPI_KEEPER_REVISION,
   KPI_KEEPER_TASK_SCHEMA,
@@ -253,8 +254,9 @@ function startKeeper({
         .filter((action) => watchOptions.at(-1)?.actionIds?.includes(action.id)),
     });
   /** Delivers raw action progress, so a test can finish only some requests. */
-  const deliverActions = (items: { id: string; action: string; status: string }[]) =>
-    actionListener?.({ status: "live", items } as never);
+  const deliverActions = (
+    items: { id: string; action: string; status: string; summary?: string; params?: unknown }[],
+  ) => actionListener?.({ status: "live", items } as never);
   return {
     pendingInput,
     load,
@@ -958,6 +960,51 @@ describe("kpi keeper template", () => {
   });
 });
 
+describe("kpi keeper failed checks", () => {
+  const CHECKING = { ...PLANNED, stage: "evaluating" };
+  const FAILED_CHECK = {
+    id: "a-eval",
+    action: "evaluate_watch",
+    status: "failed",
+    summary: "The dashboard panel was unreadable.",
+    params: { watch_id: "w1" },
+  };
+
+  it("shows a failed check and offers Check again and a different KPI when the page did not send it", async () => {
+    const page = startKeeper();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ watches: { w1: CHECKING } });
+    page.deliverActions([FAILED_CHECK]);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The dashboard panel was unreadable."),
+    );
+    expect(document.body.textContent).toContain("Ended: failed");
+    expect(document.body.textContent).not.toContain("The agent is checking");
+    expect(button("Check again")).toBeDefined();
+    expect(button("Pick a different KPI")).toBeDefined();
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("Check again asks for a fresh check of the same KPI", async () => {
+    const page = startKeeper();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ watches: { w1: CHECKING } });
+    await waitFor(() => expect(button("Check again")).toBeDefined());
+    button("Check again")?.click();
+    await waitFor(() => expect(page.requests).toHaveLength(1));
+    expect(page.requests[0].action).toBe("evaluate_watch");
+    expect(page.requests[0].params).toMatchObject({ watch_id: "w1" });
+  });
+
+  it("tells the agent what to leave behind when a check, revision or start fails", () => {
+    const guide = KPI_KEEPER_GUIDE;
+    expect(guide).toContain("## When an action fails");
+    expect(guide).toMatch(/evaluate_watch`: restore the stage it had before/);
+    expect(guide).toMatch(/revise_plan`: leave the plan and its revision unchanged/);
+    expect(guide).toMatch(/start_watch`: if the loop was not started, leave stage `planned`/);
+  });
+});
+
 describe("kpi keeper revision", () => {
   it("registers in the template gallery", () => {
     expect(spaceTemplate("kpi-keeper")?.revision).toBe(KPI_KEEPER_REVISION);
@@ -1104,7 +1151,7 @@ describe("kpi keeper revision", () => {
     expect(action).toMatch(/must not start[^.]*loop/i);
     expect(action).toMatch(/not this session's child[^.]*do not change state or cancel timers/);
     expect(action).toMatch(
-      /`pause`[^.]*cancel both timers[^.]*clearing `series_timer_id` and `stall_timer_id`/,
+      /`pause`[^.]*cancel both timers[^.]*omitting `series_timer_id` and `stall_timer_id`/,
     );
     expect(action).toMatch(/`resume`[^.]*setting the pass timer and stall check again/);
     expect(action).toMatch(/`stop`[^.]*cancel both timers/);
@@ -1112,13 +1159,15 @@ describe("kpi keeper revision", () => {
     expect(guide).toMatch(/owner_session_id[^.]*owner_space_id[^.]*using `if_version`/);
     expect(guide).toMatch(/never message the source loop/i);
     expect(guide).toMatch(
-      /clear `series_timer_id` and `stall_timer_id` without calling sys_timer_cancel/,
+      /omit `series_timer_id` and `stall_timer_id` from the record without calling sys_timer_cancel/,
     );
     const measure = KPI_KEEPER_REVISION.actions?.find(
       (item) => item.name === "measure_now",
     )?.description;
     expect(measure).toMatch(/Reading the metric under the approved\s+plan is covered by Go/);
     expect(measure).toMatch(/changing shared or production systems/);
+    // The schema has no null: a cleared timer ID is an omitted key, never a null value.
+    expect(guide).not.toMatch(/`series_timer_id`[^.]*`null`|`stall_timer_id`[^.]*`null`/);
     // The shared stall-check mechanics themselves are pinned by the kit's guide tests.
     expect(guide).toContain("## Checking for stalls");
   });

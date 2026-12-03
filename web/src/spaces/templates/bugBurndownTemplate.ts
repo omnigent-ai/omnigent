@@ -432,7 +432,7 @@ const PAGE_SCRIPT = `
   function preStartRetryBlock(key, original) {
     const doc = current();
     if (original && !sameBinding(key, original, doc)) return "The target or plan changed.";
-    const allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
+    const allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
     const evaluationRecovery = key === "eval" && unresolved.has(key) && doc && doc.value.stage === "planned";
     if (!doc || (!allowed.includes(doc.value.stage) && !evaluationRecovery)) return "The queue moved past this step.";
     if (["eval", "rev", "go"].some((other) => other !== key && busy.has(other))) return "Another request is being sent.";
@@ -456,7 +456,7 @@ const PAGE_SCRIPT = `
     const bound = pre ? original || binding(key, current()) : null;
     if (pre && (!sameBinding(key, bound, current()) || protectedBusy())) return Promise.resolve(null);
     if (pre) {
-      const doc = current(), allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
+      const doc = current(), allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
       if (!allowed.includes(doc.value.stage) || (["go", "rev"].includes(key) && (!doc.value.plan || !isNum(doc.value.plan.revision) || doc.value.plan.revision < 1))) { errs.set(key, { message: "Review the current plan before continuing." }); scheduleRender(); return Promise.resolve(null); }
     }
     return tools.act(key, name, params, undefined, after, false, bound);
@@ -550,7 +550,7 @@ const PAGE_SCRIPT = `
     if (ui.demo || ui.preview || !client.can("write") || protectedBusy() || pendingCreate || busy.has("pick")) return;
     await run("discard", async () => {
       const doc = await cols.queues.get(c.id);
-      if (!doc || !["new", "planned", "not_feasible"].includes(doc.value.stage) || !sameBinding("rev", binding("rev", c), doc) || protectedBusy()) throw new Error("The target changed or an action is running. Review it first.");
+      if (!doc || !["new", "planned", "not_feasible", "evaluating"].includes(doc.value.stage) || !sameBinding("rev", binding("rev", c), doc) || protectedBusy()) throw new Error("The target changed or an action is running. Review it first.");
       await cols.queues.delete(c.id, { ifVersion: doc.version }); markFresh(fresh, "queues", c.id, null); live.queues.delete(c.id); ui.confirm = null; scheduleRender();
     });
   }
@@ -653,7 +653,8 @@ const PAGE_SCRIPT = `
       if (pre) {
         if (v.stage === "new" || v.stage === "not_feasible") out.push(h("section", { class: "card stack" }, h("h3", {}, "Check the queue"), h("p", {}, "Check tracker access, repository, test command, and a sample issue before planning."), field("context", { multiline: true, placeholder: "Repository, query, test command, or context (optional)", "data-omnigent-requires": "action" }), h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending, onclick: () => request("eval", "evaluate_queue", Object.assign({ queue_id: c.id }, (drafts.context || "").trim() ? { context: drafts.context.trim() } : {}), undefined, binding("eval", c)) }, "Evaluate")));
         if (v.stage === "planned") out.push(h("section", { class: "card stack attn-soft attn-target" }, h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && isNum(v.plan.revision) ? " · revision " + v.plan.revision : "")), badge("Waiting for your go", "warn")), (!v.plan || !isNum(v.plan.revision) || v.plan.revision < 1) ? h("p", { class: "error" }, "This plan needs a revision before it can be approved or revised. Ask the agent to update it.") : null, h("p", { class: "t" }, v.plan && v.plan.summary || "Review the plan before starting."), v.plan && v.plan.markdown ? md(v.plan.markdown) : null, v.plan && isNum(v.plan.interval_s) ? h("p", {}, "Schedule: " + cadence(v.plan.interval_s)) : null, h("h4", {}, "Your call"), field("feedback", { multiline: true, placeholder: "Feedback, or leave blank and press Go", "data-omnigent-requires": "action" }), h("div", { class: "row" }, h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision) || v.plan.revision < 1, onclick: () => { const text = (drafts.feedback || "").trim(); const params = { queue_id: c.id }; if (v.plan && isNum(v.plan.revision)) params.plan_revision = v.plan.revision; if (text) params.note = text; return request("go", "start_queue", params, () => addFeedback(c, text || "Go", "go", "feedback"), binding("go", c)); } }, "Go: start the burndown"), h("button", { type: "button", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision) || v.plan.revision < 1, onclick: () => { const text = (drafts.feedback || "").trim(); if (!text) { errs.set("rev", { message: "Enter feedback before revising the plan." }); scheduleRender(); return; } return request("rev", "revise_plan", { queue_id: c.id, plan_revision: v.plan && v.plan.revision, feedback: text }, () => addFeedback(c, text, "feedback", "feedback"), binding("rev", c)); } }, "Revise plan"), discardControl(c, pending))));
-        if (["new", "not_feasible"].includes(v.stage)) out.push(discardControl(c, pending));
+        if (v.stage === "evaluating" && !pending) out.push(h("section", { class: "card stack attn-soft" }, h("h3", {}, "The check did not finish"), h("p", {}, "No check is running, and this queue has no verdict yet. Check again, with anything the agent missed, or pick a different queue."), field("context", { multiline: true, placeholder: "Repository, query, test command, or context (optional)", "data-omnigent-requires": "action" }), h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", onclick: () => request("eval", "evaluate_queue", Object.assign({ queue_id: c.id }, (drafts.context || "").trim() ? { context: drafts.context.trim() } : {}), undefined, binding("eval", c)) }, "Check again")));
+        if (["new", "not_feasible", "evaluating"].includes(v.stage)) out.push(discardControl(c, pending));
         out.push(errLine("discard"));
       } else {
         const copied = v.owner_space_id && v.owner_space_id !== client.context.app.id;
@@ -698,6 +699,14 @@ export const BUG_BURNDOWN_GUIDE = [
   PLANNING_STAGE_GUARD,
   "",
   "Scan recent session titles and short histories; write up to five distinct repository and label/filter pairs to `suggestions`, each with `title`, `description`, `query` (repository and filter), and `status: open`, plus evidence. Ask for missing information instead of guessing. For the selected queue check that the issue tracker is readable using connected tools and MCP servers, the repository is available, its test command runs, and a sample matching issue has enough detail to attempt reproduction. Running the existing test command in a disposable local environment is allowed; make no tracked or shared changes. Record structured `feasibility.check_details` entries with `label`, `status` (pass, warn or fail) and a concise `note`; retain `checks` for legacy text-only checks. If a required check fails set stage `not_feasible`, explain blockers and ask for input; otherwise save `query` and feasibility and draft a plan with query, priority order, parallelism, cadence (default 86400 seconds, minimum 120), test command and what counts as a behavior change. Bump plan.revision and set `planned`. Accept feedback before Go.",
+  "",
+  "## When an action fails",
+  "",
+  "If an action cannot finish, report `failed` with the reason as its summary and leave the queue in a state the page can act on. The page shows the summary, and offers Check again or a different queue when no verdict was written, so a session that ends mid-way does not leave the person stuck.",
+  "",
+  "- `evaluate_queue`: restore the stage it had before (`new`, or `not_feasible` for a re-check) and set `status_note` to the reason. Leave an earlier `plan` as it was.",
+  "- `revise_plan`: leave the plan and its revision unchanged. The person's feedback stays in the queue's feedback, so they can send it again.",
+  "- `start_queue`: if the burndown was not started, leave stage `planned` and omit `owner_session_id` and `owner_space_id` if you wrote them. If it is running, keep stage `draining`, set `status_note` to what failed, and let the timers wake the loop.",
   "",
   "## Ownership, copies and timers",
   "",

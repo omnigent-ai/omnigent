@@ -624,7 +624,7 @@ const PAGE_SCRIPT = `
     }, { intervalMs: POLL_INTERVAL_MS[name], limit: 100, walkEveryMs: WALK_EVERY_MS, walkDelayMs: index * WALK_STAGGER_MS });
   });
 
-  const { act, openAction, lastTracked, reconcileUnresolved } = createActionTools({
+  const { act, openAction, lastTracked, latestAction, reconcileUnresolved } = createActionTools({
     client, actions, tracked, recent, busy, unresolved, unresolvedTargets, unresolvedRequests, errs, scheduleRender,
     isDisabled: () => ui.demo || ui.preview, hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "reset", openStatuses: OPEN,
     retryBlockedReason: preStartRetryBlock,
@@ -657,7 +657,7 @@ const PAGE_SCRIPT = `
     const original = binding || (errs.get(key) && errs.get(key).binding);
     if (original && !samePreStartBinding(key, original, w)) return "This request belongs to a different target or plan.";
     if (w && unresolvedTargets.has(key) && unresolvedTargets.get(key) !== w.id) return "This request belongs to a different target.";
-    const allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
+    const allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
     const evaluationRecovery = key === "eval" && unresolved.has(key) && w && w.value.stage === "planned";
     if (!w || (!allowed.includes(w.value.stage) && !evaluationRecovery)) return "The watch has moved past this step.";
     const names = { eval: "evaluate_watch", rev: "revise_plan", go: "start_watch" };
@@ -1097,7 +1097,7 @@ const PAGE_SCRIPT = `
     return run("reset", async () => {
       const cur = await cols.watches.get(w.id);
       if (cur) {
-        if (!["new", "planned", "not_feasible"].includes(cur.value.stage)) throw new Error("This watch has already started or is being evaluated; it cannot be discarded.");
+        if (!["new", "planned", "not_feasible", "evaluating"].includes(cur.value.stage)) throw new Error("This watch has already started; it cannot be discarded.");
         attempted = true;
         await cols.watches.delete(w.id, { ifVersion: cur.version });
       } else if (!attempted) throw new Error("This KPI was already deleted.");
@@ -1109,12 +1109,28 @@ const PAGE_SCRIPT = `
       }
     });
   }
+  // An action's target: the one watch record, or none recorded in its request.
+  const forWatch = (w) => (a) => !a.params || !a.params.watch_id || a.params.watch_id === w.id;
+  // A check that stopped before a verdict: no action is open, so the person can check again or drop
+  // this KPI.
+  function checkStalledCard(w) {
+    const ctxId = "ctx-eval";
+    const again = () => act("eval", "evaluate_watch", (drafts[ctxId] || "").trim() ? { watch_id: w.id, context: drafts[ctxId].trim() } : { watch_id: w.id }, undefined, undefined, false, preStartBinding("eval", w));
+    return h("div", { class: "card stack attn-soft" },
+      h("h3", {}, "The check did not finish"),
+      h("p", { class: "sub small-text" }, "No check is running, and this KPI has no verdict yet. Check again, with anything the agent missed, or pick a different KPI."),
+      field(ctxId, { multiline: true, rows: 2, placeholder: "Anything it should know? Dashboards, queries, connections (optional)", "data-omnigent-requires": "action" }),
+      h("div", { class: "row" },
+        h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: again }, busy.has("eval") ? "Requesting…" : "Check again"),
+        changeTargetControl(w)),
+      errLine("reset"));
+  }
   function renderPre(w) {
     const v = w.value, out = [];
     const working = workingAction();
-    const last = lastTracked("evaluate_watch", "revise_plan", "start_watch");
+    // The newest outcome, from the ledger too, so a failure stays visible after a reload.
+    const last = latestAction(["evaluate_watch", "revise_plan", "start_watch"], forWatch(w));
     if (working) out.push(h("div", { class: "card" }, actionStatus(working[0], { open: working[1] })));
-    else if (v.stage === "evaluating") out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is checking this KPI…"));
     else if (last && last.status !== "done") out.push(h("div", { class: "card" }, actionStatus(last)));
     out.push(errLine("eval"), errLine("rev"), errLine("go"));
     out.push(mine("tasks", w).filter((t) => !waiting(t)).map((t) => [errLine("resp:" + t.id), errLine("resp:" + t.id + ":a")]));
@@ -1132,6 +1148,11 @@ const PAGE_SCRIPT = `
           h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: go }, busy.has("eval") ? "Requesting…" : "Check workability"),
           changeTargetControl(w)),
         errLine("reset")));
+    }
+    // A receipt that is still unresolved may mean the agent is checking, so only a settled stop is stalled.
+    if (v.stage === "evaluating" && !working) {
+      if (unresolved.size || busy.has("eval")) out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is checking this KPI…"));
+      else out.push(checkStalledCard(w));
     }
     out.push(evidenceCard(v));
 
@@ -1451,7 +1472,7 @@ export const KPI_KEEPER_GUIDE = [
   "",
   "Before Go, while stage is `new`, `evaluating`, `planned` or `not_feasible` and no owner is recorded, the receiving space session handles the watch's actions without an owner or loop. `start_watch` conditionally sets `watching`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session can control the watch or run passes. Check `sys_session_get_info` and ownership; if missing or different, or the loop belongs to another session, refuse without starting a loop, doing its work or cancelling timers. Only the owner may replace its own ended loop.",
   "",
-  "If `owner_space_id` is set and differs from this space's ID, this watch was copied. Before handling an action, adopt it: never message the source loop; clear `series_timer_id` and `stall_timer_id` without calling sys_timer_cancel (they belong to the source). First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note; a task whose worker belongs to the source becomes `blocked`, and this space's session asks whether to drive it here or leave it there. Conditionally set `owner_session_id` and `owner_space_id` to this session and space using `if_version`; if the stage was `watching`, set `paused` with agent `feedback` and a `status_note` that it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Resume starts this space's loop and timers; Pause or Stop need no source loop.",
+  "If `owner_space_id` is set and differs from this space's ID, this watch was copied. Before handling an action, adopt it: never message the source loop; omit `series_timer_id` and `stall_timer_id` from the record without calling sys_timer_cancel (they belong to the source; the schema takes no null). First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note; a task whose worker belongs to the source becomes `blocked`, and this space's session asks whether to drive it here or leave it there. Conditionally set `owner_session_id` and `owner_space_id` to this session and space using `if_version`; if the stage was `watching`, set `paused` with agent `feedback` and a `status_note` that it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Resume starts this space's loop and timers; Pause or Stop need no source loop.",
   "",
   "## Flow",
   "",
@@ -1463,6 +1484,14 @@ export const KPI_KEEPER_GUIDE = [
   'Before go, the person can discard the KPI ("Pick a different KPI"). The page deletes the `watches` record, which deletes its changes, tasks and series, and sets the picked suggestion back to `saved`.',
   "",
   'A delayed `evaluate_watch` or `revise_plan` must not pull a running watch back into planning: after the ID and revision checks, re-read the stage and require a pre-start stage (`new`, `evaluating`, `planned` or `not_feasible`); otherwise change nothing and report `done`: "It is already running; pause or stop it first." Re-check the stage after any conditional-write conflict before retrying.',
+  "",
+  "## When an action fails",
+  "",
+  "If an action cannot finish, report `failed` with the reason as its summary and leave the watch in a state the page can act on. The page shows the summary, and offers Check again or a different KPI when no verdict was written, so a session that ends mid-way does not leave the person stuck.",
+  "",
+  "- `evaluate_watch`: restore the stage it had before (`new`, or `not_feasible` for a re-check) and set `status_note` to the reason. Leave an earlier `plan` and `feasibility` as they were.",
+  "- `revise_plan`: leave the plan and its revision unchanged. The person's feedback stays in the conversation, so they can send it again.",
+  "- `start_watch`: if the loop was not started, leave stage `planned` and omit `owner_session_id` and `owner_space_id` if you wrote them. If the loop is running, keep stage `watching`, set `status_note` to what failed, and let the stall check wake it.",
   "",
   "## Evaluating the KPI",
   "",
@@ -1771,10 +1800,10 @@ export const KPI_KEEPER_REVISION: CreateSpaceRevisionRequest = {
         "loop; a send refusal is not proof it ended. If sending says the loop is not this session's " +
         "child, do not change state or cancel timers; report the same owner-only message. `pause`: tell " +
         "the local loop, if any, to stop after its current step, then set stage `paused` and cancel both " +
-        "timers (sys_timer_cancel), clearing `series_timer_id` and `stall_timer_id`. `resume`: set stage " +
+        "timers (sys_timer_cancel), omitting `series_timer_id` and `stall_timer_id` from the record. `resume`: set stage " +
         "`watching` and continue the loop (start a new loop session if the old one ended), setting the " +
         "pass timer and stall check again. `stop`: stop the local loop if any, mark open tasks `skipped`, cancel both " +
-        "timers and clear their IDs, set stage `done`, and write `status_note` with the final state: the " +
+        "timers and omit their IDs from the record, set stage `done`, and write `status_note` with the final state: the " +
         "latest reading against the objective, open changes and any investigation or pull request still " +
         "in flight. Summary: the new state.",
       params: {

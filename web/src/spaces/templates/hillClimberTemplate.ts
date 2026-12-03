@@ -613,7 +613,7 @@ const PAGE_SCRIPT = `
     }, { intervalMs: POLL_INTERVAL_MS[name], limit: 100, walkEveryMs: WALK_EVERY_MS, walkDelayMs: index * WALK_STAGGER_MS });
   });
 
-  const { act, openAction, lastTracked, reconcileUnresolved } = createActionTools({
+  const { act, openAction, lastTracked, latestAction, reconcileUnresolved } = createActionTools({
     client, actions, tracked, recent, busy, unresolved, unresolvedTargets, unresolvedRequests, errs, scheduleRender,
     isDisabled: () => ui.demo || ui.preview, hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "reset", openStatuses: OPEN,
     retryBlockedReason: preStartRetryBlock,
@@ -646,7 +646,7 @@ const PAGE_SCRIPT = `
     const original = binding || (errs.get(key) && errs.get(key).binding);
     if (original && !samePreStartBinding(key, original, c)) return "This request belongs to a different target or plan.";
     if (c && unresolvedTargets.has(key) && unresolvedTargets.get(key) !== c.id) return "This request belongs to a different target.";
-    const allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
+    const allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
     const evaluationRecovery = key === "eval" && unresolved.has(key) && c && c.value.stage === "planned";
     if (!c || (!allowed.includes(c.value.stage) && !evaluationRecovery)) return "The climb has moved past this step.";
     const names = { eval: "evaluate_climb", rev: "revise_plan", go: "start_climb" };
@@ -1102,7 +1102,7 @@ const PAGE_SCRIPT = `
     return run("reset", async () => {
       const cur = await cols.climbs.get(c.id);
       if (cur) {
-        if (!["new", "planned", "not_feasible"].includes(cur.value.stage)) throw new Error("This climb has already started or is being evaluated; it cannot be discarded.");
+        if (!["new", "planned", "not_feasible", "evaluating"].includes(cur.value.stage)) throw new Error("This climb has already started; it cannot be discarded.");
         status = cur.value.stage === "not_feasible" ? "not_feasible" : "saved";
         attempted = true;
         await cols.climbs.delete(c.id, { ifVersion: cur.version });
@@ -1115,12 +1115,28 @@ const PAGE_SCRIPT = `
       }
     });
   }
+  // An action's target: the one climb record, or none recorded in its request.
+  const forClimb = (c) => (a) => !a.params || !a.params.climb_id || a.params.climb_id === c.id;
+  // An evaluation that stopped before a verdict: no action is open, so the person can run it again
+  // or drop this target.
+  function evaluationStalledCard(c) {
+    const ctxId = "ctx-eval";
+    const again = () => act("eval", "evaluate_climb", (drafts[ctxId] || "").trim() ? { climb_id: c.id, context: drafts[ctxId].trim() } : { climb_id: c.id }, undefined, undefined, false, preStartBinding("eval", c));
+    return h("div", { class: "card stack attn-soft" },
+      h("h3", {}, "The evaluation did not finish"),
+      h("p", { class: "sub small-text" }, "No check is running, and this target has no verdict yet. Evaluate again, with anything the agent missed, or pick a different target."),
+      field(ctxId, { multiline: true, rows: 2, placeholder: "Anything it should know? Dashboards, commands, constraints (optional)", "data-omnigent-requires": "action" }),
+      h("div", { class: "row" },
+        h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: again }, busy.has("eval") ? "Requesting…" : "Evaluate again"),
+        changeTargetControl(c)),
+      errLine("reset"));
+  }
   function renderPre(c) {
     const v = c.value, out = [];
     const working = workingAction();
-    const last = lastTracked("evaluate_climb", "revise_plan", "start_climb");
+    // The newest outcome, from the ledger too, so a failure stays visible after a reload.
+    const last = latestAction(["evaluate_climb", "revise_plan", "start_climb"], forClimb(c));
     if (working) out.push(h("div", { class: "card" }, actionStatus(working[0], { open: working[1] })));
-    else if (v.stage === "evaluating") out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is evaluating this target…"));
     else if (last && last.status !== "done") out.push(h("div", { class: "card" }, actionStatus(last)));
     out.push(errLine("eval"), errLine("rev"), errLine("go"));
     const needs = waitingTasks(c);
@@ -1137,6 +1153,11 @@ const PAGE_SCRIPT = `
           h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: go }, busy.has("eval") ? "Requesting…" : "Evaluate feasibility"),
           changeTargetControl(c)),
         errLine("reset")));
+    }
+    // A receipt that is still unresolved may mean the agent is evaluating, so only a settled stop is stalled.
+    if (v.stage === "evaluating" && !working) {
+      if (unresolved.size || busy.has("eval")) out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is evaluating this target…"));
+      else out.push(evaluationStalledCard(c));
     }
     out.push(evidenceCard(v));
 
@@ -1204,8 +1225,10 @@ const PAGE_SCRIPT = `
       ? confirm("Stop the climb and wrap up?", "Stop", () => control("stop"), ctlBusy)
       : h("button", { type: "button", class: "danger", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => { ui.confirm = "stop"; scheduleRender(); } }, "Stop"));
     if (v.stage === "done") buttons.push(h("button", { type: "button", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => control("resume") }, "Climb further"));
+    // A failed pause, resume, start or hypothesis request stays visible until a later one succeeds.
+    const outcome = ctl || start ? null : latestAction(["control_climb", "start_climb", "suggest_hypotheses"], forClimb(c));
     out.push(h("div", { class: "row", style: "margin-bottom:12px" }, buttons,
-      ctl || start ? actionStatus(ctl || start, { open: ctl ? "Updating the climb…" : "Setting up the climb…" }) : null,
+      ctl || start ? actionStatus(ctl || start, { open: ctl ? "Updating the climb…" : "Setting up the climb…" }) : outcome && outcome.status !== "done" ? actionStatus(outcome) : null,
       v.status_note ? h("span", { class: "sub small-text" }, v.status_note) : null));
     out.push(errLine("ctl"), errLine("fb"), errLine("eval"), errLine("rev"), errLine("go"));
     if (copied) out.push(h("div", { class: "notice" }, "Copied from another space. Resume continues the climb here."));
@@ -1461,6 +1484,14 @@ export const HILL_CLIMBER_GUIDE = [
   "4. `climbing`, `paused` and `done`, changed through `control_climb`.",
   "",
   'Before go, the person can discard the target ("Pick a different target"). The page deletes the `climbs` record, which deletes its hypotheses, tasks and series, and sets the picked suggestion back to `saved` (or `not_feasible` if the evaluation said so). Any action still about the old target is moot: report it done with a plain summary.',
+  "",
+  "## When an action fails",
+  "",
+  "If an action cannot finish, report `failed` with the reason as its summary and leave the climb in a state the page can act on. The page shows the summary, and offers Evaluate again or a different target when no verdict was written, so a session that ends mid-way does not leave the person stuck.",
+  "",
+  "- `evaluate_climb`: restore the stage it had before (`new`, or `not_feasible` for a re-evaluation) and set `status_note` to the reason. Leave an earlier `plan` and `feasibility` as they were.",
+  "- `revise_plan`: leave the plan and its revision unchanged. The person's feedback stays in the conversation, so they can send it again.",
+  "- `start_climb`: if the loop was not started, leave stage `planned` and omit `owner_session_id` and `owner_space_id` if you wrote them. If the loop is running, keep stage `climbing`, set `status_note` to what failed, and let the stall check wake it.",
   "",
   "## Evaluating the target",
   "",

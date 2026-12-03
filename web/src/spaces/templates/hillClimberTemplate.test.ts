@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   HILL_CLIMBER_CLIMBS_COLLECTION,
   HILL_CLIMBER_CLIMB_SCHEMA,
+  HILL_CLIMBER_GUIDE,
   HILL_CLIMBER_HTML,
   HILL_CLIMBER_REVISION,
   HILL_CLIMBER_TASK_SCHEMA,
@@ -2047,6 +2048,108 @@ describe("hill climber template", () => {
       "Also watch the error rate",
     );
     expect(writes).toHaveLength(0);
+  });
+});
+
+describe("hill climber failed actions", () => {
+  const EVALUATING = { title: PLANNED.title, stage: "evaluating", source: "suggested" };
+  const FAILED_EVALUATION = {
+    id: "a-eval",
+    action: "evaluate_climb",
+    status: "failed",
+    summary: "The benchmark script was not found.",
+    params: { climb_id: "c1" },
+    requestedAt: "2026-12-02T10:00:00Z",
+  };
+
+  it("shows a failed evaluation and offers Evaluate again and a different target when the page did not send it", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    page.actionWatches[0].listener({ status: "live", items: [FAILED_EVALUATION] } as never);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The benchmark script was not found."),
+    );
+    expect(document.body.textContent).toContain("Ended: failed");
+    expect(document.body.textContent).not.toContain("The agent is evaluating");
+    expect(button("Evaluate again")).toBeDefined();
+    expect(button("Pick a different target")).toBeDefined();
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("Evaluate again asks for a fresh evaluation of the same target", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    page.actionWatches[0].listener({ status: "live", items: [FAILED_EVALUATION] } as never);
+    await waitFor(() => expect(button("Evaluate again")).toBeDefined());
+    button("Evaluate again")?.click();
+    await waitFor(() => expect(page.requests).toHaveLength(1));
+    expect(page.requests[0].action).toBe("evaluate_climb");
+    expect(page.requests[0].params).toMatchObject({ climb_id: "c1" });
+  });
+
+  it("lets the person discard a target whose evaluation stopped before a verdict", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    await waitFor(() => expect(button("Pick a different target")).toBeDefined());
+    button("Pick a different target")?.click();
+    await waitFor(() => expect(button("Discard")).toBeDefined());
+    button("Discard")?.click();
+    await waitFor(() => expect(page.deletions).toEqual([{ collection: "climbs", id: "c1" }]));
+  });
+
+  it("shows a failed revision on the plan after a reload, and the plan stays ready for Go", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: PLANNED } });
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [
+        {
+          id: "a-rev",
+          action: "revise_plan",
+          status: "failed",
+          summary: "The revised plan could not be saved.",
+          params: { climb_id: "c1", feedback: "Shorter" },
+        },
+      ],
+    } as never);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The revised plan could not be saved."),
+    );
+    expect(button("Go: start climbing")?.disabled).toBe(false);
+  });
+
+  it("shows a failed pause in the climbing view", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: CLIMBING } });
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [
+        {
+          id: "a-ctl",
+          action: "control_climb",
+          status: "failed",
+          summary: "Pausing failed: the loop did not stop.",
+          params: { command: "pause" },
+        },
+      ],
+    } as never);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Pausing failed: the loop did not stop."),
+    );
+    expect(button("Pause")?.disabled).toBe(false);
+  });
+
+  it("tells the agent what to leave behind when an evaluation, revision or start fails", () => {
+    const guide = HILL_CLIMBER_GUIDE;
+    expect(guide).toContain("## When an action fails");
+    expect(guide).toMatch(/evaluate_climb`: restore the stage it had before/);
+    expect(guide).toMatch(/revise_plan`: leave the plan and its revision unchanged/);
+    expect(guide).toMatch(/start_climb`: if the loop was not started, leave stage `planned`/);
   });
 });
 

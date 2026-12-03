@@ -970,6 +970,49 @@ describe("bug burndown page", () => {
   });
 });
 
+describe("bug burndown failed checks", () => {
+  const CHECKING = { ...planned, stage: "evaluating" };
+
+  it("offers Check again and a different queue when a check stopped before a verdict", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: CHECKING } });
+    page.progress({
+      id: "a-eval",
+      action: "evaluate_queue",
+      status: "failed",
+      params: { queue_id: "q1" },
+      summary: "The tracker returned HTTP 503.",
+    });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The tracker returned HTTP 503."),
+    );
+    expect(document.body.textContent).toContain("Check queue ended: failed");
+    expect(button("Check again")).toBeDefined();
+    expect(button("Pick a different queue")).toBeDefined();
+    expect(button("Go: start the burndown")).toBeUndefined();
+  });
+
+  it("Check again asks for a fresh check of the same queue", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: CHECKING } });
+    await waitFor(() => expect(button("Check again")).toBeDefined());
+    button("Check again")?.click();
+    await waitFor(() => expect(page.requests).toHaveLength(1));
+    expect(page.requests[0].action).toBe("evaluate_queue");
+    expect(page.requests[0].params).toMatchObject({ queue_id: "q1" });
+  });
+
+  it("tells the agent what to leave behind when a check, revision or start fails", () => {
+    const guide = BUG_BURNDOWN_GUIDE;
+    expect(guide).toContain("## When an action fails");
+    expect(guide).toMatch(/evaluate_queue`: restore the stage it had before/);
+    expect(guide).toMatch(/revise_plan`: leave the plan and its revision unchanged/);
+    expect(guide).toMatch(/start_queue`: if the burndown was not started, leave stage `planned`/);
+  });
+});
+
 describe("bug burndown revision", () => {
   it("keeps steady-state polling within the bridge request budget", async () => {
     // This estimate excludes immediate rewatch requests and boundary-crossing bursts.
