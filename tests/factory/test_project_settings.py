@@ -13,7 +13,12 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import account_checks_scope
-from omnigent.db.db_models import SqlProject, current_workspace_id, workspace_scope
+from omnigent.db.db_models import (
+    SqlProject,
+    SqlProjectIdentity,
+    current_workspace_id,
+    workspace_scope,
+)
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identity_store, project_settings, redaction, ticket_store
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
@@ -1027,12 +1032,21 @@ def test_reviewers_keep_the_first_scalar_and_bind_extras_to_it(
     assert "extra_reviewer_identities" not in factory_settings(project.config)
 
 
-@pytest.mark.parametrize("legacy_first", ["changed", "deleted", "list"])
+@pytest.mark.parametrize(
+    ("legacy_first", "operation"),
+    [(state, "router") for state in ("changed", "deleted", "list")]
+    + [
+        (state, operation)
+        for state in ("retired_extra", "deleted_extra")
+        for operation in ("router", "mandate", "retire", "restore", "delete")
+    ],
+)
 def test_older_scalar_writes_do_not_restore_stale_extra_reviewers(
     db_uri: str,
     projects: SqlAlchemyProjectStore,
     settings: SqlAlchemyFactorySettingsStore,
     legacy_first: str,
+    operation: str,
 ) -> None:
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Board", OWNER)
@@ -1052,27 +1066,76 @@ def test_older_scalar_writes_do_not_restore_stale_extra_reviewers(
         stored["reviewer_identity"] = replacement
     elif legacy_first == "deleted":
         stored.pop("reviewer_identity")
-    else:
+    elif legacy_first == "list":
         stored["reviewer_identity"] = [first, second]
+    elif legacy_first == "retired_extra":
+        stored["retired_roles"] = {second: {"retired_at": 1, "reason": "Done"}}
     # Older servers keep unknown keys while changing or deleting the scalar.
     with settings._session("simulate_older_reviewer_write") as session:
         row = session.get(SqlProject, (current_workspace_id(), project_id))
         assert row is not None
         row.config = encode_config({"factory": stored})
+        if legacy_first == "deleted_extra":
+            extra = session.get(SqlProjectIdentity, (current_workspace_id(), project_id, second))
+            assert extra is not None
+            session.delete(extra)
     project = projects.get(project_id, user_id=OWNER)
     assert project is not None
     read = factory_settings(project.config)
-    expected = (replacement,) if legacy_first == "changed" else ()
-    assert identity_store.reviewer_identities(read) == expected
-    assert identity_store.reviewer_identity(read) == (replacement if expected else None)
-    if legacy_first != "list":
-        # Stale extras don't prevent otherwise valid identity-settings updates.
-        assert (
-            settings.update(
-                project_id, actor_user_id=OWNER, changes={"router_identity": replacement}
-            )
-            is not None
+    expected = (
+        (replacement,)
+        if legacy_first == "changed"
+        else (first,)
+        if legacy_first in {"retired_extra", "deleted_extra"}
+        else ()
+    )
+    assert (
+        identity_store.reviewer_identities(
+            read, present=[entry.id for entry in identities.list_identities(project_id).items]
         )
+        == expected
+    )
+    assert identity_store.reviewer_identity(read) == (expected[0] if expected else None)
+    if legacy_first == "list":
+        return
+    if legacy_first in {"retired_extra", "deleted_extra"}:
+        # Explicitly submitting an invalid reviewer is still refused.
+        with pytest.raises(OmnigentError) as refused:
+            settings.update(
+                project_id,
+                actor_user_id=OWNER,
+                changes={"extra_reviewer_identities": {"first": first, "ids": [second]}},
+            )
+        assert refused.value.code == (
+            ErrorCode.INVALID_INPUT if legacy_first == "retired_extra" else ErrorCode.NOT_FOUND
+        )
+    if operation in {"router", "mandate"}:
+        changes = (
+            {"router_identity": replacement} if operation == "router" else {"mandate": "Updated"}
+        )
+        settings.update(project_id, actor_user_id=OWNER, changes=changes)
+    elif operation == "delete":
+        identities.delete_identity(project_id, replacement, actor_user_id=OWNER)
+    else:
+        # Restoring the stale extra itself must not restore reviewer authority.
+        target = (
+            second if operation == "restore" and legacy_first == "retired_extra" else replacement
+        )
+        settings.set_retired(
+            project_id,
+            target,
+            actor_user_id=OWNER,
+            retirement={"retired_at": 2, "reason": "Done"} if operation == "retire" else None,
+        )
+    project = projects.get(project_id, user_id=OWNER)
+    assert project is not None
+    read = factory_settings(project.config)
+    assert "extra_reviewer_identities" not in read
+    if legacy_first == "retired_extra":
+        settings.set_retired(project_id, second, actor_user_id=OWNER, retirement=None)
+        project = projects.get(project_id, user_id=OWNER)
+        assert project is not None
+        assert identity_store.reviewer_identities(factory_settings(project.config)) == (first,)
 
 
 def test_extra_reviewers_must_be_roles_created_by_people(

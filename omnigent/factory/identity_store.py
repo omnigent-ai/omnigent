@@ -370,6 +370,31 @@ def extra_reviewer_identities(settings: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(ids)
 
 
+def normalize_extra_reviewers(session: Session, project_id: str, settings: dict[str, Any]) -> bool:
+    """Drop inherited extras that are stale, retired or missing before a write.
+
+    The caller holds the project row's lock. Normalize before restoring a role so
+    restoration alone cannot give it reviewer authority again.
+    """
+    if EXTRA_REVIEWERS_SETTING not in settings:
+        return False
+    retired = retired_identities(settings)
+    present = set(identity_ids(session, project_id))
+    extras = [
+        entry
+        for entry in extra_reviewer_identities(settings)
+        if entry in present and entry not in retired
+    ]
+    normalized = {"first": settings.get(REVIEWER_SETTING), "ids": extras} if extras else None
+    if normalized == settings[EXTRA_REVIEWERS_SETTING]:
+        return False
+    if normalized is None:
+        settings.pop(EXTRA_REVIEWERS_SETTING)
+    else:
+        settings[EXTRA_REVIEWERS_SETTING] = normalized
+    return True
+
+
 def reviewer_identities(
     settings: Mapping[str, Any], *, present: Sequence[str] | None = None
 ) -> tuple[str, ...]:
@@ -411,12 +436,13 @@ def identity_ids(session: Session, project_id: str) -> list[str]:
     return list(session.scalars(stmt))
 
 
-def _forget_identity(project: SqlProject, identity_id: str) -> None:
+def _forget_identity(session: Session, project: SqlProject, identity_id: str) -> None:
     """Drop the Factory settings that name a deleted identity."""
     config = decode_config(project.config)
     settings = config.get(FACTORY_CONFIG_KEY)
     if not isinstance(settings, dict):
         return
+    normalized = normalize_extra_reviewers(session, project.id, settings)
     retired = retired_identities(settings)
     named = retired.pop(identity_id, None) is not None
     if named and retired:
@@ -437,7 +463,7 @@ def _forget_identity(project: SqlProject, identity_id: str) -> None:
             else:
                 settings[key] = value
         named = True
-    if named:
+    if named or normalized:
         config[FACTORY_CONFIG_KEY] = settings
         project.config = encode_config(config)
         project.updated_at = now_epoch()
@@ -906,7 +932,7 @@ class SqlAlchemyProjectIdentityStore:
                     code=ErrorCode.CONFLICT,
                 )
             session.delete(row)
-            _forget_identity(project, row.id)
+            _forget_identity(session, project, row.id)
             return True
 
         return run_write_transaction(self._session_immediate, "delete_project_identity", write)

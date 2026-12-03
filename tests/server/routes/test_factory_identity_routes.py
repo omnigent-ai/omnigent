@@ -20,6 +20,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import project_settings, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import (
+    EXTRA_REVIEWERS_SETTING,
     LEAD_IDENTITY_UUID,
     OWNER_ONLY_OVERRIDE_KEYS,
     REVIEWER_IDENTITY_MAX,
@@ -547,15 +548,19 @@ async def test_the_owner_lists_up_to_five_current_identities_as_reviewers(
     # A listed reviewer can't be retired until it's off the list.
     busy = await client.post(_url(project_id, f"/{second}/retire"), json=retire, headers=AS_ALICE)
     assert busy.status_code == 409, busy.text
-    # The settings store keeps the setting the owner's, whoever calls it.
-    with pytest.raises(OmnigentError) as forbidden:
-        SqlAlchemyFactorySettingsStore(db_uri).update(
-            project_id,
-            actor_user_id=BOB,
-            actor_level=LEVEL_MANAGE,
-            changes={REVIEWER_SETTING: second},
-        )
-    assert forbidden.value.code == ErrorCode.FORBIDDEN
+    # The settings store keeps both settings the owner's, whoever calls it.
+    for changes in (
+        {REVIEWER_SETTING: second},
+        {EXTRA_REVIEWERS_SETTING: {"first": first, "ids": [ids[2]]}},
+    ):
+        with pytest.raises(OmnigentError) as forbidden:
+            SqlAlchemyFactorySettingsStore(db_uri).update(
+                project_id,
+                actor_user_id=BOB,
+                actor_level=LEVEL_MANAGE,
+                changes=changes,
+            )
+        assert forbidden.value.code == ErrorCode.FORBIDDEN
     # An empty list leaves approving to the owner alone.
     cleared = await client.put(url, json={"identity_ids": []}, headers=AS_ALICE)
     assert cleared.json() == {

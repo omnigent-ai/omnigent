@@ -318,7 +318,8 @@ def test_risk_and_kind_change_only_with_who_decides_what_a_ticket_owes(
         "id"
     ]
     checker = identities.create_identity(factory, _as(project, OWNER), name="Checker")
-    chosen = _reviewing(factory, project, checker["id"])
+    second = identities.create_identity(factory, _as(project, OWNER), name="Second checker")
+    chosen = _reviewing(factory, project, [checker["id"], second["id"]])
     reviewer = _as(chosen, OWNER, session=_working_as(db_uri, project.id, checker["id"]))
     other_agent = _agent(chosen)
     for caller, edit in (
@@ -333,6 +334,17 @@ def test_risk_and_kind_change_only_with_who_decides_what_a_ticket_owes(
             lambda caller=caller, edit=edit: tickets.update_ticket(factory, caller, ticket, **edit)
         )
     assert _labels(factory, project, ticket) == {"kind": "feature", "risk": "auth"}
+    second_reviewer = _as(chosen, OWNER, session=_working_as(db_uri, project.id, second["id"]))
+    tickets.update_ticket(
+        factory,
+        second_reviewer,
+        ticket,
+        add_labels=[{"key": "risk", "value": "data"}, {"key": "kind", "value": "fix"}],
+    )
+    assert _labels(factory, project, ticket) == {"kind": "fix", "risk": "data"}
+    tickets.update_ticket(factory, second_reviewer, ticket, remove_labels=["risk", "kind"])
+    assert _labels(factory, project, ticket) == {}
+    tickets.update_ticket(factory, second_reviewer, ticket, add_labels=owed)
     previous = reviewer
     conversations = SqlAlchemyConversationStore(db_uri)
     conversations.update_conversation(previous.source_session_id, archived=True)

@@ -60,6 +60,7 @@ from omnigent.factory.identity_store import (
     identity_ids,
     insert_lead_if_missing,
     named_reviewers,
+    normalize_extra_reviewers,
     retired_identities,
     reviewer_identities,
 )
@@ -467,6 +468,8 @@ class SqlAlchemyFactorySettingsStore:
                     )
                 # Discard keys an older server could have accepted before owner opt-in.
                 settings = {}
+            if EXTRA_REVIEWERS_SETTING not in checked:
+                normalize_extra_reviewers(session, project_id, settings)
             for key, value in checked.items():
                 if value is None:
                     settings.pop(key, None)
@@ -561,6 +564,7 @@ class SqlAlchemyFactorySettingsStore:
             _require_allowed(row, [RETIRED_SETTING], actor_user_id, actor_level)
             config = decode_config(row.config)
             settings = factory_settings(config)
+            normalize_extra_reviewers(session, project_id, settings)
             retired = retired_identities(settings)
             if entry is None:
                 retired.pop(identity, None)
