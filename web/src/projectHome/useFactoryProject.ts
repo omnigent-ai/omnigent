@@ -71,6 +71,10 @@ export function useFactoryProject(projectName: string): {
     staleTime: 30_000,
   });
   const sharedAmbiguous = shared.error instanceof AmbiguousFactoryProjectError;
+  const sharedLookupFailed =
+    lookShared &&
+    shared.isError &&
+    (shared.data === undefined || shared.data === null || sharedAmbiguous);
   const candidateId = ownId ?? (lookShared && !sharedAmbiguous ? shared.data : null) ?? null;
   const settings = useQuery({
     queryKey: factoryKeys.settings(candidateId ?? ""),
@@ -108,13 +112,12 @@ export function useFactoryProject(projectName: string): {
           (candidateId !== null && settings.isPending))),
     error: featureOn
       ? ((projects.data === undefined ? projects.error : null) ??
-        (lookShared && (shared.data === undefined || sharedAmbiguous) ? shared.error : null) ??
+        (sharedLookupFailed ? shared.error : null) ??
         (!unavailable && (settings.data === undefined || denied) ? settings.error : null))
       : null,
     retry: () => {
       if (projects.data === undefined && projects.isError) void projects.refetch();
-      else if (lookShared && (shared.data === undefined || sharedAmbiguous) && shared.isError)
-        void shared.refetch();
+      else if (sharedLookupFailed) void shared.refetch();
       else void settings.refetch();
     },
   };
