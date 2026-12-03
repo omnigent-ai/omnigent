@@ -10,18 +10,23 @@
 //   Existing comments highlight the lines they span. Clicking inside a
 //   highlighted range navigates to that comment in CommentsPanel.
 
-import type { FilePosition } from "./FileViewerContext";
+import { useFileViewer, type FilePosition } from "./FileViewerContext";
 import { isFilePositionPending } from "./filePositionState";
 import { createPortal } from "react-dom";
+import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
 import {
+  createContext,
   isValidElement,
   lazy,
   Suspense,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type ComponentPropsWithoutRef,
+  type ReactElement,
   type ReactNode,
   type RefObject,
   type UIEvent,
@@ -35,7 +40,6 @@ import {
   XIcon,
 } from "lucide-react";
 import { useChatStore } from "@/store/chatStore";
-import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
 import type { BundledLanguage, ThemedToken } from "shiki";
 import { highlightCode } from "@/components/ai-elements/code-block";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
@@ -47,7 +51,10 @@ import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import { rehypeGithubAlerts } from "rehype-github-alerts";
 import rehypeSlug from "rehype-slug";
 import { createMathPlugin } from "@streamdown/math";
+import { ExternalPreviewLink } from "./ExternalPreviewLink";
 import { MermaidPreview } from "./MermaidPreview";
+import { VegaLiteChart } from "@/components/charts/VegaLiteChart";
+import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import type { Comment } from "@/hooks/useComments";
 import {
   type FileContentResponse,
@@ -57,20 +64,27 @@ import {
 import { useCanEdit } from "@/hooks/usePermissions";
 import { cn } from "@/lib/utils";
 import { MarkdownRichTextViewer } from "./MarkdownRichTextViewer";
+import { isWorkspaceRelativeSrc, resolveWorkspacePath } from "./TipTapWorkspaceImage";
 import {
   type ActiveSelection,
   type SaveStatus,
   detectLang,
   getSelectionOffsets,
   indexToLine,
+  createLruCache,
+  hasRawHtmlNode,
   isBinaryPath,
   isImageFile,
   isModelFile,
   isNotebookPath,
   isPdfFile,
   lineOverlapsSelection,
+  rehypeChunkBlocks,
 } from "./codeViewerHelpers";
 import { NotebookPreview } from "./NotebookPreview";
+import { DataTablePreview } from "./DataTablePreview";
+import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
+import { SpreadsheetPreview } from "./SpreadsheetPreview";
 import { useScrollRestore } from "./useScrollRestore";
 import { PreviewSearchBar } from "./PreviewSearchBar";
 import { renderLineTokens } from "./codeViewerRendering";
@@ -80,11 +94,12 @@ import { TruncatedBanner } from "./TruncatedBanner";
 import { useLightbox } from "@/components/ImageLightbox";
 import { getEmbedRoot } from "@/lib/host";
 import { hasCommandModifier } from "@/lib/hotkeys";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { MarkdownTableOfContents } from "./MarkdownTableOfContents";
+import { VideoPlayer } from "@/components/VideoPlayer";
+import { isVideoFile } from "@/lib/video";
 
-// Monaco is heavy (~MBs + worker); load it only when a non-markdown file is
-// actually viewed, so the initial bundle and markdown/preview paths don't pay
-// for it.
+// Lazy-load Monaco so small Markdown and preview surfaces avoid its bundle.
 const MonacoCodeEditor = lazy(() =>
   import("./MonacoCodeEditor").then((m) => ({ default: m.MonacoCodeEditor })),
 );
@@ -145,6 +160,13 @@ const MARKDOWN_SANITIZE_SCHEMA = {
   },
 };
 
+/** rehype-raw re-parses the whole tree through parse5, so skip it when there is no raw HTML. */
+function rehypeRawWhenPresent() {
+  const transform = rehypeRaw();
+  return (tree: Parameters<typeof transform>[0], file: Parameters<typeof transform>[1]) =>
+    hasRawHtmlNode(tree) ? transform(tree, file) : tree;
+}
+
 // Markdown files routinely embed raw HTML that GitHub renders — <details>,
 // <sub>/<sup>, <kbd>, <br>, <div align>, inline <img> — which react-markdown
 // drops by default, showing the escaped tags as literal text. rehype-raw parses
@@ -153,8 +175,8 @@ const MARKDOWN_SANITIZE_SCHEMA = {
 // iframe. Order matters: alerts transform before sanitize, slug adds IDs to
 // headings, and sanitize runs after raw parsing and GFM — only KaTeX comes
 // later, rendering math from the already-sanitized tree.
-const MARKDOWN_REHYPE_PLUGINS: Options["rehypePlugins"] = [
-  rehypeRaw,
+const MARKDOWN_REHYPE_PLUGINS: NonNullable<Options["rehypePlugins"]> = [
+  rehypeRawWhenPresent,
   rehypeSlug,
   rehypeGithubAlerts,
   [rehypeSanitize, MARKDOWN_SANITIZE_SCHEMA],
@@ -163,6 +185,8 @@ const MARKDOWN_REHYPE_PLUGINS: Options["rehypePlugins"] = [
   // output. Running KaTeX before sanitize would strip its MathML/spans as unknown.
   MATH_PLUGIN.rehypePlugin,
 ];
+// Deferred previews also chunk their blocks (last, so sanitize can't strip the wrappers).
+const MARKDOWN_CHUNKED_REHYPE_PLUGINS = [...MARKDOWN_REHYPE_PLUGINS, rehypeChunkBlocks];
 
 // Tailwind Preflight applies `img { height: auto }`, which overrides the HTML
 // `width`/`height` *attributes* (presentational hints lose to any author CSS).
@@ -170,7 +194,69 @@ const MARKDOWN_REHYPE_PLUGINS: Options["rehypePlugins"] = [
 // which does win the cascade — for the one image being rendered. This runs
 // after sanitize (React components render the already-sanitized tree), so it
 // adds no attack surface. Only literal integer pixel values are forwarded.
+// Path of the previewed file, so a relative link resolves against its directory.
+const MarkdownPreviewPathContext = createContext<string | null>(null);
+
+/**
+ * Anchor for the Markdown preview. A link to another workspace file (`notes.md`,
+ * `../docs/`) opens in the FileViewer: as a plain anchor the browser resolves it
+ * against the app URL (`/c/<id>` → `/c/notes.md`) and loads a session that
+ * doesn't exist. URLs and `mailto:` links open outside the app window (see
+ * ExternalPreviewLink); in-page `#` links keep their href.
+ */
+function MarkdownPreviewLink({
+  href,
+  children,
+  node: _node,
+  ...props
+}: ComponentPropsWithoutRef<"a"> & { node?: unknown }) {
+  const openFile = useFileViewer();
+  const filePath = useContext(MarkdownPreviewPathContext);
+  if (href && !isWorkspaceRelativeSrc(href)) {
+    return (
+      <ExternalPreviewLink href={href} {...props}>
+        {children}
+      </ExternalPreviewLink>
+    );
+  }
+  if (!href || href.startsWith("#")) {
+    return (
+      <a href={href} {...props}>
+        {children}
+      </a>
+    );
+  }
+  const target = filePath === null ? "" : resolveWorkspacePath(filePath, href);
+  if (!openFile || !target) {
+    return (
+      <span className={props.className} title={href}>
+        {children}
+      </span>
+    );
+  }
+  // No href, so a modified or middle click can't open the bogus app URL either.
+  return (
+    <a
+      {...props}
+      role="button"
+      tabIndex={0}
+      title={props.title ?? href}
+      className={cn("cursor-pointer", props.className)}
+      onClick={() => openFile(target)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openFile(target);
+        }
+      }}
+    >
+      {children}
+    </a>
+  );
+}
+
 const MARKDOWN_COMPONENTS: Components = {
+  a: MarkdownPreviewLink,
   pre({ children, ...props }) {
     const child = isValidElement(children) ? children : null;
     if (
@@ -195,38 +281,72 @@ const MARKDOWN_COMPONENTS: Components = {
   },
 };
 
+// Parsing a large document takes hundreds of ms and a session switch remounts its preview,
+// so keep the last few built previews (capped by count and by total source characters).
+const MARKDOWN_CACHE_MIN_CHARS = 64 * 1024;
+const MARKDOWN_CACHE_MAX_ENTRIES = 4;
+const MARKDOWN_CACHE_MAX_CHARS = 4 * 1024 * 1024;
+const cachedMarkdown = createLruCache<ReactElement>(
+  MARKDOWN_CACHE_MAX_ENTRIES,
+  MARKDOWN_CACHE_MAX_CHARS,
+);
+
+function renderMarkdown(content: string, chunked: boolean): ReactElement {
+  const render = () =>
+    // ReactMarkdown is hook-free, so its element tree can outlive this mount.
+    ReactMarkdown({
+      remarkPlugins: MARKDOWN_REMARK_PLUGINS,
+      rehypePlugins: chunked ? MARKDOWN_CHUNKED_REHYPE_PLUGINS : MARKDOWN_REHYPE_PLUGINS,
+      components: MARKDOWN_COMPONENTS,
+      children: normalizeExplicitMathDelimiters(content),
+    });
+  return content.length < MARKDOWN_CACHE_MIN_CHARS
+    ? render()
+    : cachedMarkdown(`${chunked ? "chunked" : "plain"}:${content}`, render);
+}
+
 function MarkdownPreview({
   content,
+  path,
   rootRef,
   onScroll,
   tocOpen,
   onTocOpenChange,
+  deferOffscreen = false,
 }: {
   content: string;
+  /** Skip layout of off-screen blocks; large documents otherwise lay out in full on open. */
+  deferOffscreen?: boolean;
+  /** Workspace path of the previewed file, e.g. ``"docs/README.md"``. */
+  path: string | null;
   rootRef?: RefObject<HTMLDivElement | null>;
   onScroll?: (event: UIEvent<HTMLElement>) => void;
   tocOpen: boolean;
   onTocOpenChange: (open: boolean) => void;
 }) {
-  // Rewrite explicit TeX delimiters (`\(…\)`, `\[…\]`) to `$$…$$` before
-  // rendering, the same as chat, so agent-authored formulas render here too;
-  // remark-math only honours `$` delimiters. Safe outside code/existing math.
-  const rendered = useMemo(() => normalizeExplicitMathDelimiters(content), [content]);
+  // Rewrite `\(…\)`/`\[…\]` to `$$…$$` as chat does; remark-math only honours `$`.
+  // Memoized so resizes and toolbar re-renders skip re-parsing the document.
+  const markdown = useMemo(
+    () => renderMarkdown(content, deferOffscreen),
+    [content, deferOffscreen],
+  );
   return (
     <div className="flex h-full">
       <div
         ref={rootRef}
         data-preview-scroll
         onScroll={onScroll}
-        className="markdown-preview flex-1 px-6 py-4 overflow-auto prose dark:prose-invert prose-sm max-w-none"
+        className={cn(
+          "markdown-preview flex-1 px-6 py-4 overflow-auto prose dark:prose-invert prose-sm max-w-none",
+          // A chunk contains its edge blocks' margins, so margins no longer collapse across
+          // chunks: drop each last block's bottom margin and the first block's top margin.
+          deferOffscreen &&
+            "[&>[data-md-chunk]]:[content-visibility:auto] [&>[data-md-chunk]:first-child>:first-child]:mt-0 [&>[data-md-chunk]>:last-child]:mb-0",
+        )}
       >
-        <ReactMarkdown
-          remarkPlugins={MARKDOWN_REMARK_PLUGINS}
-          rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
-          components={MARKDOWN_COMPONENTS}
-        >
-          {rendered}
-        </ReactMarkdown>
+        <MarkdownPreviewPathContext.Provider value={path}>
+          {markdown}
+        </MarkdownPreviewPathContext.Provider>
       </div>
       {tocOpen && (
         <aside className="w-64 shrink-0">
@@ -242,13 +362,15 @@ function MarkdownPreview({
   );
 }
 
-// Markdown / notebook preview with find-in-file. The preview is React-owned
+// Markdown / notebook / data-table / spreadsheet preview with find-in-file. The preview is React-owned
 // DOM, so PreviewSearchBar highlights matches via the CSS Custom Highlight API
 // (no node mutation). `contentVersion` = content string, so the match ranges
 // recompute when the rendered document changes.
 function PreviewWithSearch({
   content,
-  isNotebook,
+  path,
+  kind,
+  encoding = "utf-8",
   truncated,
   searchOpen,
   onSearchHandled,
@@ -258,9 +380,15 @@ function PreviewWithSearch({
   tocOpen,
   onTocOpenChange,
   commentHint,
+  deferOffscreen,
 }: {
   content: string;
-  isNotebook: boolean;
+  deferOffscreen?: boolean;
+  /** Workspace path of the previewed file, for resolving relative links. */
+  path: string | null;
+  kind: "markdown" | "notebook" | "table" | "spreadsheet";
+  /** How the server sent *content*; a data table or spreadsheet decodes base64. */
+  encoding?: "utf-8" | "base64";
   truncated: boolean;
   searchOpen: boolean;
   onSearchHandled: () => void;
@@ -279,35 +407,78 @@ function PreviewWithSearch({
   commentHint?: { conversationId: string; onSwitchToEdit: () => void };
 }) {
   const previewRef = useRef<HTMLDivElement>(null);
+  // A spreadsheet reads its file before its table (the scroller) mounts.
+  const [spreadsheetScroller, setSpreadsheetScroller] = useState(false);
   // The preview div (not the FileViewer content area) is the real scroller
   // here, so scroll persistence attaches to it directly.
-  const handleScroll = useScrollRestore(previewRef, scrollKey, scrollReady);
+  const handleScroll = useScrollRestore(
+    previewRef,
+    scrollKey,
+    scrollReady && (kind !== "spreadsheet" || spreadsheetScroller),
+  );
+  // A table re-renders its rows on sort and filter without new content, so it
+  // says when find must look again.
+  const [tableRowsVersion, setTableRowsVersion] = useState(0);
+  // New content (even emptied, with no rows left to report) also invalidates find.
+  const tableSearchVersion = useMemo(
+    () => [content, tableRowsVersion],
+    [content, tableRowsVersion],
+  );
+  const handleTableRowsChange = useCallback(
+    () => setTableRowsVersion((version) => version + 1),
+    [],
+  );
   const bar = (
     <PreviewSearchBar
       containerRef={previewRef}
-      contentVersion={content}
+      contentVersion={kind === "table" || kind === "spreadsheet" ? tableSearchVersion : content}
       open={searchOpen}
       onClose={onSearchHandled}
       inputRef={searchInputRef}
     />
   );
-  const preview = isNotebook ? (
-    <NotebookPreview content={content} rootRef={previewRef} onScroll={handleScroll} />
-  ) : (
-    <MarkdownPreview
-      content={content}
-      rootRef={previewRef}
-      onScroll={handleScroll}
-      tocOpen={tocOpen}
-      onTocOpenChange={onTocOpenChange}
-    />
-  );
+  const preview =
+    kind === "spreadsheet" ? (
+      <SpreadsheetPreview
+        content={content}
+        encoding={encoding}
+        path={path ?? ""}
+        truncated={truncated}
+        rootRef={previewRef}
+        onScroll={handleScroll}
+        onRowsChange={handleTableRowsChange}
+        onScrollerChange={setSpreadsheetScroller}
+      />
+    ) : kind === "table" ? (
+      <DataTablePreview
+        content={content}
+        encoding={encoding}
+        path={path ?? ""}
+        truncated={truncated}
+        rootRef={previewRef}
+        onScroll={handleScroll}
+        onRowsChange={handleTableRowsChange}
+      />
+    ) : kind === "notebook" ? (
+      <NotebookPreview content={content} rootRef={previewRef} onScroll={handleScroll} />
+    ) : (
+      <MarkdownPreview
+        content={content}
+        path={path}
+        rootRef={previewRef}
+        onScroll={handleScroll}
+        tocOpen={tocOpen}
+        onTocOpenChange={onTocOpenChange}
+        deferOffscreen={deferOffscreen}
+      />
+    );
   // The find bar sits above the preview; a truncated preview also shows the
   // banner. The bar renders nothing when closed, so layout is unchanged then.
   return (
     <div className="flex h-full flex-col">
       {bar}
-      {truncated && <TruncatedBanner />}
+      {/* A spreadsheet can't show part of a file, and says so itself. */}
+      {truncated && kind !== "spreadsheet" && <TruncatedBanner />}
       {/* A truncated file can't be edited (or commented on) in the editor
           either, so the hint would send the user to a dead end — suppress it. */}
       {commentHint && !truncated && (
@@ -415,10 +586,26 @@ export interface CodeViewerProps {
     sel: { start_index: number; end_index: number; anchor_content: string } | null,
   ) => void;
   panelOpen: boolean;
+  /** Stop media in a hidden rail without unmounting unsaved editor state. */
+  mediaActive?: boolean;
   searchOpen: boolean;
   setSearchOpen: (open: boolean) => void;
+  /**
+   * Whether the viewer is the surface the user is working in, so Cmd+F opens
+   * this file's find rather than the chat's. Unset means always.
+   */
+  ownsFindShortcut?: () => boolean;
+  /**
+   * Bumped by FileViewer on each Cmd+F. Forwarded to the Monaco editor so a
+   * press with the find widget already open refocuses its input.
+   */
+  searchFocusNonce?: number;
   searchInputRef: RefObject<HTMLInputElement | null>;
   viewMode: "editor" | "preview" | "source" | "diff";
+  /** FileViewer keeps this choice stable across autosaves for the current file. */
+  markdownSourceFallback: boolean;
+  /** Soft-wrap long lines in the Monaco editor; the Shiki source view always wraps. */
+  wrapLines?: boolean;
   onDirtyChange?: (isDirty: boolean) => void;
   /**
    * Forwarded to the Monaco editor only — it reports its auto-save lifecycle so
@@ -438,6 +625,14 @@ export interface CodeViewerProps {
    * itself can't anchor text-selection comments).
    */
   onRequestEditMode?: () => void;
+  /** Whether the session's agent opens an attached workspace path. */
+  attachToAgent?: boolean;
+}
+
+/** Download name for a chart file, e.g. ``"sales"`` for ``"charts/sales.vl.json"``. */
+function chartDownloadName(path: string): string {
+  const name = path.split("/").pop() ?? path;
+  return name.replace(/\.(vl|vega-lite)\.json$/i, "") || "chart";
 }
 
 export function CodeViewer({
@@ -450,16 +645,22 @@ export function CodeViewer({
   activeSelection,
   onSetActiveSelection,
   panelOpen,
+  mediaActive = panelOpen,
   searchOpen,
   setSearchOpen,
+  ownsFindShortcut,
+  searchFocusNonce,
   searchInputRef,
   viewMode,
+  markdownSourceFallback,
+  wrapLines = false,
   onDirtyChange,
   onSaveStatusChange,
   pendingBodyRef,
   tocOpen = false,
   onTocToggle,
   onRequestEditMode,
+  attachToAgent = false,
 }: CodeViewerProps) {
   const canEdit = useCanEdit(conversationId);
   const activeCommentId = activeSelection?.comment_id;
@@ -509,11 +710,38 @@ export function CodeViewer({
   // must drop to read-only when this is set.
   const truncated = fileQuery.data?.truncated ?? false;
   const lang = detectLang(path);
-  // Non-markdown files render in Monaco (read-only or editable by permission);
-  // markdown keeps TipTap (editor) / Shiki (source) and HTML keeps its preview.
-  const showMonaco = lang !== "markdown" && viewMode !== "preview";
-  // Only the Shiki DOM path needs the per-line split; skip it in Monaco mode.
-  const rawLines = useMemo(() => (showMonaco ? [] : content.split("\n")), [content, showMonaco]);
+  // Large Markdown edits in the virtualized code editor and shares its save/permission rules.
+  const showMonaco = viewMode !== "preview" && (markdownSourceFallback || lang !== "markdown");
+  // HTML, markdown, and notebook previews render through their own surfaces and
+  // never read the Shiki tokens, so skipping them avoids a wasted full-file pass.
+  const isHtmlPreview = viewMode === "preview" && lang === "html";
+  const isMarkdownOrNotebookPreview =
+    viewMode === "preview" && (lang === "markdown" || isNotebookPath(path));
+  const isDataTablePreview = viewMode === "preview" && isDataTablePath(path);
+  // Excel and Parquet have no text to show, so they open on the table in every mode but diff.
+  const isSpreadsheetPreview = viewMode !== "diff" && isSpreadsheetPath(path);
+  // FileViewer offers preview for chart files only while the chart feature is on.
+  const isChartPreview = viewMode === "preview" && isVegaLitePath(path);
+  const isRenderedPreview =
+    isHtmlPreview ||
+    isMarkdownOrNotebookPreview ||
+    isDataTablePreview ||
+    isSpreadsheetPreview ||
+    isChartPreview;
+  // Only the Shiki DOM path needs the per-line split; skip it for Monaco and
+  // rendered previews, which never render these lines.
+  const rawLines = useMemo(
+    () => (showMonaco || isRenderedPreview ? [] : content.split("\n")),
+    [content, showMonaco, isRenderedPreview],
+  );
+
+  // The cited line (or range) highlighted in the Shiki view, clamped to the file.
+  const citedLines = position
+    ? {
+        start: Math.min(Math.max(1, position.line), rawLines.length),
+        end: Math.min(Math.max(position.line, position.endLine ?? position.line), rawLines.length),
+      }
+    : null;
 
   const revealedPositionRef = useRef<FilePosition | undefined>(undefined);
   useEffect(() => {
@@ -522,7 +750,7 @@ export function CodeViewer({
       !isFilePositionPending(position) ||
       showMonaco ||
       viewMode !== "source" ||
-      !fileQuery.isSuccess
+      fileQuery.data === undefined
     )
       return;
     if (revealedPositionRef.current === position) return;
@@ -531,21 +759,26 @@ export function CodeViewer({
     if (!line) return;
     line.scrollIntoView({ block: "center" });
     revealedPositionRef.current = position;
-  }, [position, showMonaco, viewMode, fileQuery.isSuccess, rawLines]);
+  }, [position, showMonaco, viewMode, fileQuery.data, rawLines]);
 
   // "Attach to agent" delivers a "[Attached: path:start-end]" marker the
-  // composer reads — only the native coding-agent harnesses act on it, so
-  // gate the button to them (same set as the "@"-mention feature).
-  const sessionHarness = useChatStore((s) => s.sessionHarness);
+  // composer reads - FileViewer passes ``attachToAgent`` only for sessions
+  // whose agent opens that path (same gate as the "@"-mention feature).
   // ``!!path`` mirrors the Monaco hook's guard: without it an empty path would
   // emit a malformed ``[Attached: :start-end]`` marker. ``path`` is typed
   // non-optional here, but the guard keeps the two surfaces in lockstep.
-  const canAttachToAgent = !!path && nativeCodingAgentForHarness(sessionHarness) !== undefined;
+  const canAttachToAgent = !!path && attachToAgent;
 
   // Kick off Shiki highlighting whenever content or language changes.
   useEffect(() => {
     if (showMonaco) return; // Monaco does its own highlighting.
     if (viewMode === "editor" && lang === "markdown") return;
+    if (isRenderedPreview) {
+      // Drop stale tokens so a later switch to source view can't briefly render
+      // the previous file's highlighted text.
+      setTokenLines(null);
+      return;
+    }
     let cancelled = false;
     setTokenLines(null);
     if (!content) return;
@@ -556,7 +789,7 @@ export function CodeViewer({
     return () => {
       cancelled = true;
     };
-  }, [content, lang, viewMode, showMonaco]);
+  }, [content, lang, viewMode, showMonaco, isRenderedPreview]);
 
   // Scroll to the line containing the active selection when it changes
   // (e.g. user clicked a comment in the panel).
@@ -584,7 +817,7 @@ export function CodeViewer({
     matchLineRefs.current.get(idx)?.scrollIntoView({ block: "center", behavior: "smooth" });
   }, [searchQuery, currentMatchIdx]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const isMarkdownEditor = viewMode === "editor" && lang === "markdown";
+  const isMarkdownEditor = viewMode === "editor" && lang === "markdown" && !markdownSourceFallback;
 
   // Markdown editor mode has its own find bar (MarkdownSearchBar), driven by the
   // shared `searchOpen` toggle. Cmd+F opens it and Escape closes it; the bar
@@ -594,6 +827,7 @@ export function CodeViewer({
     if (!panelOpen || !isMarkdownEditor) return;
     const handler = (e: KeyboardEvent) => {
       if (hasCommandModifier(e) && e.key === "f") {
+        if (ownsFindShortcut && !ownsFindShortcut()) return;
         e.preventDefault();
         setSearchOpen(true);
         setTimeout(() => searchInputRef.current?.focus(), 0);
@@ -604,15 +838,17 @@ export function CodeViewer({
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [panelOpen, isMarkdownEditor, searchOpen, setSearchOpen, searchInputRef]);
+  }, [panelOpen, isMarkdownEditor, searchOpen, setSearchOpen, searchInputRef, ownsFindShortcut]);
 
   // Open search on Cmd+F / Ctrl+F in the Shiki source view.
   useEffect(() => {
     // Skip in Monaco mode (Monaco owns Cmd+F) and markdown editor mode (handled
-    // above with its own find bar).
-    if (!panelOpen || isMarkdownEditor || showMonaco) return;
+    // above with its own find bar). A chart has no text to find.
+    if (!panelOpen || isMarkdownEditor || showMonaco || isChartPreview) return;
     const handler = (e: KeyboardEvent) => {
       if (hasCommandModifier(e) && e.key === "f") {
+        // Beside the chat, Cmd+F belongs to whichever surface the user is in.
+        if (ownsFindShortcut && !ownsFindShortcut()) return;
         e.preventDefault();
         setSearchOpen(true);
         setTimeout(() => searchInputRef.current?.focus(), 0);
@@ -638,7 +874,16 @@ export function CodeViewer({
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [panelOpen, isMarkdownEditor, showMonaco, searchOpen, setSearchOpen, searchInputRef]);
+  }, [
+    panelOpen,
+    isMarkdownEditor,
+    showMonaco,
+    isChartPreview,
+    searchOpen,
+    setSearchOpen,
+    searchInputRef,
+    ownsFindShortcut,
+  ]);
 
   // In Monaco mode the custom search bar isn't rendered; the editor mirrors its
   // native find widget to `searchOpen` (open when set, close when cleared). This
@@ -758,6 +1003,18 @@ export function CodeViewer({
     };
   }, [content]);
 
+  if (isVideoFile(path, fileQuery.data?.content_type)) {
+    if (!mediaActive) return null;
+    return (
+      <div className="flex h-full items-center justify-center overflow-auto p-4">
+        <VideoPlayer
+          conversationId={conversationId}
+          path={path}
+          title={path.split("/").pop() ?? path}
+        />
+      </div>
+    );
+  }
   if (fileQuery.isLoading) {
     return (
       <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
@@ -765,7 +1022,8 @@ export function CodeViewer({
       </div>
     );
   }
-  if (fileQuery.isError) {
+  // A failed refresh keeps the loaded content (and any unsaved edits) on screen.
+  if (fileQuery.isLoadingError) {
     return (
       <div className="p-8 text-destructive text-ui">
         Error loading file:{" "}
@@ -808,6 +1066,46 @@ export function CodeViewer({
       </Suspense>
     );
   }
+  // Before the binary notice: a data file in another encoding, or a workbook or
+  // Parquet file, usually arrives as base64 (but may arrive as UTF-8 text).
+  if (isSpreadsheetPreview && fileQuery.data) {
+    return (
+      <PreviewWithSearch
+        key={`${conversationId}:${path}`}
+        content={content}
+        path={path}
+        kind="spreadsheet"
+        encoding={fileQuery.data.encoding}
+        truncated={truncated}
+        searchOpen={searchOpen}
+        onSearchHandled={handleSearchHandled}
+        searchInputRef={searchInputRef}
+        scrollKey={conversationId && path ? `viewer-preview:${conversationId}:${path}` : null}
+        scrollReady
+        tocOpen={false}
+        onTocOpenChange={() => {}}
+      />
+    );
+  }
+  if (isDataTablePreview && fileQuery.data) {
+    return (
+      <PreviewWithSearch
+        key={`${conversationId}:${path}`}
+        content={content}
+        path={path}
+        kind="table"
+        encoding={fileQuery.data.encoding}
+        truncated={truncated}
+        searchOpen={searchOpen}
+        onSearchHandled={handleSearchHandled}
+        searchInputRef={searchInputRef}
+        scrollKey={conversationId && path ? `viewer-preview:${conversationId}:${path}` : null}
+        scrollReady
+        tocOpen={false}
+        onTocOpenChange={() => {}}
+      />
+    );
+  }
   if (fileQuery.data?.encoding === "base64" || isBinaryPath(path)) {
     return (
       <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
@@ -816,13 +1114,15 @@ export function CodeViewer({
     );
   }
 
-  if (viewMode === "editor" && lang === "markdown") {
+  if (isMarkdownEditor) {
     return (
       <MarkdownRichTextViewer
         content={content}
         conversationId={conversationId}
         path={path}
-        isSettled={fileQuery.isSuccess}
+        // Cached content counts: a failed refresh must not leave the previous
+        // file's editor mounted (and saving) under this path.
+        isSettled={fileQuery.data !== undefined}
         truncated={truncated}
         onDirtyChange={onDirtyChange}
         comments={comments}
@@ -839,10 +1139,13 @@ export function CodeViewer({
   // HTML preview gets its own comment-enabled viewer (selection capture +
   // highlights relayed over a bridge into the still-sandboxed iframe), so it
   // owns the truncated banner internally.
-  if (viewMode === "preview" && lang === "html") {
+  if (isHtmlPreview) {
     return (
       <HtmlCommentViewer
+        // A different file, or the same path in another conversation, starts at 100% zoom.
+        key={`${conversationId}:${path}`}
         conversationId={conversationId}
+        scrollKey={conversationId && path ? `html-preview:${conversationId}:${path}` : null}
         content={content}
         truncated={truncated}
         comments={previewComments}
@@ -852,12 +1155,27 @@ export function CodeViewer({
     );
   }
 
-  if (viewMode === "preview" && (lang === "markdown" || isNotebookPath(path))) {
+  if (isChartPreview) {
+    return (
+      <div data-preview-scroll className="h-full overflow-auto px-6 py-4">
+        {truncated ? (
+          <p className="text-muted-foreground text-ui">
+            This file is too large to draw as a chart. View its source instead.
+          </p>
+        ) : (
+          <VegaLiteChart spec={content} filename={chartDownloadName(path)} />
+        )}
+      </div>
+    );
+  }
+
+  if (isMarkdownOrNotebookPreview) {
     const isNotebook = isNotebookPath(path);
     return (
       <PreviewWithSearch
         content={content}
-        isNotebook={isNotebook}
+        path={path}
+        kind={isNotebook ? "notebook" : "markdown"}
         truncated={truncated}
         searchOpen={searchOpen}
         onSearchHandled={handleSearchHandled}
@@ -866,6 +1184,7 @@ export function CodeViewer({
         scrollReady={fileQuery.data !== undefined}
         tocOpen={tocOpen}
         onTocOpenChange={(open) => !open && onTocToggle?.()}
+        deferOffscreen={markdownSourceFallback}
         commentHint={
           !isNotebook && onRequestEditMode
             ? { conversationId, onSwitchToEdit: onRequestEditMode }
@@ -889,16 +1208,20 @@ export function CodeViewer({
           content={content}
           conversationId={conversationId}
           path={path}
-          isSettled={fileQuery.isSuccess}
+          isSettled={fileQuery.data !== undefined}
           truncated={truncated}
+          largeMarkdown={markdownSourceFallback}
+          wrapLines={wrapLines}
           onDirtyChange={onDirtyChange}
           onSaveStatusChange={onSaveStatusChange}
           searchOpen={searchOpen}
+          searchFocusNonce={searchFocusNonce}
           onSearchHandled={handleSearchHandled}
           comments={comments}
           activeSelection={activeSelection}
           onSetActiveSelection={onSetActiveSelection}
           pendingBodyRef={pendingBodyRef}
+          attachToAgent={attachToAgent}
         />
       </Suspense>
     );
@@ -943,6 +1266,8 @@ export function CodeViewer({
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             onKeyDown={(e) => {
+              // IME composition keys (CJK input) confirm text, not find.
+              if (isImeCompositionKeyEvent(e)) return;
               if (e.key === "Enter" && matches.length > 0) {
                 e.preventDefault();
                 if (e.shiftKey) {
@@ -1045,8 +1370,7 @@ export function CodeViewer({
               }}
               className={cn(
                 (isCurrentMatch ||
-                  (position &&
-                    lineNum === Math.min(Math.max(1, position.line), rawLines.length))) &&
+                  (citedLines && lineNum >= citedLines.start && lineNum <= citedLines.end)) &&
                   "bg-yellow-200/40 dark:bg-yellow-700/30",
               )}
             >
@@ -1151,7 +1475,7 @@ export function CodeViewer({
             <button
               data-add-comment-btn
               type="button"
-              className="flex items-center gap-1.5 rounded-md border border-border bg-popover backdrop-blur-xl backdrop-saturate-150 px-2.5 py-1 text-sm font-medium text-foreground shadow-md hover:bg-secondary transition-colors"
+              className={ADD_COMMENT_BUTTON_CLASS_NAME}
               onClick={() => {
                 onSetActiveSelection({
                   start_index: selectionAnchor.start_index,
@@ -1169,7 +1493,7 @@ export function CodeViewer({
               <button
                 data-attach-agent-btn
                 type="button"
-                className="flex items-center gap-1.5 rounded-md border border-border bg-popover backdrop-blur-xl backdrop-saturate-150 px-2.5 py-1 text-sm font-medium text-foreground shadow-md hover:bg-secondary transition-colors"
+                className={ADD_COMMENT_BUTTON_CLASS_NAME}
                 onClick={() => {
                   // Convert the selection's char offsets to a 1-based inclusive
                   // line span. ``end_index`` is exclusive, so step back one char

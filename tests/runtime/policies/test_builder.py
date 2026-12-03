@@ -31,8 +31,11 @@ from pathlib import Path
 
 import pytest
 
+from omnigent._wrapper_labels import CLAUDE_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.entities import Conversation
-from omnigent.runtime.policies.builder import build_policy_engine
+from omnigent.entities.pagination import PagedList, paginate_in_memory
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from omnigent.runtime.policies.builder import build_policy_engine, load_verified_session_tree
 from omnigent.spec.parser import parse
 from omnigent.spec.types import (
     AgentSpec,
@@ -41,10 +44,35 @@ from omnigent.spec.types import (
     Phase,
     PhaseSelector,
 )
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    CREATED_BY_SESSION_LABEL_KEY,
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SPAWN_TREE_READ_CAP,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from tests.runtime.policies.conftest import make_fixed_function_policy_spec
+
+
+def _rebind(store: SqlAlchemyConversationStore, conversation_id: str, agent_id: str) -> None:
+    """Repoint a session at another agent, as an out-of-band binding change."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversation, current_workspace_id
+
+    with store._conv_engine.begin() as conn:
+        result = conn.execute(
+            update(SqlConversation)
+            .where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                SqlConversation.id == conversation_id,
+            )
+            .values(agent_id=agent_id)
+        )
+    assert result.rowcount == 1, f"rebind matched {result.rowcount} rows for {conversation_id!r}"
 
 
 def _sub_agent_title() -> str:
@@ -89,12 +117,155 @@ name: no-guardrails
         conversation_id=conv.id,
         conversation_store=conversation_store,
     )
-    # No user-declared guardrails, but the hardcoded
-    # ask_on_add_policy guard is always present.
-    assert len(engine.policies) == 1
-    assert engine.policies[0].spec.name == "__ask_on_add_policy"
+    # No user-declared guardrails, but the hardcoded approval guards
+    # are always present.
+    assert [p.spec.name for p in engine.policies] == [
+        "__ask_on_add_policy",
+        "__ask_on_scheduled_task_change",
+    ]
     assert engine.label_defs == {}
     assert engine.labels == {}
+
+
+_CLAUDE_MODE_LABEL = "omnigent.claude_native.permission_mode"
+_CODEX_MODE_LABEL = "omnigent.codex_native.approval_mode"
+_CLAUDE = "claude-native"
+_CODEX = "codex-native"
+_CURSOR = "cursor-native"
+_DEVIN = "devin-native"
+_PI = "pi-native"
+
+
+@pytest.mark.parametrize(
+    ("harness", "labels", "launch_args", "reviewed"),
+    [
+        (_CLAUDE, {}, [], True),
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "default"}, [], True),
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "auto"}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"], False),
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"], False),
+        # A reported mode, which editors can write, can only keep the review.
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "auto"}, [], True),
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["bypassPermissions"], False),
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["dontAsk"], False),
+        # A reported mode that skips approval counts only from the launch settings.
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "bypassPermissions"}, [], True),
+        # A live mode that keeps approval wins over the launch flags it replaced.
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "default"}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"], True),
+        (_CODEX, {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}, [], False),
+        (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["full-access"], False),
+        (
+            _CODEX,
+            {_CODEX_MODE_LABEL: "ask-for-approval"},
+            PERMISSION_LAUNCH_ARGS[_CODEX]["full-access"],
+            True,
+        ),
+        # An automatic mode: the harness's own reviewer decides, not a person.
+        (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["approve-for-me"], False),
+        (_CURSOR, {}, PERMISSION_LAUNCH_ARGS[_CURSOR]["auto-review"], False),
+        (_DEVIN, {}, PERMISSION_LAUNCH_ARGS[_DEVIN]["smart"], True),
+        # Pi has no tool approval of its own.
+        (_PI, {}, [], False),
+        # A session another session or an automation started: the starting agent
+        # picked its mode, so it keeps the review.
+        (
+            _CLAUDE,
+            {
+                _CLAUDE_MODE_LABEL: "auto",
+                CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef",
+            },
+            PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
+            True,
+        ),
+        (
+            _CLAUDE,
+            {_CLAUDE_MODE_LABEL: "auto", SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task_1"},
+            PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
+            True,
+        ),
+        (_PI, {CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef"}, [], True),
+        (
+            _CODEX,
+            {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task_1"},
+            PERMISSION_LAUNCH_ARGS[_CODEX]["full-access"],
+            True,
+        ),
+    ],
+)
+def test_scheduled_task_review_follows_the_session_mode(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    harness: str,
+    labels: dict[str, str],
+    launch_args: list[str],
+    reviewed: bool,
+) -> None:
+    """The scheduled-task review gives way to its check when the session's harness doesn't ask.
+
+    That is a mode that skips approval, an automatic mode, or Pi, which has no tool
+    approval of its own, in a session a person started; any other mode keeps the
+    review. Adding a policy always asks.
+    """
+    agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n")
+    conv = conversation_store.create_conversation(
+        harness_override=harness,
+        labels=labels or None,
+        terminal_launch_args=launch_args or None,
+    )
+    engine = build_policy_engine(
+        spec=parse(agent_dir),
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+    )
+    scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
+    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
+
+
+@pytest.mark.parametrize(("wrapped", "reviewed"), [(True, False), (False, True)])
+def test_a_wrapper_only_claude_session_follows_its_live_mode(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    wrapped: bool,
+    reviewed: bool,
+) -> None:
+    """A Claude wrapper session with a non-native agent declaration counts as Claude Code."""
+    agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n")
+    labels = {_CLAUDE_MODE_LABEL: "auto"}
+    if wrapped:
+        labels[WRAPPER_LABEL_KEY] = CLAUDE_NATIVE_WRAPPER_VALUE
+    conv = conversation_store.create_conversation(
+        labels=labels, terminal_launch_args=PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"]
+    )
+    engine = build_policy_engine(
+        spec=parse(agent_dir),
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+    )
+    scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
+    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
+
+
+def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A sub-agent's mode was picked by its parent agent, so its scheduling still asks."""
+    agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n")
+    parent = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        parent_conversation_id=parent.id,
+        harness_override=_CLAUDE,
+        labels={_CLAUDE_MODE_LABEL: "auto"},
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
+    )
+    engine = build_policy_engine(
+        spec=parse(agent_dir),
+        conversation_id=child.id,
+        conversation_store=conversation_store,
+    )
+    assert [p.spec.name for p in engine.policies] == [
+        "__ask_on_add_policy",
+        "__ask_on_scheduled_task_change",
+    ]
 
 
 def test_build_with_empty_guardrails_block(
@@ -120,9 +291,11 @@ guardrails: {}
         conversation_id=conv.id,
         conversation_store=conversation_store,
     )
-    # The only policy is the hardcoded ask_on_add_policy guard.
-    assert len(engine.policies) == 1
-    assert engine.policies[0].spec.name == "__ask_on_add_policy"
+    # Mandatory approval guards remain even without configured policies.
+    assert [p.spec.name for p in engine.policies] == [
+        "__ask_on_add_policy",
+        "__ask_on_scheduled_task_change",
+    ]
     assert engine.label_defs == {}
     assert engine.labels == {}
 
@@ -169,9 +342,15 @@ guardrails:
     # Names in YAML order — regression would reorder alphabet
     # or reverse direction.
     names = [p.spec.name for p in engine.policies]
-    # Declared policies in YAML order, plus the hardcoded
-    # ask_on_add_policy guard appended by the builder.
-    assert names == ["alpha", "bravo", "charlie", "__ask_on_add_policy"]
+    # Declared policies in YAML order, plus the mandatory approval
+    # guards appended by the builder.
+    assert names == [
+        "alpha",
+        "bravo",
+        "charlie",
+        "__ask_on_add_policy",
+        "__ask_on_scheduled_task_change",
+    ]
 
 
 def test_build_resolves_model_override_then_spec(
@@ -298,6 +477,148 @@ llm:
     )
 
     assert engine.usage["total_cost_usd"] == pytest.approx(expected_cost)
+
+
+def test_build_pricing_uses_named_provider_executor_auth(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session on a named provider seeds the cost gate at that provider's rate.
+
+    ``executor.auth`` names a non-default provider, so budget pricing must use
+    its rate ($10/M), not the anthropic family default's ($1/M).
+    """
+    agent_dir = _write_spec(
+        tmp_path,
+        """
+spec_version: 1
+name: named-provider-pricing
+executor:
+  type: omnigent
+  config:
+    harness: claude-sdk
+  auth:
+    type: provider
+    name: expensive-named
+llm:
+  model: self-hosted-model
+""",
+    )
+    spec = parse(agent_dir)
+    conv = conversation_store.create_conversation()
+
+    provider_config = {
+        "providers": {
+            "cheap-default": {
+                "kind": "local",
+                "default": True,
+                "anthropic": {
+                    "base_url": "https://cheap.example/v1",
+                    "api_key": "test",
+                    "pricing": {"input_per_million": 1.0, "output_per_million": 2.0},
+                },
+            },
+            "expensive-named": {
+                "kind": "local",
+                "anthropic": {
+                    "base_url": "https://expensive.example/v1",
+                    "api_key": "test",
+                    "pricing": {"input_per_million": 10.0, "output_per_million": 20.0},
+                },
+            },
+        }
+    }
+    monkeypatch.setattr(
+        "omnigent.onboarding.provider_config.load_config",
+        lambda: provider_config,
+    )
+
+    engine = build_policy_engine(
+        spec=spec,
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+    )
+    engine.record_usage(
+        input_tokens=1_000_000,
+        output_tokens=0,
+        total_tokens=1_000_000,
+    )
+
+    # Named provider rate ($10/M), not the cheap family default ($1/M).
+    assert engine.usage["total_cost_usd"] == pytest.approx(10.0)
+
+
+def test_build_subagent_prices_on_its_own_named_provider(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A named sub-agent seeds its cost gate at ITS provider's rate, not the root's.
+
+    The root runs on the cheap default. The child spec pins the expensive named
+    provider, so its engine must price at $10/M even though the root's own
+    executor (and the family default) would give $1/M.
+    """
+    from omnigent.spec.types import AgentSpec, ExecutorSpec, LLMConfig, ProviderAuth
+
+    leaf = AgentSpec(
+        spec_version=1,
+        name="leaf",
+        executor=ExecutorSpec(
+            auth=ProviderAuth(name="expensive-named"), config={"harness": "claude-sdk"}
+        ),
+        llm=LLMConfig(model="self-hosted-model"),
+    )
+    root = AgentSpec(
+        spec_version=1,
+        name="root",
+        executor=ExecutorSpec(
+            auth=ProviderAuth(name="cheap-default"), config={"harness": "claude-sdk"}
+        ),
+        llm=LLMConfig(model="self-hosted-model"),
+        sub_agents=[leaf],
+    )
+    provider_config = {
+        "providers": {
+            "cheap-default": {
+                "kind": "local",
+                "default": True,
+                "anthropic": {
+                    "base_url": "https://cheap.example/v1",
+                    "api_key": "test",
+                    "pricing": {"input_per_million": 1.0, "output_per_million": 2.0},
+                },
+            },
+            "expensive-named": {
+                "kind": "local",
+                "anthropic": {
+                    "base_url": "https://expensive.example/v1",
+                    "api_key": "test",
+                    "pricing": {"input_per_million": 10.0, "output_per_million": 20.0},
+                },
+            },
+        }
+    }
+    monkeypatch.setattr(
+        "omnigent.onboarding.provider_config.load_config",
+        lambda: provider_config,
+    )
+    parent = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        title=_sub_agent_title(),
+        sub_agent_name="leaf",
+    )
+
+    engine = build_policy_engine(
+        spec=root,
+        conversation_id=child.id,
+        conversation_store=conversation_store,
+    )
+    engine.record_usage(input_tokens=1_000_000, output_tokens=0, total_tokens=1_000_000)
+
+    assert engine.usage["total_cost_usd"] == pytest.approx(10.0)
 
 
 def test_build_resolves_model_none_without_llm_or_override(
@@ -511,7 +832,10 @@ def test_build_from_programmatic_spec(
     )
     assert engine.ask_timeout == 45
     assert engine.policies[0].spec.name == "taint_web"
-    assert engine.policies[-1].spec.name == "__ask_on_add_policy"
+    assert [p.spec.name for p in engine.policies[-2:]] == [
+        "__ask_on_add_policy",
+        "__ask_on_scheduled_task_change",
+    ]
     assert engine.labels == {"integrity": "1"}
 
 
@@ -548,7 +872,12 @@ def test_default_policies_appended_after_agent_policies(
         default_policies=[admin_policy],
     )
     names = [p.spec.name for p in engine.policies]
-    assert names == ["agent_policy", "admin_policy", "__ask_on_add_policy"]
+    assert names == [
+        "agent_policy",
+        "admin_policy",
+        "__ask_on_add_policy",
+        "__ask_on_scheduled_task_change",
+    ]
 
 
 def test_default_policies_alone_builds_live_engine(
@@ -573,7 +902,10 @@ def test_default_policies_alone_builds_live_engine(
         default_policies=[admin_policy],
     )
     assert engine.policies[0].spec.name == "admin_audit"
-    assert engine.policies[-1].spec.name == "__ask_on_add_policy"
+    assert [p.spec.name for p in engine.policies[-2:]] == [
+        "__ask_on_add_policy",
+        "__ask_on_scheduled_task_change",
+    ]
 
 
 def test_empty_default_policies_preserves_existing_behaviour(
@@ -597,11 +929,10 @@ def test_empty_default_policies_preserves_existing_behaviour(
         conversation_store=conversation_store,
         default_policies=[],
     )
-    # Only the hardcoded ask_on_add_policy guard.
-    assert len(engine_none.policies) == 1
-    assert engine_none.policies[0].spec.name == "__ask_on_add_policy"
-    assert len(engine_empty.policies) == 1
-    assert engine_empty.policies[0].spec.name == "__ask_on_add_policy"
+    # Only the two hardcoded approval guards.
+    guards = ["__ask_on_add_policy", "__ask_on_scheduled_task_change"]
+    assert [p.spec.name for p in engine_none.policies] == guards
+    assert [p.spec.name for p in engine_empty.policies] == guards
 
 
 # ── Sub-agent cost roll-up (subtree usage aggregation) ──
@@ -1174,6 +1505,86 @@ def test_build_issues_one_read_and_one_tree_scan(
     assert len(executed) == (3 if preloaded else 6), [q[:80] for q in executed]
 
 
+def test_tree_load_reads_a_wide_tree_in_one_unpaged_scan(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    A tree wider than a 100-row page still loads in one scan, unpaged.
+
+    Every policy check loads its session's spawn tree, so each further page
+    is paid on every tool call, and a paged tree costs the builder one more
+    confirming read.
+    """
+    root = conversation_store.create_conversation(title="wide-root")
+    for index in range(150):
+        conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=root.id, sub_agent_name=f"worker-{index}"
+        )
+
+    with _count_sql(conversation_store) as statements:
+        verified = load_verified_session_tree(root.id, conversation_store, root.id)
+
+    tree_scans = [q for q in statements if "root_conversation_id = " in " ".join(q.split())]
+    assert len(verified.rows) == 151
+    assert len(tree_scans) == 1, tree_scans
+    assert verified.paged is False
+
+
+class _InMemorySpawnTree:
+    """
+    One spawn tree held in memory and listed through the shared in-memory paginator.
+
+    The page boundary sits past 2,000 sub-agents, and writing that many rows
+    through a real store takes seconds; the tree load needs only the listing.
+    """
+
+    def __init__(self, sub_agents: int) -> None:
+        self.rows = [
+            Conversation(id="root", created_at=0, updated_at=0, root_conversation_id="root")
+        ]
+        self.rows += [
+            Conversation(
+                id=f"sub-{index:05d}",
+                created_at=0,
+                updated_at=0,
+                root_conversation_id="root",
+                kind="sub_agent",
+                parent_conversation_id="root",
+            )
+            for index in range(sub_agents)
+        ]
+        self.listings = 0
+
+    def list_conversations(
+        self, *, limit: int, after: str | None = None, **filters: object
+    ) -> PagedList[Conversation]:
+        self.listings += 1
+        return paginate_in_memory(
+            self.rows, lambda row: row.id, limit=limit, after=after, order="asc"
+        )
+
+
+@pytest.mark.parametrize(
+    ("sub_agents", "listings"),
+    [(SPAWN_TREE_READ_CAP, 1), (SPAWN_TREE_READ_CAP + 1, 2)],
+    ids=["at-the-cap", "one-past-the-cap"],
+)
+def test_tree_load_pages_only_past_one_bounded_tree_read(sub_agents: int, listings: int) -> None:
+    """
+    A tree one bounded tree read covers loads in one listing; one more row pages, in full.
+
+    Only a paged tree triggers the builder's confirming read, so the cutoff is
+    the root plus the sub-agent cap, and nothing past it may be dropped.
+    """
+    store = _InMemorySpawnTree(sub_agents)
+
+    verified = load_verified_session_tree("root", store, "root")  # type: ignore[arg-type]
+
+    assert [row.id for row in verified.rows] == [row.id for row in store.rows]
+    assert store.listings == listings
+    assert verified.paged is (listings > 1)
+
+
 def test_build_counts_archived_spend_and_inherits_approval(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -1335,19 +1746,7 @@ def test_agent_rebind_after_spec_resolution_fails_closed(
     agent_a = "1" * 32
 
     def _switch(conv_id: str, new_agent_id: str) -> None:
-        # switch_conversation_agent inserts the target agent row, so each
-        # switch needs its own id.
-        conversation_store.switch_conversation_agent(
-            conv_id,
-            new_agent_id=new_agent_id,
-            new_agent_name="other",
-            new_agent_bundle_location="other/bundle",
-            new_agent_description=None,
-            copy_model_settings=False,
-            carry_history_into_native=False,
-            presentation_labels={},
-            previous_builtin_id=None,
-        )
+        _rebind(conversation_store, conv_id, new_agent_id)
 
     # Matching agent proceeds (guard must not be a blanket refusal).
     ok_conv = conversation_store.create_conversation(title="match", agent_id=agent_a)
@@ -1477,7 +1876,8 @@ def test_delete_of_a_root_inherited_key_does_not_resurrect_from_the_snapshot(
     assert engine.session_state[SESSION_COST_ASK_APPROVED_STATE_KEY] == 0.05
 
     engine.apply_state_updates(
-        [StateUpdate(key=SESSION_COST_ASK_APPROVED_STATE_KEY, action=StateUpdateAction.DELETE)]
+        [StateUpdate(key=SESSION_COST_ASK_APPROVED_STATE_KEY, action=StateUpdateAction.DELETE)],
+        approved=True,
     )
 
     assert SESSION_COST_ASK_APPROVED_STATE_KEY not in engine.session_state, engine.session_state
@@ -1520,12 +1920,14 @@ def test_delete_of_the_same_key_name_on_a_top_level_session_removes_it(
                 action=StateUpdateAction.SET,
                 value=0.05,
             )
-        ]
+        ],
+        approved=True,
     )
     assert engine.session_state[SESSION_COST_ASK_APPROVED_STATE_KEY] == 0.05
 
     engine.apply_state_updates(
-        [StateUpdate(key=SESSION_COST_ASK_APPROVED_STATE_KEY, action=StateUpdateAction.DELETE)]
+        [StateUpdate(key=SESSION_COST_ASK_APPROVED_STATE_KEY, action=StateUpdateAction.DELETE)],
+        approved=True,
     )
 
     assert SESSION_COST_ASK_APPROVED_STATE_KEY not in engine.session_state, engine.session_state
@@ -1683,17 +2085,7 @@ def test_mid_build_change_fails_closed_on_every_provenance(
     if hazard == "switch":
 
         def _apply() -> None:
-            conversation_store.switch_conversation_agent(
-                conv.id,
-                new_agent_id=uuid.uuid4().hex,
-                new_agent_name="other",
-                new_agent_bundle_location="other/bundle",
-                new_agent_description=None,
-                copy_model_settings=False,
-                carry_history_into_native=False,
-                presentation_labels={},
-                previous_builtin_id=None,
-            )
+            _rebind(conversation_store, conv.id, uuid.uuid4().hex)
 
         expected = "no longer resolves to agent"
     else:
@@ -1847,17 +2239,7 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
             if not self._fired and any(c.id == child.id for c in page.data):
                 self._fired = True
                 if mutation == "switch":
-                    self._inner.switch_conversation_agent(
-                        child.id,
-                        new_agent_id=uuid.uuid4().hex,
-                        new_agent_name="other",
-                        new_agent_bundle_location="other/bundle",
-                        new_agent_description=None,
-                        copy_model_settings=False,
-                        carry_history_into_native=False,
-                        presentation_labels={},
-                        previous_builtin_id=None,
-                    )
+                    _rebind(self._inner, child.id, uuid.uuid4().hex)
                 else:
                     asyncio.run(self._inner.delete_conversation(child.id))
             return page

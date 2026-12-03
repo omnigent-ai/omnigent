@@ -37,7 +37,7 @@ jobs:
     name: Record PR for gate re-run
     # Comments do not revoke approval, but scanning on every review is harmless.
     if: github.event_name == 'pull_request_review' || github.event.label.name == 'skip-security-scan'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -48,7 +48,7 @@ jobs:
         run: |
           mkdir -p pr
           echo "$PR_NUMBER" > pr/pr_number
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rerun-security-gate-pr-number
           path: pr/

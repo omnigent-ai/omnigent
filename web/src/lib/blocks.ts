@@ -1,3 +1,5 @@
+import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
+import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 // Mirrors sdks/python-client/omnigent_client/_blocks.py.
 //
 // Hand-ported. When _blocks.py changes, update this file and the
@@ -11,8 +13,15 @@
 import { capitalizeAgentName } from "./agentLabels";
 import { agentRootName } from "./forkHarness";
 import { nativeCodingAgentForAgentName } from "./nativeCodingAgents";
+import { WORKFLOW_QUESTION_PHASE } from "./sessionJournal";
 import type { RoutingDecisionExtras } from "./routingDecision";
-import type { CodexPersistMode, RememberScope, Response } from "./types";
+import type {
+  AgyPermission,
+  CodexPersistMode,
+  FileEditRequest,
+  RememberScope,
+  Response,
+} from "./types";
 
 /**
  * Metadata attached to every stream block.
@@ -245,6 +254,8 @@ export interface UserMessageBlock {
    * Absent on blocks hydrated from history (`items`), which mount fresh.
    */
   stableKey?: string;
+  /** What sent the message when no human typed it, e.g. `"loop"` for a /loop run. */
+  origin?: string;
 }
 
 // ── Tool calls ───────────────────────────────────────────
@@ -302,6 +313,13 @@ export interface SlashCommandBlock {
   output: string | null;
 }
 
+/** Hide the internal native-wrapper namespace added to bundled skills. */
+export function slashCommandDisplayName(name: string): string {
+  const separator = name.indexOf(":");
+  if (separator < 0 || !nativeCodingAgentForAgentName(name.slice(0, separator))) return name;
+  return name.slice(separator + 1) || name;
+}
+
 /**
  * Reconstruct the literal composer text a skill invocation came from,
  * e.g. `/review-pr 123 focus on auth`. A skill's `slash_command`
@@ -311,7 +329,8 @@ export interface SlashCommandBlock {
  * Skill indicator.
  */
 export function slashCommandEchoText(name: string, args: string): string {
-  return args ? `/${name} ${args}` : `/${name}`;
+  const displayName = slashCommandDisplayName(name);
+  return args ? `/${displayName} ${args}` : `/${displayName}`;
 }
 
 /**
@@ -347,6 +366,7 @@ export interface RoutingDecisionBlock {
 
 export interface TerminalCommandBlock {
   type: "terminal_command";
+  submission?: TerminalCommandSubmission;
   ctx: BlockContext;
   /** `"input"` for the command line; `"output"` for stdout/stderr. */
   kind: "input" | "output";
@@ -356,6 +376,17 @@ export interface TerminalCommandBlock {
   stdout: string | null;
   /** Captured stderr; set when `kind="output"`. */
   stderr: string | null;
+}
+
+export function isTerminalCommandInput(
+  block: AnyBlock,
+): block is TerminalCommandBlock & { kind: "input"; input: string } {
+  return (
+    block.type === "terminal_command" &&
+    block.kind === "input" &&
+    block.input !== null &&
+    block.input.trim().length > 0
+  );
 }
 
 // ── Text ─────────────────────────────────────────────────
@@ -375,6 +406,8 @@ export interface TextDone {
   hasCodeBlocks: boolean;
   /** True when this persisted assistant text came from an interrupted turn. */
   interrupted?: boolean;
+  /** Harness label for the message, when the harness reports one (Codex). */
+  phase?: AssistantMessagePhase;
   /** UI-only marker for a provisional native preview with missing live output. */
   previewInterrupted?: boolean;
   /** Last native chunk index rendered in this provisional preview. */
@@ -387,6 +420,11 @@ export interface TextDone {
 export interface ReasoningStartBlock {
   type: "reasoning_start";
   ctx: BlockContext;
+  /**
+   * The persisted item a delta-streamed section turned out to be. Kept out of
+   * `ctx.itemId` so reconnect and dedupe still treat the streamed section as in flight.
+   */
+  streamedItemId?: string;
 }
 
 /**
@@ -449,6 +487,14 @@ export interface ErrorBlock {
   cause?: string;
   /** Optional concrete next step to fix it, e.g. a command to run. */
   remediation?: string;
+  /**
+   * The send behind a client-only card whose POST got no answer: the message
+   * may still arrive, and its commit retracts the card. `text` is set on a
+   * native terminal, whose mirrored message carries no stable id.
+   */
+  unansweredSend?: { stableId: string; text?: string };
+  /** A client-only card for a failure carried only by a `failed` session status. */
+  fromSessionStatus?: true;
 }
 
 /**
@@ -506,6 +552,7 @@ const AGENT_TURN_ERROR_CODES = new Set([
 const SPECIFIC_ERROR_CODES = new Set([
   "connection_error",
   "context_length_exceeded",
+  "output_limit_exceeded",
   "rate_limit_exceeded",
   "codex_thread_reset",
   "session_agent_missing",
@@ -592,9 +639,14 @@ export interface ResponseEndBlock {
  * dictates as the next stream events.
  */
 export interface ElicitationBlock {
+  nativeDelivery?: NativePermissionDelivery;
+  /** Positive native resolution evidence; snapshot absence alone is insufficient. */
+  nativeDeliveryResolved?: boolean;
   type: "elicitation";
   ctx: BlockContext;
   elicitationId: string;
+  /** False when the agent keeps working while the card waits, e.g. a Codex async question. */
+  isBlocking?: false;
   /**
    * Session whose resolve endpoint should receive the verdict.
    * Present when a child/sub-agent prompt is mirrored into an
@@ -652,6 +704,8 @@ export interface ElicitationBlock {
    * elicitation.
    */
   askUserQuestion?: Record<string, unknown> | null;
+  /** For a workflow question, the ID of the plan step it's about. */
+  journalStep?: string;
   /**
    * Full ExitPlanMode tool_input (untruncated) — present when the
    * gated tool is Claude's built-in ExitPlanMode. ApprovalCard
@@ -659,6 +713,8 @@ export interface ElicitationBlock {
    * Optional/null for every other elicitation.
    */
   exitPlanMode?: Record<string, unknown> | null;
+  /** Claude-native file-edit prompts only: the full tool call, so the card can show a diff. */
+  fileEdit?: FileEditRequest | null;
   /**
    * Structured Codex command-approval payload. Present for
    * codex-native command approvals so the card can show command,
@@ -669,6 +725,7 @@ export interface ElicitationBlock {
     cwd: string | null;
     reason: string | null;
     execPolicyAmendment: string[] | null;
+    requestFingerprint?: string | null;
   } | null;
   /**
    * Claude-native edit-tool prompts only: when true, the card renders
@@ -685,6 +742,8 @@ export interface ElicitationBlock {
    * ``setMode(auto)``). Absent/false for all other elicitations.
    */
   allowAutoMode?: boolean;
+  /** Native directories the user may explicitly allow for this session. */
+  permissionDirectories?: string[];
   /**
    * Claude-native non-edit tool prompts only: present when the card
    * should render an "Approve & don't ask again for <host|tool>" button
@@ -696,6 +755,12 @@ export interface ElicitationBlock {
   rememberScope?: RememberScope | null;
   /** Codex-native MCP approval persistence modes advertised by the request. */
   codexPersistModes?: CodexPersistMode[];
+  /**
+   * Agy-native permission prompts only: the action description and
+   * advertised always-allow persist pattern agy's own prompt shows, so
+   * the card can render them. Null for every other elicitation.
+   */
+  agyPermission?: AgyPermission | null;
 }
 
 /** Union of all block types. */
@@ -721,6 +786,65 @@ export type AnyBlock =
   | ElicitationBlock
   | PolicyDeniedBlock
   | ResponseEndBlock;
+
+/** The transcript items a block shows: its own, or the one its streamed reasoning became. */
+export function itemIdsShownBy(block: AnyBlock): string[] {
+  const ids = block.ctx.itemId === null ? [] : [block.ctx.itemId];
+  if (block.type === "reasoning_start" && block.streamedItemId) ids.push(block.streamedItemId);
+  return ids;
+}
+
+// Snapshot item ids include entries the renderer drops; live blocks extend that order.
+export function orderedTranscriptItemIds(loadedItemIds: string[], blocks: AnyBlock[]): string[] {
+  const ids = new Set(loadedItemIds);
+  for (const block of blocks) {
+    for (const id of itemIdsShownBy(block)) ids.add(id);
+  }
+  return [...ids];
+}
+
+/** Whether a block is a pending card that parks the agent's turn until it is answered. */
+export function isPendingBlockingElicitation(block: AnyBlock): boolean {
+  return block.type === "elicitation" && block.status === "pending" && block.isBlocking !== false;
+}
+
+/**
+ * The plan step a workflow question is about, when it's `sessionId`'s own
+ * question rather than a mirrored sub-agent's; null for any other prompt.
+ */
+export function workflowQuestionStep(
+  question: { phase: string; journalStep?: string; targetSessionId?: string | null },
+  sessionId: string | null,
+): string | null {
+  if (question.phase !== WORKFLOW_QUESTION_PHASE || !question.journalStep) return null;
+  const own = question.targetSessionId == null || question.targetSessionId === sessionId;
+  return own ? question.journalStep : null;
+}
+
+/** `sessionId`'s pending workflow questions, as `[step ID, elicitation ID]`, oldest first. */
+export function pendingWorkflowQuestions(
+  blocks: readonly AnyBlock[],
+  sessionId: string | null,
+): [string, string][] {
+  return blocks.flatMap((block): [string, string][] => {
+    if (block.type !== "elicitation" || block.status !== "pending") return [];
+    const step = workflowQuestionStep(block, sessionId);
+    return step === null ? [] : [[step, block.elicitationId]];
+  });
+}
+
+/** Whether a pending blocking card answers `sessionId`'s own prompt, not a mirrored sub-agent's. */
+export function hasPendingOwnElicitation(
+  blocks: readonly AnyBlock[],
+  sessionId: string | null,
+): boolean {
+  return blocks.some(
+    (b) =>
+      b.type === "elicitation" &&
+      isPendingBlockingElicitation(b) &&
+      (b.targetSessionId == null || b.targetSessionId === sessionId),
+  );
+}
 
 /**
  * Item-id prefix marking a provisional, in-flight assistant-text block —

@@ -1,0 +1,264 @@
+"""A PATH-first ``gh`` that answers a few PRs' reads for the new Pull Requests list.
+
+On a host that serves the workspace API's pull request methods, the list's rows read
+through the host, and the host runs ``gh`` for each read: the account, the PR's overview
+(``gh pr view``), its comment timeline and draft state (GraphQL), the branch's PRs (a
+REST ``pulls?head=`` lookup) and, with none on the branch, the commit's PRs and the repository
+(``gh repo view``). This stand-in answers those from ``config.json`` beside it: the
+branch's PR, and any others the session links, read by URL or number. The list's batched
+stats read answers each PR's diff size and update time from ``config["stats"]``.
+Its one write, ``gh pr ready``, changes whether the PR is a draft in ``pending.json``, which
+every read answers from. A test pushes to the PR with :func:`push`, which moves its head in
+``pending.json`` too; the PR's files and patch at each head come from ``config["revisions"]``.
+
+It's built on ``_gh_shim.py``'s prelude, installer and call log, so every call lands in
+``gh-calls.log`` with its exit code and a call it doesn't know fails. It's a separate script
+from that shim's because the classic panel's reads it answers are ``gh pr view`` and a few
+REST calls, while the new list's are GraphQL queries and REST lookups of their own.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from tests.e2e_ui.github._gh_shim import GH_STAND_IN_PRELUDE, install_gh_stand_in
+
+FAKE_GH = (
+    GH_STAND_IN_PRELUDE
+    + r"""
+repo = config["repo"]
+owner = repo.split("/")[0]
+number = str(config["pr"]["number"])
+state_file = root / "pending.json"
+state = json.loads(state_file.read_text()) if state_file.exists() else {}
+# A push moves the head; the files and patch are the ones at that head.
+head = state.get("head", config["pr"]["headRefOid"])
+revision = config.get("revisions", {}).get(head, {"files": [], "patch": ""})
+
+
+def answer(value):
+    finish(0, json.dumps(value))
+
+
+def is_draft():
+    return state.get("draft", config["pr"]["isDraft"])
+
+
+def on_branch():
+    return state.get("on_branch", True)
+
+
+# The PR as GitHub's REST API names it, at the current head.
+def pull():
+    return {**config["pull"], "draft": is_draft(), "head": {**config["pull"]["head"], "sha": head}}
+
+
+# Another linked PR's REST row, as its own branch's lookup lists it.
+def other_pull(pr):
+    return {
+        "number": pr["number"], "state": "open", "html_url": pr["url"], "draft": pr["isDraft"],
+        "merge_commit_sha": None,
+        "head": {"sha": pr["headRefOid"], "ref": pr["headRefName"], "repo": {"full_name": repo}},
+        "base": {"sha": pr["baseRefOid"], "ref": "main", "repo": {"full_name": repo}},
+    }
+
+
+def graphql_body():
+    if "--input" in args:
+        return json.loads(Path(args[args.index("--input") + 1]).read_text())
+    return {}
+
+
+# One aliased ``p<i>`` per PR the list asks about, by its number ``k<i>``.
+def list_stats(variables):
+    data = {"viewer": {"login": config["login"]}}
+    index = 0
+    while f"k{index}" in variables:
+        pr_number = variables[f"k{index}"]
+        entry = config.get("stats", {}).get(str(pr_number))
+        data[f"p{index}"] = {"pullRequest": entry and {
+            "url": f"https://github.com/{repo}/pull/{pr_number}", "changedFiles": 1,
+            "additions": entry["additions"], "deletions": entry["deletions"],
+            "updatedAt": entry["updatedAt"], "headRefOid": head,
+            "baseRefOid": config["pr"]["baseRefOid"], "state": "OPEN", "isDraft": False,
+            "commits": {"nodes": [{"commit": {"oid": head, "statusCheckRollup": None}}]}}}
+        index += 1
+    return {"data": data}
+
+
+def graphql_query():
+    if "--input" in args:
+        return graphql_body()["query"]
+    for index, arg in enumerate(args):
+        if arg == "-f" and args[index + 1].startswith("query="):
+            return args[index + 1][len("query="):]
+    return ""
+
+
+if args[:2] == ["auth", "status"]:
+    account = {"login": config["login"], "active": True, "state": "success"}
+    if "--json" in args:
+        answer({"hosts": {"github.com": [account]}})
+    finish(0, text=f"github.com\n  Logged in to github.com account {config['login']}\n")
+# A write runs as the active account, so the host reads its token first.
+if args[:2] == ["auth", "token"]:
+    finish(0, text="gho_example_token\n")
+# The host reads the branch's PR as ``gh pr view --json <fields>``; gh fails it without one.
+branch_view = args[:3] == ["pr", "view", "--json"] and len(args) == 4
+if branch_view and not on_branch():
+    finish(1, err="no pull requests found for branch")
+if args[:2] == ["pr", "view"]:
+    fields = args[args.index("--json") + 1].split(",") if "--json" in args else []
+    named = [pr for pr in config.get("others", []) if {pr["url"], str(pr["number"])} & set(args)]
+    pr = named[0] if named else {**config["pr"], "isDraft": is_draft(), "headRefOid": head}
+    answer({name: pr[name] for name in fields if name in pr})
+# With no PR on the branch, the host looks for one by the checkout's commit, and checks it
+# can reach the repository at all.
+commit_pulls = rf"repos/{repo}/commits/[0-9a-f]{{40}}/pulls"
+commit_lookup = len(args) == 2 and re.fullmatch(commit_pulls, args[1])
+if args[:1] == ["api"] and commit_lookup and not on_branch():
+    answer([])
+if args == ["repo", "view", "--json", "nameWithOwner,url"] and not on_branch():
+    answer({"nameWithOwner": repo, "url": f"https://github.com/{repo}"})
+if args[:2] == ["pr", "diff"] and number in args:
+    finish(0, text=revision["patch"])
+if args[:2] == ["pr", "ready"]:
+    state["draft"] = "--undo" in args
+    state.setdefault("draft_changes", []).append(state["draft"])
+    state_file.write_text(json.dumps(state))
+    finish(0, text="")
+# The checkout's branch has this one PR.
+if args[:1] == ["api"] and f"repos/{repo}/pulls" in args and f"head={owner}:feature" in args:
+    answer([pull()] if on_branch() else [])
+# Each other PR is the one PR on its own branch.
+for other in config.get("others", []):
+    if args[:1] == ["api"] and f"head={owner}:{other['headRefName']}" in args:
+        answer([other_pull(other)])
+# The PR's REST read, which a pinned read checks its head and base against.
+if args[:1] == ["api"] and f"repos/{repo}/pulls/{number}" in args:
+    answer({**pull(), "changed_files": len(revision["files"])})
+if args[:1] == ["api"] and f"repos/{repo}/pulls/{number}/files?per_page=100" in args:
+    # ``--slurp`` answers a list of pages.
+    answer([revision["files"]] if "--slurp" in args else revision["files"])
+if args[:1] == ["api"] and f"repos/{repo}/pulls/{number}/commits?per_page=100" in args:
+    commit = {"sha": head, "commit": {"message": config["pr"]["title"],
+                                      "author": {"name": "octo", "date": "2026-12-01T00:00:00Z"}}}
+    answer([[commit]] if "--slurp" in args else [commit])
+if args[:1] == ["api"] and "graphql" in args:
+    query = graphql_query()
+    heads = {"headRefOid": head, "baseRefOid": config["pr"]["baseRefOid"]}
+    # The list's stats read; it also names isDraft, so it's matched before the draft read.
+    if "changedFiles" in query and "viewer { login }" in query:
+        answer(list_stats(graphql_body().get("variables", {})))
+    # No review conversations, and no pending review of the viewer's.
+    if "reviewThreads(" in query:
+        answer({"data": {"repository": {"pullRequest": {**heads, "reviewThreads": {
+            "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}})
+    if "states: [PENDING]" in query:
+        answer({"data": {"repository": {"pullRequest": {
+            "id": "PR_kwDOAAAA", **heads, "reviews": {"nodes": []}}}}})
+    if "timelineItems(" in query:
+        answer({"data": {"repository": {"pullRequest": {
+            "comments": {"nodes": []},
+            "timelineItems": {"pageInfo": {"hasPreviousPage": False}, "nodes": []}}}}})
+    if "isDraft" in query and "pullRequest(number" in query:
+        answer({"data": {"repository": {"pullRequest": {
+            "id": "PR_kwDOAAAA", "headRefOid": head, "state": "OPEN", "isDraft": is_draft()}}}})
+finish(1, err="gh fake: unexpected command " + json.dumps(args))
+"""
+)
+
+
+def write_fake_gh(binary: Path, config: dict[str, Any]) -> Path:
+    """Install the stand-in into ``binary``, answering from ``config``; return its path."""
+    return install_gh_stand_in(binary, FAKE_GH, config)
+
+
+def push(binary: Path, head: str) -> None:
+    """Push to the PR: every later read answers for ``head``."""
+    state = fake_state(binary)
+    (binary / "pending.json").write_text(json.dumps({**state, "head": head}))
+
+
+def fake_state(binary: Path) -> dict[str, Any]:
+    """What the stand-in's writes changed so far, such as ``draft_changes``."""
+    state = binary / "pending.json"
+    return json.loads(state.read_text()) if state.exists() else {}
+
+
+def take_pull_request_off_branch(binary: Path) -> None:
+    """From now on, the checkout's branch has no PR; it can still be read by number."""
+    state = fake_state(binary)
+    (binary / "pending.json").write_text(json.dumps({**state, "on_branch": False}))
+
+
+HEAD = "a" * 40
+BASE = "b" * 40
+
+
+def pull_request_config(
+    *,
+    repo: str,
+    number: int,
+    title: str,
+    login: str,
+    draft: bool = False,
+    others: dict[int, str] | None = None,
+    stats: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """One open PR on the checkout's ``feature`` branch, signed in as ``login``.
+
+    :param draft: Whether the PR starts as a draft.
+    :param others: Titles by number of more open PRs in ``repo``, each on a branch of its own.
+    :param stats: By number, the ``additions``, ``deletions`` and ``updatedAt`` the list's
+        stats read answers; a PR without an entry is one GitHub doesn't answer for.
+    """
+    pr = _overview(repo, number, title, draft=draft, branch="feature")
+    return {
+        "repo": repo,
+        "login": login,
+        "pr": pr,
+        "others": [
+            _overview(repo, other, other_title, draft=False, branch=f"topic-{other}")
+            for other, other_title in (others or {}).items()
+        ],
+        "stats": {str(pr_number): entry for pr_number, entry in (stats or {}).items()},
+        "pull": {
+            "number": number,
+            "state": "open",
+            "html_url": pr["url"],
+            "merge_commit_sha": None,
+            "head": {"sha": HEAD, "ref": "feature", "repo": {"full_name": repo}},
+            "base": {"sha": BASE, "ref": "main", "repo": {"full_name": repo}},
+        },
+    }
+
+
+def _overview(repo: str, number: int, title: str, *, draft: bool, branch: str) -> dict[str, Any]:
+    """An open PR's ``gh pr view`` fields."""
+    owner, name = repo.split("/")
+    return {
+        "number": number,
+        "title": title,
+        "state": "OPEN",
+        "url": f"https://github.com/{repo}/pull/{number}",
+        "isDraft": draft,
+        "author": {"login": "octo"},
+        "baseRefName": "main",
+        "headRefName": branch,
+        "statusCheckRollup": [],
+        "body": "Strips input before splitting it into words.",
+        "comments": [],
+        "reviews": [],
+        "reviewRequests": [],
+        "latestReviews": [],
+        "labels": [],
+        "mergeStateStatus": "CLEAN",
+        "autoMergeRequest": None,
+        "headRefOid": HEAD,
+        "baseRefOid": BASE,
+        "headRepository": {"name": name},
+        "headRepositoryOwner": {"login": owner},
+    }

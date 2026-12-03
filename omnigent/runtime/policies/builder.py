@@ -18,7 +18,9 @@ will start instantiating them as those phases ship.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
+from datetime import UTC
 from typing import Any
 
 import cachetools
@@ -28,8 +30,11 @@ from omnigent.entities import Conversation
 from omnigent.entities import Policy as StoredPolicy
 from omnigent.errors import ErrorCode, OmnigentError, restart_on_stale_cursor
 from omnigent.llms.context_window import fetch_model_pricing_with_provider
+from omnigent.models.model_override import is_databricks_model_id
 from omnigent.policies.base import Policy
+from omnigent.policies.builtins.safety import SCHEDULED_TASK_APPROVAL_TOOLS
 from omnigent.policies.function import resolve_function_policy
+from omnigent.policies.registry import function_policy_handler_allowed
 from omnigent.policies.schema import (
     SESSION_COST_ASK_APPROVED_STATE_KEY,
     SESSION_COST_UNPRICED_APPROVED_KEY,
@@ -47,7 +52,11 @@ from omnigent.spec.types import (
     Phase,
     PolicySpec,
 )
-from omnigent.stores.conversation_store import ConversationStore, DailyCostState
+from omnigent.stores.conversation_store import (
+    SPAWN_TREE_READ_CAP,
+    ConversationStore,
+    DailyCostState,
+)
 from omnigent.stores.policy_store import PolicyStore
 
 _logger = logging.getLogger(__name__)
@@ -82,6 +91,83 @@ _ASK_ON_ADD_POLICY_SPEC = FunctionPolicySpec(
     ),
 )
 
+# Same posture for the scheduled-task tools in SCHEDULED_TASK_APPROVAL_TOOLS, except in a
+# session whose harness doesn't ask a person (see _required_approval_specs).
+# Listing and deleting tasks stay ungated.
+_ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
+    name="__ask_on_scheduled_task_change",
+    on=None,
+    function=FunctionRef(
+        path="omnigent.policies.builtins.safety.ask_on_scheduled_task_change",
+        arguments=None,
+    ),
+)
+
+# Where the session's harness doesn't ask a person: the same malformed changes
+# are refused, and most valid ones run without the review.
+_CHECK_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
+    name="__check_scheduled_task_change",
+    on=None,
+    function=FunctionRef(
+        path="omnigent.policies.builtins.safety.check_scheduled_task_change",
+        arguments=None,
+    ),
+)
+
+# Appended after the session, agent, and admin policies (see _required_approval_specs).
+_REQUIRED_APPROVAL_SPECS: tuple[FunctionPolicySpec, ...] = (
+    _ASK_ON_ADD_POLICY_SPEC,
+    _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC,
+)
+
+
+def _required_approval_specs(
+    conversation: Conversation | None, harness: str | None
+) -> tuple[FunctionPolicySpec, ...]:
+    """
+    The approval guards appended to *conversation*'s engine.
+
+    Adding a policy always asks. A session whose harness doesn't ask a person, in a
+    mode that skips approval, in an automatic mode, or in Pi, gets the scheduled-task
+    check instead of the review, so malformed changes are still refused.
+
+    :param conversation: The refreshed conversation row, or ``None`` when there is none.
+    :param harness: The harness the session runs, e.g. ``"claude-native"``.
+    :returns: The guard specs, in evaluation order.
+    """
+    from omnigent.server.scheduled.harness_settings import session_skips_scheduled_task_review
+
+    if conversation is not None and session_skips_scheduled_task_review(conversation, harness):
+        return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_CHANGE_SPEC)
+    return _REQUIRED_APPROVAL_SPECS
+
+
+def _session_harness(conversation: Conversation | None, spec: AgentSpec) -> str | None:
+    """
+    The harness *conversation* runs, as the server resolves a native session's.
+
+    A native wrapper's label wins, since a wrapper-only session can keep a non-native
+    agent declaration; then the session's harness override, then the agent's executor.
+
+    :param conversation: The refreshed conversation row, or ``None`` when there is none.
+    :param spec: The agent spec the session runs, the child's for a sub-agent.
+    :returns: The harness, e.g. ``"claude-native"``.
+    """
+    from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+    from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
+
+    if conversation is None:
+        return spec.executor.harness_kind
+    wrapper = native_coding_agent_for_wrapper_label(conversation.labels.get(WRAPPER_LABEL_KEY))
+    if wrapper is not None:
+        return wrapper.harness
+    return conversation.harness_override or spec.executor.harness_kind
+
+
+# The policy caches below are pure caches over the DB and are reached from
+# ``asyncio.to_thread`` workers, so they reset themselves if the backing
+# cache ever raises instead of turning every evaluation into a deny.
+
 # Bounded cache of ``conversation_id -> session owner``. The owner
 # (``LEVEL_OWNER`` grantee) is immutable for a session's lifetime, so
 # caching it avoids a ``session_permissions`` lookup on every
@@ -89,16 +175,23 @@ _ASK_ON_ADD_POLICY_SPEC = FunctionPolicySpec(
 # session is granted its owner atomically at creation, so ``None`` is a
 # transient single-user/pre-grant state, not worth caching).
 _SESSION_OWNER_CACHE: WorkspaceScopedCache[str, str] = WorkspaceScopedCache(
-    lambda: cachetools.LRUCache(maxsize=4096)
+    lambda: cachetools.LRUCache(maxsize=4096), reset_on_error=True
 )
 
-# TTL cache of ``workspace_id -> list[PolicySpec]`` for DB-stored default
-# policies. Default policies are admin-managed and change infrequently, so
-# a short TTL (30 s) avoids one ``list_defaults()`` DB query per tool-call
-# evaluation while still propagating changes within half a minute.
-# custom-lint: disable-next=workspace-scoped-cache -- keyed solely by workspace_id
-_DEFAULT_POLICY_SPECS_CACHE: cachetools.TTLCache[int, list[PolicySpec]] = cachetools.TTLCache(
-    maxsize=256, ttl=30
+_POLICY_SPECS_CACHE_TTL_S = 30.0
+
+# Cached policy lists are stored with the ``time.monotonic()`` of the store read,
+# so a no-policy answer can say how old it is (see policy_specs_cache_age).
+_CachedPolicySpecs = tuple[list[PolicySpec], float]
+
+# TTL cache of the DB-stored default policies, one entry per workspace
+# (the wrapper supplies the workspace; the key is a constant). Default
+# policies are admin-managed and change infrequently, so a short TTL
+# (30 s) avoids one ``list_defaults()`` DB query per tool-call evaluation
+# while still propagating changes within half a minute.
+_DEFAULT_POLICY_SPECS_KEY = "default_policies"
+_DEFAULT_POLICY_SPECS_CACHE: WorkspaceScopedCache[str, _CachedPolicySpecs] = WorkspaceScopedCache(
+    lambda: cachetools.TTLCache(maxsize=256, ttl=_POLICY_SPECS_CACHE_TTL_S), reset_on_error=True
 )
 
 # TTL+LRU cache of ``conversation_id -> list[PolicySpec]`` for session-scoped
@@ -109,8 +202,8 @@ _DEFAULT_POLICY_SPECS_CACHE: cachetools.TTLCache[int, list[PolicySpec]] = cachet
 # cannot evict another replica's in-process cache — without it, a deleted session
 # policy would remain enforced on other replicas indefinitely (no natural expiry).
 # TTLCache subsumes LRU eviction, bounding memory the same way.
-_SESSION_POLICY_SPECS_CACHE: WorkspaceScopedCache[str, list[PolicySpec]] = WorkspaceScopedCache(
-    lambda: cachetools.TTLCache(maxsize=4096, ttl=30)
+_SESSION_POLICY_SPECS_CACHE: WorkspaceScopedCache[str, _CachedPolicySpecs] = WorkspaceScopedCache(
+    lambda: cachetools.TTLCache(maxsize=4096, ttl=_POLICY_SPECS_CACHE_TTL_S), reset_on_error=True
 )
 
 
@@ -127,7 +220,7 @@ def _get_cost_policy_oldest_period(specs: list[PolicySpec]) -> str | None:
     :returns: The period string ("day", "week", "month", "quarter", "year")
         for the oldest period, or None if no cost-budget policies are present.
     """
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     from omnigent.db.utils import now_epoch
 
@@ -152,25 +245,25 @@ def _get_cost_policy_oldest_period(specs: list[PolicySpec]) -> str | None:
 
     # Calculate start date for each period and find the oldest
     now = now_epoch()
-    dt = datetime.fromtimestamp(now, tz=timezone.utc)
+    dt = datetime.fromtimestamp(now, tz=UTC)
 
     def period_start_date(period: str) -> datetime:
         if period == "day":
-            return datetime.combine(dt.date(), datetime.min.time(), tzinfo=timezone.utc)
+            return datetime.combine(dt.date(), datetime.min.time(), tzinfo=UTC)
         if period == "week":
             # ISO week starts on Monday
             start = dt.date() - timedelta(days=dt.weekday())
-            return datetime.combine(start, datetime.min.time(), tzinfo=timezone.utc)
+            return datetime.combine(start, datetime.min.time(), tzinfo=UTC)
         if period == "month":
-            return datetime(dt.year, dt.month, 1, tzinfo=timezone.utc)
+            return datetime(dt.year, dt.month, 1, tzinfo=UTC)
         if period == "quarter":
             quarter = (dt.month - 1) // 3 + 1
             start_month = (quarter - 1) * 3 + 1
-            return datetime(dt.year, start_month, 1, tzinfo=timezone.utc)
+            return datetime(dt.year, start_month, 1, tzinfo=UTC)
         if period == "year":
-            return datetime(dt.year, 1, 1, tzinfo=timezone.utc)
+            return datetime(dt.year, 1, 1, tzinfo=UTC)
         # Unknown period, treat as day
-        return datetime.combine(dt.date(), datetime.min.time(), tzinfo=timezone.utc)
+        return datetime.combine(dt.date(), datetime.min.time(), tzinfo=UTC)
 
     # Find the period with the oldest start date
     return min(periods, key=period_start_date)
@@ -269,9 +362,9 @@ def _utc_day(epoch: int) -> str:
     :param epoch: Unix epoch seconds.
     :returns: UTC day string, e.g. ``"2026-08-21"``.
     """
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%d")
+    return datetime.fromtimestamp(epoch, tz=UTC).strftime("%Y-%m-%d")
 
 
 def _utc_week(epoch: int) -> str:
@@ -280,9 +373,9 @@ def _utc_week(epoch: int) -> str:
     :param epoch: Unix epoch seconds.
     :returns: UTC ISO week string, e.g. ``"2026-W34"``.
     """
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    dt = datetime.fromtimestamp(epoch, tz=timezone.utc)
+    dt = datetime.fromtimestamp(epoch, tz=UTC)
     year, week, _ = dt.isocalendar()
     return f"{year}-W{week:02d}"
 
@@ -293,9 +386,9 @@ def _utc_month(epoch: int) -> str:
     :param epoch: Unix epoch seconds.
     :returns: UTC month string, e.g. ``"2026-08"``.
     """
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m")
+    return datetime.fromtimestamp(epoch, tz=UTC).strftime("%Y-%m")
 
 
 def _utc_quarter(epoch: int) -> str:
@@ -304,9 +397,9 @@ def _utc_quarter(epoch: int) -> str:
     :param epoch: Unix epoch seconds.
     :returns: UTC quarter string, e.g. ``"2026-Q3"``.
     """
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    dt = datetime.fromtimestamp(epoch, tz=timezone.utc)
+    dt = datetime.fromtimestamp(epoch, tz=UTC)
     quarter = (dt.month - 1) // 3 + 1
     return f"{dt.year}-Q{quarter}"
 
@@ -317,9 +410,9 @@ def _utc_year(epoch: int) -> str:
     :param epoch: Unix epoch seconds.
     :returns: UTC year string, e.g. ``"2026"``.
     """
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y")
+    return datetime.fromtimestamp(epoch, tz=UTC).strftime("%Y")
 
 
 def _load_user_period_cost(
@@ -345,7 +438,7 @@ def _load_user_period_cost(
     :returns: List of daily cost dicts, one per day in the period. Empty
         in single-user mode.
     """
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     from omnigent.db.utils import now_epoch
 
@@ -355,7 +448,7 @@ def _load_user_period_cost(
 
     # Calculate date range for the period
     now = now_epoch()
-    dt = datetime.fromtimestamp(now, tz=timezone.utc)
+    dt = datetime.fromtimestamp(now, tz=UTC)
 
     if period == "day":
         start = dt.date()
@@ -410,16 +503,18 @@ def any_policies_apply(
     :param conversation: The conversation row when the caller holds one. For
         sub-agent conversations this lets the check see the CHILD spec's own
         guardrails (which :func:`build_policy_engine` enforces), so a bundle
-        whose only policies live on a sub-agent is not fast-path skipped.
-        Children with a policy store must build the engine to resolve
-        inherited session policies against their verified root.
+        whose only policies live on a sub-agent is not fast-path skipped. It
+        also names the root whose session policies a sub-agent inherits, so
+        pass a row read in the current request.
     :returns: ``False`` when the engine would have an empty policy list and
         ``evaluate()`` would unconditionally return ALLOW/UNSPECIFIED.
     """
-    # The engine unconditionally injects _ASK_ON_ADD_POLICY_SPEC so agents
-    # cannot silently install session policies. Never fast-path sys_add_policy
-    # TOOL_CALL events — they must always reach the engine for that gate.
-    if phase == Phase.TOOL_CALL and tool_name == "sys_add_policy":
+    # The engine appends the approval guards (_required_approval_specs), so their
+    # TOOL_CALL events must always reach it: never fast-path sys_add_policy
+    # or the scheduled-task mutation tools.
+    if phase == Phase.TOOL_CALL and (
+        tool_name == "sys_add_policy" or tool_name in SCHEDULED_TASK_APPROVAL_TOOLS
+    ):
         return True
     if spec.guardrails and spec.guardrails.policies:
         return True
@@ -434,12 +529,12 @@ def any_policies_apply(
     # this is a cache hit on any call after the first for this session.
     if _load_session_policy_specs(conversation_id, policy_store):
         return True
-    # The engine verifies ancestry before inheriting root session policies.
-    # A child's local policy list cannot rule out an inherited policy.
+    # Sub-agents inherit the root session's policies. The row was read in this
+    # request and its root never changes, so it names the tree the engine loads.
     if (
-        policy_store is not None
-        and conversation is not None
-        and conversation.parent_conversation_id is not None
+        conversation is not None
+        and conversation.root_conversation_id != conversation_id
+        and _load_session_policy_specs(conversation.root_conversation_id, policy_store)
     ):
         return True
     return False
@@ -540,9 +635,8 @@ def build_policy_engine(
         that rebuild an engine specifically to observe concurrent writes
         (the native ASK gate's post-lock re-evaluation) pass ``None``.
     :param expected_agent_id: The ``agent_id`` the caller resolved *spec*
-        from. ``agent_id`` is mutable (switch-agent) but selects the spec,
-        so it must be read before the engine exists and cannot be
-        re-derived here. Passing it lets the builder confirm it against
+        from. ``agent_id`` selects the spec, so it must be read before the
+        engine exists and cannot be re-derived here. Passing it lets the builder confirm it against
         the fresh row and fail closed on a mismatch, instead of
         authorizing an evaluation under the previous agent's guardrails.
         ``None`` skips the check (callers with no spec/agent coupling).
@@ -615,12 +709,6 @@ def build_policy_engine(
     admin_policy_specs: list[PolicySpec] = db_default_policy_specs + list(default_policies or [])
     all_policy_specs = session_policy_specs + agent_policy_specs + admin_policy_specs
 
-    # Always require user approval before sys_add_policy executes.
-    # Appended unconditionally so the guard is present even when
-    # no other guardrails are declared (the noop-engine path below
-    # is no longer reachable since all_policy_specs is never empty).
-    all_policy_specs.append(_ASK_ON_ADD_POLICY_SPEC)
-
     label_defs = dict((guardrails.labels or {}) if guardrails else {})
     # One conversation read (``conv``, resolved above for policy
     # inheritance) and ONE spawn-tree load feed everything below: labels,
@@ -662,12 +750,9 @@ def build_policy_engine(
                 code=ErrorCode.CONFLICT,
             )
         conv = fresh_self
-    # Agent/spec confirmation — deliberately AFTER the refresh above, and
-    # nowhere else. Comparing against the earlier row (as a previous revision
-    # did) validated the very snapshot whose staleness is the hazard, so a
-    # switch-agent in the window was accepted. Exact equality: a fresh row
-    # whose binding is ``None``, or no fresh row at all, is a mismatch too —
-    # not a reason to skip the check.
+    # Must run AFTER the refresh: comparing the earlier (stale) row would accept
+    # a rebind in the window. Exact equality: a fresh row bound to ``None``, or no
+    # fresh row at all, is a mismatch too.
     if expected_agent_id is not None:
         fresh_agent_id = conv.agent_id if conv is not None else None
         if fresh_agent_id != expected_agent_id:
@@ -710,14 +795,15 @@ def build_policy_engine(
     # ``sub_agent_name`` is a display label resolve to no spec and are
     # unaffected.
     child_spec = _resolve_sub_agent_spec(spec, conv)
+    # Mandatory approval guards, appended even when no guardrails are declared.
+    # Chosen from the refreshed row: the scheduled-task review follows its mode.
+    required_specs = _required_approval_specs(conv, _session_harness(conv, child_spec or spec))
+    all_policy_specs.extend(required_specs)
     child_guardrails = child_spec.guardrails if child_spec is not None else None
     if child_guardrails is not None and child_guardrails.policies:
         agent_policy_specs = agent_policy_specs + list(child_guardrails.policies)
         all_policy_specs = (
-            session_policy_specs
-            + agent_policy_specs
-            + admin_policy_specs
-            + [_ASK_ON_ADD_POLICY_SPEC]
+            session_policy_specs + agent_policy_specs + admin_policy_specs + list(required_specs)
         )
         if child_guardrails.labels:
             # Child label schemas ADD keys; the parent's schema wins on a
@@ -736,10 +822,7 @@ def build_policy_engine(
         child_policy_specs = [p for p in session_policy_specs if p not in root_policy_specs]
         session_policy_specs = root_policy_specs + child_policy_specs
         all_policy_specs = (
-            session_policy_specs
-            + agent_policy_specs
-            + admin_policy_specs
-            + [_ASK_ON_ADD_POLICY_SPEC]
+            session_policy_specs + agent_policy_specs + admin_policy_specs + list(required_specs)
         )
     root_conv = (
         conv
@@ -837,8 +920,43 @@ def build_policy_engine(
         harness = (
             conv.harness_override if conv is not None and conv.harness_override else spec_harness
         )
+        # Price sessions on non-default providers at their configured rate,
+        # not the harness default's. A sub-agent session runs the CHILD
+        # spec's executor, so its auth decides the provider identity.
+        from omnigent.spec.types import ProviderAuth
+
+        _executor = child_spec.executor if child_spec is not None else spec.executor
+        _provider_entry = None
+        if (
+            isinstance(_executor.auth, ProviderAuth)
+            and _executor.auth.name
+            and harness is not None
+        ):
+            try:
+                from omnigent.inference_config import load_runtime_inference_config
+                from omnigent.onboarding.detected import resolve_named_provider
+
+                _provider_entry = resolve_named_provider(
+                    _executor.auth.name, load_runtime_inference_config(provider_config)
+                )
+                if _provider_entry is None:
+                    # A declared provider absent from config silently reverts
+                    # to default-provider pricing; surface the misconfiguration.
+                    _logger.warning(
+                        "session executor names provider %r but it is not "
+                        "configured; pricing falls back to the default provider",
+                        _executor.auth.name,
+                    )
+            except Exception:
+                # Provider resolution must never break policy pricing; fall back
+                # to the default-provider lookup. Warn, not debug: this runs once
+                # per policy build, so a broken config is worth surfacing.
+                _logger.warning("named-provider lookup failed for pricing", exc_info=True)
         token_pricing = fetch_model_pricing_with_provider(
-            initial_model, provider_config=provider_config, harness=harness
+            initial_model,
+            provider_config=provider_config,
+            harness=harness,
+            provider_entry=_provider_entry,
         )
     server_connection = _resolve_server_llm_connection(server_llm)
     # host_connection carries the per-request caller token (billed to
@@ -868,6 +986,7 @@ def build_policy_engine(
             else (guardrails.ask_timeout if guardrails else DEFAULT_ASK_TIMEOUT)
         ),
         conversation_id=conversation_id,
+        conversation_title=conv.title if conv is not None else None,
         initial_labels=initial_labels,
         initial_session_state=initial_session_state,
         initial_usage=initial_usage,
@@ -964,10 +1083,10 @@ def _build_policy_llm_client(
 
 def _normalize_policy_model(model: str) -> str:
     """
-    Apply the ``databricks-`` → ``databricks/`` provider-prefix fixup.
+    Apply the ``databricks/`` provider-prefix fixup to bare Databricks ids.
 
-    Models prefixed with ``databricks-`` (e.g.
-    ``databricks-claude-sonnet-4-6``) need the ``databricks/``
+    Bare Databricks models (e.g. ``databricks-claude-sonnet-4-6`` or the
+    Unity Catalog ``system.ai.claude-sonnet-4-6``) need the ``databricks/``
     provider prefix so the LLM adapter routes through
     ``DatabricksAdapter`` (Chat Completions) rather than
     ``OpenAIAdapter`` (Responses API). Without this, the request
@@ -976,11 +1095,11 @@ def _normalize_policy_model(model: str) -> str:
     fallback path routes the same way as the primary.
 
     :param model: A model id from the server ``llm:`` config,
-        possibly a bare ``databricks-`` name.
+        possibly a bare ``databricks-`` or ``system.ai.`` name.
     :returns: The model id with the ``databricks/`` prefix applied
         when needed; otherwise unchanged.
     """
-    if "/" not in model and model.startswith("databricks-"):
+    if "/" not in model and is_databricks_model_id(model):
         return f"databricks/{model}"
     return model
 
@@ -1183,10 +1302,10 @@ def _load_session_state(
     return dict(conv.session_state)
 
 
-# Page size for walking a spawn tree when summing sub-agent usage.
-# Sub-agent trees are small in practice, but we still paginate so a
-# large tree is not silently truncated (see load_session_usage).
-_SUBTREE_USAGE_PAGE_SIZE = 100
+# Page size for summing a spawn tree's usage: the root plus the sub-agents one
+# bounded tree read covers, so nearly every policy check reads its tree once.
+# Bigger trees still page, so none is silently truncated.
+_SUBTREE_USAGE_PAGE_SIZE = SPAWN_TREE_READ_CAP + 1
 
 # Usage counters summed across a conversation subtree. Restricted to the
 # known numeric keys the PolicyEngine reads so an unexpected key in one
@@ -1706,12 +1825,10 @@ def _load_default_policy_specs(
     """
     if policy_store is None:
         return []
-    from omnigent.db.db_models import current_workspace_id
-
-    workspace_id = current_workspace_id()
-    cached: list[PolicySpec] | None = _DEFAULT_POLICY_SPECS_CACHE.get(workspace_id)
+    cached = _DEFAULT_POLICY_SPECS_CACHE.get(_DEFAULT_POLICY_SPECS_KEY)
     if cached is not None:
-        return cached
+        return cached[0]
+    loaded_at = time.monotonic()
     specs: list[PolicySpec] = []
     for policy in policy_store.list_defaults():
         if not policy.enabled:
@@ -1731,8 +1848,18 @@ def _load_default_policy_specs(
                 policy.type,
             )
             continue
+        if not function_policy_handler_allowed(policy.handler, policy.factory_params):
+            # A row whose handler is no longer registered would fail engine construction
+            # for every session; skip it so one stale row cannot take the server down.
+            _logger.warning(
+                "Skipping default policy %r (id=%r): handler %r is not registered.",
+                policy.name,
+                policy.id,
+                policy.handler,
+            )
+            continue
         specs.append(_stored_policy_to_spec(policy))
-    _DEFAULT_POLICY_SPECS_CACHE[workspace_id] = specs
+    _DEFAULT_POLICY_SPECS_CACHE[_DEFAULT_POLICY_SPECS_KEY] = (specs, loaded_at)
     return specs
 
 
@@ -1742,12 +1869,11 @@ def invalidate_default_policy_specs_cache() -> None:
 
     Call this after any mutation (create, update, delete) of a default
     policy so the next :func:`build_policy_engine` call re-reads from the
-    DB rather than serving a stale TTL entry. Scoped to the current
-    workspace context via :func:`~omnigent.db.db_models.current_workspace_id`.
+    DB rather than serving a stale TTL entry. The workspace-scoped cache
+    supplies the current workspace and serializes access; if its backing
+    store is corrupted it resets itself, so eviction never raises.
     """
-    from omnigent.db.db_models import current_workspace_id
-
-    _DEFAULT_POLICY_SPECS_CACHE.pop(current_workspace_id(), None)
+    _DEFAULT_POLICY_SPECS_CACHE.pop(_DEFAULT_POLICY_SPECS_KEY, None)
 
 
 def invalidate_session_policy_specs_cache(conversation_id: str) -> None:
@@ -1756,7 +1882,9 @@ def invalidate_session_policy_specs_cache(conversation_id: str) -> None:
 
     Call this after any mutation (create, update, delete) of a session
     policy so the next :func:`build_policy_engine` call re-reads from
-    the DB. Scoped to the current workspace context.
+    the DB. Scoped to the current workspace context; like the default
+    cache, access is serialized and a corrupted backing store resets
+    itself instead of raising.
 
     :param conversation_id: The session whose cache entry to evict,
         e.g. ``"conv_abc123"``.
@@ -1798,17 +1926,49 @@ def _load_session_policy_specs(
     """
     if policy_store is None:
         return []
-    cached: list[PolicySpec] | None = _SESSION_POLICY_SPECS_CACHE.get(conversation_id)
+    cached = _SESSION_POLICY_SPECS_CACHE.get(conversation_id)
     if cached is not None:
-        return cached
+        return cached[0]
+    loaded_at = time.monotonic()
     stored = policy_store.list_for_session(conversation_id)
     specs: list[PolicySpec] = []
     for policy in stored:
         if not policy.enabled:
             continue
         specs.append(_stored_policy_to_spec(policy))
-    _SESSION_POLICY_SPECS_CACHE[conversation_id] = specs
+    _SESSION_POLICY_SPECS_CACHE[conversation_id] = (specs, loaded_at)
     return specs
+
+
+def policy_specs_cache_age(
+    conversation_id: str,
+    policy_store: PolicyStore | None,
+    root_conversation_id: str | None = None,
+) -> float:
+    """
+    Return how old the store reads behind a session's cached policy lists are.
+
+    A no-policy answer from :func:`any_policies_apply` is only as fresh as the
+    oldest of the default, session, and inherited root lists it read, so
+    anything that lets callers reuse that answer must subtract this age. A
+    list no longer cached counts as a full cache TTL old.
+
+    :param conversation_id: The session, e.g. ``"conv_abc123"``.
+    :param policy_store: The policy store; ``None`` means there are no stored
+        policies to go stale.
+    :param root_conversation_id: The session's tree root, e.g.
+        ``"conv_root"``; a sub-agent's answer also depends on its list.
+    :returns: Age in seconds, e.g. ``12.5``.
+    """
+    if policy_store is None:
+        return 0.0
+    now = time.monotonic()
+    session_ids = {conversation_id, root_conversation_id or conversation_id}
+    entries = (
+        _DEFAULT_POLICY_SPECS_CACHE.get(_DEFAULT_POLICY_SPECS_KEY),
+        *(_SESSION_POLICY_SPECS_CACHE.get(session_id) for session_id in session_ids),
+    )
+    return max(_POLICY_SPECS_CACHE_TTL_S if entry is None else now - entry[1] for entry in entries)
 
 
 def _stored_policy_to_spec(policy: StoredPolicy) -> PolicySpec:
@@ -1833,6 +1993,12 @@ def _stored_policy_to_spec(policy: StoredPolicy) -> PolicySpec:
         (e.g. ``type="url"``).
     """
     if policy.type == "python":
+        # Persisted rows can predate the API handler allowlist.
+        if not function_policy_handler_allowed(policy.handler, policy.factory_params):
+            raise OmnigentError(
+                f"Policy handler {policy.handler!r} is not a registered policy handler",
+                code=ErrorCode.INVALID_INPUT,
+            )
         return FunctionPolicySpec(
             name=policy.name,
             # Session policies self-select: on=None means the

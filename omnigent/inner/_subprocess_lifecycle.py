@@ -16,12 +16,20 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from . import _proc
 
 logger = logging.getLogger(__name__)
+
+
+async def subprocess_exited(proc: asyncio.subprocess.Process, *, timeout: float = 0.25) -> bool:
+    """Allow child-exit notification to catch up with EOF, with a bounded wait."""
+    if proc.returncode is None:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+    return proc.returncode is not None
 
 
 async def terminate_subprocess(
@@ -43,11 +51,11 @@ async def terminate_subprocess(
         terminate_tree(proc)
         try:
             await asyncio.wait_for(proc.wait(), timeout=terminate_timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             kill_tree(proc)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=kill_timeout)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 logger.error(
                     "%s pid=%s did not reap within %.2fs after SIGKILL",
                     label,
@@ -65,7 +73,7 @@ async def terminate_subprocess(
         kill_tree(proc)
         try:
             await asyncio.wait_for(proc.wait(), timeout=kill_timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.error(
                 "%s pid=%s remained unreaped after leader exit",
                 label,
@@ -95,8 +103,78 @@ def close_anyio_subprocess_transport(anyio_proc: Any) -> None:  # type: ignore[e
     close_subprocess_transport(inner)
 
 
+async def terminate_direct_subprocess(
+    proc: Any,  # type: ignore[explicit-any]
+    *,
+    terminate_timeout: float,
+    kill_timeout: float,
+) -> bool:
+    """Terminate only *proc* and reap it without touching its process group.
+
+    This is for disposable client processes such as ``tmux attach``. Their
+    parent tmux server and pane are owned elsewhere and must never receive a
+    group signal.
+
+    :param proc: An asyncio subprocess handle for the disposable client.
+    :param terminate_timeout: Seconds to wait after ``proc.terminate()``.
+    :param kill_timeout: Seconds to wait after ``proc.kill()``.
+    :returns: ``True`` when the direct child was reaped.
+    """
+    reaped = getattr(proc, "returncode", None) is not None
+    try:
+        if not reaped:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=terminate_timeout)
+            except Exception:  # noqa: BLE001 - force-kill is the bounded backstop
+                if getattr(proc, "returncode", None) is None:
+                    with contextlib.suppress(Exception):
+                        proc.kill()
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(proc.wait(), timeout=kill_timeout)
+            reaped = getattr(proc, "returncode", None) is not None
+        return reaped
+    finally:
+        close_subprocess_transport(proc)
+
+
+async def await_cleanup_task(task: asyncio.Task[Any]) -> None:  # type: ignore[explicit-any]
+    """Await cleanup despite repeated caller cancellation, then propagate errors."""
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    task.result()
+
+
+async def await_joined[T](awaitable: Awaitable[T]) -> T:
+    """Await *awaitable*; if the caller is cancelled first, let it finish.
+
+    A cancelled await leaves a thread, or a multi-write store operation, running, so
+    work that undoes the caller's effects must not start until it has finished.
+    """
+    task = asyncio.ensure_future(awaitable)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):
+            await await_cleanup_task(task)
+        raise
+
+
+async def to_thread_joined[T](func: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    """Run *func* in a thread through :func:`await_joined`."""
+    return await await_joined(asyncio.to_thread(func, *args, **kwargs))
+
+
 __all__ = [
+    "await_cleanup_task",
+    "await_joined",
     "close_anyio_subprocess_transport",
     "close_subprocess_transport",
+    "terminate_direct_subprocess",
     "terminate_subprocess",
+    "to_thread_joined",
 ]

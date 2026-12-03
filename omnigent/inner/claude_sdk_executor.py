@@ -33,20 +33,41 @@ import json
 import logging
 import os
 import pathlib
+import shlex
+import shutil
 import sys
 import tempfile
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+import uuid
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterator,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from types import ModuleType
 from typing import Any, NamedTuple, Protocol, TypeAlias, cast
+from urllib.parse import urlsplit
 
-from omnigent._platform import resolve_cli_binary, stable_user_id
+from omnigent._platform import IS_WINDOWS, resolve_cli_binary, stable_user_id
 from omnigent.cli_invocation import cli_invocation
-from omnigent.databricks_ai_gateway import is_databricks_ai_gateway_url
+from omnigent.databricks_ai_gateway import (
+    CLAUDE_CODE_AGENT,
+    is_databricks_ai_gateway_url,
+    is_ug_route,
+    with_gateway_attribution_lines,
+)
 from omnigent.inner import _proc
-from omnigent.inner.bundle_skills import ensure_bundle_plugin_manifest
+from omnigent.inner.bundle_skills import (
+    ensure_bundle_plugin_manifest,
+    stage_contained_bundle_skills,
+)
 from omnigent.inner.hook_scripts import subagent_router
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.llms.adapters._content import parse_data_uri as _parse_replay_data_uri
@@ -57,20 +78,38 @@ from omnigent.models.claude_model_vocabulary import (
     served_canonical_overrides,
 )
 from omnigent.models.model_metadata import concrete_reported_model
+from omnigent.models.model_override import is_databricks_model_id
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.spec.types import RetryPolicy
+from omnigent.telemetry.surface import harness_client_surface
+from omnigent.util.json_serialization import json_dumps_transport_safe
 from omnigent.util.json_types import JsonObject as _JsonObject
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, validate_effort
 
-from ._subprocess_lifecycle import close_anyio_subprocess_transport
+from ._subprocess_lifecycle import await_cleanup_task, close_anyio_subprocess_transport
+from .agent_env import clean_agent_env, declared_passthrough
 from .async_utils import run_sync_on_thread
-from .claude_gateway_shim import DATABRICKS_CLAUDE_ADAPTIVE_THINKING_PREFIXES, ClaudeGatewayShim
+from .claude_compaction import ClaudeCompactionTranscript, compaction_transport
+from .claude_gateway_shim import (
+    DATABRICKS_CLAUDE_ADAPTIVE_THINKING_PREFIXES,
+    ClaudeGatewayShim,
+    gateway_body_transform,
+)
+from .claude_model_access import ClaudeModelAccess, resolve_claude_model_access
+from .claude_sdk_key_file import PrivateStaticKeyFile
 from .datamodel import OSEnvSandboxSpec, OSEnvSpec
+from .egress.controller import EgressProxyHandle, apply_egress_env, start_egress_proxy
+from .egress.proxy import RequestBodyTransform
 from .executor import (
     Executor,
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
+    ExecutorRuntimeConnection,
+    LiveMcpHarnessNotRunning,
+    LiveMcpReconnectRefused,
+    LiveMcpServerStatus,
+    LiveMcpServerUnknown,
     Message,
     ReasoningChunk,
     TextChunk,
@@ -78,18 +117,28 @@ from .executor import (
     ToolCallRequest,
     ToolCallStatus,
     ToolSpec,
+    TurnCancelled,
     TurnComplete,
     classify_tool_result,
     describe_exception,
+    is_interruption_marker,
+    without_tool_history,
 )
 from .native_attachments import framework_notices, unresolved_attachment_marker
 from .sandbox import (
+    HarnessSandboxValidationError,
+    SandboxPolicy,
+    cleanup_private_tmpdir,
     create_exec_launcher,
+    create_private_tmpdir,
     get_backend,
+    harness_sandbox_preparation,
     resolve_sandbox,
+    validate_harness_sandbox,
     with_additional_read_roots,
     with_additional_write_files,
     with_additional_write_roots,
+    with_spawn_env_allowlist,
 )
 
 logger = logging.getLogger(__name__)
@@ -97,16 +146,75 @@ logger = logging.getLogger(__name__)
 # Default auth-token refresh cadence (ms) for the vendor-neutral gateway
 # transport when ``HARNESS_CLAUDE_SDK_GATEWAY_AUTH_REFRESH_INTERVAL_MS`` is
 # unset. Not Databricks-specific: the same fallback applies to any gateway
-# producer (Databricks AI gateway or a generic key/gateway provider).
+# producer (Databricks Unity Gateway or a generic key/gateway provider).
 _GATEWAY_AUTH_REFRESH_MS = 900_000
 _CLAUDE_CODE_ENABLE_TOOL_SEARCH_ENV = "ENABLE_TOOL_SEARCH"
+_CLAUDE_CODE_ENABLE_CLAUDEAI_MCP_ENV = "ENABLE_CLAUDEAI_MCP_SERVERS"
+# Claude Code floors a thinking budget at this size and requires max_tokens above it.
+_CLAUDE_CODE_MIN_THINKING_BUDGET_TOKENS = 1024
+
+# A fresh client's replayed history may fill this share of the context window,
+# leaving room for Claude Code's prompt, tools and reply before it can compact.
+_REPLAYED_HISTORY_WINDOW_SHARE = 0.5
+# Overcounts English and code tokens, and approximates one token per CJK character.
+_REPLAYED_HISTORY_BYTES_PER_TOKEN = 3
+# An image's token cost does not follow its encoded size; this also floors a PDF's estimate.
+_REPLAYED_ATTACHMENT_TOKEN_ESTIMATE = 2_000
 
 # Claude Code forwards the ANTHROPIC_CUSTOM_HEADERS value verbatim as
-# request headers. The Databricks AI gateway only serves Claude requests
+# request headers. The Databricks Unity Gateway only serves Claude requests
 # in coding-agent mode when this header is present, so the Databricks
 # gateway env (not the generic-provider gateway env) must carry it.
 _ANTHROPIC_CUSTOM_HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
 _DATABRICKS_CODING_AGENT_HEADER = "x-databricks-use-coding-agent-mode: true"
+
+CLAUDE_AUTH_FAILED_CODE = "claude_sdk_auth_failed"
+CLAUDE_AUTH_FAILED_TITLE = "Claude Code could not authenticate"
+# Failed ResultMessages carry no structured auth signal (unlike api_retry's
+# status), so Claude Code's (2.1.x) failure wording is the only input. A bare
+# "Run /login" is insufficient: billing/device-enrollment errors suggest it too.
+_CLAUDE_AUTH_FAILURE_MARKERS = (
+    "failed to authenticate",
+    "authentication failed",
+    "authentication_error",
+    "not authenticated",
+    "not logged in",
+    "not signed in",
+    "login expired",
+    "please login again",
+    "run /login to sign in",
+    "run /login to authenticate",
+    "run /login and sign in",
+    "oauth session expired",
+    "oauth token revoked",
+    "credential is expired or revoked",
+    "invalid api key",
+    "disabled api key authentication",
+)
+
+# Claude Code ends its failure lines with "." or a " \u00b7 Run /login" clause.
+_TRAILING_PUNCTUATION = ".!: \u00b7"
+
+
+def is_claude_auth_failure_text(text: str) -> bool:
+    """Whether *text* is Claude Code reporting that it could not authenticate."""
+    normalized = " ".join(text.replace("`", "").lower().split())
+    return any(marker in normalized for marker in _CLAUDE_AUTH_FAILURE_MARKERS)
+
+
+def _claude_auth_remediation(*, databricks_profile: bool, gateway: bool) -> str:
+    """The next step for a Claude Code authentication failure in this transport mode."""
+    if databricks_profile:
+        return "Check your selected ~/.databrickscfg profile."
+    if gateway:
+        return (
+            "Check your provider's base URL and auth command (ANTHROPIC_BASE_URL / gateway auth)."
+        )
+    return (
+        "Sign in to Claude Code on the host that runs this agent (`claude auth login`), "
+        f"or run `{cli_invocation()} setup` there to give the agent a Claude API key or gateway."
+    )
+
 
 # ---------------------------------------------------------------------------
 # TypeAliases for Omnigent JSON-shaped boundary values. The SDK exchanges
@@ -133,6 +241,12 @@ ToolExecutor: TypeAlias = Callable[[str, ToolArgs], Awaitable[ToolResult]]
 ElicitationHandler: TypeAlias = Callable[
     [str, ToolArgs],
     Awaitable[bool],
+]
+
+# Adapter bridge: shows AskUserQuestion as a form; returns input+``answers`` or a deny reason.
+AskQuestionHandler: TypeAlias = Callable[
+    [ToolArgs],
+    Awaitable[dict[str, Any] | str],
 ]
 
 # Opaque SDK artifacts whose concrete shape we don't touch directly:
@@ -255,6 +369,8 @@ class _ClaudeClient(Protocol):
     ) -> None: ...
     async def set_model(self, model: str | None) -> None: ...
     async def interrupt(self) -> None: ...
+    async def get_mcp_status(self) -> Mapping[str, object]: ...
+    async def reconnect_mcp_server(self, server_name: str) -> None: ...
 
     # receive_response yields heterogeneous SDK message objects — kept
     # as ``Any`` so the caller can ``isinstance``-narrow onto the SDK's
@@ -355,6 +471,10 @@ class _ClaudeSDK(Protocol):
 
 _CONNECT_TIMEOUT_SECONDS = 60.0
 _QUERY_START_TIMEOUT_SECONDS = 30.0
+_MCP_STATUS_TIMEOUT_SECONDS = 10.0
+_MCP_RECONNECT_TIMEOUT_SECONDS = 30.0
+# Leaves room under the harness adapter's 2s interrupt settle budget for the turn to end.
+_INTERRUPT_TIMEOUT_SECONDS = 1.5
 # When the response stream is quiet for this long we emit a warning,
 # but keep waiting — a long-running native tool can legitimately block
 # the stream far longer than any fixed deadline.
@@ -367,7 +487,9 @@ def _get_inline_data_uri_info(value: Any) -> tuple[str, int] | None:  # type: ig
     """If ``value`` contains an inline ``data:*;base64,...`` URI, return its
     ``(media_type, base64_char_count)``; otherwise ``None``.
 
-    A resolved attachment block looks like::
+    A resolved attachment block looks like:
+
+    .. code-block:: text
 
         {"type": "input_image",
          "filename": "screenshot.png",
@@ -557,6 +679,87 @@ def _render_prior_content_blocks(content: object) -> list[_JsonObject]:
     return rendered
 
 
+def _has_replayable_history(messages: list[Message]) -> bool:
+    """Whether a fresh client must replay turns before the latest user message."""
+    return sum(msg.get("role") == "user" for msg in messages) > 1
+
+
+def _resolve_replay_context_window(
+    declared_window: int | None, model: str | None, model_override: str | None
+) -> int:
+    """
+    Resolve the context window a fresh client's history replay is sized for.
+
+    :param declared_window: The spec's ``executor.context_window``, or ``None``.
+    :param model: The spec model, e.g. ``"claude-sonnet-4-5"``, or ``None``.
+    :param model_override: The session's model override, which takes
+        precedence over the declared window.
+    :returns: The window in tokens, or the shared fallback when unknown
+        or not positive.
+    """
+    from omnigent.llms.context_window import (
+        DEFAULT_CONTEXT_WINDOW,
+        resolve_effective_context_window,
+    )
+
+    try:
+        window = resolve_effective_context_window(
+            declared_window, model, model_override=model_override
+        )
+    except ValueError:
+        # A malformed AP_CONTEXT_WINDOW_OVERRIDE must not fail every restarted turn.
+        logger.warning("ClaudeSDKExecutor: unreadable context window override", exc_info=True)
+        return DEFAULT_CONTEXT_WINDOW
+    return window if window and window > 0 else DEFAULT_CONTEXT_WINDOW
+
+
+def _render_prior_message(message: Message) -> list[_JsonObject]:
+    """
+    Render one prior message as role-labelled blocks for the history replay.
+
+    :param message: A prior inner :class:`Message`.
+    :returns: Anthropic content blocks opening with the message's role.
+    """
+    role = str(message.get("role", "user")).replace("_", " ")
+    raw_content = message.get("content")
+    rendered = [] if raw_content is None else _render_prior_content_blocks(raw_content)
+    if not rendered:
+        rendered = [_text_block("")]
+    # Label the message inline when it opens with text; an attachment
+    # that leads the message gets the label on its own line instead.
+    if rendered[0].get("type") == "text":
+        rendered[0] = _text_block(f"{role}: {rendered[0]['text']}")
+    else:
+        rendered.insert(0, _text_block(f"{role}:"))
+    return rendered
+
+
+def _estimated_replay_tokens(blocks: list[_JsonObject]) -> int:
+    """
+    Estimate the prompt tokens one rendered prior message adds to a replay.
+
+    :param blocks: The message's blocks from :func:`_render_prior_message`.
+    :returns: A deliberately high estimate, so the replay stays under budget.
+    """
+    tokens = 0
+    for block in blocks:
+        source = block.get("source")
+        if block.get("type") == "text":
+            text = block.get("text")
+        elif isinstance(source, dict) and source.get("type") == "text":
+            text = source.get("data")
+        elif block.get("type") == "document" and isinstance(source, dict):
+            # A PDF is billed per page, so its encoded size stands in for its page count.
+            payload_tokens = len(str(source.get("data", ""))) // _REPLAYED_HISTORY_BYTES_PER_TOKEN
+            tokens += max(_REPLAYED_ATTACHMENT_TOKEN_ESTIMATE, payload_tokens)
+            continue
+        else:
+            tokens += _REPLAYED_ATTACHMENT_TOKEN_ESTIMATE
+            continue
+        tokens += len(str(text).encode("utf-8")) // _REPLAYED_HISTORY_BYTES_PER_TOKEN
+    return tokens
+
+
 def _parse_data_uri(uri: str) -> tuple[str, str]:
     """
     Parse a ``data:`` URI into ``(media_type, base64_data)``.
@@ -705,19 +908,59 @@ _NO_SANDBOX_ENV = "OMNIGENT_CLAUDE_SDK_NO_SANDBOX"
 _CLAUDE_PATH_ENV = "OMNIGENT_CLAUDE_PATH"
 
 
+def _call_context_tokens(call_usage: dict[str, Any]) -> int:  # type: ignore[explicit-any]
+    """Window fill after one model call: its prompt plus its reply.
+
+    :param call_usage: One API call's ``usage`` dict, e.g.
+        ``{"input_tokens": 500, "cache_read_input_tokens": 10300, "output_tokens": 40}``.
+    :returns: ``input + cache_creation + cache_read + output`` for that call.
+    """
+    return sum(
+        call_usage.get(key) or 0
+        for key in (
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+            "output_tokens",
+        )
+    )
+
+
+def _main_session_call_usage(
+    usage: object,
+    parent_tool_use_id: object,
+) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+    """Return one main-session model call's usage, or ``None`` to ignore it.
+
+    Subagent (Task tool) traffic carries a ``parent_tool_use_id`` and never
+    measures the parent's window; an empty or all-zero usage (a synthetic
+    message) measures nothing.
+
+    :param usage: The call's ``usage`` payload as the SDK delivered it.
+    :param parent_tool_use_id: The message's ``parent_tool_use_id``; ``None``
+        for the main session.
+    :returns: A copy of ``usage``, or ``None``.
+    """
+    if parent_tool_use_id is not None or not isinstance(usage, dict):
+        return None
+    if not _call_context_tokens(usage):
+        return None
+    return dict(usage)
+
+
 def _usage_from_observed_call(
     last_call_usage: dict[str, Any] | None,  # type: ignore[explicit-any]
     model: str | None,
 ) -> dict[str, Any] | None:  # type: ignore[explicit-any]
-    """Synthesize turn usage from the last observed ``message_start`` call.
+    """Synthesize turn usage from the last observed main-session call.
 
     Used when a turn ends without ``ResultMessage`` usage (early stream
-    close, terminal error, executor exception): the per-call prompt size
-    from the most recent ``message_start`` is the best available window
-    fill, so the context-occupancy meter can still advance.
+    close, terminal error, executor exception): the most recent call's
+    usage is the best available window fill, so the context-occupancy
+    meter can still advance.
 
-    :param last_call_usage: The last ``message_start`` event's
-        ``message.usage`` dict, or ``None`` when no API call started.
+    :param last_call_usage: The last main-session call's usage dict, or
+        ``None`` when no API call started.
     :param model: Harness-reported model for cost pricing, e.g.
         ``"claude-sonnet-4-20250514"``.
     :returns: A usage dict shaped like ``TurnComplete.usage``
@@ -727,8 +970,6 @@ def _usage_from_observed_call(
     if last_call_usage is None:
         return None
     ctx_in = last_call_usage.get("input_tokens") or 0
-    ctx_cc = last_call_usage.get("cache_creation_input_tokens") or 0
-    ctx_cr = last_call_usage.get("cache_read_input_tokens") or 0
     # ``total_tokens`` is billing-shaped (non-cache input only, no output on
     # an incomplete turn); ``context_tokens`` is window fill, so it includes
     # the cache buckets. The two intentionally differ.
@@ -736,7 +977,7 @@ def _usage_from_observed_call(
         "input_tokens": ctx_in,
         "output_tokens": 0,
         "total_tokens": ctx_in,
-        "context_tokens": ctx_in + ctx_cc + ctx_cr,
+        "context_tokens": _call_context_tokens(last_call_usage),
         "model": model,
     }
 
@@ -748,7 +989,7 @@ def _sandbox_disabled_by_env() -> bool:
     """
     if os.environ.get(_NO_SANDBOX_ENV):
         logger.warning(
-            "Sandbox bypass active (%s is set); skipping create_exec_launcher.",
+            "Sandbox diagnostic bypass requested (%s is set).",
             _NO_SANDBOX_ENV,
         )
         return True
@@ -828,15 +1069,247 @@ def _best_effort_close(resource: _Stream | _Process) -> None:
 _CLAUDE_API_KEY_HELPER_ENV_KEY = "OMNIGENT_CLAUDE_API_KEY_HELPER"
 
 
+class _ManagedMcpRelay:
+    """Omnigent's tools served to one CLI through the ``omnigent`` entry in ``managed-mcp.json``.
+
+    Claude Code refuses the in-process SDK server while that file exists, so the CLI
+    launches the shared ``serve-mcp`` relay itself and finds its bridge through ``env``.
+    Its control socket gets a private directory, which a sandbox can grant on its own.
+    """
+
+    def __init__(
+        self, tools: list[ToolSpec], tool_executor: ToolExecutor, loop: asyncio.AbstractEventLoop
+    ) -> None:
+        from omnigent.harnesses.claude_native.bridge import (
+            managed_mcp_relay_env,
+            prepare_acp_mcp_bridge_dir,
+            prepare_relay_socket_dir,
+            start_tool_relay,
+        )
+
+        self._bridge_dir = prepare_acp_mcp_bridge_dir()
+        # Windows control servers listen on loopback TCP instead of a socket file.
+        self._socket_dir: pathlib.Path | None = None
+        try:
+            if os.name != "nt":
+                self._socket_dir = prepare_relay_socket_dir()
+            self._relay = start_tool_relay(
+                bridge_dir=self._bridge_dir,
+                tools=list(tools),
+                tool_executor=tool_executor,
+                loop=loop,
+            )
+        except BaseException:
+            self._remove_dirs()
+            raise
+        self.env = managed_mcp_relay_env(self._bridge_dir, socket_dir=self._socket_dir)
+
+    @property
+    def bridge_dir(self) -> pathlib.Path:
+        """The private directory this relay's ``serve-mcp`` reads and writes."""
+        return self._bridge_dir
+
+    @property
+    def socket_dir(self) -> pathlib.Path | None:
+        """The private directory for ``serve-mcp``'s control socket, if it uses one."""
+        return self._socket_dir
+
+    def close(self) -> None:
+        """Stop the relay and remove its directories."""
+        try:
+            self._relay.close()
+        finally:
+            self._remove_dirs()
+
+    def _remove_dirs(self) -> None:
+        shutil.rmtree(self._bridge_dir, ignore_errors=True)
+        if self._socket_dir is not None:
+            shutil.rmtree(self._socket_dir, ignore_errors=True)
+
+
 @dataclass
 class _ClaudeClientState:
     client: _ClaudeClient
     model: str | None
+    runtime_connection: ExecutorRuntimeConnection | None = field(default=None, kw_only=True)
+    static_key_file: PrivateStaticKeyFile | None = None
+    settings_file: pathlib.Path | None = None
     loop: asyncio.AbstractEventLoop | None = None
     task: asyncio.Task[None] | None = None
+    effort: str | None = None
+    transcript: ClaudeCompactionTranscript = field(default_factory=ClaudeCompactionTranscript)
+    # Host-reported account state of each Claude MCP server when last checked.
+    mcp_auth: dict[str, str] = field(default_factory=dict)
+    # A status or reconnect request from the /mcp panel timed out, so the CLI may
+    # still be busy with it and would hold the next prompt.
+    mcp_control_timed_out: bool = False
+    # The CLI answers MCP control requests one at a time; the panel and turn-start
+    # reconnects take turns rather than queue behind each other's budgets.
+    mcp_control_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Serves Omnigent's tools to this client's CLI under an enterprise MCP config.
+    mcp_relay: _ManagedMcpRelay | None = None
+    # This client's own sandbox launcher, which exposes the managed config and its relay.
+    cli_launcher: str | None = None
+    # Set once the current query has been interrupted; cleared when the next query starts.
+    interrupted: bool = False
+    # Whether the next query must carry the runner's interruption marker.
+    interruption_marker_pending: bool = False
+    # Last measured window fill, reported again for a turn whose provider gives
+    # only a multi-call total, which is not a context measurement.
+    last_context_tokens: int | None = None
 
 
-@dataclass(frozen=True)
+def _recording_consents(
+    gate: Callable[[str, ToolArgs, object], Awaitable[object]], consents: _RelayConsents
+) -> Callable[[str, ToolArgs, object], Awaitable[object]]:
+    """Wrap the CLI's permission gate so the relay honours what it approved."""
+    from claude_agent_sdk import PermissionResultAllow
+
+    async def can_use_tool(tool_name: str, tool_input: ToolArgs, perm_ctx: object) -> object:
+        verdict = await gate(tool_name, tool_input, perm_ctx)
+        if tool_name.startswith(_OMNIGENT_MCP_PREFIX) and isinstance(
+            verdict, PermissionResultAllow
+        ):
+            consents.record(tool_name.removeprefix(_OMNIGENT_MCP_PREFIX), tool_input)
+        return verdict
+
+    return can_use_tool
+
+
+async def _close_managed_mcp_relay(state: _ClaudeClientState) -> None:
+    """Release a gone CLI's auxiliary resources; relay shutdown blocks briefly."""
+    relay, launcher = state.mcp_relay, state.cli_launcher
+    key_file, state.static_key_file = state.static_key_file, None
+    settings_file, state.settings_file = state.settings_file, None
+    state.mcp_relay = state.cli_launcher = None
+    try:
+        if key_file is not None:
+            key_file.close()
+    finally:
+        await asyncio.to_thread(_release_client_cli, relay, launcher, settings_file)
+
+
+def _release_client_cli(
+    relay: _ManagedMcpRelay | None,
+    launcher: str | None,
+    settings_file: pathlib.Path | None = None,
+) -> None:
+    try:
+        if relay is not None:
+            relay.close()
+    finally:
+        try:
+            if launcher is not None:
+                with suppress(OSError):
+                    os.unlink(launcher)
+        finally:
+            if settings_file is not None:
+                with suppress(OSError):
+                    settings_file.unlink(missing_ok=True)
+
+
+def _claude_mcp_auth_statuses() -> dict[str, str]:
+    """The host sign-in manager's account state for each Claude MCP server, by name."""
+    try:
+        from omnigent.host.mcp_inventory import read_auth_status_overlay
+
+        overlay = read_auth_status_overlay(pathlib.Path.home())
+    except Exception:
+        logger.warning("Reading MCP auth status failed", exc_info=True)
+        return {}
+    return {
+        name: fields["auth_status"]
+        for (harness, name), fields in overlay.items()
+        if harness == "claude"
+    }
+
+
+def _inventory_mcp_server_name(live_name: str) -> str:
+    """The host inventory's name for a server; the CLI adds ``plugin:<plugin>:`` to plugin ones."""
+    prefix, plugin_sep, rest = live_name.partition(":")
+    if prefix == "plugin" and plugin_sep:
+        _plugin, server_sep, server = rest.partition(":")
+        if server_sep and server:
+            return server
+    return live_name
+
+
+# Omnigent's own tool server, which the /mcp panel does not list.
+_OMNIGENT_MCP_SERVER_NAME = "omnigent"
+
+_MCP_BUSY_COMPACT_MESSAGE = (
+    "Claude Code is still busy with an MCP request that timed out, so it can't compact now. "
+    "Send a message to restart it, then run /compact again."
+)
+
+
+def _live_mcp_statuses(response: Mapping[str, object]) -> list[LiveMcpServerStatus]:
+    """The CLI's MCP connections from a ``get_mcp_status`` response, without Omnigent's own."""
+    statuses: list[LiveMcpServerStatus] = []
+    servers = response.get("mcpServers")
+    for server in servers if isinstance(servers, list) else []:
+        if not isinstance(server, Mapping):
+            continue
+        name, status = server.get("name"), server.get("status")
+        if not isinstance(name, str) or not isinstance(status, str):
+            continue
+        if name == _OMNIGENT_MCP_SERVER_NAME:
+            continue
+        error, scope = server.get("error"), server.get("scope")
+        statuses.append(
+            LiveMcpServerStatus(
+                name=name,
+                status=status,
+                error=error if isinstance(error, str) and error else None,
+                scope=scope if isinstance(scope, str) and scope else None,
+            )
+        )
+    return statuses
+
+
+async def _reconnect_failed_mcp_servers(client: _ClaudeClient, names: set[str]) -> set[str]:
+    """Reconnect the named servers the CLI reports failed; return those to check again.
+
+    :raises TimeoutError: The CLI did not answer in time and is still busy with the request.
+    """
+    try:
+        response = await asyncio.wait_for(
+            client.get_mcp_status(), timeout=_MCP_STATUS_TIMEOUT_SECONDS
+        )
+    except TimeoutError:
+        raise
+    except Exception:
+        logger.warning("Reading MCP status before reconnect failed", exc_info=True)
+        return names
+    retry: set[str] = set()
+    # (live CLI name, host inventory name) of each server to reconnect.
+    failed: list[tuple[str, str]] = []
+    servers = response.get("mcpServers")
+    for server in servers if isinstance(servers, list) else []:
+        live_name = server.get("name") if isinstance(server, Mapping) else None
+        if not isinstance(live_name, str):
+            continue
+        name = _inventory_mcp_server_name(live_name)
+        if name not in names:
+            continue
+        status = server.get("status")
+        if status == "pending":
+            retry.add(name)
+        elif status in ("failed", "needs-auth"):
+            failed.append((live_name, name))
+
+    # The CLI handles control requests one at a time, so the reconnects share one budget.
+    async with asyncio.timeout(_MCP_RECONNECT_TIMEOUT_SECONDS):
+        for live_name, name in failed:
+            try:
+                await client.reconnect_mcp_server(live_name)
+            except Exception:
+                logger.warning("Reconnecting MCP server %r failed", live_name, exc_info=True)
+                retry.add(name)
+    return retry
+
+
+@dataclass
 class PreparedClaudeCli:
     """Result of wrapping the Claude CLI in an Omnigent sandbox.
 
@@ -844,15 +1317,61 @@ class PreparedClaudeCli:
         original system CLI or a generated wrapper script that applies the
         sandbox before exec-ing the real binary.  ``None`` when no CLI is
         available (no system ``claude`` on PATH).
-    :param enable_native_tools: ``True`` when the sandbox is active and it is
-        safe for the SDK to enable the built-in native OS tools (Bash, Read,
-        Edit, …).  ``False`` when the sandbox cannot be applied (e.g. network
-        denied, unsupported platform) — the caller should then leave native
-        tools disabled.
+    :param enable_native_tools: Whether the OS environment permits native tools.
+        A requested sandbox must be applied successfully before returning.
     """
 
     cli_path: str | None
     enable_native_tools: bool
+    # Policy the wrapper applies; a CLI needing extra grants gets its own launcher from it.
+    sandbox: SandboxPolicy | None = None
+    cwd: str | None = None
+    sandboxed: bool = False
+    _owned_launcher: pathlib.Path | None = None
+    _egress_handle: EgressProxyHandle | None = None
+    _runtime_tmpdir: pathlib.Path | None = None
+    model_access: ClaudeModelAccess | None = None
+    plugin_dir: pathlib.Path | None = None
+
+    def settings_for_cli(self, settings: str | None) -> str | None:
+        """Deliver proxy access through a private file read after CLI startup."""
+        handle = self._egress_handle
+        if handle is None or handle.auth_token is None:
+            return settings
+        if self._runtime_tmpdir is None:
+            raise OSError("Authenticated Claude relay requires private runtime settings")
+        payload = json.loads(settings) if settings is not None else {}
+        proxy_env: dict[str, str] = {}
+        apply_egress_env(
+            proxy_env,
+            relay_port=handle.relay_port,
+            ca_bundle_path=handle.ca_bundle_path,
+            auth_token=handle.auth_token,
+        )
+        payload["env"] = {**payload.get("env", {}), **proxy_env}
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            prefix="cli-settings-",
+            suffix=".json",
+            dir=self._runtime_tmpdir,
+            delete=False,
+        ) as output:
+            json.dump(payload, output)
+        return output.name
+
+    def close(self) -> None:
+        """Release the launcher and its parent-owned network proxy."""
+        launcher, self._owned_launcher = self._owned_launcher, None
+        if launcher is not None:
+            with suppress(OSError):
+                launcher.unlink(missing_ok=True)
+        handle, self._egress_handle = self._egress_handle, None
+        tmpdir, self._runtime_tmpdir = self._runtime_tmpdir, None
+        try:
+            if handle is not None:
+                handle.stop()
+        finally:
+            cleanup_private_tmpdir(tmpdir)
 
 
 def _ensure_sdk() -> ModuleType:
@@ -866,6 +1385,85 @@ def _ensure_sdk() -> ModuleType:
             "ClaudeSDKExecutor requires the 'claude-agent-sdk' package. "
             "Install it with: pip install claude-agent-sdk"
         ) from exc
+
+
+# Tools of the in-process ``omnigent`` MCP server; only these come back through
+# ``_stable_tool_executor``. Every other tool (Claude Code's ``Skill`` and
+# ``ToolSearch``, or a user-configured MCP server) runs inside the CLI.
+_OMNIGENT_MCP_PREFIX = "mcp__omnigent__"
+# Permission modes in which Omnigent's tools are pre-approved (``allowed_tools``), so the
+# CLI asks no consent for them.
+_OMNIGENT_TOOLS_PREAPPROVED_MODES = ("auto", "bypassPermissions")
+
+
+class _RelayConsents:
+    """Omnigent tool calls the CLI's permission gate approved, each honoured once.
+
+    The managed relay accepts any caller holding its token, which anything in the
+    CLI's sandbox can read, so it asks consent for a call the gate did not approve.
+    A call the gate approved is not asked about again. An approval unused for
+    :attr:`TTL_S` lapses.
+    """
+
+    TTL_S = 300.0
+
+    def __init__(self) -> None:
+        self._approved: list[tuple[str, str, float]] = []
+
+    @staticmethod
+    def _key(arguments: Mapping[str, object]) -> str:
+        return json.dumps(arguments, sort_keys=True, default=str)
+
+    def record(self, tool_name: str, arguments: Mapping[str, object]) -> None:
+        """Remember that the gate approved ``tool_name`` with ``arguments``."""
+        self._approved.append((tool_name, self._key(arguments), time.monotonic()))
+
+    def discard(self, tool_name: str) -> None:
+        """Forget this key's approvals and prune expired entries."""
+        now = time.monotonic()
+        self._approved = [
+            item for item in self._approved if item[0] != tool_name and now - item[2] < self.TTL_S
+        ]
+
+    def consume(self, tool_name: str, arguments: Mapping[str, object]) -> bool:
+        """Use up one approval for this exact call; ``False`` when there is none."""
+        now = time.monotonic()
+        self._approved = [item for item in self._approved if now - item[2] < self.TTL_S]
+        key = self._key(arguments)
+        for index, (name, approved_key, _at) in enumerate(self._approved):
+            if name == tool_name and approved_key == key:
+                del self._approved[index]
+                return True
+        return False
+
+
+def _tool_call_metadata(tool_block: _ToolUseBlockObj) -> dict[str, object]:
+    """Metadata for a ``ToolCallRequest``: its ``call_id``, and whether the CLI runs it.
+
+    A call the CLI runs itself is marked ``internally_executed`` so the
+    executor adapter keeps its id out of the dispatch-correlation queue.
+    Otherwise the id is never consumed, and every later Omnigent tool
+    dispatch in the turn pairs with the previous call's id, which records
+    each call twice under mismatched ids.
+    """
+    return {
+        "call_id": tool_block.id,
+        "internally_executed": not tool_block.name.startswith(_OMNIGENT_MCP_PREFIX),
+    }
+
+
+def _mark_mcp_error(response: McpResponse) -> McpResponse:
+    """Flag an SDK MCP handler response as a tool error, in both spellings.
+
+    ``claude_agent_sdk.create_sdk_mcp_server`` builds the wire result from the
+    handler's snake_case ``is_error`` only (``CallToolResult(isError=
+    result.get("is_error", False))``), so a response carrying just ``isError``
+    reaches the model as a success. ``isError`` is kept for native MCP
+    clients and existing readers of these dicts.
+    """
+    response["is_error"] = True
+    response["isError"] = True
+    return response
 
 
 def _build_mcp_tools(
@@ -895,16 +1493,18 @@ def _build_mcp_tools(
         def _make_handler(tool_name: str) -> Callable[[ToolArgs], Awaitable[McpResponse]]:
             async def handler(args: ToolArgs) -> McpResponse:
                 if tool_executor is None:
-                    return {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": json.dumps(
-                                    {"error": f"No tool executor for '{tool_name}'"}
-                                ),
-                            }
-                        ],
-                    }
+                    return _mark_mcp_error(
+                        {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": json_dumps_transport_safe(
+                                        {"error": f"No tool executor for '{tool_name}'"}
+                                    ),
+                                }
+                            ],
+                        }
+                    )
                 try:
                     # ``tool_executor`` is declared as ``Awaitable[ToolResult]``
                     # so we always await. The isinstance guard below preserves
@@ -919,18 +1519,24 @@ def _build_mcp_tools(
                         response["is_error"] = image_result.is_error
                         return response
                     response = {
-                        "content": [{"type": "text", "text": json.dumps(result)}],
+                        "content": [{"type": "text", "text": json_dumps_transport_safe(result)}],
                     }
                     if result.get("blocked") is True or (
                         "error" in result and result.get("error")
                     ):
-                        response["isError"] = True
+                        return _mark_mcp_error(response)
                     return response
                 except Exception as exc:  # noqa: BLE001 — tool handler converts any error to MCP error response
-                    return {
-                        "content": [{"type": "text", "text": json.dumps({"error": str(exc)})}],
-                        "isError": True,
-                    }
+                    return _mark_mcp_error(
+                        {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": json_dumps_transport_safe({"error": str(exc)}),
+                                }
+                            ],
+                        }
+                    )
 
             return handler
 
@@ -942,6 +1548,8 @@ def _build_mcp_tools(
 def _augment_system_prompt_for_omnigent_mcp_tools(
     system_prompt: str,
     tool_schemas: list[ToolSpec],
+    *,
+    managed_entry: bool = False,
 ) -> str:
     """
     Add Claude SDK-specific MCP tool-name guidance to the system prompt.
@@ -951,6 +1559,10 @@ def _augment_system_prompt_for_omnigent_mcp_tools(
     as ``mcp__omnigent__<bare_name>``. Bundled agent prompts and skills use
     bare names because other executors call those directly, so the SDK needs
     a bridge note to stop the model from trying a non-existent bare tool first.
+
+    With ``managed_entry`` the tools come from the ``omnigent`` entry in
+    ``managed-mcp.json``, which managed policy Omnigent can't read may still drop,
+    so the note says what a missing tool means.
     """
     tool_names = [
         name for schema in tool_schemas if isinstance((name := schema.get("name")), str) and name
@@ -978,6 +1590,12 @@ def _augment_system_prompt_for_omnigent_mcp_tools(
             "When instructions mention a bare Omnigent tool name, invoke "
             "`mcp__omnigent__<tool_name>` rather than the bare name."
         )
+    if managed_entry:
+        note += (
+            " They come from your organization's managed `omnigent` MCP server; "
+            "if no `mcp__omnigent__` tool is available, that server did not load in "
+            "this session, so say so instead of retrying."
+        )
 
     if not system_prompt:
         return note
@@ -995,6 +1613,16 @@ def _find_system_claude() -> str | None:
     path, or ``None`` if not found.
     """
     return resolve_cli_binary("claude", env_var=_CLAUDE_PATH_ENV)
+
+
+def _find_bundled_claude() -> str | None:
+    """Resolve the SDK's bundled executable before applying containment."""
+    sdk = _ensure_sdk()
+    if sdk.__file__ is None:
+        return None
+    name = "claude.exe" if os.name == "nt" else "claude"
+    path = pathlib.Path(sdk.__file__).parent / "_bundled" / name
+    return str(path) if path.is_file() else None
 
 
 # DATABRICKS-PATCH(claude-sdk-live-model-discovery)
@@ -1029,7 +1657,7 @@ def _resolve_databricks_claude_model(profile: str | None) -> str:
                     " > ".join(("opus", "sonnet", "haiku", "fable")),
                 )
                 return servable
-    except Exception:  # noqa: BLE001 — the bundled catalog is the last resort
+    except Exception:  # the bundled catalog is the last resort
         logger.warning(
             "claude-sdk: live Databricks model discovery failed for profile %r; "
             "falling back to the bundled catalog",
@@ -1061,7 +1689,9 @@ class _GatewayModelVocabulary(NamedTuple):
 _EMPTY_GATEWAY_VOCABULARY = _GatewayModelVocabulary(alias_pins={}, model_overrides={})
 
 
-def _gateway_model_vocabulary(base_url: str, auth_command: str | None) -> _GatewayModelVocabulary:
+def _gateway_model_vocabulary(
+    base_url: str, auth_command: str | None, api_key: str | None = None
+) -> _GatewayModelVocabulary:
     """Read Claude Code's model vocabulary off a gateway's model listing.
 
     Claude Code resolves a family alias — ``opus`` / ``sonnet`` / ``haiku`` /
@@ -1086,6 +1716,8 @@ def _gateway_model_vocabulary(base_url: str, auth_command: str | None) -> _Gatew
     :param base_url: The gateway's ``ANTHROPIC_BASE_URL``.
     :param auth_command: The gateway ``apiKeyHelper`` command; minted into the
         bearer the listing is fetched with.
+    :param api_key: Optional literal key from the Windows static-key helper.
+        When provided, gateway discovery uses it instead of the helper command.
     :returns: The pins and rewrites the listing supports. Empty — leaving
         today's behavior — when the gateway lists no Claude models or the
         listing cannot be fetched.
@@ -1096,12 +1728,13 @@ def _gateway_model_vocabulary(base_url: str, auth_command: str | None) -> _Gatew
         kind=GATEWAY_KIND,
         family=ANTHROPIC_FAMILY,
         base_url=base_url,
-        auth_command=auth_command,
+        api_key=api_key or None,
+        auth_command=None if api_key else auth_command,
         detail="claude-sdk gateway transport",
     )
     try:
         listing = model_catalog.listing_for_provider(provider)
-    except Exception:  # noqa: BLE001 — best-effort; unpinned aliases are the safe default
+    except Exception:  # best-effort; unpinned aliases are the safe default
         logger.warning(
             "claude-sdk: could not list the gateway's models; leaving "
             "ANTHROPIC_DEFAULT_*_MODEL and modelOverrides unset",
@@ -1118,13 +1751,30 @@ def _gateway_model_vocabulary(base_url: str, auth_command: str | None) -> _Gatew
     )
 
 
+def _init_mcp_server_names(data: Mapping[str, object]) -> tuple[str, ...]:
+    """Extract valid server names from an SDK init event."""
+    servers = data.get("mcp_servers", [])
+    if not isinstance(servers, list):
+        return ()
+    return tuple(
+        row["name"]
+        for row in servers
+        if isinstance(row, dict) and isinstance(row.get("name"), str)
+    )
+
+
 def _claude_settings_payload(
-    api_key_helper: str | None, model_overrides: dict[str, str]
+    api_key_helper: str | None,
+    model_overrides: dict[str, str],
+    *,
+    disable_claude_ai_connectors: bool = False,
 ) -> str | None:
     """Serialize the invocation-local settings Claude Code launches with.
 
     :param api_key_helper: The gateway ``apiKeyHelper`` command, or ``None``.
     :param model_overrides: Canonical-to-served model id rewrites.
+    :param disable_claude_ai_connectors: Stop the CLI from auto-fetching the
+        logged-in account's claude.ai MCP connectors.
     :returns: Compact JSON for ``ClaudeAgentOptions.settings``, or ``None``
         when there is nothing to configure.
     """
@@ -1133,7 +1783,129 @@ def _claude_settings_payload(
         settings["apiKeyHelper"] = api_key_helper
     if model_overrides:
         settings["modelOverrides"] = model_overrides
+    if disable_claude_ai_connectors:
+        settings["disableClaudeAiConnectors"] = True
     return json.dumps(settings, separators=(",", ":")) if settings else None
+
+
+# The helper carries only a path; the client owns the private credential file.
+_STATIC_API_KEY_HELPER_CODE = (
+    "import base64,pathlib,sys;sys.stdout.buffer.write("
+    "pathlib.Path(base64.b64decode(sys.argv[1]).decode()).read_bytes())"
+)
+
+# Characters that would be reinterpreted by cmd.exe (``%`` / ``!`` expansion)
+# or by POSIX sh (``$`` / backtick / backslash-escape) inside double quotes.
+_UNSAFE_HELPER_PATH_CHARS = frozenset('"%!$`\n\r')
+
+
+def _static_printf_secret(command: str | None) -> str | None:
+    """Return the literal key iff *command* is Omnigent's static-key helper form.
+
+    Only an exact ``printf %s <shlex.quote(key)>`` round-trip is recognized,
+    so a user-supplied command that merely *looks* similar (e.g.
+    ``printf %s "$TOKEN"``, which a shell would expand, or anything with
+    trailing shell syntax) is never treated as a static key.
+
+    :param command: An apiKeyHelper command, e.g. ``"printf %s sk-dummy"``.
+    :returns: The literal key, or ``None`` when *command* is not that form.
+    """
+    if not command or not command.startswith("printf %s "):
+        return None
+    try:
+        parts = shlex.split(command, posix=True)
+    except ValueError:
+        return None
+    if len(parts) != 3 or parts[0] != "printf" or parts[1] != "%s" or not parts[2]:
+        return None
+    secret = parts[2]
+    if command != f"printf %s {shlex.quote(secret)}":
+        return None
+    return secret
+
+
+def _windows_static_key_helper_command(
+    python_executable: str | None, key_path: pathlib.Path
+) -> str | None:
+    """Build a Windows helper whose only operand encodes the private file path.
+
+    :param python_executable: Interpreter path; shell-expanding paths are rejected.
+    :param key_path: Client-owned credential file, never the credential itself.
+    :returns: A command carrying only code and a path, or None for an unsafe interpreter.
+    """
+    if not python_executable:
+        return None
+    if any(ch in _UNSAFE_HELPER_PATH_CHARS for ch in python_executable):
+        return None
+    if "\\\\" in python_executable:
+        return None
+    encoded_path = base64.b64encode(str(key_path).encode("utf-8")).decode("ascii")
+    return f'"{python_executable}" -I -S -c "{_STATIC_API_KEY_HELPER_CODE}" {encoded_path}'
+
+
+def _platform_safe_api_key_helper(
+    command: str | None,
+    *,
+    is_windows: bool | None = None,
+    python_executable: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Defer supported Windows static helpers until their client owns a key file.
+
+    :param command: Generated static helper or a dynamic command.
+    :param is_windows: Platform override for tests.
+    :param python_executable: Interpreter override for tests.
+    :returns: Unchanged command, or (None, static key) for deferred setup.
+    """
+    windows = IS_WINDOWS if is_windows is None else is_windows
+    if not windows or not command:
+        return command, None
+    secret = _static_printf_secret(command)
+    if secret is None:
+        return command, None
+    interpreter = sys.executable if python_executable is None else python_executable
+    if _windows_static_key_helper_command(interpreter, pathlib.Path("key")) is None:
+        raise RuntimeError(
+            "Claude SDK static API-key helper needs a safe Python interpreter path on Windows"
+        )
+    return None, secret
+
+
+def _claude_user_settings_env(cwd: str | None = None) -> dict[str, str]:
+    """Read the ``env`` block of Claude Code's user ``settings.json``.
+
+    The file is located by
+    :func:`omnigent.onboarding.ambient.read_claude_user_settings_with_sources`.
+
+    :param cwd: The CLI's working directory, e.g. ``"/home/user/repo"``;
+        ``None`` means this process's working directory.
+    :returns: The string-valued entries, e.g.
+        ``{"ANTHROPIC_BEDROCK_BASE_URL": "https://gateway.example"}``; empty
+        when the file is missing, unreadable, or has no ``env`` object.
+    """
+    env, _, _ = _claude_user_settings_env_with_sources(cwd)
+    return env
+
+
+def _claude_user_settings_env_with_sources(
+    cwd: str | None = None,
+) -> tuple[dict[str, str], tuple[pathlib.Path, ...], bool]:
+    """Keep settings provenance and helper selection with environment values."""
+    from omnigent.onboarding.ambient import read_claude_user_settings_with_sources
+
+    settings, sources = read_claude_user_settings_with_sources(cwd)
+    env = settings.get("env") if settings is not None else None
+    has_api_key_helper = bool(settings.get("apiKeyHelper")) if settings is not None else False
+    if not isinstance(env, dict):
+        return {}, sources, has_api_key_helper
+    return (
+        {
+            key: value
+            for key, value in env.items()
+            if isinstance(key, str) and isinstance(value, str)
+        },
+        sources,
+        has_api_key_helper,
+    )
 
 
 def _resolve_gateway_env(
@@ -1183,19 +1955,17 @@ def _resolve_gateway_env(
         corresponding base URL or auth command.
     """
     host = host_override.rstrip("/") if host_override else None
-    if host is None and base_url_override is not None and auth_command_override is not None:
+    generic_provider = (
+        host is None and base_url_override is not None and auth_command_override is not None
+    )
+    if generic_provider:
         # Generic-provider gateway: explicit base_url + auth command,
         # no Databricks host or profile required (e.g. ApiKeyAuth with
         # a mock LLM server URL).
-        return {
-            "ANTHROPIC_BASE_URL": base_url_override,
-            "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": str(
-                auth_refresh_interval_ms or _GATEWAY_AUTH_REFRESH_MS
-            ),
-            "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
-            _CLAUDE_API_KEY_HELPER_ENV_KEY: auth_command_override,
-        }
-    if host is None:
+        assert base_url_override is not None and auth_command_override is not None
+        base_url = base_url_override
+        auth_command = auth_command_override
+    elif host is None:
         # Only the workspace host is needed here: the auth command mints the
         # bearer at request time. Resolving the host (rather than a static
         # ``(host, token)`` credential pair) keeps OAuth U2M profiles working
@@ -1239,9 +2009,10 @@ def _resolve_gateway_env(
         "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": str(
             auth_refresh_interval_ms or _GATEWAY_AUTH_REFRESH_MS
         ),
-        _ANTHROPIC_CUSTOM_HEADERS_ENV: _DATABRICKS_CODING_AGENT_HEADER,
         _CLAUDE_API_KEY_HELPER_ENV_KEY: auth_command,
     }
+    if not generic_provider:
+        gateway_env[_ANTHROPIC_CUSTOM_HEADERS_ENV] = _DATABRICKS_CODING_AGENT_HEADER
     # DATABRICKS-PATCH(claude-sdk-gateway-betas)
     # Blanket-disabling betas makes Claude Code strip `interleaved-thinking`,
     # after which the Databricks gateway rejects the malformed thinking blocks
@@ -1249,10 +2020,18 @@ def _resolve_gateway_env(
     # already fixed this by negotiating betas with the gateway instead
     # (`claude_native.py` CLAUDE_CODE_USE_GATEWAY=1); claude-sdk — the harness
     # behind Polly and Debby — never got that change. Scope it to a real
-    # Databricks AI Gateway base URL so a generic gateway (or a mock server)
+    # Databricks Unity Gateway base URL so a generic gateway (or a mock server)
     # that cannot negotiate betas keeps the original workaround.
     if is_databricks_ai_gateway_url(base_url):
         gateway_env["CLAUDE_CODE_USE_GATEWAY"] = "1"
+        # The gateway rejects advisor tools instead of retrying without them.
+        gateway_env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] = "1"
+        gateway_env[_ANTHROPIC_CUSTOM_HEADERS_ENV] = with_gateway_attribution_lines(
+            gateway_env.get(_ANTHROPIC_CUSTOM_HEADERS_ENV),
+            CLAUDE_CODE_AGENT,
+            via_ug=is_ug_route(base_url),
+            client_surface=harness_client_surface(),
+        )
     else:
         gateway_env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
     return gateway_env
@@ -1316,7 +2095,7 @@ def _claude_internal_write_files() -> list[pathlib.Path]:
     return [path for path in candidates if path.exists()]
 
 
-def _resolve_sandbox_cwd(spec_cwd: str | None) -> pathlib.Path:
+def _resolve_sandbox_cwd(spec_cwd: str | None, *, selected_cwd: str | None = None) -> pathlib.Path:
     """Resolve the sandbox root, rooting relative paths at the session
     working folder rather than the runner daemon's process cwd.
 
@@ -1326,114 +2105,275 @@ def _resolve_sandbox_cwd(spec_cwd: str | None) -> pathlib.Path:
     home dir and disagrees with the tmux terminal, which uses
     ``OMNIGENT_RUNNER_WORKSPACE``. Prefer that workspace as the base so
     the two agree; fall back to the process cwd only when it is unset.
-    An absolute ``spec_cwd`` is honored verbatim.
+    A selected session cwd takes precedence. At the runner root, a named
+    relative ``spec_cwd`` selects its subdirectory; ``"."`` keeps the session cwd.
 
     :param spec_cwd: The spec's ``os_env.cwd``, or ``None``.
+    :param selected_cwd: The selected session working directory, if any.
     :returns: The resolved, absolute sandbox root.
     """
-    base = os.environ.get("OMNIGENT_RUNNER_WORKSPACE") or os.getcwd()
-    if spec_cwd:
-        path = pathlib.Path(spec_cwd)
-        if not path.is_absolute():
-            path = pathlib.Path(base) / path
-    else:
-        path = pathlib.Path(base)
-    return path.resolve(strict=False)
+    base = pathlib.Path(os.environ.get("OMNIGENT_RUNNER_WORKSPACE") or os.getcwd()).resolve(
+        strict=False
+    )
+    path = pathlib.Path(selected_cwd if selected_cwd is not None else spec_cwd or base)
+    resolved = (base / path).resolve(strict=False)
+    if (
+        spec_cwd
+        and pathlib.Path(spec_cwd) != pathlib.Path(".")
+        and not pathlib.Path(spec_cwd).is_absolute()
+        and resolved == base
+    ):
+        return (base / spec_cwd).resolve(strict=False)
+    return resolved
 
 
 def prepare_claude_cli_path(
     real_cli_path: str | None,
     spec: OSEnvSpec | None,
+    *,
+    cwd: str | None = None,
+    worker_env: MutableMapping[str, str] | None = None,
+    bundle_dir: pathlib.Path | None = None,
+    agent_name: str | None = None,
+    request_body_transform: RequestBodyTransform | None = None,
+    model_access: ClaudeModelAccess | None = None,
+    databricks_profile: str | None = None,
+    user_settings_source_paths: tuple[pathlib.Path, ...] = (),
+    user_settings_has_api_key_helper: bool = False,
+    response_header_timeout_seconds: float | None = None,
 ) -> PreparedClaudeCli:
-    """Wrap the Claude CLI in the agent's configured sandbox when possible.
+    """Contain the whole Claude CLI when the agent requires a sandbox.
 
-    Degrades instead of crashing: when the sandbox can't be resolved or
-    the wrap can't be built (unsupported platform, un-grantable
-    interpreter layout, profile-size overflow), the CLI is returned
-    unwrapped with native tools disabled — the same confinement story
-    as ``OMNIGENT_CLAUDE_SDK_NO_SANDBOX``: file/shell access still goes
-    through the independently sandboxed ``sys_os_*`` helpers (which
-    fail closed on their own), and only the CLI supervisor process
-    runs unwrapped.
+    Skill expansion can execute commands without calling an OS tool, so
+    disabling native tools cannot replace process containment. Preparation
+    failures must prevent the CLI from starting.
 
     :param real_cli_path: Absolute path to the system-installed Claude CLI
         binary, or ``None`` when no CLI is available.
     :param spec: The agent's ``os_env`` spec.  Only ``caller_process`` specs
         with a compatible sandbox are eligible for wrapping.
+    :param user_settings_source_paths: Original user settings paths read by the parent.
     :returns: A :class:`PreparedClaudeCli` naming the effective CLI path and
         whether native tools should be enabled.
     """
 
-    if real_cli_path is None or spec is None or spec.type != "caller_process":
+    if spec is None:
         return PreparedClaudeCli(cli_path=real_cli_path, enable_native_tools=False)
-
-    if _sandbox_disabled_by_env():
-        return PreparedClaudeCli(cli_path=real_cli_path, enable_native_tools=False)
-
-    sandbox_spec = spec.sandbox or OSEnvSandboxSpec()
-    if sandbox_spec.type == "none":
-        return PreparedClaudeCli(cli_path=real_cli_path, enable_native_tools=True)
-
-    cwd = _resolve_sandbox_cwd(spec.cwd)
-    try:
-        sandbox = resolve_sandbox(spec, cwd)
-    except (OSError, NotImplementedError) as exc:
-        logger.warning(
-            "Cannot resolve the configured sandbox for the Claude CLI wrap; "
-            "running the CLI unwrapped with native tools disabled "
-            "(file/shell access stays confined to the sandboxed sys_os_* "
-            "tools): %s",
-            exc,
+    with harness_sandbox_preparation():
+        resolved_cwd = _resolve_sandbox_cwd(spec.cwd, selected_cwd=cwd)
+        validate_harness_sandbox(
+            spec,
+            "Claude SDK",
+            cwd=resolved_cwd if cwd is not None else None,
+            supports_egress_rules=worker_env is not None,
+            supports_credential_proxy=worker_env is not None,
         )
-        return PreparedClaudeCli(cli_path=real_cli_path, enable_native_tools=False)
-    if not sandbox.active:
-        return PreparedClaudeCli(cli_path=real_cli_path, enable_native_tools=False)
-    if not sandbox.allow_network:
-        # The Claude CLI itself must reach the provider, so we cannot run the
-        # whole native-tool process tree inside a network-denying sandbox.
-        return PreparedClaudeCli(cli_path=real_cli_path, enable_native_tools=False)
+        if model_access is not None and worker_env is None:
+            raise HarnessSandboxValidationError(
+                "Brokered Claude model access requires an owned worker environment",
+                reason="model_access",
+            )
+        sandbox_spec = spec.sandbox or OSEnvSandboxSpec()
+        if sandbox_spec.type == "none":
+            return PreparedClaudeCli(cli_path=real_cli_path, enable_native_tools=True)
+        if real_cli_path is None:
+            raise OSError("Claude SDK requires a CLI path to apply the requested sandbox")
+        if _sandbox_disabled_by_env():
+            raise OSError("OMNIGENT_CLAUDE_SDK_NO_SANDBOX conflicts with the requested sandbox")
 
-    sandbox = with_additional_read_roots(sandbox, _claude_internal_write_roots())
-    sandbox = with_additional_write_roots(sandbox, _claude_internal_write_roots())
-    sandbox = with_additional_write_files(sandbox, _claude_internal_write_files())
-    # Dry-run the spawn-time wrap now, while degrading is still possible.
-    # The real wrap happens later inside run_launcher, where an OSError
-    # (un-grantable interpreter layout, profile-size cap, cwd-scan
-    # overflow) kills the launcher and surfaces as an opaque connect
-    # timeout. By run time native tools are already enabled, so this is
-    # the last point where "skip the wrap" is still safe.
-    try:
-        get_backend(sandbox.backend_type).wrap_launcher_argv(
-            [sys.executable, "-c", "pass"], sandbox, cwd, target=real_cli_path
+        sandbox = resolve_sandbox(spec, resolved_cwd)
+        if not sandbox.active:
+            raise OSError("The configured Claude sandbox resolved to an inactive policy")
+
+        sandbox = with_additional_read_roots(
+            sandbox, [pathlib.Path(__file__).resolve().parents[1]]
         )
-    except OSError as exc:
-        logger.warning(
-            "The configured sandbox cannot wrap the Claude CLI at %s; "
-            "running it unwrapped with native tools disabled (file/shell "
-            "access stays confined to the sandboxed sys_os_* tools). "
-            "Remediation hints in the underlying error: %s",
-            real_cli_path,
-            exc,
+        if worker_env is not None:
+            parent_env = {**os.environ, **worker_env}
+            if "ANTHROPIC_API_KEY" not in worker_env:
+                parent_env.pop("ANTHROPIC_API_KEY", None)
+            credential_env_names = json.loads(
+                parent_env.get("HARNESS_CLAUDE_SDK_CREDENTIAL_ENV_NAMES", "[]")
+            )
+            if not isinstance(credential_env_names, list) or not all(
+                isinstance(name, str) for name in credential_env_names
+            ):
+                raise ValueError("invalid Claude credential environment metadata")
+            if model_access is None:
+                model_access = resolve_claude_model_access(
+                    parent_env,
+                    cwd=resolved_cwd,
+                    databricks_profile=databricks_profile,
+                    source_paths=user_settings_source_paths,
+                    source_env_names=frozenset(credential_env_names),
+                    user_settings_has_api_key_helper=user_settings_has_api_key_helper,
+                )
+            elif user_settings_source_paths:
+                model_access = replace(
+                    model_access,
+                    source_paths=(*model_access.source_paths, *user_settings_source_paths),
+                )
+            if response_header_timeout_seconds is not None:
+                model_access = replace(
+                    model_access, response_header_timeout_seconds=response_header_timeout_seconds
+                )
+            model_access = model_access.with_bundle_sources(bundle_dir)
+            sandbox = model_access.protect_sources(sandbox, resolved_cwd)
+        else:
+            sandbox = with_additional_read_roots(sandbox, _claude_internal_write_roots())
+            sandbox = with_additional_write_roots(sandbox, _claude_internal_write_roots())
+            sandbox = with_additional_write_files(sandbox, _claude_internal_write_files())
+        probe_argv = [sys.executable, "-c", "pass"]
+        wrapped_argv = get_backend(sandbox.backend_type).wrap_launcher_argv(
+            probe_argv, sandbox, resolved_cwd, target=real_cli_path
         )
-        return PreparedClaudeCli(cli_path=real_cli_path, enable_native_tools=False)
-    return PreparedClaudeCli(
-        cli_path=create_exec_launcher(real_cli_path, sandbox),
-        enable_native_tools=True,
-    )
+        if wrapped_argv == probe_argv:
+            raise OSError(
+                f"Sandbox backend {sandbox.backend_type!r} cannot contain the Claude CLI"
+            )
+        egress_rules = list(sandbox_spec.egress_rules or [])
+        if egress_rules and worker_env is None:
+            raise ValueError("Egress-filtered Claude requires an owned worker environment")
+        egress_handle: EgressProxyHandle | None = None
+        runtime_tmpdir: pathlib.Path | None = None
+        staged_env = dict(worker_env) if worker_env is not None else {}
+        allowed_env = clean_agent_env(
+            allow_prefixes=("ANTHROPIC_", "CLAUDE_"),
+            extra_allowed=declared_passthrough(spec),
+        )
+        source_env_names: set[str] = set()
+        plugin_dir: pathlib.Path | None = None
+        try:
+            if worker_env is not None:
+                runtime_tmpdir = create_private_tmpdir()
+                sandbox = with_additional_write_roots(sandbox, [runtime_tmpdir])
+                staged_env["CLAUDE_CODE_TMPDIR"] = str(runtime_tmpdir)
+                if bundle_dir is not None:
+                    plugin_dir = stage_contained_bundle_skills(
+                        bundle_dir, runtime_tmpdir / "plugin", agent_name
+                    )
+                if model_access is not None:
+                    home = runtime_tmpdir / "home"
+                    (home / ".claude").mkdir(parents=True)
+                    credential_value = model_access.worker_environment(staged_env, home)
+                    model_access.worker_environment(
+                        allowed_env, home, credential_value=credential_value
+                    )
+            if egress_rules or model_access is not None:
+                assert runtime_tmpdir is not None
+                from .credential_proxy import prepare_credential_proxy_runtime
+                from .os_env import (
+                    _build_credential_proxy_parent_env,
+                    _write_credential_proxy_files,
+                )
+
+                credential_runtime = prepare_credential_proxy_runtime(
+                    sandbox.credential_proxy,
+                    parent_env=_build_credential_proxy_parent_env(
+                        helper_env={**allowed_env, **staged_env},
+                        parent_env=os.environ,
+                        spec=sandbox.credential_proxy,
+                    )
+                    if sandbox.credential_proxy is not None
+                    else {},
+                    sandbox=sandbox,
+                    cwd=resolved_cwd,
+                )
+                staged_env.update(credential_runtime.helper_env_updates)
+                if sandbox.credential_proxy is not None:
+                    source_env_names = {
+                        entry.source.env
+                        for entry in sandbox.credential_proxy.entries
+                        if entry.source.kind == "env" and entry.source.env
+                    } - credential_runtime.helper_env_updates.keys()
+                    for name in source_env_names:
+                        staged_env.pop(name, None)
+                _write_credential_proxy_files(
+                    staged_env, credential_runtime.sandbox_files, runtime_tmpdir
+                )
+                for key in ("ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+                    staged_env.pop(key, None)
+                egress_handle = start_egress_proxy(
+                    rules=egress_rules,
+                    tmpdir=runtime_tmpdir,
+                    allow_private_destinations=sandbox_spec.egress_allow_private_destinations,
+                    require_auth=True,
+                    credential_rewrites=credential_runtime.rewrites,
+                    request_body_transform=request_body_transform,
+                    model_access=model_access,
+                )
+                apply_egress_env(
+                    staged_env,
+                    relay_port=egress_handle.relay_port,
+                    ca_bundle_path=egress_handle.ca_bundle_path,
+                    auth_token=None,
+                )
+                sandbox = replace(
+                    sandbox,
+                    allow_network=False,
+                    egress_relay_port=egress_handle.relay_port,
+                    egress_socket_path=str(egress_handle.socket_path),
+                )
+            if worker_env is not None:
+                # The SDK adds its identity and cwd after merging options.env.
+                names = [
+                    *allowed_env,
+                    *staged_env,
+                    "CLAUDE_CODE_ENTRYPOINT",
+                    "CLAUDE_AGENT_SDK_VERSION",
+                    "PWD",
+                    *ALIAS_MODEL_ENV_VARS.values(),
+                ]
+                if egress_rules or model_access is not None:
+                    names = [
+                        name
+                        for name in names
+                        if name not in {"ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"}
+                    ]
+                names = [name for name in names if name not in source_env_names]
+                sandbox = with_spawn_env_allowlist(sandbox, names)
+            launcher = pathlib.Path(
+                create_exec_launcher(
+                    real_cli_path, sandbox, cwd=str(resolved_cwd), env_overrides=staged_env
+                )
+                if worker_env is not None
+                else create_exec_launcher(real_cli_path, sandbox, cwd=str(resolved_cwd))
+            )
+            if worker_env is not None:
+                worker_env.clear()
+                worker_env.update(staged_env)
+            return PreparedClaudeCli(
+                cli_path=str(launcher),
+                cwd=str(resolved_cwd),
+                enable_native_tools=True,
+                sandbox=sandbox,
+                sandboxed=True,
+                _owned_launcher=launcher,
+                _egress_handle=egress_handle,
+                _runtime_tmpdir=runtime_tmpdir,
+                model_access=model_access,
+                plugin_dir=plugin_dir,
+            )
+        except BaseException:
+            try:
+                if egress_handle is not None:
+                    with suppress(Exception):
+                        egress_handle.stop()
+            finally:
+                cleanup_private_tmpdir(runtime_tmpdir)
+            raise
 
 
-def prepare_tight_cli_process_path(
+def prepare_tight_cli_process(
     real_cli_path: str | None,
     *,
     cwd: str | None = None,
-) -> str | None:
+) -> PreparedClaudeCli:
     """Wrap the Claude CLI in a tight default sandbox without enabling tools."""
 
-    if real_cli_path is None:
-        return None
-
-    if _sandbox_disabled_by_env():
-        return real_cli_path
+    unwrapped = PreparedClaudeCli(cli_path=real_cli_path, enable_native_tools=False)
+    if real_cli_path is None or _sandbox_disabled_by_env():
+        return unwrapped
 
     # Skip silently on non-Linux: the implicit default sandbox here is
     # ``linux_bwrap`` and ``resolve_sandbox`` would raise
@@ -1444,7 +2384,10 @@ def prepare_tight_cli_process_path(
     # logging a warning every run is just noise (and breaks
     # tests that assert ``stderr_is_clean``).
     if sys.platform != "linux":
-        return real_cli_path
+        return unwrapped
+    if shutil.which("bwrap") is None:
+        logger.warning("Could not apply default local CLI sandbox: bwrap is unavailable")
+        return unwrapped
 
     spec = OSEnvSpec(
         type="caller_process",
@@ -1455,21 +2398,73 @@ def prepare_tight_cli_process_path(
             allow_network=True,
         ),
     )
+    resolved_cwd = _resolve_sandbox_cwd(cwd)
+    sandbox = resolve_sandbox(spec, resolved_cwd)
+    if not sandbox.active:
+        raise OSError("Default Claude CLI sandbox resolved to an inactive policy")
+    sandbox = with_additional_write_roots(sandbox, _claude_internal_write_roots())
+    sandbox = with_additional_write_files(sandbox, _claude_internal_write_files())
     try:
-        resolved_cwd = _resolve_sandbox_cwd(cwd)
-        sandbox = resolve_sandbox(spec, resolved_cwd)
-    except (OSError, NotImplementedError) as exc:
-        logger.warning(
-            "Could not apply default local CLI sandbox; continuing without it: %s",
-            exc,
+        launcher = create_exec_launcher(real_cli_path, sandbox, cwd=str(resolved_cwd))
+        return PreparedClaudeCli(
+            cli_path=launcher,
+            enable_native_tools=False,
+            sandbox=sandbox,
+            cwd=str(resolved_cwd),
         )
-        return real_cli_path
-    else:
-        if not sandbox.active:
-            return real_cli_path
-        sandbox = with_additional_write_roots(sandbox, _claude_internal_write_roots())
-        sandbox = with_additional_write_files(sandbox, _claude_internal_write_files())
-        return create_exec_launcher(real_cli_path, sandbox)
+    except OSError as exc:
+        if "mutable hard-link alias" in str(exc):
+            raise OSError(
+                f"Default Claude CLI sandbox startup failed: {exc}. For an older uv tool "
+                "install, run 'uv tool upgrade --reinstall --link-mode copy omnigent'."
+            ) from exc
+        if "unsupported .pth" in str(exc):
+            raise OSError(
+                f"Default Claude CLI sandbox startup failed: {exc}. Remove the unsupported "
+                "Python startup hook."
+            ) from exc
+        raise
+
+
+def _claude_managed_config_dirs() -> list[pathlib.Path]:
+    """Directories holding the enterprise ``managed-mcp.json`` Claude Code reads.
+
+    Claude Code reads its managed settings, drop-ins and MCP config from that one
+    directory, so a sandboxed CLI needs all of it to honour the relay entry's policy.
+    """
+    from omnigent.onboarding.ambient import claude_code_managed_mcp_paths
+
+    return [path.parent for path in claude_code_managed_mcp_paths() if os.path.exists(path)]
+
+
+def _validate_claude_managed_config(
+    managed_config_dirs: Sequence[pathlib.Path], forbidden_env_names: Collection[str]
+) -> None:
+    from .claude_model_access import _validate_claude_managed_config as validate
+
+    validate(managed_config_dirs, forbidden_env_names)
+
+
+def _client_cli_sandbox(
+    base: SandboxPolicy,
+    *,
+    managed_config_dirs: Sequence[pathlib.Path],
+    bridge_dir: pathlib.Path | None,
+    socket_dir: pathlib.Path | None = None,
+) -> SandboxPolicy:
+    """The CLI sandbox for one client under an enterprise MCP config.
+
+    Bubblewrap gives the CLI a private ``/tmp`` and a fixed set of ``/etc`` paths, and
+    Seatbelt denies writes outside its grants, so the managed config is granted
+    read-only and this client's relay bridge and control-socket directory read-write.
+    Neither shared root is granted: they hold every other session's relay token and
+    socket. A bwrap bind keeps the socket on the host, where it can be reached.
+    """
+    policy = with_additional_read_roots(base, managed_config_dirs)
+    relay_dirs = [path for path in (bridge_dir, socket_dir) if path is not None]
+    if relay_dirs:
+        policy = with_additional_write_roots(policy, relay_dirs)
+    return policy
 
 
 @dataclass(frozen=True)
@@ -1551,9 +2546,9 @@ class ClaudeSDKExecutor(Executor):
     """Execute agent turns using the Claude Agent SDK.
 
     The SDK runs Claude Code's full agent loop internally.  Omnigent tools
-    are registered as MCP tools so the model can call them.  Built-in OS tools
-    (Bash, Read, Edit, …) are only enabled when the agent's ``os_env`` flag
-    is set.  Even without ``os_env``, Omnigent tries to place the Claude CLI
+    are registered as MCP tools so the model can call them. Bash is enabled
+    for skill execution when the whole CLI is sandboxed. Even without
+    ``os_env``, Omnigent tries to place the Claude CLI
     itself in a tight default sandbox on supported Linux hosts.
 
     Unlike DatabricksExecutor, the SDK manages its own tool-call loop.  This
@@ -1577,6 +2572,7 @@ class ClaudeSDKExecutor(Executor):
         self,
         *,
         cwd: str | None = None,
+        active_harnesses: Collection[str] | None = None,
         os_env: OSEnvSpec | None = None,
         model: str | None = None,
         permission_mode: str = "auto",
@@ -1591,24 +2587,30 @@ class ClaudeSDKExecutor(Executor):
         agent_name: str | None = None,
         skills_filter: str | list[str] = "all",
         api_key_helper: str | None = None,
+        system_prompt_preset: str | None = None,
+        context_window: int | None = None,
     ) -> None:
         """Create a ClaudeSDKExecutor.
 
         Args:
             cwd: Working directory for Claude Code.
-            os_env: If set, enable built-in OS tools (Bash, Read, Edit, …)
-                and align them with the provided OS environment. When the
-                spec's sandbox is enabled, Omnigent wraps the Claude CLI
-                in the same sandbox. If omitted, Omnigent still tries to
+            os_env: When its sandbox is enabled, contain the whole CLI and
+                enable Bash for skill execution. A containment failure stops
+                startup. If omitted, Omnigent still tries to
                 sandbox the Claude CLI process itself on supported Linux
                 hosts, but does not enable native OS tools.
             model: Override the model name.
+            system_prompt_preset: Set to ``claude_code`` to append agent
+                instructions to Claude Code's prompt. Unset preserves the custom prompt.
+            context_window: The spec's declared context window in tokens,
+                e.g. ``1000000``. Sizes the history a fresh client replays;
+                ``None`` resolves the window from the model.
             permission_mode: SDK permission mode (default: auto
                 so the agent runs autonomously with background safety checks).
             gateway: If True, route through a vendor-neutral gateway
                 (base URL + bearer-token command + model). Enables the
                 gateway path regardless of which producer fed it (the
-                Databricks AI gateway or a generic provider).
+                Databricks Unity Gateway or a generic provider).
             databricks_profile: Databricks-specific config profile from
                 ~/.databrickscfg, e.g. ``"<your-profile>"``.  Only used by the
                 Databricks producer path (deriving base URL / auth command
@@ -1665,8 +2667,8 @@ class ClaudeSDKExecutor(Executor):
                 :data:`_CLAUDE_API_KEY_HELPER_ENV_KEY` so it reaches
                 the SDK's ``settings.apiKeyHelper`` option at turn time.
         """
-        # Fail loud: a ``databricks-*`` model requires the gateway transport.
-        if not gateway and model is not None and model.startswith("databricks-"):
+        # Fail loud: a Databricks model requires the gateway transport.
+        if not gateway and model is not None and is_databricks_model_id(model):
             raise ValueError(
                 f"Model {model!r} is a Databricks-hosted model but gateway "
                 "routing is disabled (gateway=False). "
@@ -1674,10 +2676,14 @@ class ClaudeSDKExecutor(Executor):
                 f"Databricks provider with `{cli_invocation()} setup`, to route through "
                 "the Databricks Anthropic gateway."
             )
+        if system_prompt_preset not in (None, "claude_code"):
+            raise ValueError("system_prompt_preset must be 'claude_code' or unset")
+        self._system_prompt_preset = system_prompt_preset
         self._cwd = cwd
         self._os_env_spec = os_env
         self._os_env = os_env is not None
         self._model_override = model
+        self._context_window = context_window
         self._permission_mode = permission_mode
         self._gateway = gateway
         self._databricks_profile = databricks_profile
@@ -1694,7 +2700,7 @@ class ClaudeSDKExecutor(Executor):
         # ``--plugin-dir <bundle>`` produces clean
         # ``<agent-name>:<skill-name>`` labels in Claude's skill
         # listing instead of the auto-derived tmpdir basename.
-        if self._bundle_dir is not None:
+        if self._bundle_dir is not None and (self._bundle_dir / "skills").is_dir():
             try:
                 ensure_bundle_plugin_manifest(self._bundle_dir, self._agent_name)
             except OSError as exc:
@@ -1710,6 +2716,8 @@ class ClaudeSDKExecutor(Executor):
         # the Omnigent elicitation system rather than silently allowed.
         # ``None`` until the adapter installs it on first use.
         self._elicitation_handler: ElicitationHandler | None = None
+        # AskUserQuestion bridge installed by ExecutorAdapter; None until wired.
+        self._ask_question_handler: AskQuestionHandler | None = None
         # Live Claude SDK clients keyed by Omnigent session id.
         self._clients: dict[str, _ClaudeClientState] = {}
         self._pending_framework_context: dict[str, str] = {}
@@ -1718,35 +2726,6 @@ class ClaudeSDKExecutor(Executor):
         # Force-close tasks for clients evicted on turn cancellation, kept
         # referenced so they are not GC'd mid-close.
         self._cancel_close_tasks: set[asyncio.Task[None]] = set()
-
-        # Prefer system-installed claude over the SDK's bundled CLI.
-        # The bundled CLI may be older and send beta flags that the
-        # Databricks gateway doesn't support.
-        self._cli_wrapper_path: str | None = None
-        self._cli_path: str | None = _find_system_claude()
-        if self._cli_path:
-            if self._os_env_spec is not None:
-                prepared = prepare_claude_cli_path(
-                    self._cli_path,
-                    self._os_env_spec,
-                )
-                self._os_env = prepared.enable_native_tools
-                if prepared.cli_path != self._cli_path:
-                    self._cli_wrapper_path = prepared.cli_path
-                    self._cli_path = prepared.cli_path
-            else:
-                wrapped_cli = prepare_tight_cli_process_path(
-                    self._cli_path,
-                    cwd=self._cwd,
-                )
-                if wrapped_cli != self._cli_path:
-                    self._cli_wrapper_path = wrapped_cli
-                    self._cli_path = wrapped_cli
-            if self._os_env_spec is not None and self._cwd is None:
-                self._cwd = self._os_env_spec.cwd
-            logger.info("Using system claude CLI: %s", self._cli_path)
-        else:
-            logger.info("No system claude found; SDK will use bundled CLI")
 
         # True when the gateway transport was derived from a ~/.databrickscfg
         # profile (no gateway host or base URL supplied directly). Gates the
@@ -1770,6 +2749,8 @@ class ClaudeSDKExecutor(Executor):
         # the resolved value may be empty (discovery found nothing).
         self._gateway_vocabulary: _GatewayModelVocabulary | None = None
 
+        self._mcp_active_harnesses = active_harnesses
+
         # Eagerly resolve the gateway transport env so errors surface at
         # construction time.
         self._extra_env: dict[str, str] = {}
@@ -1789,12 +2770,10 @@ class ClaudeSDKExecutor(Executor):
                 )
             self._extra_env.update(gateway_env)
         self._extra_env[_CLAUDE_CODE_ENABLE_TOOL_SEARCH_ENV] = "true"
+        if entrypoint := os.environ.get("OMNIGENT_CLAUDE_CODE_ENTRYPOINT"):
+            self._extra_env["CLAUDE_CODE_ENTRYPOINT"] = entrypoint
 
-        # Retry policy → Anthropic SDK env vars passed to the Claude
-        # CLI subprocess. ``ANTHROPIC_MAX_RETRIES`` and
-        # ``ANTHROPIC_REQUEST_TIMEOUT_SECONDS`` are speculative — the
-        # CLI's retry budget isn't publicly documented as env-tunable.
-        # See ``RetryPolicy.claude_cli.env()``.
+        # Pass the retry budget and response-header timeout to the Claude CLI.
         self._retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
         self._extra_env.update(self._retry_policy.claude_cli.env())
 
@@ -1806,8 +2785,106 @@ class ClaudeSDKExecutor(Executor):
         # ``_CLAUDE_API_KEY_HELPER_ENV_KEY`` from ``_extra_env`` only.
         if api_key_helper:
             self._extra_env[_CLAUDE_API_KEY_HELPER_ENV_KEY] = api_key_helper
+        self._model_auth_helper = self._extra_env.get(_CLAUDE_API_KEY_HELPER_ENV_KEY)
+
+        effective_cwd = (
+            _resolve_sandbox_cwd(self._os_env_spec.cwd, selected_cwd=self._cwd)
+            if self._os_env_spec is not None
+            else None
+        )
+        if self._os_env_spec is not None:
+            validate_harness_sandbox(
+                self._os_env_spec,
+                "Claude SDK",
+                cwd=effective_cwd,
+                supports_egress_rules=True,
+                supports_credential_proxy=True,
+            )
+
+        # Prefer system-installed claude over the SDK's bundled CLI.
+        # The bundled CLI may be older and send beta flags that the
+        # Databricks gateway doesn't support.
+        self._prepared_cli: PreparedClaudeCli | None = None
+        self._cli_wrapper_path: str | None = None
+        self._cli_path: str | None = _find_system_claude()
+        cli_source = "system"
+        if self._cli_path is None and self._os_env_spec is not None:
+            sandbox_spec = self._os_env_spec.sandbox or OSEnvSandboxSpec()
+            if sandbox_spec.type != "none":
+                self._cli_path = _find_bundled_claude()
+                cli_source = "SDK-bundled"
+                if self._cli_path is None:
+                    raise OSError("Sandboxed Claude requires a system or SDK-bundled CLI")
+        self._real_cli_path = self._cli_path
+        self._cli_sandbox: SandboxPolicy | None = None
+        self._cli_sandbox_cwd: str | None = None
+        if self._cli_path:
+            if self._os_env_spec is not None:
+                user_settings_source_paths: tuple[pathlib.Path, ...] = ()
+                user_settings_has_api_key_helper = False
+                if not self._gateway and (
+                    self._os_env_spec.sandbox is None or self._os_env_spec.sandbox.type != "none"
+                ):
+                    settings_env, user_settings_source_paths, user_settings_has_api_key_helper = (
+                        _claude_user_settings_env_with_sources(str(effective_cwd))
+                    )
+                    self._extra_env = {
+                        **settings_env,
+                        **self._extra_env,
+                    }
+                prepared = prepare_claude_cli_path(
+                    self._cli_path,
+                    self._os_env_spec,
+                    cwd=str(effective_cwd),
+                    worker_env=self._extra_env,
+                    bundle_dir=self._bundle_dir,
+                    agent_name=self._agent_name,
+                    databricks_profile=self._databricks_profile if self._gateway else None,
+                    user_settings_source_paths=user_settings_source_paths,
+                    user_settings_has_api_key_helper=user_settings_has_api_key_helper,
+                    # The CLI owns its header deadline; allow the relay scheduling grace.
+                    response_header_timeout_seconds=(
+                        self._retry_policy.timeout_per_request_s + 30.0
+                        if self._retry_policy.timeout_per_request_s is not None
+                        else None
+                    ),
+                    request_body_transform=gateway_body_transform(
+                        self._extra_env["ANTHROPIC_BASE_URL"]
+                    )
+                    if self._gateway
+                    else None,
+                )
+                self._prepared_cli = prepared
+                self._cli_sandbox = prepared.sandbox
+                self._cli_sandbox_cwd = prepared.cwd
+                if prepared.cwd is not None:
+                    self._cwd = prepared.cwd
+                elif self._cwd is None:
+                    self._cwd = self._os_env_spec.cwd
+                self._os_env = prepared.enable_native_tools
+                if prepared.cli_path != self._cli_path:
+                    self._cli_wrapper_path = prepared.cli_path
+                    self._cli_path = prepared.cli_path
+            else:
+                prepared = prepare_tight_cli_process(self._cli_path, cwd=self._cwd)
+                self._cli_sandbox = prepared.sandbox
+                self._cli_sandbox_cwd = prepared.cwd
+                if prepared.cwd is not None:
+                    self._cwd = prepared.cwd
+                if prepared.cli_path != self._cli_path:
+                    self._cli_wrapper_path = prepared.cli_path
+                    self._cli_path = prepared.cli_path
+            logger.info("Using %s claude CLI: %s", cli_source, self._cli_path)
+        else:
+            logger.info("No system claude found; SDK will use bundled CLI")
+        if self._os_env_spec is not None and self._cwd is None:
+            self._cwd = self._os_env_spec.cwd
 
     def __del__(self) -> None:
+        prepared = getattr(self, "_prepared_cli", None)
+        if prepared is not None:
+            with suppress(Exception):
+                prepared.close()
         wrapper_path = getattr(self, "_cli_wrapper_path", None)
         if isinstance(wrapper_path, str):
             with suppress(Exception):
@@ -1833,6 +2910,9 @@ class ClaudeSDKExecutor(Executor):
         """
         if not self._gateway:
             return
+        if self._prepared_cli is not None and self._prepared_cli._egress_handle is not None:
+            # The egress relay restores thinking on the authorized request.
+            return
         env = getattr(options, "env", None)
         if not isinstance(env, dict) or "ANTHROPIC_BASE_URL" not in env:
             raise RuntimeError(
@@ -1851,10 +2931,39 @@ class ClaudeSDKExecutor(Executor):
         session_key: str,
         options: SdkOptions,
         model: str | None,
+        static_api_key: str | None = None,
     ) -> _ClaudeClient:
+        state = await self._get_or_create_client_state(
+            sdk,
+            session_key=session_key,
+            options=options,
+            model=model,
+            static_api_key=static_api_key,
+        )
+        return state.client
+
+    async def _get_or_create_client_state(
+        self,
+        sdk: _ClaudeSDK,
+        *,
+        session_key: str,
+        options: SdkOptions,
+        model: str | None,
+        static_api_key: str | None = None,
+    ) -> _ClaudeClientState:
         state = self._clients.get(session_key)
         if state is None:
+            mcp_auth = _claude_mcp_auth_statuses()
             await self._route_options_through_gateway_shim(options)
+            settings_file: pathlib.Path | None = None
+            if self._prepared_cli is not None:
+                options.settings = self._prepared_cli.settings_for_cli(
+                    getattr(options, "settings", None)
+                )
+                handle = self._prepared_cli._egress_handle
+                if handle is not None and handle.auth_token is not None:
+                    assert options.settings is not None
+                    settings_file = pathlib.Path(options.settings)
             # Tee CLI stderr so the connect timeout error carries the
             # tail; ``_on_stderr`` alone only logs at DEBUG.
             connect_stderr: list[str] = []
@@ -1866,7 +2975,35 @@ class ClaudeSDKExecutor(Executor):
                     original_stderr(line)
 
             options.stderr = _tee_stderr
-            client = sdk.ClaudeSDKClient(options)
+            transcript = ClaudeCompactionTranscript()
+            key_file = None
+            try:
+                if static_api_key is not None:
+                    interpreter = sys.executable
+                    if (
+                        _windows_static_key_helper_command(interpreter, pathlib.Path("key"))
+                        is None
+                    ):
+                        raise RuntimeError("Claude SDK helper interpreter is unavailable")
+                    key_file = PrivateStaticKeyFile(static_api_key)
+                    settings = json.loads(getattr(options, "settings", None) or "{}")
+                    helper = _windows_static_key_helper_command(interpreter, key_file.path)
+                    if helper is None:
+                        raise RuntimeError("Claude SDK helper interpreter is unavailable")
+                    settings["apiKeyHelper"] = helper
+                    options.settings = json.dumps(settings, separators=(",", ":"))
+                client = sdk.ClaudeSDKClient(
+                    options, transport=compaction_transport(options, transcript)
+                )
+            except BaseException:
+                options.stderr = original_stderr
+                try:
+                    if key_file is not None:
+                        key_file.close()
+                finally:
+                    _release_client_cli(None, None, settings_file)
+                raise
+            connected = False
             try:
                 # CLAUDECODE must be absent (not just empty) in the child
                 # env — otherwise the claude cli reports a nested-session
@@ -1883,9 +3020,8 @@ class ClaudeSDKExecutor(Executor):
                 # DATABRICKS-PATCH(claude-sdk-gateway-betas): on the Databricks
                 # gateway we negotiate betas rather than disabling them, but
                 # *omitting* CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS from
-                # ``options.env`` does not beat an INHERITED one — Databricks
-                # runners export it (devtools/ai/databricks_auth/gateway_env.py
-                # and the arca/isaac runners), and the merge puts os.environ
+                # ``options.env`` does not beat an INHERITED one — a parent launcher
+                # may export it (the arca/isaac runners do), and the merge puts os.environ
                 # under options.env. Without this the child still strips
                 # interleaved-thinking and the gateway still answers 400. Scoped
                 # to launches that negotiate (CLAUDE_CODE_USE_GATEWAY): the
@@ -1896,13 +3032,23 @@ class ClaudeSDKExecutor(Executor):
                 with ExitStack() as env_stack:
                     env_stack.enter_context(_unset_env_var("CLAUDECODE"))
                     env_stack.enter_context(_unset_env_var("ANTHROPIC_API_KEY"))
+                    if static_api_key is not None:
+                        # Harness transport commands can contain the literal static key.
+                        for name in (
+                            "HARNESS_CLAUDE_SDK_API_KEY_HELPER",
+                            "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND",
+                        ):
+                            env_stack.enter_context(_unset_env_var(name))
                     if isinstance(sdk_env, dict) and "CLAUDE_CODE_USE_GATEWAY" in sdk_env:
                         env_stack.enter_context(
                             _unset_env_var("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
                         )
                     await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT_SECONDS)
-            except asyncio.TimeoutError as exc:
-                await self._force_close_client(client)
+                runtime_connection = ExecutorRuntimeConnection(
+                    id=uuid.uuid4().hex, harness="claude-sdk", session_key=session_key
+                )
+                connected = True
+            except TimeoutError as exc:
                 tail = "\n".join(line.rstrip() for line in connect_stderr[-40:])
                 detail = tail or "(no CLI stderr captured)"
                 logger.warning(
@@ -1921,7 +3067,6 @@ class ClaudeSDKExecutor(Executor):
                 # the error message is useful rather than just "Command failed
                 # with exit code 1; Check stderr output for details".
                 await asyncio.sleep(0.1)
-                await self._force_close_client(client)
                 tail = "\n".join(line.rstrip() for line in connect_stderr[-40:])
                 detail = tail or "(no CLI stderr captured)"
                 logger.error(
@@ -1937,31 +3082,211 @@ class ClaudeSDKExecutor(Executor):
                 # directly to the original callback and ``connect_stderr``
                 # can be GC'd instead of growing for the session lifetime.
                 options.stderr = original_stderr
+                if not connected:
+                    try:
+                        await self._force_close_client(client)
+                    finally:
+                        try:
+                            if key_file is not None:
+                                key_file.close()
+                        finally:
+                            _release_client_cli(None, None, settings_file)
             current_task: asyncio.Task[None] | None = cast(
                 "asyncio.Task[None] | None", asyncio.current_task()
             )
             state = _ClaudeClientState(
                 client=client,
                 model=model,
+                runtime_connection=runtime_connection,
+                static_key_file=key_file,
+                settings_file=settings_file,
                 loop=asyncio.get_running_loop(),
                 task=current_task,
+                effort=getattr(options, "effort", None),
+                transcript=transcript,
+                mcp_auth=mcp_auth,
             )
             self._clients[session_key] = state
-            return client
+            self._crashed_sessions.pop(session_key, None)
+            return state
 
         if state.model != model:
             await state.client.set_model(model)
             state.model = model
-        return state.client
+        return state
 
-    async def close_session(self, session_key: str) -> None:
-        self._crashed_sessions.pop(session_key, None)
-        await self._close_live_client(session_key)
+    def _consented_relay_executor(
+        self, tool_executor: ToolExecutor, consents: _RelayConsents
+    ) -> ToolExecutor:
+        """The executor a managed relay dispatches through, asking consent as the CLI would.
 
-    async def _close_live_client(self, session_key: str) -> None:
-        state = self._clients.pop(session_key, None)
+        Outside a pre-approving permission mode a call runs only if the CLI's gate
+        approved it (see :class:`_RelayConsents`) or the same gate approves it now, so a
+        process that reads the relay's token cannot skip the consent the CLI asks for.
+        """
+        from claude_agent_sdk import PermissionResultAllow
+
+        async def dispatch(name: str, arguments: ToolArgs) -> ToolResult:
+            if self._permission_mode not in _OMNIGENT_TOOLS_PREAPPROVED_MODES and not (
+                consents.consume(name, arguments)
+            ):
+                verdict = await self._can_use_tool_gate(
+                    f"{_OMNIGENT_MCP_PREFIX}{name}", arguments, None
+                )
+                if not isinstance(verdict, PermissionResultAllow):
+                    return {"error": f"Omnigent tool {name!r} was not approved", "blocked": True}
+            return await tool_executor(name, arguments)
+
+        return dispatch
+
+    def _build_managed_cli_launcher(
+        self, options: SdkOptions, relay: _ManagedMcpRelay | None
+    ) -> str:
+        assert self._cli_sandbox is not None and self._real_cli_path is not None
+        access = self._prepared_cli.model_access if self._prepared_cli is not None else None
+        managed_dirs = _claude_managed_config_dirs()
+        if access is not None:
+            _validate_claude_managed_config(managed_dirs, access.source_env_names)
+        policy = _client_cli_sandbox(
+            self._cli_sandbox,
+            managed_config_dirs=managed_dirs,
+            bridge_dir=relay.bridge_dir if relay is not None else None,
+            socket_dir=relay.socket_dir if relay is not None else None,
+        )
+        overrides = None
+        if access is not None:
+            policy = access.protect_sources(policy, pathlib.Path(self._cwd or os.getcwd()))
+            overrides = options.env
+            policy = with_spawn_env_allowlist(
+                policy, [*(policy.spawn_env_allowlist or []), *overrides]
+            )
+        return create_exec_launcher(
+            self._real_cli_path,
+            policy,
+            cwd=self._cwd,
+            env_overrides=overrides,
+        )
+
+    async def _prepare_managed_cli(
+        self, options: SdkOptions, relay_tools: list[ToolSpec] | None
+    ) -> tuple[_ManagedMcpRelay | None, str | None]:
+        """Point a new CLI's managed relay entry at its own relay, or at nothing.
+
+        The SDK merges this process's environment into the CLI's, so relay variables
+        inherited from an enclosing session are blanked rather than left out. Under a
+        sandbox the CLI also gets its own launcher, which exposes the managed config
+        and only this client's bridge.
+
+        :returns: The started relay and launcher, each ``None`` when not needed.
+        """
+        from omnigent.harnesses.claude_native.bridge import MANAGED_MCP_RELAY_ENV_NAMES
+
+        relay = None
+        if relay_tools is not None and self._tool_executor is not None:
+            consents = _RelayConsents()
+            relay = _ManagedMcpRelay(
+                relay_tools,
+                self._consented_relay_executor(self._tool_executor, consents),
+                asyncio.get_running_loop(),
+            )
+            options.env.update(relay.env)
+            gate = getattr(options, "can_use_tool", None)
+            if gate is not None:
+                options.can_use_tool = _recording_consents(gate, consents)
+        else:
+            # Empty values make the entry's command fail instead of reaching a bridge.
+            options.env.update(dict.fromkeys(MANAGED_MCP_RELAY_ENV_NAMES, ""))
+        if self._cli_sandbox is None or self._real_cli_path is None:
+            return relay, None
+        build_task = asyncio.create_task(
+            asyncio.to_thread(self._build_managed_cli_launcher, options, relay)
+        )
+        try:
+            with harness_sandbox_preparation():
+                launcher = await asyncio.shield(build_task)
+        except BaseException:
+            try:
+                await await_cleanup_task(build_task)
+            except BaseException:  # noqa: BLE001 - cleanup must finish after cancellation
+                launcher = None
+            else:
+                launcher = build_task.result()
+            cleanup_task = asyncio.create_task(
+                asyncio.to_thread(_release_client_cli, relay, launcher)
+            )
+            await await_cleanup_task(cleanup_task)
+            raise
+        options.cli_path = launcher
+        return relay, launcher
+
+    async def _reconnect_signed_in_mcp_servers(self, state: _ClaudeClientState) -> bool:
+        """Reconnect servers the host reports signed in since this client last checked.
+
+        The CLI connects MCP servers only at startup, so one that failed while its
+        sign-in was pending stays failed for the life of the client.
+
+        :returns: ``False`` when the CLI is still busy with a timed-out request and
+            would hold the next prompt, so the client must be replaced.
+        """
+        current = _claude_mcp_auth_statuses()
+        signed_in = {
+            name
+            for name, status in current.items()
+            if status == "connected" and state.mcp_auth.get(name) != "connected"
+        }
+        try:
+            # Wait out a panel request in flight: if it times out, that CLI holds the prompt.
+            async with state.mcp_control_lock:
+                if state.mcp_control_timed_out:
+                    return False
+                retry = (
+                    await _reconnect_failed_mcp_servers(state.client, signed_in)
+                    if signed_in
+                    else set()
+                )
+        except TimeoutError:
+            logger.warning(
+                "Reconnecting MCP servers timed out; restarting the Claude CLI, "
+                "which connects them as it starts"
+            )
+            return False
+        # A server left out of the snapshot is checked again next turn.
+        state.mcp_auth = {name: status for name, status in current.items() if name not in retry}
+        return True
+
+    async def close_session(
+        self, session_key: str, *, expected_client: _ClaudeClient | None = None
+    ) -> None:
+        current = self._clients.get(session_key)
+        if expected_client is None or (current is not None and current.client is expected_client):
+            self._crashed_sessions.pop(session_key, None)
+        await self._close_live_client(session_key, expected_client=expected_client)
+
+    def _detach_client_state(
+        self, session_key: str, expected_client: _ClaudeClient | None
+    ) -> _ClaudeClientState | None:
+        """Detach only the captured client when retiring a particular turn."""
+        state = self._clients.get(session_key)
+        if state is None or (expected_client is not None and state.client is not expected_client):
+            return None
+        return self._clients.pop(session_key)
+
+    def _has_replacement_client(self, session_key: str, client: _ClaudeClient) -> bool:
+        state = self._clients.get(session_key)
+        return state is not None and state.client is not client
+
+    async def _close_live_client(
+        self, session_key: str, *, expected_client: _ClaudeClient | None = None
+    ) -> None:
+        state = self._detach_client_state(session_key, expected_client)
         if state is None:
             return
+        try:
+            await self._disconnect_client_state(session_key, state)
+        finally:
+            await _close_managed_mcp_relay(state)
+
+    async def _disconnect_client_state(self, session_key: str, state: _ClaudeClientState) -> None:
         try:
             current_loop = asyncio.get_running_loop()
             current_task = asyncio.current_task()
@@ -1989,22 +3314,47 @@ class ClaudeSDKExecutor(Executor):
                 "expected once the connecting turn has finished, e.g. idle reap / shutdown)",
                 session_key,
             )
+        finally:
+            # The SDK's disconnect() leaves its transport open, including on failure.
             await self._force_close_client(state.client)
-            return
-        # SDK's disconnect() doesn't close the asyncio transport;
-        # call _force_close_client to flip transport._closed before
-        # the loop tears down.
-        await self._force_close_client(state.client)
 
-    def _evict_client_on_cancel(self, session_key: str) -> None:
-        state = self._clients.pop(session_key, None)
+    def _provider_auth_hint(self) -> str:
+        """Say where to fix a credential Claude Code could not authenticate with.
+
+        A Databricks profile gets the exact re-login command; other modes use
+        :func:`_claude_auth_remediation`.
+
+        :returns: One sentence, e.g. ``"Check your selected ~/.databrickscfg
+            profile; re-authenticate with `databricks auth login --profile oss`."``
+        """
+        if self._gateway_uses_databricks_profile:
+            if self._databricks_profile:
+                login = f"databricks auth login --profile {shlex.quote(self._databricks_profile)}"
+            else:
+                # No named profile: the token is minted with ``--host``, and this
+                # path's base URL is always ``<workspace host>/ai-gateway/anthropic``.
+                base_url = urlsplit(self._extra_env.get("ANTHROPIC_BASE_URL", ""))
+                login = f"databricks auth login --host {base_url.scheme}://{base_url.netloc}"
+            return f"Check your selected ~/.databrickscfg profile; re-authenticate with `{login}`."
+        return _claude_auth_remediation(databricks_profile=False, gateway=bool(self._gateway))
+
+    def _evict_client_on_cancel(
+        self, session_key: str, *, expected_client: _ClaudeClient | None = None
+    ) -> None:
+        state = self._detach_client_state(session_key, expected_client)
         if state is None:
             return
         # Close in the background: an await here runs under an in-flight
         # cancellation and could itself be cancelled, leaking the CLI process.
-        task = asyncio.create_task(self._force_close_client(state.client))
+        task = asyncio.create_task(self._force_close_evicted_client(state))
         self._cancel_close_tasks.add(task)
         task.add_done_callback(self._cancel_close_tasks.discard)
+
+    async def _force_close_evicted_client(self, state: _ClaudeClientState) -> None:
+        try:
+            await self._force_close_client(state.client)
+        finally:
+            await _close_managed_mcp_relay(state)
 
     async def _evict_terminated_client(self, session_key: str) -> None:
         """Discard a cached client after its CLI child exits."""
@@ -2025,39 +3375,68 @@ class ClaudeSDKExecutor(Executor):
             session_key,
             returncode,
         )
-        await self._close_live_client(session_key)
+        await self._close_live_client(session_key, expected_client=state.client)
 
     async def close(self) -> None:
-        session_keys = list(self._clients)
-        for session_key in session_keys:
-            await self.close_session(session_key)
-        if self._gateway_shim is not None:
-            await self._gateway_shim.aclose()
-            self._gateway_shim = None
+        async def release_owned_resources() -> None:
+            first_error: BaseException | None = None
+            for session_key in list(self._clients):
+                try:
+                    await self.close_session(session_key)
+                except BaseException as exc:  # noqa: BLE001 - finish releasing other clients
+                    if first_error is None:
+                        first_error = exc
+            shim, self._gateway_shim = self._gateway_shim, None
+            if shim is not None:
+                try:
+                    await shim.aclose()
+                except BaseException as exc:  # noqa: BLE001 - relay cleanup still follows
+                    if first_error is None:
+                        first_error = exc
+            prepared, self._prepared_cli = self._prepared_cli, None
+            if prepared is not None:
+                try:
+                    await run_sync_on_thread(prepared.close)
+                except BaseException as exc:  # noqa: BLE001 - preserve the first failure
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
+
+        cleanup_task = asyncio.create_task(release_owned_resources())
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            try:
+                await await_cleanup_task(cleanup_task)
+            except BaseException:  # noqa: BLE001 - preserve the original cancellation
+                logger.warning("Claude SDK cleanup failed after cancellation")
+            raise
 
     async def interrupt_session(self, session_key: str) -> bool:
         state = self._clients.get(session_key)
         if state is None:
             return False
-        # Interrupt is best-effort and fast; a failure just falls through to
-        # the close below.
+        state.interruption_marker_pending = True
+        if state.interrupted:
+            return True
+        state.interrupted = True
         try:
-            await asyncio.wait_for(state.client.interrupt(), timeout=0.5)
+            await asyncio.wait_for(state.client.interrupt(), timeout=_INTERRUPT_TIMEOUT_SECONDS)
+            return True
+        except asyncio.CancelledError:
+            state.interrupted = False
+            raise
         except Exception as exc:  # noqa: BLE001 — interrupt is best-effort
             logger.warning(
                 "Claude SDK interrupt failed for session %s: %s",
                 session_key,
                 exc,
             )
-        # Always drop the live session after an interrupt. Its transcript
-        # still holds the abandoned prompt, and resumed turns send only the
-        # latest user message (see _build_prompt), so the runner's
-        # "[System: interrupted]" marker would never reach the model. Closing
-        # forces the next turn to rebuild full history (marker included) in a
-        # fresh session — the abandoned request is then visible-but-superseded
-        # rather than silently continued.
+        # The turn may still be running, so drop the session; the next turn
+        # replays history, including the interruption marker, in a fresh one.
         try:
-            await self.close_session(session_key)
+            await self.close_session(session_key, expected_client=state.client)
             return True
         except Exception as exc:  # noqa: BLE001 — close failures surface via False return
             logger.warning(
@@ -2123,7 +3502,7 @@ class ClaudeSDKExecutor(Executor):
                     try:
                         with suppress(Exception):
                             await asyncio.wait_for(process.wait(), timeout=5)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         _kill_process_tree(process)
                         with suppress(Exception):
                             await process.wait()
@@ -2160,12 +3539,79 @@ class ClaudeSDKExecutor(Executor):
     def handles_tools_internally(self) -> bool:
         return True
 
+    def replays_tool_history(self) -> bool:
+        return True
+
     def supports_live_message_queue(self) -> bool:
         # The SDK has no API to inject into an active turn; claiming this
         # capability caused the one-turn-behind desync described in #3472.
         return False
 
+    def supports_live_mcp_control(self) -> bool:
+        return True
+
+    async def _mcp_control[T](
+        self, state: _ClaudeClientState, request: Callable[[], Awaitable[T]], timeout: float
+    ) -> T:
+        """Send one MCP control request, marking the client for replacement if it times out.
+
+        Waiting for another control request to finish counts toward *timeout*
+        but leaves the client in place: that CLI is busy, not stuck.
+        """
+        deadline = asyncio.get_running_loop().time() + timeout
+        async with asyncio.timeout_at(deadline):
+            await state.mcp_control_lock.acquire()
+        try:
+            # A CLI still busy with a timed-out request would hold this one too.
+            if state.mcp_control_timed_out:
+                raise TimeoutError
+            async with asyncio.timeout_at(deadline):
+                return await request()
+        except TimeoutError:
+            state.mcp_control_timed_out = True
+            raise
+        finally:
+            state.mcp_control_lock.release()
+
+    async def live_mcp_statuses(self, session_key: str) -> list[LiveMcpServerStatus] | None:
+        state = self._clients.get(session_key)
+        if state is None:
+            return None
+        response = await self._mcp_control(
+            state, state.client.get_mcp_status, _MCP_STATUS_TIMEOUT_SECONDS
+        )
+        return _live_mcp_statuses(response)
+
+    async def reconnect_live_mcp_server(self, session_key: str, name: str) -> None:
+        state = self._clients.get(session_key)
+        if state is None:
+            raise LiveMcpHarnessNotRunning(session_key)
+
+        # Check and reconnect in one lock hold, so both reach the same CLI.
+        async def check_and_reconnect() -> None:
+            if self._clients.get(session_key) is not state:
+                raise LiveMcpHarnessNotRunning(session_key)
+            response = await state.client.get_mcp_status()
+            if name not in {status.name for status in _live_mcp_statuses(response)}:
+                raise LiveMcpServerUnknown(name)
+            try:
+                await state.client.reconnect_mcp_server(name)
+            except Exception as exc:
+                # The SDK raises a bare Exception carrying the CLI's own error reply.
+                if type(exc) is Exception and exc.__cause__ is None:
+                    raise LiveMcpReconnectRefused(str(exc)) from exc
+                raise
+
+        await self._mcp_control(
+            state,
+            check_and_reconnect,
+            _MCP_STATUS_TIMEOUT_SECONDS + _MCP_RECONNECT_TIMEOUT_SECONDS,
+        )
+
     def supports_tool_boundary_interrupt(self) -> bool:
+        return True
+
+    def resumes_after_interrupt(self) -> bool:
         return True
 
     def max_context_tokens(self) -> int | None:
@@ -2182,7 +3628,11 @@ class ClaudeSDKExecutor(Executor):
         return "default"
 
     async def _apply_gateway_model_vocabulary(
-        self, env: dict[str, str], auth_command: str | None
+        self,
+        env: dict[str, str],
+        auth_command: str | None,
+        *,
+        static_api_key: str | None = None,
     ) -> dict[str, str]:
         """
         Pin the family aliases in *env* and report Claude Code's id rewrites.
@@ -2201,6 +3651,8 @@ class ClaudeSDKExecutor(Executor):
         :param env: The child-process env dict, mutated in place with the pins.
         :param auth_command: The gateway ``apiKeyHelper`` command used to mint
             a bearer for the model listing.
+        :param static_api_key: Literal key when Windows rewrites a static
+            helper; gateway listing then does not execute the child-only helper.
         :returns: Canonical-to-served rewrites for the ``modelOverrides``
             setting. Empty off the gateway or when discovery found nothing.
         """
@@ -2208,9 +3660,21 @@ class ClaudeSDKExecutor(Executor):
         if not self._gateway or not base_url:
             return {}
         if self._gateway_vocabulary is None:
-            self._gateway_vocabulary = await run_sync_on_thread(
-                _gateway_model_vocabulary, base_url, auth_command
-            )
+            access = self._prepared_cli.model_access if self._prepared_cli is not None else None
+            if access is not None:
+                try:
+                    token = await run_sync_on_thread(access.credential)
+                except Exception:  # noqa: BLE001 - credential errors may contain secrets.
+                    logger.warning("claude-sdk: gateway model discovery credential unavailable")
+                    return {}
+                self._gateway_vocabulary = await run_sync_on_thread(
+                    _gateway_model_vocabulary, base_url, None, api_key=token
+                )
+            else:
+                self._gateway_vocabulary = await run_sync_on_thread(
+                    _gateway_model_vocabulary, base_url, auth_command, static_api_key
+                )
+        assert self._gateway_vocabulary is not None
         for var, model_id in self._gateway_vocabulary.alias_pins.items():
             env.setdefault(var, model_id)
         return self._gateway_vocabulary.model_overrides
@@ -2297,6 +3761,203 @@ class ClaudeSDKExecutor(Executor):
         hooks["PreToolUse"] = entries
         options.hooks = hooks
 
+    def _ask_user_question_enabled(self, sdk: _ClaudeSDK) -> bool:
+        """Whether ``AskUserQuestion`` may be exposed to the model.
+
+        True only when BOTH the answer bridge is wired AND the SDK exposes
+        ``HookMatcher`` (so the PreToolUse intercept can actually be
+        installed). Exposing the tool without the intercept would hang
+        headless, so :meth:`_base_tools` and
+        :meth:`_install_ask_user_question_hook` gate on this single predicate
+        — they can never disagree.
+        """
+        return (
+            self._ask_question_handler is not None
+            and getattr(sdk, "HookMatcher", None) is not None
+        )
+
+    def _base_tools(self, sdk: _ClaudeSDK) -> list[str]:
+        """Native Claude Code tools exposed to the model.
+
+        ``Skill`` and ``ToolSearch`` are always present so MCP tool
+        definitions can be discovered on demand. ``AskUserQuestion`` is added
+        only when :meth:`_ask_user_question_enabled` — the tool would hang
+        headless without the PreToolUse intercept, so it's never exposed
+        without the bridge that answers it. OS-environment operations route
+        through Omnigent ``sys_os_*`` MCP tools, not the SDK's native
+        Bash/Read/Edit/Write.
+        """
+        tools = ["Skill", "ToolSearch"]
+        if self._ask_user_question_enabled(sdk):
+            tools.append("AskUserQuestion")
+        return tools
+
+    # The SDK awaits hook callbacks with no cap, so this is the human-answer
+    # ceiling; it matches the native path's 24h permission-hook timeout.
+    _ASK_QUESTION_HOOK_TIMEOUT_S: float = 86400.0
+
+    def _install_ask_user_question_hook(
+        self,
+        sdk: _ClaudeSDK,
+        options: Any,  # type: ignore[explicit-any]  # ClaudeAgentOptions — avoid a hard sdk import
+    ) -> None:
+        """
+        Register the in-process ``AskUserQuestion`` PreToolUse hook.
+
+        Claude Code's ``AskUserQuestion`` tool would normally open a terminal
+        picker — impossible under the headless SDK. This hook intercepts the
+        call, routes the questions through the Omnigent elicitation form (the
+        clickable card the web UI renders), and returns the user's selections
+        via ``updatedInput`` so Claude reports them as the tool result.
+
+        Allowing from PreToolUse skips ``can_use_tool``, so the hook runs the
+        TOOL_CALL policy check itself before showing the form.
+
+        No-op unless the adapter has wired an ``_ask_question_handler``; the
+        bridge is what reaches the active turn's elicitation round-trip.
+
+        :param sdk: The ``claude_agent_sdk`` module (or a test double).
+        :param options: ``ClaudeAgentOptions`` to mutate.
+        """
+        if not self._ask_user_question_enabled(sdk):
+            return
+        # Presence is guaranteed by _ask_user_question_enabled; fetch via
+        # getattr (not ``sdk.HookMatcher``) because ``HookMatcher`` isn't
+        # declared on the _ClaudeSDK protocol.
+        hook_matcher_cls = getattr(sdk, "HookMatcher")  # noqa: B009
+
+        def _deny(reason: str) -> dict[str, Any]:  # type: ignore[explicit-any]  # HookJSONOutput
+            # Fail closed: a path that can't produce answers denies, so Claude
+            # never falls through to a headless native picker that hangs.
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            }
+
+        async def handle_ask_user_question(
+            payload: Any,  # type: ignore[explicit-any]  # HookInput TypedDict
+            tool_use_id: str | None,  # noqa: ARG001 -- HookCallback signature
+            context: Any,  # type: ignore[explicit-any]  # HookContext  # noqa: ARG001 -- HookCallback signature
+        ) -> dict[str, Any]:  # type: ignore[explicit-any]  # HookJSONOutput
+            handler = self._ask_question_handler
+            if handler is None or not isinstance(payload, dict):
+                # Defensive / can't-happen (exposure is gated on the handler):
+                # deny deterministically rather than fall through to consent.
+                return _deny("AskUserQuestion unavailable via Omnigent")
+            tool_input = payload.get("tool_input") or {}
+            # A raised hook reaches the CLI as "no opinion" and falls back to
+            # native handling; deny instead. Cancellation still propagates.
+            try:
+                policy_result = await self._evaluate_tool_call_policy(
+                    "AskUserQuestion", tool_input
+                )
+                if getattr(policy_result, "behavior", None) == "deny":
+                    return _deny(
+                        getattr(policy_result, "message", "")
+                        or "Denied by Omnigent TOOL_CALL policy"
+                    )
+                updated_input = await handler(tool_input)
+            except Exception:
+                logger.exception("AskUserQuestion hook failed; denying the call")
+                return _deny("AskUserQuestion failed in Omnigent; ask in plain text instead.")
+            if isinstance(updated_input, str):
+                return _deny(updated_input)
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                    "updatedInput": updated_input,
+                }
+            }
+
+        hooks = dict(getattr(options, "hooks", None) or {})
+        entries = list(hooks.get("PreToolUse") or [])
+        entries.append(
+            hook_matcher_cls(
+                matcher="AskUserQuestion",
+                timeout=self._ASK_QUESTION_HOOK_TIMEOUT_S,
+                hooks=[handle_ask_user_question],
+            )
+        )
+        hooks["PreToolUse"] = entries
+        options.hooks = hooks
+
+    def _install_bash_policy_hook(
+        self,
+        sdk: _ClaudeSDK,
+        options: Any,  # type: ignore[explicit-any]  # ClaudeAgentOptions
+    ) -> None:
+        """Enforce Bash policies even when Claude skips permission prompts."""
+        from omnigent.native.native_policy_hook import (
+            evaluation_response_to_hook_output,
+            fail_closed_hook_output,
+        )
+
+        hook_matcher = getattr(sdk, "HookMatcher", None)
+        if hook_matcher is None:
+            raise RuntimeError("Native Bash requires SDK PreToolUse hook support")
+        consents = _RelayConsents()
+        evaluated = _RelayConsents()
+
+        async def gate_bash(payload: object, tool_use_id: str | None, _context: object) -> object:
+            agent_id = payload.get("agent_id") if isinstance(payload, dict) else None
+            key = json.dumps((agent_id, tool_use_id))
+            consents.discard(key)
+            evaluated.discard(key)
+            if not isinstance(payload, dict) or not isinstance(payload.get("tool_input"), dict):
+                return fail_closed_hook_output("PreToolUse", "Invalid Bash tool input")
+            try:
+                result = await self._evaluate_tool_call_policy("Bash", payload["tool_input"])
+            except Exception:
+                logger.exception("Bash policy hook failed; denying the call")
+                return fail_closed_hook_output("PreToolUse")
+            if getattr(result, "behavior", None) == "deny":
+                return evaluation_response_to_hook_output(
+                    "PreToolUse",
+                    {"result": "POLICY_ACTION_DENY", "reason": getattr(result, "message", "")},
+                )
+            if tool_use_id:
+                evaluated.record(key, payload["tool_input"])
+                if getattr(result, "behavior", None) == "allow":
+                    consents.record(key, payload["tool_input"])
+            # Policy approval must leave Claude's own permission rules in force.
+            return {}
+
+        hooks = dict(getattr(options, "hooks", None) or {})
+        entries = list(hooks.get("PreToolUse") or [])
+        entries.append(
+            hook_matcher(
+                matcher="Bash", timeout=self._ASK_QUESTION_HOOK_TIMEOUT_S, hooks=[gate_bash]
+            )
+        )
+        hooks["PreToolUse"] = entries
+        options.hooks = hooks
+
+        permission_gate = getattr(options, "can_use_tool", None)
+        if permission_gate is not None:
+
+            async def can_use_tool(
+                tool_name: str, tool_input: ToolArgs, perm_ctx: object
+            ) -> object:
+                if tool_name == "Bash":
+                    tool_use_id = getattr(perm_ctx, "tool_use_id", None)
+                    key = json.dumps((getattr(perm_ctx, "agent_id", None), tool_use_id))
+                    # Another hook can rewrite input after our policy evaluation.
+                    if tool_use_id and evaluated.consume(key, tool_input):
+                        if consents.consume(key, tool_input):
+                            from claude_agent_sdk import PermissionResultAllow
+
+                            return PermissionResultAllow()
+                        return await self._can_use_tool_for_permission(
+                            tool_name, tool_input, perm_ctx
+                        )
+                return await permission_gate(tool_name, tool_input, perm_ctx)
+
+            options.can_use_tool = can_use_tool
+
     async def _can_use_tool_for_permission(
         self,
         tool_name: str,
@@ -2306,10 +3967,9 @@ class ClaudeSDKExecutor(Executor):
         """
         Route a Claude SDK permission request through the Omnigent elicitation system.
 
-        Installed as ``options.can_use_tool`` when ``permission_mode`` is
-        not ``"bypassPermissions"`` and an elicitation handler has been wired
-        in by :class:`omnigent.runtime.harnesses._executor_adapter.ExecutorAdapter`.
-        Called by the SDK before each tool invocation.
+        Called when Claude requests permission. Bypass mode or an absent
+        elicitation handler allows without prompting. Bash reaches this
+        method directly because its PreToolUse hook already evaluated policy.
 
         :param tool_name: Name of the tool Claude wants to call,
             e.g. ``"Bash"``.
@@ -2332,12 +3992,7 @@ class ClaudeSDKExecutor(Executor):
             tool_name,
             tool_use_id,
         )
-        if self._elicitation_handler is None:
-            # No handler installed — grant by default. This branch is
-            # unreachable in normal operation (run_turn only sets
-            # can_use_tool when _elicitation_handler is not None), but
-            # is included for safety if the SDK ever calls the callback
-            # after the handler was cleared.
+        if self._permission_mode == "bypassPermissions" or self._elicitation_handler is None:
             return PermissionResultAllow()
         allowed = await self._elicitation_handler(tool_name, tool_input)
         if allowed:
@@ -2401,7 +4056,7 @@ class ClaudeSDKExecutor(Executor):
             return None
         # Omnigent's own tools are already TOOL_CALL-gated server-side via
         # the dispatch bridge / ProxyMcpManager — don't evaluate them twice.
-        if tool_name.startswith("mcp__omnigent__"):
+        if tool_name.startswith(_OMNIGENT_MCP_PREFIX):
             return None
         _verdict = await _policy_eval(
             "PHASE_TOOL_CALL",
@@ -2450,13 +4105,11 @@ class ClaudeSDKExecutor(Executor):
 
         Composes two independent gates, in order:
 
-        1. **TOOL_CALL policy** (always, when a ``_policy_evaluator`` is
+        1. **TOOL_CALL policy** (when a ``_policy_evaluator`` is
            wired): a hard DENY short-circuits to
-           :class:`~claude_agent_sdk.PermissionResultDeny`. This runs in
-           EVERY permission mode — including ``bypassPermissions`` — so
-           connector-native MCP tools can't slip past policy. ALLOW /
-           no-match falls through with no human interaction, preserving
-           ``bypassPermissions`` ergonomics for un-gated tools.
+           :class:`~claude_agent_sdk.PermissionResultDeny`. Claude only calls
+           this callback for permission prompts; native Bash uses a separate
+           PreToolUse policy hook to cover calls Claude approves automatically.
         2. **Human-consent elicitation** (only when the permission mode is
            NOT ``bypassPermissions`` and an elicitation handler is wired):
            the pre-existing per-tool approval prompt. Under
@@ -2469,16 +4122,10 @@ class ClaudeSDKExecutor(Executor):
         :param perm_ctx: :class:`claude_agent_sdk.ToolPermissionContext`.
         :returns: A :class:`~claude_agent_sdk.PermissionResult`.
         """
-        from claude_agent_sdk import PermissionResultAllow
-
         policy_result = await self._evaluate_tool_call_policy(tool_name, tool_input)
         if policy_result is not None:
             # Hard DENY from policy — block before execution.
             return policy_result
-        # Policy allowed (or no policy gate). Under bypassPermissions we
-        # never prompt; otherwise defer to the elicitation gate.
-        if self._permission_mode == "bypassPermissions" or self._elicitation_handler is None:
-            return PermissionResultAllow()
         return await self._can_use_tool_for_permission(tool_name, tool_input, perm_ctx)
 
     async def run_turn(
@@ -2499,6 +4146,13 @@ class ClaudeSDKExecutor(Executor):
         from claude_agent_sdk.types import StreamEvent as _StreamEvent
 
         cfg = config or ExecutorConfig()
+        try:
+            reasoning_effort = validate_effort(
+                cfg.extra.get("reasoning_effort"), "Claude Agent SDK", CLAUDE_EFFORTS
+            )
+        except ValueError as exc:
+            yield ExecutorError(message=describe_exception(exc), retryable=False)
+            return
 
         session_key = self._session_key(messages)
         crashed_reason = self._crashed_sessions.get(session_key)
@@ -2512,9 +4166,14 @@ class ClaudeSDKExecutor(Executor):
             return
         await self._evict_terminated_client(session_key)
         resume_session = session_key in self._clients
-        prompt = self._build_prompt(
-            messages,
-            resume_session=resume_session,
+        prompt = (
+            self._build_prompt(
+                messages,
+                resume_session=True,
+                after_interrupt=self._clients[session_key].interruption_marker_pending,
+            )
+            if resume_session
+            else await self._fresh_session_prompt(messages, cfg)
         )
         if not prompt:
             # Resumed sessions can have nothing new to say; signal turn
@@ -2522,22 +4181,60 @@ class ClaudeSDKExecutor(Executor):
             yield TurnComplete(response=None)
             return
 
-        # Build MCP tools from Omnigent tool schemas
-        mcp_tools = _build_mcp_tools(tools, self._tool_executor) if tools else []
+        state = self._clients.get(session_key)
+        if state is not None and prompt == "/compact" and state.mcp_control_timed_out:
+            # The busy CLI would hold the command, and a new one has nothing to compact.
+            yield ExecutorError(message=_MCP_BUSY_COMPACT_MESSAGE)
+            return
+        if state is not None and prompt != "/compact":
+            # Effort is a launch option, and a CLI busy with a timed-out MCP reconnect
+            # holds the prompt. Rebuild with history for conversational turns, but let
+            # /compact operate on the existing client's context.
+            rebuild = state.effort != reasoning_effort or state.mcp_control_timed_out
+            if not rebuild:
+                try:
+                    rebuild = not await self._reconnect_signed_in_mcp_servers(state)
+                except asyncio.CancelledError:
+                    self._evict_client_on_cancel(session_key, expected_client=state.client)
+                    raise
+            if rebuild:
+                await self._close_live_client(session_key, expected_client=state.client)
+                resume_session = False
+                prompt = await self._fresh_session_prompt(messages, cfg)
+
+        from omnigent.harnesses.claude_native.bridge import (
+            MANAGED_MCP_RELAY_MISSING_WARNING,
+            managed_mcp_relay_configured,
+        )
+        from omnigent.onboarding.ambient import claude_code_managed_mcp_present
 
         # Create MCP server config for Omnigent tools. The SDK's
         # ``McpServerConfig`` union is opaque to us — we pass through
         # whatever ``create_sdk_mcp_server`` returns.
         mcp_servers: dict[str, Any] = {}  # type: ignore[explicit-any]
-        if mcp_tools:
-            mcp_servers["omnigent"] = sdk.create_sdk_mcp_server(
-                name="omnigent",
+        # Tools a new client's CLI reaches through the managed relay entry instead.
+        managed_relay_tools: list[ToolSpec] | None = None
+        omnigent_tools_reachable = bool(tools)
+        managed_mcp = claude_code_managed_mcp_present()
+        if tools and managed_mcp:
+            # Claude Code refuses --mcp-config while an enterprise MCP config exists.
+            if not managed_mcp_relay_configured():
+                if session_key not in self._clients:
+                    logger.warning(MANAGED_MCP_RELAY_MISSING_WARNING)
+            elif self._tool_executor is not None:
+                managed_relay_tools = tools
+            omnigent_tools_reachable = managed_relay_tools is not None
+        elif tools:
+            mcp_servers[_OMNIGENT_MCP_SERVER_NAME] = sdk.create_sdk_mcp_server(
+                name=_OMNIGENT_MCP_SERVER_NAME,
                 version="1.0.0",
-                tools=mcp_tools,
+                tools=_build_mcp_tools(tools, self._tool_executor),
             )
+        if omnigent_tools_reachable:
             system_prompt = _augment_system_prompt_for_omnigent_mcp_tools(
                 system_prompt,
                 tools,
+                managed_entry=managed_relay_tools is not None,
             )
 
         # Build allowed_tools list.  OS-environment operations route
@@ -2557,7 +4254,7 @@ class ClaudeSDKExecutor(Executor):
         # When ``allowed_tools`` is empty the SDK omits ``--allowedTools``
         # entirely, letting Claude's normal permission flow apply.
         allowed_tools: list[str] = []
-        if self._permission_mode in ("auto", "bypassPermissions"):
+        if self._permission_mode in _OMNIGENT_TOOLS_PREAPPROVED_MODES:
             # Allow all Omnigent MCP tools (no per-call human gate needed)
             for schema in tools:
                 raw_tname = schema.get("name")
@@ -2576,27 +4273,59 @@ class ClaudeSDKExecutor(Executor):
         # to a ``databricks-*`` model: the Omnigent producer always resolves a
         # concrete model (spec > provider default > catalog default) before
         # spawning, so no ``databricks-*`` default is injected there.
-        model = cfg.model or self._model_override
-        if model is None and self._gateway_uses_databricks_profile:
-            if self._resolved_default_model is None:
-                self._resolved_default_model = await run_sync_on_thread(
-                    _resolve_databricks_claude_model, self._databricks_profile
-                )
-            model = self._resolved_default_model
+        model = cfg.model or await self._spec_or_default_model()
 
         # Build env: Databricks gateway settings derived from profile-backed
         # creds. CLAUDECODE removal happens around the subprocess spawn in
         # ``_get_or_create_client`` via ``_unset_env_var`` — setting it to
         # ``""`` here would still leave an empty key in the child env.
         env = dict(self._extra_env)
-        api_key_helper = env.pop(_CLAUDE_API_KEY_HELPER_ENV_KEY, None)
+        env["CLAUDE_AGENT_SDK_CLIENT_APP"] = "omnigent"
+        api_key_helper = self._model_auth_helper
+        env.pop(_CLAUDE_API_KEY_HELPER_ENV_KEY, None)
+        brokered = self._prepared_cli is not None and self._prepared_cli.model_access is not None
+        # Windows uses a Python helper instead of POSIX printf.
+        api_key_helper, static_api_key = _platform_safe_api_key_helper(api_key_helper)
         # Teach Claude Code this gateway's spellings so no model surface routes
         # to an id the gateway rejects: pins for the family aliases, rewrites
         # for the canonical ids the CLI names itself (the refusal-fallback).
         # No-op off the gateway transport.
-        model_overrides = await self._apply_gateway_model_vocabulary(env, api_key_helper)
-        settings_payload = _claude_settings_payload(api_key_helper, model_overrides)
+        model_overrides = await self._apply_gateway_model_vocabulary(
+            env, api_key_helper, static_api_key=static_api_key
+        )
+        # Translate the spec's host-skill filter into the SDK
+        # options. Falls back to ``"all"`` semantics when the
+        # field is malformed (the parser already validates, so
+        # this is belt-and-suspenders).
+        resolved = _resolve_skills_option(self._skills_filter) or _ResolvedSkills(
+            skills="all", setting_sources=None
+        )
+        # With no setting sources the CLI never reads a project's
+        # ``disableClaudeAiConnectors`` opt-out and would still auto-fetch the
+        # account's connectors; carry the opt-out in the launch settings.
+        hermetic = resolved.setting_sources == []
+        if hermetic:
+            # Claude Code builds older than that setting honor only this knob.
+            env[_CLAUDE_CODE_ENABLE_CLAUDEAI_MCP_ENV] = "false"
+        from omnigent.mcp_disabled_servers import apply_claude_settings
 
+        settings_payload = apply_claude_settings(
+            _claude_settings_payload(
+                None if brokered else api_key_helper,
+                model_overrides,
+                disable_claude_ai_connectors=hermetic,
+            ),
+            executor="claude-sdk",
+            active_harnesses=self._mcp_active_harnesses,
+            cwd=self._cwd,
+            # The SDK starts the CLI with this process's environment plus *env*.
+            env={**os.environ, **env},
+            setting_sources=(
+                resolved.setting_sources
+                if resolved.setting_sources is not None
+                else ("user", "project")
+            ),
+        )
         # Capture stderr from the CLI subprocess for diagnostics
         stderr_lines: list[str] = []
 
@@ -2631,18 +4360,10 @@ class ClaudeSDKExecutor(Executor):
         # they explicitly opted into. ``no-session-persistence``
         # stays because omnigent owns conversation persistence
         # via its own conversation store.
-        # OS-environment tools are provided via Omnigent ``sys_os_*``
-        # MCP tools (declared via ``os_env`` in the spec), not the
-        # SDK's native Bash/Read/Edit/Write. Keep Skill and ToolSearch in
-        # the base set so MCP definitions can be discovered on demand.
-        base_tools: list[str] = ["Skill", "ToolSearch"]
-        # Translate the spec's host-skill filter into the SDK
-        # options. Falls back to ``"all"`` semantics when the
-        # field is malformed (the parser already validates, so
-        # this is belt-and-suspenders).
-        resolved = _resolve_skills_option(self._skills_filter) or _ResolvedSkills(
-            skills="all", setting_sources=None
-        )
+        # Skill interpolation needs Bash, contained with the entire CLI.
+        base_tools: list[str] = self._base_tools(sdk)
+        if self._prepared_cli is not None and self._prepared_cli.sandboxed:
+            base_tools.append("Bash")
         # Bundle skills are exposed via the SDK's plugin mechanism.
         # The bundle's ``<bundle>/skills/<dir>/SKILL.md`` files are
         # discovered as plugin skills (no ``.claude/`` prefix needed
@@ -2651,8 +4372,19 @@ class ClaudeSDKExecutor(Executor):
         # ``name`` (and thus the skill-listing prefix) comes from
         # the manifest written at construction time.
         bundle_plugins: list[Any] = []  # type: ignore[explicit-any]  # SdkPluginConfig is a TypedDict — typed Any here to keep the import lazy
-        if self._bundle_dir is not None:
-            bundle_plugins.append({"type": "local", "path": str(self._bundle_dir)})
+        plugin_dir = (
+            self._prepared_cli.plugin_dir
+            if self._prepared_cli is not None and self._prepared_cli.sandboxed
+            else self._bundle_dir
+        )
+        if plugin_dir is not None and (plugin_dir / "skills").is_dir():
+            bundle_plugins.append({"type": "local", "path": str(plugin_dir)})
+        if resolved.setting_sources == [] and not self._gateway and not brokered:
+            env = {**_claude_user_settings_env(self._cwd), **env}
+        max_output_tokens = cfg.extra.get("max_tokens")
+        if max_output_tokens is not None:
+            max_output_tokens = int(max_output_tokens)
+            env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_output_tokens)
         options_kwargs: dict[str, Any] = {  # type: ignore[explicit-any]  # ClaudeAgentOptions accepts mixed-typed kwargs (str / list / dict / callable / etc.)
             "tools": base_tools,
             "system_prompt": system_prompt or None,
@@ -2664,12 +4396,17 @@ class ClaudeSDKExecutor(Executor):
             "settings": settings_payload,
             "stderr": _on_stderr,
             "include_partial_messages": True,
-            "include_hook_events": True,
             "skills": resolved.skills,
             "plugins": bundle_plugins,
-            "extra_args": {"no-session-persistence": None},
+            "extra_args": {"no-session-persistence": None, "replay-user-messages": None},
             "max_buffer_size": 10 * 1024 * 1024,
         }
+        if self._system_prompt_preset == "claude_code":
+            options_kwargs["system_prompt"] = {
+                "type": "preset",
+                "preset": "claude_code",
+                "append": system_prompt,
+            }
         # Only forward ``setting_sources`` when explicitly set.
         # ``None`` lets the SDK apply its default
         # (``["user", "project"]`` when ``skills`` is non-None).
@@ -2681,21 +4418,20 @@ class ClaudeSDKExecutor(Executor):
         # branch).
         if resolved.setting_sources is not None:
             options_kwargs["setting_sources"] = resolved.setting_sources
-        try:
-            reasoning_effort = validate_effort(
-                cfg.extra.get("reasoning_effort"), "Claude Agent SDK", CLAUDE_EFFORTS
-            )
-        except ValueError as exc:
-            yield ExecutorError(message=describe_exception(exc), retryable=False)
-            return
         if reasoning_effort is not None:
             options_kwargs["effort"] = reasoning_effort
+        if (
+            max_output_tokens is not None
+            and max_output_tokens <= _CLAUDE_CODE_MIN_THINKING_BUDGET_TOKENS
+        ):
+            options_kwargs["thinking"] = {"type": "disabled"}
         # Databricks opus/fable endpoints reject thinking.type="enabled"
         # (HTTP 400); they require "adaptive" instead (those tiers are
         # adaptive-only). Sonnet is fine, so scope to those tiers only.
         # This is Databricks-specific: it is gated on the ``databricks-
-        # claude-opus-`` / ``databricks-claude-fable-`` model prefixes, so
-        # it never fires for a generic gateway model.
+        # claude-opus-`` / ``databricks-claude-fable-`` model prefixes (and
+        # their ``system.ai.`` Unity Catalog spellings), so it never fires
+        # for a generic gateway model.
         if (
             self._gateway
             and isinstance(model, str)
@@ -2712,23 +4448,8 @@ class ClaudeSDKExecutor(Executor):
             options.model = model
         if self._cwd:
             options.cwd = self._cwd
-        # Install the unified can_use_tool gate. It runs the TOOL_CALL
-        # policy evaluation in EVERY permission mode — including
-        # ``bypassPermissions`` — so connector-native MCP tools
-        # (``mcp__github__*``, ``mcp__atlassian__*``) that execute inside
-        # the CLI subprocess are evaluated against Omnigent TOOL_CALL
-        # policy before they run, instead of bypassing policy entirely.
-        #
-        # The gate is no-friction when nothing matches: a policy ALLOW /
-        # no-match returns allow with no human prompt, so
-        # ``bypassPermissions`` ergonomics are preserved for un-gated
-        # tools. The human-consent elicitation half of the gate still only
-        # fires for non-bypass modes (see ``_can_use_tool_gate``).
-        #
-        # Install whenever EITHER a policy evaluator OR an elicitation
-        # handler is wired. Previously this only installed for non-bypass
-        # modes, which is why default ``claude-sdk`` sessions (which
-        # default to ``bypassPermissions``) had no per-tool TOOL_CALL gate.
+        # The permission callback only handles calls Claude would prompt for.
+        # Bash also needs PreToolUse policy enforcement in every mode.
         if (
             getattr(self, "_policy_evaluator", None) is not None
             or self._elicitation_handler is not None
@@ -2737,15 +4458,20 @@ class ClaudeSDKExecutor(Executor):
 
         self._install_subagent_router_hook(sdk, options, model)
         self._install_framework_context_hook(sdk, options, session_key)
+        self._install_ask_user_question_hook(sdk, options)
+        if "Bash" in base_tools:
+            self._install_bash_policy_hook(sdk, options)
 
         # Log the full configuration for debugging
         logger.info(
-            "ClaudeSDKExecutor: model=%s, gateway=%s, base_url=%s, tools=%d, thinking=%r",
+            "ClaudeSDKExecutor: model=%s, gateway=%s, base_url=%s, tools=%d, thinking=%r, "
+            "system_prompt_preset=%s",
             model or "(default)",
             self._gateway,
             env.get("ANTHROPIC_BASE_URL", "(not set)"),
             len(tools),
             options_kwargs.get("thinking"),
+            self._system_prompt_preset or "custom",
         )
 
         # Run the query, streaming events as they arrive.
@@ -2763,10 +4489,9 @@ class ClaudeSDKExecutor(Executor):
         observed_model: str | None = None
         system_diagnostics: list[str] = []
         terminal_error: str | None = None
+        terminal_auth_failure = False
+        auth_remediation = self._provider_auth_hint()
         compaction_occurred: bool = False
-        claude_session_id: str | None = None
-        compaction_transcript_path: pathlib.Path | None = None
-        compaction_transcript_offset: int | None = None
 
         # Track in-flight tool calls so we can emit ToolCallComplete
         # with the tool name and duration when results arrive.
@@ -2778,118 +4503,62 @@ class ClaudeSDKExecutor(Executor):
         # the complete AssistantMessage for the same content).
         got_stream_events = False
 
-        # Per-API-call prompt usage from the most recent ``message_start``
-        # stream event. A single user turn can drive MANY internal API
-        # calls (the SDK's tool loop), and ``ResultMessage.usage`` reports
-        # the CUMULATIVE total across all of them — so summing its cache
-        # buckets over-counts context, because each iteration re-sends the
-        # whole (growing) conversation and those prompt tokens get tallied
-        # once per call. For context-window fill we want only the LAST
-        # call's prompt size: that single prompt already contains the full
-        # conversation that carries into the next turn. We capture each
-        # ``message_start``'s ``message.usage`` here and keep the latest,
-        # mirroring how the openai-agents executor uses ``raw_responses[-1]``
-        # for ``context_tokens``. ``None`` until the first call starts.
+        # Usage of the most recent main-session API call. One user turn can
+        # drive many calls (the SDK's tool loop), and ``ResultMessage.usage``
+        # sums them all, so it counts the resent history once per call. Window
+        # fill is the LAST call's prompt plus its reply. Streaming providers
+        # report a call via ``message_start`` (prompt) and ``message_delta``
+        # (final output); non-streaming ones via the completed
+        # ``AssistantMessage.usage``. Subagent calls never count. ``None``
+        # until the first call is observed.
         last_call_usage: dict[str, Any] | None = None  # type: ignore[explicit-any]
+        # The streamed main-session call that ``message_delta`` completes;
+        # ``None`` when its ``message_start`` carried no usage.
+        open_main_call: dict[str, Any] | None = None  # type: ignore[explicit-any]
 
-        def _new_compact_summary_visible() -> bool:
-            if compaction_transcript_path is None or compaction_transcript_offset is None:
-                logger.warning(
-                    "Skipping Claude compaction checkpoint after stream failure: "
-                    "PreCompact did not provide a readable transcript boundary "
-                    "(session=%s).",
-                    claude_session_id,
-                )
-                return False
-
-            try:
-                with compaction_transcript_path.open("rb") as transcript:
-                    transcript.seek(compaction_transcript_offset)
-                    appended = transcript.read()
-            except OSError:
-                logger.warning(
-                    "Skipping Claude compaction checkpoint after stream failure: "
-                    "could not read appended transcript records (session=%s, path=%s).",
-                    claude_session_id,
-                    compaction_transcript_path,
-                    exc_info=True,
-                )
-                return False
-
-            for raw_line in appended.splitlines():
-                try:
-                    entry = json.loads(raw_line)
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    continue
-                if isinstance(entry, dict) and entry.get("isCompactSummary") is True:
-                    return True
-
-            logger.warning(
-                "Skipping Claude compaction checkpoint after stream failure: "
-                "no post-PreCompact summary record is visible yet (session=%s, path=%s).",
-                claude_session_id,
-                compaction_transcript_path,
-            )
-            return False
-
-        def _build_compaction_complete_event(
-            *, require_new_compact_summary: bool = False
-        ) -> ExecutorEvent | None:
+        def _build_compaction_complete_event() -> ExecutorEvent | None:
             from omnigent.inner.executor import CompactionComplete
 
-            assert claude_session_id is not None
-            if require_new_compact_summary and not _new_compact_summary_visible():
-                return None
-
-            compaction_tokens = 0
-            if turn_usage is not None:
-                compaction_tokens = turn_usage.get("context_tokens", 0) or 0
-
-            try:
-                from claude_agent_sdk import get_session_messages
-
-                messages = get_session_messages(claude_session_id, directory=self._cwd)
-                compacted_messages = [
-                    {
-                        "type": "message",
-                        "role": message.type,
-                        "content": message.message.get("content", []),
-                    }
-                    for message in messages
-                    if isinstance(message.message, dict)
-                ]
-            except Exception:  # noqa: BLE001
-                logger.warning(
-                    "Failed to read Claude post-compaction session messages "
-                    "(session=%s); preserving full server history instead of "
-                    "persisting an empty checkpoint.",
-                    claude_session_id,
-                    exc_info=True,
-                )
-                return None
-
+            compacted_messages = transcript.checkpoint_since(compaction_generation)
             if not compacted_messages:
                 logger.warning(
-                    "Claude post-compaction read returned no messages "
-                    "(session=%s); preserving full server history instead of "
-                    "persisting an empty checkpoint.",
-                    claude_session_id,
+                    "Claude compaction has no complete streamed checkpoint "
+                    "(session=%s); preserving full server history.",
+                    session_key,
                 )
                 return None
-
+            compaction_tokens = transcript.token_count
+            if turn_usage is not None:
+                compaction_tokens = turn_usage.get("context_tokens", 0) or compaction_tokens
             return CompactionComplete(
-                summary="[Claude Code compaction — context was automatically compacted]",
+                summary="[Claude Code compaction — context was compacted]",
                 token_count=compaction_tokens,
                 model=observed_model or model,
                 compacted_messages=compacted_messages,
             )
 
-        client = await self._get_or_create_client(
-            sdk,
-            session_key=session_key,
-            options=options,
-            model=model,
-        )
+        mcp_relay = None
+        cli_launcher = None
+        # Freeze the full turn environment before a new contained CLI starts.
+        if (managed_mcp or brokered) and session_key not in self._clients:
+            mcp_relay, cli_launcher = await self._prepare_managed_cli(
+                options, managed_relay_tools if managed_mcp else None
+            )
+        try:
+            client_state = await self._get_or_create_client_state(
+                sdk,
+                session_key=session_key,
+                options=options,
+                model=model,
+                **({"static_api_key": static_api_key} if static_api_key is not None else {}),
+            )
+        except BaseException:
+            await asyncio.to_thread(_release_client_cli, mcp_relay, cli_launcher)
+            raise
+        client = client_state.client
+        runtime_connection = client_state.runtime_connection
+        if mcp_relay is not None or cli_launcher is not None:
+            client_state.mcp_relay, client_state.cli_launcher = mcp_relay, cli_launcher
 
         # ── LLM_REQUEST policy evaluation ────────────────────────
         # If the executor adapter installed a ``_policy_evaluator``
@@ -2918,22 +4587,33 @@ class ClaudeSDKExecutor(Executor):
             _req_verdict = await _policy_eval("PHASE_LLM_REQUEST", _req_data)
             if _req_verdict.action == "POLICY_ACTION_DENY":
                 _deny_reason = _req_verdict.reason or "no reason given"
-                yield ExecutorError(message=f"LLM call denied by policy: {_deny_reason}")
+                yield ExecutorError(
+                    message=f"LLM call denied by policy: {_deny_reason}",
+                    runtime_connection=runtime_connection,
+                    preserve_session=self._has_replacement_client(session_key, client),
+                )
                 return
+
+        transcript = client_state.transcript
+        compaction_generation = transcript.generation
 
         notice_messages = messages
         if resume_session:
             notice_messages = []
-            for message in reversed(messages):
+            for message in reversed(without_tool_history(messages)):
                 if message.get("role") != "user":
                     break
                 notice_messages.insert(0, message)
+                if is_interruption_marker(message):
+                    break
         self._pending_framework_context[session_key] = "\n\n".join(
             notice
             for message in notice_messages
             if message.get("role") == "user"
             for notice in framework_notices(message.get("content"))
         )
+        if client_state is not None:
+            client_state.interrupted = False
         try:
             try:
                 sdk_prompt: str | AsyncIterator[_JsonObject]
@@ -2947,10 +4627,12 @@ class ClaudeSDKExecutor(Executor):
                     client.query(sdk_prompt, session_id=session_key),
                     timeout=_QUERY_START_TIMEOUT_SECONDS,
                 )
-            except asyncio.TimeoutError as exc:
+            except TimeoutError as exc:
                 raise TimeoutError(
                     f"Claude SDK query start timed out after {int(_QUERY_START_TIMEOUT_SECONDS)}s"
                 ) from exc
+            if client_state is not None:
+                client_state.interruption_marker_pending = False
             message_stream = client.receive_response()
             try:
                 while True:
@@ -2987,17 +4669,35 @@ class ClaudeSDKExecutor(Executor):
 
                         if evt_type == "message_start":
                             # Each ``message_start`` opens one API call and
-                            # carries that call's prompt-side usage
-                            # (input + cache buckets). Keep the latest so
-                            # ``context_tokens`` reflects the final call's
-                            # prompt — the true context size — instead of
-                            # ``ResultMessage.usage``'s cumulative sum across
-                            # every tool-loop iteration.
+                            # carries its prompt-side usage.
                             msg_obj = evt.get("message")
-                            if isinstance(msg_obj, dict):
-                                call_usage = msg_obj.get("usage")
-                                if isinstance(call_usage, dict) and call_usage:
-                                    last_call_usage = call_usage
+                            parent_id = getattr(stream_evt, "parent_tool_use_id", None)
+                            call_usage = _main_session_call_usage(
+                                msg_obj.get("usage") if isinstance(msg_obj, dict) else None,
+                                parent_id,
+                            )
+                            if parent_id is None:
+                                open_main_call = call_usage
+                            if call_usage is not None:
+                                last_call_usage = call_usage
+                            continue
+
+                        if evt_type == "message_delta":
+                            # Completes the open call's usage with its final
+                            # ``output_tokens`` (the reply).
+                            delta_usage = evt.get("usage")
+                            if (
+                                open_main_call is not None
+                                and isinstance(delta_usage, dict)
+                                and getattr(stream_evt, "parent_tool_use_id", None) is None
+                            ):
+                                open_main_call.update(
+                                    {
+                                        key: value
+                                        for key, value in delta_usage.items()
+                                        if isinstance(value, int) and value > 0
+                                    }
+                                )
                             continue
 
                         if evt_type == "content_block_start":
@@ -3059,7 +4759,22 @@ class ClaudeSDKExecutor(Executor):
                         _am_model = concrete_reported_model(getattr(assistant_msg, "model", None))
                         if _am_model is not None:
                             observed_model = _am_model
-                        if got_stream_events:
+                        if not got_stream_events and not getattr(assistant_msg, "error", None):
+                            # Without streaming, the completed message is the
+                            # only per-call usage (SDKs that expose it).
+                            call_usage = _main_session_call_usage(
+                                getattr(assistant_msg, "usage", None),
+                                getattr(assistant_msg, "parent_tool_use_id", None),
+                            )
+                            if call_usage is not None:
+                                last_call_usage = call_usage
+                        if getattr(assistant_msg, "error", None):
+                            # A failed API call (e.g. an apiKeyHelper that printed no
+                            # token) arrives as a ``<synthetic>`` message whose text is
+                            # the error, not a reply. The is_error ResultMessage that
+                            # follows fails the turn.
+                            pass
+                        elif got_stream_events:
                             # StreamEvents already emitted text. Emit the
                             # ToolCallRequest here, once the full
                             # ``tool_block.input`` has assembled — see the
@@ -3086,7 +4801,7 @@ class ClaudeSDKExecutor(Executor):
                                         # with the matching
                                         # :class:`ToolCallComplete`
                                         # by call_id.
-                                        metadata={"call_id": tool_block.id},
+                                        metadata=_tool_call_metadata(tool_block),
                                     )
                         else:
                             # No streaming — emit events from the full message.
@@ -3117,7 +4832,7 @@ class ClaudeSDKExecutor(Executor):
                                     yield ToolCallRequest(
                                         name=tool_block.name,
                                         args=tool_block.input,
-                                        metadata={"call_id": tool_block.id},
+                                        metadata=_tool_call_metadata(tool_block),
                                     )
 
                     elif isinstance(message, sdk.UserMessage):
@@ -3160,7 +4875,10 @@ class ClaudeSDKExecutor(Executor):
 
                     elif isinstance(message, sdk.ResultMessage):
                         result_msg = cast(_ResultMessageObj, message)
-                        claude_session_id = getattr(result_msg, "session_id", None)
+                        logger.info(
+                            "Claude CLI result received (is_error=%s)",
+                            getattr(result_msg, "is_error", None),
+                        )
                         if getattr(result_msg, "is_error", None):
                             # Harness-level failure (e.g. expired login). Surface
                             # as an executor error rather than assistant content.
@@ -3170,7 +4888,26 @@ class ClaudeSDKExecutor(Executor):
                                 self._agent_name,
                                 failure_text,
                             )
-                            terminal_error = failure_text
+                            error_status = getattr(result_msg, "api_error_status", None)
+                            # A rejected credential can arrive with text that names no auth
+                            # failure (an apiKeyHelper that minted no token), so the status
+                            # counts too.
+                            rejected = error_status in {401, 403}
+                            terminal_auth_failure = rejected or is_claude_auth_failure_text(
+                                failure_text
+                            )
+                            # Keep the next step in the message too: the REPL and
+                            # SDK stream render only code/message.
+                            failure_line = failure_text.rstrip(_TRAILING_PUNCTUATION)
+                            if rejected:
+                                terminal_error = (
+                                    "Claude SDK provider authentication failed"
+                                    f" (status={error_status}): {failure_line}. {auth_remediation}"
+                                )
+                            elif terminal_auth_failure:
+                                terminal_error = f"{failure_line}. {auth_remediation}"
+                            else:
+                                terminal_error = failure_text
                         elif not response_text and result_msg.result:
                             response_text = result_msg.result
                         raw_usage = getattr(result_msg, "usage", None)
@@ -3182,26 +4919,31 @@ class ClaudeSDKExecutor(Executor):
                             in_tok = raw_usage.get("input_tokens") or 0
                             out_tok = raw_usage.get("output_tokens") or 0
                             # ``context_tokens`` is window FILL, not a billing
-                            # sum: it must be a single prompt's size, not the
-                            # cumulative input across iterations (which re-sends
-                            # the conversation each tool-loop step and would
-                            # over-count K-fold on a K-call turn). Use the LAST
-                            # ``message_start`` call's prompt — input +
-                            # cache_creation + cache_read — which already holds
-                            # the full conversation carried into the next turn.
-                            # Mirrors openai-agents' ``raw_responses[-1]`` choice.
-                            # Fall back to the cumulative sum only when no
-                            # ``message_start`` was observed (e.g. non-streaming
-                            # paths), preserving a non-null value over None.
-                            ctx_src = last_call_usage if last_call_usage is not None else raw_usage
-                            ctx_in = ctx_src.get("input_tokens") or 0
-                            ctx_cc = ctx_src.get("cache_creation_input_tokens") or 0
-                            ctx_cr = ctx_src.get("cache_read_input_tokens") or 0
+                            # sum: the last main-session call's prompt and
+                            # reply. A turn total equals one call only when the
+                            # turn made one call (``num_turns`` counts the
+                            # tool loop's iterations).
+                            context_tokens: int | None = None
+                            if last_call_usage is not None:
+                                context_tokens = _call_context_tokens(last_call_usage)
+                            elif (
+                                getattr(result_msg, "num_turns", None) == 1
+                                and not compaction_occurred
+                            ):
+                                context_tokens = _call_context_tokens(raw_usage)
+                            elif client_state is not None and not compaction_occurred:
+                                # A multi-call total is not a measurement: keep
+                                # the previous reading rather than inflate it.
+                                context_tokens = client_state.last_context_tokens
                             turn_usage = {
                                 "input_tokens": in_tok,
                                 "output_tokens": out_tok,
                                 "total_tokens": in_tok + out_tok,
-                                "context_tokens": ctx_in + ctx_cc + ctx_cr,
+                                **(
+                                    {"context_tokens": context_tokens}
+                                    if context_tokens is not None
+                                    else {}
+                                ),
                                 **{
                                     k: v
                                     for k, v in raw_usage.items()
@@ -3222,6 +4964,15 @@ class ClaudeSDKExecutor(Executor):
                         subtype = system_msg.subtype
                         data = system_msg.data
 
+                        if subtype == "init":
+                            from omnigent.mcp_disabled_servers import claude_loaded_anyway
+
+                            for name in claude_loaded_anyway(
+                                _init_mcp_server_names(data),
+                                active_harnesses=self._mcp_active_harnesses,
+                            ):
+                                logger.warning("mcp_disabled_server_not_applied server=%s", name)
+
                         if subtype == "api_retry":
                             error_status = data.get("error_status")
                             retry_error = data.get("error", "unknown_error")
@@ -3240,23 +4991,12 @@ class ClaudeSDKExecutor(Executor):
                                 error_status in {401, 403}
                                 or retry_error == "authentication_failed"
                             ):
-                                if self._gateway_uses_databricks_profile:
-                                    auth_hint = "Check your selected ~/.databrickscfg profile."
-                                elif self._gateway:
-                                    auth_hint = (
-                                        "Check your provider's base URL and auth command "
-                                        "(ANTHROPIC_BASE_URL / gateway auth)."
-                                    )
-                                else:
-                                    auth_hint = (
-                                        "Check your Claude CLI login status "
-                                        "(`claude /status`) or API key configuration."
-                                    )
                                 terminal_error = (
                                     "Claude SDK provider authentication failed"
                                     f" ({retry_error}, status={error_status}). "
-                                    f"{auth_hint}"
+                                    f"{auth_remediation}"
                                 )
+                                terminal_auth_failure = True
                                 break
 
                             if error_status == 404:
@@ -3272,29 +5012,21 @@ class ClaudeSDKExecutor(Executor):
                                     f"({retry_error}, status={error_status}). "
                                     f"{endpoint_hint}"
                                 )
+                                terminal_auth_failure = False
                                 break
-                        elif getattr(system_msg, "hook_event_name", None) == "PreCompact":
-                            compaction_occurred = True
-                            hook_session_id = getattr(system_msg, "session_id", None)
-                            if hook_session_id is None and isinstance(data, dict):
-                                hook_session_id = data.get("session_id")
-                            if hook_session_id:
-                                claude_session_id = str(hook_session_id)
-                            hook_transcript_path = getattr(system_msg, "transcript_path", None)
-                            if hook_transcript_path is None and isinstance(data, dict):
-                                hook_transcript_path = data.get("transcript_path")
-                            if isinstance(hook_transcript_path, str) and hook_transcript_path:
-                                compaction_transcript_path = pathlib.Path(hook_transcript_path)
-                                try:
-                                    compaction_transcript_offset = (
-                                        compaction_transcript_path.stat().st_size
-                                    )
-                                except OSError:
-                                    compaction_transcript_offset = None
-                            logger.info("Claude SDK compaction detected (PreCompact hook)")
-                            from omnigent.inner.executor import CompactionStarted
+                        elif (
+                            (subtype == "status" and data.get("status") == "compacting")
+                            or subtype == "compact_boundary"
+                            or data.get("compact_result") == "success"
+                        ):
+                            # A call from before compaction no longer measures the window.
+                            last_call_usage = None
+                            open_main_call = None
+                            if not compaction_occurred:
+                                compaction_occurred = True
+                                from omnigent.inner.executor import CompactionStarted
 
-                            yield CompactionStarted()
+                                yield CompactionStarted()
                         else:
                             logger.info("Claude CLI system message: %s", data)
             finally:
@@ -3310,12 +5042,13 @@ class ClaudeSDKExecutor(Executor):
             # skips the boundary below. Evict the wedged client (no crash
             # mark) so the next turn rebuilds a fresh one and replays history
             # instead of reusing it and re-tripping the watchdog (#2109).
-            self._evict_client_on_cancel(session_key)
+            self._evict_client_on_cancel(session_key, expected_client=client)
             raise
         except Exception as exc:  # noqa: BLE001 — top-level executor error boundary; records crash and surfaces to caller
             self._pending_framework_context.pop(session_key, None)
-            self._crashed_sessions[session_key] = str(exc)
-            await self._close_live_client(session_key)
+            if client_state is not None and self._clients.get(session_key) is client_state:
+                self._crashed_sessions[session_key] = str(exc)
+            await self._close_live_client(session_key, expected_client=client)
             stderr_text = "\n".join(stderr_lines) if stderr_lines else "(no stderr captured)"
             diagnostics_text = (
                 "\n".join(system_diagnostics)
@@ -3328,10 +5061,8 @@ class ClaudeSDKExecutor(Executor):
                 stderr_text,
                 diagnostics_text,
             )
-            if compaction_occurred and claude_session_id:
-                compaction_event = _build_compaction_complete_event(
-                    require_new_compact_summary=True
-                )
+            if compaction_occurred:
+                compaction_event = _build_compaction_complete_event()
                 if compaction_event is not None:
                     yield compaction_event
             yield ExecutorError(
@@ -3343,6 +5074,8 @@ class ClaudeSDKExecutor(Executor):
                 usage=turn_usage
                 if turn_usage is not None
                 else _usage_from_observed_call(last_call_usage, observed_model or model),
+                runtime_connection=runtime_connection,
+                preserve_session=self._has_replacement_client(session_key, client),
             )
             return
         finally:
@@ -3352,22 +5085,51 @@ class ClaudeSDKExecutor(Executor):
         # or be cut short before its final usage is reported. In all of those
         # cases ``turn_usage`` is None and the context-occupancy meter would
         # freeze at the previous successful turn's value, hiding real window
-        # fill exactly when a session is in trouble. The latest prompt size
-        # was already observed from ``message_start`` (``last_call_usage``),
-        # so synthesize a usage dict from it — for the failure return below
-        # AND the completion path — and let the terminal event carry it.
-        # ``output_tokens`` is unknown on an incomplete turn, so it reports 0
-        # rather than guess. The full ``ResultMessage`` path above still wins
-        # whenever it runs.
+        # fill exactly when a session is in trouble. The latest call's usage
+        # was already observed (``last_call_usage``), so synthesize a usage
+        # dict from it — for the failure return below AND the completion
+        # path — and let the terminal event carry it. Billing
+        # ``output_tokens`` reports 0 on an incomplete turn rather than
+        # guess. The full ``ResultMessage`` path above still wins whenever
+        # it runs.
         if turn_usage is None:
             turn_usage = _usage_from_observed_call(last_call_usage, observed_model or model)
+        if client_state is not None and (turn_usage is not None or compaction_occurred):
+            # Compaction makes an older reading stale.
+            client_state.last_context_tokens = (
+                turn_usage.get("context_tokens") if turn_usage is not None else None
+            )
+
+        if client_state is not None and client_state.interrupted:
+            # The CLI's result for an interrupted query is not a turn outcome. Its compaction
+            # never reaches the server, so drop the compacted client and replay history next turn.
+            if compaction_occurred:
+                self._evict_client_on_cancel(session_key, expected_client=client)
+            yield TurnCancelled(usage=turn_usage, runtime_connection=runtime_connection)
+            return
 
         if terminal_error:
-            if compaction_occurred and claude_session_id:
+            if compaction_occurred:
                 compaction_event = _build_compaction_complete_event()
                 if compaction_event is not None:
                     yield compaction_event
-            yield ExecutorError(message=terminal_error, usage=turn_usage)
+            if terminal_auth_failure:
+                yield ExecutorError(
+                    message=terminal_error,
+                    usage=turn_usage,
+                    code=CLAUDE_AUTH_FAILED_CODE,
+                    title=CLAUDE_AUTH_FAILED_TITLE,
+                    remediation=auth_remediation,
+                    runtime_connection=runtime_connection,
+                    preserve_session=self._has_replacement_client(session_key, client),
+                )
+            else:
+                yield ExecutorError(
+                    message=terminal_error,
+                    usage=turn_usage,
+                    runtime_connection=runtime_connection,
+                    preserve_session=self._has_replacement_client(session_key, client),
+                )
             return
 
         # ── LLM_RESPONSE policy evaluation ───────────────────────
@@ -3384,27 +5146,78 @@ class ClaudeSDKExecutor(Executor):
             _resp_verdict = await _policy_eval("PHASE_LLM_RESPONSE", _resp_data)
             if _resp_verdict.action == "POLICY_ACTION_DENY":
                 _deny_reason = _resp_verdict.reason or "no reason given"
-                if compaction_occurred and claude_session_id:
+                if compaction_occurred:
                     compaction_event = _build_compaction_complete_event()
                     if compaction_event is not None:
                         yield compaction_event
-                yield ExecutorError(message=(f"LLM response denied by policy: {_deny_reason}"))
+                yield ExecutorError(
+                    message=f"LLM response denied by policy: {_deny_reason}",
+                    usage=turn_usage,
+                    runtime_connection=runtime_connection,
+                    preserve_session=self._has_replacement_client(session_key, client),
+                )
                 return
 
         _notify_usage_from_dict(model=model, usage=turn_usage)
 
-        if compaction_occurred and claude_session_id:
+        if compaction_occurred:
             compaction_event = _build_compaction_complete_event()
             if compaction_event is not None:
                 yield compaction_event
 
-        yield TurnComplete(response=response_text, usage=turn_usage)
+        logger.info("ClaudeSDKExecutor: turn complete")
+        yield TurnComplete(
+            response=response_text, usage=turn_usage, runtime_connection=runtime_connection
+        )
+
+    async def _spec_or_default_model(self) -> str | None:
+        """
+        Return the spec model, or the workspace default for an unpinned
+        Databricks-profile session, resolved once per executor.
+
+        :returns: The model id, or ``None`` to let the SDK pick its default.
+        """
+        if self._model_override is None and self._gateway_uses_databricks_profile:
+            if self._resolved_default_model is None:
+                self._resolved_default_model = await run_sync_on_thread(
+                    _resolve_databricks_claude_model, self._databricks_profile
+                )
+            return self._resolved_default_model
+        return self._model_override
+
+    async def _fresh_session_prompt(
+        self, messages: list[Message], cfg: ExecutorConfig
+    ) -> str | list[_JsonObject]:
+        """
+        Build the first prompt for a newly launched client.
+
+        Prior history is replayed within a share of the turn model's context
+        window, so a long session still fits after its client restarts.
+
+        :param messages: Conversation history as inner :class:`Message` dicts.
+        :param cfg: The turn's executor config, carrying any model override.
+        :returns: The prompt from :meth:`_build_prompt`.
+        """
+        budget = None
+        if _has_replayable_history(messages):
+            base_model = self._model_override if cfg.model else await self._spec_or_default_model()
+            # Off-loop: the window lookup may fetch the model catalog.
+            window = await run_sync_on_thread(
+                _resolve_replay_context_window,
+                self._context_window,
+                base_model,
+                cfg.model,
+            )
+            budget = int(window * _REPLAYED_HISTORY_WINDOW_SHARE)
+        return self._build_prompt(messages, resume_session=False, history_token_budget=budget)
 
     @staticmethod
     def _build_prompt(
         messages: list[Message],
         *,
         resume_session: bool,
+        history_token_budget: int | None = None,
+        after_interrupt: bool = False,
     ) -> str | list[_JsonObject]:
         """
         Build the prompt for the SDK.
@@ -3425,15 +5238,23 @@ class ClaudeSDKExecutor(Executor):
         :param resume_session: ``True`` when the SDK session
             already has prior turns cached (no need to replay
             history).
+        :param history_token_budget: Estimated tokens the replayed
+            history may use, e.g. ``100000``. The newest prior messages
+            that fit are kept behind a marker counting the omitted ones;
+            ``None`` replays every prior message.
+        :param after_interrupt: ``True`` when the resumed session's
+            interruption marker has not been delivered yet.
         :returns: A plain string prompt, or a list of Anthropic
             API content block dicts when multimodal blocks are
             present in the latest user message.
         """
         if resume_session:
-            return ClaudeSDKExecutor._extract_trailing_user_content(messages)
+            # The live session already holds its tool items; only a fresh one replays them.
+            return ClaudeSDKExecutor._extract_trailing_user_content(
+                without_tool_history(messages), after_interrupt=after_interrupt
+            )
 
-        user_messages = [msg for msg in messages if msg.get("role") == "user"]
-        if len(messages) <= 1 or len(user_messages) <= 1:
+        if not _has_replayable_history(messages):
             return ClaudeSDKExecutor._extract_latest_user_content(messages)
 
         # Check if the latest user message is multimodal — if so,
@@ -3441,21 +5262,34 @@ class ClaudeSDKExecutor(Executor):
         # latest message's content blocks for native multimodal
         # delivery to the Anthropic API.
         latest_content = ClaudeSDKExecutor._extract_latest_user_content(messages)
-        prior = messages[:-1] if messages else []
+        latest_index = max(i for i, msg in enumerate(messages) if msg.get("role") == "user")
+        prior = messages[:latest_index] + messages[latest_index + 1 :]
+
+        kept: list[list[_JsonObject]] = []
+        remaining_tokens = history_token_budget
+        for msg in reversed(prior):
+            rendered = _render_prior_message(msg)
+            if remaining_tokens is not None:
+                remaining_tokens -= _estimated_replay_tokens(rendered)
+                if remaining_tokens < 0:
+                    break
+            kept.append(rendered)
 
         prior_blocks: list[_JsonObject] = [_text_block("Conversation so far:")]
-        for msg in prior:
-            role = str(msg.get("role", "user")).replace("_", " ")
-            raw_content = msg.get("content")
-            rendered = [] if raw_content is None else _render_prior_content_blocks(raw_content)
-            if not rendered:
-                rendered = [_text_block("")]
-            # Label the message inline when it opens with text; an attachment
-            # that leads the message gets the label on its own line instead.
-            if rendered[0].get("type") == "text":
-                rendered[0] = _text_block(f"{role}: {rendered[0]['text']}")
-            else:
-                rendered.insert(0, _text_block(f"{role}:"))
+        omitted = len(prior) - len(kept)
+        if omitted:
+            logger.info(
+                "ClaudeSDKExecutor: replaying %d of %d prior messages within %d tokens",
+                len(kept),
+                len(prior),
+                history_token_budget,
+            )
+            prior_blocks.append(
+                _text_block(
+                    f"[Earlier messages omitted to fit the model's context window: {omitted}.]"
+                )
+            )
+        for rendered in reversed(kept):
             prior_blocks.extend(rendered)
         prior_blocks.append(_text_block(""))
         prior_blocks.append(
@@ -3506,6 +5340,8 @@ class ClaudeSDKExecutor(Executor):
     @staticmethod
     def _extract_trailing_user_content(
         messages: list[Message],
+        *,
+        after_interrupt: bool = False,
     ) -> str | list[_JsonObject]:
         """
         Extract the trailing run of consecutive user messages for the SDK.
@@ -3527,6 +5363,8 @@ class ClaudeSDKExecutor(Executor):
         survive.
 
         :param messages: Conversation history.
+        :param after_interrupt: ``True`` when an interruption marker in
+            the run has not been delivered yet, so it is sent too.
         :returns: A string prompt, or a list of Anthropic content
             block dicts when the trailing run is multimodal.
         """
@@ -3545,6 +5383,11 @@ class ClaudeSDKExecutor(Executor):
                     # Compaction may emit no assistant text; keep it out of later prompts.
                     if not trailing:
                         return "/compact"
+                    break
+                # The live session already received the user input before an interruption.
+                if is_interruption_marker(msg):
+                    if after_interrupt:
+                        trailing.append(msg)
                     break
                 trailing.append(msg)
             else:

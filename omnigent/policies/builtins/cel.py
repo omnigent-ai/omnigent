@@ -8,11 +8,15 @@ loops, no file I/O.
 The expression receives the full ``PolicyEvent`` dict as an
 ``event`` variable and must return a map with a ``result`` key
 (``"DENY"``, ``"ASK"``, or ``"ALLOW"``) and an optional
-``"reason"`` and/or ``"state_updates"`` key. Non-map returns abstain.
+``"reason"`` and/or ``"state_updates"`` key. ``null`` or a map without a
+``result`` abstains; any other value (e.g. a bare ``bool``) abstains and logs
+a warning, because it is almost always a mistake.
 ``state_updates`` must be a list of maps shaped
 ``{"key": string, "action": "set"|"increment"|"delete"|"append", "value": any}``.
 ``value`` is required for ``set``, ``increment``, and ``append``, and ignored
 for ``delete``.
+Keys beginning with ``_policy_`` belong to the runtime and cannot be changed
+by CEL expressions.
 
 Register statically in an agent's YAML, or dynamically on a running
 session via the policy API.
@@ -25,7 +29,9 @@ Static, in an agent ``config.yaml`` (``policies:`` block, parsed by
         type: function
         handler: omnigent.policies.builtins.cel.cel_policy
         factory_params:
-          expression: 'event.type == "tool_call" && event.data.name == "sys_os_shell"'
+          expression: >-
+            event.type == "tool_call" && event.data.name == "sys_os_shell"
+            ? {"result": "DENY"} : {"result": "ALLOW"}
           reason: Shell access is blocked.
 
 Static, in a bundled agent spec (``guardrails.policies``, parsed by
@@ -40,10 +46,14 @@ NOT read ``factory_params``)::
           function:
             path: omnigent.policies.builtins.cel.cel_policy
             arguments:
-              expression: 'event.type == "tool_call" && event.data.name == "sys_os_shell"'
+              expression: >-
+                event.type == "tool_call" && event.data.name == "sys_os_shell"
+                ? {"result": "DENY"} : {"result": "ALLOW"}
               reason: Shell access is blocked.
 
-Dynamic, via the session policy API::
+Dynamic, via the session policy API:
+
+.. code-block:: http
 
     POST /v1/sessions/{session_id}/policies
     {
@@ -51,7 +61,7 @@ Dynamic, via the session policy API::
         "type": "python",
         "handler": "omnigent.policies.builtins.cel.cel_policy",
         "factory_params": {
-            "expression": "event.type == \\"tool_call\\" && event.data.name == \\"sys_os_shell\\"",
+            "expression": "event.target == 'sys_os_shell' ? {'result': 'DENY'} : null",
             "reason": "Shell access is blocked."
         }
     }
@@ -61,26 +71,134 @@ CEL reference: https://cel.dev/overview/cel-overview
 
 from __future__ import annotations
 
+import functools
 import logging
+import math
+import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import cast
 
 try:
     import celpy
     import celpy.celtypes
+    from celpy import Environment, Runner
     from celpy.adapter import json_to_cel
     from celpy.celparser import CELParseError
-    from celpy.evaluation import CELEvalError
+    from celpy.celtypes import DurationType
+    from celpy.evaluation import Activation, CELEvalError, Evaluator, Result, base_functions
+    from lark import Tree
 except ImportError:
     celpy = None  # type: ignore[assignment]
 
+from omnigent.policies.function import _build_event
 from omnigent.policies.schema import (
     PolicyCallable,
     PolicyEvent,
     PolicyResponse,
+    is_reserved_state_key,
     request_user_text,
 )
+from omnigent.policies.types import INITIAL_USAGE, EvaluationContext
+from omnigent.spec.types import Phase
 
 _log = logging.getLogger(__name__)
+
+# Engines are rebuilt for every evaluation, so compiled programs are reused
+# across builds from a bounded cache. A multi-KB expression's AST is up to ~1 MB.
+_PROGRAM_CACHE_SIZE = 64
+_MAX_VALIDATION_SOURCE_LENGTH = 16_384
+_MAX_VALIDATION_STEPS = 50_000
+_MAX_VALIDATION_VALUE_WORK = 500_000
+_DURATION_COMPONENT = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)([a-z]+)")
+
+
+class _ValidationLimitExceeded(RuntimeError):
+    """Stop the interpreter without becoming a suppressible CEL error value."""
+
+
+@dataclass
+class _ValidationBudget:
+    """Work shared by all phases and macro evaluations of one creation request."""
+
+    steps: int
+    value_work: int
+
+    def step(self) -> None:
+        self.steps -= 1
+        if self.steps < 0:
+            raise _ValidationLimitExceeded
+
+    def check_value(self, value: object) -> None:
+        """Charge intermediate values too, including repeated container references."""
+        self.value_work -= 1 + (len(value) if isinstance(value, (str, bytes)) else 0)
+        if self.value_work < 0:
+            raise _ValidationLimitExceeded
+        if isinstance(value, Mapping):
+            for key, item in value.items():
+                self.check_value(key)
+                self.check_value(item)
+        elif isinstance(value, list):
+            for item in value:
+                self.check_value(item)
+
+
+def _validation_modulo(left: Result, right: Result) -> Result:
+    """Keep Python string formatting from allocating before a budget checkpoint."""
+    if isinstance(left, (str, bytes)):
+        raise TypeError("CEL remainder requires numbers")
+    return base_functions["_%_"](left, right)
+
+
+def _validation_duration(value: Result) -> DurationType:
+    """Parse one component at a time instead of CEL's nested, backtracking regex."""
+    if not isinstance(value, str):
+        return DurationType(value)
+    position = 1 if value.startswith(("+", "-")) else 0
+    components: list[float] = []
+    while position < len(value):
+        match = _DURATION_COMPONENT.match(value, position)
+        if match is None or match[2] not in DurationType.scale:
+            raise ValueError("Invalid CEL duration")
+        components.append(float(match[1]) * DurationType.scale[match[2]])
+        position = match.end()
+    if not components:
+        raise ValueError("Invalid CEL duration")
+    seconds = (-1 if value.startswith("-") else 1) * math.fsum(components)
+    if not DurationType.MinSeconds <= seconds <= DurationType.MaxSeconds:
+        raise ValueError("CEL duration is out of range")
+    # Construct from a timedelta so no untrusted string reaches CEL's parser.
+    return DurationType(timedelta(seconds=seconds))
+
+
+def _bounded_cel_error_repr(self: CELEvalError) -> str:
+    """Keep nested error diagnostics independent of argument and AST size."""
+    return f"{type(self).__name__}(line={self.line}, column={self.column})"
+
+
+if celpy is not None:
+    # cel-python embeds error reprs in new errors, exponentially re-escaping them.
+    # Patch the shared type: all()/exists() bypass per-program operator overrides.
+    celpy.CELEvalError.__repr__ = _bounded_cel_error_repr
+
+    class _ValidationEvaluator(Evaluator):
+        """Creation-only interpreter; cached runners retain their runtime behavior."""
+
+        def __init__(self, ast: Tree, activation: Activation, budget: _ValidationBudget) -> None:
+            super().__init__(ast=ast, activation=activation)
+            self.budget = budget
+
+        def _visit_tree(self, tree: Tree) -> Result:
+            # visit_children() calls _visit_tree() directly, bypassing visit().
+            self.budget.step()
+            value = super()._visit_tree(tree)
+            self.budget.check_value(value)
+            return value
+
+        def sub_evaluator(self, ast: Tree) -> _ValidationEvaluator:
+            """Share the remaining work with every nested macro invocation."""
+            return _ValidationEvaluator(ast, self.activation, self.budget)
 
 
 def cel_policy(
@@ -92,8 +210,10 @@ def cel_policy(
 
     The expression must return a map with a ``result`` key
     (``"DENY"``, ``"ASK"``, or ``"ALLOW"``) and an optional
-    ``"reason"`` and/or ``"state_updates"`` key. Returning ``None``
-    or a map without a valid ``result`` abstains (ALLOW).
+    ``"reason"`` and/or ``"state_updates"`` key. Returning ``null``
+    or a map without a valid ``result`` abstains (ALLOW). Other
+    non-decision values (e.g. a bare ``bool``) and unknown ``result``
+    values also abstain, and log a warning once per expression.
     ``state_updates`` must be a list of maps shaped
     ``{"key": string, "action": "set"|"increment"|"delete"|"append", "value": any}``.
     ``value`` is required for ``set``, ``increment``, and ``append``,
@@ -126,32 +246,21 @@ def cel_policy(
             "Install it with: pip install cel-python"
         )
 
-    env = celpy.Environment()
+    # Environment() raises the recursion limit deep expressions need; cache
+    # hits skip it, so keep that side effect on every build.
+    Environment()
     try:
-        ast = env.compile(expression)
+        prog = _compile(expression)
     except CELParseError as exc:
         _log.warning("CEL compile error: %s", exc)
         raise ValueError(f"CEL policy: compile error in expression: {exc}") from exc
 
-    prog = env.program(ast)
     _result_key = celpy.celtypes.StringType("result")
     _reason_key = celpy.celtypes.StringType("reason")
     _state_updates_key = celpy.celtypes.StringType("state_updates")
 
     def evaluate(event: PolicyEvent) -> PolicyResponse | None:
-        # llm_client is a live object used by Python policy callables;
-        # CEL expressions cannot call methods on it and json_to_cel would
-        # raise ValueError trying to convert it.
-        cel_event = {k: v for k, v in event.items() if k != "llm_client"}
-        # REQUEST-phase ``data`` is now the structured dict
-        # ({"user_content", "attachments"}) from the input gate, but CEL
-        # expressions authored against the request phase expect the user text as
-        # a bare string (e.g. ``event.data.contains("secret")``). Project it back
-        # to that string so existing request-phase CEL policies keep matching — a
-        # map here would silently fail-open (string ops raise -> abstain -> ALLOW,
-        # and ``==`` against a string is just false).
-        if event.get("type") == "request":
-            cel_event["data"] = request_user_text(event.get("data"))
+        cel_event = _cel_event(event)
         try:
             result = prog.evaluate({"event": json_to_cel(cel_event)})
         except (CELEvalError, ValueError, TypeError):
@@ -162,12 +271,17 @@ def cel_policy(
             return None
 
         if not isinstance(result, celpy.celtypes.MapType):
+            if result is not None and not isinstance(result, celpy.celtypes.NullType):
+                _warn_non_decision(expression, f"a {type(result).__name__} instead of a map")
             return None
 
         if _result_key not in result:
             return None
         verdict = str(result[_result_key]).upper()
         if verdict not in ("DENY", "ASK", "ALLOW"):
+            # Name only the type: the value can carry event content.
+            result_type = type(result[_result_key]).__name__
+            _warn_non_decision(expression, f"a {result_type} result other than DENY, ASK or ALLOW")
             return None
 
         out: PolicyResponse = {"result": verdict}  # type: ignore[typeddict-item]
@@ -179,10 +293,193 @@ def cel_policy(
             state_updates = _plain_cel_value(result[_state_updates_key])
             if not isinstance(state_updates, list):
                 raise TypeError("CEL policy: state_updates must be a list of maps.")
+            # Approval checkpoints may only be written by trusted runtime policies.
+            for update in state_updates:
+                if isinstance(update, dict):
+                    key = update.get("key")
+                    if isinstance(key, str) and is_reserved_state_key(key):
+                        raise ValueError("CEL policy: state_updates cannot change reserved keys.")
             out["state_updates"] = state_updates  # type: ignore[typeddict-item]
         return out
 
     return evaluate
+
+
+@functools.lru_cache(maxsize=_PROGRAM_CACHE_SIZE)
+def _compile(expression: str) -> Runner:
+    """
+    Parse and program a CEL expression, memoised per process.
+
+    The interpreted runner is reentrant: each ``evaluate`` call builds its
+    own evaluator and activation and only reads the shared AST. Parse
+    errors are not cached, so invalid expressions raise on every call.
+
+    :param expression: CEL source text.
+    :returns: A runner ready to evaluate.
+    :raises CELParseError: If the expression has syntax errors.
+    """
+    env = Environment()
+    return env.program(env.compile(expression))
+
+
+def _cel_event(event: PolicyEvent) -> dict[str, object]:
+    """
+    Project a policy event onto the value CEL expressions see as ``event``.
+
+    :param event: The policy event, e.g. ``{"type": "response", "data": "Done."}``.
+    :returns: The event without its live ``llm_client``, with REQUEST-phase
+        ``data`` reduced to the user's text.
+    """
+    # llm_client is a live object used by Python policy callables;
+    # CEL expressions cannot call methods on it and json_to_cel would
+    # raise ValueError trying to convert it.
+    cel_event: dict[str, object] = {k: v for k, v in event.items() if k != "llm_client"}
+    # Request policies expect the user text as a string (``event.data.contains``);
+    # the input gate's structured map would make their string ops fail open.
+    if event.get("type") == "request":
+        cel_event["data"] = request_user_text(event.get("data"))
+    return cel_event
+
+
+# Payloads that match no tool, model or text, so a dry run reaches the same
+# type-specific field accesses an unrelated real event would.
+_DRY_RUN_CONTENT: dict[Phase, object] = {
+    Phase.REQUEST: {"user_content": "", "attachments": []},
+    Phase.TOOL_CALL: {"name": "", "arguments": {}},
+    Phase.TOOL_RESULT: {"result": ""},
+    Phase.RESPONSE: "",
+    Phase.LLM_REQUEST: {
+        "model": "",
+        "messages_count": 0,
+        "tools_count": 0,
+        "system_prompt_preview": "",
+        "last_user_message": "",
+    },
+    Phase.LLM_RESPONSE: {"model": "", "text_preview": "", "tool_calls_count": 0},
+}
+
+
+def _dry_run_event(phase: Phase) -> PolicyEvent:
+    """
+    Build the event a policy receives in *phase*, with neutral values.
+
+    Uses the runtime's event builder plus the identity and usage fields the
+    engine injects, so a dry run sees every field a real event carries.
+
+    :param phase: The enforcement point, e.g. ``Phase.TOOL_CALL``.
+    :returns: An event without user content.
+    """
+    is_tool_phase = phase in (Phase.TOOL_CALL, Phase.TOOL_RESULT)
+    tool_call = _DRY_RUN_CONTENT[Phase.TOOL_CALL]
+    return _build_event(
+        EvaluationContext(
+            phase=phase,
+            content=_DRY_RUN_CONTENT[phase],
+            tool_name="" if is_tool_phase else None,
+            actor={"run_as": "", "client_id": ""},
+            request_data=tool_call if phase is Phase.TOOL_RESULT else None,
+            session_state={},
+            usage=dict(INITIAL_USAGE),
+            model="",
+            conversation_id="",
+        )
+    )
+
+
+def _contains_eval_error(value: object, budget: _ValidationBudget) -> bool:
+    """
+    Whether an evaluation result holds an error that CEL returned instead of raising.
+
+    :param value: A value returned by ``Runner.evaluate``, e.g. the map from
+        ``{"result": event.data.name == "x" ? "DENY" : "ALLOW"}`` on a request.
+    :param budget: The remaining work for this creation request.
+    :returns: ``True`` when the value, or a value nested in it, is a ``CELEvalError``.
+    """
+    budget.step()
+    if isinstance(value, CELEvalError):
+        return True
+    if isinstance(value, Mapping):
+        return any(_contains_eval_error(item, budget) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_eval_error(item, budget) for item in value)
+    return False
+
+
+def validate_cel_policy_params(factory_params: dict[str, object]) -> str | None:
+    """
+    Explain why CEL policy arguments would not enforce, before they are stored.
+
+    Compiles the expression, then evaluates it on one neutral event per phase
+    with a shared interpreter-step and intermediate-value work budget.
+    Session policies see every phase, and an expression that fails here would
+    abstain or fail closed on such events instead of deciding them.
+
+    :param factory_params: Schema-checked :func:`cel_policy` arguments, e.g.
+        ``{"expression": 'event.type == "tool_call" ? {"result": "ASK"} : null'}``.
+    :returns: An error naming the failing phase, or ``None`` when the
+        expression evaluates on every phase.
+    """
+    expression = cast(str, factory_params["expression"])
+    if len(expression) > _MAX_VALIDATION_SOURCE_LENGTH:
+        return f"CEL policy: expression exceeds {_MAX_VALIDATION_SOURCE_LENGTH} characters."
+    budget = _ValidationBudget(_MAX_VALIDATION_STEPS, _MAX_VALIDATION_VALUE_WORK)
+    # Environment() raises the recursion limit deep expressions need.
+    Environment()
+    try:
+        program = _compile(expression)
+    except CELParseError as exc:
+        return f"CEL policy: compile error in expression: {exc}"
+    for phase in _DRY_RUN_CONTENT:
+        activation = {"event": json_to_cel(_cel_event(_dry_run_event(phase)))}
+        try:
+            base_activation = program.new_activation()
+            # Keep the duration type name separate from its validation-only constructor.
+            base_activation.identifiers.load_annotations({"duration": DurationType})
+            base_activation.functions = base_activation.functions.new_child(
+                {"_%_": _validation_modulo, "duration": _validation_duration}
+            )
+            evaluator = _ValidationEvaluator(program.ast, base_activation, budget)
+            failed = _contains_eval_error(evaluator.evaluate(activation), budget)
+        except _ValidationLimitExceeded:
+            return (
+                f"CEL policy: expression exceeds the validation work limit on a {phase.value} "
+                "event. Simplify the expression or reduce nested collection operations."
+            )
+        except RecursionError:
+            return (
+                f"CEL policy: expression is nested too deeply to evaluate a {phase.value} event."
+            )
+        # cel-python raises some failures as plain Python errors, e.g. OverflowError from int().
+        except Exception:  # noqa: BLE001
+            failed = True
+        if failed:
+            return (
+                f"CEL policy: expression fails to evaluate a {phase.value} event, so those "
+                "events would not get its decision. Guard fields that some events lack, e.g. "
+                'event.type == "tool_call" && event.data.name == "sys_os_shell", '
+                "or has(event.session_state.count)."
+            )
+    return None
+
+
+@functools.lru_cache(maxsize=_PROGRAM_CACHE_SIZE)
+def _warn_non_decision(expression: str, description: str) -> None:
+    """
+    Warn that an expression returned a value that is not a decision.
+
+    Memoised so each distinct problem logs once per process rather than on
+    every event, since policy engines are rebuilt for every evaluation.
+
+    :param expression: CEL source text, truncated in the log message.
+    :param description: What the expression returned, e.g.
+        ``"a BoolType instead of a map"``.
+    """
+    _log.warning(
+        "CEL policy expression returned %s, so the policy abstained. "
+        'Return a map such as {"result": "DENY"}. Expression: %.200s',
+        description,
+        expression,
+    )
 
 
 def _plain_cel_value(value: object) -> object:
@@ -252,6 +549,9 @@ POLICY_REGISTRY: list[dict[str, object]] = (
                             '"set"|"increment"|"delete"|"append", "value": any}; '
                             "`value` is required for set/increment/append and ignored "
                             "for delete. "
+                            "Keys beginning with `_policy_` are reserved for the runtime. "
+                            "Attempting to update one denies the event and discards this "
+                            "CEL result's entire state-update list. "
                             "Event fields: "
                             'event.type ("request"|"tool_call"|"tool_result"|'
                             '"response"|"llm_request"|"llm_response"|"output_logged"); '
@@ -264,6 +564,11 @@ POLICY_REGISTRY: list[dict[str, object]] = (
                             " for llm_request); "
                             "event.context.actor.run_as (user email); "
                             "event.context.usage.total_cost_usd (session spend). "
+                            "The expression runs on every event type, so guard "
+                            "type-specific fields with event.type; an expression that "
+                            "fails to evaluate on any event type is rejected. "
+                            "Creation also limits source length to 16,384 characters "
+                            "and bounds validation work; simplify expensive expressions. "
                             "Example: "
                             'event.type == "tool_call" && event.data.name == "sys_os_shell" '
                             '? {"result": "DENY", "reason": "Shell blocked."} '
@@ -280,6 +585,7 @@ POLICY_REGISTRY: list[dict[str, object]] = (
                 },
                 "required": ["expression"],
             },
+            "params_validator": validate_cel_policy_params,
         },
     ]
 )

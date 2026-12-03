@@ -14,10 +14,14 @@ from __future__ import annotations
 
 import builtins
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, Literal, TypedDict, TypeVar
 
 from omnigent.entities import Project
+
+#: ``projects.config`` key reserved for the Factory module's per-project settings.
+#: Generic config writes ignore a client-supplied value and keep the stored one.
+FACTORY_CONFIG_KEY = "factory"
 
 
 class ProjectOrderPreference(TypedDict):
@@ -88,6 +92,21 @@ class ProjectStore(ABC):
         ...
 
     @abstractmethod
+    def list_page(
+        self, *, user_id: str | None, limit: int, after_id: str | None = None
+    ) -> tuple[builtins.list[Project], bool]:
+        """
+        Return one page of the owner's projects in ``list`` order.
+
+        :param user_id: The owner whose projects to return.
+        :param limit: Maximum projects to return, at least 1.
+        :param after_id: Continue after this project, the previous page's last id.
+        :returns: ``(projects, has_more)``.
+        :raises ValueError: If ``after_id`` is not one of the owner's projects.
+        """
+        ...
+
+    @abstractmethod
     def update(
         self,
         project_id: str,
@@ -144,6 +163,15 @@ class ProjectStore(ABC):
     ) -> ProjectOrderPreference:
         """Save owned IDs; unranked projects append. Null retains IDs in alphabetical mode."""
         raise NotImplementedError
+
+    def get_for_access(self, project_ids: Sequence[str]) -> dict[str, Project]:
+        """Projects by id, whoever owns them, for deciding a caller's access.
+
+        Never return one to a caller before checking their access to it. This
+        default finds none, so a store without it shares no project.
+        """
+        del project_ids
+        return {}
 
 
 _T = TypeVar("_T")

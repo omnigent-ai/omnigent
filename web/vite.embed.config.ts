@@ -28,7 +28,8 @@ import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import postcss from "postcss";
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, transformWithOxc, type Plugin } from "vite";
+import { workerBuildOptions } from "./vite.workerExports";
 
 const SCOPE = ".omnigent-app";
 
@@ -51,14 +52,23 @@ function splitTopLevel(selectorList: string): string[] {
   return parts;
 }
 
+// The app's own `::highlight()` names (see index.css). Scoped, each element would walk its ancestors to match them.
+const APP_HIGHLIGHTS = new Set([
+  "::highlight(md-preview-search)",
+  "::highlight(md-preview-search-current)",
+  "::highlight(diff-review-find-current)",
+]);
+
 function prefixSelector(selector: string): string {
-  const s = selector.trim();
+  // Tailwind's dark variants must not inherit a dark ancestor from the host.
+  const s = selector.trim().replaceAll(":is(.dark *)", `:is(${SCOPE} .dark *)`);
   if (s === "" || s.startsWith(SCOPE)) return s;
   // Root-level selectors collapse onto the scope element itself.
   const rootMatch = s.match(/^(?::root|html|body)\b(.*)$/);
   if (rootMatch) {
     return `${SCOPE}${rootMatch[1]}`;
   }
+  if (APP_HIGHLIGHTS.has(s)) return s;
   return `${SCOPE} ${s}`;
 }
 
@@ -94,7 +104,7 @@ const scopePlugin = (): postcss.Plugin => ({
 });
 scopePlugin.postcss = true;
 
-function scopeCss(css: string): string {
+export function scopeCss(css: string): string {
   return postcss([scopePlugin()]).process(css, { from: undefined }).css;
 }
 
@@ -206,6 +216,22 @@ function resolveExternalCjsRequire(externals: readonly string[]): Plugin {
   };
 }
 
+// The host's process shim can make rspack miscompile Monaco's guarded Node
+// detection. Resolve the browser-only embed's process reference before rebundling.
+export function forceMonacoBrowserPlatform(): Plugin {
+  return {
+    name: "force-monaco-browser-platform",
+    enforce: "pre",
+    transform(code, id) {
+      if (!id.endsWith("/monaco-editor/esm/vs/base/common/platform.js")) return;
+      return transformWithOxc(code, id, {
+        define: { process: "undefined" },
+        sourcemap: true,
+      });
+    },
+  };
+}
+
 // The worker asset then inherits the regular CDN publicPath and `new Worker(<cross-origin URL>)`
 // throws a SecurityError under managed omnigent — breaking BOTH the pdf.js and Monaco
 // module workers (pdf.js surfaced it first). Rewrite the construction back to the
@@ -297,8 +323,11 @@ export default defineConfig({
     tailwindcss(),
     scopeOmnigentCss(),
     resolveExternalCjsRequire(SHARED_EXTERNALS),
+    forceMonacoBrowserPlatform(),
     inlineWorkerUrlForHost(),
   ],
+  // Workers have no DOM, so they take a package's worker entry over its browser one.
+  worker: workerBuildOptions,
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
