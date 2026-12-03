@@ -175,10 +175,10 @@ import { redo, undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import { insertComposerText } from "@/lib/composerText";
 import {
-  copiedSessionMarkers,
-  rememberCopiedSessionMarkers,
-  resetCopiedSessionMarkersForTests,
-} from "@/lib/copiedSessionMarkers";
+  copiedMentionMarkers,
+  rememberCopiedMentionMarkers,
+  resetCopiedMentionMarkersForTests,
+} from "@/lib/copiedMentionMarkers";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { ATTACHMENT_SIZE_LIMITS_MB } from "@/lib/attachments";
@@ -1104,7 +1104,7 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     resetWorkspaceMock();
     declaredMentions.harnesses = new Set();
     localStorage.clear();
-    resetCopiedSessionMarkersForTests();
+    resetCopiedMentionMarkersForTests();
     useChatStore.setState({
       conversationId: "conv_codemirror_mention",
       sessionHarness: "claude-native",
@@ -1155,7 +1155,7 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
       selection.removeAllRanges();
       selection.addRange(range);
       fireEvent.copy(paragraph, { clipboardData: { setData: vi.fn() } });
-      expect(copiedSessionMarkers()).toEqual(new Set([marker, other]));
+      expect(copiedMentionMarkers()).toEqual(new Set([marker, other, "[Attached: src/a.ts]"]));
       copy.append(range.cloneContents());
       values["text/plain"] = range.toString();
       values["text/html"] = copy.innerHTML;
@@ -1214,7 +1214,7 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
       selection.removeAllRanges();
       selection.addRange(range);
       fireEvent.copy(pill, { clipboardData: { setData: vi.fn() } });
-      expect(copiedSessionMarkers().size).toBe(0);
+      expect(copiedMentionMarkers().size).toBe(0);
       copy.append(range.cloneContents());
       values["text/plain"] = range.toString();
       values["text/html"] = copy.innerHTML;
@@ -1247,7 +1247,7 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
       "text/plain": "@Plan",
       "text/html": `<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>`,
     };
-    rememberCopiedSessionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
+    rememberCopiedMentionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
     fireEvent.paste(editor, {
       clipboardData: { items: [], getData: (mimeType: string) => values[mimeType] ?? "" },
     });
@@ -1273,7 +1273,7 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
       "text/html": `<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>`,
     };
     const input = textarea();
-    rememberCopiedSessionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
+    rememberCopiedMentionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
     fireEvent.paste(input, {
       clipboardData: { items: [], getData: (mimeType: string) => values[mimeType] ?? "" },
     });
@@ -1323,29 +1323,6 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     } finally {
       document.getSelection()?.removeAllRanges();
     }
-  });
-
-  it("keeps a rich large paste on the existing file-attachment path", async () => {
-    renderWithTooltips(
-      <CapabilitiesProvider info={codeMirrorInfo}>
-        <Composer {...composerProps()} />
-      </CapabilitiesProvider>,
-    );
-    await waitFor(() =>
-      expect(screen.getByLabelText("Message the agent")).toHaveClass("cm-content"),
-    );
-    const editor = screen.getByLabelText("Message the agent");
-    const text = "x".repeat(4000) + " @Plan";
-    const values: Record<string, string> = {
-      "text/plain": text,
-      "text/html": `${"x".repeat(4000)} <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>`,
-    };
-    rememberCopiedSessionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
-    fireEvent.paste(editor, {
-      clipboardData: { items: [], getData: (mimeType: string) => values[mimeType] ?? "" },
-    });
-    expect(composerTargetOf(editor)?.value).toBe("@pasted-text.txt ");
-    expect(screen.getByRole("button", { name: "Remove pasted-text.txt" })).toBeInTheDocument();
   });
 
   it("shows an attached file as a pill inside the editor", async () => {
@@ -1729,6 +1706,7 @@ describe("Composer pasted chips", () => {
     resetWorkspaceMock();
     declaredMentions.harnesses = new Set();
     localStorage.clear();
+    resetCopiedMentionMarkersForTests();
     useChatStore.setState({
       conversationId: `conv_chips_${++convSeq}`,
       sessionHarness: "claude-native",
@@ -1764,7 +1742,7 @@ describe("Composer pasted chips", () => {
     act(() => insertComposerText(composerTargetOf(composerInput())!, text, offset, offset));
   const editorView = () => EditorView.findFromDOM(composerInput())!;
   /** A paste as the clipboard carries it: text and/or file entries. */
-  function pasteOf({ text, files = [] }: { text?: string; files?: File[] }) {
+  function pasteOf({ text, html, files = [] }: { text?: string; html?: string; files?: File[] }) {
     const items = [
       ...(text === undefined
         ? []
@@ -1774,7 +1752,11 @@ describe("Composer pasted chips", () => {
     return {
       clipboardData: {
         items,
-        getData: (format: string) => (format === "text/plain" ? (text ?? "") : ""),
+        getData: (format: string) => {
+          if (format === "text/plain") return text ?? "";
+          if (format === "text/html") return html ?? "";
+          return "";
+        },
       },
     };
   }
@@ -1904,20 +1886,29 @@ describe("Composer pasted chips", () => {
     expect(sentFiles(onSend)![0]).toBe(shot);
   });
 
-  it("attaches a large text paste as a .txt tile and chip", async () => {
-    const onSend = await renderCodeMirrorComposer();
-    const log = "line\n".repeat(49) + "line";
-    paste({ text: log });
-    expect(valueOf()).toBe("@pasted-text.txt ");
-    expect(tokens()).toEqual(["@pasted-text.txt"]);
-    expect(screen.getByRole("button", { name: "Remove pasted-text.txt" })).toBeInTheDocument();
-
-    fireEvent.submit(composerInput().closest("form")!);
-    const [text] = sentFiles(onSend)!;
-    expect(text!.name).toBe("pasted-text.txt");
-    expect(text!.type).toBe("text/plain");
-    expect(text!.size).toBe(log.length);
-  });
+  it.each(["plain", "rich"] as const)(
+    "attaches a %s large text paste as a .txt tile and chip",
+    async (kind) => {
+      const onSend = await renderCodeMirrorComposer();
+      const prefix = "line\n".repeat(49) + "line";
+      const log = kind === "rich" ? `${prefix} @Plan` : prefix;
+      const html =
+        kind === "rich"
+          ? `${prefix} <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>`
+          : undefined;
+      if (kind === "rich") rememberCopiedMentionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
+      paste({ text: log, html });
+      expect(valueOf()).toBe("@pasted-text.txt ");
+      expect(tokens()).toEqual(["@pasted-text.txt"]);
+      expect(screen.getByRole("button", { name: "Remove pasted-text.txt" })).toBeInTheDocument();
+      fireEvent.submit(composerInput().closest("form")!);
+      const [text] = sentFiles(onSend)!;
+      expect(text!.name).toBe("pasted-text.txt");
+      expect(text!.type).toBe("text/plain");
+      expect(text!.size).toBe(log.length);
+      expect(await text!.text()).toBe(log);
+    },
+  );
 
   it("keeps a small text paste inline", async () => {
     await renderCodeMirrorComposer();
@@ -2019,20 +2010,29 @@ describe("Composer pasted chips", () => {
     expect(sentFiles(onSend)!.map((file) => file.name)).toEqual(["shot.png"]);
   });
 
-  it("keeps a large text paste inline when its .txt file is over the upload limit", async () => {
-    // A small stubbed limit: the .txt is rejected just as a 10 MB one would be, without the bulk.
+  it.each(["plain", "rich"] as const)("keeps a rejected %s large paste inline", async (kind) => {
     const limits: { text: number } = ATTACHMENT_SIZE_LIMITS_MB;
     const textLimit = limits.text;
     limits.text = 0.0001;
     onTestFinished(() => {
       limits.text = textLimit;
     });
-    await renderCodeMirrorComposer();
-    const oversized = "x".repeat(4000);
-    paste({ text: oversized });
+    const onSend = await renderCodeMirrorComposer();
+    const prefix = "x".repeat(4000);
+    const oversized = kind === "rich" ? `${prefix} @readme.md` : prefix;
+    const html =
+      kind === "rich"
+        ? `${prefix} <span data-omnigent-token="@readme.md" data-omnigent-mention="[Attached: readme.md]">@readme.md</span>`
+        : undefined;
+    if (kind === "rich") rememberCopiedMentionMarkers(["[Attached: readme.md]"]);
+    paste({ text: oversized, html });
     expect(valueOf()).toBe(oversized);
-    expect(tokens()).toEqual([]);
+    expect(tokens()).toEqual(kind === "rich" ? ["@readme.md"] : []);
     expect(screen.queryByText(/is too large/)).toBeNull();
+    if (kind === "rich") {
+      fireEvent.submit(composerInput().closest("form")!);
+      expect(onSend).toHaveBeenCalledWith(`${prefix} [Attached: readme.md]`, undefined);
+    }
   });
 
   it("sends a pasted file whose name starts with a session's title as written", async () => {

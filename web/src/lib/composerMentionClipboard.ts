@@ -14,7 +14,7 @@ import {
   type LiveMentions,
   type TaggedMentions,
 } from "@/lib/composerMentions";
-import { rememberCopiedSessionMarkers } from "@/lib/copiedSessionMarkers";
+import { rememberCopiedMentionMarkers } from "@/lib/copiedMentionMarkers";
 
 const MARKER_ATTRIBUTE = "data-omnigent-mention";
 const TOKEN_ATTRIBUTE = "data-omnigent-token";
@@ -46,24 +46,16 @@ export function copySelectedTranscriptChip(
   )
     return;
   // shortcut: selections starting outside a user bubble are not recorded; broaden capture to support them.
-  const copied = Array.from(container.querySelectorAll(`[${MARKER_ATTRIBUTE}]`))
+  const copied = Array.from(container.querySelectorAll(`[${MARKER_ATTRIBUTE}][${TOKEN_ATTRIBUTE}]`))
     .filter((chip) => selection.containsNode(chip, true))
-    .map((chip) => chip.getAttribute(MARKER_ATTRIBUTE)!)
-    .filter((marker) => marker.startsWith("[Session: "));
-  rememberCopiedSessionMarkers(copied);
+    .map((chip) => chip.getAttribute(MARKER_ATTRIBUTE)!);
+  rememberCopiedMentionMarkers(copied);
   if (event.defaultPrevented || !event.clipboardData || selection.rangeCount !== 1) return;
   const node = selection.getRangeAt(0).commonAncestorContainer;
   const element = node instanceof Element ? node : node.parentElement;
   const chip = element?.closest(`[${MARKER_ATTRIBUTE}][${TOKEN_ATTRIBUTE}]`);
   const token = chip?.getAttribute(TOKEN_ATTRIBUTE);
-  if (
-    !(event.currentTarget instanceof Node) ||
-    !chip ||
-    !event.currentTarget.contains(chip) ||
-    !token ||
-    selection.toString() !== token
-  )
-    return;
+  if (!chip || !container.contains(chip) || !token || selection.toString() !== token) return;
   event.clipboardData.setData("text/plain", token);
   event.clipboardData.setData("text/html", chip.outerHTML);
   event.preventDefault();
@@ -79,11 +71,6 @@ export function copyMentionSelection(
 ): boolean {
   const tags = composerInlineMentions({ files: mentions.files, sessions: mentions.sessions }, null);
   const markers = new Map(tags.map(({ token, marker }) => [token, marker]));
-  const sessions = new Set(
-    composerInlineMentions({ files: [], sessions: mentions.sessions }, null).map(
-      ({ token }) => token,
-    ),
-  );
   const namespace = composerInlineMentions(mentions, null).map(({ token }) => token);
   const ranges = findMentionTokens(text, namespace).filter(
     (range) => range.start >= from && range.end <= to && markers.has(range.token),
@@ -91,13 +78,13 @@ export function copyMentionSelection(
   if (!ranges.length) return false;
   const container = document.createElement("div");
   let cursor = from;
-  const copiedSessions: string[] = [];
+  const copied: string[] = [];
   for (const range of ranges) {
     container.append(document.createTextNode(text.slice(cursor, range.start)));
     const chip = document.createElement("span");
     chip.setAttribute(MARKER_ATTRIBUTE, markers.get(range.token)!);
     chip.setAttribute(TOKEN_ATTRIBUTE, range.token);
-    if (sessions.has(range.token)) copiedSessions.push(markers.get(range.token)!);
+    copied.push(markers.get(range.token)!);
     chip.textContent = range.token;
     container.append(chip);
     cursor = range.end;
@@ -105,7 +92,7 @@ export function copyMentionSelection(
   container.append(document.createTextNode(text.slice(cursor, to)));
   clipboard.setData("text/plain", text.slice(from, to));
   clipboard.setData("text/html", container.innerHTML);
-  rememberCopiedSessionMarkers(copiedSessions);
+  rememberCopiedMentionMarkers(copied);
   return true;
 }
 
@@ -164,6 +151,7 @@ export function readMentionClipboard(
   for (const chip of chips) {
     const selected = chip.getAttribute(TOKEN_ATTRIBUTE)!;
     const marker = chip.getAttribute(MARKER_ATTRIBUTE)!;
+    if (!copiedMarkers.has(marker)) continue;
     if (!selected.startsWith("@") || chip.textContent !== selected) continue;
     const offset = offsets.get(chip)!;
     const length = selected.replace(/\s/g, "").length;
@@ -182,7 +170,6 @@ export function readMentionClipboard(
     if (sessions.length + files.length !== 1) continue;
     let token: string;
     if (sessions.length) {
-      if (!copiedMarkers.has(marker)) continue;
       const session = sessions[0]!;
       if (sessionMentionMarker(session) !== marker) continue;
       token = sessionMentionToken(session, []);

@@ -737,9 +737,9 @@ and its workspace files when the harness opens them. A picked tag is kept in the
 shared draft, so it carries to the full-screen view, and is sent as its marker.
 Enter picks from the open picker and never sends while it is open, and Mod+Enter
 waits for it too. Tags are picked only in the cell's main text, not in quote cards,
-and show as plain `@name` text, not as pills. It also shows the session's host,
-permission mode (switchable by the owner), and the same model and effort picker as
-the full-screen composer, which changes only that session (Smart Routing too, where
+and show as pills in CodeMirror or plain `@name` text in the textarea. It also
+shows the session's host, permission mode (switchable by the owner), and the same
+model and effort picker as the full-screen composer, which changes only that session (Smart Routing too, where
 eligible). Shift+Tab in the cell's composer steps that session's mode too, even with
 the "@" picker open; side chats and subagent tabs keep Shift+Tab for focus.
 Switch the host from the cell's host menu when you can edit the session. The model picker

@@ -14,9 +14,9 @@ import type { ConversationItem } from "@/lib/conversationItems";
 import type { PendingInput } from "@/lib/types";
 import { SESSION_MENTION_HINT } from "@/lib/composerMentions";
 import {
-  copiedSessionMarkers,
-  resetCopiedSessionMarkersForTests,
-} from "@/lib/copiedSessionMarkers";
+  copiedMentionMarkers,
+  resetCopiedMentionMarkersForTests,
+} from "@/lib/copiedMentionMarkers";
 import { PEER_SESSION_MESSAGES_STORAGE_KEY } from "@/lib/peerSessionMessagePreferences";
 import { formatLocalReviewComments } from "@/lib/localReviewComments";
 import type { Comment } from "@/hooks/useComments";
@@ -266,7 +266,7 @@ describe("message navigation highlight", () => {
 describe("UserBubble inline mentions", () => {
   beforeEach(() => {
     localStorage.clear();
-    resetCopiedSessionMarkersForTests();
+    resetCopiedMentionMarkersForTests();
   });
   it("renders tagged sessions and files as pills in the sentence", () => {
     const text =
@@ -291,7 +291,11 @@ describe("UserBubble inline mentions", () => {
       "@src/a.ts",
       "@Alpha *planning*",
     ]);
-    expect(pills[0]).not.toHaveAttribute("data-omnigent-session-key");
+    expect(pills[0]).toHaveAttribute(
+      "data-omnigent-mention",
+      '[Session: "auth" id=s_child subagent=yes]',
+    );
+    expect(pills[0]).toHaveAttribute("data-omnigent-token", "@auth");
     expect(pills[1]).toHaveAttribute("data-omnigent-mention", "[Attached: src/a.ts]");
     // Session pills open the tagged session; the pill sits inside the paragraph.
     expect(pills[0]).toHaveAttribute("href", "/c/s_child");
@@ -353,7 +357,7 @@ describe("UserBubble inline mentions", () => {
       const partial = fireEvent.copy(label, { clipboardData: { setData } });
       expect(partial).toBe(true);
       expect(setData).not.toHaveBeenCalled();
-      expect(copiedSessionMarkers().has('[Session: "Plan" id=s_one subagent=no]')).toBe(true);
+      expect(copiedMentionMarkers().has('[Session: "Plan" id=s_one subagent=no]')).toBe(true);
       range.selectNodeContents(label);
       selection.removeAllRanges();
       selection.addRange(range);

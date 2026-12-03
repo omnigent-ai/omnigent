@@ -7,9 +7,9 @@ import {
 import { composerTargetOf } from "@/components/composer/engine/composerInput";
 import { insertComposerText } from "@/lib/composerText";
 import {
-  rememberCopiedSessionMarkers,
-  resetCopiedSessionMarkersForTests,
-} from "@/lib/copiedSessionMarkers";
+  rememberCopiedMentionMarkers,
+  resetCopiedMentionMarkersForTests,
+} from "@/lib/copiedMentionMarkers";
 import { testAgent } from "@/test/agentFixtures";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import { fetchSandboxProfiles, SANDBOX_PROFILES_QUERY_KEY } from "@/lib/sandboxProfilesApi";
@@ -14194,7 +14194,7 @@ describe("NewChatLandingScreen composer highlight", () => {
 describe("New Chat composer engine", () => {
   beforeEach(() => {
     setupLandingMocks();
-    resetCopiedSessionMarkersForTests();
+    resetCopiedMentionMarkersForTests();
   });
   afterEach(() => {
     cleanup();
@@ -14252,7 +14252,7 @@ describe("New Chat composer engine", () => {
       "text/plain": "Ask @Plan",
       "text/html": `Ask <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>`,
     };
-    rememberCopiedSessionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
+    rememberCopiedMentionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
     fireEvent.paste(editor, {
       clipboardData: { items: [], getData: (type: string) => values[type] ?? "" },
     });

@@ -51,9 +51,9 @@ import {
 import { composerTargetOf } from "@/components/composer/engine/composerInput";
 import { insertComposerText } from "@/lib/composerText";
 import {
-  rememberCopiedSessionMarkers,
-  resetCopiedSessionMarkersForTests,
-} from "@/lib/copiedSessionMarkers";
+  rememberCopiedMentionMarkers,
+  resetCopiedMentionMarkersForTests,
+} from "@/lib/copiedMentionMarkers";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import {
   resetDesignOutbox,
@@ -3747,7 +3747,7 @@ describe("side-chat composer engine", () => {
   );
   beforeEach(() => {
     localStorage.clear();
-    resetCopiedSessionMarkersForTests();
+    resetCopiedMentionMarkersForTests();
     resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
   });
   afterEach(() => resetCodeMirrorComposerLoadForTests());
@@ -3770,7 +3770,7 @@ describe("side-chat composer engine", () => {
         "text/plain": "Ask @Plan",
         "text/html": `Ask <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>`,
       };
-      rememberCopiedSessionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
+      rememberCopiedMentionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
       fireEvent.paste(editor, {
         clipboardData: { items: [], getData: (type: string) => values[type] ?? "" },
       });
@@ -3798,7 +3798,7 @@ describe("side-chat composer engine", () => {
       "text/plain": "@Plan",
       "text/html": `<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>`,
     };
-    rememberCopiedSessionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
+    rememberCopiedMentionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
     fireEvent.paste(editor, {
       clipboardData: { items: [], getData: (type: string) => values[type] ?? "" },
     });

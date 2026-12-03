@@ -18,9 +18,10 @@ import { insertComposerText, insertPastedText } from "@/lib/composerText";
 import { quoteLine } from "@/lib/replyDraftDocument";
 import { readMentionClipboard } from "@/lib/composerMentionClipboard";
 import {
-  copiedSessionMarkers,
-  resetCopiedSessionMarkersForTests,
-} from "@/lib/copiedSessionMarkers";
+  copiedMentionMarkers,
+  rememberCopiedMentionMarkers,
+  resetCopiedMentionMarkersForTests,
+} from "@/lib/copiedMentionMarkers";
 import { CodeMirrorComposerInput } from "./testing/codeMirrorComposer";
 import { COMPOSER_EDITING_KEYMAP, leadingCommandSpan } from "./CodeMirrorComposerInput";
 import {
@@ -910,7 +911,7 @@ describe("CodeMirrorComposerInput reply quotes", () => {
 describe("mention clipboard events", () => {
   beforeEach(() => {
     localStorage.clear();
-    resetCopiedSessionMarkersForTests();
+    resetCopiedMentionMarkersForTests();
   });
   const mentions = { files: [{ path: "readme.md", isDir: false }], sessions: [] };
   const html =
@@ -947,6 +948,13 @@ describe("mention clipboard events", () => {
         "text/html",
         expect.stringContaining("[Attached: readme.md]"),
       );
+      const exportedHtml = transfer.setData.mock.calls.find(
+        ([type]) => type === "text/html",
+      )?.[1] as string;
+      expect(
+        readMentionClipboard("@readme.md", exportedHtml, copiedMentionMarkers())?.mentions.files[0]
+          ?.path,
+      ).toBe("readme.md");
       expect(target().value).toBe(kind === "cut" ? "Ask  now" : "Ask @readme.md now");
       if (kind === "cut") {
         act(() => {
@@ -999,6 +1007,7 @@ describe("mention clipboard events", () => {
     const clipboardMentions = capability();
     const onPaste = vi.fn((event: ComposerPasteEvent) => event.preventDefault());
     const { content } = mount({ onPaste, clipboardMentions });
+    rememberCopiedMentionMarkers(["[Attached: readme.md]"]);
     const file = new File(["image"], "image.png", { type: "image/png" });
     const transfer =
       kind === "file"
@@ -1008,7 +1017,7 @@ describe("mention clipboard events", () => {
       readMentionClipboard(
         transfer.getData("text/plain"),
         transfer.getData("text/html"),
-        copiedSessionMarkers(),
+        copiedMentionMarkers(),
       ),
     ).not.toBeNull();
     fireEvent.paste(content, { clipboardData: transfer });
@@ -1016,18 +1025,27 @@ describe("mention clipboard events", () => {
     expect(clipboardMentions.paste).not.toHaveBeenCalled();
   });
 
-  it("pastes an unknown session marker as plain text", () => {
+  it.each([
+    [
+      "session",
+      "@Plan",
+      '<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>',
+    ],
+    [
+      "file",
+      "@fake",
+      '<span data-omnigent-token="@fake" data-omnigent-mention="[Attached: real.txt]">@fake</span>',
+    ],
+  ])("pastes an unknown %s marker as plain text", (_kind, text, richHtml) => {
     const clipboardMentions = capability();
     const onPaste = vi.fn((event: ComposerPasteEvent) => {
       insertPastedText(event);
     });
     const { content, target } = mount({ onPaste, clipboardMentions });
-    const session =
-      '<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>';
-    fireEvent.paste(content, { clipboardData: data("@Plan", [], session) });
+    fireEvent.paste(content, { clipboardData: data(text, [], richHtml) });
     expect(clipboardMentions.paste).not.toHaveBeenCalled();
     expect(onPaste).toHaveBeenCalledOnce();
-    expect(target().value).toBe("@Plan");
+    expect(target().value).toBe(text);
   });
 
   it.each(["copy", "cut"] as const)("recovers a session after composer %s", (kind) => {
@@ -1068,6 +1086,7 @@ describe("mention clipboard events", () => {
   });
 
   it("recovers mentions before normal paste", () => {
+    rememberCopiedMentionMarkers(["[Attached: readme.md]"]);
     const clipboardMentions = capability();
     const onPaste = vi.fn();
     const { content } = mount({ onPaste, clipboardMentions });

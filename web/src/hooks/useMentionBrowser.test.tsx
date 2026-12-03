@@ -25,13 +25,13 @@ import {
   type SessionMention,
   type TaggedMentions,
 } from "@/lib/composerMentions";
-import { useMentionBrowser } from "./useMentionBrowser";
+import { useMentionBrowser, type MentionBrowserParams } from "./useMentionBrowser";
 import { readMentionClipboard } from "@/lib/composerMentionClipboard";
 import {
-  copiedSessionMarkers,
-  rememberCopiedSessionMarkers,
-  resetCopiedSessionMarkersForTests,
-} from "@/lib/copiedSessionMarkers";
+  copiedMentionMarkers,
+  rememberCopiedMentionMarkers,
+  resetCopiedMentionMarkersForTests,
+} from "@/lib/copiedMentionMarkers";
 
 const childId = "conv_hook_child";
 const readme = { path: "readme.md", isDir: false, token: "@readme.md" };
@@ -563,6 +563,34 @@ describe("useMentionBrowser edits on a live input", () => {
   });
 });
 
+/** The hook on one live input, whose text is the draft. */
+function renderOnInput(
+  input: FakeComposerSurface,
+  options: Pick<
+    MentionBrowserParams,
+    "fileMentionsEnabled" | "sessionMentionsEnabled" | "hasReplyQuotes" | "initialMentions"
+  > = {},
+) {
+  onTestFinished(() => {
+    input.unregister();
+    input.element.remove();
+  });
+  const setMention = vi.fn();
+  const hook = renderHook(() =>
+    useMentionBrowser({
+      mention: null,
+      setMention,
+      mentionEntries: [],
+      text: input.value,
+      setText: () => {},
+      textareaRef: { current: input },
+      segments: [input.value],
+      ...options,
+    }),
+  );
+  return { input, setMention, ...hook };
+}
+
 describe("pasted chips", () => {
   it("places each pasted file for the tray, named as its chip, and stops at a refused insert", () => {
     const surface = createFakeComposerSurface("");
@@ -598,24 +626,6 @@ describe("pasted chips", () => {
     expect(placed).toEqual({ placed: [], refused: [shot] });
   });
 
-  /** The hook on one live input, whose text is the draft. */
-  function renderOnInput(input: FakeComposerSurface) {
-    onTestFinished(() => {
-      input.unregister();
-      input.element.remove();
-    });
-    return renderHook(() =>
-      useMentionBrowser({
-        mention: null,
-        setMention: () => {},
-        mentionEntries: [],
-        text: input.value,
-        setText: () => {},
-        textareaRef: { current: input },
-        segments: [input.value],
-      }),
-    );
-  }
   const png = (name: string) => new File([name], name, { type: "image/png" });
 
   it("keeps the chips placed before an insert is refused, and returns the rest", () => {
@@ -673,7 +683,7 @@ describe("pasted chips", () => {
 describe("mention clipboard eligibility", () => {
   beforeEach(() => {
     localStorage.clear();
-    resetCopiedSessionMarkersForTests();
+    resetCopiedMentionMarkersForTests();
   });
   const file = { path: "file.txt", isDir: false };
   const session = { id: "session_plan", title: "Plan", isSubagent: false };
@@ -683,61 +693,38 @@ describe("mention clipboard eligibility", () => {
     mentions: { files: [file], sessions: [session] },
   };
 
-  function setup(
-    options: {
-      fileMentionsEnabled?: boolean;
-      sessionMentionsEnabled?: boolean;
-      hasReplyQuotes?: boolean;
-      initialMentions?: TaggedMentions;
-    } = {},
-    text = "",
-  ) {
-    const input = createFakeComposerSurface(text);
-    onTestFinished(() => {
-      input.unregister();
-      input.element.remove();
-    });
-    const setMention = vi.fn();
-    const hook = renderHook(() =>
-      useMentionBrowser({
-        mention: null,
-        setMention,
-        mentionEntries: [],
-        text: input.value,
-        setText: () => {},
-        textareaRef: { current: input },
-        ...options,
-      }),
-    );
-    return { input, setMention, ...hook };
-  }
-
   it.each([
     [
       "reply quotes",
       { fileMentionsEnabled: true, sessionMentionsEnabled: true, hasReplyQuotes: true },
+      undefined,
     ],
-    ["no-tag surfaces", { fileMentionsEnabled: false, sessionMentionsEnabled: false }],
-  ])("leaves %s to plain paste", (_scenario, options) => {
-    const { input, result } = setup(options);
+    [
+      "no-tag surfaces",
+      { fileMentionsEnabled: false, sessionMentionsEnabled: false },
+      { files: [], sessions: [], attachments: [] },
+    ],
+  ])("leaves %s to plain paste", (_scenario, options, expectedMentions) => {
+    const { input, result } = renderOnInput(createFakeComposerSurface(), options);
     let handled = true;
     act(() => {
       handled = result.current.clipboardMentions.paste(input, draft);
     });
     expect(handled).toBe(false);
-    if ("hasReplyQuotes" in options && options.hasReplyQuotes)
-      expect(result.current.clipboardMentions.mentions).toBeUndefined();
+    expect(result.current.clipboardMentions.mentions).toEqual(expectedMentions);
     expect(input.value).toBe("");
     expect(result.current.mentionedItems).toEqual([]);
     expect(result.current.mentionedSessions).toEqual([]);
   });
 
   it("keeps a forged unsupported file label beside an allowed session and closes the menu", () => {
-    const { input, result, setMention } = setup({ sessionMentionsEnabled: true });
+    const { input, result, setMention } = renderOnInput(createFakeComposerSurface(), {
+      sessionMentionsEnabled: true,
+    });
     const html =
       '<span data-omnigent-token="@fake" data-omnigent-mention="[Attached: real.txt]">@fake</span> <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=session_plan subagent=no]">@Plan</span>';
-    rememberCopiedSessionMarkers([sessionMentionMarker(session)]);
-    const parsed = readMentionClipboard("@fake @Plan", html, copiedSessionMarkers())!;
+    rememberCopiedMentionMarkers(["[Attached: real.txt]", sessionMentionMarker(session)]);
+    const parsed = readMentionClipboard("@fake @Plan", html, copiedMentionMarkers())!;
     act(() => {
       result.current.clipboardMentions.paste(input, parsed);
     });
@@ -751,9 +738,9 @@ describe("mention clipboard eligibility", () => {
     "tags a canonical file label, including %s files",
     (state) => {
       const initialMentions = state === "released" ? { files: [file], sessions: [] } : undefined;
-      const { input, result, rerender } = setup(
+      const { input, result, rerender } = renderOnInput(
+        createFakeComposerSurface(state === "released" ? "@file.txt" : ""),
         { fileMentionsEnabled: true, initialMentions },
-        state === "released" ? "@file.txt" : "",
       );
       if (state === "released") {
         input.value = "";
@@ -763,7 +750,8 @@ describe("mention clipboard eligibility", () => {
       }
       const html =
         '<span data-omnigent-token="@fake" data-omnigent-mention="[Attached: file.txt]">@fake</span>';
-      const parsed = readMentionClipboard("@fake", html, copiedSessionMarkers())!;
+      rememberCopiedMentionMarkers(["[Attached: file.txt]"]);
+      const parsed = readMentionClipboard("@fake", html, copiedMentionMarkers())!;
       act(() => {
         result.current.clipboardMentions.paste(input, parsed);
       });
@@ -779,10 +767,10 @@ describe("mention clipboard eligibility", () => {
     const first = { id: "sess_x", title: "Plan", isSubagent: false, token: "@Plan" };
     const longer = { id: "sess_y", title: "Plan review", isSubagent: false, token: "@Plan review" };
     const incoming = { id: "sess_z", title: "Plan", isSubagent: false, token: "@Plan" };
-    const { input, result } = setup(
-      { sessionMentionsEnabled: true, initialMentions: { files: [], sessions: [first, longer] } },
-      "@Plan @Plan review ",
-    );
+    const { input, result } = renderOnInput(createFakeComposerSurface("@Plan @Plan review "), {
+      sessionMentionsEnabled: true,
+      initialMentions: { files: [], sessions: [first, longer] },
+    });
     act(() => {
       result.current.clipboardMentions.paste(input, {
         text: "@Plan review",
@@ -806,10 +794,10 @@ describe("mention clipboard eligibility", () => {
   it("renames only the copied chip, not an identical literal in the pasted text", () => {
     const first = { id: "sess_x", title: "Plan", isSubagent: false, token: "@Plan" };
     const incoming = { id: "sess_z", title: "Plan", isSubagent: false, token: "@Plan" };
-    const { input, result } = setup(
-      { sessionMentionsEnabled: true, initialMentions: { files: [], sessions: [first] } },
-      "@Plan ",
-    );
+    const { input, result } = renderOnInput(createFakeComposerSurface("@Plan "), {
+      sessionMentionsEnabled: true,
+      initialMentions: { files: [], sessions: [first] },
+    });
     act(() => {
       result.current.clipboardMentions.paste(input, {
         text: "@Plan see @Plan",
@@ -830,10 +818,10 @@ describe("mention clipboard eligibility", () => {
   it("does not rename the restored label of an ineligible chip", () => {
     const first = { id: "sess_x", title: "Plan", isSubagent: false, token: "@Plan" };
     const incoming = { id: "sess_z", title: "Plan", isSubagent: false, token: "@Plan" };
-    const { input, result } = setup(
-      { sessionMentionsEnabled: true, initialMentions: { files: [], sessions: [first] } },
-      "@Plan ",
-    );
+    const { input, result } = renderOnInput(createFakeComposerSurface("@Plan "), {
+      sessionMentionsEnabled: true,
+      initialMentions: { files: [], sessions: [first] },
+    });
     act(() => {
       result.current.clipboardMentions.paste(input, {
         text: "@other @Plan",
@@ -848,15 +836,35 @@ describe("mention clipboard eligibility", () => {
     expect(result.current.mentionedItems).toEqual([]);
   });
 
+  it("leaves the draft and tags unchanged when the input refuses insertion", () => {
+    const { input, result, setMention } = renderOnInput(
+      createFakeComposerSurface("", { locked: true }),
+      { fileMentionsEnabled: true },
+    );
+    let handled = true;
+    act(() => {
+      handled = result.current.clipboardMentions.paste(input, {
+        text: "@file.txt",
+        ranges: [{ start: 0, end: 9, token: "@file.txt", original: "@file.txt" }],
+        mentions: { files: [file], sessions: [] },
+      });
+    });
+    expect(handled).toBe(false);
+    expect(input.value).toBe("");
+    expect(result.current.mentionedItems).toEqual([]);
+    expect(result.current.mentionedSessions).toEqual([]);
+    expect(setMention).not.toHaveBeenCalled();
+  });
+
   it("allows more session tags than the menu row cap", () => {
     const sessions = Array.from({ length: SESSION_MENTION_CAP }, (_, index) => ({
       id: `id_${index}`,
       title: `Title${index}`,
       isSubagent: false,
     }));
-    const { input, result } = setup(
+    const { input, result } = renderOnInput(
+      createFakeComposerSurface(sessions.map((item) => `@${item.title}`).join(" ") + " "),
       { sessionMentionsEnabled: true, initialMentions: { files: [], sessions } },
-      sessions.map((item) => `@${item.title}`).join(" ") + " ",
     );
     let handled = false;
     act(() => {
@@ -874,7 +882,9 @@ describe("mention clipboard eligibility", () => {
   it.each(["active", "released"] as const)(
     "reserves %s attachment tokens for pasted sessions",
     (state) => {
-      const { input, result, rerender } = setup({ sessionMentionsEnabled: true });
+      const { input, result, rerender } = renderOnInput(createFakeComposerSurface(), {
+        sessionMentionsEnabled: true,
+      });
       act(() => {
         result.current.attachPastedFiles([new File([""], "Plan")], input, []);
       });
