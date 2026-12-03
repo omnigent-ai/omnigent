@@ -203,7 +203,7 @@ def memory_routes(router: APIRouter, gate: BetaGate) -> None:
         caller: reader,
     ) -> dict[str, Any]:
         memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
-        return {"hits": await asyncio.to_thread(memory.search, body)}
+        return await asyncio.to_thread(memory.search, body)
 
 
 #: Functions that add a beta feature's routes to the beta router, given its gate.

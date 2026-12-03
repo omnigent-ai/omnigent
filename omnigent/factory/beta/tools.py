@@ -160,14 +160,22 @@ class BetaToolProvider:
         return _result(output)
 
 
-def _memory_role(call: BetaToolCall) -> str | None:
-    identity_id = (call.conversation.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
-    if not identity_id:
+def _memory_role(call: BetaToolCall, *, writing: bool) -> str | None:
+    """The role this session works as, which names its own memory area, or ``None``.
+
+    :param writing: Require the session to be the one the role works through now. A
+        session that the role has moved on from can still read the role's memory,
+        but it can no longer change it.
+    """
+    if writing:
+        identity_id = call.runtime.session_identity(call.conversation.id, call.project.id)
+    else:
+        label = (call.conversation.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
+        identity = call.runtime.identities.get_identity(call.project.id, label) if label else None
+        identity_id = identity.id if identity is not None else None
+    if identity_id is None:
         return None
-    identity = call.runtime.identities.get_identity(call.project.id, identity_id)
-    if identity is None:
-        return None
-    return "orchestrator" if identity.id == LEAD_IDENTITY_UUID else identity.id
+    return "orchestrator" if identity_id == LEAD_IDENTITY_UUID else identity_id
 
 
 def _memory_path(path: str, role: str | None) -> str:
@@ -201,12 +209,13 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
     if isinstance(options, MemoryList):
         return _memory_output(memory.list_entries(options))
     if isinstance(options, MemorySearch):
-        return _memory_output({"hits": memory.search(options)})
-    role = _memory_role(call)
+        return _memory_output(memory.search(options))
+    writing = operation in {"write", "delete"}
+    role = _memory_role(call, writing=writing)
+    if writing and role is None:
+        raise BetaStoreError("Only the current session of a project role can change memory.")
     path = _memory_path(options.path, role)
-    if operation in {"write", "delete"}:
-        if role is None:
-            raise BetaStoreError("Only a project role's session can save memory.")
+    if writing:
         if not any(in_prefix(path, area) for area in ("/project", f"/identities/{role}")):
             raise BetaStoreError("A role writes only shared memory and its own role's memory")
         if isinstance(options, MemoryWrite):
@@ -216,6 +225,11 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
     entry = memory.read(path)
     return _memory_output(entry) if entry is not None else "Memory entry not found."
 
+
+_PAGING_HELP = (
+    "A page may hold fewer results than you asked for, or none, and still return a "
+    "next_page_token. To continue, pass it back as page_token with the same filters."
+)
 
 # MCP namespaces these short names as omnigent_factory__memory_<operation>.
 for _operation, _model, _level, _description in (
@@ -231,13 +245,14 @@ for _operation, _model, _level, _description in (
         "list",
         MemoryList,
         LEVEL_READ,
-        "List paths and snippets from this project's memory, one page at a time.",
+        "List paths and snippets from this project's memory, one page at a time. " + _PAGING_HELP,
     ),
     (
         "search",
         MemorySearch,
         LEVEL_READ,
-        "Search text in this project's memory and return matching paths and snippets.",
+        "Search text in this project's memory and return matching paths and snippets. "
+        + _PAGING_HELP,
     ),
 ):
     TOOLS[f"memory_{_operation}"] = BetaTool(

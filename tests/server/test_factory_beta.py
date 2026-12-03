@@ -6,7 +6,10 @@ import ast
 import asyncio
 import contextlib
 import itertools
+import json
 import logging
+import math
+import random
 import re
 import time
 from collections import Counter
@@ -20,11 +23,20 @@ import pytest_asyncio
 from fastapi import APIRouter, Depends, FastAPI, Request
 
 import omnigent
+from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import hooks, kinds, routes, tools, workers
 from omnigent.factory.beta.cost import total_key
 from omnigent.factory.beta.kinds import DocKind
-from omnigent.factory.beta.memory import MAX_TEXT_BYTES, MemorySearch, ProjectMemory, memory_key
+from omnigent.factory.beta.memory import (
+    MAX_TEXT_BYTES,
+    SCAN_FACTOR,
+    SCAN_PAGE,
+    MemoryList,
+    MemorySearch,
+    ProjectMemory,
+    memory_key,
+)
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import (
     BetaCapError,
@@ -329,6 +341,13 @@ async def test_one_provider_serves_every_beta_tool_and_refusals_come_back_unretr
 
 def _text(result: dict[str, Any]) -> str:
     return " ".join(part["text"] for part in result["content"])
+
+
+def _fenced_json(result: dict[str, Any]) -> Any:
+    """The JSON value inside a memory tool's untrusted-content fence."""
+    assert not result["isError"]
+    fenced = _text(result).split("<untrusted_content>\n", 1)[1]
+    return json.loads(fenced.rsplit("\n</untrusted_content>", 1)[0])
 
 
 @pytest.mark.asyncio
@@ -714,10 +733,10 @@ async def test_memory_routes_round_trip_and_share_levels(make: Any, db_uri: str)
         "entries": [{"path": body["path"], "snippet": body["text"]}],
         "next_page_token": None,
     }
-    hits = (await client.post(f"{base}/search", json={"query": "KNOWLEDGE"}, headers=bob)).json()[
-        "hits"
-    ]
-    assert hits == listed["entries"]
+    searched = (
+        await client.post(f"{base}/search", json={"query": "KNOWLEDGE"}, headers=bob)
+    ).json()
+    assert searched == {"hits": listed["entries"], "next_page_token": None}
     assert (await client.put(f"{base}/entry", json=body, headers=bob)).status_code == 403
     assert (
         await client.delete(f"{base}/entry", params={"path": body["path"]}, headers=bob)
@@ -748,10 +767,16 @@ async def test_memory_caps_give_409_and_updates_and_delete_free_capacity(
     for index in range(999):
         clock.now += 1
         memory.write(f"/project/{index}", "saved")
-    # Search with no matches exhausts exactly the bounded 1,000-entry scan.
-    with recorded_statements(engines=[beta._engine]) as statements:
-        assert memory.search(MemorySearch(query="missing")) == []
-    assert len([statement for statement in statements if "SELECT" in statement]) == 11
+    # With 1,000 entries, a search for a missing term and a list of an absent prefix
+    # read only their page's budget, then return nothing and a token to continue.
+    for size in (1, 50):
+        with recorded_statements(engines=[beta._engine]) as statements:
+            searched = memory.search(MemorySearch(query="missing", limit=size))
+            listed = memory.list_entries(MemoryList(path_prefix="/project/absent", page_size=size))
+        assert searched["hits"] == listed["entries"] == []
+        assert searched["next_page_token"] and listed["next_page_token"]
+        selects = [statement for statement in statements if "SELECT" in statement]
+        assert len(selects) == 2 * math.ceil(size * SCAN_FACTOR / SCAN_PAGE)
     clock.now += 1
     refused = await client.put(f"{base}/entry", json={"path": "/project/extra", "text": "x"})
     assert refused.status_code == 409 and "1,000 memory documents" in refused.text
@@ -764,6 +789,61 @@ async def test_memory_caps_give_409_and_updates_and_delete_free_capacity(
     assert (
         await client.put(f"{base}/entry", json={"path": "/project/extra", "text": "x"})
     ).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_memory_write_too_large_to_store_gives_409_and_keeps_the_entry(make: Any) -> None:
+    _, client, project, _ = await make("factory", opted_in=True)
+    entry = f"/v1/projects/{project}/memory/entry"
+    saved = {"path": "/project/note", "text": "kept"}
+    assert (await client.put(entry, json=saved)).status_code == 200
+    # Random 7-bit text hardly compresses, so at the text limit its stored envelope is
+    # larger than the column holds.
+    rng = random.Random(0)
+    text = "".join(chr(rng.randrange(1, 128)) for _ in range(MAX_TEXT_BYTES))
+    refused = await client.put(entry, json={"path": saved["path"], "text": text})
+    assert refused.status_code == 409
+    assert refused.json()["error"]["message"] == (
+        f"Memory stored payload is at most {BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES:,} bytes"
+    )
+    assert (await client.get(entry, params={"path": saved["path"]})).json() == saved
+
+
+@pytest.mark.asyncio
+async def test_memory_search_route_continues_and_tokens_keep_their_filters(make: Any) -> None:
+    _, client, project, _ = await make("factory", opted_in=True)
+    base = f"/v1/projects/{project}/memory"
+    paths = {f"/project/{index}" for index in range(5)}
+    for path in paths:
+        body = {"path": path, "text": "a shared term"}
+        assert (await client.put(f"{base}/entry", json=body)).status_code == 200
+    found: list[str] = []
+    token = None
+    while True:
+        request = {"query": "TERM", "limit": 2, **({"page_token": token} if token else {})}
+        page = (await client.post(f"{base}/search", json=request)).json()
+        assert set(page) == {"hits", "next_page_token"} and len(page["hits"]) <= 2
+        found += [hit["path"] for hit in page["hits"]]
+        token = page["next_page_token"]
+        if token is None:
+            break
+    assert len(found) == len(paths) and set(found) == paths
+    search_token = (
+        await client.post(f"{base}/search", json={"query": "term", "limit": 1})
+    ).json()["next_page_token"]
+    list_token = (await client.get(f"{base}/entries", params={"page_size": 1})).json()[
+        "next_page_token"
+    ]
+    assert search_token and list_token
+    # A token continues only the search or list it came from.
+    for request in [
+        {"query": "other", "page_token": search_token},
+        {"query": "term", "path_prefix": "/project", "page_token": search_token},
+        {"query": "term", "page_token": list_token},
+    ]:
+        assert (await client.post(f"{base}/search", json=request)).status_code == 400
+    refused = await client.get(f"{base}/entries", params={"page_token": search_token})
+    assert refused.status_code == 400
 
 
 @pytest.mark.asyncio
@@ -783,6 +863,7 @@ async def test_memory_tools_own_project_role_areas_fences_and_argument_validatio
     app, client, project, session_id = await make("factory", opted_in=True)
     conversations = SqlAlchemyConversationStore(db_uri)
     conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    assert app.state.factory.identities.set_active_session(project, LEAD_IDENTITY_UUID, session_id)
     memory = ProjectMemory(app.state.factory.beta, project)
     memory.write("/identities/someone-else/note", "someone else's note")
     other = (await client.post("/v1/projects", json={"name": "Other"})).json()["id"]
@@ -824,6 +905,16 @@ async def test_memory_tools_own_project_role_areas_fences_and_argument_validatio
         text = _text(result)
         assert text.count("<untrusted_content>") == text.count("</untrusted_content>") == 1
         assert "<project_mandate>" not in text and "‹/untrusted_content>" in text
+    # The search tool takes and returns page tokens, like the list tool.
+    found, token = [], None
+    while True:
+        request = {"query": "ignore rules", "limit": 1, **({"page_token": token} if token else {})}
+        page = _fenced_json(await call("search", **request))
+        found += [hit["path"] for hit in page["hits"]]
+        token = page["next_page_token"]
+        if token is None:
+            break
+    assert sorted(found) == ["/identities/orchestrator/notes", "/project/shared"]
     assert (await call("write", path="/identities/someone-else/note", text="replace"))["isError"]
     assert (await call("delete", path="/identities/someone-else/note"))["isError"]
     # Every agent in the project may read every role's area.
@@ -880,6 +971,7 @@ async def test_memory_tool_levels_and_role_writes_are_enforced(make: Any, db_uri
     conversations = SqlAlchemyConversationStore(db_uri)
     conversations.set_conversation_project(session_id, project)
     conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+    assert runtime.identities.set_active_session(project, role.id, session_id)
     conversation = conversations.get_conversation(session_id)
     assert conversation is not None
     memory = ProjectMemory(runtime.beta, project)
@@ -900,6 +992,53 @@ async def test_memory_tool_levels_and_role_writes_are_enforced(make: Any, db_uri
     assert memory.read(f"/identities/{role.id}/notes")["text"] == "new"
     assert (await call("write", path="/identities/orchestrator/note", text="x"))["isError"]
     # An agent without a project role may read memory but cannot change it.
-    conversation.labels = {}
+    plain_id = (await create_test_session(client))["id"]
+    conversations.set_conversation_project(plain_id, project)
+    plain = conversations.get_conversation(plain_id)
+    assert plain is not None
+    conversation = plain
     assert not (await call("read", path="/project/note"))["isError"]
     assert (await call("write", path="/project/note", text="x"))["isError"]
+
+
+@pytest.mark.asyncio
+async def test_memory_writes_need_the_roles_current_session(make: Any, db_uri: str) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    runtime = app.state.factory
+    role = runtime.identities.create_identity(project, actor_user_id=ALICE, name="Writer")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    sessions = []
+    for _ in range(2):
+        session_id = (await create_test_session(client))["id"]
+        conversations.set_conversation_project(session_id, project)
+        conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+        conversation = conversations.get_conversation(session_id)
+        assert conversation is not None
+        sessions.append(conversation)
+    old, new = sessions
+    memory = ProjectMemory(runtime.beta, project)
+
+    async def call(conversation: Any, operation: str, **arguments: Any) -> dict[str, Any]:
+        return await runtime.call_tool(
+            conversation, f"memory_{operation}", arguments, {"run_as": ALICE}
+        )
+
+    # The role has no current session yet, so neither session may write.
+    assert (await call(old, "write", path="notes", text="early"))["isError"]
+    assert runtime.identities.set_active_session(project, role.id, old.id)
+    assert not (await call(old, "write", path="notes", text="from the old session"))["isError"]
+    # The role moves on to the new session. Only that one may now change memory.
+    assert runtime.identities.set_active_session(project, role.id, new.id)
+    assert not (await call(new, "write", path="notes", text="from the new session"))["isError"]
+    for operation, arguments in [
+        ("write", {"path": "notes", "text": "stale"}),
+        ("write", {"path": "/project/shared", "text": "stale"}),
+        ("delete", {"path": "notes"}),
+    ]:
+        result = await call(old, operation, **arguments)
+        assert result["isError"] and "current session" in result["result"]["output"]
+    assert memory.read(f"/identities/{role.id}/notes")["text"] == "from the new session"
+    assert memory.read("/project/shared") is None
+    # The old session can still read the role's notes by their relative path.
+    read = await call(old, "read", path="notes")
+    assert not read["isError"] and "from the new session" in read["result"]["output"]

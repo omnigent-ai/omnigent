@@ -3,21 +3,24 @@
 Paths follow the project layout: /project/... is shared, and
 /identities/<role>/... belongs to one role. Paths stay in the encrypted payload;
 only their truncated SHA-256 digests are indexed. Listing and search therefore
-filter bounded pages in the application rather than querying paths in SQL.
+filter pages of entries in the application rather than querying paths in SQL. Each
+request reads a number of entries proportional to the results it may return, and
+returns a page token to continue from the last entry it read.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import posixpath
 import re
 import unicodedata
+from collections.abc import Callable
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
-from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.store import (
     BetaCapError,
     BetaStoreError,
@@ -29,10 +32,24 @@ from omnigent.factory.beta.store import (
 MAX_PATH_BYTES = 512
 MAX_TEXT_BYTES = 16 * 1024
 MAX_HITS = 50
-SCAN_PAGE = 100
+#: The most entries that one store call reads. The store reads one more row to see whether
+#: another page follows, so each SQL LIMIT stays at 100.
+SCAN_PAGE = 99
+#: How many stored entries a list or search request may read for each result it may
+#: return. Filters run after the read, because only path digests are indexed, so
+#: without this bound a sparse prefix or a rare term would read the whole project.
+#: With 10, a filter that matches at least a tenth of the entries usually fills its
+#: page in one request, and the largest page of 50 reads at most 500 entries in six
+#: store calls. A sparser filter returns a shorter page, possibly an empty one, with a
+#: page token to continue.
+SCAN_FACTOR = 10
 SNIPPET_CHARS = 240
-_CURSOR = re.compile(r"(?:[0-9a-f]{2}){32}")
+#: A page token is a 16-character digest of the request's filters, followed by the
+#: store cursor of the last entry read.
+MAX_TOKEN_CHARS = 80
+_TOKEN = re.compile(r"([0-9a-f]{16})((?:[0-9a-f]{2}){32})")
 _ROLE = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+_TOKEN_HELP = "The next_page_token from the previous page. Use the same filters as that page."
 
 
 class MemorySizeError(BetaCapError):
@@ -63,7 +80,9 @@ class MemoryList(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
     path_prefix: str = "/"
-    page_token: str | None = None
+    page_token: str | None = Field(
+        default=None, max_length=MAX_TOKEN_CHARS, description=_TOKEN_HELP
+    )
     page_size: int = Field(default=50, ge=1, le=MAX_HITS)
 
 
@@ -73,6 +92,9 @@ class MemorySearch(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     query: str = Field(min_length=1, max_length=512)
     path_prefix: str = "/"
+    page_token: str | None = Field(
+        default=None, max_length=MAX_TOKEN_CHARS, description=_TOKEN_HELP
+    )
     limit: int = Field(default=10, ge=1, le=MAX_HITS)
 
 
@@ -133,6 +155,28 @@ def _entry(doc: Doc) -> dict[str, str] | None:
     return {"path": path, "text": text}
 
 
+def _filter_digest(*filters: str) -> str:
+    """A short digest of a request's operation and filters, which its page tokens carry."""
+    return hashlib.sha256(json.dumps(filters).encode()).hexdigest()[:16]
+
+
+def _snippet(text: str, match: int) -> str:
+    """Up to :data:`SNIPPET_CHARS` of *text* around a match.
+
+    :param match: Where the match starts in the casefolded text. Casefolding can turn
+        one character into several, so the offset in *text* is found by folding it one
+        character at a time.
+    """
+    offset, folded_length = 0, 0
+    for char in text:
+        if folded_length >= match:
+            break
+        folded_length += len(char.casefold())
+        offset += 1
+    start = max(0, offset - SNIPPET_CHARS // 3)
+    return text[start : start + SNIPPET_CHARS]
+
+
 class ProjectMemory:
     """Memory operations in one project, using the beta store's gate and limits."""
 
@@ -171,67 +215,88 @@ class ProjectMemory:
         return self.store.delete_doc(self.project_id, "memory", memory_key(path))
 
     def list_entries(self, options: MemoryList) -> dict[str, Any]:
-        """Scan at most the project's cap and return a resumable, filtered page."""
-        prefix = validate_path(options.path_prefix, prefix=True)
-        after = options.page_token
-        if after is not None and _CURSOR.fullmatch(after) is None:
-            raise BetaStoreError("Malformed memory page token")
-        entries: list[dict[str, str]] = []
-        # list_docs uses one lookahead row. Pages of 99 keep each SQL LIMIT at 100.
-        remaining = DOC_KINDS["memory"].cap
-        while remaining > 0:
-            page_size = min(SCAN_PAGE - 1, remaining)
-            remaining -= page_size
-            page = self.store.list_docs(self.project_id, "memory", after=after, limit=page_size)
-            for doc in page.items:
-                entry = _entry(doc)
-                if entry is not None and in_prefix(entry["path"], prefix):
-                    entries.append(
-                        {"path": entry["path"], "snippet": entry["text"][:SNIPPET_CHARS]}
-                    )
-                    if len(entries) == options.page_size:
-                        more = doc is not page.items[-1] or page.next_cursor is not None
-                        token = doc.key.encode().hex() if more else None
-                        return {"entries": entries, "next_page_token": token}
-            if page.next_cursor is None:
-                break
-            after = page.next_cursor
-        return {"entries": entries, "next_page_token": None}
+        """One page of entries under a path prefix, with short snippets.
 
-    def search(self, options: MemorySearch) -> list[dict[str, str]]:
-        """Search at most 1,000 entries, with at most 50 short snippets."""
+        Reads at most :data:`SCAN_FACTOR` entries for each entry the page may hold.
+        """
         prefix = validate_path(options.path_prefix, prefix=True)
-        query, after, hits = options.query.casefold(), None, []
-        remaining = DOC_KINDS["memory"].cap
-        while remaining > 0:
-            size = min(SCAN_PAGE - 1, remaining)
-            page = self.store.list_docs(self.project_id, "memory", after=after, limit=size)
-            remaining -= size
+
+        def pick(entry: dict[str, str]) -> dict[str, str] | None:
+            if not in_prefix(entry["path"], prefix):
+                return None
+            return {"path": entry["path"], "snippet": entry["text"][:SNIPPET_CHARS]}
+
+        entries, token = self._scan(
+            _filter_digest("list", prefix), options.page_token, options.page_size, pick
+        )
+        return {"entries": entries, "next_page_token": token}
+
+    def search(self, options: MemorySearch) -> dict[str, Any]:
+        """One page of entries whose text contains the query, ignoring case.
+
+        Reads at most :data:`SCAN_FACTOR` entries for each hit the page may hold. Each
+        hit has a short snippet around the first match.
+        """
+        prefix = validate_path(options.path_prefix, prefix=True)
+        query = options.query.casefold()
+
+        def pick(entry: dict[str, str]) -> dict[str, str] | None:
+            if not in_prefix(entry["path"], prefix):
+                return None
+            folded = entry["text"].casefold()
+            match = folded.find(query)
+            if match < 0:
+                return None
+            return {"path": entry["path"], "snippet": _snippet(entry["text"], match)}
+
+        hits, token = self._scan(
+            _filter_digest("search", prefix, query), options.page_token, options.limit, pick
+        )
+        return {"hits": hits, "next_page_token": token}
+
+    def _scan(
+        self,
+        digest: str,
+        token: str | None,
+        size: int,
+        pick: Callable[[dict[str, str]], dict[str, str] | None],
+    ) -> tuple[list[dict[str, str]], str | None]:
+        """Read entries in key order after *token*, at most ``size * SCAN_FACTOR`` of them.
+
+        :param digest: The digest of the request's filters, from :func:`_filter_digest`.
+        :param token: The previous page's token, or ``None`` for the first page.
+        :param size: The most results to return.
+        :param pick: The result for a readable entry, or ``None`` to skip the entry.
+        :returns: The results, and a token that continues after the last entry read,
+            or ``None`` when no entries are left. A request that reads its whole
+            budget returns the results it found, possibly none, and a token.
+        :raises BetaStoreError: When *token* is malformed or was issued for other filters.
+        """
+        after = None
+        if token is not None:
+            parsed = _TOKEN.fullmatch(token)
+            if parsed is None:
+                raise BetaStoreError("Malformed memory page token")
+            if parsed[1] != digest:
+                raise BetaStoreError("This memory page token was issued for other filters")
+            after = parsed[2]
+        results: list[dict[str, str]] = []
+        budget = size * SCAN_FACTOR
+        while True:
+            limit = min(SCAN_PAGE, budget)
+            budget -= limit
+            page = self.store.list_docs(self.project_id, "memory", after=after, limit=limit)
             for doc in page.items:
                 entry = _entry(doc)
-                if entry is None or not in_prefix(entry["path"], prefix):
+                result = pick(entry) if entry is not None else None
+                if result is None:
                     continue
-                folded = entry["text"].casefold()
-                if query in folded:
-                    # Center the snippet on a match. Casefold can expand characters;
-                    # searching the original text's prefixes preserves the offset.
-                    match = folded.index(query)
-                    offset, folded_length = 0, 0
-                    for char in entry["text"]:
-                        if folded_length >= match:
-                            break
-                        folded_length += len(char.casefold())
-                        offset += 1
-                    start = max(0, offset - SNIPPET_CHARS // 3)
-                    hits.append(
-                        {
-                            "path": entry["path"],
-                            "snippet": entry["text"][start : start + SNIPPET_CHARS],
-                        }
-                    )
-                    if len(hits) == options.limit:
-                        return hits
+                results.append(result)
+                if len(results) == size:
+                    more = doc is not page.items[-1] or page.next_cursor is not None
+                    return results, (digest + doc.key.encode().hex()) if more else None
             if page.next_cursor is None:
-                break
+                return results, None
+            if budget == 0:
+                return results, digest + page.next_cursor
             after = page.next_cursor
-        return hits
