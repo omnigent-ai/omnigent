@@ -37,7 +37,7 @@ from omnigent.host.chrome_profile_setup import (
 from omnigent.runner.chrome_browser import (
     WS_CLOSE_CHROME_BROWSER_SETTING_UP,
     CdpConnection,
-    _connect_cdp,
+    connect_cdp,
     resolve_browser_websocket_url,
 )
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
@@ -116,7 +116,7 @@ async def host(tmp_path: Path) -> AsyncIterator[ChromeBrowserHost]:
 
 
 async def _cdp(host: ChromeBrowserHost) -> CdpConnection:
-    return await _connect_cdp(await resolve_browser_websocket_url(host.cdp_url))
+    return await connect_cdp(await resolve_browser_websocket_url(host.cdp_url))
 
 
 async def _open_session_tab(host: ChromeBrowserHost, session_id: str, url: str) -> str:

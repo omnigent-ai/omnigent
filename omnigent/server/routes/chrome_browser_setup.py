@@ -29,7 +29,7 @@ from omnigent.server.host_registry import (
     HostRegistry,
 )
 from omnigent.server.routes._auth_helpers import require_access, require_user
-from omnigent.server.routes.hosts import _proxy_rpc
+from omnigent.server.routes.hosts import proxy_host_rpc
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
@@ -113,7 +113,7 @@ def create_chrome_browser_setup_router(
             return conn
         request_id = secrets.token_hex(8)
         setup_id = secrets.token_hex(16)
-        result = await _proxy_rpc(
+        result = await proxy_host_rpc(
             host_registry=host_registry,
             host_conn=conn,
             request_id=request_id,
@@ -162,7 +162,7 @@ def create_chrome_browser_setup_router(
         if record is None or record.status != "running":
             return _response("not_found", error="No browser setup is running.")
         request_id = secrets.token_hex(8)
-        result = await _proxy_rpc(
+        result = await proxy_host_rpc(
             host_registry=host_registry,
             host_conn=conn,
             request_id=request_id,
@@ -182,7 +182,7 @@ def create_chrome_browser_setup_router(
         if isinstance(conn, JSONResponse):
             return conn
         request_id = secrets.token_hex(8)
-        result = await _proxy_rpc(
+        result = await proxy_host_rpc(
             host_registry=host_registry,
             host_conn=conn,
             request_id=request_id,
