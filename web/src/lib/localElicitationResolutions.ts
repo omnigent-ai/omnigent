@@ -187,43 +187,6 @@ export function observeSessionPendingCounts(
   if (changed) publish();
 }
 
-/** The token of the most recent hold. A read that starts after a hold began has a larger token. */
-export function currentHoldToken(): number {
-  return lastToken;
-}
-
-/**
- * Release the holds on `sessionId` whose prompts a snapshot read after they began no longer lists.
- *
- * Answered prompts leave the server's pending list when they are resolved, so a read
- * that started after the answer and does not list one shows it resolved, even when a
- * re-asked prompt keeps the count where it was. A prompt still listed keeps its hold,
- * so a prompt whose answer is still being delivered (or is native and unconfirmed)
- * stays held. A read that started before the answer proves nothing, and is ignored.
- *
- * @param sessionId - The session whose snapshot was read.
- * @param elicitationIds - The prompt ids the snapshot lists as pending.
- * @param readStartedAt - `currentHoldToken()` taken when the read started.
- */
-export function observeSessionPendingElicitations(
-  sessionId: string,
-  elicitationIds: readonly string[],
-  readStartedAt: number,
-): void {
-  const listed = new Set(elicitationIds);
-  let changed = false;
-  for (const [elicitationId, hold] of holds) {
-    if (hold.token > readStartedAt || listed.has(elicitationId)) continue;
-    if (!hold.counts.delete(sessionId)) continue;
-    changed = true;
-    if (hold.counts.size === 0) {
-      clearTimeout(hold.timer);
-      holds.delete(elicitationId);
-    }
-  }
-  if (changed) publish();
-}
-
 /**
  * Subtract held answers from the server counts of their sessions.
  *

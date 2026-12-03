@@ -13,10 +13,8 @@ import {
   affectedSessionIds,
   beginLocalElicitationResolution,
   cancelLocalElicitationResolution,
-  currentHoldToken,
-  observeSessionPendingElicitations,
 } from "@/lib/localElicitationResolutions";
-import { approve, getSession, type SettledPrompt } from "@/lib/sessionsApi";
+import { approve, getSession } from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 
 /**
@@ -30,31 +28,9 @@ function refetchPendingSnapshot(queryClient: QueryClient, sessionId: string): vo
     .then(() => queryClient.invalidateQueries({ queryKey }));
 }
 
-/**
- * The verdict to show on a card whose answer the server reported as settled differently.
- *
- * Shows what settled the prompt, never the answer this card submitted: `answered` shows
- * the recorded action, `closed` shows cancelled or expired, and `confirmed` (a native
- * terminal's outcome unknown here) shows neutrally as resolved elsewhere.
- */
-export function verdictForSettledPrompt(settled: SettledPrompt, attempt?: string): ApprovalVerdict {
-  if (settled.state === "answered" && settled.action !== null) {
-    return { action: settled.action as ApprovalVerdict["action"], attempt };
-  }
-  if (settled.state === "closed" && settled.action === "cancel") {
-    return { action: "cancel", attempt };
-  }
-  if (settled.state === "closed") {
-    return { action: "auto_resolved", reason: "unanswered", attempt };
-  }
-  return { action: "auto_resolved", attempt };
-}
-
 /** An optimistic verdict, mirroring the chat store's flip until the server drops the prompt. */
 export interface ApprovalVerdict {
-  action: "accept" | "decline" | "cancel" | "auto_resolved";
-  /** Set with `auto_resolved`: `unanswered` means the prompt expired before anyone answered. */
-  reason?: "unanswered";
+  action: "accept" | "decline" | "cancel";
   content?: Record<string, unknown>;
   _meta?: Record<string, unknown>;
   attempt?: string;
@@ -80,19 +56,7 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
         row.pending_elicitations_revision ?? null,
         row.updated_at,
       ],
-      queryFn: async () => {
-        const readStartedAt = currentHoldToken();
-        const session = await getSession(row.id);
-        // A read that does not list a held prompt shows it resolved (see the observer).
-        observeSessionPendingElicitations(
-          row.id,
-          (session.pendingElicitations ?? []).flatMap((event) =>
-            typeof event.elicitation_id === "string" ? [event.elicitation_id] : [],
-          ),
-          readStartedAt,
-        );
-        return session;
-      },
+      queryFn: () => getSession(row.id),
       retry: 1,
       // A row that leaves the waiting set drops its snapshot at once: its next prompt can repeat
       // this key, and a cached snapshot would show the answered prompt again.
@@ -188,21 +152,11 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
         ...(content === undefined ? {} : { content }),
         ...(meta === undefined ? {} : { _meta: meta }),
       }).then(
-        (response) => {
+        () => {
           if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
           pendingSubmissions.current.delete(elicitationId);
           acknowledgeLocalElicitationResolution(elicitationId, holdToken);
           clearAskUserQuestionDraft(elicitationId);
-          const settled = response.settled;
-          if (settled !== undefined && !settled.matches) {
-            // Settled by something other than this answer: never show the submitted answer.
-            // The refetch below drops the card.
-            setResponded((prev) =>
-              prev[elicitationId] !== verdict
-                ? prev
-                : { ...prev, [elicitationId]: verdictForSettledPrompt(settled, attempt) },
-            );
-          }
           void queryClient.invalidateQueries({ queryKey: ["conversations"] });
           // Read the session's prompts again: the answer may have been followed by a
           // re-ask that the list row has not caught up with yet.
@@ -219,7 +173,6 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
             const { [elicitationId]: _respondedVerdict, ...pendingVerdicts } = prev;
             return pendingVerdicts;
           });
-          refetchPendingSnapshot(queryClient, item.row.id);
         },
       );
     };
@@ -250,7 +203,7 @@ export function PendingApprovalCard({
       requestedSchema={item.elicitation.requestedSchema}
       url={item.elicitation.url}
       nativeDelivery={
-        verdict && verdict.action !== "auto_resolved" && item.elicitation.nativeDelivery
+        verdict && item.elicitation.nativeDelivery
           ? {
               ...item.elicitation.nativeDelivery,
               state: "sending",

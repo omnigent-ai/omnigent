@@ -9,10 +9,8 @@ import {
   applyLocalElicitationResolutions,
   beginLocalElicitationResolution,
   cancelLocalElicitationResolution,
-  currentHoldToken,
   getLocalElicitationResolutions,
   observeSessionPendingCounts,
-  observeSessionPendingElicitations,
   resetLocalElicitationResolutionsForTests,
 } from "./localElicitationResolutions";
 
@@ -128,56 +126,6 @@ describe("local elicitation resolutions", () => {
     expect(adjusted).not.toBe(rows);
     expect(adjusted[0]).not.toBe(rows[0]);
     expect(adjusted[1]).toBe(rows[1]);
-  });
-
-  it("releases an answered prompt's hold once a read that started after the answer no longer lists it", () => {
-    observeSessionPendingCounts([row("sess_1", 1)]);
-    const token = beginLocalElicitationResolution("elicit_q1", ["sess_1"], {
-      nativeDelivery: false,
-    });
-    acknowledgeLocalElicitationResolution("elicit_q1", token);
-    const readStartedAt = currentHoldToken();
-
-    // The question was answered and the session asked again: the count still reads 1.
-    observeSessionPendingElicitations("sess_1", ["elicit_q2"], readStartedAt);
-
-    expect(currentResolutions().answeredElicitationIds.size).toBe(0);
-    expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 1 });
-  });
-
-  it("keeps the hold of a prompt that is still listed while another is answered and re-asked", () => {
-    // A and B are held. The server resolves A and parks C before the next read; B's answer is
-    // still in flight, so B stays held and only the newly parked C is shown.
-    observeSessionPendingCounts([row("sess_1", 2)]);
-    beginLocalElicitationResolution("elicit_a", ["sess_1"], { nativeDelivery: false });
-    beginLocalElicitationResolution("elicit_b", ["sess_1"], { nativeDelivery: false });
-    const readStartedAt = currentHoldToken();
-
-    observeSessionPendingElicitations("sess_1", ["elicit_b", "elicit_c"], readStartedAt);
-
-    expect([...currentResolutions().answeredElicitationIds]).toEqual(["elicit_b"]);
-    expect(displayedCounts([row("sess_1", 2)])).toEqual({ sess_1: 1 });
-  });
-
-  it("keeps a native answer held while the terminal republishes the prompt as sending", () => {
-    observeSessionPendingCounts([row("sess_1", 1)]);
-    beginLocalElicitationResolution("elicit_n", ["sess_1"], { nativeDelivery: true });
-    const readStartedAt = currentHoldToken();
-
-    observeSessionPendingElicitations("sess_1", ["elicit_n"], readStartedAt);
-
-    expect(currentResolutions().answeredElicitationIds.has("elicit_n")).toBe(true);
-    expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 0 });
-  });
-
-  it("ignores a read that started before the answer began", () => {
-    observeSessionPendingCounts([row("sess_1", 1)]);
-    const readStartedAt = currentHoldToken();
-    beginLocalElicitationResolution("elicit_q1", ["sess_1"], { nativeDelivery: false });
-
-    observeSessionPendingElicitations("sess_1", [], readStartedAt);
-
-    expect(currentResolutions().answeredElicitationIds.has("elicit_q1")).toBe(true);
   });
 
   it("releases a hold at once when the POST fails", () => {

@@ -85,7 +85,7 @@ def register_elicitations_routes(
         session_id: str,
         elicitation_id: str,
         body: ElicitationResult,
-    ) -> dict[str, Any]:
+    ) -> dict[str, bool]:
         """
         Resolve an outstanding elicitation by its URL (URL-based
         elicitation).
@@ -132,36 +132,13 @@ def register_elicitations_routes(
             if conv is None:
                 raise _session_not_found()
         _resolve_data = {"elicitation_id": elicitation_id, **body.model_dump(exclude_none=True)}
-        # Read the prompt's settlement before this verdict is applied: a prompt
-        # this process already saw settled is answered with 202 and its settlement,
-        # so the caller can tell a retry of the same verdict from a different answer.
-        settlement = pending_elicitations.settlement_for(session_id, elicitation_id)
         await _resolve_elicitation(session_id, _resolve_data, runner_router, conversation_store)
         # Apply any policy writes deferred by the relay tool-call ASK gate
         # (e.g. a cost-budget checkpoint) now that the verdict is in.
         await _apply_pending_policy_ask_writes(
             session_id, conv, conversation_store, agent_store, _resolve_data
         )
-        if settlement is None:
-            return {"queued": False}
-        return {
-            "queued": False,
-            "pending": False,
-            "resolution": {
-                # "answered": a verdict settled it. "closed": it expired, was cancelled, or
-                # the runner timed it out. "confirmed": a native terminal confirmed a delivery
-                # whose outcome is not known here.
-                "state": settlement.state,
-                "action": settlement.action,
-                "matches": settlement.digest is not None
-                and settlement.digest
-                == pending_elicitations.verdict_digest(
-                    body.action,
-                    _resolve_data.get("content"),
-                    _resolve_data.get("_meta", _resolve_data.get("meta")),
-                ),
-            },
-        }
+        return {"queued": False}
 
     @router.get(
         "/sessions/{session_id}/elicitations/{elicitation_id}",

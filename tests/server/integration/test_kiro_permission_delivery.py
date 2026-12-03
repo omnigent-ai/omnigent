@@ -252,11 +252,6 @@ async def test_kiro_delivery_stays_pending_and_retries_only_the_current_attempt(
     assert len(snapshot["pending_elicitations"]) == 1
     detail = (await client.get(f"/v1/sessions/{session_id}/elicitations/{eid}")).json()
     assert detail["native_delivery"]["state"] == "sending"
-    # A different verdict while the delivery is still sending is not applied, so it must
-    # not become the settlement of this prompt.
-    ignored = await client.post(resolve_url, json={"action": "decline"})
-    assert ignored.status_code == 202
-    assert ignored.json() == {"queued": False}
 
     payload["native_delivery"] = {"state": "unconfirmed", "attempt": "second", "action": "accept"}
     retry = asyncio.create_task(client.post(hook_url, json=payload))
@@ -314,16 +309,6 @@ async def test_kiro_delivery_stays_pending_and_retries_only_the_current_attempt(
     assert resolved.status_code == 200
     assert resolved.content == b""
     assert pending_elicitations.lookup(eid) is None
-    # The terminal confirmed a delivery whose outcome is unknown here: the ignored decline
-    # and a later accept both fail to match it, and neither is reported as expiry.
-    for late in ("decline", "accept"):
-        late_response = await client.post(resolve_url, json={"action": late})
-        assert late_response.status_code == 202
-        assert late_response.json()["resolution"] == {
-            "state": "confirmed",
-            "action": None,
-            "matches": False,
-        }
 
 
 async def test_kiro_terminal_receipt_cancels_a_waiting_retry(client: httpx.AsyncClient) -> None:

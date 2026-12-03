@@ -1,11 +1,10 @@
 """
-Integration tests for the per-session pending revision and stale verdicts.
+Integration tests for the per-session pending revision.
 
 A session that asks again soon after an answer keeps its pending count at 1,
 so a count-only key cannot tell the re-asked prompt from the answered one. The
-revision on each list row changes on every park and resolve, and a verdict for
-a prompt already settled is answered with 202 and reports that settlement, so a
-stale card can tell that the prompt was answered before its verdict.
+revision on each list row changes on every park and resolve, and the snapshot
+is keyed on it.
 """
 
 from __future__ import annotations
@@ -91,12 +90,12 @@ async def test_re_ask_after_answer_changes_the_row_revision_with_the_count_uncha
         await _release(tasks)
 
 
-async def test_stale_verdict_reports_the_settlement_after_a_re_ask(
+async def test_stale_verdict_after_a_re_ask_leaves_the_current_prompt_pending(
     client: httpx.AsyncClient,
 ) -> None:
     """
-    A card still showing the answered question is told it was already answered once the
-    session asks again, and the question the session is waiting on stays pending.
+    A stale verdict for an answered question does not resolve the question the session is
+    waiting on now.
     """
     agent = await create_test_agent(client, "test-revision-stale-card")
     session_id = await _create_session(client, agent["id"])
@@ -120,9 +119,7 @@ async def test_stale_verdict_reports_the_settlement_after_a_re_ask(
             json={"action": "accept", "content": {"format": "Parquet"}},
         )
         assert stale.status_code == 202, stale.text
-        assert stale.json()["pending"] is False
-        # The settling answer had no content, so this stale card's answer does not match it.
-        assert stale.json()["resolution"]["matches"] is False
+        assert stale.json() == {"queued": False}
         assert await _snapshot_prompt_ids(client, session_id) == [second_id]
 
         current = await client.post(

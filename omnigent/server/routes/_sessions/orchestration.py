@@ -3057,19 +3057,6 @@ async def _resolve_elicitation(
     # The verdict rides along so the parent-side resolution notice
     # states how the gate was answered instead of a bare "resolved".
     if isinstance(elicitation_id, str) and elicitation_id:
-        # Record the verdict as the one settling a still-pending prompt, only here: it
-        # has taken effect. A native delivery that is still sending, or a rejected
-        # verdict, returned above without reaching this point, so it leaves no evidence.
-        action = data.get("action")
-        if isinstance(action, str):
-            pending_elicitations.note_verdict(
-                session_id,
-                elicitation_id,
-                action,
-                pending_elicitations.verdict_digest(
-                    action, data.get("content"), data.get("_meta", data.get("meta"))
-                ),
-            )
         _publish_elicitation_resolved(session_id, elicitation_id, action=data.get("action"))
         if conversation_store is not None:
             await asyncio.to_thread(
