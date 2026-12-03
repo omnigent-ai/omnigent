@@ -1,13 +1,14 @@
 // A ticket's linked pull requests: each stays a link, and shows its live GitHub state
 // and CI once the server reads them.
 
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { ExternalLinkIcon, GitPullRequestIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   factoryKeys,
   getTicketPullRequestStatuses,
   listTicketPullRequests,
+  type Page,
   type TicketPullRequestStatus,
 } from "@/lib/factoryApi";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
@@ -17,6 +18,7 @@ import { TicketPullRequestPills } from "./TicketPullRequestPills";
 // Live PR state is a glance, not a feed: refresh it at most once a minute.
 const PULL_REQUEST_STATUS_STALE_MS = 60_000;
 const PULL_REQUEST_PATH = /^\/(.+?)(?:\/-)?\/(?:pull|pull-requests|merge_requests)\/(\d+)(?:\/|$)/;
+const NO_LINKS: Page<{ url: string }> = { data: [], next_cursor: null };
 
 /** A server without the listing (or a ticket that's gone) answers 404: show no section. */
 function isMissing(error: unknown): boolean {
@@ -30,31 +32,33 @@ export function FactoryTicketPullRequests({
   projectId: string;
   ticketId: string;
 }) {
-  const listKey = [...factoryKeys.ticket(projectId, ticketId), "pull-requests"] as const;
-  const linked = useQuery({
-    queryKey: listKey,
-    queryFn: () =>
-      listTicketPullRequests(projectId, ticketId).catch((error: unknown) => {
-        if (isMissing(error)) return null;
+  const linked = useInfiniteQuery({
+    queryKey: [...factoryKeys.ticket(projectId, ticketId), "pull-requests"],
+    queryFn: ({ pageParam }) =>
+      listTicketPullRequests(projectId, ticketId, pageParam).catch((error: unknown) => {
+        if (isMissing(error)) return NO_LINKS;
         throw error;
       }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_cursor,
   });
-  // Only HTTP links render; the server stores no other kind.
-  const pullRequests = (linked.data?.data ?? []).flatMap(({ url }) => {
-    const parsed = parseHttpUrl(url);
-    return parsed ? [{ url, parsed }] : [];
-  });
-  const statuses = useQuery({
-    // A newly linked pull request reads its status at once, not when the last read goes stale.
-    queryKey: [...listKey, "status", pullRequests.map(({ url }) => url)],
-    queryFn: () => getTicketPullRequestStatuses(projectId, ticketId),
-    enabled: pullRequests.length > 0,
-    // Earlier statuses stay while it reads; the new link shows plain until its own arrives.
-    placeholderData: keepPreviousData,
-    staleTime: PULL_REQUEST_STATUS_STALE_MS,
-    retry: false,
-  });
-  if (linked.isError) {
+  const pages = linked.data?.pages ?? [];
+  const cursors = linked.data?.pageParams ?? [];
+  // Newest first; a link repeated on an older page shows once. Only HTTP links render.
+  const seen = new Set<string>();
+  const shown = pages.map((page, index) => ({
+    after: typeof cursors[index] === "string" ? cursors[index] : null,
+    urls: page.data.map(({ url }) => url),
+    links: page.data.flatMap(({ url }) => {
+      const parsed = parseHttpUrl(url);
+      if (!parsed || seen.has(url)) return [];
+      seen.add(url);
+      return [{ url, parsed }];
+    }),
+  }));
+  const linkCount = shown.reduce((count, page) => count + page.links.length, 0);
+  // A failed refresh keeps the links already shown, like the linked sessions beside it.
+  if (linked.isError && pages.length === 0) {
     return (
       <div role="alert" className="text-sm text-muted-foreground">
         Couldn’t load pull requests.
@@ -64,25 +68,76 @@ export function FactoryTicketPullRequests({
       </div>
     );
   }
-  if (pullRequests.length === 0) return null;
-  const byUrl = new Map((statuses.data?.data ?? []).map((status) => [status.url, status]));
+  if (linkCount === 0 && !linked.hasNextPage) return null;
   return (
     <section aria-label="Pull requests" className="flex flex-col gap-1.5">
       <h3 className="text-sm font-medium text-muted-foreground">Pull requests</h3>
-      <ul className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/60">
-        {pullRequests.map(({ url, parsed }) => (
-          <li key={url}>
-            <PullRequestLink url={url} parsed={parsed} status={byUrl.get(url)} />
-          </li>
-        ))}
-      </ul>
-      {linked.data?.has_more && (
-        <p className="text-xs text-muted-foreground">
-          Showing the latest {pullRequests.length} pull requests.
-        </p>
+      {linkCount > 0 && (
+        <ul className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/60">
+          {shown.map((page) => (
+            <PullRequestRows
+              key={page.after ?? ""}
+              projectId={projectId}
+              ticketId={ticketId}
+              {...page}
+            />
+          ))}
+        </ul>
+      )}
+      {linked.isFetchNextPageError && (
+        <div role="alert" className="text-sm text-muted-foreground">
+          Couldn’t load older pull requests.
+          <Button variant="ghost" size="xs" onClick={() => void linked.fetchNextPage()}>
+            Try again
+          </Button>
+        </div>
+      )}
+      {linked.hasNextPage && !linked.isFetchNextPageError && (
+        <Button
+          variant="ghost"
+          size="xs"
+          className="self-start text-muted-foreground"
+          disabled={linked.isFetchingNextPage}
+          onClick={() => void linked.fetchNextPage()}
+        >
+          {linked.isFetchingNextPage ? "Loading…" : "Show older pull requests"}
+        </Button>
       )}
     </section>
   );
+}
+
+/** One listing page's rows, with the statuses the server read for that page. */
+function PullRequestRows({
+  projectId,
+  ticketId,
+  after,
+  urls,
+  links,
+}: {
+  projectId: string;
+  ticketId: string;
+  after: string | null;
+  urls: string[];
+  links: { url: string; parsed: URL }[];
+}) {
+  const statuses = useQuery({
+    // Outside the ticket's key, so its writes don't reread GitHub; a newly linked pull
+    // request changes the page's links, which reads its status at once.
+    queryKey: ["factory", projectId, "pull-request-status", ticketId, after, urls],
+    queryFn: () => getTicketPullRequestStatuses(projectId, ticketId, after),
+    enabled: links.length > 0,
+    // Earlier statuses stay while it reads; a new link shows plain until its own arrives.
+    placeholderData: keepPreviousData,
+    staleTime: PULL_REQUEST_STATUS_STALE_MS,
+    retry: false,
+  });
+  const byUrl = new Map((statuses.data?.data ?? []).map((status) => [status.url, status]));
+  return links.map(({ url, parsed }) => (
+    <li key={url}>
+      <PullRequestLink url={url} parsed={parsed} status={byUrl.get(url)} />
+    </li>
+  ));
 }
 
 function PullRequestLink({

@@ -1324,28 +1324,39 @@ def list_events(
 
 
 def pull_requests(
-    factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str
+    factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str, *, after: str | None = None
 ) -> dict[str, Any]:
-    """The ticket's latest linked pull requests, oldest first.
+    """One page of the ticket's linked pull requests, newest first.
 
-    One indexed read of its newest outputs finds up to :data:`PULL_REQUESTS_MAX`;
-    ``has_more`` says older outputs may link more.
+    A page is one indexed read of up to :data:`EVENT_PAGE_MAX` outputs before *after*,
+    keeping up to :data:`PULL_REQUESTS_MAX` distinct links. ``next_cursor`` continues
+    before the last output the page read; a link can recur on a later page.
     """
     require_level(caller, LEVEL_READ)
     ticket = _found(factory, caller, ticket_id)
+    before = _output_position(after)
     with _store_errors():
         outputs = factory.tickets.recent_events(
-            caller.project.id,
-            ticket.id,
-            OUTPUT_EVENT,
-            before=TICKET_EVENT_CAP,
-            limit=EVENT_PAGE_MAX,
+            caller.project.id, ticket.id, OUTPUT_EVENT, before=before, limit=EVENT_PAGE_MAX
         )
-    links = linked_pull_requests((event.payload for event in outputs), PULL_REQUESTS_MAX + 1)
+    links, stopped = linked_pull_requests(
+        ((event.position, event.payload) for event in outputs), PULL_REQUESTS_MAX
+    )
+    if stopped is None and len(outputs) == EVENT_PAGE_MAX:
+        stopped = outputs[-1].position
     return {
-        "data": [{"url": url} for url in reversed(links[:PULL_REQUESTS_MAX])],
-        "has_more": len(links) > PULL_REQUESTS_MAX or len(outputs) == EVENT_PAGE_MAX,
+        "data": [{"url": url} for url in links],
+        "next_cursor": str(stopped) if stopped is not None else None,
     }
+
+
+def _output_position(cursor: str | None) -> int:
+    """The event position a pull request page reads before; the newest without a cursor."""
+    if cursor is None:
+        return TICKET_EVENT_CAP
+    if not cursor.isdigit() or int(cursor) > TICKET_EVENT_CAP:
+        raise _invalid("Bad pull request cursor")
+    return int(cursor)
 
 
 def list_sessions(

@@ -383,23 +383,25 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.get(ticket_path + "/pull-requests")
     async def list_pull_requests(
-        request: Request, ticket_id: TicketId, caller: reader
+        request: Request, ticket_id: TicketId, caller: reader, after: Cursor = None
     ) -> dict[str, Any]:
-        """The ticket's latest linked pull requests, oldest first, without reading GitHub."""
-        linked = await run(request, caller, tickets.pull_requests, ticket_id)
-        return {"object": "list", **linked}
+        """One page of the ticket's linked pull requests, newest first, without reading
+        GitHub; ``next_cursor`` continues with older ones."""
+        page = await run(request, caller, tickets.pull_requests, ticket_id, after=after)
+        return _listing(page)
 
     @router.get(ticket_path + "/pull-requests/status")
     async def pull_request_statuses(
-        request: Request, ticket_id: TicketId, caller: person
+        request: Request, ticket_id: TicketId, caller: person, after: Cursor = None
     ) -> dict[str, Any]:
         """Live GitHub state and CI of the ticket's linked pull requests, read-only, for a
         person: agents don't read GitHub through it with their user's account.
 
         Read as the caller's connected GitHub account, else without credentials, and
-        cached per account. A PR GitHub won't show is left out; its link stays.
+        cached per account, for the listing page at the same ``after``. A PR GitHub won't
+        show is left out; its link stays.
         """
-        linked = await run(request, caller, tickets.pull_requests, ticket_id)
+        linked = await run(request, caller, tickets.pull_requests, ticket_id, after=after)
         urls = [pr["url"] for pr in linked["data"]]
         if not any(github_pr_status.is_github_pull_request(url) for url in urls):
             return {"object": "list", "data": []}

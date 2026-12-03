@@ -738,13 +738,33 @@ describe("Factory ticket board levels", () => {
   });
 
   it("shows a Viewer the board and the ticket read-only, and marks what they read", async () => {
-    const recorded = serve({ owned: false, level: LEVEL_READ });
+    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+    const pullRequest = "https://github.com/example/repo/pull/7";
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      override: (_method, path) => {
+        if (path === `${ticketPath}/pull-requests`)
+          return [200, { object: "list", data: [{ url: pullRequest }], next_cursor: null }];
+        if (path === `${ticketPath}/pull-requests/status`) {
+          const checks = { failing: 0, pending: 0, total: 0, partial: false };
+          const closed = { url: pullRequest, state: "CLOSED", is_draft: false, checks };
+          return [200, { object: "list", data: [{ ...closed, merge_state_status: null }] }];
+        }
+        return undefined;
+      },
+    });
     renderHome(true);
     expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
       "Unread",
     );
     const panel = await openTicketCard();
     expect(await within(panel).findByText("Seen on staging too.")).toBeInTheDocument();
+    // A Viewer sees the ticket's pull requests and their live state too.
+    const pullRequests = await within(panel).findByRole("region", { name: "Pull requests" });
+    expect(await within(pullRequests).findByTestId("pr-status-pills")).toHaveTextContent(
+      /^Closed$/,
+    );
     expect(within(panel).getByText("It loops after sign-in.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /New ticket/ })).toBeNull();
     expect(within(panel).queryByRole("textbox", { name: "Comment" })).toBeNull();

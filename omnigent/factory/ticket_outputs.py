@@ -82,14 +82,20 @@ def output_events(outputs: Sequence[Mapping[str, Any]]) -> list[tuple[str, dict[
     return events
 
 
-def linked_pull_requests(payloads: Iterable[Mapping[str, Any]], limit: int) -> list[str]:
-    """The distinct pull request links in output payloads read newest first, up to *limit*."""
+def linked_pull_requests(
+    outputs: Iterable[tuple[int, Mapping[str, Any]]], limit: int
+) -> tuple[list[str], int | None]:
+    """The distinct pull request links in ``(position, payload)`` outputs read newest first.
+
+    :returns: Up to *limit* links, and the position of the output where it stopped
+        reading because it had them all, else ``None``.
+    """
     links: list[str] = []
-    for payload in payloads:
+    for position, payload in outputs:
         url = payload.get("url")
         if payload.get("type") == PULL_REQUEST_OUTPUT and isinstance(url, str):
             if url not in links:
                 links.append(url)
                 if len(links) == limit:
-                    break
-    return links
+                    return links, position
+    return links, None

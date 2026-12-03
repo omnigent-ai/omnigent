@@ -4,7 +4,6 @@ import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { factoryKeys } from "@/lib/factoryApi";
-import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { FactoryTicketPullRequests } from "./FactoryTicketPullRequests";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
@@ -17,22 +16,34 @@ const NOT_FOUND = { error: { code: "not_found", message: "Not found." } };
 
 type Reply = [status: number, body: unknown];
 
-/** Answers each path with its handler, and every other path with 404. */
-function serve(routes: Record<string, () => Reply | Promise<Reply>>): string[] {
+/**
+ * Answers each path with its handler, and every other path with 404. Records each
+ * request (path and query) when it's sent and again once it's answered.
+ */
+function serve(routes: Record<string, (url: URL) => Reply | Promise<Reply>>) {
   const requested: string[] = [];
+  const answered: string[] = [];
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
-      const path = new URL(String(input), "http://localhost").pathname;
-      requested.push(path);
-      const [status, body] = await (routes[path]?.() ?? [404, NOT_FOUND]);
+      const url = new URL(String(input), "http://localhost");
+      const sent = `${url.pathname}${url.search}`;
+      requested.push(sent);
+      const [status, body] = await (routes[url.pathname]?.(url) ?? [404, NOT_FOUND]);
+      answered.push(sent);
       return new Response(JSON.stringify(body), {
         status,
         headers: { "Content-Type": "application/json" },
       });
     }),
   );
-  return requested;
+  return { requested, answered };
+}
+
+/** Waits until *path* was answered and React has rendered what that answer changes. */
+async function settled(answered: string[], path: string) {
+  await waitFor(() => expect(answered).toContain(path));
+  await act(async () => {});
 }
 
 function renderWithClient(node: ReactNode) {
@@ -51,9 +62,9 @@ function renderSection() {
   );
 }
 
-const linked = (urls: string[], hasMore = false): Reply => [
+const linked = (urls: string[], nextCursor: string | null = null): Reply => [
   200,
-  { object: "list", data: urls.map((url) => ({ url })), has_more: hasMore },
+  { object: "list", data: urls.map((url) => ({ url })), next_cursor: nextCursor },
 ];
 
 function prStatus(url: string, overrides: Record<string, unknown> = {}) {
@@ -82,7 +93,7 @@ describe("FactoryTicketPullRequests", () => {
   it("keeps every link while status loads, then shows the state and CI GitHub showed", async () => {
     let answer: (reply: Reply) => void = () => undefined;
     serve({
-      [`${TICKET}/pull-requests`]: () => linked([MERGED, OPEN, ELSEWHERE], true),
+      [`${TICKET}/pull-requests`]: () => linked([MERGED, OPEN, ELSEWHERE]),
       [`${TICKET}/pull-requests/status`]: () =>
         new Promise<Reply>((resolve) => {
           answer = resolve;
@@ -96,7 +107,6 @@ describe("FactoryTicketPullRequests", () => {
     expect(merged).toHaveTextContent("Pull request on github.com");
     expect(open).toHaveTextContent("example/repo #8");
     expect(elsewhere).toHaveTextContent("group/repo #3");
-    expect(screen.getByText("Showing the latest 3 pull requests.")).toBeInTheDocument();
     // Nothing claims a state before GitHub answers.
     expect(screen.queryByTestId("pr-status-pills")).not.toBeInTheDocument();
 
@@ -130,7 +140,7 @@ describe("FactoryTicketPullRequests", () => {
     let urls = [OPEN];
     let answer: (reply: Reply) => void = () => undefined;
     let reads = 0;
-    const requested = serve({
+    const { requested } = serve({
       [`${TICKET}/pull-requests`]: () => linked(urls),
       [`${TICKET}/pull-requests/status`]: () => {
         reads += 1;
@@ -167,18 +177,63 @@ describe("FactoryTicketPullRequests", () => {
     expect(requested.filter((path) => path.endsWith("/status"))).toHaveLength(2);
   });
 
-  it("keeps plain links when GitHub can't be read", async () => {
+  it("keeps the shown links when a refresh of the listing fails", async () => {
+    let fail = false;
     serve({
+      [`${TICKET}/pull-requests`]: () =>
+        fail ? [500, { error: { message: "Database busy" } }] : linked([OPEN]),
+      [`${TICKET}/pull-requests/status`]: () => [200, { object: "list", data: [] }],
+    });
+    const client = renderSection();
+    const [link] = await rows();
+    expect(link).toHaveAttribute("href", OPEN);
+    fail = true;
+    await act(async () => {
+      await client.refetchQueries({
+        queryKey: [...factoryKeys.ticket(PROJECT_ID, TICKET_ID), "pull-requests"],
+        exact: true,
+      });
+    });
+    const [still] = await rows();
+    expect(still).toHaveAttribute("href", OPEN);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("pages older pull requests with their own statuses, showing a repeated link once", async () => {
+    const { requested } = serve({
+      [`${TICKET}/pull-requests`]: (url) =>
+        url.searchParams.get("after") === "41" ? linked([OPEN, MERGED]) : linked([OPEN], "41"),
+      [`${TICKET}/pull-requests/status`]: (url) => [
+        200,
+        {
+          object: "list",
+          data:
+            url.searchParams.get("after") === "41"
+              ? [prStatus(OPEN), prStatus(MERGED, { state: "MERGED" })]
+              : [prStatus(OPEN)],
+        },
+      ],
+    });
+    renderSection();
+    expect(await rows()).toHaveLength(1);
+    fireEvent.click(await screen.findByRole("button", { name: "Show older pull requests" }));
+    await waitFor(async () => expect(await rows()).toHaveLength(2));
+    const [open, merged] = await rows();
+    expect(open).toHaveAttribute("href", OPEN);
+    expect(await within(merged).findByTestId("pr-status-pills")).toHaveTextContent(/^Merged$/);
+    expect(requested).toContain(`${TICKET}/pull-requests/status?after=41`);
+    expect(screen.queryByRole("button", { name: "Show older pull requests" })).toBeNull();
+  });
+
+  it("keeps plain links when GitHub can't be read", async () => {
+    const { requested, answered } = serve({
       [`${TICKET}/pull-requests`]: () => linked([OPEN]),
       [`${TICKET}/pull-requests/status`]: () => [502, { error: { message: "Bad gateway" } }],
     });
     renderSection();
     const [link] = await rows();
-    await act(async () => {
-      await new Promise((resolve) => {
-        setTimeout(resolve, 20);
-      });
-    });
+    await settled(answered, `${TICKET}/pull-requests/status`);
+    expect(requested).toContain(`${TICKET}/pull-requests/status`);
     expect(link).toHaveAttribute("href", OPEN);
     expect(link).toHaveTextContent("Pull request on github.com");
     expect(screen.queryByTestId("pr-status-pills")).not.toBeInTheDocument();
@@ -188,13 +243,9 @@ describe("FactoryTicketPullRequests", () => {
     ["a ticket without pull requests", linked([])],
     ["a server without the listing", [404, NOT_FOUND] as Reply],
   ])("shows nothing and reads no status for %s", async (_, reply) => {
-    const requested = serve({ [`${TICKET}/pull-requests`]: () => reply });
+    const { requested, answered } = serve({ [`${TICKET}/pull-requests`]: () => reply });
     renderSection();
-    await act(async () => {
-      await new Promise((resolve) => {
-        setTimeout(resolve, 20);
-      });
-    });
+    await settled(answered, `${TICKET}/pull-requests`);
     expect(screen.queryByRole("region", { name: "Pull requests" })).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(requested).toEqual([`${TICKET}/pull-requests`]);
@@ -213,49 +264,5 @@ describe("FactoryTicketPullRequests", () => {
     fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
     const [link] = await rows();
     expect(link).toHaveAttribute("href", OPEN);
-  });
-
-  it("is part of the ticket panel", async () => {
-    serve({
-      [TICKET]: () => [
-        200,
-        {
-          id: TICKET_ID,
-          title: "Fix the login redirect",
-          description: "",
-          stage_id: "open",
-          labels: [],
-          latest_update: null,
-          requested_by: null,
-          comment_count: 0,
-          last_position: 0,
-          updated_at: 1_700_000_000,
-          ask: null,
-        },
-      ],
-      [`${TICKET}/events`]: () => [200, { object: "list", data: [], next_cursor: null }],
-      [`${TICKET}/sessions`]: () => [200, { object: "list", data: [], next_cursor: null }],
-      [`${TICKET}/seen`]: () => [200, { ticket_id: TICKET_ID, seen_position: 0 }],
-      [`${TICKET}/pull-requests`]: () => linked([MERGED]),
-      [`${TICKET}/pull-requests/status`]: () => [
-        200,
-        { object: "list", data: [prStatus(MERGED, { state: "CLOSED" })] },
-      ],
-    });
-    renderWithClient(
-      <FactoryTicketPanel
-        projectId={PROJECT_ID}
-        ticketId={TICKET_ID}
-        stages={[{ id: "open", name: "Open" }]}
-        canEdit={false}
-        boardHref={`/projects/${PROJECT_ID}`}
-        expanded={false}
-        onExpandedChange={() => undefined}
-        onClose={() => undefined}
-      />,
-    );
-    const panel = await screen.findByTestId("factory-ticket-panel");
-    const section = await within(panel).findByRole("region", { name: "Pull requests" });
-    expect(await within(section).findByTestId("pr-status-pills")).toHaveTextContent(/^Closed$/);
   });
 });

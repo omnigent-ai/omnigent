@@ -159,7 +159,7 @@ async def _checks(owner: str, repo: str, sha: str, fetch: Fetch) -> tuple[dict[s
     """Bucket the head commit's check runs and commit statuses into failing / pending / total."""
     runs, combined = await asyncio.gather(
         fetch(f"repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100"),
-        fetch(f"repos/{owner}/{repo}/commits/{sha}/status"),
+        fetch(f"repos/{owner}/{repo}/commits/{sha}/status?per_page=100"),
         return_exceptions=True,
     )
     failing = pending = total = 0
@@ -184,12 +184,25 @@ async def _checks(owner: str, repo: str, sha: str, fetch: Fetch) -> tuple[dict[s
             raise combined
         statuses = combined.get("statuses") or []
         read_any = True
+        status_failing = status_pending = 0
         for status in statuses:
             total += 1
             if status.get("state") == "pending":
-                pending += 1
+                status_pending += 1
             elif status.get("state") in _FAILED_STATES:
-                failing += 1
+                status_failing += 1
+        failing += status_failing
+        pending += status_pending
+        listed_total = int(combined.get("total_count") or 0)
+        # A page short of the total, or an overall state its entries don't explain, hides
+        # a status: GitHub reports "pending" for none at all, so only a non-empty one counts.
+        overall = combined.get("state")
+        partial = partial or listed_total > len(statuses)
+        if listed_total and (
+            (overall in _FAILED_STATES and not status_failing)
+            or (overall == "pending" and not status_pending)
+        ):
+            partial = True
     except (GitHubReadError, AttributeError, TypeError, ValueError):
         partial = True
     checks = {"failing": failing, "pending": pending, "total": total, "partial": partial}

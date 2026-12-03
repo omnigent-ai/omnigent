@@ -589,7 +589,7 @@ async def test_outputs_link_a_tickets_pull_requests_once_each(
     assert _ok(await client.get(links, headers=AS_ALICE)) == {
         "object": "list",
         "data": [],
-        "has_more": False,
+        "next_cursor": None,
     }
     # A comment adds its pull requests in canonical form, each once.
     outputs = _pull_requests(f"{PR}/files?w=1#diff", PR.replace("github.com", "GitHub.com"))
@@ -611,14 +611,11 @@ async def test_outputs_link_a_tickets_pull_requests_once_each(
         listed = _ok(await client.get(links, headers=AS_ALICE))
     assert listed == {
         "object": "list",
-        "data": [{"url": PR}, {"url": OTHER_PR}],
-        "has_more": False,
+        "data": [{"url": OTHER_PR}, {"url": PR}],
+        "next_cursor": None,
     }
     reads = [statement for statement in statements if "project_ticket_events" in statement]
     assert len(reads) == 1 and "LIMIT" in reads[0].upper()
-    monkeypatch.setattr(tickets, "PULL_REQUESTS_MAX", 1)
-    newest = _ok(await client.get(links, headers=AS_ALICE))
-    assert newest == {"object": "list", "data": [{"url": OTHER_PR}], "has_more": True}
 
     for url in (
         "https://example.com/docs",
@@ -635,6 +632,30 @@ async def test_outputs_link_a_tickets_pull_requests_once_each(
         refused = await client.patch(ticket, json={"outputs": outputs}, headers=AS_ALICE)
         assert refused.status_code == 422, refused.text
     assert len(_ok(await client.get(f"{ticket}/events", headers=AS_ALICE))["data"]) == 4
+
+    async def pages() -> list[list[str]]:
+        found, after = [], None
+        while True:
+            params = {"after": after} if after is not None else {}
+            page = _ok(await client.get(links, params=params, headers=AS_ALICE))
+            found.append([link["url"] for link in page["data"]])
+            if (after := page["next_cursor"]) is None:
+                return found
+
+    # A page holds at most PULL_REQUESTS_MAX links and continues where it stopped; one
+    # that stops at the limit can't know whether older ones exist, so the last is empty.
+    monkeypatch.setattr(tickets, "PULL_REQUESTS_MAX", 1)
+    assert await pages() == [[OTHER_PR], [PR], []]
+    # A page reads a bounded window of outputs, so a link repeated many times doesn't hide
+    # an older one: it's on a later page.
+    monkeypatch.setattr(tickets, "PULL_REQUESTS_MAX", 20)
+    monkeypatch.setattr(tickets, "EVENT_PAGE_MAX", 2)
+    for _ in range(2):
+        repeat = {"outputs": _pull_requests(OTHER_PR)}
+        _ok(await client.patch(ticket, json=repeat, headers=AS_ALICE))
+    assert await pages() == [[OTHER_PR], [OTHER_PR, PR], []]
+    refused = await client.get(links, params={"after": "x"}, headers=AS_ALICE)
+    assert refused.status_code == 400, refused.text
 
 
 async def test_pull_request_status_reads_as_the_viewer_and_holds_the_board_level(
@@ -661,14 +682,14 @@ async def test_pull_request_status_reads_as_the_viewer_and_holds_the_board_level
     status_path = f"{ticket}/pull-requests/status"
     expected = {"object": "list", "data": [{"url": PR, "state": "MERGED"}]}
     assert _ok(await client.get(status_path, headers=AS_ALICE)) == expected
-    assert asked == [([PR, OTHER_PR], f"user:{ALICE}", f"token-for-{ALICE}")]
+    assert asked == [([OTHER_PR, PR], f"user:{ALICE}", f"token-for-{ALICE}")]
 
     # Bob reads only once shared, as himself, and adding outputs still needs EDIT.
     for path in (f"{ticket}/pull-requests", status_path):
         assert (await client.get(path, headers=AS_BOB)).status_code == 404
     _share(db_uri, project_id, LEVEL_READ)
     assert _ok(await client.get(status_path, headers=AS_BOB)) == expected
-    assert asked[-1] == ([PR, OTHER_PR], f"user:{BOB}", f"token-for-{BOB}")
+    assert asked[-1] == ([OTHER_PR, PR], f"user:{BOB}", f"token-for-{BOB}")
     comment = {"text": "Mine", "outputs": _pull_requests(PR)}
     assert (
         await client.post(f"{ticket}/comments", json=comment, headers=AS_BOB)

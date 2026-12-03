@@ -17,7 +17,7 @@ URL = "https://github.com/example/repo/pull/7"
 PR_PATH = "repos/example/repo/pulls/7"
 SHA = "0123456789abcdef0123456789abcdef01234567"
 RUNS_PATH = f"repos/example/repo/commits/{SHA}/check-runs?per_page=100"
-STATUS_PATH = f"repos/example/repo/commits/{SHA}/status"
+STATUS_PATH = f"repos/example/repo/commits/{SHA}/status?per_page=100"
 PUBLIC = github_pr_status.PUBLIC_SCOPE
 
 
@@ -74,6 +74,29 @@ async def test_open_pr_buckets_check_runs_and_statuses() -> None:
         "checks_supported": True,
         "checks": {"failing": 2, "pending": 1, "total": 5, "partial": False},
     }
+
+
+@pytest.mark.parametrize(
+    "combined",
+    [
+        # A failing context on a page that wasn't read.
+        {"state": "success", "total_count": 3, "statuses": [{"state": "success"}]},
+        # An overall failure the returned entries don't show.
+        {"state": "failure", "total_count": 1, "statuses": [{"state": "success"}]},
+    ],
+    ids=["unread-page", "contradicting-state"],
+)
+async def test_incomplete_commit_statuses_never_read_as_passing(combined: dict[str, Any]) -> None:
+    _, fetch = _reader(
+        {
+            PR_PATH: _pr(),
+            RUNS_PATH: {"total_count": 0, "check_runs": []},
+            STATUS_PATH: combined,
+        }
+    )
+    status = await _one(fetch=fetch)
+    assert status is not None
+    assert status["checks"] == {"failing": 0, "pending": 0, "total": 1, "partial": True}
 
 
 async def test_merged_and_closed_prs_skip_ci_reads() -> None:

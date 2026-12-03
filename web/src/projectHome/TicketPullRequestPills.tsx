@@ -17,16 +17,16 @@ const AMBER = "text-amber-700 dark:text-amber-400";
 // Only states that need a look carry colour; Merged keeps GitHub's purple.
 const NEUTRAL = "text-muted-foreground";
 
+/** Merged wins over closed, and only an open PR reads as a draft. */
+function stateKey(status: TicketPullRequestStatus): "merged" | "closed" | "draft" | "open" {
+  if (status.state === "MERGED") return "merged";
+  if (status.state === "CLOSED") return "closed";
+  return status.is_draft ? "draft" : "open";
+}
+
 /** The PR's lifecycle, without an icon: the row's PR icon already says what it is. */
 function statePill(status: TicketPullRequestStatus): Pill {
-  const key =
-    status.state === "MERGED"
-      ? "merged"
-      : status.state === "CLOSED"
-        ? "closed"
-        : status.is_draft
-          ? "draft"
-          : "open";
+  const key = stateKey(status);
   const { label, className } = pullRequestStatusPresentation(key);
   return { label, className: key === "merged" ? className : NEUTRAL, Icon: null };
 }
