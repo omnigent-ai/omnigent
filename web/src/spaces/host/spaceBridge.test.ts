@@ -383,6 +383,16 @@ describe("startSpaceBridge", () => {
       new SpaceApiError({ status: 403, code: "PERMISSION_DENIED", message: "no" }),
       "data.v1.create",
     ],
+    [
+      "a change the space refused as busy before it wrote",
+      new SpaceApiError({
+        status: 503,
+        code: "UNAVAILABLE",
+        message: "Other changes kept the space busy",
+        details: { reason: "busy", retryable: true },
+      }),
+      "data.v1.create",
+    ],
     ["a failed read", new TypeError("Failed to fetch"), "data.v1.get"],
   ])("does not say %s may have been applied", async (_, failure, method) => {
     const callRpc = vi.fn<CallRpc>().mockRejectedValue(failure);

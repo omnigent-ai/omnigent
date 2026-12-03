@@ -609,6 +609,11 @@ function isRevisionChange(error: SpaceApiError): boolean {
   );
 }
 
+/** The server answers 503 with reason "busy" when a change was refused before it wrote anything. */
+function isRefusedBeforeWrite(error: SpaceApiError): boolean {
+  return isRecord(error.details) && error.details.reason === "busy";
+}
+
 /**
  * Maps a failed call to the code and message the frame sees. For a change, a failure with no
  * answer or a server failure leaves its outcome open, so the frame is told it may have applied.
@@ -616,7 +621,8 @@ function isRevisionChange(error: SpaceApiError): boolean {
 export function toWireError(error: unknown, options: { mutating?: boolean } = {}): SpaceWireError {
   const outcomeUnknown =
     options.mutating === true &&
-    (error instanceof TypeError || (error instanceof SpaceApiError && error.status >= 500));
+    (error instanceof TypeError ||
+      (error instanceof SpaceApiError && error.status >= 500 && !isRefusedBeforeWrite(error)));
   if (error instanceof BridgeError) {
     return { code: error.code, message: error.message };
   }
