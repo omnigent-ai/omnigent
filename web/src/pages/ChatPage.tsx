@@ -175,6 +175,7 @@ import { useChildSessions } from "@/hooks/useChildSessions";
 import { useMentionListings } from "@/hooks/useMentionListings";
 import { useMentionBrowser } from "@/hooks/useMentionBrowser";
 import {
+  discardUnloadedDraftFiles,
   getSessionDraft,
   promoteSessionDraft,
   sessionDraftFilesLoaded,
@@ -3716,7 +3717,11 @@ function ComposerImpl(
     restoreTaggedMentionsRef.current(undefined);
     attachmentsRef.current.replaceFiles([]);
     dirtyRef.current = false;
-    if (conversationId) setSessionDraft(conversationId, { text: "", files: [] });
+    if (conversationId) {
+      // Attachments of the delivered message still loading went with it.
+      discardUnloadedDraftFiles(conversationId);
+      setSessionDraft(conversationId, { text: "", files: [] });
+    }
   }, [restoredSendDraft, conversationId, settledConversationId, replaceText, draft]);
 
   /**
@@ -4617,6 +4622,8 @@ function ComposerImpl(
       onSend(outgoing.text, sendFiles);
     }
     if (draft.quotes.length === 0 && goalMessage) refreshGoalAfterActivity();
+    // Attachments still loading weren't in what went out; they mustn't join the next message.
+    if (conversationId) discardUnloadedDraftFiles(conversationId);
     dirtyRef.current = true;
     clearComposerAfterSend(resetNativeInputSession);
     resetMentions();

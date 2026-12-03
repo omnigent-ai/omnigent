@@ -31,7 +31,13 @@ import {
 } from "@/components/composer/composerHighlight";
 import type { Comment } from "@/hooks/useComments";
 import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
-import { clearSessionDrafts, getSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
+import {
+  clearSessionDrafts,
+  getSessionDraft,
+  hasSessionDraft,
+  keepUnloadedDraftFiles,
+  setSessionDraft,
+} from "@/lib/sessionDrafts";
 import * as sessionsApi from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 import type * as ChatStoreModule from "@/store/chatStore";
@@ -1783,6 +1789,21 @@ describe("grid cell composer shares its session's draft", () => {
     // Remounting the cell starts empty: nothing from the sent draft comes back.
     renderHook(() => useSharedSessionDraft(childId));
     expect(useChatStore.getState().sideChatComposers[gridCellComposerKey(childId)]).toBeUndefined();
+  });
+
+  it("lets go of the shared draft's attachment still loading when the cell sends", () => {
+    keepUnloadedDraftFiles(childId, ["saved-file"]);
+    const bridge = bridgedCell({ text: "look at this", files: [] });
+
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+
+    expect(send).toHaveBeenCalledExactlyOnceWith("look at this", "agent_side", undefined, {
+      pinnedConversationId: childId,
+    });
+    // The attachment wasn't in what went out, so it mustn't come back to the cell's next draft.
+    expect(hasSessionDraft(childId)).toBe(false);
+    expect(window.sessionStorage.getItem("omnigent.sessionDrafts")).toBeNull();
+    bridge.unmount();
   });
 
   it("sends a pasted chip's file with the cell's message, directly", () => {

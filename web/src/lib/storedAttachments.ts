@@ -27,6 +27,9 @@ interface FileUse {
 // The id of each file this page saved or loaded. A File keeps its id wherever it moves (draft,
 // queue, unanswered send), so moving it writes nothing.
 let fileIds = new WeakMap<File, string>();
+// The File behind each id while something on this page still holds it, to write back bytes
+// another page deleted.
+const liveFiles = new Map<string, WeakRef<File>>();
 // Ids whose bytes this page has seen stored, and ids whose bytes it is writing now.
 const stored = new Set<string>();
 const writing = new Set<string>();
@@ -141,6 +144,33 @@ async function markUsed(db: IDBDatabase, ids: readonly string[], now: number): P
   return missing;
 }
 
+/** Write the bytes of `files`, keyed by id, and mark them used. */
+async function writeFiles(
+  db: IDBDatabase,
+  files: readonly (readonly [string, File])[],
+  now: number,
+): Promise<void> {
+  if (files.length === 0) return;
+  const records = await Promise.all(
+    files.map(async ([id, file]): Promise<StoredFile> => ({ id, file: await savedFile(file) })),
+  );
+  const transaction = db.transaction([FILES, USES], "readwrite");
+  for (const record of records) {
+    transaction.objectStore(FILES).put(record);
+    transaction.objectStore(USES).put({ id: record.id, at: now } satisfies FileUse);
+  }
+  await committed(transaction);
+  for (const record of records) stored.add(record.id);
+}
+
+/** The ids of `ids` with a File something on this page still holds, with that File. */
+function heldFiles(ids: readonly string[]): (readonly [string, File])[] {
+  return ids.flatMap((id) => {
+    const file = liveFiles.get(id)?.deref();
+    return file ? [[id, file] as const] : [];
+  });
+}
+
 /**
  * Save `files` for the next page and return their ids, which a record lists in their place.
  * A file this page already saved or loaded isn't written again unless its bytes have gone.
@@ -156,6 +186,7 @@ export function saveAttachments(files: readonly File[]): string[] {
       fileIds.set(file, id);
     }
     byId.set(id, file);
+    liveFiles.set(id, new WeakRef(file));
     held.add(id);
     return id;
   });
@@ -177,18 +208,11 @@ export function saveAttachments(files: readonly File[]): string[] {
     // Another page deletes a file once no page has used it for a day, even if this page sat
     // idle holding it; the File is still here, so it can be written back.
     const gone = checking.length > 0 ? await markUsed(db, checking, now) : [];
-    const writes = [...unwritten, ...gone];
-    if (writes.length === 0) return;
-    const records = await Promise.all(
-      writes.map(async (id): Promise<StoredFile> => ({ id, file: await savedFile(byId.get(id)!) })),
+    await writeFiles(
+      db,
+      [...unwritten, ...gone].map((id) => [id, byId.get(id)!] as const),
+      now,
     );
-    const transaction = db.transaction([FILES, USES], "readwrite");
-    for (const record of records) {
-      transaction.objectStore(FILES).put(record);
-      transaction.objectStore(USES).put({ id: record.id, at: now } satisfies FileUse);
-    }
-    await committed(transaction);
-    for (const record of records) stored.add(record.id);
   })
     .catch(() => {
       // Not saved (no room, say): a reload brings back the text alone, unless a later save of
@@ -221,6 +245,7 @@ export async function loadAttachments(ids: readonly string[]): Promise<Map<strin
         if (!record) return;
         const file = restoredFile(record.file);
         fileIds.set(file, id);
+        liveFiles.set(id, new WeakRef(file));
         files.set(id, file);
       };
     }
@@ -257,7 +282,12 @@ function remarkTracked(): void {
   const now = Date.now();
   const marking = due(ids, now);
   if (marking.length === 0) return;
-  inOrder(async () => markUsed(await database(), marking, now)).catch(() => {
+  inOrder(async () => {
+    const db = await database();
+    // A page whose timers were held back (a suspended tab) can find files it still holds deleted
+    // by another page; it writes back those it has.
+    await writeFiles(db, heldFiles(await markUsed(db, marking, now)), now);
+  }).catch(() => {
     for (const id of marking) marked.delete(id);
   });
 }
@@ -291,6 +321,7 @@ export function savedAttachmentsSettled(): Promise<void> {
 /** Delete every saved attachment and forget what this page saved, for isolated tests. */
 export async function resetStoredAttachments(): Promise<void> {
   fileIds = new WeakMap();
+  liveFiles.clear();
   stored.clear();
   writing.clear();
   marked.clear();

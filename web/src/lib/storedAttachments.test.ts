@@ -104,7 +104,8 @@ describe("stored attachments", () => {
     const [id] = saveAttachments([file]);
     await savedAttachmentsSettled();
 
-    // A day on, a page opened separately deletes the file this page hasn't used since.
+    // A day on, a page opened separately, with nothing of its own to load, deletes the file this
+    // page hasn't used since.
     vi.spyOn(Date, "now").mockReturnValue(Date.now() + SAVED_ATTACHMENTS_TTL_MS + 60_000);
     const other = await nextPage();
     other.pruneSavedAttachments();
@@ -155,16 +156,26 @@ describe("stored attachments", () => {
     expect([...loaded!.keys()]).toEqual([named]);
   });
 
-  it("deletes expired files when a page opens storage with nothing to load", async () => {
-    const [id] = saveAttachments([screenshot()]);
-    await savedAttachmentsSettled();
-
-    vi.spyOn(Date, "now").mockReturnValue(Date.now() + SAVED_ATTACHMENTS_TTL_MS + 60_000);
+  it("writes back the files a page still holds when it's shown after another page deleted them", async () => {
     const page = await nextPage();
-    page.pruneSavedAttachments();
+    const file = screenshot();
+    const [id] = page.saveAttachments([file]);
+    page.trackAttachments(() => [id!]);
     await page.savedAttachmentsSettled();
 
+    // The tab is suspended for over a day, its timers held back, and another page deletes the file.
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + SAVED_ATTACHMENTS_TTL_MS + 60_000);
+    const other = await nextPage();
+    other.pruneSavedAttachments();
+    await other.savedAttachmentsSettled();
     expect(await (await nextPage()).loadAttachments([id!])).toEqual(new Map());
+
+    document.dispatchEvent(new Event("visibilitychange"));
+    await page.savedAttachmentsSettled();
+
+    expect((await (await nextPage()).loadAttachments([id!]))!.get(id!)?.name).toBe(
+      "screenshot.png",
+    );
   });
 
   it("reads files even when marking them used fails", async () => {

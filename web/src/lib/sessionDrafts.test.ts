@@ -159,12 +159,14 @@ describe("session drafts", () => {
     ]);
   });
 
-  it("doesn't give a draft cleared while its attachments load to the one typed next", async () => {
+  it("doesn't give a draft sent while its attachments load to the one typed next", async () => {
     await saveDraftWithAttachment("conversation");
 
     vi.resetModules();
     const release = holdAttachmentLoad();
     const reloaded = await import("./sessionDrafts");
+    // What the composer does on send: let go of what is still loading, then empty the draft.
+    reloaded.discardUnloadedDraftFiles("conversation");
     reloaded.setSessionDraft("conversation", { text: "", files: [] });
     reloaded.setSessionDraft("conversation", { text: "something else", files: [] });
     release();
@@ -172,6 +174,27 @@ describe("session drafts", () => {
 
     expect(reloaded.getSessionDraft("conversation")).toEqual({ text: "something else", files: [] });
     expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({ conversation: "something else" });
+  });
+
+  it("keeps a draft's loading attachments when its text is deleted", async () => {
+    const fileIds = await saveDraftWithAttachment("conversation");
+
+    vi.resetModules();
+    const release = holdAttachmentLoad();
+    const reloaded = await import("./sessionDrafts");
+    reloaded.setSessionDraft("conversation", { text: "", files: [] });
+    expect(reloaded.hasSessionDraft("conversation")).toBe(true);
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({
+      conversation: { text: "", fileIds },
+    });
+    release();
+    await reloaded.sessionDraftFilesLoaded();
+
+    expect(fileNames(reloaded.getSessionDraft("conversation")?.files)).toEqual(["notes.txt"]);
+    expect(reloaded.getSessionDraft("conversation")?.text).toBe("");
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({
+      conversation: { text: "", fileIds },
+    });
   });
 
   it("moves a draft's loading attachments with it when its session gets its real id", async () => {

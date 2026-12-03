@@ -16903,7 +16903,7 @@ describe("a send cut off by a reload", () => {
       return useChatStore.getState().failedSendDraft!;
     }
 
-    it("gives the image back when Stop takes back a first message held for startup", async () => {
+    it("gives the image back when Stop takes back a first message held for startup, for a reload too", async () => {
       seedSession("conv_hold", []);
       await useChatStore.getState().switchTo("conv_hold");
       // The session's harness isn't known yet, so the send is held locally.
@@ -16920,6 +16920,9 @@ describe("a send cut off by a reload", () => {
       const failed = useChatStore.getState().failedSendDraft;
       expect(failed?.text).toBe("look at this screenshot");
       expect(fileNames(failed?.files)).toEqual(["screenshot.png"]);
+      // Stop writes the message back to the session's draft, whose record names the image.
+      const stored = JSON.parse(sessionStorage.getItem("omnigent.sessionDrafts")!).conv_hold;
+      expect(stored).toEqual({ text: "look at this screenshot", fileIds: [expect.any(String)] });
     });
 
     it("brings a queued text and image message back with its image", async () => {

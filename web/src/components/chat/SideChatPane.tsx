@@ -146,6 +146,7 @@ import {
 } from "@/lib/composerMentions";
 import { clearLocalReviewContexts } from "@/lib/localReviewContext";
 import {
+  discardUnloadedDraftFiles,
   getSessionDraft,
   setSessionMentions,
   useSessionMentions,
@@ -1019,8 +1020,10 @@ function SideChatComposer({
     const shown = gridCell ? { ...restored, text: recallGridDraft(restored.text).text } : restored;
     if (
       restoredSendDraftUnchanged(shown, restored.stableId, current.text, current.files, undefined)
-    )
+    ) {
+      if (gridCell) discardUnloadedDraftFiles(childId);
       clearComposer(composerKey);
+    }
   }, [fullSession, childId, composerKey, restoredSendDraft, clearComposer, gridCell]);
   const setText = useCallback(
     (next: string) => updateComposer(composerKey, (current) => ({ ...current, text: next })),
@@ -1443,7 +1446,10 @@ function SideChatComposer({
       )
     ) {
       clearComposer(composerKey);
-      if (gridCell) clearLocalReviewContexts(childId);
+      if (gridCell) {
+        clearLocalReviewContexts(childId);
+        discardUnloadedDraftFiles(childId);
+      }
       onSend();
       enqueueMessage(
         message,
@@ -1457,7 +1463,11 @@ function SideChatComposer({
     // A running Codex chat refuses a steered /compact; keep the draft as the main composer does.
     if (isCompactControl(harness, message, outgoing) && rejectBusyCompact(childId)) return;
     clearComposer(composerKey);
-    if (gridCell) clearLocalReviewContexts(childId);
+    if (gridCell) {
+      clearLocalReviewContexts(childId);
+      // A grid cell shares its session's draft: attachments still loading weren't sent.
+      discardUnloadedDraftFiles(childId);
+    }
     onSend();
     void send(message, agentId, outgoing, {
       pinnedConversationId: childId,

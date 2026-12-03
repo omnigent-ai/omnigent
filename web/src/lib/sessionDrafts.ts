@@ -26,8 +26,9 @@ const listeners = new Set<() => void>();
 const retiredDraftIds = new Set<string>();
 // How many times this tab has written each id's draft, emptied ones included.
 const draftRevisions = new Map<string, number>();
-// The saved attachments (see `storedAttachments`) a draft from an earlier page names that haven't
-// joined it here yet: still loading, or storage couldn't be read. Its record keeps naming them.
+// Saved attachments (see `storedAttachments`) a draft names but doesn't hold yet: still loading, or
+// unreadable. The draft keeps them, and its record names them, until they load or it is sent or
+// discarded; editing its text, even to nothing, doesn't let them go.
 const unloadedFileIds = new Map<string, string[]>();
 // The saved attachments each stored draft names, as last written.
 const namedFileIds = new Map<string, string[]>();
@@ -117,7 +118,7 @@ function saveDraftsToStorage(): void {
 
 const sessionDrafts = loadDraftsFromStorage();
 
-/** Give the drafts read from storage the attachments an earlier page saved with them. */
+/** Give the drafts the attachments they name but don't hold yet, saved by an earlier page. */
 async function loadDraftFiles(): Promise<void> {
   const loading = [...unloadedFileIds];
   if (loading.length === 0) return;
@@ -125,7 +126,7 @@ async function loadDraftFiles(): Promise<void> {
   // Unreadable: the drafts keep naming the files, for a later page to load.
   if (found === null) return;
   const requested = new Set(loading.map(([, fileIds]) => fileIds));
-  // Only drafts still naming these files: one cleared, sent or retired meanwhile had them, not
+  // Only drafts still naming these files: one sent, discarded or retired meanwhile had them, not
   // the draft typed next. A draft that got its session's real id has them under that id.
   for (const [id, fileIds] of [...unloadedFileIds]) {
     if (!requested.has(fileIds)) continue;
@@ -139,9 +140,18 @@ async function loadDraftFiles(): Promise<void> {
   notifyListeners();
 }
 
-const draftFilesLoaded = loadDraftFiles();
+let draftFilesLoaded = loadDraftFiles();
 pruneSavedAttachments();
 trackAttachments(() => [...unloadedFileIds.values(), ...namedFileIds.values()].flat());
+
+/**
+ * Load the attachments the drafts name but don't hold yet, as a page does when it loads. For
+ * tests that set a page's drafts up in place.
+ */
+export function loadSessionDraftFiles(): Promise<void> {
+  draftFilesLoaded = loadDraftFiles();
+  return draftFilesLoaded;
+}
 
 /** Resolves once the drafts read from storage have the attachments saved with them. */
 export function sessionDraftFilesLoaded(): Promise<void> {
@@ -171,8 +181,9 @@ export function setSessionDraft(conversationId: string, draft: SessionDraft): vo
   noteDraftWrite(conversationId);
   const reviewComments = draft.reviewComments ?? sessionDrafts.get(conversationId)?.reviewComments;
   if (draft.text === "" && draft.files.length === 0 && !reviewComments?.length) {
-    sessionDrafts.delete(conversationId);
-    unloadedFileIds.delete(conversationId);
+    if (unloadedFileIds.has(conversationId))
+      sessionDrafts.set(conversationId, { text: "", files: [] });
+    else sessionDrafts.delete(conversationId);
   } else {
     sessionDrafts.set(conversationId, { ...draft, ...(reviewComments ? { reviewComments } : {}) });
   }
@@ -190,6 +201,19 @@ export function keepUnloadedDraftFiles(conversationId: string, fileIds: readonly
   unloadedFileIds.set(conversationId, [...named, ...fileIds.filter((id) => !named.includes(id))]);
   if (!sessionDrafts.has(conversationId))
     sessionDrafts.set(conversationId, { text: "", files: [] });
+  saveDraftsToStorage();
+  notifyListeners();
+}
+
+/**
+ * Let go of the attachments `conversationId`'s draft hasn't loaded yet, because the draft was
+ * sent or discarded: they belong to no message the composer holds now.
+ */
+export function discardUnloadedDraftFiles(conversationId: string): void {
+  if (!unloadedFileIds.delete(conversationId)) return;
+  const draft = sessionDrafts.get(conversationId);
+  if (draft && !draft.text && !draft.files.length && !draft.reviewComments?.length)
+    sessionDrafts.delete(conversationId);
   saveDraftsToStorage();
   notifyListeners();
 }

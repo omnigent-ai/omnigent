@@ -70,8 +70,16 @@ import {
   clearSessionDrafts,
   getSessionDraft,
   hasSessionDraft,
+  keepUnloadedDraftFiles,
+  loadSessionDraftFiles,
   setSessionDraft,
 } from "@/lib/sessionDrafts";
+import {
+  resetStoredAttachments,
+  saveAttachments,
+  savedAttachmentsSettled,
+} from "@/lib/storedAttachments";
+import { IDBKeyRange as FakeIDBKeyRange, indexedDB as fakeIndexedDB } from "fake-indexeddb";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -8015,6 +8023,78 @@ describe("Composer reply quotes", () => {
     await waitFor(() => expect(screen.getByLabelText("Remove notes.txt")).toBeInTheDocument());
     expect(screen.getByLabelText("Remove diagram.png")).toBeInTheDocument();
     expect(getSessionDraft("conv_test")?.files).toEqual([diagram, notes]);
+  });
+
+  /**
+   * The draft a reloaded page restores, in IndexedDB this test owns: its text is shown and its
+   * saved attachment still loading, until `finishLoading`.
+   */
+  async function restoreDraftWithLoadingAttachment(text: string) {
+    vi.stubGlobal("indexedDB", fakeIndexedDB);
+    vi.stubGlobal("IDBKeyRange", FakeIDBKeyRange);
+    // A save still reading its file holds back the load queued behind it.
+    let readSlow: ((bytes: ArrayBuffer) => void) | undefined;
+    onTestFinished(async () => {
+      // A test that stopped early mustn't leave the next one's storage queued behind it.
+      readSlow?.(new ArrayBuffer(3));
+      draftFiles.loaded = Promise.resolve();
+      clearSessionDrafts();
+      await resetStoredAttachments();
+      vi.unstubAllGlobals();
+    });
+    const [savedId] = saveAttachments([new File(["notes"], "notes.txt", { type: "text/plain" })]);
+    await savedAttachmentsSettled();
+    const slow = new File(["log"], "build.log", { type: "text/plain" });
+    slow.arrayBuffer = () =>
+      new Promise((resolve) => {
+        readSlow = resolve;
+      });
+    saveAttachments([slow]);
+    // What the page read from the draft's record: its text, and a file it hasn't loaded yet.
+    keepUnloadedDraftFiles("conv_test", [savedId!]);
+    setSessionDraft("conv_test", { text, files: [] });
+    const loading = loadSessionDraftFiles();
+    draftFiles.loaded = loading;
+    return {
+      savedId: savedId!,
+      finishLoading: async () => {
+        await vi.waitFor(() => expect(readSlow).toBeDefined());
+        readSlow!(new ArrayBuffer(3));
+        await loading;
+      },
+    };
+  }
+
+  const storedDraft = (conversationId: string) =>
+    JSON.parse(sessionStorage.getItem("omnigent.sessionDrafts") ?? "{}")[conversationId];
+
+  it("keeps a restored draft's loading attachment when only its caption is deleted", async () => {
+    const { savedId, finishLoading } = await restoreDraftWithLoadingAttachment("look at this");
+    render(<Composer {...composerProps()} />);
+    expect(textarea()).toHaveValue("look at this");
+
+    fireEvent.change(textarea(), { target: { value: "" } });
+    expect(hasSessionDraft("conv_test")).toBe(true);
+    expect(storedDraft("conv_test")).toEqual({ text: "", fileIds: [savedId] });
+    await act(finishLoading);
+
+    await waitFor(() => expect(screen.getByLabelText("Remove notes.txt")).toBeInTheDocument());
+    expect(getSessionDraft("conv_test")?.files.map((file) => file.name)).toEqual(["notes.txt"]);
+    expect(storedDraft("conv_test")).toEqual({ text: "", fileIds: [savedId] });
+  });
+
+  it("drops a restored draft's loading attachment once the draft is sent", async () => {
+    const { finishLoading } = await restoreDraftWithLoadingAttachment("look at this");
+    const props = composerProps();
+    render(<Composer {...props} />);
+
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(props.onSend).toHaveBeenCalledWith("look at this", undefined);
+    await act(finishLoading);
+
+    expect(screen.queryByLabelText("Remove notes.txt")).toBeNull();
+    expect(getSessionDraft("conv_test")).toBeUndefined();
+    expect(storedDraft("conv_test")).toBeUndefined();
   });
 
   it("drops a failed-send draft whose message already committed under its stable id", () => {
