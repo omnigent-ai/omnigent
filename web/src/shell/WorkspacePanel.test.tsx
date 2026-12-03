@@ -1451,17 +1451,16 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     expect(await screen.findByRole("tab", { name: "Chrome browser" })).toBeInTheDocument();
   });
 
-  it("shows the Chrome browser read-only to non-owners, and closes its tab", async () => {
+  it("closes the Chrome browser's restored tab", async () => {
     writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true });
     const { onRightRailTabChange } = renderWorkspace({
       showChromeBrowser: true,
       rightRailTab: "chrome-browser",
-      permissionLevel: 1,
     });
 
     expect(screen.getByTestId("chrome-browser-pane-stub")).toHaveAttribute(
       "data-read-only",
-      "true",
+      "false",
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Close Chrome browser" }));
@@ -1471,6 +1470,22 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     );
     expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
     expect(onRightRailTabChange).toHaveBeenCalledWith("files");
+  });
+
+  it("offers non-owners no Chrome browser entry or tab", async () => {
+    declaresShell();
+    writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true });
+    renderWorkspace({
+      showChromeBrowser: true,
+      rightRailTab: "chrome-browser",
+      permissionLevel: 1,
+    });
+
+    expect(screen.queryByRole("tab", { name: "Chrome browser" })).toBeNull();
+    expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+    await screen.findByRole("menuitem", { name: /shell \(zsh\)/i });
+    expect(screen.queryByRole("menuitem", { name: "Chrome browser" })).toBeNull();
   });
 
   it("shows the Shell shortcut, and no Browser chord without the desktop menu's ⌘T", async () => {

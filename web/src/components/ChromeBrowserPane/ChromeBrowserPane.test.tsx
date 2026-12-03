@@ -69,11 +69,15 @@ function socket(index = 0): FakeWebSocket {
   return FakeWebSocket.instances[index];
 }
 
-async function goLive(readOnly = false) {
+async function goLiveOn(index: number, readOnly = false) {
   await act(async () => {
-    socket().receiveJson({ type: "ready", read_only: readOnly });
-    socket().receiveJson(STATE);
+    socket(index).receiveJson({ type: "ready", read_only: readOnly });
+    socket(index).receiveJson(STATE);
   });
+}
+
+async function goLive(readOnly = false) {
+  await goLiveOn(0, readOnly);
 }
 
 beforeEach(() => {
@@ -207,17 +211,42 @@ describe("ChromeBrowserPane", () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
-  it("says when the session isn't running, and dials again on Retry", async () => {
+  it("says when the session isn't running and redials slowly", async () => {
     vi.useFakeTimers();
     render(<ChromeBrowserPane conversationId="conv_1" />);
 
     act(() => socket().drop(4503));
-    act(() => {
-      vi.advanceTimersByTime(120_000);
-    });
     expect(screen.getByRole("status")).toHaveTextContent("This session isn't running right now.");
+    act(() => {
+      vi.advanceTimersByTime(1_999);
+    });
     expect(FakeWebSocket.instances).toHaveLength(1);
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(2);
 
+    // Still offline: the message stays while the next redial waits longer.
+    act(() => socket(1).drop(4503));
+    expect(screen.getByRole("status")).toHaveTextContent("This session isn't running right now.");
+    act(() => {
+      vi.advanceTimersByTime(3_999);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(2);
+
+    // The runner is back.
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    await goLiveOn(2);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("dials again at once on Retry while the session isn't running", async () => {
+    vi.useFakeTimers();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+
+    act(() => socket().drop(4503));
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
     expect(FakeWebSocket.instances).toHaveLength(2);

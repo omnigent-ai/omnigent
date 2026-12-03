@@ -143,16 +143,31 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
   return null;
 }
 
-/** Why a connection closed for good; the pane waits for the user instead of dialing again. */
-export type ChromeBrowserStopReason = "not-configured" | "owner-only" | "offline" | "refused";
+/** Why a connection closed for good; the pane stops dialing. */
+export type ChromeBrowserStopReason = "not-configured" | "owner-only" | "refused";
 
 /** The stop reason for a close code, or null when the connection is worth dialing again. */
 export function stopReasonForClose(code: number): ChromeBrowserStopReason | null {
   if (code === WS_CLOSE_NOT_CONFIGURED) return "not-configured";
   if (code === WS_CLOSE_OWNER_ONLY) return "owner-only";
-  if (code === WS_CLOSE_RUNNER_OFFLINE) return "offline";
   if (code === WS_CLOSE_POLICY_VIOLATION) return "refused";
   return null;
+}
+
+/** The session's runner isn't connected; the pane says so and redials slowly. */
+export function isRunnerOfflineClose(code: number): boolean {
+  return code === WS_CLOSE_RUNNER_OFFLINE;
+}
+
+const OFFLINE_REDIAL_BASE_MS = 2_000;
+const OFFLINE_REDIAL_MAX_MS = 30_000;
+
+/** Delay before redialing a session whose runner is offline: doubling from 2 s up to 30 s. */
+export function offlineRedialDelay(failedAttempts: number): number {
+  return Math.min(
+    OFFLINE_REDIAL_BASE_MS * 2 ** Math.max(failedAttempts - 1, 0),
+    OFFLINE_REDIAL_MAX_MS,
+  );
 }
 
 interface ModifierKeys {

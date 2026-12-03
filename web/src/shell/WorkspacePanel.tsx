@@ -1304,6 +1304,8 @@ function WorkspacePanelImpl({
     routed: !contained,
   });
   const floatingPanes = useFloatingPanesShown();
+  // The server refuses everyone but the session's owner, so others get no entry or tab.
+  const chromeBrowserAllowed = showChromeBrowser && isOwnerLevel(permissionLevel);
   const activeView = resolveWorkspaceActiveView(
     {
       rightRailTab,
@@ -1317,7 +1319,7 @@ function WorkspacePanelImpl({
     {
       terminalPresent: (key) => openTerminals.includes(key),
       showBrowserTab,
-      showChromeBrowser,
+      showChromeBrowser: chromeBrowserAllowed,
       showGithubTab,
       showTasksTab: showTasksTab && Boolean(conversationId),
       showContentSearch,
@@ -1326,7 +1328,7 @@ function WorkspacePanelImpl({
     },
   );
   const { browserSelected, chromeBrowserSelected, sideChatSelected, spaceSelected } = activeView;
-  const chromeBrowserTabShown = showChromeBrowser && chromeBrowser.open;
+  const chromeBrowserTabShown = chromeBrowserAllowed && chromeBrowser.open;
   const openChromeBrowser = () => {
     chromeBrowser.setOpen(true);
     onRightRailTabChange("chrome-browser");
@@ -1798,7 +1800,7 @@ function WorkspacePanelImpl({
       panels={unpinnedTabs}
       onOpenPanel={selectPermanentTab}
       onOpenBrowser={showBrowserTab ? addBrowserFromMenu : undefined}
-      onOpenChromeBrowser={showChromeBrowser ? openChromeBrowser : undefined}
+      onOpenChromeBrowser={chromeBrowserAllowed ? openChromeBrowser : undefined}
       onOpen={noteMenuOrigin}
       onOpenSideChat={onNewSideChat}
       extraItems={spaceRail.newItems}

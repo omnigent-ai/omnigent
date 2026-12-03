@@ -71,6 +71,8 @@ _MOUSE_BUTTONS: Final[frozenset[str]] = frozenset({"none", "left", "middle", "ri
 # Pages a viewer never follows: Chrome's own UI and extension pages.
 _HIDDEN_TAB_URL_PREFIXES: Final[tuple[str, ...]] = ("devtools://", "chrome-extension://")
 _NAVIGABLE_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
+# Chrome's answer to attaching to a page that policy blocks from debugging.
+_ATTACH_NOT_ALLOWED: Final[str] = "Not allowed"
 
 
 class ChromeBrowserError(Exception):
@@ -493,13 +495,16 @@ class ChromeBrowserSession:
         """
         Move the stream to *target_id*.
 
-        :returns: ``False`` when Chrome refuses the tab; the current tab stays shown.
+        :returns: ``False`` when policy blocks attaching; the current tab stays shown.
+        :raises CdpCommandError: When the attach fails for another reason.
         """
         try:
             attached = await self._cdp.command(
                 "Target.attachToTarget", {"targetId": target_id, "flatten": True}
             )
-        except CdpCommandError:
+        except CdpCommandError as exc:
+            if str(exc) != _ATTACH_NOT_ALLOWED:
+                raise
             self._refuse(target_id)
             return False
         previous_session_id = self._session_id

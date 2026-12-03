@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -128,6 +129,14 @@ class _FakeViewer:
 async def _settle() -> None:
     for _ in range(20):
         await asyncio.sleep(0)
+
+
+async def _wait_for(condition: Callable[[], object]) -> None:
+    async def poll() -> None:
+        while not condition():
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(poll(), timeout=2)
 
 
 async def _start(
@@ -361,8 +370,7 @@ async def test_only_refused_tabs_open_a_blank_page() -> None:
     chrome = _FakeChrome(targets=[_EXTENSION_NEW_TAB])
     chrome.refused_targets = {"new-tab"}
     viewer, task = await _start(chrome)
-    # The refused attach and the new tab take more round trips than one settle.
-    await _settle()
+    await _wait_for(lambda: viewer.of_type("state"))
 
     assert chrome.sent("Target.createTarget") == [{"url": "about:blank"}]
     assert _attached_targets(chrome) == ["new-tab", "created-1"]
@@ -410,6 +418,24 @@ async def test_selecting_a_tab_chrome_refuses_keeps_the_current_one() -> None:
     state = viewer.of_type("state")[-1]
     assert state["tab_id"] == "page-1"
     assert [tab["id"] for tab in state["tabs"]] == ["page-1"]
+    await _finish(viewer, task)
+
+
+async def test_another_attach_failure_is_not_treated_as_a_refusal() -> None:
+    other = {"targetId": "page-2", "type": "page", "title": "Docs", "url": "https://example.org/"}
+    chrome = _FakeChrome(targets=[_PAGE, other])
+    viewer, task = await _start(chrome)
+
+    # E.g. the tab closed between listing and attaching.
+    chrome.refused = {"Target.attachToTarget"}
+    viewer.say(type="select_tab", id="page-2")
+    await _wait_for(lambda: viewer.of_type("notice"))
+
+    assert not task.done()
+    assert viewer.of_type("notice") == [
+        {"type": "notice", "message": "The browser didn't accept that. Try again."}
+    ]
+    assert [tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]] == ["page-1", "page-2"]
     await _finish(viewer, task)
 
 

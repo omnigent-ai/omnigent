@@ -7,16 +7,18 @@ import contextlib
 import logging
 from typing import Final
 
-from fastapi import APIRouter, Query, WebSocket, WebSocketException
+from fastapi import APIRouter, Query, WebSocket
 
 from omnigent.debug_logging import set_current_user_id
+from omnigent.errors import OmnigentError
 from omnigent.runtime import get_runner_ws_factory
 from omnigent.server._runner_ws_tunnel import (
     RunnerRuntimeSupportWSError,
     RunnerUnavailableWSError,
     WrongReplicaWSError,
 )
-from omnigent.server.auth import AuthProvider
+from omnigent.server.auth import LEVEL_OWNER, AuthProvider
+from omnigent.server.routes._auth_helpers import require_access
 from omnigent.server.routes.terminal_attach import (
     _authorize_terminal_attach,
     _RunnerWSClosed,
@@ -65,25 +67,29 @@ def create_chrome_browser_attach_router(
         :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
         :param read_only: Show the page without accepting input.
         """
-        try:
-            user_id = await _authorize_terminal_attach(
-                websocket,
-                session_id=session_id,
-                read_only=False,
-                auth_provider=auth_provider,
-                permission_store=permission_store,
-                conversation_store=conversation_store,
-            )
-        except WebSocketException:
-            # Accepted first so the browser receives the code instead of a failed handshake.
-            await websocket.accept()
-            await websocket.close(
-                code=WS_CLOSE_CHROME_BROWSER_OWNER_ONLY,
-                reason="only the session owner can see this browser",
-            )
-            return
+        # Sign-in and access failures keep the terminal route's refusal.
+        user_id = await _authorize_terminal_attach(
+            websocket,
+            session_id=session_id,
+            read_only=True,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+            conversation_store=conversation_store,
+        )
         set_current_user_id(user_id)
         await websocket.accept()
+        if permission_store is not None and conversation_store is not None and user_id:
+            try:
+                await require_access(
+                    user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+                )
+            except OmnigentError:
+                # Accepted first so the browser receives the code, not a failed handshake.
+                await websocket.close(
+                    code=WS_CLOSE_CHROME_BROWSER_OWNER_ONLY,
+                    reason="only the session owner can see this browser",
+                )
+                return
 
         ws_factory = get_runner_ws_factory()
         if ws_factory is None:

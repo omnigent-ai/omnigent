@@ -29,13 +29,15 @@ import {
   pagePoint,
   parseServerMessage,
   chromeBrowserAttachPath,
+  isRunnerOfflineClose,
+  offlineRedialDelay,
   stopReasonForClose,
   type ChromeBrowserClientMessage,
   type ChromeBrowserState,
   type ChromeBrowserStopReason,
 } from "./chromeBrowserProtocol";
 
-type Status = "connecting" | "live" | "reconnecting" | ChromeBrowserStopReason;
+type Status = "connecting" | "live" | "reconnecting" | "offline" | ChromeBrowserStopReason;
 
 /** Wait this long after the pane stops resizing before asking Chrome to lay out again. */
 const RESIZE_SETTLE_MS = 150;
@@ -87,7 +89,7 @@ export function ChromeBrowserPane({
   const [address, setAddress] = useState("");
   const [pageSize, setPageSize] = useState({ width: 0, height: 0 });
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
-  // Bumped by Retry to dial again after the connection stopped.
+  // Bumped by Retry to dial again at once.
   const [attempt, setAttempt] = useState(0);
 
   const socketRef = useRef<WebSocket | null>(null);
@@ -178,8 +180,13 @@ export function ChromeBrowserPane({
           return;
         }
         failedAttempts += 1;
-        setStatus("reconnecting");
-        retryTimer = setTimeout(connect, nextReconnectDelay(failedAttempts));
+        // A runner reconnecting after a host restart comes back on its own, so keep dialing, slowly.
+        const offline = isRunnerOfflineClose(event.code);
+        setStatus(offline ? "offline" : "reconnecting");
+        retryTimer = setTimeout(
+          connect,
+          offline ? offlineRedialDelay(failedAttempts) : nextReconnectDelay(failedAttempts),
+        );
       });
     };
 
