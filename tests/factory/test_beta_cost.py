@@ -12,8 +12,10 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 
+from omnigent.db import envelope
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import workspace_scope
+from omnigent.db.envelope import ENVELOPE_FORMAT, EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Conversation
 from omnigent.factory.beta import cost, hooks, kinds
@@ -32,6 +34,7 @@ from omnigent.factory.runtime import FactoryRuntime, SessionCostDelta
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.db.test_envelope import _BatchCipher
 from tests.factory.conftest import FakeClock
 
 COST_DAY = kinds.DOC_KINDS["cost_day"]
@@ -550,6 +553,42 @@ def test_an_unreadable_total_is_kept_its_amount_dropped_and_spend_says_so(
     result = spend(store, project, days=1, now=clock.now)
     assert result["total_micros"] == 7
     assert result["approximation_reasons"] == ["lossy_collection", "unreadable_totals"]
+
+
+def test_cost_totals_use_the_factory_key_domain(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert SqlBetaFactoryDoc.__table__.c.payload.type.domain == "factory"
+    default_cipher = _BatchCipher()
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("a cost total used the default domain's cipher")
+
+    for method in ("encrypt", "decrypt", "encrypt_many", "decrypt_many"):
+        monkeypatch.setattr(default_cipher, method, refuse)
+    monkeypatch.setitem(envelope._ciphers, "default", default_cipher)
+    monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+    key = total_key(day_of(clock.now), "root")
+    for amount in (5, 7):
+        added = store.add_to_totals(project, "cost_day", {key: amount}, field="micros")
+        assert added == Additions(added=(key,))
+    stored = _raw(db_uri, project, key)
+    assert stored is not None
+    # The total is stored as ciphertext, which only the factory domain's cipher opens.
+    assert stored[:2] == bytes((ENVELOPE_FORMAT, 0x01)) and b"micros" not in stored
+    assert envelope.open_envelope(stored, domain="factory") == {"v": 1, "micros": 12}
+    assert spend(store, project, days=1, now=clock.now)["total_micros"] == 12
+    # While the factory cipher is unavailable, an addition raises and changes nothing.
+    with monkeypatch.context() as patch:
+        patch.delitem(envelope._ciphers, "factory")
+        with pytest.raises(EnvelopeCipherUnavailableError):
+            store.add_to_totals(project, "cost_day", {key: 100}, field="micros")
+    assert _raw(db_uri, project, key) == stored
+    assert spend(store, project, days=1, now=clock.now)["total_micros"] == 12
 
 
 @pytest.mark.parametrize("cap", ["kind", "project"])
