@@ -4303,12 +4303,8 @@ function ComposerImpl(
       })
         .catch((error: unknown) => {
           const message = error instanceof Error ? error.message : "Failed to set model";
-          // The recovery is keyed to the session, not to this composer
-          // instance: whichever composer next shows the session surfaces the
-          // failure and restores the draft, as the /loop recovery does. The
-          // typed draft persists for the session, only into input it does not
-          // already hold; a refused follow-up leaves the draft cleared, since
-          // re-running the pick is not a retry.
+          // Keyed to the session like /loop recovery, so a remounted composer still restores
+          // the draft; a refused follow-up keeps it cleared because the model already applied.
           const followUp = error instanceof ModelFollowUpError;
           if (!followUp && sourceSessionId !== null) {
             const stored = getSessionDraft(sourceSessionId);
