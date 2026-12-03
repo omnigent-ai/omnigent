@@ -388,11 +388,17 @@ export function startIdentitySession(
 }
 
 /** Route project events to a role; null restores the server's default. */
-export function setFactoryRouter(projectId: string, identityId: string | null): Promise<unknown> {
+export function setFactoryRouter(
+  projectId: string,
+  identityId: string | null,
+): Promise<{ identity_id: string | null }> {
   return send(projectPath(projectId, "/factory/router"), "PUT", { identity_id: identityId });
 }
 
 /** Only the owner chooses which role may review changes on their behalf. */
-export function setFactoryReviewer(projectId: string, identityId: string | null): Promise<unknown> {
+export function setFactoryReviewer(
+  projectId: string,
+  identityId: string | null,
+): Promise<{ identity_id: string | null }> {
   return send(projectPath(projectId, "/factory/reviewer"), "PUT", { identity_id: identityId });
 }

@@ -31,7 +31,10 @@ function OwnerFactorySwitch({ projectId }: { projectId: string }) {
   });
   const toggle = useMutation({
     mutationFn: (enabled: boolean) => setFactoryEnabled(projectId, enabled),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["factory", projectId] }),
+    onSuccess: async (confirmed) => {
+      queryClient.setQueryData(["factory", projectId, "opt-in"], confirmed);
+      await queryClient.invalidateQueries({ queryKey: ["factory", projectId] });
+    },
   });
   return (
     <div className="flex flex-col gap-1 text-sm">

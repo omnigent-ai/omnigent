@@ -3,7 +3,7 @@
 // Controls follow the caller's level; anything the server refuses shows inline.
 
 import { useState, type FormEvent, type ReactNode } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PlusIcon, UsersIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -273,6 +273,17 @@ function SavedNote({ children }: { children: ReactNode }) {
   );
 }
 
+function useIdentityWriteState(projectId: string, identityId: string) {
+  const queryClient = useQueryClient();
+  const mutationKey = ["factory", projectId, "identity-write", identityId];
+  const filter = { mutationKey, exact: true };
+  return {
+    mutationKey,
+    busy: useIsMutating(filter) > 0,
+    canStartWrite: () => queryClient.isMutating(filter) === 0,
+  };
+}
+
 function useTeamCache(projectId: string) {
   const queryClient = useQueryClient();
   const queryKey = factoryKeys.identities(projectId);
@@ -287,6 +298,19 @@ function useTeamCache(projectId: string) {
             data: page.data.some((item) => item.id === identity.id)
               ? page.data.map((item) => (item.id === identity.id ? identity : item))
               : [...page.data, identity],
+          },
+      ),
+    cacheAssignment: (kind: "router" | "reviewer", identityId: string | null) =>
+      queryClient.setQueryData<IdentityPage>(
+        queryKey,
+        (page) =>
+          page && {
+            ...page,
+            [`${kind}_identity_id`]: identityId,
+            data: page.data.map((identity) => ({
+              ...identity,
+              [kind]: identity.id === identityId,
+            })),
           },
       ),
     removeCachedIdentity: (identityId: string) =>
@@ -527,6 +551,7 @@ function IdentityPane({
   onDeleted: () => void;
 }) {
   const { refresh, cacheIdentity } = useTeamCache(projectId);
+  const { mutationKey, busy, canStartWrite } = useIdentityWriteState(projectId, identity.id);
   const canEdit = access.canManage;
   const [name, setName] = useState(identity.name);
   const [instructions, setInstructions] = useState(identity.instructions);
@@ -559,6 +584,7 @@ function IdentityPane({
     typeof overrides.permission_mode === "string" &&
     APPROVAL_SKIPPING_MODES.has(overrides.permission_mode);
   const save = useMutation({
+    mutationKey,
     mutationFn: (change: IdentityEdit) => updateIdentity(projectId, identity.id, change),
     onSuccess: async (next, change) => {
       cacheIdentity(next);
@@ -574,7 +600,7 @@ function IdentityPane({
   });
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!save.isPending && !blockedSettings && Object.keys(edit).length > 0 && name.trim())
+    if (canStartWrite() && !blockedSettings && Object.keys(edit).length > 0 && name.trim())
       save.mutate(edit);
   }
   return (
@@ -593,7 +619,7 @@ function IdentityPane({
         projectId={projectId}
         identity={identity}
         owner={access.owner}
-        hasUnsavedChanges={Object.keys(edit).length > 0 || save.isPending}
+        hasUnsavedChanges={Object.keys(edit).length > 0 || busy}
       />
       <form onSubmit={submit} className="flex flex-col gap-3">
         {!identity.is_lead && (
@@ -603,7 +629,7 @@ function IdentityPane({
               setName(value);
               setSaved(null);
             }}
-            readOnly={!canEdit || save.isPending}
+            readOnly={!canEdit || busy}
           />
         )}
         <InstructionsField
@@ -612,7 +638,7 @@ function IdentityPane({
             setInstructions(value);
             setSaved(null);
           }}
-          readOnly={!canEdit || save.isPending}
+          readOnly={!canEdit || busy}
         />
         <IdentitySessionSettings
           projectId={projectId}
@@ -628,7 +654,7 @@ function IdentityPane({
             setSaved(null);
           }}
           owner={access.owner}
-          canEdit={canEdit && !save.isPending}
+          canEdit={canEdit && !busy}
         />
         {identity.created_by_session_id && (
           <p className="text-sm text-muted-foreground">
@@ -641,7 +667,7 @@ function IdentityPane({
               type="submit"
               size="sm"
               loading={save.isPending}
-              disabled={blockedSettings || Object.keys(edit).length === 0 || !name.trim()}
+              disabled={busy || blockedSettings || Object.keys(edit).length === 0 || !name.trim()}
             >
               Save
             </Button>
@@ -734,9 +760,11 @@ function ManagerIdentityActions({
   onDeleted: () => void;
 }) {
   const { refresh, cacheIdentity, removeCachedIdentity } = useTeamCache(projectId);
+  const { mutationKey, busy, canStartWrite } = useIdentityWriteState(projectId, identity.id);
   const [confirming, setConfirming] = useState<"retire" | "delete" | null>(null);
   const [reason, setReason] = useState("");
   const retire = useMutation({
+    mutationKey,
     mutationFn: () => retireIdentity(projectId, identity.id, reason.trim()),
     onSuccess: async (next) => {
       cacheIdentity(next);
@@ -746,6 +774,7 @@ function ManagerIdentityActions({
     },
   });
   const restore = useMutation({
+    mutationKey,
     mutationFn: () => restoreIdentity(projectId, identity.id),
     onSuccess: async (next) => {
       cacheIdentity(next);
@@ -753,6 +782,7 @@ function ManagerIdentityActions({
     },
   });
   const remove = useMutation({
+    mutationKey,
     mutationFn: () => deleteIdentity(projectId, identity.id),
     onSuccess: async () => {
       removeCachedIdentity(identity.id);
@@ -760,7 +790,6 @@ function ManagerIdentityActions({
       await refresh();
     },
   });
-  const busy = retire.isPending || restore.isPending || remove.isPending;
   return (
     <section
       aria-label="Role actions"
@@ -773,7 +802,9 @@ function ManagerIdentityActions({
             variant="outline"
             loading={restore.isPending}
             disabled={busy}
-            onClick={() => restore.mutate()}
+            onClick={() => {
+              if (canStartWrite()) restore.mutate();
+            }}
           >
             Restore
           </Button>
@@ -802,18 +833,24 @@ function ManagerIdentityActions({
           className="flex flex-col gap-2"
           onSubmit={(event) => {
             event.preventDefault();
-            if (reason.trim()) retire.mutate();
+            if (canStartWrite() && reason.trim()) retire.mutate();
           }}
         >
           <Input
             aria-label="Why retire this role"
             placeholder="Why retire this role?"
             value={reason}
+            readOnly={busy}
             maxLength={RETIRE_REASON_MAX_CHARS}
             onChange={(event) => setReason(event.target.value)}
           />
           <div className="flex gap-2">
-            <Button type="submit" size="sm" loading={retire.isPending} disabled={!reason.trim()}>
+            <Button
+              type="submit"
+              size="sm"
+              loading={retire.isPending}
+              disabled={busy || !reason.trim()}
+            >
               Retire {identity.name}
             </Button>
             <Button type="button" size="sm" variant="ghost" onClick={() => setConfirming(null)}>
@@ -830,7 +867,10 @@ function ManagerIdentityActions({
               size="sm"
               variant="destructive"
               loading={remove.isPending}
-              onClick={() => remove.mutate()}
+              disabled={busy}
+              onClick={() => {
+                if (canStartWrite()) remove.mutate();
+              }}
             >
               Delete {identity.name}
             </Button>
@@ -856,14 +896,20 @@ function RoutingChoices({
   access: TeamAccess;
   reviewerSupported: boolean;
 }) {
-  const { refresh } = useTeamCache(projectId);
+  const { refresh, cacheAssignment } = useTeamCache(projectId);
   const router = useMutation({
     mutationFn: (id: string) => setFactoryRouter(projectId, id || null),
-    onSuccess: refresh,
+    onSuccess: async (assigned) => {
+      cacheAssignment("router", assigned.identity_id);
+      await refresh();
+    },
   });
   const reviewer = useMutation({
     mutationFn: (id: string) => setFactoryReviewer(projectId, id || null),
-    onSuccess: refresh,
+    onSuccess: async (assigned) => {
+      cacheAssignment("reviewer", assigned.identity_id);
+      await refresh();
+    },
   });
   const available = identities.filter((identity) => !identity.retired);
   return (
