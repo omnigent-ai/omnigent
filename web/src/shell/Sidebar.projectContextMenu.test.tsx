@@ -6,7 +6,7 @@ import { renderSidebar } from "@/test/sidebarTestHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
-import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useLocation } from "react-router-dom";
 
 const PROJECT_NAME = "Sprint 42";
@@ -742,6 +742,7 @@ describe("project mute", () => {
     mocks.projectConfig = { host_id: "h1", muted: true };
     renderSidebar({ info: MUTE_SERVER });
     expect(screen.getByTestId("project-muted-icon")).toBeInTheDocument();
+    expect(folderHeader()).toContainElement(screen.getByTestId("project-muted-icon"));
 
     fireEvent.contextMenu(folderHeader());
     fireEvent.click(screen.getByRole("menuitem", { name: "Unmute project" }));
@@ -750,6 +751,26 @@ describe("project mute", () => {
       { id: PROJECT_ID, name: PROJECT_NAME, config: { host_id: "h1" } },
       expect.anything(),
     );
+  });
+
+  it("shows a hidden row's live state instead of the bell while collapsed", () => {
+    mockConversations([{ ...FILED_CONVERSATION, pending_elicitations_count: 1 }]);
+    act(() => setMutedProjects([{ id: PROJECT_ID, name: PROJECT_NAME, muted: true }], null));
+    mocks.projectConfig = { host_id: "h1", muted: true };
+    renderSidebar({ info: MUTE_SERVER });
+
+    // The badge's text joins the header button's text content, so match the
+    // accessible name by prefix.
+    const header = () => screen.getByRole("button", { name: new RegExp(`^${PROJECT_NAME}`) });
+    expect(within(header()).getByText("Needs response")).toBeInTheDocument();
+    expect(within(header()).queryByTestId("project-muted-icon")).toBeNull();
+
+    // Expanding lists the row, so the live state moves to it and the bell returns.
+    localStorage.setItem(EXPANDED_PROJECT_SECTIONS_STORAGE_KEY, JSON.stringify([PROJECT_NAME]));
+    cleanup();
+    renderSidebar({ info: MUTE_SERVER });
+    expect(within(header()).queryByText("Needs response")).toBeNull();
+    expect(within(header()).getByTestId("project-muted-icon")).toBeInTheDocument();
   });
 
   it.each([false, true])(
