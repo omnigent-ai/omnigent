@@ -1000,6 +1000,89 @@ describe("Project ticket board", () => {
     },
   );
 
+  // Merged and Cancelled both end tickets; Cancelled ones aren't delivered.
+  const END_STAGES: api.TicketStages = {
+    stages: [
+      { id: "open", name: "Open", instructions: "", is_complete: false, outcome: null },
+      { id: "review", name: "Review", instructions: "", is_complete: false, outcome: null },
+      { id: "merged", name: "Merged", instructions: "", is_complete: true, outcome: "done" },
+      {
+        id: "cancelled",
+        name: "Cancelled",
+        instructions: "",
+        is_complete: true,
+        outcome: "cancelled",
+      },
+    ],
+    initial_stage_id: "open",
+  };
+
+  it("folds several end stages into one Finished strip with their split", async () => {
+    vi.mocked(api.getTicketStages).mockResolvedValue(structuredClone(END_STAGES));
+    const finished = [
+      { ...ticket, id: "merged-1", title: "Shipped one", stage_id: "merged" },
+      { ...ticket, id: "merged-2", title: "Shipped two", stage_id: "merged" },
+      { ...ticket, id: "dropped", title: "Dropped one", stage_id: "cancelled" },
+    ];
+    vi.mocked(api.listTickets).mockImplementation(async (_projectId, options) => ({
+      data: [ticket, ...finished].filter((item) => item.stage_id === options?.stage_id),
+      has_more: false,
+      last_id: null,
+    }));
+    renderBoard(<ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />);
+    const strip = await screen.findByTestId("finished-stages-strip");
+    await waitFor(() =>
+      expect(within(strip).getByTestId("finished-stages-count")).toHaveTextContent("3"),
+    );
+    const expand = within(strip).getByRole("button", { name: /^Expand finished stages/ });
+    expect(expand).toHaveAccessibleName("Expand finished stages. Finished: 2 Merged, 1 Cancelled");
+    expect(screen.queryByRole("region", { name: "Merged" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Cancelled" })).toBeNull();
+
+    fireEvent.click(expand);
+    expect(await screen.findByRole("region", { name: "Merged" })).toBeVisible();
+    expect(screen.getByRole("region", { name: "Cancelled" })).toBeVisible();
+    expect(screen.queryByTestId("finished-stages-strip")).toBeNull();
+    expect(await screen.findByRole("link", { name: "Open ticket: Dropped one" })).toBeVisible();
+
+    // Folding either end lane folds the group again.
+    fireEvent.click(screen.getByRole("button", { name: "Collapse Cancelled" }));
+    expect(await screen.findByTestId("finished-stages-strip")).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Merged" })).toBeNull();
+  });
+
+  it("finishes a ticket in any end stage, and reopens it from a cancelled one", async () => {
+    vi.mocked(api.getTicketStages).mockResolvedValue(structuredClone(END_STAGES));
+    ticket.stage_id = "merged";
+    const user = userEvent.setup();
+    renderBoard(
+      <ProjectTicketPanel
+        projectName="Shipping"
+        ticketId="ticket"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />,
+    );
+    await user.click(await screen.findByRole("combobox", { name: "Ticket stage" }));
+    const finishAs = screen.getByRole("group", { name: "Finish as" });
+    expect(
+      within(finishAs)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["Merged", "Cancelled"]);
+    await user.click(within(finishAs).getByRole("option", { name: "Cancelled" }));
+    await waitFor(() =>
+      expect(api.updateTicket).toHaveBeenLastCalledWith("project", "ticket", {
+        stage_id: "cancelled",
+      }),
+    );
+    const reopen = await screen.findByRole("button", { name: "Reopen: move back to Open" });
+    await user.click(reopen);
+    await waitFor(() =>
+      expect(api.updateTicket).toHaveBeenLastCalledWith("project", "ticket", { stage_id: "open" }),
+    );
+  });
+
   it("moves between project stages without special actions and preserves ordinary content", async () => {
     ticket.stage_id = "verifying";
     ticket.description = "Gather recovery evidence.";
