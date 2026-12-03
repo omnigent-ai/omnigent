@@ -12,10 +12,12 @@ in the tab is not enough. :class:`ChromeProfileSetup` runs the one-time sign-in:
 3. Follow the sign-in. A work account moves into a new profile window and
    closes the first tab; that window's tab is adopted, not taken as the end.
 4. Finish when a tab in a profile other than the first window's reaches
-   ``setup_done_pattern``; without one, when the window closes. Either way
-   ``Local State`` must then show a signed-in account, or setup fails.
+   ``setup_done_pattern``; without one, when the window closes. A re-run in a
+   profile already set up and signed in also finishes in that profile. Either
+   way ``Local State`` must then show a signed-in account, or setup fails.
 5. Record the profile folder Chrome used, relaunch headless with
-   ``--profile-directory`` on the same port, and reopen each session's pages.
+   ``--profile-directory`` on the same port, and reopen each session's pages
+   in place of Chrome's startup tab.
 
 Setup with no page change for 10 minutes, or whose window closes without an account,
 relaunches Chrome as it was and reports a fixed reason. Outcomes are logged as
@@ -190,13 +192,8 @@ def _signed_in(profile_dir: Path, name: str, entry: object) -> bool:
     return isinstance(preferences, dict) and bool(preferences.get("account_info"))
 
 
-def signed_in_profile(profile_dir: Path) -> str | None:
-    """Return the profile folder in *profile_dir* signed in to an account, if any.
-
-    Reads Chrome's ``Local State``: the last-used profile first, then recently
-    active ones, then the rest. Chrome writes the file as it exits, so read it
-    after the setup Chrome has stopped.
-    """
+def _local_state_profiles(profile_dir: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Chrome's ``Local State`` ``profile`` section and its ``info_cache``, if readable."""
     try:
         local_state = json.loads((profile_dir / _LOCAL_STATE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -207,6 +204,30 @@ def signed_in_profile(profile_dir: Path) -> str | None:
     info_cache = profile.get("info_cache")
     if not isinstance(info_cache, dict):
         return None
+    return profile, info_cache
+
+
+def profile_signed_in(profile_dir: Path, name: str) -> bool:
+    """Whether ``Local State`` in *profile_dir* shows an account for profile folder *name*."""
+    profiles = _local_state_profiles(profile_dir)
+    return (
+        profiles is not None
+        and name in profiles[1]
+        and _signed_in(profile_dir, name, profiles[1][name])
+    )
+
+
+def signed_in_profile(profile_dir: Path) -> str | None:
+    """Return the profile folder in *profile_dir* signed in to an account, if any.
+
+    Reads Chrome's ``Local State``: the last-used profile first, then recently
+    active ones, then the rest. Chrome writes the file as it exits, so read it
+    after the setup Chrome has stopped.
+    """
+    profiles = _local_state_profiles(profile_dir)
+    if profiles is None:
+        return None
+    profile, info_cache = profiles
     active = profile.get("last_active_profiles")
     ordered = [profile.get("last_used"), *(active if isinstance(active, list) else [])]
     ordered += sorted(info_cache)
@@ -492,7 +513,15 @@ class ChromeProfileSetup:
             # Before the await: a hold that fails part-way still leaves Chrome held.
             held = True
             await self._chrome.hold_for_setup()
-            reason = await self._sign_in(setting, previous.profile_directory)
+            # Read before the setup window runs: Chrome rewrites Local State as it exits.
+            already_set_up = (
+                previous.setup_completed_at is not None
+                and previous.profile_directory is not None
+                and await asyncio.to_thread(
+                    profile_signed_in, self._chrome.profile_dir, previous.profile_directory
+                )
+            )
+            reason = await self._sign_in(setting, previous.profile_directory, already_set_up)
             if reason is None:
                 profile_directory = await asyncio.to_thread(
                     signed_in_profile, self._chrome.profile_dir
@@ -519,9 +548,16 @@ class ChromeProfileSetup:
             await self._finish(setup_id, session_id, reason)
 
     async def _sign_in(
-        self, setting: ChromeBrowserProfileSetup, profile_directory: str | None
+        self,
+        setting: ChromeBrowserProfileSetup,
+        profile_directory: str | None,
+        already_set_up: bool = False,
     ) -> str | None:
-        """Run the visible window to the end; return None on success, else a reason."""
+        """Run the visible window to the end; return None on success, else a reason.
+
+        :param already_set_up: The window opens in a profile an earlier setup signed in,
+            so the done page there counts.
+        """
         binary = self._binary or find_chrome_binary()
         if binary is None:
             return REASON_LAUNCH_FAILED
@@ -541,7 +577,7 @@ class ChromeProfileSetup:
             _logger.exception("Could not start the Chrome browser setup window")
             return REASON_LAUNCH_FAILED
         try:
-            ended = await self._follow(cdp, setting)
+            ended = await self._follow(cdp, setting, already_set_up)
         except (ConnectionError, TimeoutError):
             ended = REASON_CHROME_EXITED
         finally:
@@ -557,7 +593,9 @@ class ChromeProfileSetup:
                 return None
         return ended
 
-    async def _follow(self, cdp: CdpConnection, setting: ChromeBrowserProfileSetup) -> str | None:
+    async def _follow(
+        self, cdp: CdpConnection, setting: ChromeBrowserProfileSetup, already_set_up: bool
+    ) -> str | None:
         """Watch the window's tabs; None when the done page loads, else why it ended."""
         try:
             await cdp.command("Target.setDiscoverTargets", {"discover": True})
@@ -568,8 +606,11 @@ class ChromeProfileSetup:
         pages: dict[str, tuple[str, str]] = {}
         for info in infos:
             _record_page(pages, info)
-        # The profile the window opened in; a work-account sign-in moves to another.
-        first_profiles = {profile for _url, profile in pages.values() if profile}
+        # The profile the window opened in; a first work-account sign-in moves to
+        # another, so the done page there counts only once that profile is set up.
+        first_profiles = (
+            set() if already_set_up else {profile for _url, profile in pages.values() if profile}
+        )
         done = setting.setup_done_pattern
 
         def is_done() -> bool:
@@ -686,22 +727,38 @@ class ChromeProfileSetup:
         }
 
     async def _reopen(self, pages: Mapping[str, list[str]]) -> None:
-        """Open each session's saved pages and record them as its tabs."""
+        """Open each session's saved pages, close Chrome's startup tab, and record them.
+
+        A startup tab left open would be the first unowned tab a session claims,
+        and that session would land on it instead of its own page.
+        """
         if not any(pages.values()):
             return
         opened: dict[str, list[str]] = {}
         try:
             async with self._browser() as cdp:
+                infos = (await cdp.command("Target.getTargets")).get("targetInfos", [])
+                state = await asyncio.to_thread(read_state, self._chrome.state_file)
+                startup = [
+                    str(info["targetId"])
+                    for info in infos
+                    if _is_page(info) and state.tab_owner(str(info["targetId"])) is None
+                ]
                 for session_id, urls in pages.items():
                     for url in urls:
                         created = await cdp.command("Target.createTarget", {"url": url})
                         opened.setdefault(session_id, []).append(str(created["targetId"]))
+                if opened:
+                    for target_id in startup:
+                        await cdp.command("Target.closeTarget", {"targetId": target_id})
         except Exception:  # noqa: BLE001 - sessions get a fresh tab on next attach
             _logger.warning("Could not reopen every session's Chrome browser tabs after setup")
 
         def record(state: ChromeBrowserState) -> None:
+            # Reopened pages first: they are what the session had open.
             for session_id, target_ids in opened.items():
-                state.tabs[session_id] = [*state.tabs.get(session_id, []), *target_ids]
+                kept = [tab for tab in state.tabs.get(session_id, []) if tab not in target_ids]
+                state.tabs[session_id] = [*target_ids, *kept]
 
         await asyncio.to_thread(update_state, self._chrome.state_file, record)
 

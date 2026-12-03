@@ -180,15 +180,17 @@ async def test_setup_signs_in_relaunches_on_the_same_port_and_reopens_session_ta
     urls = await _page_urls(host)
     assert [urls[tab] for tab in state.tabs["session-a"]] == ["https://a.example.com/doc"]
     assert [urls[tab] for tab in state.tabs["session-b"]] == ["https://b.example.com/mail"]
+    # The relaunched Chrome's startup tab is gone, so no session claims it.
+    assert "about:blank" not in urls.values()
 
-    # An existing runner reattaches on the same address and sees its reopened tab.
+    # An existing runner reattaches on the same address and lands on its reopened tab.
     viewer = _FakeViewer()
     bridge = await _bridge(viewer, host, "session-a")
     try:
         await poll_until_async(lambda: viewer.of_type("state"))
-        shown = {tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]}
-        assert set(state.tabs["session-a"]) <= shown
-        assert not shown & set(state.tabs["session-b"])
+        shown = viewer.of_type("state")[-1]
+        assert shown["tab_id"] == state.tabs["session-a"][0]
+        assert [tab["id"] for tab in shown["tabs"]] == state.tabs["session-a"]
     finally:
         viewer.disconnect()
         await bridge
@@ -200,7 +202,7 @@ async def test_setup_signs_in_relaunches_on_the_same_port_and_reopens_session_ta
         ("close_window", _NO_DONE_PAGE, REASON_WINDOW_CLOSED, None),
         ("close_window", _SETTING, REASON_WINDOW_CLOSED, None),
         # The done page in the unmanaged first profile isn't done.
-        ("done_in_default", _SETTING, REASON_WINDOW_CLOSED, None),
+        ("done_in_first_profile", _SETTING, REASON_WINDOW_CLOSED, None),
         ("switch_without_account", _SETTING, REASON_NOT_SIGNED_IN, None),
         ("sign_in_then_close", _NO_DONE_PAGE, None, "Default"),
         ("die", _SETTING, REASON_CHROME_EXITED, None),
@@ -231,6 +233,45 @@ async def test_how_the_setup_window_ends_decides_the_outcome(
         assert state.setup_completed_at is None
     await poll_until_async(lambda: host.pid is not None, timeout_s=15)
     assert host.mode is ChromeBrowserMode.RUNNING
+
+
+@pytest.mark.parametrize(
+    ("completed_at", "account", "script", "reason"),
+    [
+        # Re-setup after expiry: the sign-in stays in the managed profile.
+        ("2026-01-01T00:00:00+00:00", True, "sign_in_in_place", None),
+        # Not set up before, or no account there: the first profile still doesn't count.
+        (None, True, "done_in_first_profile", REASON_WINDOW_CLOSED),
+        ("2026-01-01T00:00:00+00:00", False, "done_in_first_profile", REASON_WINDOW_CLOSED),
+    ],
+)
+async def test_a_profile_already_set_up_finishes_on_the_done_page_in_place(
+    host: ChromeBrowserHost,
+    completed_at: str | None,
+    account: bool,
+    script: str,
+    reason: str | None,
+) -> None:
+    def set_up_before(state: Any) -> None:
+        state.profile_directory = "Profile 1"
+        state.setup_completed_at = completed_at
+
+    update_state(host.state_file, set_up_before)
+    info_cache = {"Default": {}, "Profile 1": {"gaia_id": "123"} if account else {}}
+    (host.profile_dir / "Local State").write_text(
+        json.dumps({"profile": {"info_cache": info_cache, "last_used": "Profile 1"}}),
+        encoding="utf-8",
+    )
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes, script)
+
+    await setup.start("setup-1", "session-a")
+
+    assert await _finished(outcomes) == SetupOutcome(
+        "setup-1", success=reason is None, reason=reason
+    )
+    assert read_state(host.state_file).profile_directory == "Profile 1"
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
 
 
 async def test_an_idle_setup_window_is_abandoned_and_chrome_relaunched_as_before(
