@@ -284,6 +284,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _child_session_summaries_from_conversations,
     _codex_side_chat_thread_id,
     _dispatch_session_event_to_runner,
+    _end_a2ui_waits,
     _enrich_terminal_status_with_subagent_output,
     _ensure_native_terminal_ready,
     _ensure_runner_relay_ready,
@@ -2392,6 +2393,8 @@ def register_events_routes(
                 # Read before the forward so a message sent after Stop stays live;
                 # marked only if the interrupt lands, else the turn may still run them.
                 queued_pending_ids = pending_inputs.pending_ids(session_id)
+            # Before the forward, so a click after Stop can't reach the stopping call.
+            await _end_a2ui_waits(request.app.state, conv, conversation_store)
             runner_client = await _get_runner_client(
                 target_session_id,
                 runner_router,
@@ -2442,6 +2445,7 @@ def register_events_routes(
                 )
             # Fence the cancelled turn, same as interrupt.
             _interrupt_fenced_sessions.add(session_id)
+            await _end_a2ui_waits(request.app.state, conv, conversation_store)
             # Harness-agnostic forward: the runner kills the external
             # process for harnesses that have one (claude-native
             # hard-kills its tmux pane) and 204s otherwise. Unlike the
@@ -2874,6 +2878,7 @@ def register_events_routes(
                     code=ErrorCode.INVALID_INPUT,
                 )
             _publish_interrupted(session_id, response_id=response_id)
+            await _end_a2ui_waits(request.app.state, conv, conversation_store)
             return {"queued": False}
         if body.type == _EXTERNAL_SESSION_SUPERSEDED_TYPE:
             target_conversation_id = body.data.get("target_conversation_id")
@@ -3101,6 +3106,9 @@ def register_events_routes(
             # A confirmed turn completion after a failure means a later turn
             # succeeded, so the earlier failure must not outlive it.
             turn_completed = status == "idle" and data.get("turn_completed") is True
+            if turn_completed:
+                # Only a confirmed completion: a quiet terminal's idle can come mid-wait.
+                await _end_a2ui_waits(request.app.state, conv, conversation_store)
             recoverer = getattr(request.app.state, "host_session_recoverer", None)
             recovery_terminal = turn_completed
             if recoverer is not None and status == "idle":

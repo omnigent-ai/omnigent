@@ -31,6 +31,224 @@
         "title": "A2uiAcceptedSurface",
         "type": "object"
       },
+      "A2uiAckRequest": {
+        "description": "Body of `POST /v1/sessions/{id}/a2ui/waiters/{waiter_id}/ack`.",
+        "properties": {
+          "lease": {
+            "format": "int64",
+            "title": "Lease",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "lease"
+        ],
+        "title": "A2uiAckRequest",
+        "type": "object"
+      },
+      "A2uiAckResponse": {
+        "description": "`delivered` unless the claim passed on first, e.g. to the recovery sweep.",
+        "properties": {
+          "delivered": {
+            "title": "Delivered",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "delivered"
+        ],
+        "title": "A2uiAckResponse",
+        "type": "object"
+      },
+      "A2uiActionAcceptedEvent": {
+        "description": "An A2UI surface action was accepted; clients mark its button used. Never replayed.",
+        "properties": {
+          "action_cursor": {
+            "format": "int64",
+            "title": "Action Cursor",
+            "type": "integer"
+          },
+          "action_id": {
+            "title": "Action Id",
+            "type": "string"
+          },
+          "component_id": {
+            "title": "Component Id",
+            "type": "string"
+          },
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "revision": {
+            "format": "int64",
+            "title": "Revision",
+            "type": "integer"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "type": {
+            "const": "a2ui.action.accepted",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "instance_id",
+          "action_id",
+          "component_id",
+          "revision",
+          "action_cursor"
+        ],
+        "title": "A2uiActionAcceptedEvent",
+        "type": "object"
+      },
+      "A2uiActionReceipt": {
+        "description": "`200` body of the actions route: how the accepted action reaches the agent.",
+        "properties": {
+          "action_cursor": {
+            "format": "int64",
+            "title": "Action Cursor",
+            "type": "integer"
+          },
+          "action_id": {
+            "title": "Action Id",
+            "type": "string"
+          },
+          "delivery": {
+            "enum": [
+              "tool_result",
+              "message"
+            ],
+            "title": "Delivery",
+            "type": "string"
+          },
+          "status": {
+            "const": "accepted",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action_id",
+          "status",
+          "delivery",
+          "action_cursor"
+        ],
+        "title": "A2uiActionReceipt",
+        "type": "object"
+      },
+      "A2uiActionRejection": {
+        "description": "A rejected action, e.g. code `\"CONSUMED\"`; conflicts carry the surface's state.",
+        "properties": {
+          "action_cursor": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Action Cursor"
+          },
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "A2uiActionRejection",
+        "type": "object"
+      },
+      "A2uiActionRejectionResponse": {
+        "description": "`403`/`404`/`409`/`413`/`422` body of the actions route.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/A2uiActionRejection"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "title": "A2uiActionRejectionResponse",
+        "type": "object"
+      },
+      "A2uiActionRequest": {
+        "description": "Body of `POST /v1/sessions/{id}/a2ui/surfaces/{instance_id}/actions`.",
+        "properties": {
+          "action_id": {
+            "description": "Client-minted 32-hex id; a retry with the same id returns the original receipt.",
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Action Id",
+            "type": "string"
+          },
+          "component_id": {
+            "description": "The component whose action fired, e.g. `\"submit\"`.",
+            "minLength": 1,
+            "title": "Component Id",
+            "type": "string"
+          },
+          "context": {
+            "additionalProperties": true,
+            "description": "The action's resolved context values.",
+            "title": "Context",
+            "type": "object"
+          },
+          "name": {
+            "description": "The action's event name.",
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "revision": {
+            "description": "The surface revision the user acted on.",
+            "format": "int64",
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action_id",
+          "revision",
+          "component_id",
+          "name"
+        ],
+        "title": "A2uiActionRequest",
+        "type": "object"
+      },
       "A2uiCloseRequest": {
         "description": "Body of `POST /v1/sessions/{id}/a2ui/surfaces/close`.",
         "properties": {
@@ -169,6 +387,62 @@
           "name"
         ],
         "title": "A2uiProducerData",
+        "type": "object"
+      },
+      "A2uiReleaseRequest": {
+        "description": "Body of `POST /v1/sessions/{id}/a2ui/waiters/{waiter_id}/release`.",
+        "properties": {
+          "lease": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The lease of an `ack` the call sent but couldn't follow by returning the action; that delivery is taken back, and the action comes as a message that may duplicate the tool result.",
+            "title": "Lease"
+          },
+          "reason": {
+            "enum": [
+              "interrupt",
+              "timeout"
+            ],
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "A2uiReleaseRequest",
+        "type": "object"
+      },
+      "A2uiReleaseResponse": {
+        "description": "The waiter is closed; an action it had claimed is redelivered as a message.",
+        "properties": {
+          "redelivered_action_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Redelivered Action Id"
+          },
+          "released": {
+            "title": "Released",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "released"
+        ],
+        "title": "A2uiReleaseResponse",
         "type": "object"
       },
       "A2uiRenderRequest": {
@@ -337,6 +611,119 @@
           "messages"
         ],
         "title": "A2uiSurfaceMutationData",
+        "type": "object"
+      },
+      "A2uiWaitAction": {
+        "description": "The user's action, returned to a `wait=true` render as its tool result.",
+        "properties": {
+          "action_id": {
+            "title": "Action Id",
+            "type": "string"
+          },
+          "component_id": {
+            "title": "Component Id",
+            "type": "string"
+          },
+          "context": {
+            "additionalProperties": true,
+            "title": "Context",
+            "type": "object"
+          },
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "submitted_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Submitted By"
+          },
+          "summary": {
+            "description": "Host-generated: who submitted which surface, with the producer's title and field labels attributed to the producer.",
+            "title": "Summary",
+            "type": "string"
+          },
+          "surface_id": {
+            "title": "Surface Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action_id",
+          "surface_id",
+          "instance_id",
+          "name",
+          "component_id",
+          "context",
+          "submitted_by",
+          "summary"
+        ],
+        "title": "A2uiWaitAction",
+        "type": "object"
+      },
+      "A2uiWaitRequest": {
+        "description": "Body of `POST /v1/sessions/{id}/a2ui/waiters/{waiter_id}/wait`.",
+        "properties": {
+          "timeout_s": {
+            "default": 180.0,
+            "exclusiveMinimum": 0.0,
+            "format": "double",
+            "title": "Timeout S",
+            "type": "number"
+          }
+        },
+        "title": "A2uiWaitRequest",
+        "type": "object"
+      },
+      "A2uiWaitResponse": {
+        "description": "`action` when the user acted; `still_open` when the wait ended without one.",
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/A2uiWaitAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lease": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `action`, the collector's claim on it, which the runner acknowledges once it returns the action as the tool result.",
+            "title": "Lease"
+          },
+          "status": {
+            "enum": [
+              "action",
+              "still_open"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "A2uiWaitResponse",
         "type": "object"
       },
       "AddCommentRequest": {
@@ -9292,6 +9679,7 @@
       "ServerStreamEvent": {
         "discriminator": {
           "mapping": {
+            "a2ui.action.accepted": "#/components/schemas/A2uiActionAcceptedEvent",
             "browser.action_request": "#/components/schemas/BrowserActionRequestEvent",
             "response.cancelled": "#/components/schemas/CancelledEvent",
             "response.client_task.cancel": "#/components/schemas/ClientTaskCancelEvent",
@@ -9473,6 +9861,9 @@
           },
           {
             "$ref": "#/components/schemas/UiOpenFileEvent"
+          },
+          {
+            "$ref": "#/components/schemas/A2uiActionAcceptedEvent"
           },
           {
             "$ref": "#/components/schemas/PolicyDeniedEvent"
@@ -24508,6 +24899,118 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/a2ui/surfaces/{instance_id}/actions": {
+      "post": {
+        "description": "Accept a user's action on a live surface and route it to the agent.\n\nRequires session edit access and the `a2ui` feature. An open\n`wait=true` waiter receives the action as its tool result; otherwise\nit is delivered as a message. A retry with the same `action_id`\nreturns the original receipt.",
+        "operationId": "submit_action_v1_sessions__session_id__a2ui_surfaces__instance_id__actions_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "instance_id",
+            "required": true,
+            "schema": {
+              "title": "Instance Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2uiActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiActionReceipt"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiActionRejectionResponse"
+                }
+              }
+            },
+            "description": "The surface is display-only, or an input policy denied the action."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiActionRejectionResponse"
+                }
+              }
+            },
+            "description": "No such surface instance."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiActionRejectionResponse"
+                }
+              }
+            },
+            "description": "The session or surface is closed, the surface changed, the button was already used, or the action_id names a different action."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiActionRejectionResponse"
+                }
+              }
+            },
+            "description": "The action context is too large."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiActionRejectionResponse"
+                }
+              }
+            },
+            "description": "The component doesn't declare the action, or its context doesn't match."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiActionRejectionResponse"
+                }
+              }
+            },
+            "description": "The session's input policies couldn't be checked; retry."
+          }
+        },
+        "summary": "Submit Action",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v1/sessions/{session_id}/a2ui/surfaces/{instance_id}/mutations": {
       "get": {
         "description": "An instance's mutation items in revision order, for clients to fold.\n\nRequires session read access and the `a2ui` feature. At most 201 items:\nthe per-instance limit of 200 changes, then the closing item.",
@@ -24555,6 +25058,222 @@
           }
         },
         "summary": "List Surface Mutations",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/a2ui/waiters/{waiter_id}/ack": {
+      "post": {
+        "description": "Record that the runner returned the waiter's action as its tool result.\n\nRequires session edit access and the `a2ui` feature. `lease` is the\none `/wait` returned with the action. Without this, recovery looks for\nthe tool output in the transcript, which some harnesses never record.",
+        "operationId": "acknowledge_waiter_action_v1_sessions__session_id__a2ui_waiters__waiter_id__ack_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "waiter_id",
+            "required": true,
+            "schema": {
+              "title": "Waiter Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2uiAckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiAckResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Acknowledge Waiter Action",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/a2ui/waiters/{waiter_id}/release": {
+      "post": {
+        "description": "Close a waiter whose tool call ended, e.g. on interrupt.\n\nRequires session edit access and the `a2ui` feature. An action that\nhad claimed the waiter never reached the agent as a tool result, so it\nis redelivered as a message with the same `action_id`. With the\n`lease` of an `ack` the call sent, that delivery is taken back too.",
+        "operationId": "release_waiter_v1_sessions__session_id__a2ui_waiters__waiter_id__release_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "waiter_id",
+            "required": true,
+            "schema": {
+              "title": "Waiter Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2uiReleaseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiReleaseResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Release Waiter",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/a2ui/waiters/{waiter_id}/wait": {
+      "post": {
+        "description": "Long-poll a `wait=true` render for the user's first action.\n\nRequires session edit access and the `a2ui` feature. Returns the\naction once one claims the waiter, at once if one already has. After\n`timeout_s` (capped at the server's wait limit) the waiter closes and\n`still_open` comes back; later actions arrive as messages.",
+        "operationId": "wait_for_waiter_action_v1_sessions__session_id__a2ui_waiters__waiter_id__wait_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "waiter_id",
+            "required": true,
+            "schema": {
+              "title": "Waiter Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/A2uiWaitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiWaitResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/A2uiErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Wait For Waiter Action",
         "tags": [
           "sessions"
         ]
