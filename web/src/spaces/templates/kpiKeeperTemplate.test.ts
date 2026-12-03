@@ -19,7 +19,7 @@ import {
   type TemplateListener,
   type TemplateDoc,
 } from "./templateTestKit";
-import { SPACE_INTERACTION_HELPERS, SPACE_KIT_HELPERS } from "./templateKit";
+import { SPACE_INTERACTION_HELPERS, SPACE_KIT_HELPERS, SPACE_SERVICE_LIMITS } from "./templateKit";
 
 const COLLECTIONS = ["watches", "suggestions", "changes", "tasks", "series"] as const;
 type Records = Partial<Record<(typeof COLLECTIONS)[number], Record<string, unknown>>>;
@@ -1158,7 +1158,8 @@ describe("kpi keeper revision", () => {
     expect(investigating).toMatch(/makes the caller the parent/);
     expect(investigating).toMatch(/sys_session_send reaches only direct children/);
     expect(investigating).toMatch(/investigate read-only/);
-    expect(investigating).toMatch(/A fix may be implemented and its pull request opened/);
+    expect(investigating).toMatch(/A fix may be implemented and pushed to its branch/);
+    expect(investigating).toMatch(/Opening its pull request needs the person's explicit approval/);
     expect(investigating).toMatch(
       /Merging, deploying, rolling back, changing a feature flag[^.]*`needs_approval`/,
     );
@@ -1187,5 +1188,30 @@ describe("kpi keeper revision", () => {
     expect(text).toMatch(/fix pull request is allowed/);
     expect(text).toMatch(/changing shared, staging or production systems need a/);
     expect(text).toMatch(/`needs_approval` task/);
+  });
+});
+
+describe("kpi keeper guide rules", () => {
+  const guide = KPI_KEEPER_REVISION.guide ?? "";
+  it("says what the pass timer does when it fires", () => {
+    expect(guide).toMatch(
+      /When the pass timer fires, the space session sends the loop a request for one pass/,
+    );
+    expect(guide).toMatch(/the space session runs that pass itself/);
+  });
+
+  it("caps tasks in the conventions and says which settled tasks to prune", () => {
+    const conventions = guide.slice(guide.indexOf("## Conventions"));
+    expect(conventions).toMatch(/`tasks` is capped at 100 records/);
+    expect(conventions).toMatch(/delete the oldest `done`, `failed` or `skipped` tasks/);
+    expect(conventions).toMatch(/Never delete a `todo`, `running`, `needs_input`/);
+  });
+
+  it("names the store and rule-guard limits and the errors they produce", () => {
+    const { documentBytes, guardBytes } = SPACE_SERVICE_LIMITS;
+    expect(guide).toContain(`value exceeds ${documentBytes} bytes`);
+    expect(guide).toContain("30,720-byte rule guard");
+    expect(guardBytes).toBe(30720);
+    expect(guide).toContain("This change is too large for a collection with rules");
   });
 });
