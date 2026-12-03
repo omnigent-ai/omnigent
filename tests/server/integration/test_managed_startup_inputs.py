@@ -1356,6 +1356,46 @@ async def test_refused_input_does_not_hold_back_the_next_one(
         await runner.aclose()
 
 
+async def test_an_unsent_automatic_input_is_reported_until_it_goes_out(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only an automatic input of the asked kind that hasn't been sent counts."""
+    env = startup_env
+    session_id = await _create(env)
+    startup = env.app.state.startup_inputs
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda _: None)
+
+    async def enqueue(text: str, automatic: str | None = None) -> None:
+        await startup.enqueue(
+            session_id,
+            SessionEventInput.model_validate(
+                {
+                    "type": "message",
+                    "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                }
+            ),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+            automatic=automatic,
+        )
+
+    await enqueue("Typed by owner")
+    assert not await startup.has_unsent_automatic(session_id, "ticket_update")
+    await enqueue("Digest", automatic="ticket_update")
+    assert await startup.has_unsent_automatic(session_id, "ticket_update")
+    assert not await startup.has_unsent_automatic(session_id, "scheduled_prompt")
+    [digest] = [
+        item
+        for item in env.conv_store.list_pending_inputs(session_id)
+        if item.data.content[-1]["text"] == "Digest"
+    ]
+    assert env.conv_store.transition_pending_input(
+        session_id, digest.id, expected="in_progress", status="incomplete"
+    )
+    assert not await startup.has_unsent_automatic(session_id, "ticket_update")
+
+
 async def test_undeliverable_automatic_input_expires_into_one_catch_up_note(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1414,7 +1454,7 @@ async def test_undeliverable_automatic_input_expires_into_one_catch_up_note(
         )
         await recover_until_idle()
         assert sent() == []
-        _, failed = await startup.snapshot(session_id)
+        _, failed = await startup.snapshot(env.conv_store.get_conversation(session_id))
         assert [entry["content"][-1]["text"] for entry in failed] == [
             _TEXT,
             "Typed by owner",
@@ -1437,7 +1477,7 @@ async def test_undeliverable_automatic_input_expires_into_one_catch_up_note(
         assert note.startswith("[System: Catch-up]\nCatch-up:") and "1 automatic update " in note
         assert "Re-read the board" not in note
         assert EXPIRED_AUTOMATIC_LABEL not in env.conv_store.get_conversation(session_id).labels
-        assert len((await startup.snapshot(session_id))[1]) == 3
+        assert len((await startup.snapshot(env.conv_store.get_conversation(session_id)))[1]) == 3
 
         monkeypatch.setenv(AUTOMATIC_TTL_ENV, "0")
         await enqueue("Old digest", automatic="ticket_update")

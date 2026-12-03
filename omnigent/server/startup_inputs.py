@@ -501,19 +501,21 @@ class ManagedStartupInputs:
             for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
         )
 
-    async def snapshot(self, session_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    async def snapshot(
+        self, conv: Conversation
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """
         Render the session's saved inputs for its snapshot.
 
-        :param session_id: Session/conversation identifier.
+        :param conv: The session, as the caller just read it.
         :returns: ``(queued, failed)``, each a list of
             ``{"pending_id", "content", "created_by"?}`` in submission order.
             ``failed`` holds inputs no launch or delivery could hand over, so
             clients can show them as undelivered instead of dropping them.
         """
-        conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-        if conv is None or conv.labels.get(STARTUP_LABEL) == "cancelled":
+        if conv.labels.get(STARTUP_LABEL) == "cancelled":
             return [], []
+        session_id = conv.id
         queued: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
@@ -524,6 +526,19 @@ class ManagedStartupInputs:
             }
             (failed if item.status == "failed" else queued).append(entry)
         return queued, failed
+
+    async def has_unsent_automatic(self, session_id: str, kind: str) -> bool:
+        """
+        Whether an automatic input of ``kind`` is queued for the session and not sent yet.
+
+        A sender whose content the board already holds can wait for it to go out and
+        then send one combined turn, instead of queueing another behind it.
+        """
+        items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        return any(
+            item.status == "in_progress" and automatic_kind(item, session_id) == kind
+            for item in items
+        )
 
     def host_changed(self, app: Any, host_id: str) -> None:
         key = (current_workspace_id(), host_id)
