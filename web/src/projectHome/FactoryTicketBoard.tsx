@@ -22,6 +22,7 @@ import {
   type Ticket,
 } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
+import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { PROJECT_PANEL_TICKET_PARAM, projectTicketPanelSearch } from "./projectHomeNavigation";
 import { AmbiguousFactoryProjectError, useFactoryProject } from "./useFactoryProject";
@@ -65,7 +66,7 @@ export function FactoryProjectGate({
   composer?: ReactNode;
   overlayClearance?: string;
 }) {
-  const { projectId, pending, error, retry } = useFactoryProject(projectName);
+  const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
   if (pending) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
@@ -95,6 +96,7 @@ export function FactoryProjectGate({
   return (
     <FactoryProjectHome
       key={projectId}
+      owner={owner}
       projectId={projectId}
       projectName={projectName}
       searchQuery={searchQuery}
@@ -105,12 +107,14 @@ export function FactoryProjectGate({
 }
 
 function FactoryProjectHome({
+  owner,
   projectId,
   projectName,
   searchQuery,
   composer,
   overlayClearance,
 }: {
+  owner: boolean;
   projectId: string;
   projectName: string;
   searchQuery: string;
@@ -179,6 +183,14 @@ function FactoryProjectHome({
           stages={stages}
           searchQuery={searchQuery}
           selectedTicketId={ticketId}
+          teamButton={
+            <FactoryTeamButton
+              projectId={projectId}
+              projectName={projectName}
+              settings={settings.data}
+              access={teamAccess(owner, level)}
+            />
+          }
           overlayClearance={overlayClearance}
         />
         {composer}
@@ -204,6 +216,7 @@ function FactoryProjectHome({
 }
 
 function FactoryTicketBoard({
+  teamButton,
   projectId,
   projectName,
   stages,
@@ -214,6 +227,7 @@ function FactoryTicketBoard({
   projectId: string;
   projectName: string;
   stages: FactoryStage[];
+  teamButton: ReactNode;
   searchQuery: string;
   selectedTicketId: string | null;
   overlayClearance?: string;
@@ -239,7 +253,7 @@ function FactoryTicketBoard({
   const counts = new Map((summary.data?.stages ?? []).map((stage) => [stage.id, stage]));
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      {searchTerm !== "" && (
+      {(teamButton || searchTerm !== "") && (
         <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
           <p className="text-sm text-muted-foreground" aria-live="polite">
             {searchStatus}
@@ -255,6 +269,7 @@ function FactoryTicketBoard({
               Try again
             </Button>
           )}
+          {teamButton}
         </div>
       )}
       <div

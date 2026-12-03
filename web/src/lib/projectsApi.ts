@@ -33,6 +33,8 @@ export interface ProjectConfig {
   sandbox_provider?: string;
   /** Default agent id for new sessions. */
   agent_id?: string;
+  /** Harness inherited by Factory role sessions unless the role overrides it. */
+  harness?: string;
   /** Chosen emoji icon (a unicode grapheme, e.g. "🔥"). Unset → default folder. */
   icon?: string;
   /**
