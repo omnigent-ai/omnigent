@@ -27,12 +27,16 @@ import { sentXhrs } from "@/test/fetchBackedXhr";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   beginLocalConversation,
+  consumePendingInitialPrompt,
   handleSessionEvent,
+  holdsInitialDraft,
   hydrateLocalConversation,
   isTempConvId,
   releaseConversation,
   retryConversationLoad,
+  sendHandedOffPrompt,
   SESSION_READ_TIMEOUT_MS,
+  showHandedOffPrompt,
   useChatStore,
   type PendingUserMessage,
 } from "./chatStore";
@@ -47,6 +51,7 @@ import {
   conv,
   defaultFetchHandler,
   fetchMock,
+  holdNextSessionSnapshot,
   makeFakeSlotManager,
   mockResponse,
   pushableStream,
@@ -1932,6 +1937,69 @@ describe("chatStore — navigate-first first send (B1/B2 regressions)", () => {
     expect(post).toBeDefined();
     const body = JSON.parse((post![1] as RequestInit).body as string);
     expect(body.data.stable_id).not.toBe("retry_visible");
+  });
+});
+
+describe("chatStore — a floating-panel launch shown on its routed page", () => {
+  const bubbleTexts = () =>
+    useChatStore
+      .getState()
+      .pendingUserMessages.map((p) => p.content.map((b) => ("text" in b ? b.text : "")).join(""));
+  const eventPosts = (id: string) =>
+    fetchMock.mock.calls
+      .filter(([u, init]) => String(u) === `/v1/sessions/${id}/events` && init?.method === "POST")
+      .map(([, init]) => JSON.parse((init as RequestInit).body as string) as { type: string });
+
+  it.each([
+    { text: "Fix the build", skill: null, posted: "message", sentBubble: "Fix the build" },
+    {
+      text: "/review 1",
+      skill: { name: "review", args: "1" },
+      posted: "slash_command",
+      sentBubble: "/review 1",
+    },
+  ])(
+    "keeps $text and Working through the cold load, then sends it under one bubble",
+    async ({ text, skill, posted, sentBubble }) => {
+      seedSession("conv_launched");
+      const releaseSnapshot = holdNextSessionSnapshot("conv_launched");
+
+      showHandedOffPrompt("conv_launched", { text, skill, files: [] });
+
+      expect(useChatStore.getState()).toMatchObject({
+        conversationId: "conv_launched",
+        loadingConversation: true,
+      });
+      expect(bubbleTexts()).toEqual([text]);
+      expect(holdsInitialDraft(useChatStore.getState())).toBe(true);
+
+      // The snapshot replaces the entry's session state; the shown prompt stays.
+      releaseSnapshot();
+      await vi.waitFor(() => expect(useChatStore.getState().loadingConversation).toBe(false));
+      expect(useChatStore.getState().boundAgentId).toBe("agent_xyz");
+      expect(bubbleTexts()).toEqual([text]);
+      expect(holdsInitialDraft(useChatStore.getState())).toBe(true);
+
+      const prompt = consumePendingInitialPrompt("conv_launched")!;
+      sendHandedOffPrompt("conv_launched", prompt, "agent_xyz");
+      expect(bubbleTexts()).toEqual([sentBubble]);
+      await vi.waitFor(() => expect(eventPosts("conv_launched")).toHaveLength(1));
+      expect(eventPosts("conv_launched")[0]!.type).toBe(posted);
+      expect(bubbleTexts()).toEqual([sentBubble]);
+    },
+  );
+
+  it("sends nothing once Stop has taken the shown prompt back", async () => {
+    seedSession("conv_stopped");
+    showHandedOffPrompt("conv_stopped", { text: "Fix the build", skill: null, files: [] });
+    await vi.waitFor(() => expect(useChatStore.getState().loadingConversation).toBe(false));
+
+    useChatStore.getState().stop();
+    sendHandedOffPrompt("conv_stopped", consumePendingInitialPrompt("conv_stopped")!, "agent_xyz");
+    await tick();
+
+    expect(eventPosts("conv_stopped")).toHaveLength(0);
+    expect(useChatStore.getState().failedSendDraft).toMatchObject({ text: "Fix the build" });
   });
 });
 
