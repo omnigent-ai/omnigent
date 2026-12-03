@@ -13,7 +13,8 @@ session (the Lead or an identity) keeps the role's persona but not its authority
 it reads and comments but makes no coordination writes.
 
 Deleting, retiring and restoring identities, and choosing the router or Reviewer, take
-the owner in person, so no tool offers them.
+the owner in person, so no tool offers them. File names and contents that people and
+agents wrote come back inside the fence for file data, marked as data, not instructions.
 """
 
 from __future__ import annotations
@@ -23,13 +24,13 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import identities, tickets
+from omnigent.factory import files, identities, tickets
 from omnigent.factory.access import FactoryCaller, not_found
 from omnigent.factory.identity_routes import (
     REDACT_OWNER_SETTINGS_DESCRIPTION,
@@ -48,6 +49,7 @@ from omnigent.factory.ticket_routes import (
     TicketEdit,
 )
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX
+from omnigent.runtime.content_resolver import MAX_TEXT_UPLOAD_BYTES
 from omnigent.server.auth import LEVEL_READ
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
@@ -67,6 +69,8 @@ _PAGE = 50
 _SCOPE = " Works on this session's project."
 #: Paging fields the services take as keywords whether or not a call sets them.
 _PAGING = ("after", "limit")
+#: Most characters of a text file one ``file_view`` call returns.
+FILE_VIEW_MAX_CHARS = 50_000
 
 Id = Field(min_length=1, max_length=_ID_MAX_CHARS)
 
@@ -154,6 +158,53 @@ class _IdentityStart(_Arguments):
         max_length=_ID_MAX_CHARS,
         description="The identity to start; the Lead (orchestrator) can't be.",
     )
+
+
+class _ArtifactSave(_Arguments):
+    filename: str = Field(
+        min_length=1,
+        max_length=files.FILENAME_MAX_CHARS,
+        description="Its name, with a text extension such as .md, .txt or .json.",
+    )
+    content: str = Field(min_length=1, max_length=MAX_TEXT_UPLOAD_BYTES)
+    title: str | None = Field(default=None, max_length=files.TITLE_MAX_CHARS)
+    description: str | None = Field(default=None, max_length=files.DESCRIPTION_MAX_CHARS)
+    ticket_id: str | None = Field(
+        default=None,
+        max_length=_ID_MAX_CHARS,
+        description="A ticket to attach it to, as one of the ticket's outputs.",
+    )
+
+
+class _ArtifactList(_Arguments):
+    ticket_id: str | None = Field(
+        default=None,
+        max_length=_ID_MAX_CHARS,
+        description="List this ticket's attachments instead of the project's files.",
+    )
+    kind: Literal["upload", "artifact"] | None = Field(
+        default=None,
+        description="upload keeps files people uploaded; artifact keeps files agents saved.",
+    )
+    since: int | None = Field(
+        default=None, ge=0, description="Keep files saved at or after this time, in Unix seconds."
+    )
+    after: str | None = Field(default=None, max_length=_CURSOR_MAX_CHARS)
+    limit: int = Field(default=files.ATTACHMENT_PAGE_DEFAULT, ge=1, le=files.FILE_PAGE_MAX)
+
+
+class _FileView(_Arguments):
+    file_id: str = Id
+    offset: int = Field(
+        default=0, ge=0, description="The character to start from, to read on in a long file."
+    )
+
+
+@dataclass(frozen=True)
+class _ToolText:
+    """A tool's output that is already text, such as fenced file data."""
+
+    text: str
 
 
 @dataclass(frozen=True)
@@ -259,6 +310,51 @@ async def _start(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     return await start_identity_session(
         call.request, call.factory, call.caller, arguments.identity_id
     )
+
+
+async def _artifact_save(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, _ArtifactSave)
+    saved = await asyncio.to_thread(
+        files.save_text,
+        call.factory,
+        call.caller,
+        arguments.filename,
+        arguments.content,
+        title=arguments.title,
+        description=arguments.description,
+        ticket_id=arguments.ticket_id,
+    )
+    return {key: saved[key] for key in ("id", "filename", "content_type", "bytes", "ticket_id")}
+
+
+async def _artifact_list(call: _Call, arguments: BaseModel) -> _ToolText:
+    assert isinstance(arguments, _ArtifactList)
+    filters = arguments.model_dump(include={"kind", "since", "after", "limit"})
+    if arguments.ticket_id is None:
+        page = await asyncio.to_thread(files.list_files, call.factory, call.caller, **filters)
+    else:
+        page = await asyncio.to_thread(
+            files.list_attachments, call.factory, call.caller, arguments.ticket_id, **filters
+        )
+    return _ToolText(files.fenced(page))
+
+
+async def _file_view(call: _Call, arguments: BaseModel) -> _ToolText:
+    assert isinstance(arguments, _FileView)
+    stored = await asyncio.to_thread(
+        files.stored_file, call.factory, call.caller, arguments.file_id
+    )
+    found: dict[str, Any] = {"file": files.file_view(call.caller.project.id, stored)}
+    if not files.is_text(stored):
+        found["text"] = None
+        found["note"] = "This tool returns the text of text files only."
+        return _ToolText(files.fenced(found))
+    content = await asyncio.to_thread(files.file_bytes, call.factory, stored)
+    text = content.decode("utf-8", errors="replace")
+    end = arguments.offset + FILE_VIEW_MAX_CHARS
+    found["offset"] = arguments.offset
+    found["next_offset"] = end if end < len(text) else None
+    return _ToolText(files.fenced(found, text[arguments.offset : end]))
 
 
 TOOLS: tuple[_Tool, ...] = (
@@ -395,6 +491,30 @@ TOOLS: tuple[_Tool, ...] = (
         _IdentityStart,
         _start,
     ),
+    _Tool(
+        "artifact_save",
+        "Save a text file you wrote, such as a plan, report or log, to the project's files "
+        "(Editor). With ticket_id it's also attached to that ticket as an output. Text files "
+        f"up to {MAX_TEXT_UPLOAD_BYTES // (1024 * 1024)} MB; returns the file's id." + _SCOPE,
+        _ArtifactSave,
+        _artifact_save,
+    ),
+    _Tool(
+        "artifact_list",
+        "List the project's files, newest first, or with ticket_id that ticket's attachments. "
+        "kind and since filter one bounded page, so a page can hold few files while "
+        "next_cursor goes on." + _SCOPE,
+        _ArtifactList,
+        _artifact_list,
+    ),
+    _Tool(
+        "file_view",
+        "Read a project file by its id: its name, type and size, and for a text file up to "
+        f"{FILE_VIEW_MAX_CHARS:,} characters of its text from offset. Other files come back "
+        "without their content." + _SCOPE,
+        _FileView,
+        _file_view,
+    ),
 )
 _BY_NAME = {tool.name: tool for tool in TOOLS}
 
@@ -406,7 +526,10 @@ def _schema(model: type[BaseModel]) -> dict[str, Any]:
 
 
 def _result(payload: Any) -> dict[str, Any]:
-    return {"result": {"output": json.dumps(payload, ensure_ascii=False)}, "isError": False}
+    output = (
+        payload.text if isinstance(payload, _ToolText) else json.dumps(payload, ensure_ascii=False)
+    )
+    return {"result": {"output": output}, "isError": False}
 
 
 def _error(message: str) -> dict[str, Any]:

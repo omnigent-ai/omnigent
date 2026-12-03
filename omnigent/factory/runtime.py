@@ -88,6 +88,7 @@ if TYPE_CHECKING:
     from omnigent.stores import AgentStore
     from omnigent.stores.artifact_store import ArtifactStore
     from omnigent.stores.conversation_store import ConversationStore
+    from omnigent.stores.file_store import FileStore
 
 _logger = logging.getLogger(__name__)
 _ROLE_LINEAGE_MAX = 32
@@ -232,7 +233,8 @@ class FactoryRuntime:
     :param agent_store: Reads the agents identities run and keeps project agents;
         without one, identity sessions can't start.
     :param agent_cache: Reads those agents' specs.
-    :param artifact_store: Holds the bundles that forking copies.
+    :param artifact_store: Holds agent bundles and project file bytes.
+    :param file_store: Keeps project file rows under each project's files scope.
     :param monotonic: The clock the beta gate's cache ages by.
     :param session_ids: Deployment session-id codec, resolved when each store opens.
     :param beta_ready: Whether beta storage is ready on this server, asked by every beta
@@ -252,6 +254,7 @@ class FactoryRuntime:
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
         artifact_store: ArtifactStore | None = None,
+        file_store: FileStore | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         beta_ready: Callable[[], bool] | None = None,
         session_ids: Callable[[], SessionIdCodec] | None = None,
@@ -261,6 +264,7 @@ class FactoryRuntime:
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store
+        self.file_store = file_store
         self._enabled_for = enabled_for
         self._may_be_enabled = may_be_enabled
         self._access_provider = access_provider
@@ -1190,6 +1194,31 @@ class FactoryRuntime:
             self._remember(project.id, None)
             self._access_provider.on_project_deleted(project)
         return True
+
+    def _delete_project_files(self, project_id: str) -> bool:
+        """Delete the project's files in bounded batches; ``False`` while some remain."""
+        if self.file_store is None or self.artifact_store is None:
+            return True
+        # Imported here because the files module builds on this one.
+        from omnigent.factory.files import delete_project_files
+
+        return delete_project_files(
+            self.file_store,
+            self.artifact_store,
+            project_id,
+            max_batches=PROJECT_DELETE_MAX_BATCHES,
+        )
+
+    def delete_ticket(self, project_id: str, ticket_id: str) -> bool:
+        """Delete a ticket and its files; return whether it existed.
+
+        Internal only: concurrent attachments are unsafe. Before wiring a route/tool,
+        delete file rows and output events in the same locked ticket transaction.
+        """
+        from omnigent.factory.files import delete_ticket_files
+
+        delete_ticket_files(self, project_id, ticket_id)
+        return self.tickets.delete_ticket(project_id, ticket_id)
 
     def project_cleanup_users(self, project: Project) -> list[str]:
         """The project's owner and grantees, at most ``PROJECT_DELETE_MAX_BATCHES``
