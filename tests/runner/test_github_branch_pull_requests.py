@@ -228,6 +228,18 @@ def test_every_remote_form_lists_the_same_repository(
     assert fake.list_request()[:2] == ("github.com", f"repos/{REPOSITORY}/pulls")
 
 
+def test_a_remote_naming_the_repository_in_other_case_lists_its_pull_requests(
+    tmp_path: Path, fake: FakeGh
+) -> None:
+    """GitHub names repositories without regard to case, and answers with its own case."""
+    root = _checkout(tmp_path, origin="https://github.com/Example-Org/Example-Repo.git")
+    fake.listed = [_entry(7)]
+
+    rows = github_search.branch_pull_requests(root, branch="feature/login")["data"]
+
+    assert [row["url"] for row in rows] == [f"https://github.com/{REPOSITORY}/pull/7"]
+
+
 def test_the_base_remote_gh_resolved_is_listed_before_tracking_and_origin(
     tmp_path: Path, fake: FakeGh
 ) -> None:
