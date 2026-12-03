@@ -776,6 +776,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         subagents=False,
         interrupt=True,
         streaming=True,
+        steering=True,
         images=True,
         instruction_delivery=_ID.FIRST_USER_PREFIX,
     ),

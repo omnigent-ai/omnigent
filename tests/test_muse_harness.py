@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import shutil
@@ -22,6 +23,7 @@ from omnigent.harness_plugins import (
     model_env_keys,
     valid_harnesses,
 )
+from omnigent.harnesses.claude_native import bridge as claude_bridge
 from omnigent.harnesses.muse_native.bridge import (
     BRIDGE_DIR_ENV_VAR,
     build_muse_native_spawn_env,
@@ -51,6 +53,7 @@ from omnigent.inner.muse.muse_executor import (
     MuseTextInput,
     MuseTurnFinished,
 )
+from omnigent.inner.muse.omnigent_mcp import OmnigentMuseMcp
 from omnigent.inner.muse_harness import build_muse_spawn_env, create_app
 from omnigent.inner.muse_native_executor import MuseNativeExecutor
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
@@ -63,6 +66,7 @@ class _FakeMuseTransport:
         self.starts: list[dict[str, Any]] = []
         self.model_switches: list[tuple[str, str]] = []
         self.turns: list[list[MuseInputPart]] = []
+        self.steers: list[tuple[str, str, list[MuseInputPart]]] = []
         self.active_provider: str | None = "echo"
         self.closed = False
 
@@ -87,6 +91,16 @@ class _FakeMuseTransport:
 
     async def decide_approval(self, session_id: str, approval_id: str, choice_id: str) -> None:
         del session_id, approval_id, choice_id
+
+    async def steer_turn(
+        self,
+        session_id: str,
+        turn_id: str,
+        *,
+        parts: Sequence[MuseInputPart],
+    ) -> bool:
+        self.steers.append((session_id, turn_id, list(parts)))
+        return True
 
     async def interrupt_turn(self, session_id: str, turn_id: str | None) -> bool:
         del session_id, turn_id
@@ -229,6 +243,104 @@ async def test_muse_executor_rejects_unsupported_attachment() -> None:
     assert len(events) == 1
     assert isinstance(events[0], ExecutorError)
     assert events[0].preserve_session is True
+
+
+async def test_muse_executor_passes_omnigent_mcp_server_on_start() -> None:
+    transport = _FakeMuseTransport()
+    executor = MuseExecutor(lambda: transport)
+
+    async def tool_executor(name: str, arguments: dict[str, Any]) -> Any:
+        del name, arguments
+        return {"result": "ok"}
+
+    executor._tool_executor = tool_executor
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hello"}],
+            tools=[
+                {
+                    "name": "sys_session_get_info",
+                    "description": "Inspect the current session.",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            ],
+            system_prompt="",
+        )
+    ]
+    assert isinstance(events[-1], TurnComplete)
+    assert len(transport.starts) == 1
+    mcp_servers = transport.starts[0]["mcp_servers"]
+    assert mcp_servers is not None
+    assert list(mcp_servers) == ["omnigent"]
+    server = mcp_servers["omnigent"]
+    assert server["transport"] == "stdio"
+    assert server["mode"] == "optional"
+    assert server["command"]
+    assert server["args"]
+
+
+async def test_muse_executor_steers_active_turn() -> None:
+    transport = _FakeMuseTransport()
+    executor = MuseExecutor(lambda: transport)
+    executor._transport = transport
+    executor._session_id = "sess-1"
+    executor._active_turn_id = "turn-1"
+
+    assert await executor.enqueue_session_message("key", "correct that") is True
+    assert transport.steers == [("sess-1", "turn-1", [MuseTextInput("correct that")])]
+
+
+async def test_omnigent_muse_mcp_bridge_serves_tools_and_calls() -> None:
+    bridge = OmnigentMuseMcp()
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def tool_executor(name: str, arguments: dict[str, Any]) -> Any:
+        calls.append((name, arguments))
+        return {"answer": 7}
+
+    try:
+        servers = bridge.session_start_servers(
+            tools=[
+                {
+                    "name": "sys_session_get_info",
+                    "description": "Inspect the current session.",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            ],
+            tool_executor=tool_executor,
+            loop=asyncio.get_running_loop(),
+        )
+        assert list(servers) == ["omnigent"]
+        assert servers["omnigent"]["transport"] == "stdio"
+        assert servers["omnigent"]["mode"] == "optional"
+
+        assert bridge._bridge_dir is not None
+        bridge_dir = bridge._bridge_dir
+        listed = claude_bridge._handle_mcp_request("tools/list", {}, bridge_dir)
+        assert listed["tools"] == [
+            {
+                "name": "sys_session_get_info",
+                "description": "Inspect the current session.",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+        ]
+        called = await asyncio.to_thread(
+            claude_bridge._handle_mcp_request,
+            "tools/call",
+            {"name": "sys_session_get_info", "arguments": {"x": 1}},
+            bridge_dir,
+        )
+        assert called.get("isError") is not True
+        assert calls == [("sys_session_get_info", {"x": 1})]
+        missing = claude_bridge._handle_mcp_request(
+            "tools/call",
+            {"name": "missing", "arguments": {}},
+            bridge_dir,
+        )
+        assert missing["isError"] is True
+    finally:
+        bridge.close()
 
 
 def test_muse_native_bridge_and_spec_materialization(

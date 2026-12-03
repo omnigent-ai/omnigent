@@ -7,6 +7,7 @@ can be tested without a Muse binary or a particular client implementation.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import json
@@ -16,9 +17,10 @@ import re
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from omnigent.inner.executor import (
+    EnqueuedContent,
     Executor,
     ExecutorConfig,
     ExecutorError,
@@ -36,7 +38,11 @@ from omnigent.inner.executor import (
 )
 from omnigent.process_logging import redact_log_text
 
+from .omnigent_mcp import OmnigentMuseMcp
 from .runtime_config import REASONING_EFFORTS
+
+if TYPE_CHECKING:
+    from omnigent.harnesses.claude_native.bridge import ToolExecutor
 
 logger = logging.getLogger(__name__)
 
@@ -270,6 +276,7 @@ class MuseTransport(Protocol):
         workspace_root: str | None,
         model: str | None,
         approval_mode: str,
+        mcp_servers: dict[str, JsonObject] | None = None,
     ) -> str: ...
 
     async def set_model(self, session_id: str, model: str) -> None: ...
@@ -283,6 +290,14 @@ class MuseTransport(Protocol):
     ) -> AsyncIterator[MuseEvent]: ...
 
     async def decide_approval(self, session_id: str, approval_id: str, choice_id: str) -> None: ...
+
+    async def steer_turn(
+        self,
+        session_id: str,
+        turn_id: str,
+        *,
+        parts: Sequence[MuseInputPart],
+    ) -> bool: ...
 
     async def interrupt_turn(self, session_id: str, turn_id: str | None) -> bool: ...
 
@@ -329,6 +344,8 @@ class MuseExecutor(Executor):
         self._elicitation_handler: _ElicitationHandler | None = None
         self._elicitation_choice_handler: _ChoiceHandler | None = None
         self._tool_calls: dict[str, tuple[str, JsonObject]] = {}
+        self._tool_executor: ToolExecutor | None = None
+        self._omnigent_mcp = OmnigentMuseMcp()
 
     def supports_streaming(self) -> bool:
         return True
@@ -339,7 +356,12 @@ class MuseExecutor(Executor):
     def handles_tools_internally(self) -> bool:
         return True
 
-    async def _ensure_session(self, model: str | None) -> str:
+    async def _ensure_session(
+        self,
+        model: str | None,
+        *,
+        mcp_servers: dict[str, JsonObject] | None = None,
+    ) -> str:
         if self._session_id is not None:
             return self._session_id
         if self._closed:
@@ -350,6 +372,7 @@ class MuseExecutor(Executor):
                 workspace_root=self._cwd,
                 model=model,
                 approval_mode=self._approval_mode,
+                mcp_servers=mcp_servers,
             )
         except BaseException:
             # The factory already spawned a host; close it so a failed startup
@@ -709,7 +732,13 @@ class MuseExecutor(Executor):
         system_prompt: str,
         config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
-        del tools
+        tool_executor = self._tool_executor
+        mcp_servers = self._omnigent_mcp.session_start_servers(
+            tools=list(tools),
+            tool_executor=tool_executor,
+            loop=asyncio.get_running_loop(),
+        )
+        self._omnigent_mcp.update_tools(list(tools), tool_executor)
         requested_model = config.model if config is not None and config.model else None
         effort = self._reasoning_effort
         if config is not None:
@@ -774,7 +803,7 @@ class MuseExecutor(Executor):
             self._model = requested_model
         effective_model = requested_model or self._model
         try:
-            session_id = await self._ensure_session(effective_model)
+            session_id = await self._ensure_session(effective_model, mcp_servers=mcp_servers)
         except Exception as exc:  # noqa: BLE001 - startup failures become terminal events
             yield ExecutorError(f"Muse startup failed: {_redact(describe_exception(exc))}")
             return
@@ -856,6 +885,33 @@ class MuseExecutor(Executor):
             self._active_turn_id = None
             self._tool_calls.clear()
 
+    def supports_live_message_queue(self) -> bool:
+        return True
+
+    async def enqueue_session_message(self, session_key: str, content: EnqueuedContent) -> bool:
+        """Steer the currently running Muse turn with a live user message."""
+        del session_key
+        if self._transport is None or self._session_id is None or self._active_turn_id is None:
+            return False
+        try:
+            parts = self._translate_content_blocks(content, attachment_budget=[0])
+        except _ContentValidationError:
+            return False
+        try:
+            return await self._transport.steer_turn(
+                self._session_id,
+                self._active_turn_id,
+                parts=parts,
+            )
+        except MuseTransportError as exc:
+            if exc.transport_dead:
+                await self._discard_transport()
+            logger.debug("Muse steering failed: %s", _redact(str(exc)))
+            return False
+        except Exception as exc:  # noqa: BLE001 - steering is best effort
+            logger.debug("Muse steering failed: %s", _redact(str(exc)))
+            return False
+
     async def interrupt_session(self, session_key: str) -> bool:
         del session_key
         if self._transport is None or self._session_id is None or self._active_turn_id is None:
@@ -878,6 +934,7 @@ class MuseExecutor(Executor):
         if self._closed:
             return
         self._closed = True
+        self._omnigent_mcp.close()
         transport, self._transport = self._transport, None
         self._session_id = None
         if transport is not None:

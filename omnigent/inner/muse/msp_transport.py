@@ -213,6 +213,7 @@ class MspTransport:
         workspace_root: str | None,
         model: str | None,
         approval_mode: str,
+        mcp_servers: dict[str, JsonObject] | None = None,
     ) -> str:
         try:
             client = await self._get_client()
@@ -220,6 +221,7 @@ class MspTransport:
                 workspace_root=workspace_root,
                 model_id=model,
                 approval_mode=approval_mode,
+                mcp_servers=mcp_servers,
             )
             session_id = _first_str(session.get("sessionId"), session.get("id"))
             if session_id is None:
@@ -374,6 +376,24 @@ class MspTransport:
         except (MspConnectionClosed, MspError, MspProtocolError) as exc:
             raise await self._handle_error(exc) from exc
         self._approval_requirements.pop(key, None)
+
+    async def steer_turn(
+        self,
+        session_id: str,
+        turn_id: str,
+        *,
+        parts: Sequence[MuseInputPart],
+    ) -> bool:
+        try:
+            client = await self._get_client()
+            result = await client.steer_turn(
+                session_id,
+                turn_id,
+                self._wire_parts(text=None, parts=parts),
+            )
+        except (MspConnectionClosed, MspError, MspProtocolError) as exc:
+            raise await self._handle_error(exc) from exc
+        return result.get("status") == "accepted"
 
     async def interrupt_turn(self, session_id: str, turn_id: str | None) -> bool:
         try:
