@@ -511,7 +511,13 @@ the header menu), and each place is a separate entry point.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked
-  sessions from ticket detail. On desktop personal project boards, dismiss the
+  sessions from ticket detail. Choose **Expand** for more room, then **Restore**
+  to return to the side panel; unsaved title, description and comment drafts
+  survive both actions. Expanded panels at least 900 px wide show properties in
+  a separately scrolling column; narrower panels and phones use one column.
+  The **Board** breadcrumb returns to the board. Editors can **Reopen** a ticket
+  in the last stage to move it to the first stage.
+  On desktop personal project boards, dismiss the
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the
   existing full-screen composer.
