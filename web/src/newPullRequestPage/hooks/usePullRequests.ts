@@ -795,7 +795,8 @@ export function computeLinkedPullRequestPollInterval(
 const invalidateSessionOverviews = (client: QueryClient, session: string) =>
   void invalidateSessionPullRequestReads(client, session, ["pr-page-github-info"]);
 
-function usePullRequestQueryContext(rawConversationId: string | undefined) {
+/** The session, scope and retries a PR view reads with; reading ahead builds the same reads. */
+export function usePullRequestQueryContext(rawConversationId: string | undefined) {
   // A `temp:*` id (navigate-first new-chat window) has no server session.
   const conversationId = isTempConvId(rawConversationId) ? undefined : rawConversationId;
   // Every reader of a session's PR info drops the last user's answers once the user changes.
