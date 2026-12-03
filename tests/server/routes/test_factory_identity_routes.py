@@ -894,6 +894,7 @@ async def test_legacy_agent_echo_preserves_hidden_owner_settings(
         stored = store.get_identity(project_id, role_id)
         assert stored is not None and stored.agent_id == agent_id
         assert stored.session_overrides["permission_mode"] == "plan"
+        assert stored.session_overrides.get("model") == overrides.get("model")
         assert "agent_id" not in stored.session_overrides
         with store._engine.connect() as connection:
             saved_agent, saved_overrides = connection.execute(
