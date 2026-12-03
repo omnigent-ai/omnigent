@@ -159,16 +159,17 @@ def test_peek_drop_on_folder_files_session(page: Page, seeded_session: tuple[str
     base_url, session_id = seeded_session
     titles, sids = _seed_rows(base_url, count=4)
     folder = f"Drop folder {uuid.uuid4().hex[:6]}"
-    project = httpx.post(f"{base_url}/v1/projects", json={"name": folder}, timeout=10.0)
-    project.raise_for_status()
-    project_id = project.json()["id"]
-    member_id = _seed_titled_session(base_url, f"{folder} member")
-    sids.append(member_id)
-    httpx.patch(
-        f"{base_url}/v1/sessions/{member_id}", json={"project_id": project_id}, timeout=10.0
-    ).raise_for_status()
+    project_id: str | None = None
     dragged_id = sids[1]
     try:
+        project = httpx.post(f"{base_url}/v1/projects", json={"name": folder}, timeout=10.0)
+        project.raise_for_status()
+        project_id = project.json()["id"]
+        member_id = _seed_titled_session(base_url, f"{folder} member")
+        sids.append(member_id)
+        httpx.patch(
+            f"{base_url}/v1/sessions/{member_id}", json={"project_id": project_id}, timeout=10.0
+        ).raise_for_status()
         page.set_viewport_size({"width": 1280, "height": 720})
         page.goto(f"{base_url}/c/{session_id}")
         expect(page.get_by_role("link", name=titles[-1], exact=True)).to_be_visible(timeout=15000)
@@ -202,8 +203,9 @@ def test_peek_drop_on_folder_files_session(page: Page, seeded_session: tuple[str
         expect(page).to_have_url(f"{base_url}/c/{session_id}")
     finally:
         _cleanup(base_url, sids)
-        with contextlib.suppress(httpx.HTTPError):
-            httpx.delete(f"{base_url}/v1/projects/{project_id}", timeout=10.0)
+        if project_id is not None:
+            with contextlib.suppress(httpx.HTTPError):
+                httpx.delete(f"{base_url}/v1/projects/{project_id}", timeout=10.0)
 
 
 def test_peek_drop_on_row_reorders_session(page: Page, seeded_session: tuple[str, str]) -> None:
@@ -240,5 +242,43 @@ def test_peek_drop_on_row_reorders_session(page: Page, seeded_session: tuple[str
         expected = [before[0], before[-1], before[1], before[2]]
         poll_until(lambda: seeded_order() == expected, timeout_s=5.0, interval_s=0.25)
         expect(page).to_have_url(f"{base_url}/c/{session_id}")
+    finally:
+        _cleanup(base_url, sids)
+
+
+def test_peek_drag_out_over_chat_splits_it(page: Page, seeded_session: tuple[str, str]) -> None:
+    """A session dragged from the PEEKING sidebar out over the chat still opens as a split."""
+    base_url, session_id = seeded_session
+    titles, sids = _seed_rows(base_url, count=3)
+    try:
+        page.set_viewport_size({"width": 1280, "height": 720})
+        page.goto(f"{base_url}/c/{session_id}")
+        expect(page.get_by_role("link", name=titles[-1], exact=True)).to_be_visible(timeout=15000)
+        _peek_sidebar(page)
+
+        row_box = sidebar_row(page, sids[1]).bounding_box()
+        assert row_box is not None
+        grab_x, grab_y = row_box["x"] + 60, row_box["y"] + row_box["height"] / 2
+        page.mouse.move(grab_x, grab_y)
+        page.mouse.down()
+        page.mouse.move(grab_x + 4, grab_y + 4)
+        page.mouse.move(grab_x + 12, grab_y + 12)
+        zone = page.locator(f'[data-grid-session="{session_id}"] [data-grid-drop-edge="right"]')
+        zone_box = zone.bounding_box()
+        assert zone_box is not None
+        page.mouse.move(
+            zone_box["x"] + zone_box["width"] / 2, zone_box["y"] + zone_box["height"] / 2, steps=20
+        )
+        # Hold past the peek card's close grace period before releasing.
+        page.wait_for_timeout(600)
+        expect(page.get_by_test_id("grid-drop-ghost")).to_be_visible()
+        page.mouse.up()
+
+        expect(page).to_have_url(re.compile(r"/grid/"))
+        expect(page.locator("[data-grid-session]")).to_have_count(2)
+        split_box = page.locator(f'[data-grid-session="{sids[1]}"]').bounding_box()
+        chat_box = page.locator(f'[data-grid-session="{session_id}"]').bounding_box()
+        assert split_box is not None and chat_box is not None
+        assert split_box["x"] > chat_box["x"], (split_box, chat_box)
     finally:
         _cleanup(base_url, sids)
