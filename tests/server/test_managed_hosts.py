@@ -7559,3 +7559,33 @@ async def test_recovery_bookkeeping_errors_preserve_launch_outcome(db_uri, monke
     else:
         assert await request == expected
     assert updates[0] is False and updates[-1] is True
+
+
+async def test_wait_for_host_online_wakes_on_local_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sandbox host registering on this replica ends the wait before the next DB poll."""
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import _wait_for_host_online
+    from omnigent.server.routes._sessions.common import set_server_host_registry
+
+    monkeypatch.setattr("omnigent.server.managed_hosts._ONLINE_POLL_INTERVAL_S", 30.0)
+    online = threading.Event()
+    host_store = SimpleNamespace(is_online=lambda _host_id: online.is_set())
+    registry = HostRegistry()
+    set_server_host_registry(registry)
+    try:
+        wait = asyncio.create_task(_wait_for_host_online(host_store, "host_sandbox"))  # type: ignore[arg-type]
+        while not registry._registration_waiters:
+            await asyncio.sleep(0)
+        online.set()
+        registry.register(
+            "host_sandbox",
+            SimpleNamespace(),  # type: ignore[arg-type]
+            HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="sandbox"),
+            owner=_OWNER,
+        )
+        await asyncio.wait_for(wait, timeout=1.0)
+    finally:
+        set_server_host_registry(None)
