@@ -330,8 +330,14 @@ function createFloatingComposerController(deps) {
     panel.on("blur", () => {
       if (!fades.has(panel)) panel.setOpacity(FLOATING_COMPOSER_UNFOCUSED_OPACITY);
     });
-    panel.on("focus", () => {
+    const restoreOpacity = () => {
       if (!fades.has(panel)) panel.setOpacity(1);
+    };
+    panel.on("focus", restoreOpacity);
+    // A click in the content of this non-activating panel doesn't make its window key, so no
+    // focus event comes; the press is the user taking the panel back.
+    panel.webContents.on("input-event", (_event, input) => {
+      if (input.type === "mouseDown") restoreOpacity();
     });
     // A new document, or a renderer that went away, can't still have the picker open or be ready.
     const endDocument = () => {

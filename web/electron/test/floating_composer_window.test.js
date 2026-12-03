@@ -188,6 +188,19 @@ test("the panel fades while another app has the focus and is solid again on rega
   assert.deepEqual(panel.calls, ["setOpacity:1"]);
 });
 
+test("a click inside the unfocused panel restores full opacity, as regaining focus does", () => {
+  const { controller, created } = setup();
+  controller.show("https://a.example");
+  const [panel] = created;
+  panel.emit("blur");
+  panel.calls.length = 0;
+  // No focus event comes for a click in the content, so the press itself must restore it.
+  panel.webContents.emit("input-event", {}, { type: "mouseMove" });
+  assert.deepEqual(panel.calls, [], "a pointer move alone doesn't restore it");
+  panel.webContents.emit("input-event", {}, { type: "mouseDown" });
+  assert.deepEqual(panel.calls, ["setOpacity:1"]);
+});
+
 test("a focus change mid-fade waits for the fade, which settles at the panel's real focus", () => {
   const clock = manualClock();
   const present = (panel, show) =>
