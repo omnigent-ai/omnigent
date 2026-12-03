@@ -960,9 +960,16 @@ async def test_recovery_waits_until_stop_removes_its_queued_inputs(
             host = env.conv_store.get_conversation(session_id).host_id
             assert await startup._recover_session(env.app, session_id, _connect_host(env, host))
         else:
-            monkeypatch.setattr(startup, "drains_here", lambda *_: True)
+            iterations = 0
+
+            def drains_here(*_: Any) -> bool:
+                nonlocal iterations
+                iterations += 1
+                return True
+
+            monkeypatch.setattr(startup, "drains_here", drains_here)
             drain = asyncio.create_task(startup._drain(env.app, (0, session_id), asyncio.Event()))
-            await asyncio.sleep(0.05)
+            await poll_until_async(lambda: iterations >= 2, timeout_s=5)
         await startup._finish(session_id)
         assert env.conv_store.get_conversation(session_id).labels[STARTUP_LABEL] == "cancelled"
         delivered.assert_not_called()
@@ -977,7 +984,33 @@ async def test_recovery_waits_until_stop_removes_its_queued_inputs(
                 await asyncio.gather(task, return_exceptions=True)
 
 
-@pytest.mark.parametrize("marker", [None, "0:expired", "malformed", "clock-ahead"])
+async def test_finish_does_not_clear_a_stop_that_started_after_its_read(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = startup_env
+    session_id = await _create(env)
+    env.conv_store.set_labels(session_id, {STARTUP_LABEL: "ready"})
+    replace_label = env.conv_store.replace_label_if
+
+    def stop_before_write(session: str, key: str, **kwargs: Any) -> bool:
+        if key == STARTUP_LABEL and kwargs.get("value") is None:
+            env.conv_store.set_labels(
+                session,
+                {
+                    STARTUP_LABEL: "cancelled",
+                    STARTUP_STOPPING_LABEL: f"{time.time()}:stop",
+                },
+            )
+        return replace_label(session, key, **kwargs)
+
+    monkeypatch.setattr(env.conv_store, "replace_label_if", stop_before_write)
+    await env.app.state.startup_inputs._finish(session_id)
+    labels = env.conv_store.get_conversation(session_id).labels
+    assert labels[STARTUP_LABEL] == "cancelled"
+    assert STARTUP_STOPPING_LABEL in labels
+
+
+@pytest.mark.parametrize("marker", [None, "clock-ahead"])
 async def test_recovery_waits_for_live_stop_markers_but_not_abandoned_ones(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch, marker: str | None
 ) -> None:

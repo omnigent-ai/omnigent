@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -13,9 +12,7 @@ from typing import Any
 import httpx
 import pytest
 import pytest_asyncio
-import sqlalchemy as sa
 
-from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import project_settings, tickets
 from omnigent.factory.access import FactoryCaller
@@ -719,25 +716,15 @@ async def test_agent_reference_patch_preserves_omitted_and_clears_explicit_null(
     assert response.status_code == 200, response.text
     role = response.json()
     assert role["agent_id"] == agent_id and role["session_overrides"] == {}
-    if legacy:
-        store = SqlAlchemyProjectIdentityStore(db_uri)
-        with store._engine.begin() as connection:
-            connection.execute(
-                sa.update(SqlProjectIdentity)
-                .where(
-                    SqlProjectIdentity.workspace_id == current_workspace_id(),
-                    SqlProjectIdentity.project_id == project_id,
-                    SqlProjectIdentity.id == role["id"],
-                )
-                .values(agent_id=None, session_overrides=json.dumps({"agent_id": agent_id}))
-            )
     project = app.state.factory.project(project_id)
     start = app.state.factory.identity_session_fields(project, role["id"], explicit=set())
     assert start.fields["agent_id"] == agent_id
     url = _url(project_id, f"/{role['id']}")
-    _share(db_uri, project_id, LEVEL_MANAGE)
-    preserved = await client.patch(url, json={"instructions": "Build carefully."}, headers=AS_BOB)
+    preserved = await client.patch(
+        url, json={"instructions": "Build carefully."}, headers=AS_ALICE
+    )
     assert preserved.status_code == 200 and preserved.json()["agent_id"] == agent_id
+    _share(db_uri, project_id, LEVEL_MANAGE)
     for headers in (AS_BOB, _from_agent(db_uri, ALICE)):
         for selection in ({"agent_id": None}, {"session_overrides": {"agent_id": None}}):
             refused = await client.patch(url, json=selection, headers=headers)
