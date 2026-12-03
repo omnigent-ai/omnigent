@@ -74,6 +74,7 @@ class FakeGh:
         self.listed: Any = []
         self.filtered = True
         self.list_exit_code = 0
+        self.token_exit_code = 0
         self.raw_output: str | None = None
         real_run = github._run
 
@@ -86,6 +87,8 @@ class FakeGh:
             self.calls.append(argv[1:])
             self.envs.append(env)
             if argv[1:3] == ["auth", "token"]:
+                if self.token_exit_code:
+                    return self.token_exit_code, "", "no oauth token found for octocat"
                 return 0, TOKEN + "\n", ""
             assert argv[1] == "api", argv
             if self.list_exit_code:
@@ -458,15 +461,48 @@ def test_the_list_runs_as_the_account_saved_for_the_repository(
     assert fake.envs[1] is not None and fake.envs[1]["GH_TOKEN"] == TOKEN
 
 
-def test_with_no_saved_account_the_list_runs_as_ghs_active_one(
-    tmp_path: Path, fake: FakeGh
+_AMBIENT_TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+
+
+@pytest.mark.parametrize(
+    ("case", "gh_commands"),
+    [
+        pytest.param("no-saved-account", ["api"], id="no-saved-account"),
+        pytest.param("sandbox", ["api"], id="sandbox"),
+        pytest.param("unreadable-token", ["auth", "api"], id="unreadable-token"),
+    ],
+)
+def test_without_a_readable_saved_account_the_list_runs_as_ghs_active_one(
+    tmp_path: Path,
+    fake: FakeGh,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    gh_commands: list[str],
 ) -> None:
+    """A sandbox has one broker identity, and a saved account gh can't sign in as is skipped."""
+    if case != "no-saved-account":
+        monkeypatch.setattr(github._config, "github_account_preference", lambda _key: "octocat")
+    if case == "sandbox":
+        monkeypatch.setattr(github, "_in_sandbox", lambda: True)
+        # A stray token in the sandbox's own environment must not reach gh either.
+        for name in _AMBIENT_TOKENS:
+            monkeypatch.setenv(name, "ambient-token")
+    if case == "unreadable-token":
+        fake.token_exit_code = 1
     root = _checkout(tmp_path, origin=f"https://github.com/{REPOSITORY}")
+    fake.listed = [_entry(7)]
 
-    github_search.branch_pull_requests(root, branch="feature/login")
+    rows = github_search.branch_pull_requests(root, branch="feature/login")["data"]
 
-    assert [call[0] for call in fake.calls] == ["api"]
-    assert fake.envs == [None]
+    assert [row["number"] for row in rows] == [7]
+    assert [call[0] for call in fake.calls] == gh_commands
+    if case == "sandbox":
+        # A sandbox hands gh its own environment, with every ambient token taken out.
+        list_env = fake.envs[-1]
+        assert list_env is not None
+        assert [name for name in _AMBIENT_TOKENS if name in list_env] == []
+    else:
+        assert fake.envs == [None] * len(gh_commands)
 
 
 @pytest.mark.parametrize("failure", ["exit", "not-json"])
