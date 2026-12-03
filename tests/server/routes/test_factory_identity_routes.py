@@ -839,6 +839,12 @@ async def test_legacy_agent_echo_preserves_hidden_owner_settings(
     assert owner["owner_set"] == ["agent_id", "permission_mode"]
     viewed = (await client.get(url, headers=headers)).json()
     assert "agent_id" not in viewed["session_overrides"]
+    assert viewed["owner_set"] == ["agent_id", "permission_mode"]
+    if actor == "manager":
+        assert "agent_id" not in viewed and viewed["session_overrides"] == {}
+    else:
+        assert viewed["agent_id"] == agent_id
+        assert viewed["session_overrides"] == {"permission_mode": "plan"}
     for overrides in (
         viewed["session_overrides"],
         {"agent_id": str(uuid.UUID(agent_id)), "model": "m1"},
@@ -849,6 +855,16 @@ async def test_legacy_agent_echo_preserves_hidden_owner_settings(
         assert stored is not None and stored.agent_id == agent_id
         assert stored.session_overrides["permission_mode"] == "plan"
         assert "agent_id" not in stored.session_overrides
+        with store._engine.connect() as connection:
+            saved_agent, saved_overrides = connection.execute(
+                sa.select(SqlProjectIdentity.agent_id, SqlProjectIdentity.session_overrides).where(
+                    SqlProjectIdentity.workspace_id == current_workspace_id(),
+                    SqlProjectIdentity.project_id == project_id,
+                    SqlProjectIdentity.id == role_id,
+                )
+            ).one()
+        assert saved_agent == agent_id
+        assert "agent_id" not in json.loads(saved_overrides)
     for value, status in ((None, 403), (uuid.uuid4().hex, 403), ("invalid", 400)):
         refused = await client.patch(
             url, json={"session_overrides": {"agent_id": value}}, headers=headers
