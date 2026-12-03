@@ -1,7 +1,8 @@
 // Folds an orchestrator's automatic turns (ticket updates, messages from other
 // sessions, system markers such as timers) into one "background updates" row per
 // run, so the person's own conversation stays readable. Display-only: the agent
-// still sees every turn, and a turn that asks the person something stays visible.
+// still sees every turn. A turn that asks the person something stays visible, and so
+// does everything the agent writes soon after the person's message.
 
 import { isTextBlock } from "./blocks";
 import type { Bubble, RenderItem } from "./renderItems";
@@ -19,6 +20,13 @@ const TICKET_ID_RE = /^(?:Ticket ([0-9a-f]{32}) · |- ([0-9a-f]{32}) ")/gm;
 const TICKET_LABELS_RE = /^Ticket [0-9a-f]{32} · (?:created|updated)\n(\{.*\})$/gm;
 
 export type AutomaticInputKind = "ticket_update" | "session_message" | "system";
+
+/**
+ * How long after a person's message everything the agent writes stays in view. An
+ * answer often comes minutes later, after a progress note and a helper's report, in a
+ * turn an automatic input started.
+ */
+export const ANSWER_WINDOW_S = 10 * 60;
 
 type UserBubble = Extract<Bubble, { kind: "user" }>;
 export type BackgroundUpdatesBubble = Extract<Bubble, { kind: "background_updates" }>;
@@ -105,6 +113,22 @@ function hasText(bubble: Bubble): boolean {
   );
 }
 
+/**
+ * Whether the agent wrote text in *turn* within the answer window after the person's
+ * message at *personAtS*. Unknown times fall back to the other rules.
+ */
+function writesSoonAfter(turn: Bubble[], personAtS: number | undefined): boolean {
+  if (personAtS === undefined) return false;
+  const input = turn[0]!;
+  const startedAtS = input.kind === "user" ? input.createdAtS : undefined;
+  return turn.some((bubble) => {
+    if (bubble.kind !== "assistant" || !hasText(bubble)) return false;
+    // A bubble's stamp is its latest activity, so the turn's start is the earlier bound.
+    const times = [startedAtS, bubble.createdAtS].filter((time) => time !== undefined);
+    return times.length > 0 && Math.min(...times) - personAtS <= ANSWER_WINDOW_S;
+  });
+}
+
 function turnAsksHuman(turn: Bubble[]): boolean {
   return (
     reportsNeedsHuman(turn[0]!) ||
@@ -143,7 +167,9 @@ export function receivesTicketUpdates(bubbles: Bubble[]): boolean {
  * Replace each run of consecutive automatic turns with one background-updates row.
  *
  * Only a session that receives ticket updates (a project's orchestrator) folds,
- * so a worker's instructions from its coordinator stay in view.
+ * so a worker's instructions from its coordinator stay in view. A turn with text stays
+ * out of the row when it's the first reply to a person's message, or when it was written
+ * within :data:`ANSWER_WINDOW_S` of that message.
  *
  * :param bubbles: Visible transcript rows, oldest first.
  * :returns: *bubbles* itself when nothing folds, else a new array.
@@ -163,14 +189,18 @@ export function foldBackgroundTurns(bubbles: Bubble[]): Bubble[] {
   // A person's message not yet answered in text: inputs queued during that turn can
   // land before the reply, so the next automatic turn with text may hold the answer.
   let awaitingReply = false;
+  // When the latest person's message was sent, which opens its answer window.
+  let personAtS: number | undefined;
   let index = 0;
   while (index < bubbles.length) {
     const bubble = bubbles[index]!;
     if (automaticInputKind(bubble) === null) {
       flushRun();
       out.push(bubble);
-      if (bubble.kind === "user") awaitingReply = true;
-      else if (hasText(bubble)) awaitingReply = false;
+      if (bubble.kind === "user") {
+        awaitingReply = true;
+        personAtS = bubble.createdAtS;
+      } else if (hasText(bubble)) awaitingReply = false;
       index += 1;
       continue;
     }
@@ -179,7 +209,7 @@ export function foldBackgroundTurns(bubbles: Bubble[]): Bubble[] {
     const turn = bubbles.slice(index, end);
     const answersPerson = awaitingReply && turn.some(hasText);
     if (answersPerson) awaitingReply = false;
-    if (answersPerson || turnAsksHuman(turn)) {
+    if (answersPerson || writesSoonAfter(turn, personAtS) || turnAsksHuman(turn)) {
       flushRun();
       out.push(...turn);
     } else {

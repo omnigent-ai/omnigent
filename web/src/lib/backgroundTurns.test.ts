@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { automaticInputKind, foldBackgroundTurns } from "./backgroundTurns";
+import { ANSWER_WINDOW_S, automaticInputKind, foldBackgroundTurns } from "./backgroundTurns";
 import type { Bubble, RenderItem } from "./renderItems";
 
 const TICKET = "0123456789abcdef0123456789abcdef";
@@ -178,6 +178,50 @@ describe("foldBackgroundTurns", () => {
     const rows = foldBackgroundTurns([digest, assistant("a1"), batch, assistant("a2")]);
     expect(rows.map((row) => row.kind)).toEqual(["background_updates", "user", "assistant"]);
     expect(rows[0]).toMatchObject({ updateCount: 1, ticketCount: 2 });
+  });
+
+  it("keeps an answer that comes after a progress note, inside the answer window", () => {
+    // The person asks; the agent posts a progress note, then answers minutes later in
+    // a turn another session's message started, after a ticket update it narrates.
+    const at = (bubble: Bubble, createdAtS: number) => ({ ...bubble, createdAtS }) as Bubble;
+    const rows = foldBackgroundTurns([
+      at(ticketUpdate("t0"), 900),
+      at(assistant("a0"), 900),
+      at(user("h1", "Can other people see my messages?"), 1000),
+      at(assistant("note"), 1010),
+      at(ticketUpdate("t1"), 1060),
+      at(assistant("a1"), 1065),
+      at(ticketUpdate("t2"), 1070),
+      at(assistant("tools", [toolCall("Bash", {})], false), 1075),
+      at(user("m1", "[Message from session abc123]\nDone."), 1180),
+      at(assistant("answer"), 1185),
+      at(ticketUpdate("t3"), 1000 + ANSWER_WINDOW_S + 1),
+      at(assistant("later"), 1000 + ANSWER_WINDOW_S + 5),
+    ]);
+    expect(rows.map((row) => row.kind)).toEqual([
+      "background_updates",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      // A turn with no text still folds inside the window.
+      "background_updates",
+      "user",
+      "assistant",
+      // Past the window, the agent's notes on updates fold again.
+      "background_updates",
+    ]);
+    expect(rows[8]).toMatchObject({ itemId: "t3" });
+  });
+
+  it("falls back to the first-reply rule when times aren't known", () => {
+    const rows = foldBackgroundTurns([
+      user("h1", "What's the status?"),
+      assistant("note"),
+      ticketUpdate("t1"),
+      assistant("a1"),
+    ]);
+    expect(rows.map((row) => row.kind)).toEqual(["user", "assistant", "background_updates"]);
   });
 
   it("leaves a session that never receives ticket updates unchanged", () => {
