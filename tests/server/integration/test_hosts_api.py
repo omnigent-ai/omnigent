@@ -16,17 +16,20 @@ from httpx import ASGITransport, AsyncClient
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import (
+    CAP_CHROME_PROFILE_SETUP,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_LONG_SESSION_MESSAGES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeProfileSetupSettingsFrame,
     HostHelloFrame,
     HostLaunchRunnerResultFrame,
     HostProbeAccountsFrame,
     decode_host_frame,
     encode_host_frame,
 )
+from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._host_launch import HostLaunchTarget, resolve_host_launch
@@ -98,6 +101,7 @@ def _build_host_api_app(
     db_uri: str,
     *,
     harness_install: bool | Callable[[], bool] | None = None,
+    chrome_profile_setup: ChromeBrowserProfileSetup | None = None,
 ) -> tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore]:
     """Build one replica's app over *db_uri*.
 
@@ -107,6 +111,7 @@ def _build_host_api_app(
 
     :param db_uri: SQLite URI from the shared fixture.
     :param harness_install: Optional harness-repair feature override.
+    :param chrome_profile_setup: Chrome browser profile setup sent to capable hosts.
     :returns: Tuple of (app, registry, host_store, conv_store).
     """
     registry = HostRegistry()
@@ -119,6 +124,7 @@ def _build_host_api_app(
             registry,
             host_store,
             harness_install=False if harness_install is None else harness_install,
+            chrome_profile_setup=chrome_profile_setup,
         ),
         prefix="/v1",
     )
@@ -457,6 +463,33 @@ async def test_connect_requests_accounts_only_when_enabled_and_supported(
         output = await comm.receive_output(timeout=1)
         assert output["type"] == "websocket.send"
         assert isinstance(decode_host_frame(output["text"]), HostProbeAccountsFrame)
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "expects_settings"),
+    [([CAP_CHROME_PROFILE_SETUP], True), ([], False)],
+    ids=["current-host", "older-host"],
+)
+async def test_connect_sends_chrome_profile_setup_only_to_capable_hosts(
+    db_uri: str, capabilities: list[str], expects_settings: bool
+) -> None:
+    """An older host gets no settings frame, so it keeps its previous behaviour."""
+    setting = ChromeBrowserProfileSetup(
+        setup_start_url="https://sso.example.com/start",
+        needs_setup_patterns=[r"https://sso\.example\.com/signin.*"],
+    )
+    app, registry, _host_store, _conversations = _build_host_api_app(
+        db_uri, chrome_profile_setup=setting
+    )
+    comm = await _connect_host(app, registry, capabilities=capabilities)
+
+    if expects_settings:
+        output = await comm.receive_output(timeout=1)
+        frame = decode_host_frame(output["text"])
+        assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
+        assert ChromeBrowserProfileSetup.model_validate(frame.profile_setup) == setting
+    else:
+        assert await comm.receive_nothing(timeout=0.2)
 
 
 async def test_hosts_api_surfaces_gateway_inference(

@@ -3238,3 +3238,23 @@ def test_recovery_request_round_trip_and_legacy_hello_default() -> None:
     assert hello.recover_interrupted_sessions is False
     hello.recover_interrupted_sessions = True
     assert decode_host_frame(encode_host_frame(hello)).recover_interrupted_sessions is True
+
+
+def test_chrome_profile_setup_settings_frame_round_trips() -> None:
+    from omnigent.host.frames import (
+        CAP_CHROME_PROFILE_SETUP,
+        HOST_CAPABILITIES,
+        HostChromeProfileSetupSettingsFrame,
+    )
+
+    frame = HostChromeProfileSetupSettingsFrame(
+        profile_setup={
+            "setup_start_url": "https://sso.example.com/start",
+            "needs_setup_patterns": [r"https://sso\.example\.com/signin.*"],
+        }
+    )
+
+    assert CAP_CHROME_PROFILE_SETUP in HOST_CAPABILITIES
+    assert decode_host_frame(encode_host_frame(frame)) == frame
+    with pytest.raises(ValueError, match="profile_setup"):
+        decode_host_frame(json.dumps({"kind": "host.chrome_profile_setup_settings"}))
