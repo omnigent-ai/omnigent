@@ -900,10 +900,12 @@ def test_reclaiming_capacity_looks_at_a_bounded_number_of_records(tmp_path: Path
     )
     files, docs, clock = _counting(tmp_path, limits)
     created = 0
-    with pytest.raises(CapacityExceeded):
+    with pytest.raises(CapacityExceeded) as refused:
         while True:
             docs.create("cards", f"c{created:03d}", {"n": created}, f"create-{created}", ACTOR)
             created += 1
+    # A create can be refused before the limit, so the message must not name it.
+    assert str(refused.value) == "collection is full: delete records to make room"
     for n in range(created):
         record = docs.get("cards", f"c{n:03d}")
         assert record is not None
@@ -918,23 +920,3 @@ def test_reclaiming_capacity_looks_at_a_bounded_number_of_records(tmp_path: Path
     # Ten candidates looked at, two removed (each probing at most 64 slots for its claim),
     # and the new slot claimed: a fixed budget, whatever the collection holds.
     assert files.examined <= 10 * 6 + 2 * 90 + 70
-
-
-def test_a_refused_create_does_not_promise_the_collection_limit(tmp_path: Path) -> None:
-    # Creates can be refused before the limit is reached, so the message must not name it.
-    limit = 256
-    env = Env(
-        tmp_path,
-        StoreLimits(
-            max_records_per_collection=limit,
-            max_list_entries=limit,
-            max_scan_per_list=10,
-            idempotency_window=2,
-            tombstone_retention_s=60,
-            purge_abandon_s=30,
-        ),
-    )
-    with pytest.raises(CapacityExceeded) as error:
-        for n in range(limit + 1):
-            env.docs.create("cards", f"c{n:03d}", {"n": n}, f"create-{n}", ACTOR)
-    assert str(error.value) == "collection is full: delete records to make room"
