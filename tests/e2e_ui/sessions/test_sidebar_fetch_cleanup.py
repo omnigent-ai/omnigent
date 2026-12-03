@@ -749,7 +749,8 @@ def test_pinned_section_never_lists_part_of_the_pins(
     page.route("**/v1/sessions?*", sessions)
     page.route("**/v1/sessions/*", pin_session)
     page.add_init_script(_RECORD_PINNED_SECTION)
-    page.goto(base_url, wait_until="domcontentloaded")
+    with page.expect_request(lambda pinned_request: "pinned=" in pinned_request.url):
+        page.goto(base_url, wait_until="domcontentloaded")
     expect(page.get_by_text("Recent 01", exact=True)).to_be_visible()
     pinned_section = page.locator("section").filter(
         has=page.get_by_role("button", name="Pinned", exact=True)
@@ -763,7 +764,6 @@ def test_pinned_section_never_lists_part_of_the_pins(
         pins_ready = True
         status.get_by_role("button", name="Retry").click()
     else:
-        page.wait_for_timeout(2_000)
         assert held
         # Pinning a visible session while the pinned list is pending must not show part of it.
         recent_row = page.locator("li").filter(has=page.get_by_text("Recent 01", exact=True))
