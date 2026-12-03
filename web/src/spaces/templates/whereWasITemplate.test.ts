@@ -1,5 +1,5 @@
 import { waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   WHERE_WAS_I_GUIDE,
@@ -1175,7 +1175,10 @@ describe("where was I tasks", () => {
     };
     const delays: number[] = [];
     const realSetTimeout = window.setTimeout.bind(window);
-    vi.spyOn(window, "setTimeout").mockImplementation(((handler: () => void, ms?: number) => {
+    const timers = vi.spyOn(window, "setTimeout").mockImplementation(((
+      handler: () => void,
+      ms?: number,
+    ) => {
       if (ms === 3000 || ms === 20000) delays.push(ms);
       // Keep the long poll timers from firing during the test.
       return realSetTimeout(handler, ms === 3000 || ms === 20000 ? 60_000 : ms);
@@ -1223,7 +1226,46 @@ describe("where was I tasks", () => {
     expect(fresh.filter((params) => !params.after)).toHaveLength(1);
     // Nothing waits now: back to the usual pace.
     await waitFor(() => expect(delays.at(-1)).toBe(20000));
+    timers.mockRestore();
   });
+
+  it.each(["resolves", "fails"])(
+    "keeps reading when live status is turned off and on while a read is out, and it %s",
+    async (outcome) => {
+      let settleFirst: (ok: boolean) => void = () => undefined;
+      let calls = 0;
+      const { emit, ready } = startRadar({
+        listSessions: () => {
+          calls += 1;
+          if (calls === 1) {
+            return new Promise((resolve, reject) => {
+              settleFirst = (ok) =>
+                ok ? resolve({ items: [] }) : reject({ code: "UNAVAILABLE", message: "blip" });
+            });
+          }
+          return Promise.resolve({ items: [{ id: "s1", status: "idle", needsInput: true }] });
+        },
+      });
+      await waitFor(() => expect(ready()).toBe(true));
+      emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+      await waitFor(() => expect(button("Show live status")).toBeDefined());
+      const card = () =>
+        document.querySelector('.session[data-omnigent-label="Ramp checkout flag"]');
+
+      button("Show live status")?.click();
+      await waitFor(() => expect(calls).toBe(1));
+      button("Live status on")?.click();
+      await waitFor(() => expect(button("Show live status")).toBeDefined());
+      button("Show live status")?.click();
+      await waitFor(() => expect(button("Live status on")).toBeDefined());
+      // The old read settles: the live status turned on again reads for itself.
+      settleFirst(outcome === "resolves");
+
+      await waitFor(() => expect(calls).toBe(2));
+      await waitFor(() => expect(card()?.textContent).toContain("Awaiting response"));
+      expect(button("Live status on")).toBeDefined();
+    },
+  );
 
   it("takes Answer from Omnigent's report and the status from the space's own polls", async () => {
     let waiting = true;

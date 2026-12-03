@@ -170,6 +170,33 @@ describe("SpacePendingInputPopover", () => {
     }
   });
 
+  it("never arms while presses keep coming, then answers after a real pause", async () => {
+    renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+    const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
+    const pause = (ms: number) =>
+      act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, ms);
+        });
+      });
+
+    // Presses 200 ms apart run past the first 600 ms: each held one starts the interval over.
+    press(approveButton);
+    await pause(200);
+    press(approveButton);
+    await pause(200);
+    press(approveButton);
+    await pause(200);
+    press(approveButton);
+    await pause(200);
+    press(approveButton);
+    expect(sessionsApi.approve).not.toHaveBeenCalled();
+
+    await waitUntilArmed();
+    press(approveButton);
+    await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalledTimes(1));
+  });
+
   it("doesn't count a press that went down before it armed and came up after", async () => {
     renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
     const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
@@ -274,6 +301,8 @@ describe("SpacePendingInputPopover", () => {
 
     // A keyboard click on a control the viewer moved focus to (no pointer detail) counts.
     const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
+    act(() => approveButton.focus());
+    expect(document.activeElement).toBe(approveButton);
     fireEvent.click(approveButton, { detail: 0 });
     await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalledTimes(1));
   });

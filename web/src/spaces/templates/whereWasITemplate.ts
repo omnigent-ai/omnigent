@@ -1025,7 +1025,9 @@ ${SPACE_KIT_HELPERS}
       if (cursor) params.after = cursor;
       var at = Date.now();
       client.sessions.list(params).then(function (page) {
-        if (walk !== live.walk) { live.polling = false; return; }
+        // Live status was turned off (and maybe on again) meanwhile: start this activation's own
+        // reads, which waited for this one.
+        if (walk !== live.walk) { live.polling = false; pollLive(); return; }
         ((page && page.items) || []).forEach(function (session) {
           if (session && typeof session.id === 'string') live.seen[session.id] = { session: session, at: at };
         });
@@ -1047,7 +1049,7 @@ ${SPACE_KIT_HELPERS}
         nextLivePoll();
       }, function (error) {
         live.polling = false;
-        if (walk !== live.walk) return;
+        if (walk !== live.walk) { pollLive(); return; }
         live.error = error && error.code === 'PERMISSION_DENIED'
           ? 'Live status is off: this space was not allowed to see your sessions.'
           : 'Could not read live status: ' + message(error);

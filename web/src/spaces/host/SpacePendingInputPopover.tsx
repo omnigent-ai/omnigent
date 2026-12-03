@@ -21,7 +21,7 @@ import { cn } from "@/lib/utils";
 const WIDTH = 480;
 // The space chooses where the popover opens, so it could place an answer under a click the viewer
 // meant for the space. A pointer press reaches a control only when the popover hasn't changed for
-// this long: no DOM change, resize or move since it was armed.
+// this long: no DOM change, resize, move or held press since it was armed.
 export const SPACE_PENDING_INPUT_ARM_DELAY_MS = 600;
 
 // What a press can activate inside the cards.
@@ -161,7 +161,11 @@ export function SpacePendingInputPopover({
   const onPointerDown = (event: ReactPointerEvent) => {
     const control = controlOf(event.target);
     pressRef.current = control ? { control, at: Date.now(), quiet: quiet() } : null;
-    if (control && !pressRef.current?.quiet) event.preventDefault();
+    // A press it holds counts as a change too, so clicking on and on never arms the controls.
+    if (control && !pressRef.current?.quiet) {
+      event.preventDefault();
+      rearm();
+    }
   };
   const onPointerUp = (event: ReactPointerEvent) => {
     const press = pressRef.current;
