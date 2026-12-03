@@ -6,6 +6,7 @@ import json
 import random
 import string
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -495,38 +496,10 @@ class _OverheadCipher:
         return ciphertext[envelope.ENVELOPE_CIPHER_OVERHEAD_MAX - 6 :]
 
 
-@pytest.mark.parametrize(
-    "table_name,column_name",
-    [
-        ("project_tickets", "title"),
-        ("project_tickets", "description"),
-        ("project_tickets", "tags"),
-        ("project_tickets", "latest_update"),
-        ("project_ticket_events", "payload"),
-        ("project_ticket_sessions", "involvement"),
-        ("project_identities", "name"),
-        ("project_identities", "instructions"),
-        ("beta_factory_docs", "payload"),
-        ("beta_factory_events", "payload"),
-        ("beta_factory_queue", "payload"),
-    ],
-)
-def test_factory_column_capacity_includes_cipher_overhead(
-    table_name: str,
-    column_name: str,
-) -> None:
-    from omnigent.db import beta_factory_models, db_models
+def _factory_capacity_cases() -> dict[tuple[str, str], Any]:
+    from omnigent.db import beta_factory_models
     from omnigent.factory import identity_store, tickets
 
-    models = [
-        db_models.SqlProjectTicket,
-        db_models.SqlProjectTicketEvent,
-        db_models.SqlProjectTicketSession,
-        db_models.SqlProjectIdentity,
-        beta_factory_models.SqlBetaFactoryDoc,
-        beta_factory_models.SqlBetaFactoryEvent,
-        beta_factory_models.SqlBetaFactoryQueue,
-    ]
     rng = random.Random(1)
 
     def text(length: int) -> str:
@@ -551,19 +524,54 @@ def test_factory_column_capacity_includes_cipher_overhead(
             identity_store.IDENTITY_INSTRUCTIONS_MAX_BYTES // 4
         ),
     }
+    for model in (
+        beta_factory_models.SqlBetaFactoryDoc,
+        beta_factory_models.SqlBetaFactoryEvent,
+        beta_factory_models.SqlBetaFactoryQueue,
+    ):
+        # Versioned beta documents have a stored-byte cap, not a character cap.
+        column = model.__table__.c.payload.type
+        budget = column.max_stored_bytes - envelope.ENVELOPE_CIPHER_OVERHEAD_MAX - 32
+        values[model.__tablename__, "payload"] = {"v": 1, "text": text(budget // 4)}
+    return values
+
+
+_FACTORY_CAPACITY_CASES = _factory_capacity_cases()
+
+
+@pytest.mark.parametrize(
+    "table_name,column_name,value",
+    [
+        pytest.param(*key, value, id="-".join(key))
+        for key, value in _FACTORY_CAPACITY_CASES.items()
+    ],
+)
+def test_factory_column_capacity_includes_cipher_overhead(
+    table_name: str,
+    column_name: str,
+    value: Any,
+) -> None:
+    from omnigent.db import beta_factory_models, db_models
+
+    models = [
+        db_models.SqlProjectTicket,
+        db_models.SqlProjectTicketEvent,
+        db_models.SqlProjectTicketSession,
+        db_models.SqlProjectIdentity,
+        beta_factory_models.SqlBetaFactoryDoc,
+        beta_factory_models.SqlBetaFactoryEvent,
+        beta_factory_models.SqlBetaFactoryQueue,
+    ]
     columns = {
         (model.__tablename__, col.name): col.type
         for model in models
         for col in model.__table__.columns
         if isinstance(col.type, EnvelopedJSON | EnvelopedText)
     }
-    for key, column in columns.items():
-        if key[0].startswith("beta_factory_"):
-            # Arbitrary versioned beta documents have a stored-byte cap, not a char cap.
-            budget = column.max_stored_bytes - envelope.ENVELOPE_CIPHER_OVERHEAD_MAX - 32
-            values[key] = {"v": 1, "text": text(budget // 4)}
-    assert columns.keys() == values.keys(), "every Factory envelope column needs a capacity case"
-    column, value = columns[table_name, column_name], values[table_name, column_name]
+    assert columns.keys() == _FACTORY_CAPACITY_CASES.keys(), (
+        "every Factory envelope column needs an executed capacity case"
+    )
+    column = columns[table_name, column_name]
     assert column.domain == envelope.FACTORY_ENVELOPE_DOMAIN
     set_envelope_cipher(_OverheadCipher(), domain=envelope.FACTORY_ENVELOPE_DOMAIN)
     stored = column.process_bind_param(value, sqlite.dialect())

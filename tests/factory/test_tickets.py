@@ -1304,6 +1304,9 @@ def test_ticket_views_batch_fields_role_names_and_latest_ask(
         decrypted.extend(result)
         return result
 
+    def refuse_scalar(*_args):
+        pytest.fail("ticket views must not decrypt scalar fields")
+
     monkeypatch.setattr(cipher, "decrypt_many", record_decrypt)
     caller = _as(project)
     filed = tickets.create_ticket(
@@ -1323,7 +1326,9 @@ def test_ticket_views_batch_fields_role_names_and_latest_ask(
     ):
         cipher.calls.clear()
         decrypted.clear()
-        result = read()
+        with monkeypatch.context() as measured:
+            measured.setattr(cipher, "decrypt", refuse_scalar)
+            result = read()
         view = result["data"][0] if "data" in result else result
         assert any(label["value"] == "Builder" for label in view["labels"])
         assert [(operation, workspace) for operation, workspace, _count in cipher.calls] == [
@@ -1343,7 +1348,9 @@ def test_ticket_views_batch_fields_role_names_and_latest_ask(
     cursor = None
     for _ in range(2):
         cipher.calls.clear()
-        page = tickets.list_tickets(factory, caller, limit=1, after=cursor)
+        with monkeypatch.context() as measured:
+            measured.setattr(cipher, "decrypt", refuse_scalar)
+            page = tickets.list_tickets(factory, caller, limit=1, after=cursor)
         [view] = page["data"]
         seen.append(view["id"])
         expected_labels = filed["labels"] if view["id"] == filed["id"] else unassigned["labels"]
