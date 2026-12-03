@@ -100,6 +100,14 @@ MCP independent creation.
   the launch settings its sub-spec declares.
   Covered by `tests/server/integration/test_session_orchestration.py::test_sub_agent_starts_in_its_parents_permission_mode`
   and `::test_uploaded_child_starts_in_its_parents_permission_mode`.
+  An explicit `model` for an `agent_id` or `config_path` Codex child must be in its
+  Codex launch model list. After creating the child, the server asks its runner
+  (`POST /v1/sessions/{id}/codex-model-availability`); an unlisted model fails the
+  create with `invalid_input` naming the listed models, and the child is removed. A
+  provider-bound child, a list that cannot decide, a failed check, or an older
+  runner without the route creates the child unchecked. Covered by
+  `tests/server/integration/test_sessions_endpoints.py::test_codex_child_create_rejects_a_model_its_runner_launch_does_not_list`
+  and `tests/runner/test_session_orchestration.py::test_child_create_refusal_keeps_the_available_model_list`.
   An optional `workflow_id` (agent_id only) starts the session as a run of one
   of the owner's saved workflows, with that workflow's plan already in its
   journal. With workflows disabled, or on a server that doesn't advertise
