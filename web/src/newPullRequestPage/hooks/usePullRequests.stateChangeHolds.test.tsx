@@ -42,10 +42,6 @@ vi.mock("@/lib/pullRequestRpc", async (importOriginal) => {
           )) as typeof actual.readPullRequestRpc,
   };
 });
-vi.mock("@/hooks/RunnerHealthProvider", () => ({
-  useSessionRunnerOnline: () => true,
-  useSessionHostOnline: () => true,
-}));
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<typeof PageRouteModule>()),
   hostChangeRoute: (conversationId: string) => ({ conversationId, key: "route-1" }),

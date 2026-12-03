@@ -216,8 +216,12 @@ describe("readStackSource for GitHub's stacks", () => {
     expect(members.map((one) => one.number)).toEqual([102]);
   });
 
-  it("can't say for a host without stacks, which answers with no viewer", async () => {
-    rpc.answer = { object: "pull_request_native_stack", supported: false, viewer: null };
+  it.each([
+    ["without stacks, which answers with no viewer", { supported: false, viewer: null }],
+    ["that says it has none, even naming a viewer and a stack", { ...WIRE, supported: false }],
+    ["that doesn't say it has stacks", { viewer: WIRE.viewer, native_stack: WIRE.native_stack }],
+  ])("can't say for a host %s", async (_label, answer) => {
+    rpc.answer = { object: "pull_request_native_stack", ...answer };
 
     expect(
       await readStackSource(
