@@ -125,6 +125,37 @@ TICKET = "c" * 32
                 "moves": {"open": "inbox", "done": "resolved"},
             },
         ),
+        (
+            "sys_ticket_stages_update",
+            {
+                "stages": [
+                    {"id": "open", "name": "Open"},
+                    {"id": "merged", "name": "Merged", "is_complete": True},
+                    {
+                        "id": "cancelled",
+                        "name": "Cancelled",
+                        "is_complete": True,
+                        "outcome": "cancelled",
+                    },
+                ],
+            },
+            "PUT",
+            "/stages",
+            {
+                "stages": [
+                    {"id": "open", "name": "Open", "instructions": ""},
+                    {"id": "merged", "name": "Merged", "instructions": "", "is_complete": True},
+                    {
+                        "id": "cancelled",
+                        "name": "Cancelled",
+                        "instructions": "",
+                        "is_complete": True,
+                        "outcome": "cancelled",
+                    },
+                ],
+                "moves": {},
+            },
+        ),
     ],
 )
 async def test_tools_use_only_the_callers_project(name, args, method, suffix, expected):
@@ -323,7 +354,18 @@ async def test_list_is_compact_by_default_and_get_can_skip_description_and_stage
         ),
         (
             "sys_ticket_stages_update",
-            {"stages": [{"id": "open", "name": "New", "is_complete": True}]},
+            {"stages": [{"id": "open", "name": "New", "outcome": "later"}]},
+        ),
+        (
+            "sys_ticket_stages_update",
+            {
+                "stages": [
+                    {"id": "open", "name": "Open"},
+                    {"id": "merged", "name": "Merged", "is_complete": True},
+                    {"id": "review", "name": "Review"},
+                    {"id": "cancelled", "name": "Cancelled", "is_complete": True},
+                ]
+            },
         ),
         (
             "sys_ticket_stages_update",
@@ -450,12 +492,14 @@ def test_tool_schemas_have_no_project_override_delete_or_notification_switch():
     schema = TICKET_TOOLS["sys_ticket_stages_update"]().get_schema()["function"]["parameters"]
     assert set(schema["properties"]) == {"stages", "moves", "pinned_review_stage_id"}
     assert schema["required"] == ["stages"]
-    assert set(schema["$defs"]["TicketStageDefinition"]["properties"]) == {
+    assert set(schema["$defs"]["EditTicketStage"]["properties"]) == {
         "id",
         "name",
         "instructions",
         "color",
         "icon",
+        "is_complete",
+        "outcome",
     }
 
 

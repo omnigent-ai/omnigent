@@ -20,6 +20,7 @@ from omnigent.entities.project_ticket import (
     LinkRelatedTicket,
     RevertDraftRequest,
     TicketEventKind,
+    TicketOutcome,
     TicketSessionLinkOptions,
     TicketStageDefinition,
     TicketStageId,
@@ -97,10 +98,29 @@ class EditTicket(UpdateTicket):
     ticket_id: str
 
 
+class EditTicketStage(TicketStageDefinition):
+    """A stage as an agent sends it; leaving both end-stage fields out keeps the current ones."""
+
+    is_complete: bool | None = Field(
+        default=None,
+        description=(
+            "True for an end stage: moving a ticket there finishes it. End stages come after "
+            "every other stage. Leave it out on every stage to keep the current end stages."
+        ),
+    )
+    outcome: TicketOutcome | None = Field(
+        default=None,
+        description=(
+            "An end stage's outcome: done (delivered) or cancelled (dropped work). Leave it "
+            "out on every stage to keep the current outcomes; an end stage without one is done."
+        ),
+    )
+
+
 class EditTicketStages(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    stages: list[TicketStageDefinition] = Field(
+    stages: list[EditTicketStage] = Field(
         min_length=1,
         max_length=20,
         description="Complete desired stage list in column order, including unchanged fields.",
@@ -113,15 +133,17 @@ class EditTicketStages(BaseModel):
     pinned_review_stage_id: TicketStageId | None = Field(
         default=None,
         description=(
-            "Pin the stage that hands tickets to the project's Reviewer, one between the "
-            "first and the last. Omit to keep the current pin. Unpinned, it is a "
-            '`code_review` stage, else one with ID `review` or "review" in its name.'
+            "Pin the stage that hands tickets to the project's Reviewer: an active stage "
+            "other than the first, never an end stage. Omit to keep the current pin. "
+            'Unpinned, it is a `code_review` stage, else one with ID `review` or "review" in '
+            "its name."
         ),
     )
 
     @model_validator(mode="after")
     def validate_configuration(self) -> "EditTicketStages":
-        UpdateTicketStages.model_validate(self.model_dump())
+        # Left-out end-stage fields stay out, so the server keeps the project's current ones.
+        UpdateTicketStages.model_validate(self.model_dump(exclude_none=True))
         return self
 
 

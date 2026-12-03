@@ -919,11 +919,30 @@ def test_several_end_stages_finish_tickets_and_keep_outcomes_out_of_the_document
     kept = tickets.update_stages(project.id, UpdateTicketStages(stages=renamed), actor)
     assert [stage["outcome"] for stage in kept["stages"]] == [None, None, "done", "cancelled"]
     assert kept["stages"][2]["name"] == "Shipped"
-    # When the kept end stages would land before an active one, only the last one ends tickets.
-    mixed = [renamed[0], renamed[2], renamed[1], renamed[3]]
-    reset = tickets.update_stages(project.id, UpdateTicketStages(stages=mixed), actor)
-    assert [stage["id"] for stage in reset["stages"] if stage["is_complete"]] == ["cancelled"]
-    assert reset["stages"][-1]["outcome"] == "cancelled"
+    # With several end stages, an edit that leaves the flags out and puts a stage after them
+    # is refused, rather than quietly turning Merged or Cancelled into an active stage.
+    misplaced = [
+        [renamed[0], renamed[2], renamed[1], renamed[3]],
+        [*renamed, {"id": "qa", "name": "QA"}],
+    ]
+    for edit in misplaced:
+        with pytest.raises(OmnigentError, match="put new stages before the end stages"):
+            tickets.update_stages(project.id, UpdateTicketStages(stages=edit), actor)
+    assert tickets.stages(project.id, user_id="alice") == kept
+    # Put before them, a new stage joins the active ones and both end stages stay.
+    added = [*renamed[:2], {"id": "qa", "name": "QA"}, *renamed[2:]]
+    grown = tickets.update_stages(project.id, UpdateTicketStages(stages=added), actor)
+    assert [stage["id"] for stage in grown["stages"] if stage["is_complete"]] == [
+        "merged",
+        "cancelled",
+    ]
+    # The review pin is checked after the end stages are kept, not dropped quietly.
+    with pytest.raises(OmnigentError, match="not an end stage"):
+        tickets.update_stages(
+            project.id,
+            UpdateTicketStages(stages=added, pinned_review_stage_id="merged"),
+            actor,
+        )
     # Explicit flags in the wrong order are refused, not reset.
     with pytest.raises(ValidationError, match="end stages must come after"):
         UpdateTicketStages(stages=[stages[0], stages[2], stages[1], stages[3]])

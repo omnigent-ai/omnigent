@@ -65,6 +65,7 @@ from omnigent.entities.project_ticket import (
     end_stage_ids,
     review_stage_id,
     with_configured_outcomes,
+    working_stage_ids,
 )
 from omnigent.entities.project_ticket_legacy import legacy_ticket_notes
 from omnigent.errors import ErrorCode, OmnigentError
@@ -233,11 +234,22 @@ def _inherit_end_stages(body: UpdateTicketStages, current: TicketStages) -> Tick
 
     Agents and older clients send stages without ``is_complete`` or ``outcome``. Then the
     surviving end stages stay end stages, with the same outcomes, when that still puts them
-    after every other stage. Otherwise only the last stage ends tickets.
+    after every other stage. Otherwise a project with one end stage today falls back to the
+    last stage, as before; one with several refuses the edit, rather than quietly turning
+    end stages into active ones, where the stall and reliability loops act on their tickets.
     """
     sent_flags = body.sent_end_flags
     sent_outcomes = body.sent_outcomes
     was_end = {stage.id: stage.outcome for stage in current.stages if stage.is_complete}
+    inherited = [stage.id in was_end for stage in body.stages]
+    first_end = inherited.index(True) if any(inherited) else len(inherited)
+    misplaced = not all(inherited[first_end:]) or (first_end == 0 and len(inherited) > 1)
+    if not sent_flags and len(was_end) > 1 and misplaced:
+        raise OmnigentError(
+            "This edit leaves the end stages out of place: put new stages before the end "
+            "stages, or send is_complete on each stage",
+            code=ErrorCode.INVALID_INPUT,
+        )
     stages = [
         stage.model_copy(
             update={
@@ -2898,6 +2910,13 @@ class ProjectTicketStore:
             except ValidationError as error:
                 message = error.errors()[0]["msg"].removeprefix("Value error, ")
                 raise OmnigentError(message, code=ErrorCode.INVALID_INPUT) from error
+            pin = body.pinned_review_stage_id
+            if pin is not None and pin not in working_stage_ids(configuration.stages):
+                raise OmnigentError(
+                    "The review stage must be an active stage other than the first, "
+                    "not an end stage",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             before = {stage.id: stage for stage in current.stages}
             after = {stage.id: stage for stage in configuration.stages}
             removed = before.keys() - after.keys()
