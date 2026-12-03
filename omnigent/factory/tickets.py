@@ -29,6 +29,7 @@ from typing import Any
 
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory import redaction
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
 from omnigent.factory.asks import (
     ASK_EVENT,
@@ -80,7 +81,6 @@ from omnigent.factory.ticket_store import (
     parse_id,
     ticket_cursor,
 )
-from omnigent.process_logging import redact_log_text_with_hits
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 
 logger = logging.getLogger(__name__)
@@ -110,8 +110,8 @@ _CODE_OR_LINK = re.compile(r"`[^`]*`|https?://\S+|\S*/\S+")
 _IDENTIFIER = re.compile(r"\b(?=[0-9a-f]*\d)[0-9a-f]{7,}\b", re.IGNORECASE)
 _PROSE_WORD = re.compile(r"[A-Za-z][A-Za-z'’-]+")
 #: What an agent's text becomes when the secret scan fails, and the rule its audit names.
-_REDACTED_ALL = "[REDACTED]"
-SCAN_FAILED_RULE = "scan_failed"
+_REDACTED_ALL = redaction.REDACTED_TEXT
+SCAN_FAILED_RULE = redaction.SCAN_FAILED_RULE
 
 
 def _invalid(message: str) -> OmnigentError:
@@ -229,16 +229,11 @@ def _scanned(
     session_id = caller.actor.session_id
     if session_id is None or not text:
         return text
-    try:
-        stored, rules = redact_log_text_with_hits(text)
-    except Exception as exc:  # noqa: BLE001 — a broken scan must not store the text as written
-        logger.warning(
-            "The secret scan failed on an agent's ticket %s: %s", field, type(exc).__name__
-        )
-        stored, rules = _REDACTED_ALL, (SCAN_FAILED_RULE,)
-    if not rules:
+    count = len(found)
+    stored = redaction.scan_text(text, field, found)
+    if len(found) == count:
         return text
-    found.append({"field": field, "rules": list(rules)})
+    rules = found[-1]["rules"]
     logger.info(
         "Secret scan matched the %s field for a ticket write in project %s, session %s: %s",
         field,
@@ -385,7 +380,7 @@ def _summary(comment: dict[str, Any] | None, original: str | None) -> str | None
             rules = (SCAN_FAILED_RULE,)
         else:
             try:
-                _, rules = redact_log_text_with_hits(
+                _, rules = redaction.redact_log_text_with_hits(
                     original, hit_prefix_chars=LATEST_UPDATE_MAX_CHARS
                 )
             except Exception:  # noqa: BLE001 — the stored comment is already sanitized

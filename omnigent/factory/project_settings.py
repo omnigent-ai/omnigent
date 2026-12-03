@@ -56,6 +56,7 @@ from omnigent.factory.identity_store import (
     insert_lead_if_missing,
     retired_identities,
 )
+from omnigent.factory.redaction import log_stored_redactions, scan_text
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.stages import (
     REVIEW_STAGE_SETTING,
@@ -553,7 +554,10 @@ class SqlAlchemyFactorySettingsStore:
             return None
         project_id = parsed
 
+        found: list[dict[str, Any]] = []
+
         def write(session: Session) -> Stages | None:
+            found.clear()
             require_active_account(session, actor.user_id)
             row = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
@@ -565,6 +569,13 @@ class SqlAlchemyFactorySettingsStore:
             settings = factory_settings(config)
             before = project_stages(settings)
             change = stage_change(before, document, moves)
+            if actor.session_id is not None:
+                scanned = change.stages.view()
+                for index, stage in enumerate(scanned["stages"]):
+                    for field in ("name", "instructions"):
+                        stage[field] = scan_text(stage[field], f"stage:{index}.{field}", found)
+                # Recheck size limits after replacements, before moving any tickets.
+                change = stage_change(before, scanned, moves)
             previous = {stage.id: stage for stage in before.stages}
             removed = sorted(previous.keys() - {stage.id for stage in change.stages.stages})
             moving: list[tuple[str, SqlProjectTicket]] = []
@@ -616,4 +627,7 @@ class SqlAlchemyFactorySettingsStore:
                 row.updated_at = now_epoch()
             return change.stages
 
-        return run_write_transaction(self._session, "update_factory_stages", write)
+        stages = run_write_transaction(self._session, "update_factory_stages", write)
+        if stages is not None:
+            log_stored_redactions(project_id, found)
+        return stages
