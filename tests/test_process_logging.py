@@ -662,24 +662,57 @@ def test_redact_log_text_filters_labeled_and_unlabeled_token_shapes(
     workspace_pat = "dapi" + "Test1234567890"
 
     samples = (
-        (f"Authorization: Bearer {labeled}", labeled),
-        (f'headers={{"token": "{labeled}"}}', labeled),
-        ("bearer abc:def", "abc:def"),
-        ("password=;supersecret", ";supersecret"),
-        ("password=p@ss,word", "p@ss,word"),
-        ('{"password":"p@ss,word"}', "p@ss,word"),
-        (f"response contained {opaque}", opaque),
-        (f"session credential {jwt}", jwt),
-        (f"provider key {provider_key}", provider_key),
-        (f"workspace PAT {workspace_pat}", workspace_pat),
+        (
+            f"Authorization: Bearer {labeled}",
+            labeled,
+            "Authorization: [REDACTED]",
+            ("authorization_header",),
+        ),
+        (
+            f'headers={{"token": "{labeled}"}}',
+            labeled,
+            'headers={"token": "[REDACTED]"}',
+            ("labeled_secret",),
+        ),
+        ("bearer abc:def", "abc:def", "bearer [REDACTED]", ("bearer_token",)),
+        ("password=;supersecret", ";supersecret", "password=[REDACTED]", ("labeled_secret",)),
+        ("password=p@ss,word", "p@ss,word", "password=[REDACTED]", ("labeled_secret",)),
+        (
+            '{"password":"p@ss,word"}',
+            "p@ss,word",
+            '{"password":"[REDACTED]"}',
+            ("labeled_secret",),
+        ),
+        (
+            f"response contained {opaque}",
+            opaque,
+            "response contained [REDACTED]",
+            ("long_mixed_string",),
+        ),
+        (f"session credential {jwt}", jwt, "session credential [REDACTED]", ("jwt",)),
+        (f"provider key {provider_key}", provider_key, "provider key [REDACTED]", ("sk_api_key",)),
+        (
+            f"workspace PAT {workspace_pat}",
+            workspace_pat,
+            "workspace PAT [REDACTED]",
+            ("databricks_token",),
+        ),
     )
 
-    for sample, secret in samples:
+    for sample, secret, expected, rules in samples:
         redacted = redact_log_text(
             sample, include_whitespace_credentials=include_whitespace_credentials
         )
-        assert "[REDACTED]" in redacted
+        assert redacted == expected
         assert secret not in redacted
+        assert redact_log_text_with_hits(
+            sample, include_whitespace_credentials=include_whitespace_credentials
+        ) == (expected, rules)
+        assert redact_log_text_with_hits(
+            sample,
+            include_whitespace_credentials=include_whitespace_credentials,
+            hit_prefix_chars=10_000,
+        ) == (expected, rules)
         assert (
             redact_log_text(
                 redacted, include_whitespace_credentials=include_whitespace_credentials
@@ -715,23 +748,14 @@ def test_default_app_logs_skip_whitespace_credential_matching(message: str) -> N
     assert row["attributes"] == {"detail": expected}
 
 
-_JWT = ".".join(("eyJ" + "HeaderA1" * 2, "PayloadB2" * 2, "SignatureC3" * 2))
-
-
 @pytest.mark.parametrize(
     ("text", "expected", "rules"),
     [
-        (
-            "Authorization: Bearer " + "lowercase123" * 4,
-            "Authorization: [REDACTED]",
-            ("authorization_header",),
-        ),
         (
             'password=;supersecret and token: "x y"',
             'password=[REDACTED] and token: "[REDACTED]"',
             ("labeled_secret",),
         ),
-        ("bearer abc:def", "bearer [REDACTED]", ("bearer_token",)),
         ("see https://u:p@h.example/x", "see https://[REDACTED]@h.example/x", ("url_userinfo",)),
         (
             "key sk-" + "TestKey123" * 2 + " and dapi" + "Test1234567890",
@@ -744,12 +768,6 @@ _JWT = ".".join(("eyJ" + "HeaderA1" * 2, "PayloadB2" * 2, "SignatureC3" * 2))
             ("github_token", "slack_token"),
         ),
         ("AI" + "za" + "B" * 24, "[REDACTED]", ("google_api_key",)),
-        ("session credential " + _JWT, "session credential [REDACTED]", ("jwt",)),
-        (
-            "response contained aB3" + "xY7" * 12,
-            "response contained [REDACTED]",
-            ("long_mixed_string",),
-        ),
         # A match that only finds an earlier redaction changes nothing, so isn't named.
         (
             "Bearer token=abc and Authorization: [REDACTED] already",

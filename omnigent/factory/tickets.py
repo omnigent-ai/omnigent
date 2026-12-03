@@ -585,8 +585,9 @@ def _settle(
         from_router=reads.from_router,
     )
     current = open_ask(before, latest_ask, requested_by=requested_by, owner=owner)
-    if raises_ask(before, after):
-        routing_labels = original_labels if original_labels is not None else after
+    routing_labels = original_labels if original_labels is not None else after
+    # Raw secret equality is not stored, so resubmitting a redacted question refreshes routing.
+    if raises_ask(before, routing_labels):
         routing_question = original_comment if original_comment is not None else comment
         ask = route_ask(
             routing_labels,

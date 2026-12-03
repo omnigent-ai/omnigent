@@ -767,7 +767,10 @@ def test_an_agents_description_is_stored_redacted_and_audited(
 
 
 def test_an_agents_label_values_are_stored_redacted_and_audited(
-    writer: FactoryCaller, factory: FactoryRuntime, project: Project
+    writer: FactoryCaller,
+    factory: FactoryRuntime,
+    project: Project,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent = writer
     reviewer = factory.identities.create_identity(project.id, actor_user_id=OWNER, name="Reviewer")
@@ -797,6 +800,27 @@ def test_an_agents_label_values_are_stored_redacted_and_audited(
     )
     assert last["redacted"] == _audit("label:0")
     assert SECRET not in _stored(factory, project, filed["id"])
+
+    monkeypatch.setattr(
+        factory,
+        "project_members",
+        lambda *_args, **_kwargs: {OWNER: LEVEL_MANAGE, PEER: LEVEL_EDIT},
+    )
+    previous_ask = tickets.get_ticket(factory, agent, filed["id"])["ask"]
+    assert previous_ask["responders"] == [OWNER]
+    for secret, recipient in ((SECRET, PEER), (SECRET + "B", OWNER), (SECRET + "B", OWNER)):
+        refreshed = tickets.update_ticket(
+            factory,
+            agent,
+            filed["id"],
+            add_labels=[{"key": "needs-human", "value": f"{secret}?"}],
+            comment=f"@{recipient} please review.",
+        )
+        assert refreshed["ask"]["responders"] == [recipient]
+        assert refreshed["ask"]["position"] > previous_ask["position"]
+        assert refreshed["labels"][0]["value"] == "[REDACTED]?"
+        assert secret not in _stored(factory, project, filed["id"])
+        previous_ask = refreshed["ask"]
 
     tickets.update_ticket(
         factory, agent, filed["id"], add_labels=[{"key": SECRET, "value": SECRET}]
