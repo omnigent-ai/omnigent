@@ -271,7 +271,7 @@ export function FactoryShareDialog({
         {/* Only the list scrolls, so the user field's suggestions aren't clipped. */}
         <ul
           aria-label="People with access"
-          className="flex max-h-72 flex-col gap-2 overflow-y-auto"
+          className="flex max-h-[min(18rem,35dvh)] flex-col gap-2 overflow-y-auto"
         >
           <li className="flex items-center justify-between gap-2 text-sm">
             <span className="truncate">{owner ? "You" : "The project owner"}</span>
