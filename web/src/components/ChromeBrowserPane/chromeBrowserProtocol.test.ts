@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   decodeFrame,
   fitPage,
+  isRunnerOfflineClose,
+  offlineRedialDelay,
   stopReasonForClose,
   keyMessage,
   modifierMask,
@@ -91,17 +93,27 @@ describe("parseServerMessage", () => {
 });
 
 describe("stopReasonForClose", () => {
-  it("stops for a missing browser, a non-owner, an offline session or a refusal", () => {
+  it("stops for a missing browser, a non-owner or a refusal", () => {
     expect(stopReasonForClose(4404)).toBe("not-configured");
     expect(stopReasonForClose(4403)).toBe("owner-only");
-    expect(stopReasonForClose(4503)).toBe("offline");
     expect(stopReasonForClose(1008)).toBe("refused");
   });
 
   it("dials again after any other close", () => {
+    expect(stopReasonForClose(4503)).toBeNull();
     expect(stopReasonForClose(4405)).toBeNull();
     expect(stopReasonForClose(4502)).toBeNull();
     expect(stopReasonForClose(1006)).toBeNull();
+  });
+});
+
+describe("offline redial", () => {
+  it("recognises the offline close and backs off up to 30 seconds", () => {
+    expect(isRunnerOfflineClose(4503)).toBe(true);
+    expect(isRunnerOfflineClose(4502)).toBe(false);
+    expect([1, 2, 3, 4, 5, 6, 10].map(offlineRedialDelay)).toEqual([
+      2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000,
+    ]);
   });
 });
 

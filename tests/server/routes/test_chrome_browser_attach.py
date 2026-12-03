@@ -72,20 +72,32 @@ def test_owner_attach_relays_frames_both_ways() -> None:
     assert conn.received == ['{"type":"reload"}']
 
 
-@pytest.mark.parametrize("headers", [_READER, _STRANGER, {}])
 @pytest.mark.parametrize("query", ["", "?read_only=true"])
-def test_only_the_owner_may_attach(headers: dict[str, str], query: str) -> None:
+def test_a_reader_is_told_the_browser_is_owner_only(query: str) -> None:
     factory = _FakeRunnerWSFactory(_FakeRunnerWSConn(outgoing=[b"frame"]))
     set_runner_ws_factory(factory)
 
     with TestClient(_app_with_permissions()).websocket_connect(
-        f"{_ATTACH_PATH}{query}", headers=headers
+        f"{_ATTACH_PATH}{query}", headers=_READER
     ) as ws:
         with pytest.raises(WebSocketDisconnect) as refused:
             ws.receive_bytes()
 
     assert refused.value.code == WS_CLOSE_CHROME_BROWSER_OWNER_ONLY
     assert refused.value.reason == "only the session owner can see this browser"
+    assert factory.calls == []
+
+
+@pytest.mark.parametrize("headers", [_STRANGER, {}])
+def test_no_access_or_no_sign_in_keeps_the_policy_refusal(headers: dict[str, str]) -> None:
+    factory = _FakeRunnerWSFactory(_FakeRunnerWSConn(outgoing=[b"frame"]))
+    set_runner_ws_factory(factory)
+
+    with pytest.raises(WebSocketDisconnect) as refused:
+        with TestClient(_app_with_permissions()).websocket_connect(_ATTACH_PATH, headers=headers):
+            pass
+
+    assert refused.value.code == 1008
     assert factory.calls == []
 
 
