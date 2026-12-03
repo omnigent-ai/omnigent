@@ -310,10 +310,10 @@ export interface OmnigentAgent {
   /**
    * Polls progress every `intervalMs` (default 3000) while an action is open. While none is, it
    * waits at least 30 seconds between polls, or `intervalMs` if that is longer. A request this page
-   * queues polls at once and then at `intervalMs` for a minute; an action started elsewhere shows at
-   * the next idle poll. Calls `listener` with each snapshot, starting with `loading`. It is not an
-   * async iterator. Without `actionIds` it follows the viewer's recent actions, so a reloaded space
-   * shows them again. Example:
+   * queues makes each watch without `actionIds` poll at once, then at `intervalMs` for a minute; an
+   * action started elsewhere shows at the next idle poll. Calls `listener` with each snapshot,
+   * starting with `loading`. It is not an async iterator. Without `actionIds` it follows the
+   * viewer's recent actions, so a reloaded space shows them again. Example:
    *
    *     const receipt = await client.agent.request("refresh", {});
    *     const watch = client.agent.watch((snapshot) => {
