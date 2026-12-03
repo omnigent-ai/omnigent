@@ -37,6 +37,8 @@ _INBOX_ITEM = '[data-testid="inbox-item"]'
 _POPOVER = '[data-testid="space-pending-input-popover"]'
 _QUESTION_TITLE = "Pick the export format"
 _PERMISSION_TITLE = "Push the release branch"
+_FORMAT_QUESTION = "Which format should the export use?"
+_FLAG_QUESTION = "Ship it behind a flag?"
 _UI_MS = 20_000
 
 
@@ -220,9 +222,7 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
     page.get_by_role("button", name="Allow", exact=True).click()
     expect(frame.get_by_role("button", name="Live status on")).to_be_visible(timeout=_UI_MS)
 
-    question, question_sink = _park(
-        base, question_id, _question("Which format should the export use?", "call_q1")
-    )
+    question, question_sink = _park(base, question_id, _question(_FORMAT_QUESTION, "call_q1"))
     push, push_sink = _park(
         base,
         permission_id,
@@ -240,12 +240,14 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
     question_card.get_by_role("button", name="Answer").click()
     popover = page.locator(_POPOVER)
     form = popover.locator(_FORM)
-    expect(form.get_by_text("Which format should the export use?")).to_be_visible(timeout=_UI_MS)
+    expect(form.get_by_text(_FORMAT_QUESTION)).to_be_visible(timeout=_UI_MS)
     _when_armed(popover)
     form.get_by_role("radio", name="Parquet").check()
     _when_armed(popover)
     form.locator(_SUBMIT).click()
-    _answered(question, question_sink)
+    verdict = _answered(question, question_sink)["hookSpecificOutput"]["decision"]
+    assert verdict["behavior"] == "allow", verdict
+    assert verdict["updatedInput"]["answers"] == {_FORMAT_QUESTION: "Parquet"}, verdict
     poll_until(lambda: not _pending(base, question_id), timeout_s=15.0)
     expect(popover).to_be_hidden(timeout=10_000)
     expect(question_card.get_by_role("button", name="Answer")).to_have_count(0, timeout=10_000)
@@ -263,13 +265,14 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
     expect(push_card.get_by_role("button", name="Answer")).to_have_count(0, timeout=10_000)
 
     # Reverse: a new question answered in the Inbox clears the space's card.
-    again, again_sink = _park(base, question_id, _question("Ship it behind a flag?", "call_q2"))
+    again, again_sink = _park(base, question_id, _question(_FLAG_QUESTION, "call_q2"))
     expect(question_card.get_by_role("button", name="Answer")).to_be_visible(timeout=_UI_MS)
-    # A fresh Inbox: an open one can keep showing the session's earlier, answered question.
-    inbox.reload()
+    # The Inbox that was open through the first question shows the new one, not that answer.
     inbox_form = inbox.locator(_INBOX_ITEM).locator(_FORM).first
-    expect(inbox_form.get_by_text("Ship it behind a flag?")).to_be_visible(timeout=_UI_MS)
+    expect(inbox_form.get_by_text(_FLAG_QUESTION)).to_be_visible(timeout=_UI_MS)
     inbox_form.get_by_role("radio", name="CSV").check()
     inbox_form.locator(_SUBMIT).click()
-    _answered(again, again_sink)
+    again_verdict = _answered(again, again_sink)["hookSpecificOutput"]["decision"]
+    assert again_verdict["behavior"] == "allow", again_verdict
+    assert again_verdict["updatedInput"]["answers"] == {_FLAG_QUESTION: "CSV"}, again_verdict
     expect(question_card.get_by_role("button", name="Answer")).to_have_count(0, timeout=10_000)
