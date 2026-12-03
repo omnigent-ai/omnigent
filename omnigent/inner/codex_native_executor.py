@@ -687,14 +687,7 @@ async def _start_codex_turn(
         failed = await asyncio.to_thread(mirror_applied_codex_settings, bridge_dir, switched)
         for key, value in failed.items():
             _logger.warning("Failed to mirror codex %s switch into config.toml: %s", key, value)
-    acknowledged = asyncio.Event()
-    _TURN_STARTS_IN_FLIGHT[bridge_dir] = acknowledged
-    try:
-        turn_id = await _request_codex_turn_start(client, bridge_dir, state, input_items)
-    finally:
-        acknowledged.set()
-        if _TURN_STARTS_IN_FLIGHT.get(bridge_dir) is acknowledged:
-            del _TURN_STARTS_IN_FLIGHT[bridge_dir]
+    turn_id = await _request_codex_turn_start(client, bridge_dir, state, input_items)
     if turn_id is None:
         return None
     return NativeTurnAcceptance(
@@ -721,36 +714,43 @@ async def _request_codex_turn_start(
     :param input_items: Codex input items, e.g. ``[{"type": "text", "text": "hi"}]``.
     :returns: The acknowledged turn id, e.g. ``"turn_123"``, or ``None`` without one.
     """
-    response = await _native_delivery_request(
-        client,
-        "turn/start",
-        {
-            "threadId": state.thread_id,
-            "input": input_items,
-            "environments": [
-                {
-                    "environmentId": "local",
-                    "cwd": state.cwd or str(Path.cwd()),
-                }
-            ],
-        },
-        state,
-        bridge_dir=bridge_dir,
-        expected_idle_revision=expected_idle_revision,
-    )
-    result = _json_object(response.get("result")) if response is not None else None
-    turn = _json_object(result.get("turn")) if result is not None else None
-    turn_id = turn.get("id") if turn is not None else None
-    if not isinstance(turn_id, str) or not turn_id:
-        return None
-    if record_acknowledged_turn_id(bridge_dir, state, turn_id):
-        _logger.info("Codex native started turn: turn_id=%s", turn_id)
-    else:
-        _logger.info(
-            "Codex native turn start acknowledged after the active turn changed: turn_id=%s",
-            turn_id,
+    acknowledged = asyncio.Event()
+    _TURN_STARTS_IN_FLIGHT[bridge_dir] = acknowledged
+    try:
+        response = await _native_delivery_request(
+            client,
+            "turn/start",
+            {
+                "threadId": state.thread_id,
+                "input": input_items,
+                "environments": [
+                    {
+                        "environmentId": "local",
+                        "cwd": state.cwd or str(Path.cwd()),
+                    }
+                ],
+            },
+            state,
+            bridge_dir=bridge_dir,
+            expected_idle_revision=expected_idle_revision,
         )
-    return turn_id
+        result = _json_object(response.get("result")) if response is not None else None
+        turn = _json_object(result.get("turn")) if result is not None else None
+        turn_id = turn.get("id") if turn is not None else None
+        if not isinstance(turn_id, str) or not turn_id:
+            return None
+        if record_acknowledged_turn_id(bridge_dir, state, turn_id):
+            _logger.info("Codex native started turn: turn_id=%s", turn_id)
+        else:
+            _logger.info(
+                "Codex native turn start acknowledged after the active turn changed: turn_id=%s",
+                turn_id,
+            )
+        return turn_id
+    finally:
+        acknowledged.set()
+        if _TURN_STARTS_IN_FLIGHT.get(bridge_dir) is acknowledged:
+            del _TURN_STARTS_IN_FLIGHT[bridge_dir]
 
 
 async def _steer_codex_turn(

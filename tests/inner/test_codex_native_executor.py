@@ -4900,9 +4900,11 @@ def test_run_turn_waits_for_the_state_when_the_record_clears_first(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refusal_kind", [None, "structured", "legacy"])
 async def test_interrupt_during_submission_stops_the_turn_codex_accepted(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    refusal_kind: str | None,
 ) -> None:
     """
     A Stop that races ``turn/start`` interrupts the turn Codex accepts, once its id is known.
@@ -4916,16 +4918,26 @@ async def test_interrupt_during_submission_stops_the_turn_codex_accepted(
 
     class _SlowAckClient(_FakeCodexNativeClient):
         requests: list[tuple[str, dict[str, Any]]] = []
+        starts = 0
+        accepted_inputs: list[object] = []
 
         async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
             if method == "turn/start":
+                type(self).starts += 1
+                if refusal_kind is not None and type(self).starts == 1:
+                    type(self).requests.append((method, params))
+                    raise _compact_steer_refusal(legacy=refusal_kind == "legacy")
+                response = await super().request(method, params)
+                type(self).accepted_inputs.append(params["input"])
                 submitting.set()
                 await accept_turn.wait()
+                return response
             return await super().request(method, params)
 
     monkeypatch.setattr(
         "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", _SlowAckClient
     )
+    monkeypatch.setattr(codex_native_executor, "_UNTRACKED_COMPACTION_RETRY_SECONDS", 0.0)
     _start_state(tmp_path)
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
 
@@ -4938,24 +4950,34 @@ async def test_interrupt_during_submission_stops_the_turn_codex_accepted(
         ]
 
     turn = asyncio.create_task(_run())
-    await asyncio.wait_for(submitting.wait(), timeout=5)
-    interrupt = asyncio.create_task(executor.interrupt_session("session"))
-    await asyncio.sleep(0)
-    assert not interrupt.done()
-    accept_turn.set()
+    interrupt: asyncio.Task[bool] | None = None
+    try:
+        await asyncio.wait_for(submitting.wait(), timeout=5)
+        assert _SlowAckClient.accepted_inputs == [[{"type": "text", "text": "hello"}]]
+        interrupt = asyncio.create_task(executor.interrupt_session("session"))
+        await asyncio.sleep(0)
+        assert not interrupt.done(), "Stop must wait for an accepted start's acknowledgement"
+        accept_turn.set()
 
-    assert await asyncio.wait_for(interrupt, timeout=5) is True
-    assert [type(event) for event in await turn] == [TurnComplete]
+        assert await asyncio.wait_for(interrupt, timeout=5) is True
+        assert [type(event) for event in await turn] == [TurnComplete]
+    finally:
+        accept_turn.set()
+        tasks = [turn, *([interrupt] if interrupt is not None else [])]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     accepted = read_bridge_state(tmp_path)
     assert accepted is not None
     assert [method for method, _params in _SlowAckClient.requests] == [
-        "turn/start",
+        *(["turn/start"] * (2 if refusal_kind is not None else 1)),
         "turn/interrupt",
     ]
-    assert _SlowAckClient.requests[1][1] == {
+    assert _SlowAckClient.requests[-1][1] == {
         "threadId": "thread_123",
         "turnId": accepted.active_turn_id,
     }
+    assert tmp_path not in codex_native_executor._TURN_STARTS_IN_FLIGHT
 
 
 @pytest.mark.asyncio
