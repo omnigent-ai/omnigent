@@ -361,6 +361,30 @@ def test_a_note_retries_past_a_slot_another_writer_took_first(tmp_path) -> None:
     assert fresh.read(0).collections == frozenset({"catalog", "progress"})
 
 
+def test_a_write_whose_change_note_loses_every_slot_is_refused_and_can_be_retried(
+    spaces: Fixture,
+) -> None:
+    owner = spaces.service(1)
+    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+
+    def every_slot_taken(path: str) -> None:
+        if "/.changes/" in path:
+            raise Conflict("slot taken by another writer", reason="concurrent_write")
+
+    spaces.store.before_create = every_slot_taken
+    with pytest.raises(Conflict) as refused:
+        call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+    spaces.store.before_create = None
+
+    assert refused.value.reason == "concurrent_write"
+    # The refused write committed no revision.
+    assert call(owner, app, "get", "catalog", id="c1") is None
+    # Once the slots are free, the same write goes through and is reported.
+    start = changes(owner, app)["cursor"]
+    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+    assert advance(owner, app, start)["changed"] == ["catalog"]
+
+
 def test_tracking_is_opt_in_so_other_roots_keep_no_change_log(tmp_path) -> None:
     store = LocalSpaceStore(str(tmp_path / "spaces"))
     space = store.create("alice@example.com", "Board")

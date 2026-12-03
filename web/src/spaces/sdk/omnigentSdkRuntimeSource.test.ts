@@ -1052,19 +1052,49 @@ describe("omnigent SDK runtime", () => {
       it("restores the 60 s safety read from the last read once the feed recovers", async () => {
         client.data.collection("cards").watch(() => undefined, { intervalMs: 120_000 });
         await answerChangeCheck(hostPort);
-        await answerListReads(hostPort);
-        // A failed check, then a recovery with no change, at 9 s.
+        await answerListReads(hostPort); // last read at 0; the safety read is due at 60 s
+        // The feed fails from 3 s, and the 60 s read completes while it is still failing.
         await vi.advanceTimersByTimeAsync(3_000);
         await answerChangeCheck(hostPort, "unavailable");
-        await vi.advanceTimersByTimeAsync(6_000);
+        await vi.advanceTimersByTimeAsync(57_000);
+        await answerListReads(hostPort);
+        // Recovery at 75 s with no change: the read must come back to 60 s after the last read.
+        await vi.advanceTimersByTimeAsync(15_000);
         await answerChangeCheck(hostPort, { ...RESYNC_ANSWER, resync: false, changed: [] });
         const reads = requestsWithMethod(hostPort, "data.v1.list").length;
 
-        await vi.advanceTimersByTimeAsync(50_000);
+        await vi.advanceTimersByTimeAsync(44_000);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(reads);
         await vi.advanceTimersByTimeAsync(1_000);
 
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(reads + 1);
+      });
+      it("coalesces changes that arrive during an outstanding read into one follow-up read", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        const first = requestsWithMethod(hostPort, "data.v1.list").length;
+
+        // Two changes for cards arrive while the first read is still in flight.
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, {
+          ...RESYNC_ANSWER,
+          resync: false,
+          cursor: "c1.app-1.1.0",
+          changed: ["cards"],
+        });
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, {
+          ...RESYNC_ANSWER,
+          resync: false,
+          cursor: "c1.app-1.2.0",
+          changed: ["cards"],
+        });
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first);
+
+        await answerListReads(hostPort);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 1);
+        await answerListReads(hostPort);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 1);
       });
 
       it("stops a watch refused for good while a change for it is pending, even after a resync", async () => {
