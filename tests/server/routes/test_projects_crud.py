@@ -787,6 +787,34 @@ async def test_a_deleted_orchestrator_comes_back_but_an_archived_one_waits(
     )
 
 
+async def test_a_rollover_is_refused_while_the_lead_compacts(
+    project_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Roll over button says why it can't run mid-compaction instead of racing it."""
+    from omnigent.server import project_orchestrator_rollover as rollover
+
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    lead = created["main_session_id"]
+
+    async def owner_may_roll_over(request, user_id, conv, permission_store):
+        del request, user_id, conv, permission_store
+
+    # Who may roll over is tested elsewhere; this fixture has no signed-in owner.
+    monkeypatch.setattr(rollover, "authorize_rollover", owner_may_roll_over)
+    compacting = asyncio.create_task(asyncio.sleep(3600))
+    monkeypatch.setitem(rollover._pending_compactions, lead, compacting)
+    try:
+        refused = await project_client.post(
+            f"/v1/sessions/{lead}/events", json={"type": "rollover_orchestrator", "data": {}}
+        )
+    finally:
+        compacting.cancel()
+
+    assert refused.status_code == 409, refused.text
+    assert "compacting its history right now" in refused.text
+    assert not rollover.rollover_pending(lead)
+
+
 async def test_a_comment_ccing_a_persona_reaches_only_that_personas_session(
     project_client: httpx.AsyncClient, project_app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:

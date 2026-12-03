@@ -224,11 +224,16 @@ def compact_slash_command(instructions: str | None) -> str:
     """Return ``/compact``, followed by what the summary must keep when given.
 
     :param instructions: Focus text for the summary, e.g. ``"Keep every open
-        ticket"``. Whitespace, newlines included, is folded to single spaces and
-        the text is cut to :data:`_COMPACT_INSTRUCTIONS_MAX_CHARS`.
+        ticket"``. Non-printable characters are dropped, whitespace (newlines
+        included) is folded to single spaces, and the text is cut to
+        :data:`_COMPACT_INSTRUCTIONS_MAX_CHARS`.
     :returns: A single-line slash command, e.g. ``"/compact Keep every open ticket"``.
     """
-    focus = " ".join((instructions or "").split())[:_COMPACT_INSTRUCTIONS_MAX_CHARS].rstrip()
+    # Control characters such as ESC would act as keystrokes in the terminal, so they go.
+    printable = "".join(
+        char for char in (instructions or "") if char.isprintable() or char.isspace()
+    )
+    focus = " ".join(printable.split())[:_COMPACT_INSTRUCTIONS_MAX_CHARS].rstrip()
     return f"/compact {focus}" if focus else "/compact"
 
 

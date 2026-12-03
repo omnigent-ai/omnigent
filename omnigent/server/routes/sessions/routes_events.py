@@ -1564,6 +1564,12 @@ def register_events_routes(
                 projects=project_store,
             )
             await rollover.authorize_rollover(request, user_id, conv, permission_store)
+            if rollover.compaction_blocks_rollover(session_id):
+                raise OmnigentError(
+                    "The Lead is compacting its history right now. "
+                    "Roll it over once that finishes.",
+                    code=ErrorCode.CONFLICT,
+                )
             notes = body.data.get("notes") if isinstance(body.data, dict) else None
             reason = (
                 "requested by the orchestrator"

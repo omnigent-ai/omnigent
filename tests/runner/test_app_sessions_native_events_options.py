@@ -4634,6 +4634,8 @@ def test_compact_focus_text_is_one_capped_line() -> None:
 
     assert compact_slash_command(None) == "/compact"
     assert compact_slash_command(" \n ") == "/compact"
+    # An escape or bell would act as a keystroke in the terminal.
+    assert compact_slash_command("Keep\x1b the\x07 board\x00") == "/compact Keep the board"
     long_command = compact_slash_command("keep " * 200)
     assert "\n" not in long_command
     assert len(long_command) <= len("/compact ") + _COMPACT_INSTRUCTIONS_MAX_CHARS

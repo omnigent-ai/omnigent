@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import hashlib
 import logging
 import os
 import time
@@ -187,6 +188,21 @@ def compaction_pending(session_id: str) -> bool:
     """Whether *session_id* is waiting to compact in place or compacting now."""
     task = _pending_compactions.get(session_id)
     return task is not None and not task.done()
+
+
+def compaction_blocks_rollover(session_id: str) -> bool:
+    """Whether a pending compaction should keep *session_id* from rolling over now.
+
+    The compaction's own fallback, run from its task once it can't compact,
+    still rolls over.
+    """
+    if not compaction_pending(session_id):
+        return False
+    try:
+        current = asyncio.current_task()
+    except RuntimeError:
+        current = None
+    return current is not _pending_compactions.get(session_id)
 
 
 class _AutoSettings(NamedTuple):
@@ -842,15 +858,16 @@ async def _enqueue_message(
     *,
     first: bool,
     deliver: bool = True,
+    stable_id: str | None = None,
 ) -> None:
     from omnigent.server.schemas import SessionEventInput
 
+    data: dict[str, Any] = {"role": "user", "content": [{"type": "input_text", "text": text}]}
+    if stable_id is not None:
+        data["stable_id"] = stable_id
     await inputs.enqueue(
         session_id,
-        SessionEventInput(
-            type="message",
-            data={"role": "user", "content": [{"type": "input_text", "text": text}]},
-        ),
+        SessionEventInput(type="message", data=data),
         user_id=user_id,
         headers=Headers(),
         first=first,
@@ -908,7 +925,7 @@ def schedule_rollover(
     that has not fired; the automatic trigger re-arms it.
     """
     app = request.app
-    if rollover_pending(session_id):
+    if rollover_pending(session_id) or compaction_blocks_rollover(session_id):
         return False
     conversations, _, _, _ = _stores(app)
 
@@ -1106,9 +1123,33 @@ async def checkpoint_new_compaction(
         )
     finally:
         _checkpointing.discard(key)
-    await _enqueue_message(app, inputs, conv.id, text, user_id, first=False)
+    try:
+        await _enqueue_message(
+            app,
+            inputs,
+            conv.id,
+            text,
+            user_id,
+            first=False,
+            stable_id=checkpoint_stable_id(conv.id, latest_id),
+        )
+    except OmnigentError as exc:
+        if exc.code != ErrorCode.CONFLICT:
+            raise
+        # Another server already posted this boundary's checkpoint.
+        _logger.info("Checkpoint for %s after %s was already posted", conv.id, latest_id)
+        return conv
     _logger.info("Posted a checkpoint to orchestrator %s after compaction %s", conv.id, latest_id)
     return conv
+
+
+def checkpoint_stable_id(session_id: str, boundary_id: str) -> str:
+    """The message id of *session_id*'s checkpoint for *boundary_id*, the same on every server.
+
+    The conversation store keeps one item per id, so servers that each notice the
+    same compaction post one checkpoint between them.
+    """
+    return hashlib.sha256(f"lead-checkpoint:{session_id}:{boundary_id}".encode()).hexdigest()[:32]
 
 
 async def _compact_now(

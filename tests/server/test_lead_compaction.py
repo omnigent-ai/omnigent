@@ -13,6 +13,7 @@ import pytest
 
 from omnigent.entities.conversation import CompactionData, MessageData, NewConversationItem
 from omnigent.entities.project_ticket import CreateTicket, TicketActor, UpdateTicket
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import project_orchestrator_rollover as rollover
 from omnigent.server.project_orchestrator_rollover import (
     _CHECKPOINT_LIMITS,
@@ -49,15 +50,26 @@ def _compaction() -> NewConversationItem:
 
 
 class _Inputs:
-    """Records the messages the server queues for a session."""
+    """Records the messages the server queues, keeping one per stable id as the store does."""
 
     def __init__(self, conversations: SqlAlchemyConversationStore) -> None:
         self.conversations = conversations
         self.queued: list[tuple[str, str]] = []
+        self.by_stable_id: dict[str, str] = {}
 
     async def enqueue(self, session_id: str, event: Any, *, user_id: str | None, **_: Any) -> None:
         assert user_id == "alice", "a message queued with no user can't be delivered"
-        self.queued.append((session_id, event.data["content"][0]["text"]))
+        text = event.data["content"][0]["text"]
+        stable_id = event.data.get("stable_id")
+        if stable_id is not None and stable_id in self.by_stable_id:
+            if self.by_stable_id[stable_id] != text:
+                raise OmnigentError(
+                    "This input id already belongs to a different message", code=ErrorCode.CONFLICT
+                )
+            return
+        if stable_id is not None:
+            self.by_stable_id[stable_id] = text
+        self.queued.append((session_id, text))
 
     async def deliver_pending(self, app: Any, session_id: str) -> None:
         del app, session_id
@@ -294,3 +306,58 @@ def test_background_work_holds_off_a_rollover_but_not_a_compaction(
     assert not tool_reload._session_settled(session_id, "idle")
     assert tool_reload._session_settled(session_id, "idle", background_ok=True)
     assert not tool_reload._session_settled(session_id, "running", background_ok=True)
+
+
+async def test_two_servers_noticing_the_same_compaction_post_one_checkpoint(db_uri) -> None:
+    env = _setup(db_uri)
+    lead = await checkpoint_new_compaction(
+        env.app, env.project, env.conversations.get_conversation(env.lead.id), user_id="alice"
+    )
+    env.conversations.append(env.lead.id, [_compaction()])
+    boundary = env.conversations.list_items(env.lead.id, limit=1, order="desc", type="compaction")
+    boundary_id = boundary.data[0].id
+
+    await checkpoint_new_compaction(env.app, env.project, lead, user_id="alice")
+    # A second server read the labels before the first wrote them, so it posts too.
+    env.conversations.set_labels(
+        env.lead.id,
+        {COMPACTION_SEEN_ITEM_LABEL: "none", COMPACTION_SEEN_POSITION_LABEL: "0"},
+    )
+    env.tickets.create(
+        env.project.id, CreateTicket(title="Filed in between"), TicketActor("alice")
+    )
+    await checkpoint_new_compaction(env.app, env.project, lead, user_id="alice")
+
+    assert len(env.inputs.queued) == 1, "one checkpoint per boundary, whichever server posts"
+    assert list(env.inputs.by_stable_id) == [
+        rollover.checkpoint_stable_id(env.lead.id, boundary_id)
+    ]
+
+
+async def test_a_manual_rollover_waits_for_a_pending_compaction(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _setup(db_uri)
+    request = SimpleNamespace(app=env.app)
+
+    async def never_idle(conversations, session_id, action, *, background_ok=False):
+        return None
+
+    monkeypatch.setattr(rollover, "_wait_until_idle", never_idle)
+    results: list[bool] = []
+
+    async def compacting() -> None:
+        await started.wait()
+        # The compaction's own fallback still rolls over.
+        results.append(rollover.schedule_rollover(request, env.lead.id, user_id="alice"))
+
+    started = asyncio.Event()
+    task = asyncio.create_task(compacting())
+    monkeypatch.setitem(rollover._pending_compactions, env.lead.id, task)
+
+    assert rollover.compaction_blocks_rollover(env.lead.id)
+    assert not rollover.schedule_rollover(request, env.lead.id, user_id="alice")
+    assert not rollover.rollover_pending(env.lead.id)
+    started.set()
+    await task
+    assert results == [True]
