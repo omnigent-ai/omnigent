@@ -723,12 +723,23 @@ _LONE_CHAT_TOP_JS = """() => {
   const transcript = document.querySelector(".session-chat-transcript");
   const firstUser = document.querySelector('[data-role="user"]');
   const switchHost = row.querySelector("[data-chat-pane-view-toggle-host]");
+  // What a click lands on: beside the switch in the row, and on the switch itself.
+  const rowBox = box(row);
+  const switchBox = box(switchHost);
+  const rowMiddle = rowBox.top + rowBox.height / 2;
+  const besideSwitch = document.elementFromPoint(switchBox.left - 40, rowMiddle);
+  const onSwitch = document.elementFromPoint(
+    switchBox.left + switchBox.width / 2,
+    switchBox.top + switchBox.height / 2,
+  );
   return {
+    besideSwitchInTranscript: transcript.contains(besideSwitch),
+    onSwitchInSwitch: switchHost.contains(onSwitch),
     background: getComputedStyle(row).backgroundColor,
     rowTop: box(row).top,
     transcriptTop: box(transcript).top,
     scrollTop: transcript.querySelector(".transcript-hide-native-scrollbar").scrollTop,
-    switchBottom: box(switchHost).bottom,
+    switchBottom: switchBox.bottom,
     firstUserTop: box(firstUser).top,
   };
 }"""
@@ -763,6 +774,9 @@ def test_a_lone_terminal_first_chat_scrolls_up_under_its_switch(
     assert reading["background"] == "rgba(0, 0, 0, 0)", reading
     assert abs(reading["transcriptTop"] - reading["rowTop"]) <= 1, reading
     assert reading["scrollTop"] > 0, reading
+    # Clicks beside the switch reach the transcript under the row; the switch keeps its own.
+    assert reading["besideSwitchInTranscript"], reading
+    assert reading["onSwitchInSwitch"], reading
     _capture(page, f"lone-chat-under-switch-{scheme}")
 
     # Scrolled to the top, the first message starts below the switch.

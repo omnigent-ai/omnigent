@@ -1,8 +1,6 @@
-// The chat pane's own row with floating panes, at the top of a terminal-first session's card:
-// it names the pane and holds the Chat/Terminal switch at its end, moved from the header. While
-// the agent pane's row holds the switch instead, as Terminal shows it, this row hides, so the
-// card has one toolbar. Over the chat it floats with no band of its own, so the transcript
-// scrolls up to the card's top under it.
+// A terminal-first chat card's own row with floating panes, holding the Chat/Terminal switch.
+// It hides while the agent pane's row holds the switch, as in Terminal, so the card has one
+// toolbar; over the chat it floats, so the transcript scrolls up beneath it.
 
 import { useCallback, useState } from "react";
 
