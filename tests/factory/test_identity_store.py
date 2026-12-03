@@ -22,6 +22,7 @@ from omnigent.factory.identity_store import (
     SESSION_OVERRIDE_KEYS,
     SqlAlchemyProjectIdentityStore,
 )
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 OWNER = "owner@example.com"
@@ -110,12 +111,15 @@ def _refused(code: str, call: Any, *args: Any, **kwargs: Any) -> None:
 
 
 def test_the_lead_is_one_reserved_row_that_inherits_every_default(
-    store: SqlAlchemyProjectIdentityStore, project: str
+    store: SqlAlchemyProjectIdentityStore, project: str, db_uri: str
 ) -> None:
-    lead = store.ensure_lead(project, actor_user_id=OWNER)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=OWNER, changes={"enabled": True}
+    )
+    lead = store.get_lead(project, actor_user_id=OWNER)
     assert (lead.id, lead.name, lead.is_lead) == (LEAD_IDENTITY_UUID, LEAD_NAME, True)
     assert lead.session_overrides == {} and lead.instructions == ""
-    assert store.ensure_lead(project, actor_user_id=OWNER) == lead
+    assert store.get_lead(project, actor_user_id=OWNER) == lead
     assert [identity.id for identity in store.list_identities(project).items] == [lead.id]
     _refused(
         ErrorCode.INVALID_INPUT,
@@ -129,8 +133,7 @@ def test_the_lead_is_one_reserved_row_that_inherits_every_default(
         project, lead.id, actor_user_id=OWNER, instructions="Ship the beta."
     )
     assert charter is not None and charter.instructions == "Ship the beta."
-    # The Lead runs as the owner: only the owner sets its charter, retires it or adds it
-    # back, and agents can't edit it.
+    # Only the owner sets the Lead's charter, and agents can't edit it.
     for actor, by_agent in ((MANAGER, False), (OWNER, True)):
         _refused(
             ErrorCode.FORBIDDEN,
@@ -151,16 +154,22 @@ def test_the_lead_is_one_reserved_row_that_inherits_every_default(
             by_agent=by_agent,
         )
     assert store.get_identity(project, lead.id) == charter
-    _refused(ErrorCode.FORBIDDEN, store.ensure_lead, project, actor_user_id=MANAGER)
-    assert store.ensure_lead(project, actor_user_id=OWNER).instructions == "Ship the beta."
-    _refused(ErrorCode.NOT_FOUND, store.ensure_lead, uuid.uuid4().hex, actor_user_id=OWNER)
+    _refused(ErrorCode.FORBIDDEN, store.get_lead, project, actor_user_id=MANAGER)
+    assert store.get_lead(project, actor_user_id=OWNER).instructions == "Ship the beta."
+    _refused(ErrorCode.NOT_FOUND, store.get_lead, uuid.uuid4().hex, actor_user_id=OWNER)
 
 
 def test_identities_have_unique_names_and_a_bounded_count(
-    store: SqlAlchemyProjectIdentityStore, project: str, monkeypatch: pytest.MonkeyPatch
+    store: SqlAlchemyProjectIdentityStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
 ) -> None:
     monkeypatch.setattr(identity_store, "IDENTITY_MAX_COUNT", 2)
-    store.ensure_lead(project, actor_user_id=OWNER)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=OWNER, changes={"enabled": True}
+    )
+    store.get_lead(project, actor_user_id=OWNER)
     reviewer = store.create_identity(
         project, actor_user_id=OWNER, name="  Code   Reviewer ", instructions=" Review PRs. "
     )
@@ -221,25 +230,25 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
     )
     assert existing.session_overrides == safe
     # Keep persistence checks here; the full invalid-value matrix is tested without a DB.
-    for args in NONEMPTY_LAUNCH_ARGS:
-        overrides = {"permission_mode": "plan", "terminal_launch_args": args}
-        _refused(
-            ErrorCode.INVALID_INPUT,
-            store.create_identity,
-            project,
-            actor_user_id=OWNER,
-            name="Nonempty arguments",
-            session_overrides=overrides,
-        )
-        _refused(
-            ErrorCode.INVALID_INPUT,
-            store.update_identity,
-            project,
-            existing.id,
-            actor_user_id=OWNER,
-            session_overrides=overrides,
-        )
-        assert store.get_identity(project, existing.id) == existing
+    overrides = {"permission_mode": "plan", "terminal_launch_args": ["--verbose"]}
+    _refused(
+        ErrorCode.INVALID_INPUT,
+        store.create_identity,
+        project,
+        actor_user_id=OWNER,
+        name="Nonempty arguments",
+        session_overrides=overrides,
+    )
+    assert store.list_identities(project).items == [existing]
+    _refused(
+        ErrorCode.INVALID_INPUT,
+        store.update_identity,
+        project,
+        existing.id,
+        actor_user_id=OWNER,
+        session_overrides=overrides,
+    )
+    assert store.get_identity(project, existing.id) == existing
     replaced = store.update_identity(
         project, existing.id, actor_user_id=OWNER, session_overrides={"terminal_launch_args": []}
     )
@@ -463,7 +472,10 @@ def test_listing_pages_by_creation_and_deletes_run_in_batches(
 ) -> None:
     monkeypatch.setattr(identity_store, "DELETE_BATCH", 2)
     monkeypatch.setattr(identity_store, "now_epoch", lambda: 1_800_000_000)
-    made = [store.ensure_lead(project, actor_user_id=OWNER)] + [
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=OWNER, changes={"enabled": True}
+    )
+    made = [store.get_lead(project, actor_user_id=OWNER)] + [
         store.create_identity(project, actor_user_id=OWNER, name=f"Role {index}")
         for index in range(4)
     ]
@@ -511,7 +523,10 @@ def test_listing_pages_by_creation_and_deletes_run_in_batches(
 
     other = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(other, "Other", OWNER)
-    store.ensure_lead(other, actor_user_id=OWNER)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        other, actor_user_id=OWNER, changes={"enabled": True}
+    )
+    store.get_lead(other, actor_user_id=OWNER)
     batch_limits: list[int | None] = []
     batch_sizes: list[int] = []
 
@@ -542,17 +557,23 @@ def test_identities_are_scoped_to_their_workspace(db_uri: str) -> None:
     with workspace_scope(1):
         project = uuid.uuid4().hex
         SqlAlchemyProjectStore(db_uri).create(project, "W1", OWNER)
-        lead = store.ensure_lead(project, actor_user_id=OWNER)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project, actor_user_id=OWNER, changes={"enabled": True}
+        )
+        lead = store.get_lead(project, actor_user_id=OWNER)
     with workspace_scope(2):
         assert store.get_identity(project, lead.id) is None
         assert store.list_identities(project).items == []
-        _refused(ErrorCode.NOT_FOUND, store.ensure_lead, project, actor_user_id=OWNER)
+        _refused(ErrorCode.NOT_FOUND, store.get_lead, project, actor_user_id=OWNER)
 
 
 def test_every_read_names_a_key_or_carries_a_limit(
-    store: SqlAlchemyProjectIdentityStore, project: str
+    store: SqlAlchemyProjectIdentityStore, project: str, db_uri: str
 ) -> None:
-    store.ensure_lead(project, actor_user_id=OWNER)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=OWNER, changes={"enabled": True}
+    )
+    store.get_lead(project, actor_user_id=OWNER)
     statements: list[str] = []
 
     def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:

@@ -1,6 +1,7 @@
 // The space templates as cards. Templates are previewed before use.
 import { useId, useMemo, useState } from "react";
 import {
+  BugIcon,
   ChartLineIcon,
   FilePlusIcon,
   HistoryIcon,
@@ -51,6 +52,7 @@ const TEMPLATE_ICONS: Record<SpaceTemplate["id"], LucideIcon> = {
   "where-was-i": HistoryIcon,
   "data-story": ChartLineIcon,
   "hill-climber": MountainIcon,
+  "bug-burndown": BugIcon,
   blank: FilePlusIcon,
 };
 

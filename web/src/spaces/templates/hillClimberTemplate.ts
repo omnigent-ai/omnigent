@@ -4,7 +4,16 @@
 // them free of backticks, `${`, and unescaped backslashes.
 
 import type { CreateSpaceRevisionRequest } from "../api/spaceApi";
-import { SPACE_KIT_HELPERS } from "./templateKit";
+import {
+  checkingForStallsGuide,
+  SPACE_CHART_HELPERS,
+  SPACE_INTERACTION_HELPERS,
+  SPACE_KIT_HELPERS,
+  SPACE_QUESTION_HELPERS,
+  SPACE_TASK_HELPERS,
+  waitingOnPersonGuide,
+  workingInParallelGuide,
+} from "./templateKit";
 
 export const HILL_CLIMBER_CLIMBS_COLLECTION = "climbs";
 export const HILL_CLIMBER_SUGGESTIONS_COLLECTION = "suggestions";
@@ -367,6 +376,12 @@ const PAGE_SCRIPT = `
   const OPEN = ["pending", "queued", "running", "needs_input"];
   const NEEDS = ["needs_approval", "needs_input", "blocked"];
   const COLLS = ["climbs", "suggestions", "hypotheses", "tasks", "series"];
+  // The space bridge allows 240 requests per rolling minute. In steady state, first-page polls
+  // and the once-a-minute walks (staggered so they tend not to line up) stay near 100 per
+  // minute; the climb itself keeps the fastest poll. A budget test pins these numbers.
+  const POLL_INTERVAL_MS = { climbs: 3000, hypotheses: 5000, tasks: 5000, series: 15000, suggestions: 15000 };
+  const WALK_EVERY_MS = 60000;
+  const WALK_STAGGER_MS = 3000;
   // The host limits serialized action params to 8 KiB; leave 128 bytes of headroom.
   const ACTION_PARAMS_BUDGET = 8192 - 128;
   const ACTION_TEXT_FIELDS = { scan_sessions: ["hint", 500], evaluate_climb: ["context", 4000], revise_plan: ["feedback", 4000], start_climb: ["note", 4000], respond_to_task: ["text", 4000] };
@@ -375,6 +390,11 @@ const PAGE_SCRIPT = `
     ${SPACE_KIT_HELPERS}
     return { watchEveryPage, mergeKnown };
   })();
+
+  ${SPACE_INTERACTION_HELPERS}
+  ${SPACE_QUESTION_HELPERS}
+  ${SPACE_TASK_HELPERS}
+  const chartHelpers = (() => { ${SPACE_CHART_HELPERS} return { niceTicks, metricChartBounds, metricChartReferences }; })();
 
   // ---------- tiny DOM helper ----------
   function h(tag, attrs, ...kids) {
@@ -549,16 +569,6 @@ const PAGE_SCRIPT = `
   const canAct = () => client.can("action");
   const cols = Object.fromEntries(COLLS.map((n) => [n, client.data.collection(n)]));
 
-  const isGate = (error) => !!error && error.code === "PERMISSION_DENIED" && /click/i.test(error.message || "");
-  const definitelyRejected = (error) => !!error && ["PERMISSION_DENIED", "UNAUTHENTICATED", "INVALID_ARGUMENT", "UNSUPPORTED", "REVISION_CHANGED", "CONSTRAINT_VIOLATION", "CONFLICT", "NOT_FOUND"].includes(error.code);
-  function msg(error) {
-    if (!error) return "Something went wrong.";
-    if (error.code === "PERMISSION_DENIED") return isGate(error) ? "That needs a fresh click. Press the button again." : (error.message || "You don't have access to do that.");
-    if (error.code === "REVISION_CHANGED") return "The space was updated. Reopen it to continue.";
-    if (error.code === "CONSTRAINT_VIOLATION") return error.message || "That change breaks one of the space's rules.";
-    return error.message || String(error);
-  }
-
   // ---------- state ----------
   const live = Object.fromEntries(COLLS.map((n) => [n, new Map()]));
   let store = live;
@@ -589,22 +599,11 @@ const PAGE_SCRIPT = `
     setTimeout(() => { renderQueued = false; render(); }, 16);
   }
 
-  function setLocal(name, doc) { fresh.set(name + "/" + doc.id, { doc, until: Date.now() + 15000 }); live[name].set(doc.id, doc); if (name === "climbs") invalidatePreStartRetries(live.climbs); scheduleRender(); }
-  function setDeleted(name, id) { fresh.set(name + "/" + id, { doc: null, until: Date.now() + 15000 }); live[name].delete(id); if (name === "climbs") { retireObservedTarget(id); invalidatePreStartRetries(live.climbs); } scheduleRender(); }
+  function setLocal(name, doc) { markFresh(fresh, name, doc.id, doc); live[name].set(doc.id, doc); if (name === "climbs") invalidatePreStartRetries(live.climbs); scheduleRender(); }
+  function setDeleted(name, id) { markFresh(fresh, name, id, null); live[name].delete(id); if (name === "climbs") { retireObservedTarget(id); invalidatePreStartRetries(live.climbs); } scheduleRender(); }
 
   function applySnapshot(name, items, complete) {
-    const known = Object.fromEntries(live[name]);
-    const map = new Map(Object.entries(pagination.mergeKnown(known, items, complete)));
-    const now = Date.now();
-    for (const [key, f] of fresh) {
-      const slash = key.indexOf("/");
-      if (key.slice(0, slash) !== name) continue;
-      if (f.until < now) { fresh.delete(key); continue; }
-      const id = key.slice(slash + 1);
-      if (f.doc === null) { map.delete(id); continue; }
-      const inc = map.get(id);
-      if (!inc || inc.updatedAt < f.doc.updatedAt) map.set(id, f.doc);
-    }
+    const map = mergeSnapshot(pagination.mergeKnown, live[name], items, complete, fresh, name, Date.now());
     if (name === "climbs") { for (const id of map.keys()) retireObservedTarget(id); invalidatePreStartRetries(map); }
     if (name === "tasks") {
       for (const [id, sent] of sentAnswers) {
@@ -638,93 +637,27 @@ const PAGE_SCRIPT = `
     pagination.watchEveryPage(collection, (items, complete) => {
       applySnapshot(name, items, complete);
       if (!loaded.__first && COLLS.every((n) => loaded[n])) { loaded.__first = true; scheduleRender(); }
-    }, { intervalMs: 3000, limit: 100, walkEveryMs: 12000, walkDelayMs: index * 300 });
+    }, { intervalMs: POLL_INTERVAL_MS[name], limit: 100, walkEveryMs: WALK_EVERY_MS, walkDelayMs: index * WALK_STAGGER_MS });
   });
 
-  let trackWatches = [];
-  function watchTracked() {
-    trackWatches.forEach((watch) => watch.dispose());
-    trackWatches = [];
-    for (let i = 0; i < tracked.length; i += 20) {
-      trackWatches.push(client.agent.watch((s) => mergeActions(s.items), { actionIds: tracked.slice(i, i + 20), intervalMs: 2500 }));
-    }
-  }
-  function stableParams(value) {
-    if (Array.isArray(value)) return value.map(stableParams);
-    if (!value || typeof value !== "object") return value;
-    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, stableParams(value[key])]));
-  }
-  function reconcileUnresolved(items) {
-    let changed = false;
-    for (const [key, request] of unresolvedRequests) {
-      const current = theClimb();
-      if (!current || current.id !== request.binding.targetId || (current.createdAt || null) !== request.binding.createdAt) continue;
-      const match = (items || []).some((item) => {
-        const at = Date.parse(item.requestedAt || item.requested_at || "");
-        const itemParams = item.params || {};
-        // New requests have a unique ID; legacy requests require a post-send timestamp.
-        const sameId = request.requestId ? itemParams.request_id === request.requestId : !itemParams.request_id && isFinite(at) && at >= request.startedAt;
-        return ["done", "failed", "cancelled", "finished_unreported", "interrupted"].includes(item.status)
-          && item.action === request.name && sameId && !request.seen.has(item.id)
-          && JSON.stringify(stableParams(itemParams)) === request.params;
-      });
-      if (!match) continue;
-      unresolved.delete(key); unresolvedTargets.delete(key); unresolvedRequests.delete(key);
-      errs.set(key, { message: "The earlier request finished. Review the current plan before continuing." });
-      changed = true;
-    }
-    return changed;
-  }
-  function mergeActions(items) {
-    let changed = false, finished = false;
-    for (const it of items || []) {
-      const prev = actions.get(it.id);
-      // A slower watch can return an older open state after another saw completion.
-      if (prev && !OPEN.includes(prev.status) && OPEN.includes(it.status)) continue;
-      if (!prev || prev.status !== it.status || prev.summary !== it.summary) changed = true;
-      actions.set(it.id, it);
-      const index = tracked.indexOf(it.id);
-      if (index !== -1 && !OPEN.includes(it.status)) { tracked.splice(index, 1); finished = true; }
-    }
-    // Retain recent terminal states for status messages, but never discard an open action.
-    const terminal = [...actions.values()].filter((action) => !OPEN.includes(action.status));
-    for (const old of terminal.slice(0, Math.max(0, terminal.length - 30))) {
-      actions.delete(old.id);
-      const index = recent.indexOf(old.id);
-      if (index !== -1) recent.splice(index, 1);
-    }
-    if (finished) watchTracked();
-    if (reconcileUnresolved(items)) changed = true;
-    if (changed) scheduleRender();
-  }
-  try { client.agent.watch((s) => mergeActions(s.items), { intervalMs: 4000 }); } catch (_) {}
-  function track(id) {
-    if (!tracked.includes(id)) tracked.push(id);
-    const index = recent.indexOf(id);
-    if (index !== -1) recent.splice(index, 1);
-    recent.push(id);
-    watchTracked();
-  }
-  function openAction(name) {
-    if (ui.demo) return null;
-    for (const a of actions.values()) if (a.action === name && OPEN.includes(a.status)) return a;
-    return null;
-  }
-  function lastTracked(...names) {
-    if (ui.demo) return null;
-    for (let i = recent.length - 1; i >= 0; i--) {
-      const a = actions.get(recent[i]);
-      if (a && names.includes(a.action)) return a;
-    }
-    return null;
-  }
+  const { act, openAction, lastTracked, reconcileUnresolved } = createActionTools({
+    client, actions, tracked, recent, busy, unresolved, unresolvedByKey: unresolvedAnswers, unresolvedTargets, unresolvedRequests, errs, scheduleRender,
+    isDisabled: () => ui.demo || ui.preview, hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "reset", openStatuses: OPEN,
+    isKeyProtected: (key, name) => name === "respond_to_task", retryBlockedReason: preStartRetryBlock,
+    retryUnknownMessage: "Retry to check its outcome before discarding the target.", retryKeyUnknownMessage: "Retry to check its outcome before answering this task again.",
+    recoveredMessage: "The earlier request finished. Review the current plan before continuing.", bindingChangedMessage: "The target or plan changed. Review it before continuing.",
+    currentTarget: theClimb, bindingFor: preStartBinding, sameBinding: samePreStartBinding,
+    sameTarget: (binding) => { const c = theClimb(); return !!c && c.id === binding.targetId && (c.createdAt || null) === binding.createdAt; },
+    invalidateRetries: () => invalidatePreStartRetries(live.climbs),
+    taskQuestion, getTask: (id) => live.tasks.get(id), questionChanged, answerLock, randomId,
+    textFields: ACTION_TEXT_FIELDS, paramsBudget: ACTION_PARAMS_BUDGET,
+  });
 
   function preStartBinding(key, c) {
-    return { targetId: c ? c.id : null, createdAt: c ? c.createdAt || null : null, revision: key === "eval" ? null : c && c.value.plan ? c.value.plan.revision ?? null : null };
+    return recordBinding(c, key === "eval" ? null : c && c.value.plan ? c.value.plan.revision ?? null : null);
   }
   function samePreStartBinding(key, binding, c) {
-    const current = preStartBinding(key, c);
-    return !!binding && !!c && binding.targetId === current.targetId && binding.createdAt === current.createdAt && binding.revision === current.revision;
+    return sameRecordBinding(binding, c, key === "eval" ? null : c && c.value.plan ? c.value.plan.revision ?? null : null);
   }
   function invalidatePreStartRetries(climbs) {
     const current = newestClimb(climbs);
@@ -748,71 +681,6 @@ const PAGE_SCRIPT = `
     if ([...actions.values()].some((a) => OPEN.includes(a.status) && Object.values(names).includes(a.action) && !(unresolved.has(key) && a.action === names[key]))) return "Another pre-start action is still running.";
     return "";
   }
-  async function act(key, name, params, idem, onAccepted, retrying, question, originalBinding) {
-    const preStart = ["eval", "rev", "go"].includes(key);
-    const answer = name === "respond_to_task";
-    const pending = preStart ? unresolved : answer ? unresolvedAnswers : null;
-    const lock = answer ? answerLock(key, question) : key;
-    if (ui.demo || ui.preview || busy.has(lock) || (preStart && busy.has("reset"))) return null;
-    if (preStart && unresolved.size && !(retrying && unresolved.has(key))) return null;
-    if (answer) {
-      const doc = live.tasks.get(params.task_id);
-      if (!doc || taskQuestion(doc.value) !== question) { questionChanged(params.task_id, question); return null; }
-      const prior = unresolvedAnswers.get(key);
-      if (prior && prior.question === question && !retrying) return null;
-    }
-    if (preStart && retrying && preStartRetryBlock(key, originalBinding)) { scheduleRender(); return null; }
-    if (preStart && originalBinding && !samePreStartBinding(key, originalBinding, theClimb())) {
-      errs.set(key, { message: "The target or plan changed. Review it before continuing." });
-      scheduleRender(); return null;
-    }
-    const binding = preStart ? originalBinding || preStartBinding(key, theClimb()) : null;
-    const targetId = binding && binding.targetId;
-    if (preStart && !retrying) params = Object.assign({}, params, { request_id: randomId("request") });
-    const textField = ACTION_TEXT_FIELDS[name];
-    const charsOver = textField && typeof params[textField[0]] === "string" ? Array.from(params[textField[0]]).length - textField[1] : 0;
-    const bytesOver = jsonBytes(params) - ACTION_PARAMS_BUDGET;
-    if (charsOver > 0 || bytesOver > 0) {
-      const count = charsOver > 0 ? charsOver : bytesOver;
-      const unit = charsOver > 0 ? "character" : "byte";
-      errs.set(key, { question, binding, message: "This is too long to send (" + count + " " + unit + (count === 1 ? "" : "s") + " over). Shorten it and try again." });
-      scheduleRender(); return null;
-    }
-    const attempt = preStart ? unresolvedRequests.get(key) || { name, params: JSON.stringify(stableParams(params)), requestId: params.request_id || null, startedAt: Date.now(), seen: new Set(actions.keys()), binding } : null;
-    busy.add(lock); errs.delete(key); scheduleRender();
-    let receipt;
-    try {
-      receipt = await client.agent.request(name, params, idem ? { idempotencyKey: idem } : undefined);
-      actions.set(receipt.actionId, { id: receipt.actionId, status: "pending", action: name, params, summary: null, sessionIds: [] });
-      track(receipt.actionId);
-      if (pending && (!answer || pending.get(key)?.question === question)) pending.delete(key);
-      if (preStart) { unresolvedTargets.delete(key); unresolvedRequests.delete(key); }
-    } catch (error) {
-      const current = answer && live.tasks.get(params.task_id);
-      if (answer && (!current || taskQuestion(current.value) !== question)) { questionChanged(params.task_id, question); return null; }
-      // These failures reject before accepting this request; transport and unknown failures may not.
-      const definite = definitelyRejected(error);
-      const prior = pending && pending.get(key);
-      const same = prior && (!answer || prior.question === question);
-      const uncertain = pending && (same || !definite);
-      const operationId = same ? (answer ? prior.operationId : prior) : (error && error.operationId) || idem;
-      if (uncertain) {
-        pending.set(key, answer ? { taskId: params.task_id, question, operationId: operationId || null } : operationId || null);
-        if (preStart && !unresolvedTargets.has(key)) unresolvedTargets.set(key, targetId);
-        if (preStart && !unresolvedRequests.has(key)) unresolvedRequests.set(key, attempt);
-      }
-      const next = preStart ? "discarding the target" : "answering this task again";
-      const message = uncertain ? "The request may have been accepted. " + (operationId ? "Retry to check its outcome before " + next + "." : "Its outcome cannot be verified here; check action progress before leaving.") : isGate(error) ? msg(error) : "Could not send the request: " + msg(error);
-      errs.set(key, { question, binding, gate: isGate(error), message, retry: !uncertain || operationId ? () => act(key, name, params, operationId, onAccepted, true, question, binding) : null });
-      if (preStart) {
-        invalidatePreStartRetries(live.climbs);
-        if (reconcileUnresolved([...actions.values()])) scheduleRender();
-      }
-      return null;
-    } finally { busy.delete(lock); scheduleRender(); }
-    if (onAccepted && (!preStart || samePreStartBinding(key, binding, theClimb()))) await onAccepted();
-    return receipt;
-  }
   async function run(key, fn, prefix, lock, question) {
     lock = lock || key;
     if (ui.demo || ui.preview || busy.has(lock)) return false;
@@ -831,8 +699,7 @@ const PAGE_SCRIPT = `
   function retireObservedTarget(id) {
     for (const key of Object.keys(pendingCreates)) {
       const pending = pendingCreates[key];
-      if ((key === "own" || key.startsWith("pick:")) && pending.id === id) {
-        pending.observed = true;
+      if ((key === "own" || key.startsWith("pick:")) && retireObservedCreate(pending, id)) {
         delete pendingCreates[key];
         errs.delete(key);
       }
@@ -840,23 +707,11 @@ const PAGE_SCRIPT = `
   }
   // A retry must reuse the exact request if the earlier create might have landed.
   async function createPending(name, key) {
-    const pending = pendingCreates[key];
-    try {
+    return settlePendingCreate(pendingCreates, key, (pending) => {
       const options = { idempotencyKey: pending.id };
       if (name === "climbs") options.id = pending.id;
-      const doc = await cols[name].create(pending.value, options);
-      if (pending.observed) return null;
-      if (pendingCreates[key] === pending) delete pendingCreates[key];
-      return doc;
-    } catch (error) {
-      if (pending.observed) return null;
-      if (!pending.uncertain && definitelyRejected(error) && pendingCreates[key] === pending) delete pendingCreates[key];
-      else {
-        pending.uncertain = true;
-        throw new Error("The earlier create may have succeeded. Retry to check the earlier request first. " + msg(error));
-      }
-      throw error;
-    }
+      return cols[name].create(pending.value, options);
+    }, msg);
   }
   function targetCreatePending() { return Object.keys(pendingCreates).some((key) => key === "own" || key.startsWith("pick:")); }
   function suggestionRecoveryBusy() { return busy.has("reset") || [...busy].some((key) => key.startsWith("offer:")); }
@@ -925,11 +780,7 @@ const PAGE_SCRIPT = `
     if (!sessionId || ui.demo) return null;
     return h("button", { type: "button", class: "small", onclick: () => client.navigation.openSession(sessionId, { display: "tab" }).catch(() => {}) }, label || "Open session");
   }
-  function confirmInline(prompt, yesLabel, onYes, disabled) {
-    return h("span", { class: "confirm" }, prompt,
-      h("button", { type: "button", class: "small danger", disabled, onclick: () => { ui.confirm = null; onYes(); } }, yesLabel),
-      h("button", { type: "button", class: "small", onclick: () => { ui.confirm = null; scheduleRender(); } }, "Cancel"));
-  }
+  const confirm = (prompt, yesLabel, onYes, disabled) => confirmInline(h, () => { ui.confirm = null; }, scheduleRender, prompt, yesLabel, onYes, disabled);
   function actionStatus(a, labels) {
     if (!a) return null;
     if (OPEN.includes(a.status)) {
@@ -958,48 +809,6 @@ const PAGE_SCRIPT = `
   function theClimb() { return newestClimb(store.climbs); }
   const mine = (coll, c) => [...store[coll].values()].filter((d) => c && d.value.climb_id === c.id);
   const primaryOf = (c) => { const all = mine("series", c); return all.find((s) => s.value.role === "primary") || all[0] || null; };
-  function taskQuestion(value) {
-    return JSON.stringify([value.status, value.title || "", value.kind || "", value.ask || "", value.detail || "", value.options || [], value.asked_at || ""]);
-  }
-  function questionDigest(value) {
-    const input = unescape(encodeURIComponent(value));
-    const length = Math.ceil((input.length + 9) / 64) * 64;
-    const bytes = new Uint8Array(length);
-    for (let i = 0; i < input.length; i++) bytes[i] = input.charCodeAt(i);
-    bytes[input.length] = 128;
-    const bits = input.length * 8;
-    for (let i = 0; i < 8; i++) bytes[length - 1 - i] = Math.floor(bits / Math.pow(256, i)) & 255;
-    const k = [
-      0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
-    ];
-    const state = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
-    const rotr = (x, n) => (x >>> n) | (x << (32 - n));
-    for (let offset = 0; offset < length; offset += 64) {
-      const words = new Uint32Array(64);
-      for (let i = 0; i < 16; i++) { const at = offset + i * 4; words[i] = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; }
-      for (let i = 16; i < 64; i++) {
-        const x = words[i - 15], y = words[i - 2];
-        words[i] = (words[i - 16] + (rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3)) + words[i - 7] + (rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10))) >>> 0;
-      }
-      let [a,b,c,d,e,f,g,h] = state;
-      for (let i = 0; i < 64; i++) {
-        const t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + words[i]) >>> 0;
-        const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
-        h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
-      }
-      const next = [a,b,c,d,e,f,g,h];
-      for (let i = 0; i < 8; i++) state[i] = (state[i] + next[i]) >>> 0;
-    }
-    return state.map((part) => part.toString(16).padStart(8, "0")).join("");
-  }
-  function answerLock(key, question) { return key + ":" + question; }
   function answerOf(t) { const sent = sentAnswers.get(t.id); return sent && sent.question === taskQuestion(t.value) ? sent.response : null; }
   function questionChanged(id, question, doc) {
     const sent = sentAnswers.get(id);
@@ -1017,6 +826,12 @@ const PAGE_SCRIPT = `
   }
   const waiting = (t) => NEEDS.includes(t.value.status) && !t.value.response && !answerOf(t);
   const waitingTasks = (c) => mine("tasks", c).filter(waiting).sort((a, b) => NEEDS.indexOf(a.value.status) - NEEDS.indexOf(b.value.status));
+  const { needsPanel, tasksCard } = createTaskCards({ h, ui, busy, drafts, field, respondTask,
+    refAttrs: (task, title) => refAttrs("tasks", task, title), badge, TASK, NEEDS, md, errLine,
+    getTasks: (c) => mine("tasks", c), getRelated: (t) => t.value.hypothesis_id && store.hypotheses.get(t.value.hypothesis_id),
+    sentAnswers, waiting, rel, openSessionBtn, detailsBox, questionOf: (task) => taskQuestion(task.value), lockFor: answerLock, answerOf,
+    isAnswerLocked: (key, question) => { const pending = unresolvedAnswers.get(key); return !!(pending && pending.question === question); },
+  });
   function workingAction() {
     const e = openAction("evaluate_climb"); if (e) return [e, "Checking the metric and where it can be measured, then drafting a plan…"];
     const r = openAction("revise_plan"); if (r) return [r, "Revising the plan with your feedback…"];
@@ -1305,70 +1120,25 @@ const PAGE_SCRIPT = `
       (p.risks || []).length ? [h("h4", {}, "Risks"), h("ul", { class: "small-text" }, p.risks.map((s) => h("li", {}, s)))] : null,
     ];
   }
-  function conversationCard(c, afterGrid) {
-    const fb = c.value.feedback || [];
-    if (!fb.length) return null;
-    const key = "conversation/" + c.id;
-    const expanded = !!ui.open[key];
-    return h("section", { class: "card", "aria-label": "Conversation", style: afterGrid ? "margin-top:14px" : "" },
-      h("h3", {}, "Conversation"),
-      (expanded ? fb : fb.slice(-3)).map((f) => h("div", { class: "item small-text" },
-        h("span", { class: "muted" }, (f.kind === "agent" ? "Agent" : f.by || "You") + (f.at ? " · " + rel(f.at) : "") + (f.kind === "go" ? " · said go" : "") + ": "), f.text)),
-      fb.length > 3 ? h("button", { type: "button", class: "small", "aria-expanded": expanded ? "true" : "false", onclick: () => { ui.open[key] = !expanded; scheduleRender(); } }, expanded ? "Show fewer" : "Show all (" + fb.length + ")") : null);
-  }
-  // The 30 KiB guard also holds operation metadata and reference-index updates.
-  const RECORD_BUDGET = 26 * 1024;
-  function jsonBytes(value) { return unescape(encodeURIComponent(JSON.stringify(value))).length; }
-  function fitFeedback(value, entry) {
-    value.feedback = (value.feedback || []).concat([entry]).slice(-50);
-    while (value.feedback.length > 1 && jsonBytes(value) > RECORD_BUDGET) value.feedback.shift();
-    if (jsonBytes(value) > RECORD_BUDGET) {
-      const chars = Array.from(entry.text);
-      let low = 0, high = chars.length;
-      while (low < high) {
-        const middle = Math.ceil((low + high) / 2);
-        entry.text = chars.slice(0, middle).join("");
-        if (jsonBytes(value) <= RECORD_BUDGET) low = middle; else high = middle - 1;
-      }
-      entry.text = chars.slice(0, low).join("");
-      if (!entry.text || jsonBytes(value) > RECORD_BUDGET) throw new Error("The climb has no room for this note.");
-    }
-  }
   // The action already carries the full answer; fit its saved copy within the guard budget.
-  function fitResponse(value) {
-    if (jsonBytes(value) <= RECORD_BUDGET) return;
-    const chars = Array.from(value.response.text || "");
-    let low = 0, high = chars.length;
-    while (low < high) {
-      const middle = Math.ceil((low + high) / 2);
-      value.response.text = chars.slice(0, middle).join("");
-      if (jsonBytes(value) <= RECORD_BUDGET) low = middle; else high = middle - 1;
-    }
-    value.response.text = chars.slice(0, low).join("");
-    if (jsonBytes(value) > RECORD_BUDGET) throw new Error("The task has no room to save this answer.");
-  }
+  function fitFeedback(value, entry) { fitTextList(value, "feedback", entry, 50, RECORD_BUDGET, "The climb has no room for this note."); }
+  function fitResponse(value) { fitTextToBytes(value, value.response, "text", RECORD_BUDGET, "The task has no room to save this answer."); }
   // Runs after the action request went out, so a failure here retries the note only.
   async function addFeedback(c, text, kind, draftId) {
-    if (!client.can("write") || !text) {
-      if (draftId && (drafts[draftId] || "").trim() === text) drafts[draftId] = "";
-      return true;
-    }
-    return run("fb", async () => {
-      await mutate("climbs", c.id, (v) => {
+    return saveTextEntry({ text, draftId, drafts, canWrite: client.can("write"), run, key: "fb",
+      errorPrefix: "Sent to the agent, but saving the note failed: ", save: () => mutate("climbs", c.id, (v) => {
         const last = (v.feedback || []).slice(-1)[0];
         if (last && last.kind === kind && last.text === text && Date.now() - (Date.parse(last.at || "") || 0) < 5 * 60 * 1000) return null;
         v.updated_at = nowIso();
         fitFeedback(v, Object.assign({ text, at: nowIso(), kind }, viewerName() ? { by: viewerName() } : {}));
         return v;
-      });
-      if (draftId && (drafts[draftId] || "").trim() === text) drafts[draftId] = "";
-    }, "Sent to the agent, but saving the note failed: ");
+      }) });
   }
   function discardBlocked() {
     return busy.has("reset") || busy.has("eval") || busy.has("rev") || busy.has("go") || unresolved.size > 0 || !!workingAction();
   }
   function changeTargetControl(c) {
-    if (ui.confirm === "reset") return confirmInline("Discard this target" + (c.value.plan ? " and its plan" : "") + "?", "Discard", () => resetTarget(c), discardBlocked());
+    if (ui.confirm === "reset") return confirm("Discard this target" + (c.value.plan ? " and its plan" : "") + "?", "Discard", () => resetTarget(c), discardBlocked());
     return h("button", { type: "button", "data-omnigent-requires": "write", disabled: discardBlocked(),
       onclick: () => { ui.confirm = "reset"; scheduleRender(); } }, busy.has("reset") ? "Discarding…" : "Pick a different target");
   }
@@ -1446,7 +1216,7 @@ const PAGE_SCRIPT = `
           changeTargetControl(c)),
         errLine("fb"), errLine("reset")));
     }
-    out.push(conversationCard(c, false));
+    out.push(conversationCard(h, ui.open, scheduleRender, rel, c.id, c.value.feedback, false));
     out.push(h("div", { class: "grid2" }, feasibilityCard(v), metricCard(v)));
     if (v.stage === "not_feasible") {
       const ctxId = "ctx-reeval";
@@ -1479,7 +1249,7 @@ const PAGE_SCRIPT = `
     if (v.stage === "climbing") buttons.push(h("button", { type: "button", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => control("pause") }, "Pause"));
     if (v.stage === "paused" || (copied && v.stage === "climbing")) buttons.push(h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => control("resume") }, "Resume"));
     if (v.stage !== "done") buttons.push(ui.confirm === "stop"
-      ? confirmInline("Stop the climb and wrap up?", "Stop", () => control("stop"), ctlBusy)
+      ? confirm("Stop the climb and wrap up?", "Stop", () => control("stop"), ctlBusy)
       : h("button", { type: "button", class: "danger", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => { ui.confirm = "stop"; scheduleRender(); } }, "Stop"));
     if (v.stage === "done") buttons.push(h("button", { type: "button", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => control("resume") }, "Climb further"));
     out.push(h("div", { class: "row", style: "margin-bottom:12px" }, buttons,
@@ -1500,73 +1270,11 @@ const PAGE_SCRIPT = `
     if (guards.length) out.push(h("div", { class: "grid2", style: "margin-bottom:14px" }, guards.map((g) => chartCard(seriesStats(g), true))));
 
     out.push(h("div", { class: "grid2" }, hypothesesCard(c, sugg), tasksCard(c)));
-    out.push(conversationCard(c, true));
+    out.push(conversationCard(h, ui.open, scheduleRender, rel, c.id, c.value.feedback, true));
     out.push(h("div", { style: (v.feedback || []).length ? "" : "margin-top:14px" },
       detailsBox("plan", "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : ""), [planBody(v)]),
       feasibilityCard(v, true), evidenceCard(v)));
     return out;
-  }
-  function needsPanel(items) {
-    return h("section", { class: "card attn attn-target", "aria-label": "Waiting on you" },
-      h("h3", {}, "⚑ Waiting on you (" + items.length + ")"),
-      h("p", { class: "sub small-text" }, "These are blocked until you answer. Approve, reject or reply here; the agent picks it up from there."),
-      items.map(needsTask));
-  }
-  function needsTask(t) {
-    const v = t.value;
-    const key = "resp:" + t.id;
-    const question = taskQuestion(v);
-    const sending = busy.has(answerLock(key + ":save", question)) || busy.has(answerLock(key + ":a", question));
-    const pending = unresolvedAnswers.get(key + ":a");
-    const locked = sending || !!(pending && pending.question === question);
-    const draftId = "resp-" + t.id;
-    const draftKey = answerLock(draftId, question);
-    const respond = (decision, text) => respondTask(t, decision, text);
-    const controls = [];
-    if (v.status === "needs_approval") {
-      controls.push(field(draftId, { draftKey, multiline: true, placeholder: "Optional note for the agent", rows: 2, disabled: locked, "data-omnigent-requires": "action" }));
-      controls.push(h("div", { class: "row", style: "margin-top:6px" },
-        h("button", { type: "button", id: "approve-" + t.id, class: "primary", disabled: locked, "data-omnigent-requires": "action", onclick: () => respond("approve", drafts[draftKey] || "") }, sending ? "Sending…" : "Approve"),
-        h("button", { type: "button", disabled: locked, "data-omnigent-requires": "action", onclick: () => respond("reject", drafts[draftKey] || "") }, "Reject")));
-    } else {
-      if ((v.options || []).length) controls.push(h("div", { class: "row", style: "margin-bottom:6px" },
-        v.options.slice(0, 8).map((o, i) => h("button", { type: "button", id: "opt-" + t.id + "-" + i, disabled: locked, "data-omnigent-requires": "action", onclick: () => respond("answer", o) }, o))));
-      controls.push(field(draftId, { draftKey, multiline: true, placeholder: v.status === "blocked" ? "Tell the agent how to unblock this" : (v.options || []).length ? "…or write your own answer" : "Your answer", rows: 2, disabled: locked, "data-omnigent-requires": "action" }));
-      controls.push(h("div", { class: "row", style: "margin-top:6px" },
-        h("button", { type: "button", class: "primary", disabled: locked, "data-omnigent-requires": "action", onclick: () => { const txt = (drafts[draftKey] || "").trim(); if (txt) respond("answer", txt); } }, sending ? "Sending…" : "Send answer")));
-    }
-    const flashing = ui.flash && ui.flash.id === t.id && ui.flash.until > Date.now();
-    const hasAsk = typeof v.ask === "string" && !!v.ask.trim();
-    return h("div", Object.assign({ class: "needs-item" + (flashing ? " flash" : ""), id: "needs-" + t.id }, refAttrs("tasks", t, v.title)),
-      h("div", { class: "row" }, badge(TASK[v.status][0], "warn"), h("span", { class: "t" }, v.title)),
-      hasAsk ? md(v.ask) : v.status === "blocked" && v.detail ? md(v.detail) : null,
-      v.detail && (hasAsk || v.status !== "blocked") ? h("details", {}, h("summary", {}, "Details"), md(v.detail, "small-text")) : null,
-      h("div", { style: "margin-top:6px" }, controls),
-      errLine(key), errLine(key + ":a"));
-  }
-  // From a waiting task in the task list to its options in "Waiting on you".
-  function goToAnswer(t) {
-    ui.flash = { id: t.id, until: Date.now() + 2500 };
-    const item = document.getElementById("needs-" + t.id);
-    if (!item) return;
-    item.classList.remove("flash");
-    void item.offsetWidth; // restarts the highlight
-    item.classList.add("flash");
-    // Scrolls only this document, centering the options below the sticky top bar.
-    const box = item.getBoundingClientRect();
-    const top = (window.scrollY || 0) + box.top - Math.max(0, ((window.innerHeight || 0) - box.height) / 2);
-    if (typeof window.scrollTo === "function") window.scrollTo(0, Math.max(0, Math.round(top)));
-    const v = t.value;
-    const first = document.getElementById(v.status === "needs_approval" ? "approve-" + t.id : (v.options || []).length ? "opt-" + t.id + "-0" : "resp-" + t.id);
-    if (first && !first.disabled) first.focus({ preventScroll: true });
-  }
-  function randomId(prefix) {
-    const bytes = new Uint8Array(16);
-    document.defaultView.crypto.getRandomValues(bytes);
-    return prefix + "-" + Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-  }
-  function sameAnswer(existing, response) {
-    return existing.answer_id ? existing.answer_id === response.answer_id : existing.decision === response.decision && (existing.text || "") === response.text;
   }
   function adoptAnswer(t, question, response, doc) {
     if (!doc.value.response && NEEDS.includes(doc.value.status)) return false;
@@ -1595,16 +1303,11 @@ const PAGE_SCRIPT = `
       if (client.can("write")) await run(key, async () => {
         let shortened = false;
         await mutate("tasks", t.id, (v, doc) => {
-          if (adoptAnswer(t, question, response, doc)) return null;
-          if (taskQuestion(v) !== question) {
-            questionChanged(t.id, question, doc);
-            throw Object.assign(new Error("The question changed. Review it before answering."), { code: "QUESTION_CHANGED" });
-          }
-          v.response = Object.assign({}, response);
-          v.updated_at = nowIso();
-          fitResponse(v);
-          shortened = v.response.text !== response.text;
-          return v;
+          return applyFirstAnswer(v, doc, question, response, {
+            adopt: (current) => adoptAnswer(t, question, response, current), questionOf: taskQuestion,
+            questionChanged: (current) => questionChanged(t.id, question, current), now: nowIso,
+            fit: (value) => { fitResponse(value); shortened = value.response.text !== response.text; },
+          });
         });
         if (shortened) { errs.set(key, { question, message: "The full answer was sent, but its saved copy was shortened to fit." }); scheduleRender(); }
       }, "Sent to the agent, but saving your answer here failed: ", answerLock(key + ":save", question), question);
@@ -1671,23 +1374,6 @@ const PAGE_SCRIPT = `
     return h("div", { style: "max-height:320px;overflow:auto" }, h("table", { class: "data" },
       h("thead", {}, h("tr", {}, ["Run", "When", "Value", st.guardrail ? "" : "Best so far", "Change tried", "Env"].map((x) => h("th", {}, x)))), h("tbody", {}, rows)));
   }
-  function niceTicks(lo, hi, count) {
-    const span = hi - lo;
-    if (!isNum(lo) || !isNum(hi) || !isNum(span) || span <= 0) return [];
-    const raw = span / Math.max(1, count);
-    const mag = Math.pow(10, Math.floor(Math.log10(raw)));
-    const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s > 0 && span / s <= count);
-    if (!isNum(step) || step <= 0 || lo + step === lo) return [lo, hi];
-    const first = Math.ceil(lo / step);
-    if (!Number.isSafeInteger(first)) return [lo, hi];
-    const out = [];
-    for (let i = 0; i <= count + 1; i++) {
-      const tick = (first + i) * step;
-      if (!isNum(tick) || tick > hi + step * 1e-9) break;
-      if (tick >= lo && (out.length === 0 || tick > out[out.length - 1])) out.push(tick);
-    }
-    return out;
-  }
   function drawCharts() {
     for (const box of document.querySelectorAll("[data-chart]")) drawChart(box);
   }
@@ -1703,13 +1389,8 @@ const PAGE_SCRIPT = `
     const m = { l: 56, r: 74, t: 12, b: 26 };
     const pw = W - m.l - m.r, ph = H - m.t - m.b;
     const vals = pts.map((p) => p.value).concat([st.baseline, st.target].filter(isNum));
-    const largest = Math.max(...vals.map((value) => Math.abs(value)));
-    const scale = largest > 1e150 ? largest : 1;
-    let lo = Math.min(...vals.map((value) => value / scale)), hi = Math.max(...vals.map((value) => value / scale));
-    if (lo === hi) { const margin = Math.abs(lo) * 0.1 || 1; lo -= margin; hi += margin; }
-    const pad = (hi - lo) * 0.08;
-    if (isNum(lo - pad) && isNum(hi + pad)) { lo -= pad; hi += pad; }
-    const ticks = niceTicks(lo, hi, small ? 3 : 5).filter((t) => t >= lo && t <= hi && isNum(t * scale));
+    const { lo, hi, scale } = chartHelpers.metricChartBounds(vals);
+    const ticks = chartHelpers.niceTicks(lo, hi, small ? 3 : 5).filter((t) => t >= lo && t <= hi && isNum(t * scale));
     const x = (i) => (pts.length <= 1 ? m.l + pw / 2 : m.l + (i * pw) / (pts.length - 1));
     const yScaled = (val) => m.t + ((hi - val) / (hi - lo)) * ph;
     const y = (val) => yScaled(val / scale);
@@ -1719,9 +1400,7 @@ const PAGE_SCRIPT = `
       svg += '<text x="' + (m.l - 8) + '" y="' + (yScaled(t) + 4) + '" text-anchor="end" font-size="11" fill="var(--text-2)">' + esc(fmt(t * scale)) + "</text>";
     }
     svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + (H - m.b) + '" y2="' + (H - m.b) + '" stroke="var(--border)" stroke-width="1"/>';
-    const refs = [];
-    if (isNum(st.baseline)) refs.push({ v: st.baseline, label: "Baseline", dash: "4 3" });
-    if (isNum(st.target)) refs.push({ v: st.target, label: "Target", dash: "1 3" });
+    const refs = chartHelpers.metricChartReferences({ baseline: st.baseline, target: st.target });
     const ly = refs.map((r) => y(r.v));
     if (ly.length === 2 && Math.abs(ly[0] - ly[1]) < 26) { const mid = (ly[0] + ly[1]) / 2; const up = ly[0] <= ly[1] ? 0 : 1; ly[up] = mid - 13; ly[1 - up] = mid + 13; }
     refs.forEach((r, i) => {
@@ -1827,45 +1506,6 @@ const PAGE_SCRIPT = `
       errLine("hyp"),
       done.length ? [h("h4", {}, "Results"), done.map(row)] : null);
   }
-  function tasksCard(c) {
-    const list = mine("tasks", c);
-    const pri = { needs_approval: 0, needs_input: 0, blocked: 1, running: 2, failed: 3, todo: 4, done: 5, skipped: 6 };
-    const p = (t) => (pri[t.value.status] === undefined ? 9 : pri[t.value.status]);
-    list.sort((a, b) => p(a) - p(b) || (a.value.order || 0) - (b.value.order || 0) || (b.updatedAt || "").localeCompare(a.updatedAt || ""));
-    const activeList = list.filter((t) => !["done", "skipped"].includes(t.value.status));
-    const finished = list.filter((t) => ["done", "skipped"].includes(t.value.status));
-    const counts = {};
-    for (const t of list) {
-      const status = NEEDS.includes(t.value.status) && (t.value.response || answerOf(t)) ? "answered" : t.value.status;
-      counts[status] = (counts[status] || 0) + 1;
-    }
-    const row = (t) => {
-      const v = t.value, sx = TASK[v.status] || [v.status, ""];
-      const hy = v.hypothesis_id && store.hypotheses.get(v.hypothesis_id);
-      const answered = NEEDS.includes(v.status) && (v.response || answerOf(t));
-      const waits = waiting(t);
-      return h("div", Object.assign({ class: "item" }, refAttrs("tasks", t, v.title)),
-        h("div", { class: "row" }, waits
-          ? h("button", { type: "button", class: "badge warn badge-button", title: "Go to its options in Waiting on you", onclick: () => goToAnswer(t) }, h("span", { class: "dot" }), sx[0] + " ↑")
-          : badge(answered ? "Answered" : sx[0], answered ? "accent" : sx[1]), v.status === "running" ? h("span", { class: "spinner", "aria-hidden": "true" }) : null,
-          h("span", { class: "t" }, v.title), h("span", { class: "muted small-text", style: "margin-left:auto" }, rel(v.updated_at || t.updatedAt))),
-        hy ? h("div", { class: "muted small-text" }, "For: " + hy.value.title) : null,
-        v.result ? h("div", { class: "sub small-text" }, v.result) : (v.detail && !NEEDS.includes(v.status) ? h("div", { class: "sub small-text" }, v.detail) : null),
-        answered ? h("div", { class: "small-text sub" }, "You " + (answered.decision === "approve" ? "approved" : answered.decision === "reject" ? "rejected" : "answered") + (answered.text ? ": " + answered.text : "") + ". Waiting for the agent to continue.") : null,
-        errLine("resp:" + t.id),
-        waits
-          ? h("div", { class: "row", style: "margin-top:6px" },
-            h("button", { type: "button", class: "primary small", onclick: () => goToAnswer(t) }, v.status === "needs_approval" ? "Review and approve" : v.status === "blocked" ? "Unblock" : "Answer"),
-            openSessionBtn(v.session_id))
-          : v.session_id ? h("div", { style: "margin-top:4px" }, openSessionBtn(v.session_id)) : null);
-    };
-    const summary = Object.entries(counts).map(([k, n]) => n + " " + ((TASK[k] || [k])[0]).toLowerCase()).join(" · ");
-    return h("div", { class: "card" },
-      h("h3", {}, "Tasks"),
-      h("p", { class: "muted small-text" }, summary || "No tasks yet."),
-      activeList.map(row),
-      finished.length ? detailsBox("finished", "Finished (" + finished.length + ")", finished.map(row), "") : null);
-  }
 
   setInterval(scheduleRender, 60000); // keep "x minutes ago" fresh
   scheduleRender();
@@ -1933,10 +1573,13 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "In `hypotheses`, `tasks` and `series`, `climb_id` is always the ID of the one `climbs` record.",
   "",
-  "## Waiting on the person",
-  "",
-  'A task with status `needs_approval`, `needs_input`, or `blocked` and no `response` shows in "Waiting on you"; a `planned` climb shows "Plan waiting for your go". Fill `ask` with the action, question or blocker. Give `needs_input` and `blocked` up to 8 `options`; free text is also allowed. Set `asked_at` to a new ISO 8601 UTC timestamp for each new question, changing its status, title, kind, ask, detail or options, or removing `response` to ask again. For question identity, compute SHA-256 lowercase hex of UTF-8 `JSON.stringify([status, title || "", kind || "", ask || "", detail || "", options || [], asked_at || ""])` (compact JSON, unescaped Unicode). Reject if only one `asked_at` is present, both timestamps differ, a supplied `question` digest differs, or both timestamps are absent and the digest is absent or differs. After Go, the loop and worker repeat this check before acting. The page requests `respond_to_task` with a unique `answer_id`, then conditionally writes `response` (`{decision: approve|reject|answer, text, answer_id, at, by}`). Before acting, read the task; if it waits without a response, write it via sys_space_records with `if_version` (SDK `ifVersion`), re-reading on conflict. Act only when nonempty `response.answer_id` equals `params.answer_id`, or after Go when a legacy response has no `answer_id` and decision and text match. If another answer won, do not act. For a pre-start answer, require the matching `answer_id`, apply it directly to evaluation or the plan (bump the plan revision if changed), and move the task on without a loop. Re-read the climb before acting; if Go set an owner, follow the owner and loop rules. `approve` continues, `reject` skips with a reason, and `answer` unblocks. A repeat after the task moved on is a no-op. To ask again, remove `response` first, or create a new task.',
-  "",
+  ...waitingOnPersonGuide({
+    additionalWaitingClause: '; a `planned` climb shows "Plan waiting for your go"',
+    afterQuestionCheck: "After Go, the loop and worker repeat this check before acting. ",
+    legacyAnswerQualifier: "after Go when",
+    preStartAnswer:
+      "For a pre-start answer, require the matching `answer_id`, apply it directly to evaluation or the plan (bump the plan revision if changed), and move the task on without a loop. Re-read the climb before acting; if Go set an owner, follow the owner and loop rules. ",
+  }),
   "## Running the climb",
   "",
   "1. Create the primary `series` if it is missing (metric name, unit, direction, baseline, target) and any guardrails the plan names.",
@@ -1959,25 +1602,28 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "While a ship task waits on checks, reviewers or a rollout, keep it `running`, or `blocked` when it waits on someone outside the climb, with `detail` saying what it waits for and since when. For a `blocked` ship task, fill `ask` and `options` with ways the person can unblock it, such as nudging the reviewer, proceeding another approved way, waiting, or skipping. Never mark it `done` or `skipped` just to end a turn. The hourly stall check wakes this work up; each time it fires, check every waiting pull request and rollout and move it on. Keep the climb `climbing` until its kept changes are shipped and measured, or the person stops it.",
   "",
-  "## Working in parallel",
-  "",
-  "Parallelize whenever the work splits into independent pieces, with the subagents or nested agents your harness offers, or child sessions (`sys_session_create`):",
-  "",
-  "- While climbing, try independent hypotheses at the same time, each in its own subagent or child session on its own branch or worktree, with its own task whose `session_id` is that session. Workers update their own tasks; one session, the loop, writes `hypotheses` and `series`, so no point is lost to two writers.",
-  "- While evaluating or scanning, split the reading: code paths, dashboards and sessions can be looked at side by side.",
-  "- Keep measurements fair: runs that share a machine or an environment disturb each other's numbers, so take those one at a time, or give each experiment its own environment. Say where each ran in the point's `env`.",
-  "- Combine winners one at a time and measure again after each, since gains don't always add up.",
-  "- The approval rules still apply: a worker that needs approval asks through its own `needs_approval` task. The loop receives the task ID and answer from the space session and relays them with sys_session_send to the worker that owns the task; include `asked_at` and `answer_id` and recheck the question and authoritative response before acting. It continues the work itself if the worker has ended.",
-  "",
-  "## Checking for stalls",
-  "",
-  "A copied climb's source timer is not this session's: clear its ID without cancelling it. Only the owning space session may run, cancel, or restart its hourly stall check with sys_timer_set. Its timers are saved on the server and wake it after its runner stops; a child session's timer is kept only in that runner, so the loop session must not own it.",
-  "",
-  "- When the climb starts or resumes, cancel the timer in `stall_timer_id` if there is one (sys_timer_cancel), then call sys_timer_set with `seconds` 3600, `repeat` true and a note naming this Hill climber's stall check, and save the returned `timer_id` in `stall_timer_id`. Keep one timer per climb.",
-  "- If the result says `durable` is false, or sys_timer_set is not available, the check lasts only while this session's runner is up, or not at all: say so in `status_note`.",
-  "- When the timer fires, check records against reality: `running` tasks or `testing` hypotheses without an update for an hour, ship tasks whose pull request or rollout progressed or stalled, an ended or idle loop without a result (sys_session_get_info, sys_session_get_history), and queued or running space actions. Ask the loop via sys_session_send to inspect workers and record missing results. If it ended, inspect accessible worker history or start a new loop to reconcile; record missing results. Only the owner may restart its ended child; a send refusal is not proof it ended. Create a `needs_input` task when recovery fails; if all is progressing, stay quiet.",
-  "- When the climb is paused, stopped or done, including when a firing finds it so, cancel the timer and clear `stall_timer_id`.",
-  "",
+  ...workingInParallelGuide({
+    coordinator: "loop",
+    sharedRecords: "`hypotheses` and `series`",
+    workerIntro:
+      "While climbing, try independent hypotheses at the same time, each in its own subagent or child session on its own branch or worktree, with its own task whose `session_id` is that session.",
+    coordinationNote: ", so no point is lost to two writers",
+    additionalBullets: [
+      "While evaluating or scanning, split the reading: code paths, dashboards and sessions can be looked at side by side.",
+      "Keep measurements fair: runs that share a machine or an environment disturb each other's numbers, so take those one at a time, or give each experiment its own environment. Say where each ran in the point's `env`.",
+      "Combine winners one at a time and measure again after each, since gains don't always add up.",
+    ],
+    explainDirectChildren: false,
+  }),
+  ...checkingForStallsGuide({
+    templateName: "Hill climber",
+    coordinator: "loop",
+    workUnit: "climb",
+    startCondition: "starts or resumes",
+    stopCondition: "is paused, stopped or done",
+    staleSigns:
+      "`running` tasks or `testing` hypotheses without an update for an hour, ship tasks whose pull request or rollout progressed or stalled",
+  }),
   "## Conventions",
   "",
   "- Write ISO 8601 UTC timestamps in `at` and `updated_at`.",
