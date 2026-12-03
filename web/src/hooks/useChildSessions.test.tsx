@@ -4,7 +4,12 @@ import type { PropsWithChildren } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { authenticatedFetch } from "@/lib/identity";
-import { useChildSessions, useDescendantSession } from "./useChildSessions";
+import {
+  childSessionInfoFromWire,
+  useChildSessions,
+  useDescendantSession,
+  type ChildSessionWire,
+} from "./useChildSessions";
 
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
@@ -22,6 +27,42 @@ function wrapper({ children }: PropsWithChildren) {
 
 beforeEach(() => {
   vi.mocked(authenticatedFetch).mockReset();
+});
+
+describe("childSessionInfoFromWire", () => {
+  const SPARSE: ChildSessionWire = {
+    id: "conv_child",
+    title: "researcher:auth",
+    tool: "researcher",
+    session_name: "auth",
+    current_task_status: null,
+    busy: false,
+  };
+
+  it("fills in the optional fields an older server leaves out", () => {
+    expect(childSessionInfoFromWire(SPARSE)).toEqual({
+      ...SPARSE,
+      task_summary: null,
+      labels: {},
+      last_task_error: null,
+      last_message_preview: null,
+      pending_elicitations_count: 0,
+      routed_model: null,
+    });
+  });
+
+  it("keeps a whole error, drops a partial one, and leaves a descendant's position out", () => {
+    const failed = { code: "runner_lost", message: "The runner stopped." };
+    const row = { ...SPARSE, last_task_error: failed, parent_session_id: "conv_root", depth: 2 };
+    const info = childSessionInfoFromWire(row);
+    expect(info.last_task_error).toEqual(failed);
+    expect(info).not.toHaveProperty("parent_session_id");
+    expect(info).not.toHaveProperty("depth");
+    const partial = { code: "runner_lost", message: "" };
+    expect(childSessionInfoFromWire({ ...SPARSE, last_task_error: partial }).last_task_error).toBe(
+      null,
+    );
+  });
 });
 
 describe("useChildSessions", () => {
