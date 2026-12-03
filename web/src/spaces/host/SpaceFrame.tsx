@@ -23,6 +23,7 @@ import {
 import { usePendingApprovalItems } from "@/components/approvals/pendingApprovals";
 import { useAutomationsEnabled, type Conversation } from "@/hooks/useConversations";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
+import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentSpaceFrame } from "@/lib/host";
 import { collectInboxItems, type InboxItem } from "@/lib/inbox";
@@ -197,6 +198,8 @@ export interface SpaceFrameProps {
   sessionId?: string;
   /** Adds Add comment to a selection's buttons. */
   onAddComment?: (selection: SpaceSelection) => void;
+  /** The comments panel stacks below it on small screens, so the frame may shrink to fit. */
+  commentsStacked?: boolean;
 }
 
 interface PendingConfirmation {
@@ -302,6 +305,7 @@ export function SpaceFrame({
   preview = false,
   sessionId,
   onAddComment,
+  commentsStacked = false,
 }: SpaceFrameProps) {
   const HostFrame = getOmnigentSpaceFrame();
   const previewRpc = useMemo(() => createPreviewRpc(), []);
@@ -881,7 +885,12 @@ export function SpaceFrame({
 
   const title = `Space: ${app.name}`;
   return (
-    <div className="relative flex min-h-[480px] flex-1 flex-col">
+    <div
+      className={cn(
+        "relative flex min-h-[480px] flex-1 flex-col",
+        commentsStacked && "max-md:min-h-0",
+      )}
+    >
       {sessionId !== undefined && !preview && (
         <SpaceComposerPopover spaceId={app.id} sessionId={sessionId} areaRef={frameHostRef} />
       )}
