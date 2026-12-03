@@ -15,7 +15,7 @@ from omnigent.entities import Project
 from omnigent.factory import ticket_store
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS
-from omnigent.factory.ticket_kinds import project_kinds
+from omnigent.factory.ticket_kinds import is_kind_id, project_kinds
 from omnigent.factory.ticket_store import (
     FILTER_BACKFILL_BATCH,
     TICKET_FILTER_GENERATION,
@@ -24,6 +24,7 @@ from omnigent.factory.ticket_store import (
     TicketChange,
     encode_ticket_filter_readiness,
     move_locked_ticket,
+    owner_filter_id,
     ticket_filters_ready,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore, encode_config
@@ -50,7 +51,11 @@ def project(db_uri: str) -> str:
 
 
 def _create(
-    tickets: SqlAlchemyProjectTicketStore, project: str, labels: list[dict[str, str]]
+    tickets: SqlAlchemyProjectTicketStore,
+    project: str,
+    labels: list[dict[str, str]],
+    *,
+    requested_by: str = OWNER.upper(),
 ) -> str:
     return tickets.create_ticket(
         project,
@@ -58,7 +63,7 @@ def _create(
         description="",
         stage_id="open",
         actor=ACTOR,
-        requested_by=OWNER.upper(),
+        requested_by=requested_by,
         labels=labels,
     ).id
 
@@ -89,7 +94,7 @@ def _fill(tickets: SqlAlchemyProjectTicketStore, project: str, **kwargs: Any) ->
     [
         (writer, kind, expected)
         for writer in ("create", "update", "edit", "move")
-        for kind, expected in (("bug", "bug"), ("customer_note", None))
+        for kind, expected in (("bug", "bug"), ("customer_note", None), ("none", None))
     ]
     + [("create", kind, None) for kind in ("private prose", "Bug", "a" * 65)],
 )
@@ -100,8 +105,28 @@ def test_every_writer_only_projects_allowlisted_kinds(
     kind: str,
     expected: str | None,
 ) -> None:
+    if kind == "none":
+        with tickets._session_immediate("reserve_null_lane") as session:
+            row = session.get(SqlProject, (0, project))
+            row.config = encode_config(
+                {
+                    "factory": {
+                        "enabled": True,
+                        "kinds": [{"id": "none", "name": "None"}],
+                        "ticket_filters_ready": TICKET_FILTER_GENERATION + 1,
+                    }
+                }
+            )
     labels = [{"key": "kind", "value": kind}, {"key": "assignee", "value": f"identity:{ROLE}"}]
-    ticket = _create(tickets, project, labels if writer == "create" else [])
+    ticket = _create(
+        tickets,
+        project,
+        labels if writer == "create" else [],
+        requested_by="NoNe" if kind == "none" else OWNER.upper(),
+    )
+    if kind == "none" and writer != "create":
+        with tickets._session_immediate("seed_old_null_lane") as session:
+            session.execute(update(SqlProjectTicket).values(owner_id="none", kind="none"))
     if writer == "update":
         tickets.update_ticket(project, ticket, actor=ACTOR, labels=labels)
     elif writer == "edit":
@@ -122,8 +147,48 @@ def test_every_writer_only_projects_allowlisted_kinds(
                 actor=ACTOR,
                 session_ids=UUID_SESSION_IDS,
             )
-    assert _columns(tickets, project, ticket) == (OWNER, ROLE, expected)
+    assert _columns(tickets, project, ticket) == (
+        None if kind == "none" else OWNER,
+        ROLE,
+        expected,
+    )
     assert tickets.get_ticket(project, ticket).labels == labels
+    if kind == "none":
+        filled = _fill(tickets, project)
+        assert filled.ready and filled.updated == 0
+        with tickets._session("inspect_preserved_generation") as session:
+            config = ticket_store.project_entity(session.get(SqlProject, (0, project))).config
+        assert config["factory"]["ticket_filters_ready"] == TICKET_FILTER_GENERATION + 1
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, None),
+        ("", None),
+        ("none", None),
+        ("NONE", None),
+        (OWNER.upper(), OWNER),
+        ("none@example.test", "none@example.test"),
+    ],
+)
+def test_owner_filter_id_reserves_the_null_lane(value: str | None, expected: str | None) -> None:
+    assert owner_filter_id(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("bug", True),
+        ("none", False),
+        ("Bug", False),
+        ("", False),
+        ("a" * 64, True),
+        ("a" * 65, False),
+    ],
+)
+def test_kind_id_reserves_the_null_lane(value: str, expected: bool) -> None:
+    assert is_kind_id(value) is expected
 
 
 @pytest.mark.parametrize(
@@ -183,26 +248,45 @@ def test_projection_write_avoids_extra_flush_and_unused_project_read(
 
 
 @pytest.mark.parametrize(
-    "kind,expected", [("feature", "feature"), ("off_list_id", None), ("customer prose", None)]
+    "kind,expected",
+    [("feature", "feature"), ("off_list_id", None), ("customer prose", None), ("none", None)],
 )
 def test_fill_repairs_populated_stale_values_and_keeps_labels(
     tickets: SqlAlchemyProjectTicketStore, project: str, kind: str, expected: str | None
 ) -> None:
+    if kind == "none":
+        with tickets._session_immediate("reserve_fill_null_lane") as session:
+            row = session.get(SqlProject, (0, project))
+            row.config = encode_config({"factory": {"enabled": True, "kinds": ["none"]}})
     labels = [{"key": "kind", "value": kind}, {"key": "assignee", "value": f"identity:{ROLE}"}]
-    ticket = _create(tickets, project, labels)
+    ticket = _create(
+        tickets, project, labels, requested_by="NONE" if kind == "none" else OWNER.upper()
+    )
     before = tickets.get_ticket(project, ticket)
     with tickets._session_immediate("seed_stale_projection") as session:
         session.execute(
-            update(SqlProjectTicket).values(owner_id="old", assignee_id="b" * 32, kind="old")
+            update(SqlProjectTicket).values(
+                owner_id="none" if kind == "none" else "old",
+                assignee_id="b" * 32,
+                kind="none" if kind == "none" else "old",
+            )
         )
     result = _fill(tickets, project)
     assert result.ready and result.updated == 1
-    assert _columns(tickets, project, ticket) == (OWNER, ROLE, expected)
+    assert _columns(tickets, project, ticket) == (
+        None if kind == "none" else OWNER,
+        ROLE,
+        expected,
+    )
     assert tickets.get_ticket(project, ticket) == before
     assert _fill(tickets, project).updated == 0
     with tickets._session("inspect_generation") as session:
         row = session.get(SqlProject, (0, project))
         assert ticket_filters_ready(ticket_store.project_entity(row).config)
+        assert (
+            ticket_store.project_entity(row).config["factory"]["ticket_filters_ready"]
+            == TICKET_FILTER_GENERATION
+        )
 
 
 def test_fill_is_bounded_and_marks_only_after_the_last_batch(

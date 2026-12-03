@@ -14,6 +14,11 @@ DEFAULT_KINDS = ("feature", "bug", "chore", "design", "docs", "ops", "fix", "per
 _KIND_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
 
+def is_kind_id(value: str) -> bool:
+    """Whether a kind can identify a lane; ``none`` is reserved for SQL NULL."""
+    return value != "none" and _KIND_ID.fullmatch(value) is not None
+
+
 def project_kinds(config: Mapping[str, Any]) -> frozenset[str]:
     """Ids from kind entries (or legacy strings), with defaults when absent."""
     settings = config.get("factory")
@@ -22,5 +27,5 @@ def project_kinds(config: Mapping[str, Any]) -> frozenset[str]:
         return frozenset()
     identifiers = (value.get("id") if isinstance(value, Mapping) else value for value in values)
     return frozenset(
-        value for value in identifiers if isinstance(value, str) and _KIND_ID.fullmatch(value)
+        value for value in identifiers if isinstance(value, str) and is_kind_id(value)
     )

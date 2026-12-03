@@ -1660,6 +1660,12 @@ def _delete_child_batch(
     return len(ids)
 
 
+def owner_filter_id(requested_by: str | None) -> str | None:
+    """Normalize an owner lane, reserving ``none`` for SQL NULL."""
+    normalized = (requested_by or "").lower()
+    return normalized if normalized and normalized != "none" else None
+
+
 def _keep_filter_columns(
     session: Session, row: SqlProjectTicket, *, config: dict[str, Any] | None = None
 ) -> None:
@@ -1668,7 +1674,7 @@ def _keep_filter_columns(
     from omnigent.factory.assignees import assigned_identity
 
     labels = {label["key"]: label.get("value", "") for label in row.labels}
-    row.owner_id = row.requested_by.lower() if row.requested_by else None
+    row.owner_id = owner_filter_id(row.requested_by)
     row.assignee_id = assigned_identity(labels.get("assignee"))
     kind = labels.get("kind")
     if kind and config is None:
