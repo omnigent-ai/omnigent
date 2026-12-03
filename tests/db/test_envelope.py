@@ -31,11 +31,14 @@ from omnigent.db.envelope import (
 class _XorCipher:
     """A stand-in cipher: reversible, and visibly not plaintext."""
 
+    def __init__(self, key_id: str = "k1") -> None:
+        self.key_id = key_id
+
     def encrypt(self, plaintext: bytes) -> tuple[dict[str, str], bytes]:
-        return {"algorithm": "test-xor", "key_id": "k1"}, bytes(b ^ 0x5A for b in plaintext)
+        return {"algorithm": "test-xor", "key_id": self.key_id}, bytes(b ^ 0x5A for b in plaintext)
 
     def decrypt(self, metadata: dict[str, str], ciphertext: bytes) -> bytes:
-        assert metadata == {"algorithm": "test-xor", "key_id": "k1"}
+        assert metadata == {"algorithm": "test-xor", "key_id": self.key_id}
         return bytes(b ^ 0x5A for b in ciphertext)
 
 
@@ -280,7 +283,8 @@ def test_the_text_column_declares_its_bound_where_the_engine_can() -> None:
 
 
 class _BatchCipher(_XorCipher):
-    def __init__(self) -> None:
+    def __init__(self, key_id: str = "k1") -> None:
+        super().__init__(key_id)
         self.calls: list[tuple[str, int, int]] = []
         self.damage: int | None = None
         self.failure: str | None = None
@@ -317,8 +321,8 @@ def test_batch_helpers_preserve_mixed_types_order_bounds_and_domains(
 ) -> None:
     from omnigent.db.db_models import workspace_scope
 
-    factory = _BatchCipher() if batched else _XorCipher()
-    default = _BatchCipher() if batched else _XorCipher()
+    factory = _BatchCipher("factory") if batched else _XorCipher("factory")
+    default = _BatchCipher("default") if batched else _XorCipher("default")
     set_envelope_cipher(factory, domain="factory")
     set_envelope_cipher(default)
     text_column = EnvelopedText(1024, domain="factory")
