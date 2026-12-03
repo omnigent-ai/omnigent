@@ -11,6 +11,7 @@ import pytest
 from playwright.sync_api import Browser, Page, expect
 
 from tests._helpers.browser import user_page
+from tests._helpers.polling import poll_until
 from tests.e2e.conftest import get_mock_requests
 from tests.e2e_ui.conftest import (
     configure_mock_llm,
@@ -240,3 +241,96 @@ def test_native_codex_side_chat_inherits_context_and_closes_independently(
     ]
     assert parent_requests
     assert {request["model"] for request in parent_requests} == {"gpt-4o"}
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.skipif(
+    not shutil.which("codex") or not shutil.which("tmux"), reason="codex and tmux are required"
+)
+@pytest.mark.parametrize("entrypoint", ["slash-menu", "add-menu"])
+def test_native_codex_bare_side_command_opens_side_chat_mid_turn(
+    request: pytest.FixtureRequest,
+    native_codex_mock_session: tuple[str, str],
+    mock_llm_server_url: str,
+    entrypoint: str,
+) -> None:
+    """``/side`` sent from the slash or ``+`` menu while Codex works opens a side chat."""
+    base_url, session_id = native_codex_mock_session
+    # Five characters, like "/side", so the mock routes a resent turn to the newest token.
+    token = f"p{session_id[:4]}"
+    parent_question = f"{token} run the long build and report back"
+    parent_reply = "The long build finished."
+    reset_mock_llm(mock_llm_server_url)
+    configure_mock_llm(
+        mock_llm_server_url,
+        [{"text": parent_reply, "block": True}],
+        key=token,
+        match=token,
+        required_tools=[],
+    )
+    set_fallback_mock_llm(mock_llm_server_url, token, parent_reply)
+    configure_mock_llm(
+        mock_llm_server_url,
+        [{"text": "Replied to a forwarded /side."}],
+        key="/side",
+        match="/side",
+        required_tools=[],
+    )
+    set_fallback_mock_llm(mock_llm_server_url, "gpt-4o", "")
+
+    page: Page = request.getfixturevalue("page")
+    try:
+        page.goto(f"{base_url}/c/{session_id}")
+        _open_terminal_view(page)
+        _wait_terminal_connected(page)
+        _ensure_chat_view(page)
+        composer = page.get_by_label("Message the agent")
+        composer.fill(parent_question)
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.get_by_test_id("working-indicator").first).to_be_visible(timeout=60_000)
+        # Release only frees a held request, so wait until the parent turn is held.
+        poll_until(
+            lambda: httpx.get(f"{mock_llm_server_url}/gate/pending", timeout=5.0).json()[
+                "pending"
+            ],
+            timeout_s=60.0,
+            interval_s=0.25,
+        )
+
+        if entrypoint == "slash-menu":
+            composer.fill("/side")
+            page.get_by_test_id("slash-menu-item-side").click()
+        else:
+            page.get_by_test_id("composer-attach").click()
+            page.get_by_role("menuitem", name="Start a new side chat").click()
+        # The menu may open the side chat itself or prefill "/side " to send.
+        page.wait_for_function(
+            """() => document.querySelector('[data-testid="side-chat-input"]') ||
+                document.querySelector('[aria-label="Message the agent"]')?.value === "/side " """
+        )
+        side_input = page.get_by_test_id("side-chat-input")
+        if side_input.count() == 0:
+            composer.press("Enter")
+
+        side_bubble = page.locator('[data-testid="message-bubble"][data-role="user"]').filter(
+            has_text="/side"
+        )
+        expect(side_input.or_(side_bubble).first).to_be_visible(timeout=30_000)
+        expect(side_bubble).to_have_count(0)
+        expect(side_input).to_be_visible()
+    finally:
+        httpx.post(f"{mock_llm_server_url}/gate/release", timeout=5.0)
+
+    expect(page.locator(_ASSISTANT).filter(has_text=parent_reply)).to_be_visible(timeout=60_000)
+    expect(page.get_by_test_id("working-indicator")).to_have_count(0, timeout=30_000)
+    user_items = [item for item in _items(base_url, session_id) if item.get("role") == "user"]
+    assert "/side" not in str(user_items)
+    forwarded = [
+        block["text"]
+        for request_body in get_mock_requests(mock_llm_server_url)
+        for item in request_body.get("input", [])
+        if item.get("role") == "user"
+        for block in item.get("content") or []
+        if isinstance(block, dict) and str(block.get("text", "")).strip().startswith("/side")
+    ]
+    assert forwarded == []

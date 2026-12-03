@@ -8478,27 +8478,31 @@ describe("Composer side-chat entry points", () => {
     expect(screen.queryByTestId("composer-side-chat-action") !== null).toBe(offered);
   });
 
-  it("opens a focused pending tab after the add menu closes", async () => {
-    const authenticatedFetch = vi
-      .spyOn(identity, "authenticatedFetch")
-      .mockImplementation(() => new Promise<Response>(() => {}));
-    composerSessionSnapshot.sideChatAllowed = true;
-    renderWithTooltips(<Composer {...composerProps({ permissionLevel: 4 })} />);
+  it.each(["openai-agents", "codex-native"])(
+    "opens a focused pending tab after the add menu closes (%s)",
+    async (harness) => {
+      const authenticatedFetch = vi
+        .spyOn(identity, "authenticatedFetch")
+        .mockImplementation(() => new Promise<Response>(() => {}));
+      useChatStore.setState({ sessionHarness: harness });
+      composerSessionSnapshot.sideChatAllowed = true;
+      renderWithTooltips(<Composer {...composerProps({ permissionLevel: 4 })} />);
 
-    fireEvent.keyDown(screen.getByRole("button", { name: "Add" }), { key: "ArrowDown" });
-    fireEvent.click(screen.getByTestId("composer-side-chat-action"));
+      fireEvent.keyDown(screen.getByRole("button", { name: "Add" }), { key: "ArrowDown" });
+      fireEvent.click(screen.getByTestId("composer-side-chat-action"));
 
-    await waitFor(() => expect(useChatStore.getState().sideChatToOpen).not.toBeNull());
-    const { sideChatToOpen, sideChatComposers, sideChatDrafts } = useChatStore.getState();
-    expect(sideChatToOpen).toEqual({
-      childId: expect.stringMatching(/^pending:/),
-      parentId: "conv_test",
-    });
-    expect(sideChatComposers[sideChatToOpen!.childId]).toMatchObject({ autoFocus: true });
-    expect(sideChatDrafts[sideChatToOpen!.childId]).toBeUndefined();
-    expect(textarea()).toHaveValue("");
-    expect(authenticatedFetch).not.toHaveBeenCalled();
-  });
+      await waitFor(() => expect(useChatStore.getState().sideChatToOpen).not.toBeNull());
+      const { sideChatToOpen, sideChatComposers, sideChatDrafts } = useChatStore.getState();
+      expect(sideChatToOpen).toEqual({
+        childId: expect.stringMatching(/^pending:/),
+        parentId: "conv_test",
+      });
+      expect(sideChatComposers[sideChatToOpen!.childId]).toMatchObject({ autoFocus: true });
+      expect(sideChatDrafts[sideChatToOpen!.childId]).toBeUndefined();
+      expect(textarea()).toHaveValue("");
+      expect(authenticatedFetch).not.toHaveBeenCalled();
+    },
+  );
 
   it("does not open a side chat after its parent changes while the menu closes", async () => {
     composerSessionSnapshot.sideChatAllowed = true;
@@ -8526,18 +8530,24 @@ describe("Composer side-chat entry points", () => {
     }
   });
 
-  it("focuses the native side-chat question after the add menu closes", async () => {
-    const user = userEvent.setup();
+  it("opens a pending native side chat for a bare /side instead of sending it", () => {
     useChatStore.setState({ sessionHarness: "codex-native" });
-    composerSessionSnapshot.sideChatAllowed = true;
-    renderWithTooltips(<Composer {...composerProps({ permissionLevel: 4 })} />);
-    fireEvent.keyDown(screen.getByRole("button", { name: "Add" }), { key: "ArrowDown" });
-    fireEvent.click(screen.getByTestId("composer-side-chat-action"));
+    const onSend = vi.fn();
+    renderWithTooltips(
+      <Composer {...composerProps({ onSend, status: "streaming", isWorking: true })} />,
+    );
 
-    await waitFor(() => expect(textarea()).toHaveValue("/side "));
-    expect(textarea()).toHaveFocus();
-    await user.keyboard("question");
-    expect(textarea()).toHaveValue("/side question");
+    fireEvent.change(textarea(), { target: { value: "/side " } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(onSend).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue("");
+    const { sideChatToOpen, sideChatComposers } = useChatStore.getState();
+    expect(sideChatToOpen).toEqual({
+      childId: expect.stringMatching(/^pending:/),
+      parentId: "conv_test",
+    });
+    expect(sideChatComposers[sideChatToOpen!.childId]).toMatchObject({ autoFocus: true });
   });
 });
 

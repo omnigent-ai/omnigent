@@ -4408,6 +4408,16 @@ function ComposerImpl(
     textareaRef.current = tailTextareaRef.current;
   };
 
+  // Show an empty side chat draft now; its first send creates the fork.
+  const openSideChatDraft = () => {
+    const store = useChatStore.getState();
+    const sourceId = store.conversationId;
+    if (sourceId === null) return;
+    const pendingId = newPendingSideChatId();
+    store.requestSideChatFocus(pendingId);
+    store.openSideChatWithDraft(pendingId, "", sourceId);
+  };
+
   const submit = ({
     resetNativeInputSession = false,
     queue = false,
@@ -4453,6 +4463,19 @@ function ComposerImpl(
     // reach here via the form submit) and Enter-key sends. Placed after the
     // guard so guarded no-ops don't emit, matching the disabled Send button.
     trackClick("chat.composer.send", "button");
+
+    // Codex forks only from a /side question, so a bare /side opens a draft to type it in.
+    if (
+      usesNativeSideChatFork(sessionHarness) &&
+      trimmed === SIDE_CHAT_COMMAND_PREFIX.trim() &&
+      !carriesMessageContext(draft, files, sendContext)
+    ) {
+      dirtyRef.current = true;
+      setValue("");
+      setCommandError(null);
+      openSideChatDraft();
+      return;
+    }
 
     // A generic (non-Codex) side chat forks the conversation and runs it on the
     // SAME host/sandbox as the source (no new sandbox), then opens it as a rail
@@ -5236,22 +5259,7 @@ function ComposerImpl(
                   supportsSideChat(sessionHarness, canStartSideChat)
                     ? () => {
                         if (useChatStore.getState().conversationId !== composerSessionId) return;
-                        if (usesNativeSideChatFork(sessionHarness)) {
-                          // Codex forks in-process from a typed /side; prefill so
-                          // the user types the question.
-                          setValue(SIDE_CHAT_COMMAND_PREFIX);
-                          setCommandError(null);
-                          dirtyRef.current = true;
-                          tailTextareaRef.current?.focus();
-                          return;
-                        }
-                        const sourceId = useChatStore.getState().conversationId;
-                        if (sourceId === null) return;
-                        const store = useChatStore.getState();
-                        const pendingId = newPendingSideChatId();
-                        // Show the draft now; its first send creates the fork.
-                        store.requestSideChatFocus(pendingId);
-                        store.openSideChatWithDraft(pendingId, "", sourceId);
+                        openSideChatDraft();
                       }
                     : undefined
                 }
