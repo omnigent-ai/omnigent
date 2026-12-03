@@ -637,8 +637,14 @@ async def test_relocated_unreadable_transcript_keeps_the_saved_cursor(tmp_path: 
         thread.join(timeout=5.0)
 
 
-async def _run_forwarder_until_idle(bridge_dir: Path, *, idle_count: int) -> list[dict[str, Any]]:
-    """Run the production forwarder loop until ``idle_count`` confirmed idle edges arrive."""
+async def _run_forwarder_until_idle(
+    bridge_dir: Path, *, idle_count: int, ready: Callable[[], bool] = lambda: True
+) -> list[dict[str, Any]]:
+    """Run the production forwarder loop until ``idle_count`` confirmed idle edges arrive.
+
+    ``ready`` lets a caller also wait, within the same deadline, for a condition the
+    posts don't show, such as a saved checkpoint.
+    """
     server, thread, base_url = _start_recording_server()
     task = asyncio.create_task(
         forwarder.forward_claude_transcript_to_session(
@@ -663,7 +669,7 @@ async def _run_forwarder_until_idle(bridge_dir: Path, *, idle_count: int) -> lis
     try:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 10.0
-        while len(_idle_edges(posts)) < idle_count and loop.time() < deadline:
+        while (len(_idle_edges(posts)) < idle_count or not ready()) and loop.time() < deadline:
             drain()
             await asyncio.sleep(0.02)
         # Let any wrongly fired notice land before judging silence.
@@ -885,8 +891,17 @@ async def test_unusable_transcript_keeps_the_saved_checkpoint(tmp_path: Path) ->
         encoding="utf-8",
     )
     _write_state_path(bridge_dir, transcript)
-    await _run_forwarder_until_idle(bridge_dir, idle_count=0)
     state_file = bridge_dir / forwarder._FORWARDER_STATE_FILE
+    transcript_size = transcript.stat().st_size
+
+    def checkpoint_reached_the_end() -> bool:
+        # The forwarder saves a checkpoint after each item it posts, but it moves
+        # the byte offset forward only after the whole batch is delivered.
+        if not state_file.exists():
+            return False
+        return json.loads(state_file.read_text()).get("byte_offset") == transcript_size
+
+    await _run_forwarder_until_idle(bridge_dir, idle_count=0, ready=checkpoint_reached_the_end)
     before = json.loads(state_file.read_text())
     assert before["byte_offset"] > 0
 
