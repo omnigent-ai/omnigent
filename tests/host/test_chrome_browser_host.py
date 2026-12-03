@@ -15,12 +15,14 @@ from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
+import click
 import httpx
 import psutil
 import pytest
 from click.testing import CliRunner
 
 from omnigent.cli import cli as cli_group
+from omnigent.cli_diagnostics import suppresses_recovery_hint
 from omnigent.host.chrome_browser_host import (
     ChromeBrowserHost,
     ChromeBrowserInUseError,
@@ -399,6 +401,33 @@ def test_host_reset_chrome_browser_flag_resets_and_exits(
     assert result.exit_code == 0, result.output
     assert "profile was deleted" in result.output
     assert list(chrome_host.profile_dir.iterdir()) == []
+
+
+def test_host_reset_chrome_browser_refusal_skips_the_stale_host_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chrome_host = _signed_in_profile(tmp_path)
+    write_daemon_record(
+        HostDaemonRecord(
+            pid=os.getpid(),
+            target="local",
+            mode="local",
+            server_url=None,
+            log_path=None,
+            started_at=int(time.time()),
+        ),
+        base_dir=tmp_path,
+    )
+    monkeypatch.setenv(DATA_DIR_ENV_VAR, str(tmp_path))
+
+    result = CliRunner().invoke(
+        cli_group, ["host", "--reset-chrome-browser"], standalone_mode=False
+    )
+
+    assert isinstance(result.exception, click.ClickException)
+    assert "A host is running" in result.exception.format_message()
+    assert suppresses_recovery_hint(result.exception)
+    assert (chrome_host.profile_dir / "Local State").exists()
 
 
 def test_host_reset_chrome_browser_flag_runs_on_its_own(
