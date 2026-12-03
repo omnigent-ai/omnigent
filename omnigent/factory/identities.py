@@ -243,6 +243,7 @@ def update_identity(
     """
     _require_level(caller, LEVEL_MANAGE, "Editing an identity")
     factory.require_coordination(caller.source_session_id, "Editing identities")
+    current: ProjectIdentity | None = None
     if (
         agent_id is UNCHANGED_AGENT
         and session_overrides is not None
@@ -261,7 +262,7 @@ def update_identity(
             }
     agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
     if isinstance(agent_id, str) and _owner_in_person(caller):
-        current = factory.identities.get_identity(caller.project.id, identity_id)
+        current = current or factory.identities.get_identity(caller.project.id, identity_id)
         if current is None:
             raise _identity_not_found()
         require_identity_agent(factory, caller.project, agent_id, current.name)

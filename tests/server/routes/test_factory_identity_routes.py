@@ -649,16 +649,41 @@ async def test_a_manager_is_refused_each_launch_override_the_owner_sets(
     assert owned.json()["owner_set"] == [key]
     refused = await client.patch(url, json={"session_overrides": {key: other}}, headers=AS_BOB)
     assert refused.status_code == 403, refused.text
-    legacy = (await client.get(url, headers=AS_BOB)).json()
-    assert legacy["session_overrides"] == overrides and legacy["agent_id"] is None
-    assert legacy["owner_set"] == [key]
-    redacted_url = url + "?redact_owner_settings=true"
     # The Manager's own keys still change alongside it, leaving it as the owner set it.
     kept = {**overrides, **MANAGER_OVERRIDES}
-    managed = await client.patch(redacted_url, json={"session_overrides": kept}, headers=AS_BOB)
+    managed = await client.patch(url, json={"session_overrides": kept}, headers=AS_BOB)
+    assert managed.status_code == 200 and managed.json()["session_overrides"] == kept
+    omitted = await client.patch(url, json={"session_overrides": {}}, headers=AS_BOB)
+    assert omitted.status_code == 200 and omitted.json()["session_overrides"] == overrides
+    cleared = await client.patch(url, json={"session_overrides": {}}, headers=AS_ALICE)
+    assert cleared.status_code == 200 and cleared.json()["owner_set"] == []
+
+
+async def test_role_responses_redact_owner_settings_only_when_requested(
+    board: Any, db_uri: str
+) -> None:
+    client, _, project_id = board
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    overrides = {"permission_mode": "plan"}
+    created = await client.post(
+        _url(project_id),
+        params={"redact_owner_settings": True},
+        json={"name": "Helper", "session_overrides": overrides},
+        headers=AS_ALICE,
+    )
+    assert created.status_code == 200 and created.json()["session_overrides"] == overrides
+    role_id = created.json()["id"]
+    url = _url(project_id, f"/{role_id}")
+    legacy = (await client.get(url, headers=AS_BOB)).json()
+    assert legacy["session_overrides"] == overrides and legacy["agent_id"] is None
+    assert legacy["owner_set"] == ["permission_mode"]
+    redacted_url = url + "?redact_owner_settings=true"
+    managed = await client.patch(
+        redacted_url, json={"session_overrides": MANAGER_OVERRIDES}, headers=AS_BOB
+    )
     assert managed.status_code == 200, managed.text
     assert managed.json()["session_overrides"] == MANAGER_OVERRIDES
-    assert managed.json()["owner_set"] == [key] and "agent_id" not in managed.json()
+    assert managed.json()["owner_set"] == ["permission_mode"] and "agent_id" not in managed.json()
     omitted = await client.patch(redacted_url, json={"session_overrides": {}}, headers=AS_BOB)
     assert omitted.status_code == 200 and omitted.json()["session_overrides"] == {}
     assert (await client.get(url, headers=AS_ALICE)).json()["session_overrides"] == overrides
@@ -672,10 +697,10 @@ async def test_a_manager_is_refused_each_launch_override_the_owner_sets(
                     _url(project_id), params={"redact_owner_settings": True}, headers=AS_BOB
                 )
             ).json()["data"]
-            if item["id"] == pm
+            if item["id"] == role_id
         ),
     ):
-        assert shown["session_overrides"] == {} and shown["owner_set"] == [key]
+        assert shown["session_overrides"] == {} and shown["owner_set"] == ["permission_mode"]
         assert "agent_id" not in shown
     _share(db_uri, project_id, LEVEL_MANAGE)
     for action, body in (("retire", {"reason": "Done"}), ("restore", {})):
@@ -684,8 +709,6 @@ async def test_a_manager_is_refused_each_launch_override_the_owner_sets(
         )
         assert response.status_code == 200, response.text
         assert response.json()["session_overrides"] == {} and "agent_id" not in response.json()
-    cleared = await client.patch(url, json={"session_overrides": {}}, headers=AS_ALICE)
-    assert cleared.status_code == 200 and cleared.json()["owner_set"] == []
 
 
 async def test_a_manager_still_sets_model_effort_cost_control_and_subagent_routing(
