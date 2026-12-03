@@ -331,6 +331,7 @@ from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_level_cap import (
     has_level_cap,
     hosted_by_requesting_runner,
+    level_caps_enabled_for,
     refuse_capped_runner,
     refuse_capped_source,
     refuse_running_capped_session,
@@ -1628,12 +1629,10 @@ def register_events_routes(
             "external_subagent_start",
             "external_codex_subagent_start",
         ):
-            factory = getattr(request.app.state, "factory", None)
             if (
                 isinstance(request, Request)
                 and ORCHESTRATION_SOURCE_HEADER in request.headers
-                and factory is not None
-                and factory.may_be_enabled()
+                and level_caps_enabled_for(request, user_id)
             ):
                 origin = await asyncio.to_thread(
                     resolve_agent_origin,
@@ -1738,7 +1737,7 @@ def register_events_routes(
             # A runner's own request counts as its capped session's, if it hosts one, so
             # it sends nothing to a session it doesn't host.
             await refuse_capped_runner(
-                request, conversation_store, "send messages to other sessions"
+                request, conversation_store, "send messages to other sessions", owner_id=user_id
             )
         native_shell_authorized = False
         if (

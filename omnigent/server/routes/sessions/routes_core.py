@@ -308,6 +308,7 @@ from omnigent.server.session_level_cap import (
     continuation_level_cap,
     has_level_cap,
     hosted_by_requesting_runner,
+    level_caps_enabled_for,
     refuse_capped_runner,
     refuse_capped_source,
     refuse_running_capped_session,
@@ -1815,7 +1816,9 @@ def register_core_routes(
         # sessions asked, so a runner that hosts a capped session starts none.
         content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
         if content_type == "multipart/form-data":
-            await refuse_capped_runner(request, conversation_store, "start other sessions")
+            await refuse_capped_runner(
+                request, conversation_store, "start other sessions", owner_id=user_id
+            )
         if (
             content_type == "multipart/form-data"
             and ORCHESTRATION_SOURCE_HEADER in request.headers
@@ -5673,11 +5676,8 @@ def register_core_routes(
             refuse_capped_source(
                 source, "start side chats" if body.side_chat else "be forked into a new session"
             )
-        factory = getattr(request.app.state, "factory", None)
-        if (
-            ORCHESTRATION_SOURCE_HEADER in request.headers
-            and factory is not None
-            and factory.may_be_enabled()
+        if ORCHESTRATION_SOURCE_HEADER in request.headers and level_caps_enabled_for(
+            request, user_id
         ):
             origin = await asyncio.to_thread(
                 resolve_agent_origin,
@@ -5696,7 +5696,9 @@ def register_core_routes(
         # A runner's own request counts as its capped session's, if it hosts one, so
         # it may only continue a session it hosts.
         if not (continue_source and hosted_by_requesting_runner(request, source)):
-            await refuse_capped_runner(request, conversation_store, "start other sessions")
+            await refuse_capped_runner(
+                request, conversation_store, "start other sessions", owner_id=user_id
+            )
 
         sandbox_profile = await prepare_profile(
             request, body, user_id=user_id, inherited_session_id=source_id

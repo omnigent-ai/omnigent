@@ -134,6 +134,7 @@ from omnigent.server.scheduled.workflow_automations import (
     workflow_skill_prefix,
 )
 from omnigent.server.session_level_cap import (
+    level_caps_enabled_for,
     refuse_capped_runner,
     refuse_capped_source,
 )
@@ -1198,8 +1199,7 @@ def create_scheduled_tasks_router(
             to verify the one the request names, if any.
         :raises OmnigentError: ``FORBIDDEN`` for a capped source session or runner.
         """
-        factory = getattr(request.app.state, "factory", None)
-        if factory is None or not factory.may_be_enabled():
+        if not level_caps_enabled_for(request, owner):
             return
         if ORCHESTRATION_SOURCE_HEADER in request.headers:
             origin = getattr(request.state, "verified_agent_origin", None)
@@ -1219,7 +1219,9 @@ def create_scheduled_tasks_router(
                 )
             refuse_capped_source(origin.source, "change automations")
             return
-        await refuse_capped_runner(request, conversation_store, "change automations")
+        await refuse_capped_runner(
+            request, conversation_store, "change automations", owner_id=owner
+        )
 
     async def _require_source_session(
         source_id: str, owner: str, *, cloned_task_id: str | None = None

@@ -467,11 +467,10 @@ async def test_a_capped_sessions_runner_starts_and_messages_no_other_session(
 
     # Many uncapped bindings do not make a runner capped; a later cap still counts.
     from omnigent.runner.identity import token_bound_runner_id
-    from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
     from omnigent.server.session_level_cap import _runner_hosts_capped_session
 
     shared_runner = token_bound_runner_id("shared-cap-token")
-    for index in range(MAX_RUNNER_SESSIONS + 1):
+    for index in range(61):
         store.create_conversation(
             conversation_id=f"{index:032x}", agent_id=IDENTITY_AGENT_ID, runner_id=shared_runner
         )
@@ -698,23 +697,22 @@ async def test_a_capped_session_running_as_the_owner_sees_no_owner_only_settings
     client_for: Any,  # noqa: F811
     db_uri: str,
 ) -> None:
-    """With owner-only settings redacted, a capped session that runs as the owner lists
-    the roles without those settings or the agent reference, over HTTP and through the
-    tools, while the owner's own session still sees them. The listing asks for the
-    redaction, since a response doesn't redact them by default yet."""
+    """A capped session running as the owner sees no owner-only role settings or
+    agent reference over HTTP and through tools. The owner's uncapped session
+    still sees those settings."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     capped = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
     uncapped = await _created_session(client, db_uri, project_id, None)
     for how in ("http", "tool"):
-        shown = await _identities(client, project_id, capped, how, redact_owner_settings=True)
+        shown = await _identities(client, project_id, capped, how)
         assert {role["name"] for role in shown} == {"Lead", "Reviewer"}, (how, shown)
         for role in shown:
             assert "agent_id" not in role and role["session_overrides"] == {}, (how, role)
         written = json.dumps(shown)
         assert IDENTITY_AGENT_ID not in written and "/work/reviewer" not in written, (how, shown)
-        owned = await _identities(client, project_id, uncapped, how, redact_owner_settings=True)
+        owned = await _identities(client, project_id, uncapped, how)
         [reviewer] = [role for role in owned if role["name"] == "Reviewer"]
         assert reviewer["agent_id"] == IDENTITY_AGENT_ID, (how, reviewer)
         assert reviewer["session_overrides"] == {"workspace": "/work/reviewer"}, (how, reviewer)
@@ -993,7 +991,7 @@ async def test_a_capped_session_doesnt_run_while_factory_is_off(
         await runner.aclose()
 
 
-@pytest.mark.parametrize("off", ["server", "runtime"])
+@pytest.mark.parametrize("off", ["server", "owner", "runtime"])
 async def test_without_a_cap_sessions_run_as_before_while_factory_is_off(
     client_for: Any,  # noqa: F811
     db_uri: str,
@@ -1005,9 +1003,17 @@ async def test_without_a_cap_sessions_run_as_before_while_factory_is_off(
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
     agent = await _created_session(client, db_uri, project_id, None)
     session_id, _token = _session_of(agent)
+    live_registry = app.state.tunnel_registry
     _app, forwarded, runner = _deliveries(client, agent, monkeypatch)
     factory = app.state.factory
-    _turn_factory(client, factory, off)
+    if off == "owner":
+        from tests.server.test_factory_feature_gate import _AllowlistFlags
+
+        app.state.feature_flags = _AllowlistFlags()
+        assert factory.may_be_enabled()
+        assert not factory.enabled_for(ALICE)
+    else:
+        _turn_factory(client, factory, off)
 
     def unexpected_origin_lookup(*args: Any, **kwargs: Any) -> None:
         pytest.fail("Factory-off requests must not resolve a source for cap checks")
@@ -1018,15 +1024,51 @@ async def test_without_a_cap_sessions_run_as_before_while_factory_is_off(
         "omnigent.server.routes.scheduled_tasks",
     ):
         monkeypatch.setattr(f"{module}.resolve_agent_origin", unexpected_origin_lookup)
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore,
+        "runner_has_conversation_label",
+        unexpected_origin_lookup,
+        raising=False,
+    )
     unverified = {**agent, ORCHESTRATION_SOURCE_HEADER: "f" * 32}
+    create_body = {"agent_id": IDENTITY_AGENT_ID}
+    if off in ("server", "owner"):
+        from omnigent.native._native_supersession import clear_replacement_create_body
+        from tests.server.helpers import register_test_runner
+
+        store = SqlAlchemyConversationStore(db_uri)
+        runner_id = store.get_conversation(session_id).runner_id
+        for _ in range(61):
+            previous = store.create_conversation(agent_id=IDENTITY_AGENT_ID, runner_id=runner_id)
+            store.update_conversation(previous.id, archived=True)
+        with monkeypatch.context() as registration:
+            registration.setattr(app.state, "tunnel_registry", live_registry)
+            register_test_runner(app, runner_id, owner=ALICE)
+        snapshot = (await client.get(f"/v1/sessions/{session_id}", headers=HEADERS)).json()
+        create_body = clear_replacement_create_body(
+            snapshot, agent_id=snapshot["agent_id"], labels=dict(snapshot["labels"])
+        )
     try:
         with recorded_statements(db_uri) as statements:
-            if off == "server":
+            created = await client.post(
+                "/v1/sessions", json=create_body, headers=_runner_of(agent)
+            )
+            assert created.status_code == 201, created.text
+            if off in ("server", "owner"):
+                confirmed = await client.patch(
+                    f"/v1/sessions/{created.json()['id']}",
+                    json={"runner_id": runner_id},
+                    headers=_runner_of(agent),
+                )
+                assert confirmed.status_code == 200, confirmed.text
+            if off in ("server", "owner"):
                 forked = await client.post(
                     f"/v1/sessions/{session_id}/fork", json={}, headers=unverified
                 )
                 assert forked.status_code == 201, forked.text
-            inputs = (HEADERS, agent, unverified) if off == "server" else (HEADERS, agent)
+            inputs = (
+                (HEADERS, agent, unverified) if off in ("server", "owner") else (HEADERS, agent)
+            )
             for headers in inputs:
                 sent = await client.post(
                     f"/v1/sessions/{session_id}/events",

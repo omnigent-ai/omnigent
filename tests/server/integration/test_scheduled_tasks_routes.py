@@ -499,13 +499,18 @@ async def test_a_capped_session_and_its_runner_change_no_automation(
             assert invalid.status_code == 403, invalid.text
             assert timezone_store.get_default_timezone("alice@example.com") == "America/Chicago"
         if capped:
-            from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
-
             shared_runner = token_bound_runner_id("saturated-runner-token")
-            for index in range(MAX_RUNNER_SESSIONS + 1):
+            for index in range(61):
                 conversations.create_conversation(
                     conversation_id=f"{index:032x}", runner_id=shared_runner
                 )
+            uncapped_history = await client.put(
+                "/v1/scheduled-tasks/default-timezone",
+                json={"timezone": "UTC"},
+                headers={**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: "saturated-runner-token"},
+            )
+            assert uncapped_history.status_code == 200, uncapped_history.text
+            timezone_store.set_default_timezone("alice@example.com", "America/Chicago")
             conversations.create_conversation(
                 conversation_id="f" * 32,
                 runner_id=shared_runner,
@@ -2929,22 +2934,39 @@ async def test_create_keeps_utc_unless_the_owners_recorded_zone_is_requested(
     assert retained.json()["next_run_at"] == task["next_run_at"]
 
 
+@pytest.mark.parametrize("off", ["server", "owner"])
 async def test_default_timezone_with_factory_off_does_not_verify_source(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    off: str,
 ) -> None:
     def unexpected_lookup(*args: Any, **kwargs: Any) -> None:
         pytest.fail("Factory-off cap checks must not resolve the source session")
 
-    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    if off == "owner":
+        from tests.server.test_factory_feature_gate import _AllowlistFlags
+
+        auth_app.state.feature_flags = _AllowlistFlags()
+        assert auth_app.state.factory.may_be_enabled()
+        assert not auth_app.state.factory.enabled_for("alice@example.com")
+    else:
+        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     monkeypatch.setattr(scheduled_tasks_routes, "resolve_agent_origin", unexpected_lookup)
-    response = await auth_client.put(
-        "/v1/scheduled-tasks/default-timezone",
-        json={"timezone": "UTC"},
-        headers={**_headers(), ORCHESTRATION_SOURCE_HEADER: "f" * 32},
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore,
+        "runner_has_conversation_label",
+        unexpected_lookup,
+        raising=False,
     )
-    assert response.status_code == 200, response.text
+    for source in (None, "", "f" * 32):
+        headers = {**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: "timezone-runner-token"}
+        if source is not None:
+            headers[ORCHESTRATION_SOURCE_HEADER] = source
+        response = await auth_client.put(
+            "/v1/scheduled-tasks/default-timezone", json={"timezone": "UTC"}, headers=headers
+        )
+        assert response.status_code == 200, response.text
 
 
 async def test_set_default_timezone_reports_unsupported_store(

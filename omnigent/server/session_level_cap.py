@@ -151,6 +151,12 @@ async def refuse_running_capped_session(factory: Any, session: Conversation) -> 
         raise OmnigentError(reason, code=ErrorCode.CONFLICT)
 
 
+def level_caps_enabled_for(connection: HTTPConnection, owner_id: str | None) -> bool:
+    """Whether Factory can apply caps for *owner_id*, without reading session storage."""
+    factory = getattr(connection.app.state, "factory", None)
+    return factory is not None and factory.may_be_enabled() and factory.enabled_for(owner_id)
+
+
 def requesting_runner(connection: HTTPConnection) -> str | None:
     """The runner that sent *connection* when the request carries only that runner's
     token and names no session, or ``None``. Reads no store.
@@ -179,15 +185,19 @@ def _runner_hosts_capped_session(conversation_store: ConversationStore, runner_i
 
 
 async def refuse_capped_runner(
-    connection: HTTPConnection, conversation_store: ConversationStore, action: str
+    connection: HTTPConnection,
+    conversation_store: ConversationStore,
+    action: str,
+    *,
+    owner_id: str | None,
 ) -> None:
     """Refuse *action* for a request that carries only a runner's token, when that runner
     hosts a session with a level cap.
 
     The request may come from the capped session's agent, so it's treated as that
     session's. Requests with a source session, and requests from people, read nothing
-    here. The runner's sessions are read only while Factory, the only creator of
-    capped sessions, may be on.
+    here. The runner's bindings are checked only while Factory, the only creator
+    of capped sessions, is enabled for the caller.
 
     :param action: What the request would do, completing "A session with a level cap
         can't ...", e.g. ``"start other sessions"``.
@@ -196,8 +206,7 @@ async def refuse_capped_runner(
     runner_id = requesting_runner(connection)
     if runner_id is None:
         return
-    factory = getattr(connection.app.state, "factory", None)
-    if factory is None or not factory.may_be_enabled():
+    if not level_caps_enabled_for(connection, owner_id):
         return
     if await asyncio.to_thread(_runner_hosts_capped_session, conversation_store, runner_id):
         raise OmnigentError(f"A session with a level cap can't {action}", code=ErrorCode.FORBIDDEN)

@@ -13407,7 +13407,9 @@ async def _create_session_from_existing_agent(
         and has_level_cap(continuation.labels)
         and hosted_by_requesting_runner(request, continuation)
     ):
-        await refuse_capped_runner(request, conversation_store, "start other sessions")
+        await refuse_capped_runner(
+            request, conversation_store, "start other sessions", owner_id=user_id
+        )
     if continuation is not None:
         await refuse_running_capped_session(
             getattr(request.app.state, "factory", None), continuation

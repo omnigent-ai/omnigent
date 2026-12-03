@@ -6367,7 +6367,21 @@ class SqlAlchemyConversationStore(ConversationStore):
             with self._session(operation) as session:
                 return (
                     session.execute(
-                        labels.where(SqlConversationLabel.conversation_id.in_(bindings)).limit(1)
+                        select(SqlConversationMetadata.id)
+                        .join(
+                            SqlConversationLabel,
+                            and_(
+                                SqlConversationLabel.workspace_id
+                                == SqlConversationMetadata.workspace_id,
+                                SqlConversationLabel.conversation_id == SqlConversationMetadata.id,
+                            ),
+                        )
+                        .where(
+                            SqlConversationMetadata.workspace_id == workspace_id,
+                            SqlConversationMetadata.runner_id == runner_id,
+                            SqlConversationLabel.key == label_key,
+                        )
+                        .limit(1)
                     ).first()
                     is not None
                 )
