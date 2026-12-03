@@ -97,6 +97,30 @@ describe("session drafts", () => {
     setSessionDraft("conversation", { text: "look at this", files: [] });
 
     expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({ conversation: "look at this" });
+    // The save it started shares the database with later tests.
+    await (await import("./storedAttachments")).savedAttachmentsSettled();
+  });
+
+  it("brings files a restore couldn't read into the draft on a later page", async () => {
+    const [savedId] = await saveDraftWithAttachment("elsewhere");
+    sessionStorage.removeItem(key);
+
+    vi.resetModules();
+    const unreadable = await import("./sessionDrafts");
+    unreadable.keepUnloadedDraftFiles("conversation", [savedId!]);
+    expect(unreadable.getSessionDraft("conversation")).toEqual({ text: "", files: [] });
+    expect(unreadable.hasSessionDraft("conversation")).toBe(true);
+    // The composer takes the restored text; the draft still names the files.
+    unreadable.setSessionDraft("conversation", { text: "look at this", files: [] });
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({
+      conversation: { text: "look at this", fileIds: [savedId] },
+    });
+
+    vi.resetModules();
+    const reloaded = await import("./sessionDrafts");
+    await reloaded.sessionDraftFilesLoaded();
+    expect(reloaded.getSessionDraft("conversation")?.text).toBe("look at this");
+    expect(fileNames(reloaded.getSessionDraft("conversation")?.files)).toEqual(["notes.txt"]);
   });
 
   it("keeps an image-only draft across a reload", async () => {

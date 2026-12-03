@@ -1,6 +1,7 @@
 import "fake-indexeddb/auto";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { savedAttachmentsSettled } from "./storedAttachments";
 import {
   clearUnsentSends,
   forgetUnsentSend,
@@ -15,6 +16,10 @@ const KEY = "omnigent.unsentSends";
 
 beforeEach(() => {
   clearUnsentSends();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
 describe("unsent-send records", () => {
@@ -55,12 +60,12 @@ describe("unsent-send records", () => {
     const records = peekUnsentSends("conv_1");
     expect(records).toEqual([{ ...send, fileIds: [expect.any(String)] }]);
     const saved = await loadSendAttachments(records);
-    expect(saved.get("s1")?.map((file) => file.name)).toEqual(["screenshot.png"]);
+    expect(saved!.get("s1")?.map((file) => file.name)).toEqual(["screenshot.png"]);
 
     // A duplicated tab's copy of the record may still name them.
     forgetUnsentSend("conv_1", "s1");
     expect(peekUnsentSends("conv_1")).toEqual([]);
-    expect((await loadSendAttachments(records)).get("s1")?.map((file) => file.name)).toEqual([
+    expect((await loadSendAttachments(records))!.get("s1")?.map((file) => file.name)).toEqual([
       "screenshot.png",
     ]);
   });
@@ -78,7 +83,7 @@ describe("unsent-send records", () => {
     vi.resetModules();
     const reloaded = await import("./unsentSends");
     const first = await reloaded.loadSendAttachments(reloaded.peekQueuedSends("conv_1"));
-    expect(first.get("s1")?.map((file) => file.name)).toEqual(["screenshot.png"]);
+    expect(first!.get("s1")?.map((file) => file.name)).toEqual(["screenshot.png"]);
     reloaded.rememberQueuedSends("conv_1", []);
     await (await import("./storedAttachments")).savedAttachmentsSettled();
 
@@ -88,7 +93,24 @@ describe("unsent-send records", () => {
     const records = duplicate.peekQueuedSends("conv_1");
     expect(records.map((send) => send.text)).toEqual(["look"]);
     const second = await duplicate.loadSendAttachments(records);
-    expect(second.get("s1")?.map((file) => file.name)).toEqual(["screenshot.png"]);
+    expect(second!.get("s1")?.map((file) => file.name)).toEqual(["screenshot.png"]);
+  });
+
+  it("tells storage it can't read apart from files that are gone", async () => {
+    const files = [new File(["png"], "screenshot.png", { type: "image/png" })];
+    rememberQueuedSends("conv_1", [{ stableId: "s1", text: "", authorId: "user_a", files }]);
+    await savedAttachmentsSettled();
+    const records = peekQueuedSends("conv_1");
+
+    vi.stubGlobal("indexedDB", undefined);
+    expect(await loadSendAttachments(records)).toBeNull();
+    vi.unstubAllGlobals();
+
+    const loaded = await loadSendAttachments(records);
+    expect(loaded!.get("s1")?.map((file) => file.name)).toEqual(["screenshot.png"]);
+    expect(await loadSendAttachments([{ ...records[0]!, fileIds: ["expired"] }])).toEqual(
+      new Map(),
+    );
   });
 
   it("keeps a message with attachments and no text, but not one with neither", () => {

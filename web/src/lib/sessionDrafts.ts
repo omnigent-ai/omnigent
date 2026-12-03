@@ -3,7 +3,12 @@ import { mergeTaggedDrafts, readTaggedMentions, type TaggedMentions } from "./co
 import { readComposerDraft, type ComposerDraft } from "./replyDraft";
 import type { Comment } from "@/hooks/useComments";
 import { isLocalReviewComment } from "./localReviewComments";
-import { loadAttachments, pruneSavedAttachments, saveAttachments } from "./storedAttachments";
+import {
+  loadAttachments,
+  pruneSavedAttachments,
+  saveAttachments,
+  trackAttachments,
+} from "./storedAttachments";
 
 export interface SessionDraft extends ComposerDraft {
   files: File[];
@@ -24,6 +29,8 @@ const draftRevisions = new Map<string, number>();
 // The saved attachments (see `storedAttachments`) a draft from an earlier page names that haven't
 // joined it here yet: still loading, or storage couldn't be read. Its record keeps naming them.
 const unloadedFileIds = new Map<string, string[]>();
+// The saved attachments each stored draft names, as last written.
+const namedFileIds = new Map<string, string[]>();
 
 function noteDraftWrite(conversationId: string): void {
   draftRevisions.set(conversationId, (draftRevisions.get(conversationId) ?? 0) + 1);
@@ -78,9 +85,11 @@ function saveDraftsToStorage(): void {
   if (typeof window === "undefined") return;
   try {
     const entries: Record<string, StoredDraft> = {};
+    namedFileIds.clear();
     for (const [id, draft] of sessionDrafts) {
       const fileIds = [...(unloadedFileIds.get(id) ?? []), ...saveAttachments(draft.files)];
       if (!draft.text && !draft.reviewComments?.length && !fileIds.length) continue;
+      if (fileIds.length) namedFileIds.set(id, fileIds);
       const tagged =
         draft.mentions && (draft.mentions.files.length > 0 || draft.mentions.sessions.length > 0)
           ? draft.mentions
@@ -132,6 +141,7 @@ async function loadDraftFiles(): Promise<void> {
 
 const draftFilesLoaded = loadDraftFiles();
 pruneSavedAttachments();
+trackAttachments(() => [...unloadedFileIds.values(), ...namedFileIds.values()].flat());
 
 /** Resolves once the drafts read from storage have the attachments saved with them. */
 export function sessionDraftFilesLoaded(): Promise<void> {
@@ -166,6 +176,20 @@ export function setSessionDraft(conversationId: string, draft: SessionDraft): vo
   } else {
     sessionDrafts.set(conversationId, { ...draft, ...(reviewComments ? { reviewComments } : {}) });
   }
+  saveDraftsToStorage();
+  notifyListeners();
+}
+
+/**
+ * Have `conversationId`'s draft name saved attachments this page couldn't read, so a later page
+ * brings them into the composer, as for a draft whose own files couldn't be read.
+ */
+export function keepUnloadedDraftFiles(conversationId: string, fileIds: readonly string[]): void {
+  if (fileIds.length === 0 || retiredDraftIds.has(conversationId)) return;
+  const named = unloadedFileIds.get(conversationId) ?? [];
+  unloadedFileIds.set(conversationId, [...named, ...fileIds.filter((id) => !named.includes(id))]);
+  if (!sessionDrafts.has(conversationId))
+    sessionDrafts.set(conversationId, { text: "", files: [] });
   saveDraftsToStorage();
   notifyListeners();
 }

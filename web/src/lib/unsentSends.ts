@@ -1,10 +1,9 @@
-// Sends this tab hasn't seen answered, and queued messages, per session in sessionStorage, with
-// their attachments in IndexedDB. The server can hold a POST for minutes (a sandbox launch or
-// wake) without persisting it, and the queue lives in memory, so a reload would otherwise lose
-// them.
+// Unanswered sends and queued messages per session, in sessionStorage with attachments in
+// IndexedDB: the server can hold a POST for minutes without persisting it, and the queue lives in
+// memory, so a reload would otherwise lose them.
 import { isPageHiding } from "./pageLifecycle";
 import { readComposerDraft, type StoredReplyDraft } from "./replyDraft";
-import { holdAttachments, loadAttachments, saveAttachments } from "./storedAttachments";
+import { loadAttachments, saveAttachments, trackAttachments } from "./storedAttachments";
 
 export interface UnsentSend {
   stableId: string;
@@ -137,11 +136,15 @@ export function peekQueuedSends(conversationId: string): UnsentSend[] {
   return read(QUEUED_SENDS_KEY, parseQueue)[conversationId] ?? [];
 }
 
-/** The saved attachments of `sends` by stable id, leaving out those with none. */
+/**
+ * The saved attachments of `sends` by stable id, leaving out those with none (expired). Null if
+ * storage couldn't be read, so the caller can keep the ids for a later page.
+ */
 export async function loadSendAttachments(
   sends: readonly UnsentSend[],
-): Promise<Map<string, File[]>> {
-  const saved = (await loadAttachments(sends.flatMap((send) => send.fileIds ?? []))) ?? new Map();
+): Promise<Map<string, File[]> | null> {
+  const saved = await loadAttachments(sends.flatMap((send) => send.fileIds ?? []));
+  if (saved === null) return null;
   return new Map(
     sends.flatMap(({ stableId, fileIds = [] }) => {
       const files = fileIds.flatMap((fileId) => saved.get(fileId) ?? []);
@@ -150,8 +153,8 @@ export async function loadSendAttachments(
   );
 }
 
-// The records an earlier page left name files this page may bring back: keep them from expiring.
-holdAttachments(
+// Records name files this page may bring back, or a later one: keep them from expiring.
+trackAttachments(() =>
   [
     ...Object.values(read(UNSENT_SENDS_KEY, parseUnsentList)),
     ...Object.values(read(QUEUED_SENDS_KEY, parseQueue)),

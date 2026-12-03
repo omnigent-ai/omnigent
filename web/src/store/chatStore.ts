@@ -154,6 +154,7 @@ import {
 import { recordOptimisticTitle } from "@/lib/optimisticTitles";
 import {
   getSessionDraft,
+  keepUnloadedDraftFiles,
   sessionDraftRevision,
   sessionDraftWasWritten,
   setSessionDraft,
@@ -9086,6 +9087,9 @@ async function boundedSendVerdict(
   }
 }
 
+/** Attachments loaded for a restore by stable id, or null if storage couldn't be read. */
+type RestoredAttachments = ReadonlyMap<string, File[]> | null;
+
 /**
  * The send a previous page of this tab left unanswered, as a failed-send draft.
  *
@@ -9101,13 +9105,13 @@ async function boundedSendVerdict(
  *
  * @param conversationId - The session being bound.
  * @param items - The snapshot's committed items.
- * @param attachments - The messages' loaded attachments by stable id, if loaded.
+ * @param attachments - The messages' loaded attachments, if loaded.
  * @returns The draft to restore, or `null`.
  */
 function unsentSendToRestore(
   conversationId: string,
   items: readonly ConversationItem[],
-  attachments?: ReadonlyMap<string, File[]>,
+  attachments?: RestoredAttachments,
 ): ConversationState["failedSendDraft"] {
   if (attachments === undefined && attachmentRestores.has(conversationId)) return null;
   // A send still open in this tab, or a message parked on its bubble, owns its own record.
@@ -9172,7 +9176,15 @@ function unsentSendToRestore(
   const replyDraft = snapshotReplyDraft(joined);
   const text = serializeReplyDraft(joined);
   const files = sends.flatMap((send) => attachments?.get(send.stableId) ?? []);
-  // An image-only message whose files have expired leaves nothing to bring back.
+  // The records are consumed so the text comes back once; files storage couldn't read now stay
+  // named by the composer's draft, which brings them back on a later page.
+  if (attachments === null) {
+    keepUnloadedDraftFiles(
+      conversationId,
+      sends.flatMap((send) => send.fileIds ?? []),
+    );
+  }
+  // An image-only message whose files expired, or are still to load, has nothing to show now.
   if (text.trim() === "" && files.length === 0) return null;
   return {
     conversationId,
@@ -9232,7 +9244,7 @@ function restoreUnsentSendWithAttachments(
 function applyRestoredUnsentSend(
   conversationId: string,
   items: readonly ConversationItem[],
-  attachments?: ReadonlyMap<string, File[]>,
+  attachments?: RestoredAttachments,
 ): void {
   // An evicted session keeps the record for its next bind.
   if (isConversationDisposed(conversationId)) return;
@@ -9249,7 +9261,7 @@ function applyRestoredUnsentSend(
 function restoreUnsentSendOnceDraftTaken(
   conversationId: string,
   items: readonly ConversationItem[],
-  attachments?: ReadonlyMap<string, File[]>,
+  attachments?: RestoredAttachments,
 ): void {
   const stop = () => {
     unsubscribe();
