@@ -144,12 +144,20 @@ def test_project_drain_waits_for_publication_and_rejects_later_writers(
         _register(service, project)
 
 
-def test_drain_winning_before_put_cannot_be_followed_by_publication(lifecycle: Any) -> None:
+def test_drain_winning_before_put_cannot_be_followed_by_publication(
+    lifecycle: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     service, files, blobs, project = lifecycle
     pending = _register(service, project)
     assert service.drain(project, blobs, max_batches=3, batch_size=1)
+    put = Mock(wraps=blobs.put)
+    delete = Mock(side_effect=OSError("Compensation unavailable"))
+    monkeypatch.setattr(blobs, "put", put)
+    monkeypatch.setattr(blobs, "delete", delete)
     with pytest.raises(OmnigentError, match="being removed"):
         service.publish(project, pending.id, b"notes", blobs)
+    put.assert_not_called()
+    delete.assert_not_called()
     assert files.get(pending.id) is None and not blobs.exists(pending.id)
 
 

@@ -30,7 +30,7 @@ from omnigent.entities import StoredFile
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.file_folders import FOLDER_KEY, folder_path, register_folder
-from omnigent.factory.file_lifecycle import FILES_NAMESPACE, scope
+from omnigent.factory.file_lifecycle import FILES_NAMESPACE, scope, supported
 from omnigent.factory.instructions import fenced_data
 from omnigent.factory.ticket_store import (
     EVENT_PAGE_MAX,
@@ -141,9 +141,12 @@ def _file_not_found() -> OmnigentError:
 
 
 def _stores(factory: FactoryRuntime) -> tuple[FileStore, ArtifactStore]:
-    if factory.file_store is None or factory.artifact_store is None:
+    if (
+        factory.file_store is None
+        or factory.artifact_store is None
+        or not supported(factory.file_store, factory._storage_location)
+    ):
         raise _invalid("This server doesn't keep project files")
-    _ = factory.file_lifecycle
     return factory.file_store, factory.artifact_store
 
 
