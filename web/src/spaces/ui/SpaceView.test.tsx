@@ -244,6 +244,9 @@ describe("a space beside a session", () => {
     expect(screen.getByTestId("space-frame")).toHaveTextContent("<p>board</p>");
     expect(screen.getByLabelText("Frame input")).toBe(input);
     expect(frameProps?.content.revision_id).toBe("rev-1");
+    // The notice and its Reload stay, since the frame still shows the version it replaces.
+    expect(screen.getByText(/New version available\./)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Reload" })).toBeVisible();
   });
 
   it("keeps the previous version running while a newly published one loads", async () => {

@@ -81,10 +81,11 @@ function PublishedSpace({
   });
   const [revisionChanged, setRevisionChanged] = useState(false);
   const shownRevision = content.isPlaceholderData ? undefined : content.data?.revision_id;
-  // The new version arrived: its notice is done.
+  // The new version arrived: its notice is done. A used page shows its latched content, so a
+  // newer query result is not the version on screen and leaves the notice in place.
   useEffect(() => {
-    if (shownRevision !== undefined) setRevisionChanged(false);
-  }, [shownRevision]);
+    if (!pageUsed && shownRevision !== undefined) setRevisionChanged(false);
+  }, [pageUsed, shownRevision]);
   // The page learned that a newer revision is published: load it now rather than at the next
   // poll, so the page does not sit on errors about a revision that is gone. A used page waits.
   const onRevisionChanged = useCallback(() => {
