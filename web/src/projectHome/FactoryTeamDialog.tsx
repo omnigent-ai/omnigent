@@ -649,6 +649,7 @@ function IdentityPane({
           overrides={overrides}
           agentId={agentId}
           agentSelectionSupported={agentSelectionSupported}
+          ownerSet={identity.owner_set}
           onAgentChange={(next) => {
             setAgentId(next);
             setSaved(null);

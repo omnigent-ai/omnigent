@@ -39,6 +39,18 @@ export const OWNER_ONLY_OVERRIDE_KEYS = [
   "mcp_services",
 ];
 
+const OWNER_SETTING_LABELS: Record<string, string> = {
+  agent_id: "Agent",
+  harness: "Harness",
+  permission_mode: "Permission mode",
+  terminal_launch_args: "Terminal arguments",
+  host_id: "Host",
+  workspace: "Workspace",
+  base_branch: "Base branch",
+  use_worktree: "Worktree",
+  mcp_services: "MCP services",
+};
+
 /** Modes that skip approval, as the server lists them; none is ever offered. */
 export const APPROVAL_SKIPPING_MODES = APPROVAL_SKIPPING_PERMISSION_MODES;
 
@@ -119,6 +131,7 @@ export function IdentitySessionSettings({
   agentId,
   onAgentChange,
   agentSelectionSupported,
+  ownerSet,
   owner,
   canEdit,
 }: {
@@ -128,15 +141,29 @@ export function IdentitySessionSettings({
   agentId: string | null;
   onAgentChange: (next: string | null) => void;
   agentSelectionSupported: boolean;
+  ownerSet?: string[];
   owner: boolean;
   canEdit: boolean;
 }) {
+  const configuredByOwner = ownerSet ?? [
+    ...(agentId !== null ? ["agent_id"] : []),
+    ...OWNER_ONLY_OVERRIDE_KEYS.filter((key) => key in overrides),
+  ];
   const set = (key: string, value: unknown) => onChange(withOverride(overrides, key, value));
   const text = (key: string) => (typeof overrides[key] === "string" ? overrides[key] : "");
   return (
     <fieldset className="flex flex-col gap-3 rounded-lg border border-border/60 p-3 text-sm">
       <legend className="px-1 font-medium">Session settings</legend>
       <p className="text-muted-foreground">Leave a setting empty to use the project’s default.</p>
+      {!owner && configuredByOwner.length > 0 && (
+        <p className="text-muted-foreground">
+          Set by owner:{" "}
+          {configuredByOwner
+            .map((key) => OWNER_SETTING_LABELS[key] ?? key.replaceAll("_", " "))
+            .join(", ")}
+          .
+        </p>
+      )}
       <div className="grid gap-3 sm:grid-cols-2">
         <TextSetting
           label="Model"
