@@ -2649,7 +2649,7 @@ class SqlWorkflowShare(OmnigentBase):
 
 
 # Largest stored (compressed) value for a new column, per the database guide.
-_INBOX_MAX_STORED_BYTES = 16_383
+INBOX_MAX_STORED_BYTES = 16_383
 
 
 class SqlInboxItem(OmnigentBase):
@@ -2683,12 +2683,12 @@ class SqlInboxItem(OmnigentBase):
     # envelope: {"kind", "title", "body_md", "links", "actions", "topic",
     # "primary_link", "media"}. Always read and written together.
     content: Mapped[dict[str, Any]] = mapped_column(
-        EnvelopedJSON(max_stored_bytes=_INBOX_MAX_STORED_BYTES), nullable=False
+        EnvelopedJSON(max_stored_bytes=INBOX_MAX_STORED_BYTES), nullable=False
     )
     # How the owner answered, in its own envelope since it is written alone:
     # {"reason", "action", "text"}. NULL until the owner answers.
     resolution: Mapped[dict[str, Any] | None] = mapped_column(
-        EnvelopedJSON(max_stored_bytes=_INBOX_MAX_STORED_BYTES), nullable=True
+        EnvelopedJSON(max_stored_bytes=INBOX_MAX_STORED_BYTES), nullable=True
     )
     # Unix epoch seconds.
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
