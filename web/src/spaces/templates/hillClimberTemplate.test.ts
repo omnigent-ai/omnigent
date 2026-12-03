@@ -19,6 +19,7 @@ import {
   type TemplateListener,
   type TemplateDoc,
 } from "./templateTestKit";
+import { SPACE_INTERACTION_HELPERS, SPACE_KIT_HELPERS } from "./templateKit";
 
 const COLLECTIONS = ["climbs", "suggestions", "hypotheses", "tasks", "series"] as const;
 type Records = Partial<Record<(typeof COLLECTIONS)[number], Record<string, unknown>>>;
@@ -213,7 +214,7 @@ function startClimber({
   const sourceHtml = htmlOverride ?? HILL_CLIMBER_HTML;
   const html = fastWalks
     ? sourceHtml.replace(
-        "walkEveryMs: 12000, walkDelayMs: index * 300",
+        "walkEveryMs: WALK_EVERY_MS, walkDelayMs: index * WALK_STAGGER_MS",
         "walkEveryMs: 1, walkDelayMs: 0",
       )
     : sourceHtml;
@@ -2780,6 +2781,34 @@ describe("hill climber template", () => {
     button("Retry")?.click();
     await waitFor(() => expect(document.body.textContent).toContain("Another target exists"));
     expect(writes).toHaveLength(0);
+  });
+
+  it("keeps its steady-state polling within the space bridge's request budget", () => {
+    // A steady-state configuration guard, not a strict rolling-window maximum. Per minute it
+    // counts every collection's first-page polls, each continuation walk's extra pages, and the
+    // action-progress watches.
+    const minute = 60000;
+    const poll = /const POLL_INTERVAL_MS = \{([^}]*)\}/.exec(HILL_CLIMBER_HTML)?.[1] ?? "";
+    const intervals = Object.fromEntries(
+      [...poll.matchAll(/(\w+): (\d+)/g)].map((match) => [match[1], Number(match[2])]),
+    );
+    expect(Object.keys(intervals).sort()).toEqual([...COLLECTIONS].sort());
+    const walkEveryMs = Number(/const WALK_EVERY_MS = (\d+)/.exec(HILL_CLIMBER_HTML)?.[1]);
+    expect(HILL_CLIMBER_HTML).toContain("walkEveryMs: WALK_EVERY_MS");
+    const extraPages = Number(/var MAX_EXTRA_PAGES = (\d+)/.exec(SPACE_KIT_HELPERS)?.[1]);
+    const firstPages = Object.values(intervals).reduce((sum, ms) => sum + minute / ms, 0);
+    const walks = Object.keys(intervals).length * (minute / walkEveryMs) * extraPages;
+    // Action progress: one general watch plus tracked batches of at most 20 IDs each
+    // (modeled at up to 40 open actions), all at the kit's fastest progress-watch interval.
+    const progressIntervals = [...SPACE_INTERACTION_HELPERS.matchAll(/intervalMs: (\d+)/g)].map(
+      (match) => Number(match[1]),
+    );
+    expect(progressIntervals.length).toBeGreaterThanOrEqual(2);
+    const progressInterval = Math.min(...progressIntervals);
+    const progress = (1 + Math.ceil(40 / 20)) * (minute / progressInterval);
+    expect(Math.round(firstPages + walks + progress)).toBeLessThanOrEqual(180);
+    // The climb that drives the page keeps the fastest first-page poll.
+    expect(intervals.climbs).toBe(Math.min(...Object.values(intervals)));
   });
 
   it("shows an example climb in a template preview, with its controls off", async () => {

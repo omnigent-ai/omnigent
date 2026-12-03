@@ -413,7 +413,7 @@ the header menu), and each place is a separate entry point.
   shows the spaces linked to it as tabs, and **New → Space** adds one; with it
   off none of this appears. A tab can fill the screen, leaving only the space
   and its **Open session** button. Opening a space from inside the app (the
-  Space page, its pin under **Space** in the sidebar, an in-app link) fills the
+  Space page, its pin under **Spaces** in the sidebar, an in-app link) fills the
   screen and leaves the sidebar as it was; loading a space's link fresh fills
   the screen with the sidebar collapsed. A space action that needs a session
   keeps the space full screen: it goes to the linked session, or opens the
@@ -421,18 +421,39 @@ the header menu), and each place is a separate entry point.
   linked to the space and gets the action. On a phone, the session header's menu
   lists each linked space by name; choosing one opens it in a drawer over the
   session, and **Close** shows the session again. New spaces start on the
-  Space page's **New** button (also at `/space/new`): describe one and press
+  Spaces page's **New** button (also at `/space/new`): describe one and press
   **Build**, or open a template's **Preview** and press **Use template**; Blank
   is made in one click. Hill climber starts with a target chosen from scanned
   sessions or entered directly, evaluates feasibility and proposes a plan. The
   person can revise the plan or approve it with **Go**, then follow the climb,
   hypotheses and metric series and answer approvals, questions, or blocked tasks
-  in **Waiting on you**. Task-list badges and **Review and approve**, **Answer**,
+  in **Waiting on you**. KPI keeper starts with a KPI or SLO chosen the same way,
+  checks that the metric and its change sources (deploy history, feature-flag
+  changes, traffic) can be read, and proposes a watch plan. The person can revise
+  the plan or approve it with **Go**, then follow the readings, the detected
+  changes and their candidate causes, and answer triage, approval or blocked tasks
+  in **Waiting on you**; **Measure now** runs one pass early. Task-list badges and **Review and approve**, **Answer**,
   and **Unblock** take the person to the matching controls. A separate
   **Conversation** card shows the latest three notes or all notes. **See an example climb** shows a read-only example;
   **Suggest more** and the hypothesis **Add** box propose further ideas. **Pause**
   stops after the current step; **Resume** continues, **Stop** wraps up with the
-  best result, and **Climb further** continues a finished climb. With spaces on,
+  best result, and **Climb further** continues a finished climb. Bug burndown
+  checks an issue query, proposes a plan, then tracks reproductions, failing
+  tests and fix PRs through review. **Find queues** suggests queries from recent
+  sessions; suggestion **Dismiss** removes one from the open suggestions, while
+  **Use this queue** selects one and **Evaluate** checks feasibility and proposes
+  a plan. **Revise plan** sends feedback before starting; **Go: start the
+  burndown** approves the plan and starts the loop. **See an example** opens
+  read-only sample data and **Leave example** returns to
+  the picker. The person answers blocked bugs, approves behavior changes and
+  issue comments, and decides whether to merge. **Pick a different queue**
+  discards a pre-start queue after confirmation. **Pause**, **Resume**, and
+  **Stop** control the queue and its schedules; **Check for issues now** requests
+  a check without waiting for the next scheduled pass. A copied running queue
+  offers **Resume** to adopt it locally without controlling the original; a
+  finished queue offers **Resume queue** to continue work.
+  `web/src/spaces/templates/bugBurndownTemplate.test.ts` covers these controls.
+  With spaces on,
   sessions keep this side panel even when
   `workspace_sidebar_v2` is on, because space tabs and full screen live only in
   it. A space's toolbar renames it in place from its name, and has **Comments**
@@ -458,7 +479,7 @@ the header menu), and each place is a separate entry point.
   defaults, never the original's data. A space that asks to
   read the viewer's sessions waits for **Allow** / **Don’t allow** first; a space
   that navigated itself stops with **Reload space**, after which it asks again.
-  The Space page lists the viewer's spaces and, with sharing, a **Shared with you** section
+  The Spaces page lists the viewer's spaces and, with sharing, a **Shared with you** section
   (where the server can't list shares, the shared spaces the viewer has opened); each
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
   **Delete space**, as the viewer's access allows. Closing a space's tab takes it out
@@ -1724,7 +1745,7 @@ its discoverability.
   `web/src/spaces/ui/SpaceRailTabs.test.tsx` covers the tabs, New → Space and
   full screen, and `web/src/spaces/ui/SpaceOpenSessionButton.test.tsx` the menu.
   By hand: start a local server with `OMNIGENT_FEATURES=spaces`, create a space
-  from the Space page, open it from the sidebar pin (sidebar stays) and from its
+  from the Spaces page, open it from the sidebar pin (sidebar stays) and from its
   copied link in a new tab (sidebar collapses). The templates' own buttons send
   actions to the space's session the same way: Data story's **Find stories in my
   work** (before a story exists) and **Refresh data**; `web/src/spaces/templates/*.test.ts`
@@ -1738,6 +1759,22 @@ its discoverability.
   data; **Suggest more** requests hypotheses and the **Add** box adds the person's
   idea. **Pause**, **Resume**, **Stop**, and **Climb further** request state changes,
   including continuing a finished climb. Its template tests cover these actions.
+  KPI keeper's preview shows an example watch with controls off; **Use template**
+  creates a space where a person picks a KPI, reviews the watch plan, and starts
+  the watch with **Go**. **Watch this** picks a suggestion, **Measure now**
+  requests one pass, and a change card's **Investigate** opens an investigation
+  (its **Open investigation** link returns to the worker session) while
+  **Ignore** and **Dismiss** triage it; **Dismiss** confirms that it withdraws
+  the change's open questions, and a triaged change's tasks leave **Waiting on
+  you** and cannot be answered. The chart's **Table**/**Chart** switch flips
+  between the plot and the pass list. **See an example watch** opens made-up
+  data in the picker, and **Back to picking a KPI** returns from it. Before
+  starting, **Pick a different KPI** → **Discard** removes the KPI and its plan
+  and puts a picked suggestion back as **Saved** in the picker; a not-workable
+  KPI can take more context via **Check again**. **Pause** stops after the
+  current pass; **Resume** continues, **Stop** (after its confirmation) wraps
+  up, and **Watch again** continues a stopped watch. Its template tests cover
+  these actions, including the copied-space Resume and Pause.
   Once a story is built, Data story drops its "How this works" guide. Neither Data
   story nor Where was I has a way back to an earlier look on the page; the space session restores one
   when asked or when a design fails to draw. Their scheduled refreshes (Data story weekly

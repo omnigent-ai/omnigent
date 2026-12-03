@@ -48,6 +48,13 @@ _stores: dict[tuple[str, str | None], SessionPullRequestStore] = {}
 _stores_lock = threading.Lock()
 
 
+def clear_store_cache(database_uri: str) -> None:
+    """Forget cached stores that use a database being closed."""
+    with _stores_lock:
+        for key in [key for key in _stores if database_uri in key]:
+            del _stores[key]
+
+
 def open_store(conversation_store: object) -> SessionPullRequestStore | None:
     """Return the PR store beside the session metadata, or ``None`` without a SQL backend.
 
