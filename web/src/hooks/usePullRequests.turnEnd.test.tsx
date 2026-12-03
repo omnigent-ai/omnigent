@@ -48,6 +48,16 @@ function pullRequestInfoResponse(info: Record<string, unknown> = {}): Response {
   } as unknown as Response;
 }
 
+function holdNextInfoRead() {
+  let answer!: (response: Response) => void;
+  fetchMock.mockReturnValueOnce(
+    new Promise<Response>((resolve) => {
+      answer = resolve;
+    }),
+  );
+  return answer;
+}
+
 function Probe({
   id,
   batch = false,
@@ -184,6 +194,89 @@ describe("usePullRequestInfo turn-end invalidate", () => {
 
 describe("PR info reads that may take the runner's previous answer", () => {
   const allowsCached = (call: unknown[]) => String(call[0]).includes("allow_cached=true");
+
+  it("queues one fresh summary after invalidations during a slow poll without blocking other sessions", async () => {
+    vi.useFakeTimers();
+    stubChatStore("conv_slow", "idle");
+    const client = new QueryClient();
+    const slowKey = ["github-info", "conv_slow"];
+    const otherKey = ["github-info", "conv_other"];
+    for (const key of [slowKey, otherKey]) {
+      client.setQueryData(key, { branch: "previous", tracking_available: true });
+    }
+    const answer = holdNextInfoRead();
+    fetchMock.mockResolvedValue(pullRequestInfoResponse({ branch: "updated" }));
+    render(
+      <QueryClientProvider client={client}>
+        <Probe id="conv_slow" poll />
+        <Probe id="conv_other" />
+      </QueryClientProvider>,
+    );
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    // The transport stays busy even when an edit or manual refresh invalidates its query.
+    await act(async () => {
+      void client.invalidateQueries({ queryKey: slowKey });
+      void client.invalidateQueries({ queryKey: slowKey });
+      await client.invalidateQueries({ queryKey: otherKey });
+    });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/v1/sessions/conv_slow/resources/github?allow_cached=true",
+      "/v1/sessions/conv_other/resources/github",
+    ]);
+    expect(client.getQueryData(otherKey)).toMatchObject({ branch: "updated" });
+    await act(async () => answer(pullRequestInfoResponse({ branch: "before-edit" })));
+    expect(fetchMock.mock.calls.slice(2).map(([url]) => url)).toEqual([
+      "/v1/sessions/conv_slow/resources/github",
+    ]);
+    expect(client.getQueryData(slowKey)).toMatchObject({ branch: "updated" });
+  });
+
+  it("backs off after a failed summary poll and resumes normal polling after recovery", async () => {
+    vi.useFakeTimers();
+    stubChatStore("conv_live", "idle");
+    const started = Date.now();
+    const readsAt: number[] = [];
+    fetchMock.mockImplementation(() => {
+      readsAt.push(Date.now() - started);
+      return readsAt.length === 2
+        ? new Response("temporarily unavailable", { status: 500 })
+        : pullRequestInfoResponse();
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Probe id="conv_live" poll />
+      </QueryClientProvider>,
+    );
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(readsAt).toEqual([0, 5_000]);
+    await act(() => vi.advanceTimersByTimeAsync(65_000));
+    expect(readsAt.length).toBeGreaterThanOrEqual(4);
+    expect(readsAt[2]! - readsAt[1]!).toBeGreaterThan(5_000);
+    expect(readsAt[3]! - readsAt[2]!).toBe(5_000);
+  });
+
+  it.each([
+    [20_000, 20_000],
+    [20 * 60_000, 15 * 60_000],
+  ])("paces the next summary poll after a %i ms read by %i ms", async (duration, delay) => {
+    vi.useFakeTimers();
+    stubChatStore("conv_slow", "idle");
+    const answer = holdNextInfoRead();
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Probe id="conv_slow" poll />
+      </QueryClientProvider>,
+    );
+    await act(() => vi.advanceTimersByTimeAsync(duration));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await act(async () => answer(pullRequestInfoResponse()));
+    await act(() => vi.advanceTimersByTimeAsync(delay - 1));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
 
   it("sends allow_cached only for the panel's interval polls, never a refresh or a reopen", async () => {
     vi.useFakeTimers();

@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { Conversation } from "@/hooks/useConversations";
-import { fetchPullRequestInfo } from "@/hooks/usePullRequests";
+import { fetchSessionPullRequestInfo } from "@/hooks/usePullRequests";
 import type { CanvasPullRequest, CanvasPullRequests } from "./pullRequests";
 
 export const PULL_REQUEST_REFRESH_MS = 300_000;
@@ -129,7 +129,7 @@ export function useLivePullRequests(
           try {
             info = await queryClient.fetchQuery({
               queryKey: ["github-info", session.id],
-              queryFn: () => fetchPullRequestInfo(session.id),
+              queryFn: (context) => fetchSessionPullRequestInfo(session.id, context),
               staleTime: GITHUB_INFO_STALE_MS,
             });
           } catch (error) {
