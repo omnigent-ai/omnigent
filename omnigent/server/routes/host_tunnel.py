@@ -46,6 +46,7 @@ from omnigent.host.frames import (
     HostChromeProfileSetupCompletedFrame,
     HostChromeProfileSetupResultFrame,
     HostChromeProfileSetupSettingsFrame,
+    HostChromeProfileSetupStatusResultFrame,
     HostCloneRepositoryResultFrame,
     HostConnectionErrorFrame,
     HostCreateDirResultFrame,
@@ -1221,26 +1222,24 @@ async def _receive_loop(
             frame,
             HostChromeProfileSetupResultFrame
             | HostChromeProfileSetupCancelResultFrame
+            | HostChromeProfileSetupStatusResultFrame
             | HostChromeProfileResetResultFrame,
         ):
-            pending = (
-                conn.pending_chrome_profile_setup_starts
-                if isinstance(frame, HostChromeProfileSetupResultFrame)
-                else conn.pending_chrome_profile_setup_cancels
-                if isinstance(frame, HostChromeProfileSetupCancelResultFrame)
-                else conn.pending_chrome_profile_resets
-            )
+            if isinstance(frame, HostChromeProfileSetupResultFrame):
+                pending = conn.pending_chrome_profile_setup_starts
+            elif isinstance(frame, HostChromeProfileSetupCancelResultFrame):
+                pending = conn.pending_chrome_profile_setup_cancels
+            elif isinstance(frame, HostChromeProfileSetupStatusResultFrame):
+                pending = conn.pending_chrome_profile_setup_statuses
+            else:
+                pending = conn.pending_chrome_profile_resets
             chrome_future = pending.pop(frame.request_id, None)
             if chrome_future is not None and not chrome_future.done():
                 chrome_future.set_result(dataclasses.asdict(frame))
             continue
 
         if isinstance(frame, HostChromeProfileSetupCompletedFrame):
-            record = conn.chrome_profile_setup
-            if record is not None and record.setup_id == frame.setup_id:
-                record.status = "succeeded" if frame.success else "failed"
-                record.reason = frame.reason
-                record.message = frame.message
+            # The host's state file is the record; runners show it in the tab.
             _logger.info(
                 "Chrome browser setup on host %s %s",
                 host_id,

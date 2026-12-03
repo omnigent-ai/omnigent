@@ -12,8 +12,12 @@ discovery it plays the user's part named by ``--fake-setup=``:
 
 - ``switch_profile``: a work-account sign-in. The first tab closes, a tab in
   ``Profile 1`` opens, then lands on :data:`DONE_URL`.
+- ``switch_without_account``: as ``switch_profile``, but no account is signed in.
+- ``done_in_default``: the first tab lands on :data:`DONE_URL` in the unmanaged
+  ``Default`` profile, then the window closes; no account.
 - ``sign_in_then_close``: signs ``Default`` in, then the window closes.
-- ``close_window``: the window closes with no account.
+- ``close_window``: the window closes with no account, then writes
+  :data:`WINDOW_CLOSED_MARKER` in the profile folder.
 - ``die``: Chrome crashes.
 - ``idle`` (default): nothing happens.
 
@@ -37,6 +41,7 @@ from websockets.http11 import Request, Response
 
 DONE_URL = "https://done.example.com/home"
 SWITCH_DELAY_S = 0.3
+WINDOW_CLOSED_MARKER = "fake-window-closed"
 
 
 def _flag(name: str, default: str | None = None) -> str:
@@ -151,18 +156,24 @@ class _SetupWindow:
     async def play(self) -> None:
         await asyncio.sleep(SWITCH_DELAY_S)
         first = next(iter(self.targets))
-        if self.script == "switch_profile":
-            self.signed_in = "Profile 1"
+        if self.script in {"switch_profile", "switch_without_account"}:
+            if self.script == "switch_profile":
+                self.signed_in = "Profile 1"
             self.close_tab(first)
             await asyncio.sleep(SWITCH_DELAY_S)
             second = self.open_tab("https://sso.example.com/consent", "Profile 1")
             await asyncio.sleep(SWITCH_DELAY_S)
             self.navigate(second, DONE_URL)
+        elif self.script == "done_in_default":
+            self.navigate(first, DONE_URL)
+            await asyncio.sleep(SWITCH_DELAY_S)
+            self.close_tab(first)
         elif self.script == "sign_in_then_close":
             self.signed_in = "Default"
             self.close_tab(first)
         elif self.script == "close_window":
             self.close_tab(first)
+            (self.profile / WINDOW_CLOSED_MARKER).touch()
         elif self.script == "die":
             os._exit(1)
 

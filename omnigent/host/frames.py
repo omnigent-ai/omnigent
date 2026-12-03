@@ -323,6 +323,8 @@ class HostFrameKind(str, Enum):
     CHROME_PROFILE_SETUP_CANCEL = "host.chrome_profile_setup_cancel"
     CHROME_PROFILE_SETUP_CANCEL_RESULT = "host.chrome_profile_setup_cancel_result"
     CHROME_PROFILE_SETUP_COMPLETED = "host.chrome_profile_setup_completed"
+    CHROME_PROFILE_SETUP_STATUS = "host.chrome_profile_setup_status"
+    CHROME_PROFILE_SETUP_STATUS_RESULT = "host.chrome_profile_setup_status_result"
     CHROME_PROFILE_RESET = "host.chrome_profile_reset"
     CHROME_PROFILE_RESET_RESULT = "host.chrome_profile_reset_result"
 
@@ -1761,10 +1763,13 @@ class HostChromeProfileSetupResultFrame:
 
 @dataclass
 class HostChromeProfileSetupCancelFrame:
-    """Server → host: stop a running setup and relaunch Chrome as it was."""
+    """Server → host: stop a running setup and relaunch Chrome as it was.
+
+    :param setup_id: The setup to stop; ``None`` stops whichever is running.
+    """
 
     request_id: str
-    setup_id: str
+    setup_id: str | None = None
 
 
 @dataclass
@@ -1789,6 +1794,32 @@ class HostChromeProfileSetupCompletedFrame:
     success: bool
     reason: str | None = None
     message: str | None = None
+
+
+@dataclass
+class HostChromeProfileSetupStatusFrame:
+    """Server → host: report the host's current setup state."""
+
+    request_id: str
+
+
+@dataclass
+class HostChromeProfileSetupStatusResultFrame:
+    """Host → server: the running setup, if any, and the host's state file's setup state.
+
+    :param state: ``"idle"``, ``"setting_up"`` or ``"setup_failed"``.
+    :param message: The fixed, user-facing text for *state*, if any.
+    :param setup_completed_at: ISO-8601 UTC time setup last finished.
+    """
+
+    request_id: str
+    status: str
+    setup_id: str | None = None
+    state: str | None = None
+    started_by_session: str | None = None
+    message: str | None = None
+    setup_completed_at: str | None = None
+    error: str | None = None
 
 
 @dataclass
@@ -1883,6 +1914,8 @@ HostFrame = (
     | HostChromeProfileSetupCancelFrame
     | HostChromeProfileSetupCancelResultFrame
     | HostChromeProfileSetupCompletedFrame
+    | HostChromeProfileSetupStatusFrame
+    | HostChromeProfileSetupStatusResultFrame
     | HostChromeProfileResetFrame
     | HostChromeProfileResetResultFrame
 )
@@ -2732,6 +2765,27 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "message": frame.message,
             }
         )
+    if isinstance(frame, HostChromeProfileSetupStatusFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_STATUS.value,
+                "request_id": frame.request_id,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupStatusResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_STATUS_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "setup_id": frame.setup_id,
+                "state": frame.state,
+                "started_by_session": frame.started_by_session,
+                "message": frame.message,
+                "setup_completed_at": frame.setup_completed_at,
+                "error": frame.error,
+            }
+        )
     if isinstance(frame, HostChromeProfileResetFrame):
         return _encode_payload(
             {
@@ -3261,7 +3315,7 @@ def _decode_known_host_frame(
         case HostFrameKind.CHROME_PROFILE_SETUP_CANCEL:
             return HostChromeProfileSetupCancelFrame(
                 request_id=_required_str(msg, "request_id"),
-                setup_id=_required_str(msg, "setup_id"),
+                setup_id=_optional_nullable_str(msg, "setup_id"),
             )
         case HostFrameKind.CHROME_PROFILE_SETUP_CANCEL_RESULT:
             return HostChromeProfileSetupCancelResultFrame(
@@ -3275,6 +3329,19 @@ def _decode_known_host_frame(
                 success=_required_bool(msg, "success"),
                 reason=_optional_nullable_str(msg, "reason"),
                 message=_optional_nullable_str(msg, "message"),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_STATUS:
+            return HostChromeProfileSetupStatusFrame(request_id=_required_str(msg, "request_id"))
+        case HostFrameKind.CHROME_PROFILE_SETUP_STATUS_RESULT:
+            return HostChromeProfileSetupStatusResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                setup_id=_optional_nullable_str(msg, "setup_id"),
+                state=_optional_nullable_str(msg, "state"),
+                started_by_session=_optional_nullable_str(msg, "started_by_session"),
+                message=_optional_nullable_str(msg, "message"),
+                setup_completed_at=_optional_nullable_str(msg, "setup_completed_at"),
+                error=_optional_nullable_str(msg, "error"),
             )
         case HostFrameKind.CHROME_PROFILE_RESET:
             return HostChromeProfileResetFrame(

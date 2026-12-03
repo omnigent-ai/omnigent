@@ -21,19 +21,17 @@ from omnigent.host.frames import (
     HostChromeProfileResetFrame,
     HostChromeProfileSetupCancelFrame,
     HostChromeProfileSetupFrame,
+    HostChromeProfileSetupStatusFrame,
 )
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
-from omnigent.server.host_registry import (
-    ChromeProfileSetupRecord,
-    HostConnection,
-    HostRegistry,
-)
+from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes.hosts import proxy_host_rpc
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
 _START_TIMEOUT_S: Final[float] = 30.0
+_STATUS_TIMEOUT_S: Final[float] = 15.0
 # Cancel and reset wait for the host to relaunch its Chrome.
 _CANCEL_TIMEOUT_S: Final[float] = 120.0
 _RESET_TIMEOUT_S: Final[float] = 120.0
@@ -46,10 +44,9 @@ _STATUS_CODES: Final[dict[str, int]] = {
     "busy": 409,
     "unavailable": 409,
     "not_found": 404,
-    # Recorded setup states, for the status route.
-    "none": 200,
+    # Setup states, for the status route.
     "running": 200,
-    "succeeded": 200,
+    "idle": 200,
     "failed": 200,
 }
 
@@ -124,52 +121,55 @@ def create_chrome_browser_setup_router(
             timeout_s=_START_TIMEOUT_S,
             action="start Chrome browser setup",
         )
-        status = str(result.get("status"))
-        running_id = result.get("setup_id")
-        if status == "started":
-            conn.chrome_profile_setup = ChromeProfileSetupRecord(setup_id, session_id)
-        elif status == "already_running" and isinstance(running_id, str):
-            record = conn.chrome_profile_setup
-            if record is None or record.setup_id != running_id:
-                # Started before this server saw it, e.g. ahead of a reconnect.
-                conn.chrome_profile_setup = ChromeProfileSetupRecord(running_id, "")
-        return _response(status, setup_id=running_id, error=result.get("error"))
+        return _response(
+            str(result.get("status")), setup_id=result.get("setup_id"), error=result.get("error")
+        )
 
     @router.get("/sessions/{session_id}/resources/chrome_browser/setup")
     async def get_chrome_browser_setup(request: Request, session_id: str) -> JSONResponse:
-        """The latest setup on the session's host as this server saw it, or ``none``."""
+        """The host's setup state: ``running``, ``idle`` or ``failed``, read from the host."""
         conn = await owned_host(request, session_id)
         if isinstance(conn, JSONResponse):
             return conn
-        record = conn.chrome_profile_setup
-        if record is None:
-            return _response("none")
+        request_id = secrets.token_hex(8)
+        result = await proxy_host_rpc(
+            host_registry=host_registry,
+            host_conn=conn,
+            request_id=request_id,
+            pending=conn.pending_chrome_profile_setup_statuses,
+            frame=HostChromeProfileSetupStatusFrame(request_id=request_id),
+            timeout_s=_STATUS_TIMEOUT_S,
+            action="report Chrome browser setup",
+        )
+        if result.get("status") != "ok":
+            return _response(str(result.get("status")), error=result.get("error"))
+        if result.get("setup_id"):
+            status = "running"
+        else:
+            status = "failed" if result.get("state") == "setup_failed" else "idle"
         return _response(
-            record.status,
-            setup_id=record.setup_id,
-            started_by_session=record.session_id,
-            reason=record.reason,
-            error=record.message,
+            status,
+            setup_id=result.get("setup_id"),
+            started_by_session=result.get("started_by_session"),
+            setup_completed_at=result.get("setup_completed_at"),
+            error=result.get("message"),
         )
 
     @router.post("/sessions/{session_id}/resources/chrome_browser/setup/cancel")
     async def cancel_chrome_browser_setup(request: Request, session_id: str) -> JSONResponse:
-        """Close the sign-in window and relaunch the host's Chrome as it was."""
+        """Close the sign-in window of the host's running setup and relaunch Chrome as it was."""
         conn = await owned_host(request, session_id)
         if isinstance(conn, JSONResponse):
             return conn
-        record = conn.chrome_profile_setup
-        if record is None or record.status != "running":
-            return _response("not_found", error="No browser setup is running.")
         request_id = secrets.token_hex(8)
         result = await proxy_host_rpc(
             host_registry=host_registry,
             host_conn=conn,
             request_id=request_id,
             pending=conn.pending_chrome_profile_setup_cancels,
-            frame=HostChromeProfileSetupCancelFrame(
-                request_id=request_id, setup_id=record.setup_id
-            ),
+            # No id: the host cancels whichever setup runs, even one started
+            # before this server or connection knew of it.
+            frame=HostChromeProfileSetupCancelFrame(request_id=request_id),
             timeout_s=_CANCEL_TIMEOUT_S,
             action="cancel Chrome browser setup",
         )

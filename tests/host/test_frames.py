@@ -3276,6 +3276,16 @@ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
         lambda frames: frames.HostChromeProfileSetupCompletedFrame(
             setup_id="s1", success=False, reason="abandoned", message="Browser setup stopped."
         ),
+        lambda frames: frames.HostChromeProfileSetupCancelFrame(request_id="r1"),
+        lambda frames: frames.HostChromeProfileSetupStatusFrame(request_id="r1"),
+        lambda frames: frames.HostChromeProfileSetupStatusResultFrame(
+            request_id="r1",
+            status="ok",
+            state="setup_failed",
+            started_by_session="conv_1",
+            message="Browser setup was cancelled.",
+            setup_completed_at="2026-01-01T00:00:00+00:00",
+        ),
         lambda frames: frames.HostChromeProfileResetFrame(request_id="r1", session_id="conv_1"),
         lambda frames: frames.HostChromeProfileResetResultFrame(request_id="r1", status="ok"),
     ],

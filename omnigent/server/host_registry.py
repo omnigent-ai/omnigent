@@ -248,6 +248,7 @@ def _fail_pending_chrome_profile_rpcs(conn: HostConnection) -> None:
     for pending in (
         conn.pending_chrome_profile_setup_starts,
         conn.pending_chrome_profile_setup_cancels,
+        conn.pending_chrome_profile_setup_statuses,
         conn.pending_chrome_profile_resets,
     ):
         _fail_pending_inventory(pending, conn.host_id)
@@ -304,18 +305,6 @@ class HarnessLoginState:
     harness_accounts: HarnessAccounts | None = None
     terminal_at: int | None = None
     terminal_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
-
-
-@dataclass
-class ChromeProfileSetupRecord:
-    """The server's view of a host's latest Chrome browser profile setup."""
-
-    setup_id: str
-    session_id: str
-    status: Literal["running", "succeeded", "failed"] = "running"
-    # Fixed failure code and its user-facing text, from the host.
-    reason: str | None = None
-    message: str | None = None
 
 
 class RunnerExitReports:
@@ -620,10 +609,12 @@ class HostConnection:
     pending_chrome_profile_setup_cancels: dict[str, asyncio.Future[dict[str, Any]]] = field(
         default_factory=dict,
     )
+    pending_chrome_profile_setup_statuses: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
     pending_chrome_profile_resets: dict[str, asyncio.Future[dict[str, Any]]] = field(
         default_factory=dict,
     )
-    chrome_profile_setup: ChromeProfileSetupRecord | None = None
     inflight_installs: dict[str, asyncio.Task[dict[str, Any]]] = field(
         default_factory=dict,
     )
