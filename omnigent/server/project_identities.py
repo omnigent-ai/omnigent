@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
+from omnigent.db.utils import shared_read_scope
 from omnigent.entities.project_routing import LEAD_IDENTITY_ID, LEAD_NAME
-from omnigent.errors import OmnigentError
 from omnigent.server.auth import LEVEL_READ
-from omnigent.server.routes._auth_helpers import require_access
+from omnigent.server.permissions import acts_as_admin
+from omnigent.server.routes._auth_helpers import can_access_loaded_session
 
 if TYPE_CHECKING:
-    from omnigent.entities import Project
+    from omnigent.entities import Conversation, Project
     from omnigent.entities.project import ProjectIdentity
     from omnigent.stores import ConversationStore, PermissionStore
 
@@ -30,20 +32,79 @@ async def identity_session_state(
     permissions: PermissionStore | None,
 ) -> IdentitySessionState:
     """Resolve the lifecycle of an identity's active session without changing it."""
-    if session_id is None:
-        return "absent"
+    states = await identity_session_states(project, [session_id], conversations, permissions)
+    return session_state_of(states, session_id)
+
+
+async def identity_session_states(
+    project: Project,
+    session_ids: Sequence[str | None],
+    conversations: ConversationStore | None,
+    permissions: PermissionStore | None,
+) -> dict[str, IdentitySessionState]:
+    """Resolve many identities' sessions at once: one batched read, one admin lookup.
+
+    Keyed by session id; read a role's entry with :func:`session_state_of`.
+    """
+    wanted = [session_id for session_id in session_ids if session_id is not None]
+    if not wanted:
+        return {}
     if conversations is None:
-        return "unavailable"
-    conversation = await asyncio.to_thread(conversations.get_conversation, session_id)
+        return dict.fromkeys(wanted, "unavailable")
+    return await asyncio.to_thread(
+        _identity_session_states, project, wanted, conversations, permissions
+    )
+
+
+def session_state_of(
+    states: dict[str, IdentitySessionState], session_id: str | None
+) -> IdentitySessionState:
+    """One session's entry from :func:`identity_session_states`; no session is absent."""
+    return "absent" if session_id is None else states[session_id]
+
+
+def _identity_session_states(
+    project: Project,
+    session_ids: list[str],
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+) -> dict[str, IdentitySessionState]:
+    owner = project.user_id
+    # One pooled connection for the whole burst of reads.
+    with shared_read_scope():
+        rows = conversations.get_conversations(session_ids)
+        owner_is_admin = (
+            acts_as_admin(owner, permissions)
+            if owner is not None and permissions is not None and rows
+            else None
+        )
+        return {
+            session_id: _session_state(
+                project, rows.get(session_id), conversations, permissions, owner_is_admin
+            )
+            for session_id in session_ids
+        }
+
+
+def _session_state(
+    project: Project,
+    conversation: Conversation | None,
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+    owner_is_admin: bool | None,
+) -> IdentitySessionState:
     if conversation is None:
         return "missing"
     if conversation.project_id != project.id:
         return "unavailable"
-    try:
-        await require_access(
-            project.user_id, conversation.id, LEVEL_READ, permissions, conversations
-        )
-    except OmnigentError:
+    if not can_access_loaded_session(
+        project.user_id,
+        conversation,
+        LEVEL_READ,
+        permissions,
+        conversations,
+        user_is_admin=owner_is_admin,
+    ):
         return "unavailable"
     if conversation.archived:
         return "archived"

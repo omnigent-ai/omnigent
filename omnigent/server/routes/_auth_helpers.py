@@ -218,6 +218,34 @@ async def require_access(
     )
 
 
+def can_access_loaded_session(
+    user_id: str | None,
+    conversation: Conversation,
+    required_level: int,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore,
+    *,
+    user_is_admin: bool | None = None,
+) -> bool:
+    """Whether :func:`require_access` would pass, for a session row already loaded.
+
+    Synchronous, so a caller checking many sessions runs them in one worker thread.
+    """
+    if permission_store is None:
+        return True
+    if user_id is None:
+        return False
+    return check_session_access(
+        user_id,
+        conversation.id,
+        required_level,
+        permission_store,
+        conversation_store,
+        conversation=conversation,
+        user_is_admin=user_is_admin,
+    )
+
+
 def _get_permission_level_sync(
     user_id: str | None,
     conversation_id: str,

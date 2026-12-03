@@ -11,12 +11,13 @@ from typing import Any, Literal
 from fastapi import Request
 
 from omnigent.db.db_models import current_workspace_id
+from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.role_session_modes import drop_stored_skip_modes
-from omnigent.server.routes._auth_helpers import require_access
+from omnigent.server.routes._auth_helpers import can_access_loaded_session, require_access
 from omnigent.server.routes._session_create_validation import _authorize_host_for_workspace
 from omnigent.server.routes._workspace_validation import WorkspaceValidationError, _ask_host_stat
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore
@@ -70,17 +71,28 @@ async def main_session_state(
         return "absent"
     if conversations is None:
         return "unavailable"
-    conversation = await asyncio.to_thread(conversations.get_conversation, project.main_session_id)
-    if conversation is None:
-        return "missing"
-    if conversation.project_id != project.id:
-        return "unavailable"
-    try:
-        await require_access(
-            project.user_id, conversation.id, LEVEL_READ, permissions, conversations
-        )
-    except OmnigentError:
-        return "unavailable"
+    return await asyncio.to_thread(
+        _main_session_state, project, project.main_session_id, conversations, permissions
+    )
+
+
+def _main_session_state(
+    project: Project,
+    session_id: str,
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+) -> MainSessionState:
+    # One pooled connection for the session read and its access check.
+    with shared_read_scope():
+        conversation = conversations.get_conversation(session_id)
+        if conversation is None:
+            return "missing"
+        if conversation.project_id != project.id:
+            return "unavailable"
+        if not can_access_loaded_session(
+            project.user_id, conversation, LEVEL_READ, permissions, conversations
+        ):
+            return "unavailable"
     return "archived" if conversation.archived else "active"
 
 

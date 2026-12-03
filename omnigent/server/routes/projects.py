@@ -50,9 +50,12 @@ from omnigent.server.product_approval import OWNER_ONLY_CONFIG_KEYS
 from omnigent.server.project_agents import create_role_agent
 from omnigent.server.project_identities import (
     ORCHESTRATOR_IDENTITY_ID,
+    IdentitySessionState,
     identity_response,
     identity_session_state,
+    identity_session_states,
     orchestrator_identity_response,
+    session_state_of,
 )
 from omnigent.server.project_main_session import (
     ProjectSessionCreator,
@@ -1236,8 +1239,9 @@ def create_projects_router(
         )
         # Every identity keeps one live session; this listing is what the board polls.
         project = await heal_main_session(request, project)
-        identities = await heal_identity_sessions(request, project, identities)
-        data = [await _identity_payload(project, identity) for identity in identities]
+        healed = await heal_identity_sessions(request, project, identities)
+        identities = [identity for identity, _ in healed]
+        data = [identity_response(identity, state) for identity, state in healed]
         if lead_present(project, identities):
             lead = orchestrator_identity_response(
                 project, await main_session_state(project, conversation_store, permission_store)
@@ -1361,8 +1365,8 @@ def create_projects_router(
         )
         announce_projects_changed(user_id)
         # A new identity starts its one session right away; a failure retries on the next list.
-        [identity] = await heal_identity_sessions(request, project, [identity])
-        return await _identity_payload(project, identity)
+        [(identity, state)] = await heal_identity_sessions(request, project, [identity])
+        return identity_response(identity, state)
 
     async def _update_lead(
         request: Request, project: Project, user_id: str | None, body: ProjectIdentityRequest
@@ -1874,19 +1878,26 @@ def create_projects_router(
 
     async def heal_identity_sessions(
         request: Request, project: Project, identities: list[ProjectIdentity]
-    ) -> list[ProjectIdentity]:
-        """Give every identity without a live session a new one; failures retry later."""
+    ) -> list[tuple[ProjectIdentity, IdentitySessionState]]:
+        """Give every identity without a live session a new one; failures retry later.
+
+        Returns each identity with its session's state, read in one batch for all of them.
+        """
+        states = await identity_session_states(
+            project,
+            [identity.active_session_id for identity in identities],
+            conversation_store,
+            permission_store,
+        )
         healed = []
         for identity in identities:
-            state = await identity_session_state(
-                project, identity.active_session_id, conversation_store, permission_store
-            )
+            state = session_state_of(states, identity.active_session_id)
             # An in-flight heal for the same identity is awaited inside
             # ensure_identity_session, so this caller reports the new session too.
             if state not in ("absent", "missing", "archived") or time.monotonic() < (
                 heal_not_before.get(identity.id, 0.0)
             ):
-                healed.append(identity)
+                healed.append((identity, state))
                 continue
             try:
                 identity, _ = await ensure_identity_session(request, project, identity.id)
@@ -1896,7 +1907,11 @@ def create_projects_router(
                 logger.warning(
                     "Could not restore identity %s's session", identity.id, exc_info=True
                 )
-            healed.append(identity)
+            else:
+                state = await identity_session_state(
+                    project, identity.active_session_id, conversation_store, permission_store
+                )
+            healed.append((identity, state))
         return healed
 
     retitled_leads: set[str] = set()

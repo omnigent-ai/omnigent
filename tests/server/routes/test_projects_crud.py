@@ -30,7 +30,10 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
 
+from omnigent.db.utils import _SESSION_SETUP_OPTION
 from omnigent.entities.project import (
     MANDATE_PROPOSAL_MAX_BYTES,
     MANDATE_PROPOSALS_MAX_PENDING,
@@ -750,6 +753,43 @@ async def test_identity_sessions_come_back_after_delete_or_archive(
         if session.get("title") == "PM" and not session.get("archived")
     ]
     assert [session["id"] for session in live] == [third]
+
+
+async def test_the_polled_team_listing_reads_each_role_in_a_batch(
+    multi_user_client: httpx.AsyncClient,
+) -> None:
+    """Each role costs about one statement, as a non-admin owner, so the listing stays cheap."""
+    alice = _as_user(ALICE)
+    created = (
+        await multi_user_client.post("/v1/projects", json={"name": "P"}, headers=alice)
+    ).json()
+    identities = f"/v1/projects/{created['id']}/identities"
+    statements: list[str] = []
+
+    def count_statement(conn, cursor, statement, params, context, executemany):  # type: ignore[no-untyped-def]
+        if context is not None and not context.execution_options.get(_SESSION_SETUP_OPTION):
+            statements.append(statement)
+
+    async def listing_with_roles(roles: int) -> tuple[int, list[dict[str, Any]]]:
+        listed = (await multi_user_client.get(identities, headers=alice)).json()["data"]
+        for number in range(len(listed) - 1, roles):
+            role = {"name": f"Role {number}", "instructions": "Plan."}
+            await multi_user_client.post(identities, json=role, headers=alice)
+        statements.clear()
+        listing = await multi_user_client.get(identities, headers=alice)
+        assert listing.status_code == 200, listing.text
+        return len(statements), listing.json()["data"]
+
+    event.listen(Engine, "before_cursor_execute", count_statement)
+    try:
+        with_two, _ = await listing_with_roles(2)
+        with_six, data = await listing_with_roles(6)
+    finally:
+        event.remove(Engine, "before_cursor_execute", count_statement)
+    assert (with_six - with_two) / 4 <= 3, (with_two, with_six)
+    assert data[0]["active_session_state"] == "active"
+    assert {entry["active_session_state"] for entry in data[1:]} <= {"idle", "busy"}
+    assert len(data) == 7
 
 
 async def test_a_deleted_orchestrator_comes_back_but_an_archived_one_waits(
