@@ -5739,6 +5739,13 @@ def register_core_routes(
                 _same_provider_family, source_agent, base_agent
             )
 
+        if role_target_spec is not None and copy_model_settings:
+            from omnigent.factory.agent_rules import require_spec_keeps_approval
+
+            require_spec_keeps_approval(
+                role_target_spec, "This role's fork", harness_override=source.harness_override
+            )
+
         # Explicit run-config overrides from the fork dialog. Each field is
         # opt-in: a field the client OMITS (not in model_fields_set) inherits
         # the source per the copy rules above; a field the client SENDS wins,

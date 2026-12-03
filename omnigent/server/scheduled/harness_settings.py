@@ -151,7 +151,11 @@ async def role_source_launch_options(
     if agent is None:
         raise OmnigentError("The role's automation agent is missing", code=ErrorCode.INVALID_INPUT)
     await asyncio.to_thread(
-        require_cached_agent_keeps_approval, agent_cache, agent, "This role's automation"
+        require_cached_agent_keeps_approval,
+        agent_cache,
+        agent,
+        "This role's automation",
+        harness_override=harness_override,
     )
     harness = (
         canonicalize_harness(harness_override) or harness_override
