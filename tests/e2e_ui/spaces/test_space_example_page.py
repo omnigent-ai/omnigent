@@ -121,6 +121,11 @@ def _shot(page: Page, name: str) -> None:
         page.screenshot(path=str(Path(_SHOTS) / f"{name}.png"))
 
 
+def _space_frame(page: Page) -> FrameLocator:
+    """The space's own document, inside the host document that embeds it."""
+    return page.frame_locator("iframe[sandbox]").frame_locator("iframe[sandbox]")
+
+
 @pytest.mark.timeout(240)
 def test_the_example_page_shows_its_action_from_request_to_done_and_after_reload(
     page: Page, spaces_server: str
@@ -132,7 +137,7 @@ def test_the_example_page_shows_its_action_from_request_to_done_and_after_reload
 
     page.set_viewport_size({"width": 1280, "height": 800})
     page.goto(f"{base}/space/{space_id}")
-    frame = page.frame_locator("iframe[sandbox]")
+    frame = _space_frame(page)
     expect(frame.get_by_text("Faster feedback").first).to_be_visible(timeout=_UI_MS)
 
     frame.get_by_role("button", name="Summarize").click()
@@ -153,7 +158,7 @@ def test_the_example_page_shows_its_action_from_request_to_done_and_after_reload
     _shot(page, "2-done")
 
     page.reload()
-    frame = page.frame_locator("iframe[sandbox]")
+    frame = _space_frame(page)
     expect(_status(frame)).to_have_text(f"done: {SUMMARY}", timeout=_UI_MS)
     expect(frame.get_by_role("button", name="Summarize")).to_be_enabled(timeout=_UI_MS)
     _shot(page, "3-reloaded")
