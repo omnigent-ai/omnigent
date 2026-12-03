@@ -40,7 +40,7 @@ from omnigent.factory.project_settings import (
     factory_turned_on,
 )
 from omnigent.factory.role_launch import role_requires_approval
-from omnigent.factory.session_overlay import identity_create_fields
+from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
@@ -553,6 +553,7 @@ class FactoryRuntime:
         explicit: Collection[str],
         source_session_id: str | None = None,
         from_agent: bool = False,
+        managed: bool = False,
     ) -> IdentityStart:
         """The identity to start a session as in *project*, and the create fields it sets.
 
@@ -566,6 +567,8 @@ class FactoryRuntime:
         :param source_session_id: The verified agent session the start route passes
             for the agent that called it.
         :param from_agent: Whether a runner sent the request, verified or not.
+        :param managed: Whether the session gets a new managed host rather than a
+            connected one, so it takes none of the project's placement.
         :raises OmnigentError: ``INVALID_INPUT`` when the project hasn't turned Factory
             on, the identity is retired, the overrides can't apply, or the agent opts
             into skipping approval or can't be read; ``FORBIDDEN`` for a start the
@@ -590,7 +593,8 @@ class FactoryRuntime:
                 "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
             )
         fields = identity_create_fields(
-            {**project.config, **identity.session_overrides}, explicit=explicit
+            with_project_defaults(identity.session_overrides, project.config, managed=managed),
+            explicit=explicit,
         )
         agent_id = fields.get("agent_id")
         if agent_id is None and "agent_id" not in explicit:

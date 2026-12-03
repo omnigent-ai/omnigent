@@ -27,10 +27,35 @@ _FIELD_FOR_KEY = {
     "mcp_services": "mcp_registry_services",
 }
 _PERMISSION_FIELDS = frozenset({"permission_mode", "terminal_launch_args"})
+# The host a web client saves for a project that runs on sandboxes
+# (``SANDBOX_HOST_CHOICE`` in web/src/lib/hostPreferences.ts). It names no host.
+_SANDBOX_HOST_CHOICE = "__sandbox__"
+# The project settings that place a session on a connected host.
+_PLACEMENT_KEYS = frozenset({"host_id", "workspace", "use_worktree", "base_branch"})
 
 
 def _invalid(message: str) -> OmnigentError:
     return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
+
+
+def with_project_defaults(
+    overrides: Mapping[str, Any], config: Mapping[str, Any], *, managed: bool = False
+) -> dict[str, Any]:
+    """An identity's *overrides* over its project's saved launch settings in *config*.
+
+    A sandbox project's saved host names no host, so it isn't inherited. A worktree is
+    made on a host, so the project's worktree default applies only when there is one.
+    A *managed* create makes its own host, so it inherits none of the project's
+    placement.
+    """
+    if managed:
+        config = {key: value for key, value in config.items() if key not in _PLACEMENT_KEYS}
+    merged = {**config, **overrides}
+    if merged.get("host_id") == _SANDBOX_HOST_CHOICE:
+        del merged["host_id"]
+    if merged.get("host_id") is None and "use_worktree" not in overrides:
+        merged.pop("use_worktree", None)
+    return merged
 
 
 def identity_create_fields(
