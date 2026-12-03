@@ -53,6 +53,7 @@ from omnigent.factory.project_settings import (
 )
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
+from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
@@ -223,6 +224,7 @@ class FactoryRuntime:
     :param agent_cache: Reads those agents' specs.
     :param artifact_store: Holds the bundles that forking copies.
     :param monotonic: The clock the beta gate's cache ages by.
+    :param session_ids: Deployment session-id codec, resolved when each store opens.
     :param beta_ready: Whether beta storage is ready on this server, asked by every beta
         path on top of the flag and the project's opt-in; ``None`` is always ready.
     """
@@ -242,8 +244,10 @@ class FactoryRuntime:
         artifact_store: ArtifactStore | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         beta_ready: Callable[[], bool] | None = None,
+        session_ids: Callable[[], SessionIdCodec] | None = None,
     ) -> None:
         self._storage_location = storage_location
+        self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store
@@ -1069,12 +1073,20 @@ class FactoryRuntime:
     @property
     def settings(self) -> SqlAlchemyFactorySettingsStore:
         return self._store(
-            "settings", lambda: SqlAlchemyFactorySettingsStore(self._storage_location)
+            "settings",
+            lambda: SqlAlchemyFactorySettingsStore(
+                self._storage_location, session_ids=self._session_ids()
+            ),
         )
 
     @property
     def tickets(self) -> SqlAlchemyProjectTicketStore:
-        return self._store("tickets", lambda: SqlAlchemyProjectTicketStore(self._storage_location))
+        return self._store(
+            "tickets",
+            lambda: SqlAlchemyProjectTicketStore(
+                self._storage_location, session_ids=self._session_ids()
+            ),
+        )
 
     @property
     def seen(self) -> SqlAlchemyFactorySeenStore:
@@ -1084,7 +1096,10 @@ class FactoryRuntime:
     @property
     def identities(self) -> SqlAlchemyProjectIdentityStore:
         return self._store(
-            "identities", lambda: SqlAlchemyProjectIdentityStore(self._storage_location)
+            "identities",
+            lambda: SqlAlchemyProjectIdentityStore(
+                self._storage_location, session_ids=self._session_ids()
+            ),
         )
 
     @property
