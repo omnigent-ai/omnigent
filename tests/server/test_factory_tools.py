@@ -135,11 +135,13 @@ async def test_tool_names_fit_native_harnesses_and_leave_owner_actions_out() -> 
     [("", True), ("factory", False)],
     ids=["flag-off", "project-not-opted-in"],
 )
+@pytest.mark.parametrize("cap", [None, LEVEL_EDIT], ids=["uncapped", "capped"])
 async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
     client_for: Any,  # noqa: F811
     db_uri: str,
     features: str,
     factory_on: bool,
+    cap: int | None,
 ) -> None:
     client = client_for("factory")
     _with_tools(client, db_uri)
@@ -147,18 +149,18 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
     flag_off = features != "factory"
     if flag_off:
         # Made while Factory was on, since no capped session is made while it's off.
-        agent = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+        agent = await _created_session(client, db_uri, project_id, cap)
         client._transport.app.state.feature_flags = resolve_feature_flags(
             {"OMNIGENT_FEATURES": features}
         )
     with recorded_statements(db_uri) as statements:
-        if flag_off:
+        if flag_off and cap is not None:
             with pytest.raises(OmnigentError, match="can't run while Factory is off"):
-                await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+                await _created_session(client, db_uri, project_id, cap)
         else:
             # A session created with a level cap changes nothing while the gate is
             # closed, and creating it reads no Factory table either.
-            agent = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+            agent = await _created_session(client, db_uri, project_id, cap)
         session_id, _token = _session_of(agent)
         contents = await client.get(
             f"/v1/sessions/{session_id}/agent/contents",

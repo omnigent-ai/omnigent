@@ -174,19 +174,19 @@ def hosted_by_requesting_runner(connection: HTTPConnection, session: Conversatio
 
 
 def _runner_hosts_capped_session(conversation_store: ConversationStore, runner_id: str) -> bool:
-    """Whether one of the first sessions bound to *runner_id* has a level cap.
+    """Whether *runner_id* hosts a capped session or its bounded lookup is inconclusive.
 
-    One bounded read of at most ``MAX_RUNNER_SESSIONS`` sessions, with only the cap label.
-    A capped session starts no other session, so its runner hosts only the session and
-    its continuations. Only a runner shared with many other sessions could have more,
-    and its sessions past the limit aren't checked.
+    Read at most ``MAX_RUNNER_SESSIONS`` sessions, with only the cap label. A full
+    result cannot prove the remaining sessions are uncapped, so it refuses too.
     """
     from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
 
     bound = conversation_store.list_conversations_by_runner_id(
         runner_id, limit=MAX_RUNNER_SESSIONS, label_keys=(_TURN_LEVEL_CAP_LABEL,)
     )
-    return any(has_level_cap(session.labels) for session in bound)
+    return len(bound) == MAX_RUNNER_SESSIONS or any(
+        has_level_cap(session.labels) for session in bound
+    )
 
 
 async def refuse_capped_runner(

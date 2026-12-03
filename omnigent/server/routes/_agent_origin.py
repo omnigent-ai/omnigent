@@ -9,7 +9,7 @@ it; :func:`require_agent_origin` is the one that refuses unverified agent reques
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fastapi import Request
 from starlette.requests import HTTPConnection
@@ -21,6 +21,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, bind_host_is_loopback
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.routes.runner_tunnel import _expected_runner_id_from_headers
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores import ConversationStore, PermissionStore
@@ -51,6 +52,8 @@ class AgentOrigin:
     #: Whether the runner exceeded the lookup limit or a bound session's parent
     #: chain could not be resolved. No partial set of sessions is verified.
     overflow: bool = False
+    #: The verified named source, including its level cap, reused by mutation guards.
+    source: Conversation | None = field(default=None, compare=False, repr=False)
 
 
 def is_agent_connection(connection: HTTPConnection) -> bool:
@@ -131,7 +134,7 @@ def resolve_agent_origin(
                 conversation_store,
                 permission_store,
                 allow_inactive=allow_inactive,
-                label_keys=(),
+                label_keys=(_TURN_LEVEL_CAP_LABEL,),
             )
         except OmnigentError:
             return None
@@ -165,7 +168,9 @@ def resolve_agent_origin(
         return AgentOrigin(is_agent=True, missing="a source session")
     # One local user owns every session with auth off; the runner binding is still checked.
     source = (
-        conversation_store.get_conversation(normalize_uuid(source_id) or source_id, label_keys=())
+        conversation_store.get_conversation(
+            normalize_uuid(source_id) or source_id, label_keys=(_TURN_LEVEL_CAP_LABEL,)
+        )
         if auth_off
         else owned(source_id)
     )
@@ -186,7 +191,10 @@ def resolve_agent_origin(
     ):
         return AgentOrigin(is_agent=True, missing="the source session's bound runner")
     return AgentOrigin(
-        is_agent=True, session_ids=frozenset({source.id}), runner_id=source.runner_id
+        is_agent=True,
+        session_ids=frozenset({source.id}),
+        runner_id=source.runner_id,
+        source=source,
     )
 
 
@@ -299,6 +307,7 @@ def require_agent_origin(
         conversation_store=conversation_store,
         permission_store=permission_store,
     )
+    request.state.verified_agent_origin = origin
     if origin.missing is not None:
         raise OmnigentError(f"{action} require {origin.missing}", code=ErrorCode.FORBIDDEN)
     (verified_id,) = origin.session_ids

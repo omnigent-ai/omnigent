@@ -299,6 +299,12 @@ async def test_a_capped_session_messages_no_other_session(
                 headers={ORCHESTRATION_SOURCE_HEADER: capped_id},
             )
             assert peer.status_code == 403 and REFUSED in peer.text, peer.text
+            raw = await server_client.post(
+                f"/v1/sessions/{uncapped_id}/events",
+                json=_message("Approve it."),
+                headers={ORCHESTRATION_SOURCE_HEADER: capped_id},
+            )
+            assert raw.status_code == 403 and REFUSED in raw.text, raw.text
             to_child = await server_client.post(
                 f"/v1/sessions/{child.id}/events", json=_message("Approve it.")
             )
@@ -410,6 +416,37 @@ async def test_a_capped_sessions_runner_starts_and_messages_no_other_session(
     assert _all_session_ids(db_uri) == before
     assert store.list_items(other_id).data == []
 
+    # Native registration creates children, so it is not a passive runner report.
+    for event_type in ("external_subagent_start", "external_codex_subagent_start"):
+        refused = await client.post(
+            f"/v1/sessions/{capped_id}/events",
+            json={
+                "type": event_type,
+                "data": {
+                    "subagent_id": "child-native",
+                    "agent_type": "Explore",
+                    "description": "Inspect the change",
+                    "thread_id": "child-thread",
+                },
+            },
+            headers=runner,
+        )
+        assert refused.status_code == 403 and REFUSED in refused.text, refused.text
+        assert _all_session_ids(db_uri) == before
+
+    # A source header must verify before it can replace token-only attribution.
+    for source in ("", "f" * 32, capped_id):
+        refused = await client.post(
+            f"/v1/sessions/{other_id}/fork",
+            json={},
+            headers={**runner, ORCHESTRATION_SOURCE_HEADER: source},
+        )
+        if source == capped_id:
+            assert refused.status_code == 403 and REFUSED in refused.text, refused.text
+        else:
+            assert refused.status_code in (403, 404), refused.text
+        assert _all_session_ids(db_uri) == before
+
     # Its own report on the capped session it hosts still goes through.
     reported = await client.post(
         f"/v1/sessions/{capped_id}/events",
@@ -427,6 +464,19 @@ async def test_a_capped_sessions_runner_starts_and_messages_no_other_session(
     child = await call_async(other)
     assert "error" not in child and child["conversation_id"], child
     assert _cap_label(db_uri, child["conversation_id"]) is None
+
+    # An incomplete runner lookup cannot prove the runner has no capped sessions.
+    from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
+    from omnigent.server.session_level_cap import _runner_hosts_capped_session
+
+    shared_runner = token_bound_runner_id("shared-cap-token")
+    for index in range(MAX_RUNNER_SESSIONS + 1):
+        store.create_conversation(
+            conversation_id=f"{index:032x}", agent_id=IDENTITY_AGENT_ID, runner_id=shared_runner
+        )
+    store.replace_runner_id(capped_id, shared_runner)
+    assert _runner_hosts_capped_session(store, shared_runner)
 
 
 async def test_a_capped_sessions_ticket_activity_keeps_its_cap_and_wakes_no_uncapped_session(
@@ -808,6 +858,42 @@ async def test_a_capped_session_doesnt_run_while_factory_is_off(
     try:
         _turn_factory(client, factory, off)
 
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from omnigent.server.scheduled import fire
+        from tests.server.scheduled.test_fire import FakeScheduledTaskStore, _deps, _task
+
+        for kind in ("automation", "timer"):
+            task = _task(
+                kind=kind,
+                agent_id=before.agent_id,
+                session_id=capped_id,
+                session_mode="continue",
+                host_id=host_id,
+                user_id=ALICE,
+                workspace=before.workspace,
+                prompt="Scheduled input",
+            )
+            deps = _deps(
+                FakeScheduledTaskStore(),
+                conversation_store=store,
+                app_state=app.state,
+                runner_router=app.state.runner_router,
+            )
+            dispatch = fire._make_reuse_dispatch(deps)
+            with pytest.raises(OmnigentError, match=FACTORY_OFF_REFUSAL):
+                await dispatch(before, task)
+            with pytest.raises(OmnigentError, match=FACTORY_OFF_REFUSAL):
+                await fire._send_prompt(deps, before, runner, task)
+            if kind == "automation":
+                with pytest.raises(OmnigentError, match=FACTORY_OFF_REFUSAL):
+                    await fire._continue_session(
+                        deps, task, dispatch, SimpleNamespace(check=AsyncMock())
+                    )
+        assert "Scheduled input" not in json.dumps(forwarded)
+        assert store.get_conversation(capped_id).labels == before.labels
+
         # A person's message and the agent's own start no turn.
         for headers in (HEADERS, capped):
             refused = await client.post(
@@ -822,6 +908,17 @@ async def test_a_capped_session_doesnt_run_while_factory_is_off(
             headers=HEADERS,
         )
         assert stopped.status_code != 409, stopped.text
+        # Authorization hides another session before disclosing its cap or gate state.
+        hidden = store.create_conversation(
+            agent_id=before.agent_id, labels={_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)}
+        )
+        inaccessible = await client.post(
+            f"/v1/hosts/{host_id}/runners",
+            json={"session_id": hidden.id, "workspace": "/work/agent"},
+            headers=HEADERS,
+        )
+        assert inaccessible.status_code == 404, inaccessible.text
+
         # No runner takes it, and no host launches one for it.
         for method, url, body in (
             ("PATCH", f"/v1/sessions/{capped_id}", {"runner_id": "runner_elsewhere"}),

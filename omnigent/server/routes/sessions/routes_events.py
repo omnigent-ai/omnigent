@@ -128,6 +128,7 @@ from omnigent.server.failed_status_diagnostics import (
     failed_status_intake_attributes,
 )
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
+from omnigent.server.routes._agent_origin import resolve_agent_origin
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -1618,7 +1619,32 @@ def register_events_routes(
         )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
-        if body.type not in _RUNNER_SESSION_EVENT_TYPES and body.type not in _STOPPING_EVENT_TYPES:
+        if body.type in ("external_subagent_start", "external_codex_subagent_start"):
+            refuse_capped_source(conv, "start other sessions")
+        starts_turn = (
+            body.type not in _RUNNER_SESSION_EVENT_TYPES and body.type not in _STOPPING_EVENT_TYPES
+        )
+        if starts_turn or body.type in (
+            "external_subagent_start",
+            "external_codex_subagent_start",
+        ):
+            if isinstance(request, Request) and ORCHESTRATION_SOURCE_HEADER in request.headers:
+                origin = await asyncio.to_thread(
+                    resolve_agent_origin,
+                    request,
+                    owner=user_id,
+                    auth_provider=auth_provider,
+                    conversation_store=conversation_store,
+                    permission_store=permission_store,
+                )
+                if origin.source is None:
+                    raise OmnigentError(
+                        "Session input requires a verified source session",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+                if origin.source.id != conv.id:
+                    refuse_capped_source(origin.source, "send messages to other sessions")
+        if starts_turn:
             # Input would start or continue a turn; a runner's report or a stop wouldn't.
             await refuse_running_capped_session(getattr(request.app.state, "factory", None), conv)
         from omnigent.server.session_journal import require_current_workflow_run

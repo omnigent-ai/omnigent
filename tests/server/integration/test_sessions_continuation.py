@@ -877,6 +877,7 @@ def _all_session_ids(db_uri: str) -> set[str]:
         )
 
 
+@pytest.mark.parametrize("factory_app", [True], indirect=True)
 @pytest.mark.parametrize("command", COMMANDS)
 async def test_a_capped_session_continues_with_its_cap_and_is_never_forked(
     factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
@@ -908,6 +909,73 @@ async def test_a_capped_session_continues_with_its_cap_and_is_never_forked(
         _TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)
     }
     assert live_runner.superseded == [(source_id, new_id, command)]
+    from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
+    from omnigent.native._native_supersession import clear_replacement_create_body
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.server.sandbox_profiles import SandboxProfileCatalog
+    from tests.server.test_provider_sandbox_profiles import _BUILD, _Profiles, _Provider
+
+    profiles = _Profiles(allowed={(_OWNER, current_workspace_id()): [_BUILD]})
+    catalog = SandboxProfileCatalog(
+        store,
+        ManagedSandboxDeployment.single(
+            ManagedSandboxConfig(
+                server_url="https://sandbox.example.test",
+                token_ttl_s=100,
+                provider="company",
+                launcher_factory=lambda: _Provider(profiles),
+                manages_profiles=True,
+            )
+        ),
+    )
+    _app.state.sandbox_profiles = catalog
+    profile = catalog.resolve("build", provider="company", user_id=_OWNER)
+    catalog.bind_session(new_id, profile)
+    resolve_harness_as(monkeypatch, "claude-native")
+    for with_token in (False, True):
+        token = f"native-cap-{uuid.uuid4().hex}"
+        store.replace_runner_id(new_id, token_bound_runner_id(token))
+        register_test_runner(_app, token_bound_runner_id(token))
+        snapshot_response = await client.get(f"/v1/sessions/{new_id}")
+        assert snapshot_response.status_code == 200, snapshot_response.text
+        snapshot = snapshot_response.json()
+        assert snapshot["labels"][ROLE_CONTINUATION_SOURCE_LABEL_KEY] == new_id
+        replacement = clear_replacement_create_body(
+            snapshot, agent_id=snapshot["agent_id"], labels=dict(snapshot["labels"])
+        )
+        headers = {RUNNER_TUNNEL_TOKEN_HEADER: token} if with_token else {}
+        old_id = new_id
+        before_native = _all_session_ids(db_uri)
+        wrong_runner = await client.post(
+            "/v1/sessions",
+            json=replacement,
+            headers={RUNNER_TUNNEL_TOKEN_HEADER: "another-native-runner"},
+        )
+        assert wrong_runner.status_code == 403, wrong_runner.text
+        forged = await client.post(
+            "/v1/sessions",
+            json={**replacement, "labels": {**snapshot["labels"], _TURN_LEVEL_CAP_LABEL: ""}},
+            headers=headers,
+        )
+        assert forged.status_code == 400, forged.text
+        assert _all_session_ids(db_uri) == before_native
+        native = await client.post("/v1/sessions", json=replacement, headers=headers)
+        assert native.status_code == 201, native.text
+        new_id = native.json()["id"]
+        assert catalog.get_session_snapshot(new_id) == profile
+        assert store.get_conversation(new_id).runner_id == token_bound_runner_id(token)
+        assert store.get_labels(new_id, (_TURN_LEVEL_CAP_LABEL,)) == {
+            _TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)
+        }
+        # Native clients transfer their existing placement after creating the replacement.
+        placed = await client.patch(
+            f"/v1/sessions/{new_id}",
+            json={"runner_id": token_bound_runner_id(token)},
+            headers=headers,
+        )
+        assert placed.status_code == 200, placed.text
+        assert store.get_conversation(old_id).labels[_TURN_LEVEL_CAP_LABEL] == str(LEVEL_EDIT)
+
     # The continuation can't be forked either.
     refused = await client.post(f"/v1/sessions/{new_id}/fork", json={})
     assert refused.status_code == 403, refused.text
@@ -945,10 +1013,17 @@ async def test_a_session_whose_cap_cant_be_read_doesnt_continue(
 
 @pytest_asyncio.fixture
 async def factory_app(
-    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> AsyncIterator[tuple[FastAPI, httpx.AsyncClient, LiveRunner]]:
-    """A single-user app with Factory on, so a runner's own requests are checked
+    """An app with Factory on, so a runner's own requests are checked
     against the capped sessions it hosts, and a live runner."""
+    from omnigent.server.auth import UnifiedAuthProvider
+
+    authenticated = getattr(request, "param", False)
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     app = create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
@@ -957,12 +1032,16 @@ async def factory_app(
         artifact_store=artifact_store,
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
         project_store=SqlAlchemyProjectStore(db_uri),
+        auth_provider=UnifiedAuthProvider(source="header") if authenticated else None,
+        permission_store=SqlAlchemyPermissionStore(db_uri) if authenticated else None,
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}),
     )
     async with (
         install_live_runner(app, monkeypatch) as runner,
         httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            headers={"X-Forwarded-Email": _OWNER} if authenticated else {},
         ) as client,
     ):
         yield app, client, runner

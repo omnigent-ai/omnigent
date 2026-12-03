@@ -131,7 +131,7 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
-from omnigent.server.routes._agent_origin import is_agent_connection
+from omnigent.server.routes._agent_origin import is_agent_connection, resolve_agent_origin
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
     get_permission_level as _get_permission_level,
@@ -306,6 +306,7 @@ from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_journal import titled_for_workflow_run
 from omnigent.server.session_level_cap import (
     continuation_level_cap,
+    has_level_cap,
     hosted_by_requesting_runner,
     refuse_capped_runner,
     refuse_capped_source,
@@ -1812,8 +1813,9 @@ def register_core_routes(
         """Create a session for *user_id*; see :func:`create_session`."""
         # A runner's own create, such as a background tool's, can't say which of its
         # sessions asked, so a runner that hosts a capped session starts none.
-        await refuse_capped_runner(request, conversation_store, "start other sessions")
         content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
+        if content_type == "multipart/form-data":
+            await refuse_capped_runner(request, conversation_store, "start other sessions")
         if (
             content_type == "multipart/form-data"
             and ORCHESTRATION_SOURCE_HEADER in request.headers
@@ -1869,7 +1871,18 @@ def register_core_routes(
             # message survives in each entry's `msg`.
             raise HTTPException(status_code=422, detail=exc.errors(include_context=False)) from exc
 
-        await scope_session_create(request, body)
+        from omnigent.server.routes._session_create_validation import authorize_role_continuation
+
+        continuation = await authorize_role_continuation(
+            request,
+            body,
+            user_id=user_id,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+        )
+        # A verified native replacement retains its source, including an unfiled source.
+        if continuation is None or not has_level_cap(continuation.labels):
+            await scope_session_create(request, body)
         reject_proactive_agent_id(body.agent_id)
         explicit_host = request.url.path.endswith("/sessions/orchestrated/host")
         if explicit_host and (
@@ -2039,6 +2052,7 @@ def register_core_routes(
             source=source,
             orchestration_source=orchestration_source,
             launching_task=launching_task,
+            continuation=continuation,
         )
         if body.parent_session_id is not None:
             # A runner reconciles and retries its own timed-out child create, so
@@ -2057,6 +2071,7 @@ def register_core_routes(
         orchestration_source: str | None,
         launching_task: ScheduledTask | None,
         identity_source: str | None = None,
+        continuation: Conversation | None = None,
         propagate_identity_race: bool = False,
         level_cap: int | None = None,
     ) -> SessionResponse:
@@ -2107,6 +2122,7 @@ def register_core_routes(
                     and not launching_task.notifications,
                     on_persisted=unreturned.persisted,
                     identity_source_session_id=identity_source,
+                    continuation=continuation,
                     level_cap=level_cap,
                 )
                 # Notify the runner about the new session so it can resolve
@@ -3043,7 +3059,7 @@ def register_core_routes(
             role_requires_approval,
         )
 
-        if role_requires_approval(conv.labels):
+        if role_requires_approval(conv.labels) or has_level_cap(conv.labels):
             # Installed native clients copy snapshot labels when rotating on /clear.
             snapshot.labels[ROLE_CONTINUATION_SOURCE_LABEL_KEY] = conv.id
         # The session list also reads the stored pending count, which stays stale
@@ -5657,6 +5673,21 @@ def register_core_routes(
             refuse_capped_source(
                 source, "start side chats" if body.side_chat else "be forked into a new session"
             )
+        if ORCHESTRATION_SOURCE_HEADER in request.headers:
+            origin = await asyncio.to_thread(
+                resolve_agent_origin,
+                request,
+                owner=user_id,
+                auth_provider=auth_provider,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            )
+            if origin.source is None:
+                raise OmnigentError(
+                    "Session creation requires a verified source session", code=ErrorCode.FORBIDDEN
+                )
+            if not (continue_source and origin.source.id == source.id):
+                refuse_capped_source(origin.source, "start other sessions")
         # A runner's own request counts as its capped session's, if it hosts one, so
         # it may only continue a session it hosts.
         if not (continue_source and hosted_by_requesting_runner(request, source)):

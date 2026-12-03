@@ -437,8 +437,10 @@ from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_level_cap import (
     FACTORY_OFF_REFUSAL,
     continuation_level_cap,
+    has_level_cap,
     refuse_capped_identity_session,
     refuse_capped_source,
+    refuse_running_capped_session,
 )
 from omnigent.server.session_mcp_selection import (
     mcp_selection_for,
@@ -13292,6 +13294,7 @@ async def _create_session_from_existing_agent(
         Callable[[str, Conversation | None, Callable[[], Awaitable[None]] | None], None] | None
     ) = None,
     identity_source_session_id: str | None = None,
+    continuation: Conversation | None = None,
     level_cap: int | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
@@ -13339,6 +13342,7 @@ async def _create_session_from_existing_agent(
         function leaves that cleanup to it.
     :param identity_source_session_id: The verified agent session a server route
         starts a project identity's session for, when it isn't the creator above.
+    :param continuation: A native replacement's source, already authorized by the create route.
     :param level_cap: The most the session may ever do in its project, below
         *user_id*'s own level, such as ``LEVEL_EDIT``. Only server code passes it. It is
         written as a server-internal label when the session is stored, and nothing
@@ -13388,14 +13392,26 @@ async def _create_session_from_existing_agent(
             raise OmnigentError(FACTORY_OFF_REFUSAL, code=ErrorCode.CONFLICT)
     # A capped session's workers would run at its user's own level.
     refuse_capped_source(created_by, "start other sessions")
-    continuation = await authorize_role_continuation(
-        request,
-        body,
-        user_id=user_id,
-        conversation_store=conversation_store,
-        permission_store=permission_store,
-    )
+    if continuation is None:
+        continuation = await authorize_role_continuation(
+            request,
+            body,
+            user_id=user_id,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+        )
+    from omnigent.server.session_level_cap import hosted_by_requesting_runner, refuse_capped_runner
+
+    if not (
+        continuation is not None
+        and has_level_cap(continuation.labels)
+        and hosted_by_requesting_runner(request, continuation)
+    ):
+        await refuse_capped_runner(request, conversation_store, "start other sessions")
     if continuation is not None:
+        await refuse_running_capped_session(
+            getattr(request.app.state, "factory", None), continuation
+        )
         # A continuation replaces its source, so it keeps the source's cap.
         level_cap = continuation_level_cap(continuation, level_cap)
         continuation_harness = await asyncio.to_thread(
@@ -13604,9 +13620,16 @@ async def _create_session_from_existing_agent(
         require_role_labels(body.labels)
         require_role_launch_flags(body.terminal_launch_args)
 
-    sandbox_profile = await prepare_profile(
-        request, body, user_id=user_id, inherited_session_id=body.parent_session_id
-    )
+    if continuation is not None and has_level_cap(continuation.labels):
+        from omnigent.server.sandbox_profile_launch import saved_profile
+
+        sandbox_profile = await saved_profile(
+            getattr(request.app.state, "sandbox_profiles", None), continuation.id, user_id=user_id
+        )
+    else:
+        sandbox_profile = await prepare_profile(
+            request, body, user_id=user_id, inherited_session_id=body.parent_session_id
+        )
     if sandbox_profile is not None and body.host_type == "managed":
         body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})
 
@@ -13841,7 +13864,11 @@ async def _create_session_from_existing_agent(
 
     # Inherit runner affinity from the parent session so the child
     # is assigned to the same runner (sub-agent co-location).
-    inherited_runner_id: str | None = None
+    inherited_runner_id: str | None = (
+        continuation.runner_id
+        if continuation is not None and has_level_cap(continuation.labels)
+        else None
+    )
     if body.parent_session_id is not None:
         parent_conv = _parent_for_routing
         if parent_conv is not None:

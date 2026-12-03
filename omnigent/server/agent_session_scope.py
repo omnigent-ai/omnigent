@@ -27,6 +27,7 @@ from omnigent.server.routes._agent_origin import (
     resolve_agent_origin,
     runner_hosts_session,
 )
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.stores import ConversationStore, PermissionStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
@@ -36,7 +37,11 @@ from omnigent.util.uuid import normalize_uuid
 
 _MAX_LINEAGE = 32
 _MAX_MUTATION_SUBTREE = 256
-SESSION_SCOPE_LABEL_KEYS = (CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
+SESSION_SCOPE_LABEL_KEYS = (
+    CREATED_BY_SESSION_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    _TURN_LEVEL_CAP_LABEL,
+)
 SessionOperation = Literal["read", "change", "own"]
 
 
@@ -375,9 +380,20 @@ class AgentSessionScope:
                     "runner_id",
                 }.intersection(body):
                     await asyncio.to_thread(self.require, connection, session_id, "read")
-                    raise OmnigentError(
-                        "Agents cannot move or rebind sessions", code=ErrorCode.FORBIDDEN
+                    cache: dict[str, Any] = {}
+                    target = self._get(session_id, cache)
+                    # Native clients confirm the replacement's already-inherited runner.
+                    confirms_capped_runner = (
+                        set(body) == {"runner_id"}
+                        and target is not None
+                        and _TURN_LEVEL_CAP_LABEL in target.labels
+                        and body["runner_id"] == target.runner_id
+                        and self._own_target(connection, target, cache)
                     )
+                    if not confirms_capped_runner:
+                        raise OmnigentError(
+                            "Agents cannot move or rebind sessions", code=ErrorCode.FORBIDDEN
+                        )
             if method == "POST" and path.endswith("/events"):
                 return  # Parsed events are authorized together by the handler.
             operation: SessionOperation = "read" if method in {"GET", "HEAD"} else "change"

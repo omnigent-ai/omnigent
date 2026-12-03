@@ -447,6 +447,7 @@ async def test_a_capped_session_and_its_runner_change_no_automation(
     auth_client: httpx.AsyncClient,
     db_uri: str,
     capped: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A task's runs act as its owner, at the owner's own level, whichever session they
     continue. So a capped session's agent creates, changes, runs and deletes no task,
@@ -476,15 +477,56 @@ async def test_a_capped_session_and_its_runner_change_no_automation(
     made = await auth_client.post("/v1/scheduled-tasks", json=own_runs, headers=_headers())
     assert made.status_code == 200, made.text
     task_url = f"/v1/scheduled-tasks/{made.json()['id']}"
+    timer_url = f"/v1/sessions/{source_id}/timers"
+    timer = await auth_client.post(
+        timer_url,
+        json={"seconds": 7200, "repeat": True, "note": "Check CI", "origin": "loop"},
+        headers=_headers(),
+    )
+    assert timer.status_code == 201, timer.text
+    timer_id = timer.json()["timer_id"]
+    timezone_store = SqlAlchemyScheduledTaskStore(db_uri)
+    timezone_store.set_default_timezone("alice@example.com", "America/Chicago")
     refusal = "A session with a level cap can't change automations"
     transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for invalid_source in ("", "f" * 32):
+            invalid = await client.put(
+                "/v1/scheduled-tasks/default-timezone",
+                json={"timezone": "UTC"},
+                headers={**runner, ORCHESTRATION_SOURCE_HEADER: invalid_source},
+            )
+            assert invalid.status_code == 403, invalid.text
+            assert timezone_store.get_default_timezone("alice@example.com") == "America/Chicago"
+        if capped:
+            from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
+
+            shared_runner = token_bound_runner_id("saturated-runner-token")
+            for index in range(MAX_RUNNER_SESSIONS + 1):
+                conversations.create_conversation(
+                    conversation_id=f"{index:032x}", runner_id=shared_runner
+                )
+            conversations.create_conversation(
+                conversation_id="f" * 32,
+                runner_id=shared_runner,
+                labels={_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)},
+            )
+            saturated = await client.put(
+                "/v1/scheduled-tasks/default-timezone",
+                json={"timezone": "UTC"},
+                headers={**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: "saturated-runner-token"},
+            )
+            assert saturated.status_code == 403 and refusal in saturated.text, saturated.text
+            assert timezone_store.get_default_timezone("alice@example.com") == "America/Chicago"
         for headers in (agent, runner):
             for method, url, body in (
                 ("POST", "/v1/scheduled-tasks", own_runs),
                 ("PATCH", task_url, {"state": "paused"}),
                 ("POST", f"{task_url}/run", None),
                 ("PUT", "/v1/scheduled-tasks/default-timezone", {"timezone": "UTC"}),
+                ("POST", timer_url, {"seconds": 7200, "note": "Check CI"}),
+                ("DELETE", f"{timer_url}/{timer_id}", None),
+                ("DELETE", f"{timer_url}?origin=loop", None),
             ):
                 response = await client.request(method, url, json=body, headers=headers)
                 if capped:
@@ -515,6 +557,14 @@ async def test_a_capped_session_and_its_runner_change_no_automation(
             deleted = await client.delete(task_url, headers=agent)
             assert deleted.status_code == 403 and refusal in deleted.text, deleted.text
     if capped:
+        assert timezone_store.get_default_timezone("alice@example.com") == "America/Chicago"
+        assert timezone_store.get(timer_id).state == "active"
+        assert (
+            conversations.get_labels(source_id, ("omnigent.loop_timer.current",)).get(
+                "omnigent.loop_timer.current"
+            )
+            == timer_id
+        )
         stored = await auth_client.get(task_url, headers=_headers())
         assert stored.status_code == 200 and stored.json()["state"] == "active", stored.text
         # The person manages it as before.
@@ -527,6 +577,20 @@ async def test_a_capped_session_and_its_runner_change_no_automation(
         "/v1/scheduled-tasks", json=_create_body(source_session_id=source_id), headers=_headers()
     )
     assert copied.status_code == (403 if capped else 200), copied.text
+    if not capped:
+        auth_app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "automations_v2"}
+        )
+
+        def extra_label_read(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("The verified origin already includes the cap")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SqlAlchemyConversationStore, "get_labels", extra_label_read)
+            unchanged = await auth_client.put(
+                "/v1/scheduled-tasks/default-timezone", json={"timezone": "UTC"}, headers=agent
+            )
+        assert unchanged.status_code == 200, unchanged.text
 
 
 async def test_automations_gate_is_checked_per_request(

@@ -67,7 +67,6 @@ from omnigent.server.routes._session_create_validation import (
     validate_session_agent,
     validate_session_model_metadata,
 )
-from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.routes._sessions.helpers import (
     SessionLiveness,
     _read_state_entry,
@@ -135,7 +134,6 @@ from omnigent.server.scheduled.workflow_automations import (
     workflow_skill_prefix,
 )
 from omnigent.server.session_level_cap import (
-    has_level_cap,
     refuse_capped_runner,
     refuse_capped_source,
 )
@@ -1186,7 +1184,7 @@ def create_scheduled_tasks_router(
             )
 
     async def _refuse_capped_agent(
-        request: Request, owner: str, source_id: str | None = None
+        request: Request, owner: str | None, source_id: str | None = None
     ) -> None:
         """Refuse an automation change from an agent whose session has a level cap, or
         from the runner of such a session.
@@ -1200,27 +1198,23 @@ def create_scheduled_tasks_router(
             to verify the one the request names, if any.
         :raises OmnigentError: ``FORBIDDEN`` for a capped source session or runner.
         """
-        if source_id is None and ORCHESTRATION_SOURCE_HEADER in request.headers:
-            origin = await asyncio.to_thread(
-                resolve_agent_origin,
-                request,
-                owner=owner,
-                auth_provider=auth_provider,
-                conversation_store=conversation_store,
-                permission_store=permission_store,
-            )
-            # A named source verifies at most one session. One that doesn't verify is
-            # left to the route, as before.
-            source_id = next(iter(origin.session_ids), None)
-        if source_id is not None:
-            labels = await asyncio.to_thread(
-                conversation_store.get_labels, source_id, (_TURN_LEVEL_CAP_LABEL,)
-            )
-            if has_level_cap(labels):
+        if ORCHESTRATION_SOURCE_HEADER in request.headers:
+            origin = getattr(request.state, "verified_agent_origin", None)
+            if origin is None:
+                origin = await asyncio.to_thread(
+                    resolve_agent_origin,
+                    request,
+                    owner=owner,
+                    auth_provider=auth_provider,
+                    conversation_store=conversation_store,
+                    permission_store=permission_store,
+                )
+            if origin.source is None or (source_id is not None and origin.source.id != source_id):
                 raise OmnigentError(
-                    "A session with a level cap can't change automations",
+                    "Automation changes require a verified source session",
                     code=ErrorCode.FORBIDDEN,
                 )
+            refuse_capped_source(origin.source, "change automations")
             return
         await refuse_capped_runner(request, conversation_store, "change automations")
 
@@ -2941,6 +2935,7 @@ def create_scheduled_tasks_router(
             the session.
         """
         user_id = require_user(request, auth_provider)
+        await _refuse_capped_agent(request, user_id)
         access = await require_access_and_level(
             user_id,
             session_id,

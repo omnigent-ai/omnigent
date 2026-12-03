@@ -236,6 +236,7 @@ async def authorize_role_continuation(
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     )
+    from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS
 
     source_id = body.labels.pop(ROLE_CONTINUATION_SOURCE_LABEL_KEY, None)
     if source_id is None:
@@ -246,7 +247,11 @@ async def authorize_role_continuation(
         )
     else:
         source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
-    if source is None or not role_requires_approval(source.labels):
+    from omnigent.server.session_level_cap import has_level_cap
+
+    if source is None or not (
+        role_requires_approval(source.labels) or has_level_cap(source.labels)
+    ):
         raise OmnigentError("Role continuation source is unavailable", code=ErrorCode.NOT_FOUND)
     token = request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
     if ORCHESTRATION_SOURCE_HEADER in request.headers or (
@@ -279,6 +284,7 @@ async def authorize_role_continuation(
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
         CREATED_BY_SESSION_LABEL_KEY,
         _TURN_LEVEL_CAP_LABEL,
+        *(PROFILE_LABEL_KEYS if has_level_cap(source.labels) else ()),
     ):
         if key in body.labels:
             if body.labels[key] != source.labels.get(key):
