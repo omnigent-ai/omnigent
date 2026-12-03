@@ -52,6 +52,10 @@ function splitTopLevel(selectorList: string): string[] {
   return parts;
 }
 
+// Form-control-only pseudo-elements: scope to <input> so they aren't checked on every element.
+const INPUT_ONLY_PSEUDO_ELEMENT =
+  /^::(file-selector-button|-webkit-(datetime-edit(-[a-z]+)*|date-and-time-value|calendar-picker-indicator|inner-spin-button|outer-spin-button|search-decoration))$/;
+
 function prefixSelector(selector: string): string {
   // Tailwind's dark variants must not inherit a dark ancestor from the host.
   const s = selector.trim().replaceAll(":is(.dark *)", `:is(${SCOPE} .dark *)`);
@@ -61,6 +65,10 @@ function prefixSelector(selector: string): string {
   if (rootMatch) {
     return `${SCOPE}${rootMatch[1]}`;
   }
+  if (s === "::placeholder") return `${SCOPE} input::placeholder, ${SCOPE} textarea::placeholder`;
+  if (INPUT_ONLY_PSEUDO_ELEMENT.test(s)) return `${SCOPE} input${s}`;
+  // Highlight pseudo-elements match a named range, not an element, so no host scope applies.
+  if (s.startsWith("::highlight(")) return s;
   return `${SCOPE} ${s}`;
 }
 
