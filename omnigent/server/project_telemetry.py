@@ -287,7 +287,8 @@ def review_rounds_and_stalled(
 ) -> dict[str, Any]:
     """Moves into a review stage per shipped ticket, and tickets stalled in a working stage.
 
-    A ticket ships when it moves into a done end stage; *stages* carry each one's outcome.
+    A ticket ships when it moves into a done end stage, unless it's in a cancelled one now;
+    *stages* carry each one's outcome.
     """
     review_ids = review_stage_ids(stages)
     complete_ids = {str(stage["id"]) for stage in stages if stage.get("is_complete")}
@@ -302,7 +303,7 @@ def review_rounds_and_stalled(
             and not entry.get("created")
             and period.contains(entry["at"])
         ]
-        if shipped:
+        if shipped and history[-1]["stage_id"] not in cancelled:
             rounds.append(
                 sum(
                     1

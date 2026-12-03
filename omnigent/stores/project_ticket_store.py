@@ -953,13 +953,15 @@ class ProjectTicketStore:
     ) -> builtins.list[dict[str, Any]]:
         """Every move of a ticket into a completed stage since *since_epoch* (inclusive).
 
-        Readable by any project member. Each row is ``{"ticket_id", "stage_id", "user_id",
-        "session_id", "created_at"}``: which stage, and who moved it, for per-member counts.
-        With a move resolver set, rows come from the stage-move table and add ``member_key``.
+        Readable by any project member. Each row is ``{"ticket_id", "stage_id",
+        "current_stage_id", "user_id", "session_id", "created_at"}``: which stage, the stage
+        the ticket is in now, and who moved it, for per-member counts. With a move resolver
+        set, rows come from the stage-move table and add ``member_key``.
         """
         if self._ensure_moves_built(project_id, user_id):
             with self._session("list_ticket_completed_stage_moves") as session:
                 project = self._project(session, project_id, user_id)
+                current = self._current_stages(session, project_id)
                 stmt = select(SqlProjectTicketStageMove).where(
                     SqlProjectTicketStageMove.workspace_id == project.workspace_id,
                     SqlProjectTicketStageMove.project_id == project.id,
@@ -973,6 +975,7 @@ class ProjectTicketStore:
                     {
                         "ticket_id": row.ticket_id,
                         "stage_id": row.stage_id,
+                        "current_stage_id": current.get(row.ticket_id),
                         "user_id": row.user_id,
                         "session_id": row.session_id,
                         "created_at": row.moved_at,
@@ -982,6 +985,7 @@ class ProjectTicketStore:
                 ]
         with self._session("list_ticket_completed_moves") as session:
             self._project(session, project_id, user_id)
+            current = self._current_stages(session, project_id)
             stmt = select(SqlProjectTicketEvent).where(
                 SqlProjectTicketEvent.workspace_id == current_workspace_id(),
                 SqlProjectTicketEvent.project_id == _identifier(project_id),
@@ -1005,12 +1009,24 @@ class ProjectTicketStore:
                     {
                         "ticket_id": row.ticket_id,
                         "stage_id": changes["stage_id"],
+                        "current_stage_id": current.get(row.ticket_id),
                         "user_id": row.user_id,
                         "session_id": row.session_id,
                         "created_at": row.created_at,
                     }
                 )
             return moves
+
+    @staticmethod
+    def _current_stages(session: Session, project_id: str) -> builtins.dict[str, str | None]:
+        """Each of the project's tickets' current stage, by ticket ID."""
+        rows = session.execute(
+            select(SqlProjectTicket.id, SqlProjectTicket.stage_id).where(
+                SqlProjectTicket.workspace_id == current_workspace_id(),
+                SqlProjectTicket.project_id == _identifier(project_id),
+            )
+        )
+        return dict(rows.tuples().all())
 
     def stage_histories(
         self,

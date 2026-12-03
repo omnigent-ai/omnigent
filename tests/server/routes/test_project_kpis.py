@@ -406,7 +406,7 @@ def test_a_cancelled_end_stage_finishes_tickets_without_delivering_them() -> Non
             _entry("implemented", created + 3 * HOUR),
             _entry("merged", created + 4 * HOUR, complete=True),
         ],
-        # Merged, then cancelled (say, reverted): it shipped once, but isn't merged now.
+        # Merged, then cancelled (say, reverted): it isn't delivered, so it doesn't count.
         "merged-then-cancelled": [
             _entry("open", created, created=True),
             _entry("implemented", created + HOUR),
@@ -424,8 +424,11 @@ def test_a_cancelled_end_stage_finishes_tickets_without_delivering_them() -> Non
             _entry("done", created + HOUR, complete=True),
         ],
     }
-    shipped, _ = shipped_items(histories, cancelled=cancelled)
-    assert {item.key for item in shipped} == set(histories) - {"dropped"}
+    shipped, left_out = shipped_items(histories, cancelled=cancelled)
+    assert {item.key for item in shipped} == set(histories) - {"dropped", "merged-then-cancelled"}
+    assert [(entry.item.key, entry.reason) for entry in left_out] == [
+        ("merged-then-cancelled", "Cancelled after it shipped")
+    ]
     rework = rework_items(histories, stages, cancelled=cancelled)
     assert [(item.key, item.detail["reason"]) for item in rework] == [("reopened", "reopened")]
 
@@ -460,14 +463,23 @@ def test_a_cancelled_end_stage_finishes_tickets_without_delivering_them() -> Non
         "landed_at": created + 3 * HOUR,
     }
 
-    # Review rounds average over shipped tickets only: one round across five of them.
+    # Review rounds average over shipped tickets only: one round across four of them.
     period = status_period("7d", NOW)
     rounds = review_rounds_and_stalled(histories, stages, [], period)
-    assert rounds["review_rounds_per_shipped_ticket"] == 0.2
+    assert rounds["review_rounds_per_shipped_ticket"] == 0.25
     # The Summary's tickets done leaves out moves into a cancelled stage.
     moves = [
-        {"ticket_id": ticket_id, "stage_id": stage_id, "member_key": "user:a@example.com"}
-        for ticket_id, stage_id in (("merged", "merged"), ("dropped", "cancelled"))
+        {
+            "ticket_id": ticket_id,
+            "stage_id": stage_id,
+            "current_stage_id": now,
+            "member_key": "user:a@example.com",
+        }
+        for ticket_id, stage_id, now in (
+            ("merged", "merged", "merged"),
+            ("dropped", "cancelled", "cancelled"),
+            ("merged-then-cancelled", "merged", "cancelled"),
+        )
     ]
     done = tickets_done_by_member(SimpleNamespace(id="p"), moves, None, cancelled)
     assert (done.total, done.by_member) == (1, {"user:a@example.com": 1})

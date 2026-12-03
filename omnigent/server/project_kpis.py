@@ -6,7 +6,8 @@ the on-target check uses (today is still in progress, so it's left out).
 
 - ``merged_prs`` and ``spend_usd`` are the Summary's PRs-merged and spend sources.
 - ``tickets_shipped`` counts distinct tickets moved into a done end stage, like the
-  Summary's tickets done. A cancelled end stage finishes a ticket without delivering it.
+  Summary's tickets done. A cancelled end stage finishes a ticket without delivering it,
+  so a ticket in one now doesn't count, even if it passed through a done stage first.
 - ``rework_tickets`` counts distinct tickets reopened after delivery (moved out of a
   done end stage) or sent back from review (from a review stage to an earlier working
   stage). Moves back into review or verification, such as after a rebase, don't count,
@@ -400,11 +401,13 @@ def shipped_items(
 ) -> tuple[list[SeriesItem], list[ExcludedItem]]:
     """Each move into a done end stage; tickets created already complete are left out.
 
-    Moves into a *cancelled* stage finish a ticket without shipping it.
+    Moves into a *cancelled* stage finish a ticket without shipping it, and a ticket in one
+    now is left out, even if it moved into a done stage first.
     """
     items: list[SeriesItem] = []
     excluded: list[ExcludedItem] = []
     for ticket_id, history in histories.items():
+        now_cancelled = bool(history) and history[-1]["stage_id"] in cancelled
         for entry in history:
             if not is_delivery(entry, cancelled):
                 continue
@@ -419,6 +422,8 @@ def shipped_items(
                 excluded.append(
                     ExcludedItem(item, "Created in a completed stage, never moved into it")
                 )
+            elif now_cancelled:
+                excluded.append(ExcludedItem(item, "Cancelled after it shipped"))
             else:
                 items.append(item)
     return items, excluded

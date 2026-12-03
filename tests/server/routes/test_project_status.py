@@ -158,9 +158,15 @@ async def test_cancelled_tickets_are_finished_but_not_counted_as_done_or_shipped
     ]
     saved = await project_client.put(f"{project}/tickets/stages", json={"stages": stages})
     assert saved.status_code == 200, saved.text
-    for title, end in (("Shipped", "merged"), ("Dropped", "cancelled")):
+    paths = {
+        "Shipped": ("review", "merged"),
+        "Dropped": ("review", "cancelled"),
+        # Merged after two reviews, then cancelled: it no longer counts as delivered.
+        "Reverted": ("review", "open", "review", "merged", "cancelled"),
+    }
+    for title, path in paths.items():
         ticket = (await project_client.post(f"{project}/tickets", json={"title": title})).json()
-        for stage_id in ("review", end):
+        for stage_id in path:
             moved = await project_client.patch(
                 f"{project}/tickets/{ticket['id']}", json={"stage_id": stage_id}
             )
@@ -173,7 +179,7 @@ async def test_cancelled_tickets_are_finished_but_not_counted_as_done_or_shipped
     assert shipped.json()["total"] == 1
     assert [item["title"] for item in shipped.json()["items"]] == ["Shipped"]
     telemetry = (await project_client.get(f"{project}/telemetry", params={"window": "30d"})).json()
-    # Both moved through review, but only the shipped one counts toward review rounds.
+    # All three moved through review, but only the shipped one counts toward review rounds.
     assert telemetry["throughput"]["tickets_shipped"] == 1
     assert telemetry["throughput"]["review_rounds_per_shipped_ticket"] == 1.0
 

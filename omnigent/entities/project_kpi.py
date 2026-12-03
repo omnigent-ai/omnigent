@@ -63,7 +63,8 @@ KPI_METRICS: tuple[KpiMetric, ...] = (
         unit="count",
         description=(
             "Distinct tickets that reached a done end stage in the window. Cancelled "
-            "tickets are finished but not shipped, so they don't count."
+            "tickets are finished but not shipped, so a ticket in a cancelled stage now "
+            "doesn't count, even if it reached a done stage first."
         ),
     ),
     KpiMetric(

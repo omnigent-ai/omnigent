@@ -178,11 +178,16 @@ def tickets_done_by_member(
     """Count distinct tickets delivered per member: the session's, else the person's.
 
     Moves into a *cancelled* end stage finish a ticket without delivering it, so they
-    don't count. A ticket reopened and delivered again in the window counts once, for
+    don't count, and neither does a ticket that's in one now, even if it passed through a
+    done stage first. A ticket reopened and delivered again in the window counts once, for
     whoever made its latest delivering move (*moves* are in time order).
     """
     member_of = move_member_resolver(project, conversations)
-    latest = {move["ticket_id"]: move for move in moves if move.get("stage_id") not in cancelled}
+    latest = {
+        move["ticket_id"]: move
+        for move in moves
+        if move.get("stage_id") not in cancelled and move.get("current_stage_id") not in cancelled
+    }
     by_member: dict[MemberKey, int] = {}
     for move in latest.values():
         key = move.get("member_key") or member_of(move)
