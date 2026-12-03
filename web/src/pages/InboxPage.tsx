@@ -46,8 +46,6 @@ import type { AutomationFailure } from "@/lib/scheduledTasksApi";
 import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
-import type { Query } from "@tanstack/react-query";
-import type { Session } from "@/lib/types";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
@@ -65,7 +63,11 @@ import {
   ChevronDownIcon,
   type LucideIcon,
 } from "lucide-react";
-import { ApprovalCard, type SubmitApprovalFn } from "@/components/blocks/ApprovalCard";
+import {
+  PendingApprovalCard,
+  useApprovalVerdicts,
+  usePendingApprovalItems,
+} from "@/components/approvals/pendingApprovals";
 import { SuggestionMedia } from "@/components/inbox/SuggestionMedia";
 import {
   DropdownMenu,
@@ -94,12 +96,10 @@ import {
   useUnseenTick,
 } from "@/hooks/useUnseenConversations";
 import {
-  collectInboxItems,
   collectUnreadInboxItems,
   groupInboxEntries,
   type CommentInboxItem,
   type InboxItem,
-  type InboxSource,
   type UnreadInboxItem,
 } from "@/lib/inbox";
 import { useMutedProjects } from "@/lib/sessionMute";
@@ -109,7 +109,6 @@ import {
   writeInboxFilter,
   type InboxFilter,
 } from "@/lib/inboxFilterPreferences";
-import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import {
   isComposerAltNewlineKey,
   isComposerSendKey,
@@ -121,12 +120,6 @@ import { latestOutput } from "@/lib/lastAssistantText";
 import { isEditorLevel } from "@/lib/permissionsApi";
 import { randomUUID } from "@/lib/randomUUID";
 import { describeSendFailure } from "@/lib/sendFailure";
-import {
-  acknowledgeLocalElicitationResolution,
-  affectedSessionIds,
-  beginLocalElicitationResolution,
-  cancelLocalElicitationResolution,
-} from "@/lib/localElicitationResolutions";
 import { newSessionLocation } from "@/lib/newSessionHandoff";
 import {
   DISMISS_REASONS,
@@ -143,31 +136,13 @@ import {
 import { relativeTime } from "@/lib/relativeTime";
 import { Link, useNavigate } from "@/lib/routing";
 import { useOmnigentAnalytics } from "@/lib/analytics";
-import {
-  ApiError,
-  HOST_OFFLINE_CODE,
-  approve,
-  fetchSessionItemsPage,
-  getSession,
-  postEvent,
-} from "@/lib/sessionsApi";
+import { ApiError, HOST_OFFLINE_CODE, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
 import { userColor, userInitials } from "@/lib/userBadge";
 import { cn } from "@/lib/utils";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type { Conversation } from "@/hooks/useConversations";
 import { conversationDisplayLabel, getConversationAgentType } from "@/shell/sidebarNav";
 import { InboxPaletteCommands } from "./inboxPaletteCommands";
-
-/** Optimistic verdicts keyed by elicitation id, mirroring the chat store's flip. */
-type RespondedMap = Record<
-  string,
-  {
-    action: "accept" | "decline" | "cancel";
-    content?: Record<string, unknown>;
-    _meta?: Record<string, unknown>;
-    attempt?: string;
-  }
->;
 
 /**
  * Per-session reply state; absent means idle. `retryStableId` names the failed
@@ -298,10 +273,8 @@ export function InboxPage() {
   useEffect(() => {
     if (!proactiveInbox.enabled) setPinnedSuggestions({});
   }, [proactiveInbox.enabled]);
-  const [responded, setResponded] = useState<RespondedMap>({});
   // True while "Mark all as read" is still listing or marking suggestions.
   const [markingAll, setMarkingAll] = useState(false);
-  const pendingSubmissions = useRef(new Map<string, RespondedMap[string]>());
   // Manual expand/collapse toggles keyed by entry key. Anything not in
   // the map falls back to the default: expanded only for the newest
   // approval. Keying by id (not index) keeps a user's explicit toggles
@@ -318,37 +291,9 @@ export function InboxPage() {
   const preventsKeyboardSubmit = isMobileViewport;
 
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = conversationsQuery;
-  const rows = allRows.filter((c) => (c.pending_elicitations_count ?? 0) > 0);
-
-  // One snapshot fetch per session that reports pending prompts. The
-  // count rides in the query key, so the WS count patch (new prompt,
-  // resolved-elsewhere prompt) naturally triggers a refetch; a row
-  // dropping to zero falls out of `rows` and its query is dropped.
-  // `retry: 1` absorbs a transient blip without hammering a down
-  // server; persistent failures surface in the error banner below.
-  const snapshotQueries = useQueries({
-    queries: rows.map((row) => ({
-      queryKey: ["inbox-elicitations", row.id, row.pending_elicitations_count, row.updated_at],
-      queryFn: () => getSession(row.id),
-      retry: 1,
-      // The count and snapshot can disagree briefly while a native request re-parks.
-      refetchInterval: (query: Query<Session>) =>
-        query.state.data?.pendingElicitations?.length === 0 ||
-        query.state.data?.pendingElicitations?.some((event) => {
-          const params = event.params as Record<string, unknown> | undefined;
-          return params?.native_delivery !== undefined;
-        })
-          ? 1000
-          : false,
-    })),
-  });
-
-  const sources: InboxSource[] = [];
-  rows.forEach((row, i) => {
-    const snapshot = snapshotQueries[i]?.data;
-    if (snapshot) sources.push({ row, pendingElicitations: snapshot.pendingElicitations ?? [] });
-  });
-  const items = collectInboxItems(sources);
+  // One snapshot fetch per session that reports pending prompts (see `usePendingApprovalItems`);
+  // persistent failures surface in the error banner below.
+  const { items, snapshotQueries } = usePendingApprovalItems(allRows);
 
   // Subscribed to the read-state mirror so "Mark as read" (here or in the
   // sidebar) drops the row immediately instead of on the next list poll.
@@ -582,34 +527,8 @@ export function InboxPage() {
   ]);
   const defaultExpandedKey = items[0] && `approval:${items[0].elicitation.elicitationId}`;
 
-  // A newer delivery attempt supersedes optimistic sending, even if the
-  // old POST is still in flight. Other prompts retain their refresh behavior.
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
-  const isFirstRender = useRef(true);
-  useEffect(() => {
-    // Skip the first render — there are no stale verdicts yet.
-    if (isFirstRender.current) {
-      isFirstRender.current = false;
-      return;
-    }
-    setResponded((prev) => {
-      if (Object.keys(prev).length === 0) return prev;
-      const stale = items
-        .filter(({ elicitation }) => {
-          const verdict = prev[elicitation.elicitationId];
-          return (
-            verdict &&
-            (elicitation.nativeDelivery
-              ? verdict.attempt !== elicitation.nativeDelivery.attempt
-              : !pendingSubmissions.current.has(elicitation.elicitationId))
-          );
-        })
-        .map(({ elicitation }) => elicitation.elicitationId);
-      if (stale.length === 0) return prev;
-      return Object.fromEntries(Object.entries(prev).filter(([id]) => !stale.includes(id)));
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [snapshotVersionKey]);
+  const { verdictFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
 
   // "Settled" gating for the empty state: while the session list is
   // still paging or ANY snapshot is in flight, an empty `items` only
@@ -630,65 +549,6 @@ export function InboxPage() {
     : failedSnapshots.length +
       commentInbox.failedCount +
       Number(Boolean(conversationsQuery.isError));
-
-  // Mirrors `chatStore.submitApproval`: optimistic flip → resolve POST →
-  // rollback on error. Success invalidates the session list so the row's
-  // count (and the sidebar badge) drop without waiting for the socket.
-  const makeSubmit = (item: InboxItem): SubmitApprovalFn => {
-    return (elicitationId, action, content, meta) => {
-      const attempt = item.elicitation.nativeDelivery?.attempt;
-      const previous = pendingSubmissions.current.get(elicitationId);
-      if (previous && previous.attempt === attempt) return;
-      const verdict = {
-        action,
-        attempt,
-        ...(content === undefined ? {} : { content }),
-        ...(meta === undefined ? {} : { _meta: meta }),
-      };
-      pendingSubmissions.current.set(elicitationId, verdict);
-      setResponded((prev) => ({ ...prev, [elicitationId]: verdict }));
-      const holdToken = beginLocalElicitationResolution(
-        elicitationId,
-        affectedSessionIds(
-          [item.row.id, item.resolveSessionId],
-          (knownSessionId) =>
-            queryClient.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
-        ),
-        { nativeDelivery: Boolean(item.elicitation.nativeDelivery) },
-      );
-      void approve(item.resolveSessionId, elicitationId, {
-        action,
-        ...(content === undefined ? {} : { content }),
-        ...(meta === undefined ? {} : { _meta: meta }),
-      }).then(
-        () => {
-          if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
-          pendingSubmissions.current.delete(elicitationId);
-          acknowledgeLocalElicitationResolution(elicitationId, holdToken);
-          clearAskUserQuestionDraft(elicitationId);
-          void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-          if (item.elicitation.nativeDelivery) {
-            const queryKey = ["inbox-elicitations", item.row.id];
-            void queryClient
-              .cancelQueries({ queryKey })
-              .then(() => queryClient.invalidateQueries({ queryKey }));
-          }
-        },
-        () => {
-          if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
-          pendingSubmissions.current.delete(elicitationId);
-          cancelLocalElicitationResolution(elicitationId, holdToken);
-          // Roll back to pending so the buttons reappear and the user
-          // can retry — same recovery the chat store uses.
-          setResponded((prev) => {
-            if (prev[elicitationId] !== verdict) return prev;
-            const { [elicitationId]: _respondedVerdict, ...pendingVerdicts } = prev;
-            return pendingVerdicts;
-          });
-        },
-      );
-    };
-  };
 
   const chooseFilter = (value: InboxFilter) => {
     setFilter(value);
@@ -872,10 +732,7 @@ export function InboxPage() {
 
     if (entry.kind === "approval") {
       const { item } = entry;
-      const elicitationId = item.elicitation.elicitationId;
-      const optimistic = responded[elicitationId];
-      const verdict =
-        optimistic?.attempt === item.elicitation.nativeDelivery?.attempt ? optimistic : undefined;
+      const verdict = verdictFor(item);
       // Same display mapping the sidebar uses: native-wrapper sessions read
       // "Claude Code" / "Codex", never the internal agent name. Hidden when
       // it would just repeat the title (untitled native sessions).
@@ -898,41 +755,10 @@ export function InboxPage() {
           onToggle={onToggle}
         >
           <SessionLine title={title} detail={agentLabel !== title ? agentLabel : undefined} />
-          <ApprovalCard
-            elicitationId={elicitationId}
-            message={item.elicitation.message}
-            phase={item.elicitation.phase}
-            policyName={item.elicitation.policyName}
-            contentPreview={item.elicitation.contentPreview}
-            requestedSchema={item.elicitation.requestedSchema}
-            url={item.elicitation.url}
-            nativeDelivery={
-              verdict && item.elicitation.nativeDelivery
-                ? {
-                    ...item.elicitation.nativeDelivery,
-                    state: "sending",
-                    action: verdict.action,
-                  }
-                : item.elicitation.nativeDelivery
-            }
-            status={verdict && !item.elicitation.nativeDelivery ? "responded" : "pending"}
-            response={verdict ?? null}
-            askUserQuestion={item.elicitation.askUserQuestion}
-            exitPlanMode={item.elicitation.exitPlanMode}
-            fileEdit={item.elicitation.fileEdit}
-            codexCommand={item.elicitation.codexCommand}
-            allowAllEdits={item.elicitation.allowAllEdits}
-            allowAutoMode={item.elicitation.allowAutoMode}
-            permissionDirectories={item.elicitation.permissionDirectories}
-            rememberScope={item.elicitation.rememberScope}
-            codexPersistModes={item.elicitation.codexPersistModes}
-            agyPermission={item.elicitation.agyPermission}
+          <PendingApprovalCard
+            item={item}
+            verdict={verdict}
             onSubmit={makeSubmit(item)}
-            requester={
-              item.resolveSessionId !== item.row.id
-                ? { sessionId: item.resolveSessionId, ancestorSessionId: item.row.id }
-                : null
-            }
             className="border-0 bg-transparent p-0"
           />
           <InboxActions>

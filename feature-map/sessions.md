@@ -479,6 +479,12 @@ the header menu), and each place is a separate entry point.
   defaults, never the original's data. A space that asks to
   read the viewer's sessions waits for **Allow** / **Don’t allow** first; a space
   that navigated itself stops with **Reload space**, after which it asks again.
+  With that allowed, a space can show which of the viewer's sessions wait for an answer
+  (the ones the Inbox lists under Awaiting response). Its **Answer** button opens the
+  session's own question or approval card in a popover beside it (a sheet along the bottom
+  on a phone); answering there updates the session, the Inbox and the space at once, and an
+  answer given elsewhere closes the popover. Where was I shows **Awaiting response** and
+  **Answer** on its session cards while live status is on.
   The Spaces page lists the viewer's spaces and, with sharing, a **Shared with you** section
   (where the server can't list shares, the shared spaces the viewer has opened); each
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
@@ -488,6 +494,16 @@ the header menu), and each place is a separate entry point.
 
 ## How to get to it (user POV)
 
+- For answering a session's waiting prompt from a space, with the `spaces` feature on, make a
+  space from the **Where was I** template, run a scan, and press **Show live status**; choose
+  **Allow** when it asks to see your sessions. A session card whose session waits for you
+  shows **Awaiting response** (from the space's own poll) and, when Omnigent has the session
+  loaded, **Answer**. **Answer** opens the session's own question or approval card beside the
+  button (a sheet on a phone). Its buttons take a mouse press only once the popover has been
+  still for a moment; answering there updates the session and the Inbox at once, and the
+  popover closes once the server records it, or when it's answered in the session or Inbox.
+  Its **Close** button, Escape, a click outside it, or going back into the space also close it,
+  leaving the prompt waiting.
 - For ⌘K session actions, open a session you own and press Cmd/Ctrl+K, then
   type an action such as "rename session" and press Enter. With
   `quick_pick_palette` on, type "go to session" and press Enter to switch
@@ -1738,6 +1754,13 @@ The component tests in `web/src/shell/HeaderConversationMenu.test.tsx` and
 `web/src/components/KeyboardShortcutsDialog.test.tsx` cover Cmd/Ctrl+Alt+A and
 its discoverability.
 
+- **Pending input from a space:** `web/src/spaces/host/SpacePendingInputPopover.test.tsx`
+  (the arming rule and answering), `SpaceFrame.test.tsx` ("the viewer's sessions waiting for
+  input": consent, show after a click, confirmed close, mirrored prompts, cancelled calls) and
+  `whereWasITemplate.test.ts` (status from the poll, Answer from the report). By hand: with
+  `OMNIGENT_FEATURES=spaces`, follow the Where was I path above with a session waiting on a
+  question or an approval, answer it from **Answer**, and check the session and the Inbox;
+  then answer another from the session and check **Answer** goes from the space.
 - **`spaces`:** no browser test drives it. `web/src/shell/AppShell.test.tsx`
   ("space full screen contract") renders the real shell: an in-app open keeps the
   sidebar as it was, a fresh link collapses it. `web/src/spaces/host/spaceSession.test.ts`
