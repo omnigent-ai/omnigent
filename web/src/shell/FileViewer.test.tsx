@@ -25,6 +25,8 @@ import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { Comment } from "@/hooks/useComments";
 import { isFilePositionPending } from "./filePositionState";
+import { pendingWorkItems } from "@/lib/pendingWork";
+import { unloadBlocked } from "@/test/unloadBlocked";
 
 const codeViewerRenders = vi.hoisted(() => vi.fn());
 
@@ -2444,6 +2446,18 @@ describe("FileViewer markdown preview/edit/source modes", () => {
     expect(viewModeOf()).toBe("source");
     fireEvent.click(screen.getByRole("button", { name: "View preview" }));
     expect(viewModeOf()).toBe("preview");
+  });
+
+  it("asks before the page unloads while the editor has unsaved edits, naming the file", () => {
+    const { unmount } = renderViewer({ open: true, path: "docs/notes.md" });
+    selectMode("Edit");
+    expect(unloadBlocked()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    expect(unloadBlocked()).toBe(true);
+    expect(pendingWorkItems()).toEqual([{ kind: "file", name: "notes.md" }]);
+    unmount();
+    expect(unloadBlocked()).toBe(false);
+    expect(pendingWorkItems()).toEqual([]);
   });
 
   it("guards unsaved edits when leaving the markdown editor, switching only after Discard", () => {
