@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type * as identity from "@/lib/identity";
 import type { ProjectTicket, TicketStage } from "@/lib/projectTicketsApi";
-import { milestoneStage, milestoneToShow } from "./ProjectMilestoneNote";
+import { finishedTotal, milestoneStages, milestoneToShow } from "./ProjectMilestoneNote";
 import { DONE_MARK_MS, emptyLaneLine, isRecentlyFinishedForViewer } from "./ProjectTicketBoard";
 
 vi.mock("@/lib/identity", async (importOriginal) => ({
@@ -26,7 +26,7 @@ describe("milestoneToShow", () => {
   });
 });
 
-describe("milestoneStage", () => {
+describe("milestoneStages", () => {
   const boardStage = (id: string, outcome: TicketStage["outcome"]): TicketStage => ({
     id,
     name: id,
@@ -35,20 +35,31 @@ describe("milestoneStage", () => {
     outcome,
   });
 
-  it("counts the first done end stage, skipping a cancelled one before it", () => {
+  it("counts every done end stage and skips cancelled ones", () => {
     const stages = [
       boardStage("open", null),
+      boardStage("merged", "done"),
       boardStage("cancelled", "cancelled"),
-      boardStage("done", "done"),
+      boardStage("shipped", "done"),
     ];
-    expect(milestoneStage(stages)?.id).toBe("done");
+    expect(milestoneStages(stages).map((lane) => lane.id)).toEqual(["merged", "shipped"]);
   });
 
   it("treats an end stage without an outcome, from an older server, as done", () => {
-    expect(milestoneStage([boardStage("open", null), boardStage("done", undefined)])?.id).toBe(
-      "done",
-    );
-    expect(milestoneStage(undefined)).toBeUndefined();
+    expect(
+      milestoneStages([boardStage("open", null), boardStage("done", undefined)]).map(
+        (lane) => lane.id,
+      ),
+    ).toEqual(["done"]);
+    expect(milestoneStages(undefined)).toEqual([]);
+  });
+
+  it("adds the done lanes' totals once every lane has one", () => {
+    const done = [boardStage("merged", "done"), boardStage("shipped", "done")];
+    expect(finishedTotal(done, { merged: 6, shipped: 4 })).toBe(10);
+    expect(finishedTotal(done, { merged: 6 })).toBeNull();
+    expect(finishedTotal(done, { merged: 6, shipped: null })).toBeNull();
+    expect(finishedTotal([], {})).toBeNull();
   });
 });
 
