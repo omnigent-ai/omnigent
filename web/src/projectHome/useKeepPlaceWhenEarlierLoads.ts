@@ -25,6 +25,7 @@ export function useKeepPlaceWhenEarlierLoads(
   listRef: RefObject<HTMLElement | null>,
   oldestKey: unknown,
   regionRef: RefObject<HTMLElement | null> = listRef,
+  onAdjusted?: (scroller: HTMLElement) => void,
 ): () => void {
   const saved = useRef<SavedPlace | null>(null);
   const lastScroll = useRef<LastScroll | null>(null);
@@ -62,7 +63,18 @@ export function useKeepPlaceWhenEarlierLoads(
     saved.current = null;
     // A regrouped item, such as a fold of agent notes, is a new element; leave the scroll alone.
     if (!place || !place.item.isConnected) return;
+    const region = listRef.current;
+    // The reader may have moved back to the ticket details while the page was pending.
+    if (
+      place.scroller.scrollTop <= 0 ||
+      !region ||
+      region.getBoundingClientRect().top - place.scroller.getBoundingClientRect().top >=
+        place.scroller.clientHeight
+    )
+      return;
+    const previousTop = place.scroller.scrollTop;
     place.scroller.scrollTop += contentTop(place.item, place.scroller) - place.contentTop;
-  }, [oldestKey]);
+    if (place.scroller.scrollTop !== previousTop) onAdjusted?.(place.scroller);
+  }, [oldestKey, onAdjusted, regionRef, listRef]);
   return keepPlace;
 }

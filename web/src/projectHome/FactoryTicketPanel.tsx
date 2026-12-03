@@ -243,7 +243,12 @@ export function FactoryTicketPanel({
               </p>
             </div>
           )}
-          <TicketActivity projectId={projectId} ticketId={ticketId} canEdit={canEdit} />
+          <TicketActivity
+            projectId={projectId}
+            ticketId={ticketId}
+            lastPosition={ticket.last_position}
+            canEdit={canEdit}
+          />
         </>
       )}
     </FactoryTicketLayout>
@@ -385,10 +390,12 @@ function LinkedSessions({ projectId, ticketId }: { projectId: string; ticketId: 
 function TicketActivity({
   projectId,
   ticketId,
+  lastPosition,
   canEdit,
 }: {
   projectId: string;
   ticketId: string;
+  lastPosition: number;
   canEdit: boolean;
 }) {
   const [text, setText] = useState("");
@@ -404,7 +411,11 @@ function TicketActivity({
   }
   return (
     <section aria-label="Activity" className="flex flex-col gap-3">
-      <FactoryTicketActivity projectId={projectId} ticketId={ticketId} />
+      <FactoryTicketActivity
+        projectId={projectId}
+        ticketId={ticketId}
+        lastPosition={lastPosition}
+      />
       {canEdit && (
         <form onSubmit={post} className="flex flex-col gap-2">
           <Textarea

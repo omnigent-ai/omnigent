@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
 import { Button } from "@/components/ui/button";
@@ -18,6 +18,15 @@ const CHANGED_FIELDS: Record<string, string> = {
   related_ids: "related tickets",
   stage_id: "stage",
 };
+
+interface ProgrammaticScroll {
+  scroller: HTMLElement | Window;
+  top: number;
+}
+
+function scrollTop(scroller: HTMLElement | Window): number {
+  return scroller instanceof HTMLElement ? scroller.scrollTop : scroller.scrollY;
+}
 
 /** Event positions fit the store's signed 32-bit position column. */
 export function parseEventPosition(value: string | null): number | null {
@@ -59,9 +68,11 @@ export function eventSummary(event: TicketEvent): string {
 export function FactoryTicketActivity({
   projectId,
   ticketId,
+  lastPosition,
 }: {
   projectId: string;
   ticketId: string;
+  lastPosition?: number;
 }) {
   const query = useFactoryTicketActivity(projectId, ticketId);
   const [search] = useSearchParams();
@@ -70,8 +81,17 @@ export function FactoryTicketActivity({
   const listRef = useRef<HTMLOListElement | null>(null);
   const lastScrolled = useRef<number | null>(null);
   const entries = query.events;
+  const programmaticScroll = useRef<ProgrammaticScroll | null>(null);
+  const recordAdjustment = useCallback((scroller: HTMLElement) => {
+    programmaticScroll.current = { scroller, top: scroller.scrollTop };
+  }, []);
   useMarkSeen(projectId, ticketId, entries.at(-1)?.position);
-  const keepPlace = useKeepPlaceWhenEarlierLoads(listRef, entries[0]?.position, regionRef);
+  const keepPlace = useKeepPlaceWhenEarlierLoads(
+    listRef,
+    entries[0]?.position,
+    regionRef,
+    recordAdjustment,
+  );
   const { fetchNextPage } = query;
   const loadEarlier = useCallback(() => {
     keepPlace();
@@ -83,7 +103,11 @@ export function FactoryTicketActivity({
     (query.loadsOlder
       ? target >= entries[0].position
       : target <= entries[entries.length - 1].position);
-  const seeking = target !== null && !reached && query.hasNextPage;
+  const seeking =
+    target !== null &&
+    !reached &&
+    query.hasNextPage &&
+    (lastPosition === undefined || target <= lastPosition);
   useEffect(() => {
     if (seeking && !query.isFetching && !query.isError) void fetchNextPage();
   }, [seeking, query.isFetching, query.isError, fetchNextPage]);
@@ -96,7 +120,12 @@ export function FactoryTicketActivity({
     const item = listRef.current?.querySelector(`[data-ticket-event-position="${target}"]`);
     if (!item) return;
     lastScrolled.current = target;
+    const scroller = nearestScrollParent(item) ?? window;
+    const previousTop = scrollTop(scroller);
     item.scrollIntoView({ block: "center" });
+    if (scrollTop(scroller) !== previousTop) {
+      programmaticScroll.current = { scroller, top: scrollTop(scroller) };
+    }
   }, [target, entries]);
   return (
     <section ref={regionRef} aria-label="Ticket activity" className="flex flex-col gap-3">
@@ -110,7 +139,13 @@ export function FactoryTicketActivity({
           </Button>
         </p>
       )}
-      {query.loadsOlder && <ActivityPageLoader query={query} loadMore={loadEarlier} />}
+      {query.loadsOlder && (
+        <ActivityPageLoader
+          query={query}
+          loadMore={loadEarlier}
+          programmaticScroll={programmaticScroll}
+        />
+      )}
       {target !== null &&
         !seeking &&
         !query.isPending &&
@@ -142,7 +177,13 @@ export function FactoryTicketActivity({
           </li>
         ))}
       </ol>
-      {!query.loadsOlder && <ActivityPageLoader query={query} loadMore={query.fetchNextPage} />}
+      {!query.loadsOlder && (
+        <ActivityPageLoader
+          query={query}
+          loadMore={query.fetchNextPage}
+          programmaticScroll={programmaticScroll}
+        />
+      )}
     </section>
   );
 }
@@ -150,10 +191,12 @@ export function FactoryTicketActivity({
 function ActivityPageLoader({
   query,
   loadMore,
+  programmaticScroll,
 }: {
   query: ReturnType<typeof useFactoryTicketActivity>;
   /** Loads the next page; for earlier activity, keeping the reader's place. */
   loadMore: () => unknown;
+  programmaticScroll: RefObject<ProgrammaticScroll | null>;
 }) {
   const which = query.loadsOlder ? "earlier" : "more";
   // The panel's own scroll box clips this edge, so it is the observer's root; the margin then
@@ -172,7 +215,7 @@ function ActivityPageLoader({
     budget,
     limit: 1,
     scopeKey: String(scrolls),
-    paused: failed,
+    paused: query.isError,
     pauseAfterError: true,
   });
   const { hasNextPage } = query;
@@ -185,13 +228,16 @@ function ActivityPageLoader({
     if (!sentinelRef.current) return;
     const scroller: HTMLElement | Window = scrollBox.current ?? window;
     const allowAnother = () => {
+      const adjusted = programmaticScroll.current;
+      programmaticScroll.current = null;
+      if (adjusted?.scroller === scroller && adjusted.top === scrollTop(scroller)) return;
       if (budget.current.count === 0) return;
       budget.current.count = 0;
       setScrolls((value) => value + 1);
     };
     scroller.addEventListener("scroll", allowAnother, { passive: true });
     return () => scroller.removeEventListener("scroll", allowAnother);
-  }, [sentinelRef, hasNextPage, failed]);
+  }, [sentinelRef, hasNextPage, failed, programmaticScroll]);
   if (!query.hasNextPage) return null;
   if (failed)
     return (

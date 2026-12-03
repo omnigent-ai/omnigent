@@ -1,7 +1,7 @@
 import { createRef } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { InfiniteScrollSentinel } from "./InfiniteScrollSentinel";
+import { InfiniteScrollSentinel, useLoadMoreWhenVisible } from "./InfiniteScrollSentinel";
 
 afterEach(() => {
   cleanup();
@@ -70,4 +70,42 @@ it("requires a click when automatic loading is disabled", async () => {
   expect(fetchMore).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Load more" }));
   await waitFor(() => expect(fetchMore).toHaveBeenCalledTimes(1));
+});
+
+it("applies the hook limit without a supplied budget", async () => {
+  let intersect: () => void = () => {};
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      constructor(callback: IntersectionObserverCallback) {
+        intersect = () =>
+          callback(
+            [{ isIntersecting: true } as IntersectionObserverEntry],
+            this as unknown as IntersectionObserver,
+          );
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  const fetchMore = vi.fn().mockResolvedValue(undefined);
+  const root = createRef<HTMLElement>();
+  function Loader({ scope }: { scope: string }) {
+    const { sentinelRef } = useLoadMoreWhenVisible<HTMLDivElement>({
+      hasMore: true,
+      isFetching: false,
+      fetchMore,
+      scrollRoot: root,
+      limit: 1,
+      scopeKey: scope,
+    });
+    return <div ref={sentinelRef} />;
+  }
+  const view = render(<Loader scope="first" />);
+  await act(async () => intersect());
+  await act(async () => intersect());
+  expect(fetchMore).toHaveBeenCalledTimes(1);
+  view.rerender(<Loader scope="second" />);
+  await act(async () => intersect());
+  expect(fetchMore).toHaveBeenCalledTimes(2);
 });

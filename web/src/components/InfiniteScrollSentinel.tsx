@@ -24,7 +24,7 @@ export function useLoadMoreWhenVisible<Element extends HTMLElement>({
   isFetching,
   fetchMore,
   scrollRoot,
-  budget,
+  budget: suppliedBudget,
   limit = Number.POSITIVE_INFINITY,
   scopeKey,
   paused = false,
@@ -48,13 +48,21 @@ export function useLoadMoreWhenVisible<Element extends HTMLElement>({
   const inFlight = useRef(false);
   // Read from the fetch's own outcome, since the error can render after the next observer check.
   const lastLoadFailed = useRef(false);
-  const autoLoadsLeft = useCallback(() => !budget || budget.current.count < limit, [budget, limit]);
+  const localBudget = useRef<AutoLoadBudget>({ scope: scopeKey ?? "", count: 0 });
+  if (localBudget.current.scope !== (scopeKey ?? "")) {
+    localBudget.current = { scope: scopeKey ?? "", count: 0 };
+  }
+  const budget = suppliedBudget ?? localBudget;
+  useEffect(() => {
+    if (!paused) lastLoadFailed.current = false;
+  }, [paused]);
+  const autoLoadsLeft = useCallback(() => budget.current.count < limit, [budget, limit]);
   const load = useCallback(
     (automatic: boolean) => {
       if (!hasMore || isFetching || inFlight.current) return;
       if (automatic && (!autoLoadsLeft() || lastLoadFailed.current)) return;
       if (!automatic) lastLoadFailed.current = false;
-      if (automatic && budget) budget.current.count += 1;
+      if (automatic) budget.current.count += 1;
       inFlight.current = true;
       let pending: unknown;
       try {

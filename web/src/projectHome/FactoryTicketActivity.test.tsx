@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { Link, MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -35,7 +35,7 @@ function entry(position: number): TicketEvent {
   };
 }
 
-function open({ newest = true, search = "" } = {}) {
+function open({ newest = true, search = "", lastPosition = 10 } = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity } },
   });
@@ -48,8 +48,13 @@ function open({ newest = true, search = "" } = {}) {
           info={{ ...FALLBACK_SERVER_INFO, factory_ticket_events_newest_first: newest }}
         >
           <MemoryRouter initialEntries={[`/projects/Example?ticket=ticket${search}`]}>
+            <Link to="?ticket=ticket&event=2">Jump to event 2</Link>
             <div data-testid="activity-scroller" style={{ overflowY: "auto" }}>
-              <FactoryTicketActivity projectId="project" ticketId="ticket" />
+              <FactoryTicketActivity
+                projectId="project"
+                ticketId="ticket"
+                lastPosition={lastPosition}
+              />
             </div>
           </MemoryRouter>
         </CapabilitiesProvider>
@@ -186,6 +191,84 @@ describe("Factory activity paging", () => {
     expect(fetchEvents).toHaveBeenCalledTimes(3);
   });
 
+  it("resumes automatic paging after a failed page is recovered by refetch", async () => {
+    fetchEvents
+      .mockResolvedValueOnce({ data: [entry(3)], next_cursor: "3:cursor" })
+      .mockRejectedValueOnce(new Error("page unavailable"))
+      .mockResolvedValueOnce({ data: [entry(3)], next_cursor: "3:cursor" })
+      .mockResolvedValueOnce({ data: [entry(2)], next_cursor: null });
+    const { client } = open();
+    await screen.findByText("Comment 3");
+    intersect();
+    await screen.findByRole("alert");
+    await act(async () => {
+      await client.refetchQueries({
+        queryKey: [...factoryKeys.ticket("project", "ticket"), "events"],
+      });
+    });
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    fireEvent.scroll(screen.getByTestId("activity-scroller"));
+    await waitFor(() => expect(observers.some((item) => item.active)).toBe(true));
+    intersect();
+    await screen.findByText("Comment 2");
+    expect(fetchEvents).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not rearm automatic paging for the prepend's scroll adjustment", async () => {
+    fetchEvents
+      .mockResolvedValueOnce({ data: [entry(3)], next_cursor: "3:cursor" })
+      .mockResolvedValueOnce({ data: [entry(2)], next_cursor: "2:cursor" })
+      .mockResolvedValueOnce({ data: [entry(1)], next_cursor: null });
+    open();
+    await screen.findByText("Comment 3");
+    const scroller = screen.getByTestId("activity-scroller");
+    Object.defineProperty(scroller, "clientHeight", { value: 500 });
+    scroller.scrollTop = 40;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const index = this.tagName === "LI" ? [...this.parentElement!.children].indexOf(this) : 0;
+      const top = this === scroller ? 0 : index * 50 - scroller.scrollTop;
+      return { top, bottom: top + 50, height: 50 } as DOMRect;
+    });
+    intersect();
+    await screen.findByText("Comment 2");
+    expect(scroller.scrollTop).toBe(90);
+    fireEvent.scroll(scroller);
+    expect(observers.some((item) => item.active)).toBe(false);
+    expect(fetchEvents).toHaveBeenCalledTimes(2);
+    scroller.scrollTop = 80;
+    fireEvent.scroll(scroller);
+    await waitFor(() => expect(observers.some((item) => item.active)).toBe(true));
+    intersect();
+    await screen.findByText("Comment 1");
+  });
+
+  it("does not rearm a spent budget when a deep link scrolls an existing event into view", async () => {
+    fetchEvents
+      .mockResolvedValueOnce({ data: [entry(3)], next_cursor: "3:cursor" })
+      .mockResolvedValueOnce({ data: [entry(2)], next_cursor: "2:cursor" })
+      .mockResolvedValueOnce({ data: [entry(1)], next_cursor: null });
+    open();
+    await screen.findByText("Comment 3");
+    intersect();
+    await screen.findByText("Comment 2");
+    const scroller = screen.getByTestId("activity-scroller");
+    vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {
+      scroller.scrollTop = 80;
+    });
+    fireEvent.click(screen.getByRole("link", { name: "Jump to event 2" }));
+    await waitFor(() => expect(scroller.scrollTop).toBe(80));
+    fireEvent.scroll(scroller);
+    expect(observers.some((item) => item.active)).toBe(false);
+    expect(fetchEvents).toHaveBeenCalledTimes(2);
+    scroller.scrollTop = 40;
+    fireEvent.scroll(scroller);
+    await waitFor(() => expect(observers.some((item) => item.active)).toBe(true));
+    intersect();
+    await screen.findByText("Comment 1");
+  });
+
   it("loads a page when the accessible paging control receives focus", async () => {
     fetchEvents
       .mockResolvedValueOnce({ data: [entry(2)], next_cursor: "2:cursor" })
@@ -222,12 +305,15 @@ describe("Factory activity paging", () => {
     expect(screen.getByText("Comment 2").closest("li")).toHaveAttribute("aria-current", "true");
   });
 
-  it("does not fetch older pages for an event beyond the newest item", async () => {
-    fetchEvents.mockResolvedValueOnce({ data: [entry(4)], next_cursor: "4:cursor" });
-    open({ search: "&event=99" });
-    await screen.findByText("This activity item is unavailable.");
-    expect(fetchEvents).toHaveBeenCalledTimes(1);
-  });
+  it.each([true, false])(
+    "does not seek beyond the ticket boundary (reverse=%s)",
+    async (newest) => {
+      fetchEvents.mockResolvedValueOnce({ data: [entry(4)], next_cursor: "4:cursor" });
+      open({ newest, search: "&event=2147483647", lastPosition: 4 });
+      await screen.findByText("This activity item is unavailable.");
+      expect(fetchEvents).toHaveBeenCalledTimes(1);
+    },
+  );
 });
 
 it.each(["", "-1", "1.2", "Infinity", "2147483648", "9007199254740992", null])(

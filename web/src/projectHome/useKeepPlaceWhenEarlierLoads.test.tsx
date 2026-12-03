@@ -9,16 +9,20 @@ const ITEM_HEIGHT = 50;
 let listTop = 200;
 let keepPlace: () => void = () => {};
 
-function List({ items }: { items: string[] }) {
+function List({ items, heading = false }: { items: string[]; heading?: boolean }) {
   const listRef = useRef<HTMLOListElement>(null);
-  keepPlace = useKeepPlaceWhenEarlierLoads(listRef, items[0]);
+  const regionRef = useRef<HTMLElement>(null);
+  keepPlace = useKeepPlaceWhenEarlierLoads(listRef, items[0], heading ? regionRef : listRef);
   return (
     <div data-testid="scroller" style={{ overflowY: "auto" }}>
-      <ol ref={listRef}>
-        {items.map((item) => (
-          <li key={item}>{item}</li>
-        ))}
-      </ol>
+      <section ref={regionRef}>
+        {heading && <h3>Activity</h3>}
+        <ol ref={listRef}>
+          {items.map((item) => (
+            <li key={item}>{item}</li>
+          ))}
+        </ol>
+      </section>
     </div>
   );
 }
@@ -38,6 +42,7 @@ beforeEach(() => {
   ) {
     const scrolled = scroller().scrollTop;
     if (this.dataset.testid === "scroller") return rect(0, 500);
+    if (this.tagName === "SECTION") return rect(listTop - 100 - scrolled, 500);
     if (this.tagName === "OL") return rect(listTop - scrolled, ITEM_HEIGHT * this.children.length);
     const index = [...(this.parentElement?.children ?? [])].indexOf(this);
     return rect(listTop + index * ITEM_HEIGHT - scrolled, ITEM_HEIGHT);
@@ -65,6 +70,19 @@ function readerScrollsTo(top: number) {
 }
 
 describe("useKeepPlaceWhenEarlierLoads", () => {
+  it.each([0, 100, 150])(
+    "leaves readers above activity alone when a pending prepend arrives at scroll %s",
+    (top) => {
+      listTop = 700;
+      const view = render(<List heading items={["d", "e", "f", "g", "h", "i", "j"]} />);
+      readerScrollsTo(900);
+      keepPlace();
+      readerScrollsTo(top);
+      view.rerender(<List heading items={["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]} />);
+      expect(scroller().scrollTop).toBe(top);
+    },
+  );
+
   it("keeps the first visible item in place when earlier items are added above it", () => {
     const view = render(<List items={["d", "e", "f", "g", "h", "i", "j"]} />);
     // Scrolled into the list: "h" (index 4) is the first item fully in view.
