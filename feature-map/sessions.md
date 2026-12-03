@@ -508,7 +508,9 @@ the header menu), and each place is a separate entry point.
   still for a moment; answering there updates the session and the Inbox at once, and the
   popover closes once the server records it, or when it's answered in the session or Inbox.
   Its **Close** button, Escape, a click outside it, or going back into the space also close it,
-  leaving the prompt waiting.
+  leaving the prompt waiting. Browser coverage:
+  `tests/e2e_ui/spaces/test_space_pending_input.py` answers a question and an approval from
+  the space and checks the Inbox and the waiting hook, then the reverse from the Inbox.
 - For ⌘K session actions, open a session you own and press Cmd/Ctrl+K, then
   type an action such as "rename session" and press Enter. With
   `quick_pick_palette` on, type "go to session" and press Enter to switch
