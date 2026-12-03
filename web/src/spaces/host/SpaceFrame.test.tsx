@@ -820,6 +820,7 @@ describe("SpaceFrame", () => {
         eventsOf,
         allow,
         show,
+        queryClient,
         setCounts: (counts: Counts) => view.rerender(<Tree sidebar={sidebarFor(counts)} />),
       };
     }
@@ -993,7 +994,10 @@ describe("SpaceFrame", () => {
       await act(async () => {
         await Promise.resolve();
       });
-      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
+      // The card stays on screen, showing the prompt rather than Loading.
+      const inFlightPopover = screen.getByTestId("space-pending-input-popover");
+      expect(inFlightPopover).toHaveTextContent("Deploy to staging?");
+      expect(inFlightPopover).not.toHaveTextContent("Loading…");
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
 
       await act(async () => {
@@ -1016,10 +1020,11 @@ describe("SpaceFrame", () => {
       vi.mocked(sessionsApi.getSession).mockResolvedValue({
         pendingElicitations: [mirrored],
       } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
-      const { allow, show, eventsOf, responseFor, setCounts } = connectWithPendingInput({
-        local: { parent: 1 },
-        server: { parent: 1 },
-      });
+      const { allow, show, eventsOf, responseFor, setCounts, queryClient } =
+        connectWithPendingInput({
+          local: { parent: 1 },
+          server: { parent: 1 },
+        });
       await allow("p1");
       await waitFor(() =>
         expect(responseFor("p1")).toMatchObject({
@@ -1030,31 +1035,53 @@ describe("SpaceFrame", () => {
       );
       await show("s1", "child");
       await screen.findByTestId("space-pending-input-popover");
-      const settle = () =>
-        act(async () => {
-          await new Promise((resolve) => {
-            setTimeout(resolve, 50);
-          });
+      // The parent's replacement snapshot is held until the test settles it.
+      const holdNextSnapshot = () => {
+        let hold!: { resolve: (snapshot: unknown) => void; reject: (error: Error) => void };
+        const pending = new Promise((resolve, reject) => {
+          hold = { resolve, reject };
         });
-
-      // The parent changed while it still waits: its snapshot reloads, and hasn't answered yet.
-      vi.mocked(sessionsApi.getSession).mockReturnValue(new Promise(() => {}));
-      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_500 });
-      await settle();
-      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
-      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+        vi.mocked(sessionsApi.getSession).mockReturnValueOnce(
+          pending as unknown as ReturnType<typeof sessionsApi.getSession>,
+        );
+        return hold;
+      };
+      const snapshotCalls = () => vi.mocked(sessionsApi.getSession).mock.calls.length;
       // No report to the frame has dropped the child.
       const reports = () =>
         (eventsOf("sessions.pendingInput") as unknown as { items: { sessionId: string }[] }[]).map(
           (event) => event.items.map((item) => item.sessionId),
         );
-      expect(reports().every((ids) => ids.includes("child"))).toBe(true);
 
-      // Nor does a reload that fails.
+      // The parent changed while it still waits: its snapshot reloads, and hasn't answered yet.
+      const reloading = holdNextSnapshot();
+      const callsBeforeReload = snapshotCalls();
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_500 });
+      await waitFor(() => expect(snapshotCalls()).toBe(callsBeforeReload + 1));
+      expect(screen.getByTestId("space-pending-input-popover")).toHaveTextContent(
+        "Deploy to staging?",
+      );
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(reports().every((ids) => ids.includes("child"))).toBe(true);
+      reloading.resolve({ pendingElicitations: [mirrored] });
+
+      // Nor does a reload that fails. The query retries once, so the retry fails too.
+      const failing = holdNextSnapshot();
       vi.mocked(sessionsApi.getSession).mockRejectedValue(new Error("offline"));
+      const callsBeforeFailure = snapshotCalls();
       setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_900 });
-      await settle();
-      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
+      await waitFor(() => expect(snapshotCalls()).toBe(callsBeforeFailure + 1));
+      failing.reject(new Error("offline"));
+      await waitFor(
+        () =>
+          expect(
+            queryClient.getQueryState(["inbox-elicitations", "parent", 1, 1_700_000_900])?.status,
+          ).toBe("error"),
+        { timeout: 3_000 },
+      );
+      expect(screen.getByTestId("space-pending-input-popover")).toHaveTextContent(
+        "Deploy to staging?",
+      );
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
       expect(reports().every((ids) => ids.includes("child"))).toBe(true);
 
@@ -1101,7 +1128,10 @@ describe("SpaceFrame", () => {
       await act(async () => {
         await Promise.resolve();
       });
-      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
+      // The card stays on screen, showing the prompt rather than Loading.
+      const inFlightPopover = screen.getByTestId("space-pending-input-popover");
+      expect(inFlightPopover).toHaveTextContent("Deploy to staging?");
+      expect(inFlightPopover).not.toHaveTextContent("Loading…");
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
 
       await act(async () => {

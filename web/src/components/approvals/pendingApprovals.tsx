@@ -39,6 +39,9 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
       queryKey: ["inbox-elicitations", row.id, row.pending_elicitations_count, row.updated_at],
       queryFn: () => getSession(row.id),
       retry: 1,
+      // A row that leaves the waiting set drops its snapshot at once: its next prompt can repeat
+      // this key, and a cached snapshot would show the answered prompt again.
+      gcTime: 0,
       // The count and snapshot can disagree briefly while a native request re-parks.
       refetchInterval: (query: Query<Session>) =>
         query.state.data?.pendingElicitations?.length === 0 ||

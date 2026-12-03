@@ -2208,6 +2208,12 @@ describe("hill climber revision", () => {
     });
     expect(actionText("control_climb")).toMatch(/Pause and stop cancel the stall check's timer/);
     expect(actionText("control_climb")).toMatch(/resume sets it again/);
+    // A session that doesn't own the climb starts no loop and changes no state or timer.
+    expect(actionText("control_climb")).toMatch(/owner_session_id/);
+    expect(actionText("control_climb")).toMatch(/must not start[^.]*loop/i);
+    expect(actionText("control_climb")).toMatch(
+      /not this session's child[^.]*do not change state or cancel timers/,
+    );
   });
 
   it("has the loop ship each kept change through review and rollout and measure it before calling it done", () => {
