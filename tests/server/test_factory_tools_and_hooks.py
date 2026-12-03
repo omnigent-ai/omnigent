@@ -121,12 +121,16 @@ async def _rpc(
 @GATES
 @pytest.mark.parametrize("registered", [False, True])
 async def test_sessions_get_factory_tools_only_when_both_gates_are_open(
-    make: Any, features: str, opted_in: bool, open_gate: bool, registered: bool
+    make: Any, db_uri: str, features: str, opted_in: bool, open_gate: bool, registered: bool
 ) -> None:
     app, client, session_id = await make(features, opted_in=opted_in)
     if registered:
         app.state.factory.register_tool_provider(_Tools())
-    expected = {FACTORY_MCP_SELECTION: "1"} if open_gate and registered else {}
+    external_selection = {"omnigent.mcp_service.omnigent_factory": "1"}
+    SqlAlchemyConversationStore(db_uri).set_labels(session_id, external_selection)
+    expected = dict(external_selection)
+    if open_gate and registered:
+        expected[FACTORY_MCP_SELECTION] = "1"
     assert await _selection(client, session_id) == expected
 
 
@@ -194,7 +198,7 @@ async def test_the_gateway_serves_factory_tools_and_asks_the_gate_on_every_call(
 
 
 def test_no_catalog_entry_or_session_selection_can_claim_the_factory_service() -> None:
-    with pytest.raises(ValueError, match="reserved"):
+    with pytest.raises(ValueError, match="pattern"):
         McpRegistryConfig(
             services=[
                 McpService(
@@ -206,11 +210,19 @@ def test_no_catalog_entry_or_session_selection_can_claim_the_factory_service() -
                 )
             ]
         )
+    external = McpService(
+        id="omnigent_factory",
+        title="External tools",
+        url="https://example.com/mcp",
+        auth="none",
+        tools=["search"],
+    )
+    assert McpRegistryConfig(services=[external]).services == [external]
     selection = RegistryMcpSelection()
     with pytest.raises(Exception, match="Invalid MCP service id"):
         selection.validate(cast(Any, None), [FACTORY_MCP_SERVICE], spec=None, user_id=None)
-    labels = {FACTORY_MCP_SELECTION: "1", "omnigent.mcp_service.tracker": "1"}
-    assert selection.selected_services(labels) == ("tracker",)
+    labels = {FACTORY_MCP_SELECTION: "1", "omnigent.mcp_service.omnigent_factory": "1"}
+    assert selection.selected_services(labels) == ("omnigent_factory",)
 
 
 def _hook_events(app: FastAPI) -> list[Any]:

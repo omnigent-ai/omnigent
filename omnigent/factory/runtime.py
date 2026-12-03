@@ -135,7 +135,7 @@ class SessionTurnEnd:
 
 
 class FactoryToolProvider(Protocol):
-    """Factory tools, served to Factory sessions as the ``omnigent_factory`` MCP service."""
+    """Factory tools, served to Factory sessions as the ``_omnigent_factory`` MCP service."""
 
     def tools(self) -> list[dict[str, Any]]:
         """Its tools in MCP ``tools/list`` shape (``name``, ``description``, ``inputSchema``)."""

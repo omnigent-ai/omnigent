@@ -4517,6 +4517,7 @@ async def test_runner_selection_changes_without_rewriting_cached_bundle(tmp_path
 
     from omnigent.mcp_selection import (
         FACTORY_MCP_SELECTION,
+        FACTORY_MCP_SERVICE,
         MCP_SELECTION_HEADER,
         MCP_SELECTION_PREFIX,
     )
@@ -4556,7 +4557,7 @@ async def test_runner_selection_changes_without_rewriting_cached_bundle(tmp_path
         ["tracker"],
         [],
         [],
-        ["omnigent_factory"],
+        [FACTORY_MCP_SERVICE],
     ]
     assert len({result.workdir for result in results}) == 4
     assert "registry" not in (results[0].workdir / "config.yaml").read_text()
