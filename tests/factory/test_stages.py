@@ -327,18 +327,19 @@ DONE = {"id": "done", "name": "Done"}
             _edit(OPEN, DONE, {**QA, "is_complete": True, "outcome": "cancelled"}),
             [("done", "done"), ("qa", "cancelled")],
         ),
-        # A new end stage needs no outcome of its own once the edit sends one; it's done.
+        # A stage's is_complete applies with its own outcome; a null one makes it done.
         (
             ONE_END,
-            _edit(OPEN, {**REVIEW, "is_complete": True}, {**DONE, "outcome": "done"}),
+            _edit(
+                OPEN, {**REVIEW, "is_complete": True, "outcome": None}, {**DONE, "outcome": None}
+            ),
             [("review", "done"), ("done", "done")],
         ),
+        # Without its outcome, a stage's unchanged is_complete is harmless.
         (
             END_STAGES,
-            _edit(
-                OPEN, REVIEW, {**QA, "is_complete": True}, MERGED, {**CANCELLED, "outcome": None}
-            ),
-            [("qa", "done"), ("merged", "done"), ("cancelled", "cancelled")],
+            _edit(OPEN, REVIEW, {**MERGED, "is_complete": True}, {**CANCELLED, "outcome": "done"}),
+            [("merged", "done"), ("cancelled", "done")],
         ),
         # With every end stage removed, the last stage is the end stage.
         (END_STAGES, _edit(OPEN, REVIEW, QA), [("qa", "done")]),
@@ -395,11 +396,24 @@ def test_an_edit_keeps_the_end_stages_and_outcomes_it_leaves_out(
             ),
             "keep at least one end stage",
         ),
-        # Turning an end stage active takes its null outcome, which a positional guess lacks.
+        # Changing whether a stage ends tickets takes its outcome, which a positional guess
+        # lacks, whichever way it changes.
         (
             END_STAGES,
             _edit(OPEN, REVIEW, {**MERGED, "is_complete": False}, {**CANCELLED, "outcome": None}),
             "to make Merged an active stage, send its outcome as null too",
+        ),
+        (
+            ONE_END,
+            _edit(OPEN, {**REVIEW, "is_complete": True}, {**DONE, "outcome": None}),
+            "to make Review an end stage, send its outcome too",
+        ),
+        (
+            END_STAGES,
+            _edit(
+                OPEN, REVIEW, {**QA, "is_complete": True}, MERGED, {**CANCELLED, "outcome": None}
+            ),
+            "to make QA an end stage, send its outcome too",
         ),
         (
             END_STAGES,

@@ -91,11 +91,11 @@ class Stage(BaseModel):
         default=False,
         description=(
             "Whether this is an end stage, which finishes a ticket. End stages come after "
-            "every active stage; when no stage is one, the last stage is. An edit that sends "
-            "no outcome, as from a client that predates end stages, can't change it: each "
-            "stage keeps its current value and a new stage is active, and with one end "
-            "stage the last stage then ends tickets. In an edit that sends outcomes, making "
-            "an end stage active needs its outcome sent as null too."
+            "every active stage; when no stage is one, the last stage is. An edit changes "
+            "it only on a stage that sends outcome too, and refuses a change without one. "
+            "An edit that sends no outcome at all, as from a client that predates end "
+            "stages, keeps each stage's current value, and a new stage is active; with one "
+            "end stage, the last stage then ends tickets."
         ),
     )
     outcome: StageOutcome | None = Field(
@@ -320,12 +320,12 @@ def _sets_end_stages(document: object) -> bool:
 
 
 def _with_current_ends(before: Stages, document: object) -> object:
-    """*document* with each stage's current ``is_complete`` and ``outcome`` where it leaves
-    them out or sends a null outcome; a new stage is active. An edit that doesn't set end
-    stages keeps them all.
+    """*document* with each stage's current ``is_complete`` and ``outcome``, except that a
+    stage sending ``outcome`` sets its ``is_complete`` and a non-null outcome; a new stage
+    is active.
 
-    :raises OmnigentError: ``INVALID_INPUT`` for an edit that sets end stages and turns
-        one active without its null outcome, which a positional guess wouldn't send.
+    :raises OmnigentError: ``INVALID_INPUT`` for an edit that sets end stages and changes
+        a stage's ``is_complete`` without its outcome, as a positional guess would.
     """
     entries = _stage_entries(document)
     if entries is None or not isinstance(document, Mapping):
@@ -335,11 +335,15 @@ def _with_current_ends(before: Stages, document: object) -> object:
     filled: list[Mapping[str, Any]] = []
     for entry in entries:
         current = ends.get(_entry_id(entry))
-        demotes = entry.get("is_complete") is False and current is not None
-        if sets_ends and demotes and "outcome" not in entry:
-            name = str(entry.get("name") or current.name).strip()
+        flag = entry.get("is_complete")
+        changes = "is_complete" in entry and bool(flag) != (current is not None)
+        if sets_ends and changes and "outcome" not in entry:
+            name = str(entry.get("name") or _entry_id(entry)).strip()
             raise _invalid(
-                f"Invalid stages: to make {name} an active stage, send its outcome as null too"
+                f"Invalid stages: to make {name} an end stage, send its outcome too"
+                if flag
+                else f"Invalid stages: to make {name} an active stage, send its outcome as "
+                "null too"
             )
         inherited: dict[str, Any] = {"is_complete": current is not None}
         if current is not None:
@@ -347,7 +351,7 @@ def _with_current_ends(before: Stages, document: object) -> object:
         given = {
             key: value
             for key, value in entry.items()
-            if not (key == "is_complete" and not sets_ends)
+            if not (key == "is_complete" and "outcome" not in entry)
             and not (key == "outcome" and value is None)
         }
         filled.append({**inherited, **given})
@@ -367,17 +371,17 @@ def _require_outcomes_on_end_stages(document: object, after: Stages) -> None:
 def stage_change(before: Stages, document: object, moves: Mapping[str, str]) -> StageChange:
     """Check an edit from *before* to *document*, moving removed stages' tickets by *moves*.
 
-    An edit that sends ``outcome`` on some stage sets the end stages: each ``is_complete``
-    it sends counts, while a left-out ``is_complete``, a left-out outcome or a null one
-    keeps the stage's current value; a new end stage is done, and turning an end stage
-    active needs its null outcome too.
-    Misplaced end stages, or none, are refused. An edit without any outcome, as from a
-    client that predates end stages, which can't send one, ignores its ``is_complete``
-    flags and keeps every stage's current values; a new stage is active. If that puts a
-    project's one end stage before an active stage, the last stage becomes the end
-    stage, as before end stages existed; a project with several refuses the edit rather
-    than quietly turning some into active stages. An outcome sent for a stage that ends
-    up active is refused.
+    A stage's ``is_complete`` applies only when the stage sends ``outcome`` too. A null
+    outcome keeps an end stage's own, and a new end stage with one is done; otherwise the
+    stage keeps its current values, and a new stage is active. An edit that sends an
+    outcome sets the end stages exactly:
+    it's refused when a stage changes ``is_complete`` without its outcome, or when end
+    stages are misplaced or missing. An edit without any outcome, as from a client that
+    predates end stages, which can't send one, keeps every stage's end stage status. If
+    that puts a project's one end stage before an active stage, the last stage becomes
+    the end stage, as before end stages existed; a project with several refuses the edit
+    rather than quietly turning some into active stages. An outcome sent for a stage
+    that ends up active is refused.
 
     Every key of *moves* must be a removed stage, and every value a stage that
     survives. A removed stage left out of *moves* must turn out to be empty, which
