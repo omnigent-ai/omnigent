@@ -8,14 +8,18 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 
+from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import workspace_scope
+from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.factory import tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.beta import kinds, pr_metrics
 from omnigent.factory.beta.pr_metrics import canonical_pr_url, derive, pr_key, record, refresh
 from omnigent.factory.beta.store import (
+    WORKER_LEASE_RETENTION_SECONDS,
     BetaCapError,
     BetaRateLimitError,
     BetaStoreError,
@@ -167,7 +171,7 @@ def test_only_a_done_ticket_with_a_recorded_move_and_pr_output_counts(
 
 
 def test_refresh_replaces_stale_rows_and_keeps_a_marker(
-    runtime: FactoryRuntime, project: str
+    runtime: FactoryRuntime, project: str, db_uri: str
 ) -> None:
     entity = _project(runtime, project)
     ticket = _ticket(runtime, project)
@@ -175,6 +179,22 @@ def test_refresh_replaces_stale_rows_and_keeps_a_marker(
     assert refresh(runtime, entity)["count"] == 1
     marker = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh")
     assert marker is not None and marker.payload["complete"] is True
+    expected = runtime.beta.get_doc(project, "merged_prs", pr_key(URL))
+    assert expected is not None
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(
+                SqlBetaFactoryDoc.workspace_id == 0,
+                SqlBetaFactoryDoc.project_id == project,
+                SqlBetaFactoryDoc.kind == kinds.DOC_KINDS["merged_prs"].code,
+                SqlBetaFactoryDoc.doc_key == pr_key(URL).encode(),
+            )
+            .values(payload={"url": URL})
+        )
+    assert runtime.beta.list_docs(project, "merged_prs").unreadable == 1
+    assert refresh(runtime, entity)["complete"] is True
+    assert runtime.beta.get_doc(project, "merged_prs", pr_key(URL)).payload == expected.payload
     tickets.update_ticket(
         runtime, FactoryCaller(None, entity, LEVEL_MANAGE), ticket, stage_id="open"
     )
@@ -217,10 +237,14 @@ def test_event_budget_refuses_before_mutating_derived_rows(
     runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _ticket(runtime, project)
+    entity = _project(runtime, project)
+    assert refresh(runtime, entity)["complete"] is True
+    existing = runtime.beta.list_docs(project, "merged_prs").items
+    _ticket(runtime, project, URL + "8")
     monkeypatch.setattr(pr_metrics, "EVENT_MAX", 1)
     with pytest.raises(BetaCapError, match="events"):
         refresh(runtime, _project(runtime, project))
-    assert runtime.beta.list_docs(project, "merged_prs").items == []
+    assert runtime.beta.list_docs(project, "merged_prs").items == existing
 
 
 def test_record_keeps_existing_counts_and_validates_the_whole_batch(
@@ -279,7 +303,7 @@ def test_the_five_thousand_cap_is_enforced_by_the_store(
 
 
 def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
-    runtime: FactoryRuntime, project: str
+    runtime: FactoryRuntime, project: str, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     name = f"pr-metrics:{project}"
     assert runtime.beta.acquire_lease(name, "other-server", 300) == {}
@@ -291,6 +315,21 @@ def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
     assert refresh(runtime, _project(runtime, project))["complete"]
     assert runtime.beta.acquire_lease(name, "next-server", 300) == {}
     runtime.beta.release_lease(name, "next-server", completed=True)
+
+    with workspace_scope(7):
+        with pr_metrics._writer(runtime, project):
+            pass
+    assert runtime.beta.acquire_lease(name, "after-workspace-write", 300) == {}
+    runtime.beta.release_lease(name, "after-workspace-write", completed=True)
+
+    # Simulate a writer that dies before releasing its lease in another workspace.
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.beta, "release_lease", lambda *args, **kwargs: None)
+        with workspace_scope(7), pr_metrics._writer(runtime, project):
+            pass
+    clock.now += 300 + WORKER_LEASE_RETENTION_SECONDS + 1
+    assert runtime.beta.purge_steps()[-1]() == 1
+    assert runtime.beta.purge_steps()[-1]() == 0
 
 
 def test_a_refresh_reads_all_event_pages_and_excludes_cancelled_tickets(
@@ -317,11 +356,19 @@ def test_a_refresh_reads_all_event_pages_and_excludes_cancelled_tickets(
     )
     entity = _project(runtime, project)
     caller = FactoryCaller(None, entity, LEVEL_MANAGE)
-    ticket = _ticket(runtime, project)
+    ticket = _ticket(runtime, project, None, done=False)
     for number in range(101):
         runtime.tickets.append_event(
             project, ticket, kind="comment", actor=EventActor(), payload={"text": str(number)}
         )
+    runtime.tickets.append_event(
+        project,
+        ticket,
+        kind="output",
+        actor=EventActor(),
+        payload={"type": "pull_request", "url": URL},
+    )
+    tickets.update_ticket(runtime, caller, ticket, stage_id="done")
     cancelled = _ticket(runtime, project, URL + "8")
     tickets.update_ticket(runtime, caller, cancelled, stage_id="cancelled")
     assert set(derive(runtime, entity)) == {pr_key(URL)}

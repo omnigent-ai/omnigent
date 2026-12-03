@@ -25,7 +25,12 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy import select
 
-from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+from omnigent.db.db_models import (
+    DEFAULT_WORKSPACE_ID,
+    SqlConversationMetadata,
+    current_workspace_id,
+    workspace_scope,
+)
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
@@ -189,8 +194,6 @@ def _stored(runtime: "FactoryRuntime", project_id: str) -> dict[str, Doc]:
     cursor = None
     for _ in range(DOC_KINDS["merged_prs"].cap // PAGE_MAX + 1):
         page = runtime.beta.list_docs(project_id, "merged_prs", after=cursor, limit=PAGE_MAX)
-        if page.unreadable:
-            raise BetaStoreError("Stored merged PRs cannot be read")
         docs.update((doc.key, doc) for doc in page.items)
         cursor = page.next_cursor
         if cursor is None:
@@ -203,8 +206,11 @@ def _writer(runtime: "FactoryRuntime", project_id: str) -> Iterator[Callable[[],
     """Serialize reports and rebuilds across servers, with time left before lease expiry."""
     name, holder = f"pr-metrics:{project_id}", uuid.uuid4().hex
     store = runtime.beta
-    if store.acquire_lease(name, holder, 300) is None:
-        raise BetaRateLimitError("A PR metrics write is already running", retry_after_seconds=5)
+    with workspace_scope(DEFAULT_WORKSPACE_ID):
+        if store.acquire_lease(name, holder, 300) is None:
+            raise BetaRateLimitError(
+                "A PR metrics write is already running", retry_after_seconds=5
+            )
     deadline = time.monotonic() + 60
 
     def check() -> None:
@@ -214,7 +220,8 @@ def _writer(runtime: "FactoryRuntime", project_id: str) -> Iterator[Callable[[],
     try:
         yield check
     finally:
-        store.release_lease(name, holder, completed=True)
+        with workspace_scope(DEFAULT_WORKSPACE_ID):
+            store.release_lease(name, holder, completed=True)
 
 
 def refresh(runtime: "FactoryRuntime", project: "Project") -> dict[str, Any]:
