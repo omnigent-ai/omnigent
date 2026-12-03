@@ -475,7 +475,9 @@ describe("ProjectHomeTitle", () => {
       if (!owned) {
         expect(screen.getByRole("heading", { name: "Payments" })).toBeInTheDocument();
         expect(screen.queryByRole("button", { name: "Payments" })).toBeNull();
-        expect(screen.getByRole("button", { name: "Change project icon" })).toBeDisabled();
+        for (const button of screen.getAllByRole("button", { name: "Change project icon" })) {
+          expect(button).toBeDisabled();
+        }
         expect(state.writes).toEqual([]);
         return;
       }
@@ -1538,11 +1540,15 @@ describe("ProjectHomeTitle", () => {
     fireEvent.click(screen.getByRole("heading", { name: "Payments" }));
     fireEvent.keyDown(screen.getByRole("heading", { name: "Payments" }), { key: "Enter" });
     expect(screen.queryByRole("textbox", { name: "Project name" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Change project icon" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Remove project icon" })).toBeDisabled();
+    for (const button of screen.getAllByRole("button", { name: "Change project icon" })) {
+      expect(button).toBeDisabled();
+    }
+    // The tile is the picker's own "Change project icon" button, and there is no Remove control.
+    expect(screen.queryByRole("button", { name: "Remove project icon" })).toBeNull();
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Project icon" }));
-      fireEvent.click(screen.getByRole("button", { name: "Remove project icon" }));
+      for (const button of screen.getAllByRole("button", { name: "Change project icon" })) {
+        fireEvent.click(button);
+      }
     });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(state.writes).toEqual([]);
@@ -1565,7 +1571,9 @@ describe("ProjectHomeTitle", () => {
     renderTitle();
     expect(screen.queryByRole("button", { name: "Project settings" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Project actions for Payments" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Change project icon" })).toBeDisabled();
+    for (const button of screen.getAllByRole("button", { name: "Change project icon" })) {
+      expect(button).toBeDisabled();
+    }
     if (state === "pending") {
       expect(screen.getByRole("status", { name: "Checking project access" })).toBeInTheDocument();
     } else {
@@ -1587,7 +1595,9 @@ describe("ProjectHomeTitle", () => {
       ).toBeInTheDocument();
       expect(screen.queryByRole("status", { name: "Checking project access" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Retry project access" })).toBeNull();
-      expect(screen.getByRole("button", { name: "Change project icon" })).toBeEnabled();
+      for (const button of screen.getAllByRole("button", { name: "Change project icon" })) {
+        expect(button).toBeEnabled();
+      }
     },
   );
 
@@ -1599,7 +1609,9 @@ describe("ProjectHomeTitle", () => {
     mocks.actions.mute = { muted: false, disabled: false, toggle };
     renderTitle({ factoryAvailable: true });
     expect(screen.getByRole("button", { name: "Project settings" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Change project icon" })).toBeEnabled();
+    for (const button of screen.getAllByRole("button", { name: "Change project icon" })) {
+      expect(button).toBeEnabled();
+    }
     fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
       button: 0,
     });
@@ -1615,7 +1627,9 @@ describe("ProjectHomeTitle", () => {
   it("keeps the icon read-only until server capabilities settle", () => {
     mocks.owner = false;
     renderTitle({ loading: true });
-    expect(screen.getByRole("button", { name: "Change project icon" })).toBeDisabled();
+    for (const button of screen.getAllByRole("button", { name: "Change project icon" })) {
+      expect(button).toBeDisabled();
+    }
     expect(screen.queryByRole("button", { name: "Project settings" })).toBeNull();
   });
 
