@@ -1,7 +1,6 @@
 // A pull request's state changes through the session's host go one at a time: while a merge is
 // being sent, a close of the same PR is refused as busy and sends nothing, until the merge settles.
-// A close GitHub may have made holds a merge until Check Again's fresh read says where it stands.
-// The page's own read of the PR settles a lost merge's hold the same way.
+// A change whose answer was lost holds the next until a fresh read, Check Again's or the page's.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";

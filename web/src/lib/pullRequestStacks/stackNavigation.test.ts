@@ -436,7 +436,7 @@ describe("foldStackRows", () => {
   });
 
   it("shows a lone folded row instead of a gap for it", () => {
-    // The context starts one row below the first, and ends one row above the last.
+    // The context leaves one row between it and the first row, then between it and the last.
     expect(shape(foldStackRows(rows(40), 5, keyOf, STACK_FOLDED))).toEqual([
       1,
       2,

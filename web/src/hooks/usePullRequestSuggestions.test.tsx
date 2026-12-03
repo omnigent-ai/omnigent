@@ -67,8 +67,23 @@ describe("usePullRequestSuggestions", () => {
     });
   });
 
-  it("says why when the host's account can't read suggestions", async () => {
-    installShell(["account_status", "pull_request_suggestions"]);
+  it.each([
+    ["the account check", ["account_status"]],
+    ["the suggestions read", ["account_status", "pull_request_suggestions"]],
+  ])("says why when %s fails for the host's account", async (_label, asked) => {
+    const { githubQuery } = installShell(["account_status", "pull_request_suggestions"]);
+    // Only the last operation asked fails; the account check passes before a suggestions read.
+    githubQuery.mockImplementation(async (operation: string) =>
+      operation === asked.at(-1)
+        ? {
+            ok: false,
+            error: {
+              code: "signed_out",
+              message: "The host's account isn't signed in on this Mac.",
+            },
+          }
+        : { ok: true, data: { login: "host-user" } },
+    );
     const { result } = renderHook(
       () => usePullRequestSuggestions({ host: "github.com", login: "host-user" }, null, true),
       { wrapper },
@@ -79,6 +94,7 @@ describe("usePullRequestSuggestions", () => {
         message: "The host's account isn't signed in on this Mac.",
       }),
     );
+    expect(githubQuery.mock.calls.map(([operation]) => operation)).toEqual(asked);
   });
 
   it("keeps paste-only linking where the shell can't suggest", async () => {
