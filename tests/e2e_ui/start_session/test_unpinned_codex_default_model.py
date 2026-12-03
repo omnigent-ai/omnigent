@@ -26,6 +26,7 @@ import httpx
 import pytest
 from playwright.sync_api import Page
 
+from omnigent.inner.terminal import _terminal_socket_path
 from omnigent.runner.identity import token_bound_runner_id
 from tests.e2e_ui.conftest import (
     _REPO_ROOT,
@@ -109,7 +110,8 @@ providers:
 
 def _codex_pane_text(tmp_dir: Path) -> str:
     """Capture the managed codex tmux pane's visible text, or ``""``."""
-    for socket in sorted(tmp_dir.glob("omnigent-terminal-*/tmux.sock")):
+    for private_dir in sorted(tmp_dir.glob("omnigent-terminal-*")):
+        socket = _terminal_socket_path(private_dir)
         try:
             sessions = subprocess.run(
                 ["tmux", "-S", str(socket), "list-sessions", "-F", "#{session_name}"],

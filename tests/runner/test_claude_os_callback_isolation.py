@@ -497,7 +497,9 @@ async def test_shared_callback_environment_is_protected_before_execution(
         shell=AsyncMock(side_effect=lambda **kwargs: {"protected": len(order) == 1}),
         close=Mock(),
     )
-    registry = SimpleNamespace(resolve_environment=Mock(return_value=environment))
+    registry = SimpleNamespace(
+        resolve_environment=Mock(return_value=environment), uses_docker=Mock(return_value=False)
+    )
     result = await _execute_os_env_tool(
         "sys_os_shell",
         {"command": "printf ran"},

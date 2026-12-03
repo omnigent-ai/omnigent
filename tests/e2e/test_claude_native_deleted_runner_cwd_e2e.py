@@ -312,9 +312,7 @@ os_env:
                 )
             )
             # With OSC status enabled, the relay owns the pane and Claude is its child.
-            status_reader = ProgramStatusReader(
-                Path(pane["socket_path"]).parent / "program-status.json"
-            )
+            status_reader = ProgramStatusReader(Path(pane["private_dir"]) / "program-status.json")
             claude_pid = status_reader.child_pid or pane_pid
             assert Path(f"/proc/{claude_pid}/comm").read_text().strip() == "claude"
             assert os.readlink(f"/proc/{claude_pid}/cwd") == str(workspace)
