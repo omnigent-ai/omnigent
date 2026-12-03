@@ -1,0 +1,25 @@
+"""Kind ids eligible for the plain ticket filter column.
+
+Labels outside the project's allowlist remain only in encrypted tags. Reading an
+older label must never copy customer text into the plain column.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from typing import Any
+
+DEFAULT_KINDS = ("feature", "bug", "chore", "design", "docs", "ops", "fix", "perf", "ux")
+_KIND_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+
+
+def project_kinds(config: Mapping[str, Any]) -> frozenset[str]:
+    """Valid ids from ``config.factory.kinds``, or the defaults when absent."""
+    settings = config.get("factory")
+    values = settings.get("kinds", DEFAULT_KINDS) if isinstance(settings, dict) else DEFAULT_KINDS
+    if not isinstance(values, (list, tuple)):
+        return frozenset()
+    return frozenset(
+        value for value in values if isinstance(value, str) and _KIND_ID.fullmatch(value)
+    )

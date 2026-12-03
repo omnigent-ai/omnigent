@@ -58,6 +58,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Project
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
+from omnigent.factory.ticket_kinds import project_kinds
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.uuid import parse_uuid as parse_id
 
@@ -109,6 +110,10 @@ STAGE_MOVE_RESERVE = 100
 RELATED_IDS_MAX = 32
 #: Rows each delete transaction removes.
 DELETE_BATCH = 200
+FILTER_BACKFILL_BATCH = 100
+# U3 raises this after every deployment has the write-through implementation.
+TICKET_FILTER_GENERATION = 1
+TICKET_FILTERS_READY = "ticket_filters_ready"
 
 _ItemT = TypeVar("_ItemT")
 _T = TypeVar("_T")
@@ -149,6 +154,22 @@ class DeleteProgress:
 
     deleted: int
     has_more: bool
+
+
+@dataclass(frozen=True)
+class FilterBackfillProgress:
+    """One locked fill batch; resume with next_cursor until ready, or restart on failure."""
+
+    updated: int
+    next_cursor: str | None
+    ready: bool
+
+
+def ticket_filters_ready(config: dict[str, Any]) -> bool:
+    """Whether the marker is a current generation, excluding legacy boolean markers."""
+    settings = config.get("factory")
+    marker = settings.get(TICKET_FILTERS_READY) if isinstance(settings, dict) else None
+    return type(marker) is int and marker >= TICKET_FILTER_GENERATION
 
 
 @dataclass(frozen=True)
@@ -465,6 +486,7 @@ class SqlAlchemyProjectTicketStore:
                 created_at=now,
                 updated_at=now,
             )
+            _keep_filter_columns(session, row)
             session.add(row)
             created = {**(payload or {}), **recorded}
             session.add(_event_row(row, 0, "created", created, actor, now, self._session_ids))
@@ -731,6 +753,7 @@ class SqlAlchemyProjectTicketStore:
             moves = set(changes) == {"stage_id"} and stage_id != row.stage_id
             for name, value in changes.items():
                 setattr(row, name, value)
+            _keep_filter_columns(session, row)
             _append(
                 session,
                 row,
@@ -837,12 +860,82 @@ class SqlAlchemyProjectTicketStore:
             ]
             if events and change.latest_update is not None:
                 row.latest_update = change.latest_update
+            if changed or events:
+                _keep_filter_columns(session, row)
             flush_envelope_rows(session)
             return _ticket(row), [_event(event, self._session_ids) for event in events]
 
         return _sized(lambda: run_write_transaction(self._session_immediate, "edit_ticket", write))
 
     # ── Events ──────────────────────────────────────────────────────────────
+
+    def backfill_filter_columns(
+        self,
+        project_id: str,
+        *,
+        enabled: Callable[[], bool],
+        enabled_for: Callable[[str | None], bool],
+        after: str | None = None,
+    ) -> FilterBackfillProgress | None:
+        """Re-derive one project's current sources in primary-key batches of at most 100.
+
+        Start at None and follow every returned cursor; never resume an interrupted
+        pass. Each batch locks the project before tickets, like stage edits, and only
+        the last marks readiness. A closed deployment gate runs no query.
+        """
+        from omnigent.db.db_models import SqlProjectIdentity
+        from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+        from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
+
+        if not enabled():
+            return None
+        project_id = _require_id(project_id, "project")
+        if after is not None:
+            after = _require_id(after, "cursor")
+
+        def write(session: Session) -> FilterBackfillProgress | None:
+            if not enabled():
+                return None
+            workspace = current_workspace_id()
+            project = session.get(SqlProject, (workspace, project_id), with_for_update=True)
+            if project is None or not enabled_for(project.user_id):
+                return None
+            config = decode_config(project.config)
+            settings = config.get("factory")
+            if not isinstance(settings, dict) or settings.get("enabled") is not True:
+                return None
+            if (
+                session.get(SqlProjectIdentity, (workspace, project_id, LEAD_IDENTITY_UUID))
+                is None
+            ):
+                return None
+            if ticket_filters_ready(config):
+                return FilterBackfillProgress(0, None, True)
+            stmt = (
+                select(SqlProjectTicket)
+                .where(
+                    SqlProjectTicket.workspace_id == workspace,
+                    SqlProjectTicket.project_id == project_id,
+                )
+                .order_by(SqlProjectTicket.id)
+                .limit(FILTER_BACKFILL_BATCH)
+                .with_hint(SqlProjectTicket, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                .with_for_update()
+            )
+            if after is not None:
+                stmt = stmt.where(SqlProjectTicket.id > after)
+            rows = list(session.scalars(stmt))
+            for row in rows:
+                _keep_filter_columns(session, row, config=config)
+            if not enabled() or not enabled_for(project.user_id):
+                return None
+            ready = len(rows) < FILTER_BACKFILL_BATCH
+            if ready:
+                settings[TICKET_FILTERS_READY] = TICKET_FILTER_GENERATION
+                project.config = encode_config(config)
+            return FilterBackfillProgress(len(rows), rows[-1].id if not ready else None, ready)
+
+        return run_write_transaction(self._session_immediate, "backfill_ticket_filters", write)
 
     def append_event(
         self,
@@ -1545,6 +1638,29 @@ def _delete_child_batch(
     return len(ids)
 
 
+def _keep_filter_columns(
+    session: Session, row: SqlProjectTicket, *, config: dict[str, Any] | None = None
+) -> None:
+    """Derive filter values from current sources, preserving every encrypted label."""
+    # Import locally: assignee encoding also uses this store's id parser.
+    from omnigent.factory.assignees import assigned_identity
+
+    if config is None:
+        project = session.get(
+            SqlProject,
+            (
+                current_workspace_id() if row.workspace_id is None else row.workspace_id,
+                row.project_id,
+            ),
+        )
+        config = project_entity(project).config if project is not None else {}
+    labels = {label["key"]: label.get("value", "") for label in row.labels}
+    row.owner_id = row.requested_by.lower() if row.requested_by else None
+    row.assignee_id = assigned_identity(labels.get("assignee"))
+    kind = labels.get("kind")
+    row.kind = kind if kind in project_kinds(config) else None
+
+
 def _lock_project(session: Session, project_id: str) -> Project | None:
     row = session.get(SqlProject, (current_workspace_id(), project_id), with_for_update=True)
     return project_entity(row) if row is not None else None
@@ -1786,6 +1902,7 @@ def move_locked_ticket(
     """
     ticket.stage_id = stage_id
     ticket.latest_update = latest_update
+    _keep_filter_columns(session, ticket)
     if not _has_room(ticket, stage_move=True):
         ticket.updated_at = now_epoch()
         return False

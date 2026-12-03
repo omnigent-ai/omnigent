@@ -1466,3 +1466,26 @@ def test_damaged_role_name_only_blocks_views_that_need_roles(
     assert UNREADABLE_ROWS[SqlProjectIdentity.__tablename__] == before + (2 if assigned else 0)
     assert ("Unreadable stored content in project_identities" in caplog.text) is assigned
     assert role.name not in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["off_list_id", "private prose", "Bug", "a" * 65, ""])
+def test_new_kind_labels_must_be_project_listed_ids(
+    factory: FactoryRuntime, project: Project, kind: str
+) -> None:
+    caller = _as(project)
+    label = {"key": "kind", "value": kind}
+    _refused(
+        lambda: tickets.create_ticket(factory, caller, title="Work", labels=[label]),
+        ErrorCode.INVALID_INPUT,
+    )
+    ticket = _file(factory, project)
+    _refused(
+        lambda: tickets.update_ticket(factory, caller, ticket, add_labels=[label]),
+        ErrorCode.INVALID_INPUT,
+    )
+    # Old binaries could write arbitrary labels. An unrelated edit keeps them.
+    factory.tickets.update_ticket(
+        project.id, ticket, actor=EventActor(user_id=OWNER), labels=[label]
+    )
+    result = tickets.update_ticket(factory, caller, ticket, title="Retitled")
+    assert result["labels"] == [label]

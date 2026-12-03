@@ -72,6 +72,7 @@ from omnigent.factory.signoffs import (
     pending_sign_offs,
 )
 from omnigent.factory.stages import CANCELLED, DONE, Stage, Stages, project_stages
+from omnigent.factory.ticket_kinds import project_kinds
 from omnigent.factory.ticket_store import (
     EVENT_PAGE_MAX,
     HANDOFF_PAYLOAD_KEY,
@@ -197,6 +198,11 @@ def _labels(
         raise _invalid("Label keys must be unique")
     if len(checked) > LABELS_MAX:
         raise _invalid(f"A ticket can have at most {LABELS_MAX} labels")
+    allowed_kinds = project_kinds(project.config)
+    if any(
+        label["key"] == KIND_LABEL and label["value"] not in allowed_kinds for label in checked
+    ):
+        raise _invalid("The kind must be an id from this project's kind list")
     if any(label["key"] == ASSIGNEE_LABEL for label in checked):
         roles = project_roles(factory.identities, project)
         checked = [

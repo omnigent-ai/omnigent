@@ -2759,6 +2759,7 @@ def create_app(
                 with suppress(asyncio.CancelledError):
                     await app.state.factory_retention_task
             if app.state.factory is not None:
+                await app.state.factory.stop_ticket_filter_backfill()
                 app.state.factory.close()
             if scheduler_start_retry is not None:
                 scheduler_start_retry.cancel()
