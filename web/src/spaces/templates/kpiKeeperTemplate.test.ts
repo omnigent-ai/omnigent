@@ -128,6 +128,8 @@ function startKeeper({
   ) => Promise<{ actionId: string }>;
 } = {}) {
   const { listeners, writes, pages, failing, collection: rawCollection } = recordingCollections();
+  /** Reads of the watch that fail next, to exercise the confirming read. */
+  const failingReads = { count: 0 };
   const deletions: { collection: string; id: string }[] = [];
   const deleteOptions: (WriteOptions | undefined)[] = [];
   const deleted = new Set<string>();
@@ -156,7 +158,13 @@ function startKeeper({
         replaceHook
           ? replaceHook(name, id, value, checkedReplace, options)
           : checkedReplace(id, value, options),
-      get: (id: string) => (deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id)),
+      get: (id: string) => {
+        if (name === "watches" && failingReads.count > 0) {
+          failingReads.count -= 1;
+          return Promise.reject(new Error("read failed"));
+        }
+        return deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id);
+      },
       delete: async (id: string, options?: WriteOptions) => {
         deleteOptions.push(options);
         await checkVersion(id, options);
@@ -258,6 +266,9 @@ function startKeeper({
     items: { id: string; action: string; status: string; summary?: string; params?: unknown }[],
   ) => actionListener?.({ status: "live", items } as never);
   return {
+    failReads: (count: number) => {
+      failingReads.count = count;
+    },
     pendingInput,
     load,
     writes,
@@ -1007,6 +1018,20 @@ describe("kpi keeper failed checks", () => {
     await waitFor(() => expect(button("Go: start watching")).toBeDefined());
     expect(button("Check again")).toBeUndefined();
     expect(document.body.textContent).not.toContain("did not finish");
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("keeps Check again unavailable until the confirming read succeeds", async () => {
+    const page = startKeeper();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ watches: { w1: CHECKING } });
+    page.failReads(1);
+    page.deliverActions([FAILED_CHECK]);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The dashboard panel was unreadable."),
+    );
+    expect(button("Check again")).toBeUndefined();
+    await waitFor(() => expect(button("Check again")).toBeDefined(), { timeout: 4000 });
     expect(page.requests).toHaveLength(0);
   });
 

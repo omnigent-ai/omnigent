@@ -66,10 +66,19 @@ function startPage({
   const { listeners, writes, collection: rawCollection, failing, pages } = recordingCollections();
   const collectionWatches: { name: string; options: { intervalMs?: number; limit?: number } }[] =
     [];
+  /** Reads of the queue that fail next, to exercise the confirming read. */
+  const failingReads = { count: 0 };
   const collection = (name: string) => {
     const inner = rawCollection(name);
     return {
       ...inner,
+      get: (id: string) => {
+        if (name === "queues" && failingReads.count > 0) {
+          failingReads.count -= 1;
+          return Promise.reject(new Error("read failed"));
+        }
+        return inner.get(id);
+      },
       watch: (listener: TemplateListener, options: { intervalMs?: number; limit?: number }) => {
         collectionWatches.push({ name, options });
         return inner.watch(listener);
@@ -136,6 +145,9 @@ function startPage({
   };
   bootTemplatePage(BUG_BURNDOWN_HTML, client);
   return {
+    failReads: (count: number) => {
+      failingReads.count = count;
+    },
     pendingInput,
     requests,
     requestOptions,
@@ -1019,6 +1031,26 @@ describe("bug burndown failed checks", () => {
     await waitFor(() => expect(button("Go: start the burndown")).toBeDefined());
     expect(button("Check again")).toBeUndefined();
     expect(document.body.textContent).not.toContain("did not finish");
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("keeps Check again unavailable until the confirming read succeeds", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: CHECKING } });
+    page.failReads(1);
+    page.progress({
+      id: "a-eval",
+      action: "evaluate_queue",
+      status: "failed",
+      params: { queue_id: "q1" },
+      summary: "The tracker returned HTTP 503.",
+    });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The tracker returned HTTP 503."),
+    );
+    expect(button("Check again")).toBeUndefined();
+    await waitFor(() => expect(button("Check again")).toBeDefined(), { timeout: 4000 });
     expect(page.requests).toHaveLength(0);
   });
 

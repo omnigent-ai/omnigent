@@ -445,7 +445,7 @@ const PAGE_SCRIPT = `
         if (fresh && fresh.value.stage === "evaluating") stopChecks.set(key, "stopped");
         else { stopChecks.set(key, "moved"); if (fresh) setLocal("queues", fresh); }
         scheduleRender();
-      }, () => stopChecks.delete(key));
+      }, () => { stopChecks.delete(key); setTimeout(scheduleRender, 1000); });
     }
     return stopChecks.get(key) === "stopped";
   }

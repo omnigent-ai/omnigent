@@ -120,6 +120,8 @@ function startClimber({
   ) => Promise<{ actionId: string }>;
 } = {}) {
   const { listeners, writes, pages, failing, collection: rawCollection } = recordingCollections();
+  /** Reads of the target that fail next, to exercise the confirming read. */
+  const failingReads = { count: 0 };
   const deletions: { collection: string; id: string }[] = [];
   const deleteOptions: (WriteOptions | undefined)[] = [];
   const deleted = new Set<string>();
@@ -149,7 +151,13 @@ function startClimber({
         replaceHook
           ? replaceHook(name, id, value, checkedReplace, options)
           : checkedReplace(id, value, options),
-      get: (id: string) => (deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id)),
+      get: (id: string) => {
+        if (name === "climbs" && failingReads.count > 0) {
+          failingReads.count -= 1;
+          return Promise.reject(new Error("read failed"));
+        }
+        return deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id);
+      },
       delete: async (id: string, options?: WriteOptions) => {
         deleteOptions.push(options);
         await checkVersion(id, options);
@@ -276,6 +284,9 @@ function startClimber({
         .filter((action) => watchOptions.at(-1)?.actionIds?.includes(action.id)),
     });
   return {
+    failReads: (count: number) => {
+      failingReads.count = count;
+    },
     load,
     writes,
     requests,
@@ -2093,6 +2104,46 @@ describe("hill climber failed actions", () => {
     await waitFor(() => expect(button("Go: start climbing")).toBeDefined());
     expect(button("Evaluate again")).toBeUndefined();
     expect(document.body.textContent).not.toContain("did not finish");
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("hides recovery when a newer evaluation starts, and offers it again only once that one is confirmed", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    page.actionWatches[0].listener({ status: "live", items: [FAILED_EVALUATION] } as never);
+    await waitFor(() => expect(button("Evaluate again")).toBeDefined());
+    const newer = {
+      id: "a-eval-2",
+      action: "evaluate_climb",
+      params: { climb_id: "c1" },
+      requestedAt: "2026-12-02T10:05:00Z",
+    };
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [{ ...newer, status: "running" }],
+    } as never);
+    await waitFor(() => expect(button("Evaluate again")).toBeUndefined());
+    expect(document.body.textContent).toContain("Checking the metric");
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [{ ...newer, status: "done", summary: "No verdict." }],
+    } as never);
+    await waitFor(() => expect(button("Evaluate again")).toBeDefined(), { timeout: 4000 });
+  });
+
+  it("keeps recovery unavailable until the confirming read succeeds", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    page.failReads(1);
+    page.actionWatches[0].listener({ status: "live", items: [FAILED_EVALUATION] } as never);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The benchmark script was not found."),
+    );
+    expect(button("Evaluate again")).toBeUndefined();
+    // The page retries the read on its own, and offers recovery once it succeeds.
+    await waitFor(() => expect(button("Evaluate again")).toBeDefined(), { timeout: 4000 });
     expect(page.requests).toHaveLength(0);
   });
 
