@@ -921,3 +921,66 @@ def test_a_trash_finishing_after_a_restore_leaves_the_restored_space_listed(
     monkeypatch.setattr(store, "_unlist_trashed", restore_before_the_trash_unlists)
     assert store.trash(space.id, keep_until=time.time() + 3600) is True
     assert [item.id for item in store.iter_owned(ALICE)] == [space.id]
+
+
+def test_a_purge_in_another_instance_waits_for_a_restore_and_never_drops_its_sharing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    location = str(tmp_path / "spaces")
+    restoring = LocalSpaceStore(location)
+    purging = LocalSpaceStore(location)
+    space = restoring.create(ALICE, "Board")
+    restoring.trash(space.id, keep_until=time.time() + 3600)
+    dropped: list[str] = []
+    purges: list[threading.Thread] = []
+    real_restorable_segment = restoring._restorable_segment
+
+    def restorable_segment_while_purging(owner_dir, record, segment):  # type: ignore[no-untyped-def]
+        # Purge runs in another instance while this restore holds the trashed space. Its window
+        # has passed by then, so only the lock keeps it from dropping the space being restored.
+        purge = threading.Thread(
+            target=lambda: purging.purge_trash(now=time.time() + 7200, before_purge=dropped.append)
+        )
+        purge.start()
+        purges.append(purge)
+        time.sleep(0.2)
+        return real_restorable_segment(owner_dir, record, segment)
+
+    monkeypatch.setattr(restoring, "_restorable_segment", restorable_segment_while_purging)
+    assert restoring.restore(space.id) == space
+    for purge in purges:
+        purge.join(timeout=30)
+    assert dropped == []
+    assert [item.id for item in restoring.iter_owned(ALICE)] == [space.id]
+
+
+def test_a_second_restore_in_another_instance_leaves_the_first_restore_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    location = str(tmp_path / "spaces")
+    first = LocalSpaceStore(location)
+    second = LocalSpaceStore(location)
+    space = first.create(ALICE, "Board")
+    first.trash(space.id, keep_until=time.time() + 3600)
+    results: list[object] = []
+    competing: list[threading.Thread] = []
+    real_restorable_segment = first._restorable_segment
+
+    def restorable_segment_while_restoring_again(owner_dir, record, segment):  # type: ignore[no-untyped-def]
+        # The second instance tries to restore the same space while this restore holds it.
+        restore = threading.Thread(target=lambda: results.append(second.restore(space.id)))
+        restore.start()
+        competing.append(restore)
+        time.sleep(0.2)
+        return real_restorable_segment(owner_dir, record, segment)
+
+    monkeypatch.setattr(first, "_restorable_segment", restorable_segment_while_restoring_again)
+    assert first.restore(space.id) == space
+    for restore in competing:
+        restore.join(timeout=30)
+    assert results == [None]
+    assert [item.id for item in first.iter_owned(ALICE)] == [space.id]

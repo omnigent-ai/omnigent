@@ -538,6 +538,22 @@ class LocalSpaceStore(SpaceStore):
         return first, last
 
     @contextlib.contextmanager
+    def _retained_lock(self) -> Iterator[None]:
+        """Holds the store's trashed-space area for a trash, restore or purge, across every
+        process and store instance sharing the directory, so each revalidates what it found."""
+        locks = self._root / ".locks"
+        locks.mkdir(parents=True, exist_ok=True)
+        lock = FileLock(str(locks / "retained.lock"), timeout=_OWNER_INDEX_WAIT_S)
+        try:
+            lock.acquire()
+        except Timeout:
+            raise Conflict("The space trash is busy; try again", reason="busy") from None
+        try:
+            yield
+        finally:
+            lock.release()
+
+    @contextlib.contextmanager
     def _owner_index(self, owner_dir: Path) -> Iterator[None]:
         """Hold *owner_dir*'s head for a read-modify-write, in this process and across others
         sharing the directory."""
@@ -745,7 +761,7 @@ class LocalSpaceStore(SpaceStore):
     def trash(self, space_id: str, *, keep_until: float) -> bool:
         # Like delete(), but the space's directory moves to .retained/ with its window's end
         # written in it, so restore() can put it back until purge_trash() removes it.
-        with self._metadata_lock:
+        with self._metadata_lock, self._retained_lock():
             found = self._read_record(space_id)
             if found is None:
                 return False
@@ -831,7 +847,7 @@ class LocalSpaceStore(SpaceStore):
         return moved
 
     def restore(self, space_id: str) -> Space | None:
-        with self._metadata_lock:
+        with self._metadata_lock, self._retained_lock():
             found = self._trashed_record(space_id, time.time())
             if found is None:
                 return None
@@ -874,7 +890,7 @@ class LocalSpaceStore(SpaceStore):
         limit: int = 8,
     ) -> list[Space]:
         purged: list[Space] = []
-        with self._metadata_lock:
+        with self._metadata_lock, self._retained_lock():
             try:
                 with os.scandir(self._retained_root) as entries:
                     names = []
@@ -897,6 +913,14 @@ class LocalSpaceStore(SpaceStore):
                 except CorruptData:
                     # Unreadable metadata: its files still go, with nothing to report.
                     record = None
+                # Claimed out of the trash area first, so no restore can bring it back while its
+                # sharing is dropped; a refused claim goes back as it was.
+                claimed = self._root / ".trash" / f"{space_id}-{uuid.uuid4().hex}"
+                claimed.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.replace(retained, claimed)
+                except FileNotFoundError:
+                    continue
                 if before_purge is not None:
                     try:
                         before_purge(space_id)
@@ -904,13 +928,9 @@ class LocalSpaceStore(SpaceStore):
                         _log.warning(
                             "could not drop a trashed space's sharing; keeping it", exc_info=True
                         )
+                        with contextlib.suppress(OSError):
+                            os.replace(claimed, retained)
                         continue
-                trash = self._root / ".trash" / f"{space_id}-{uuid.uuid4().hex}"
-                trash.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    os.replace(retained, trash)
-                except FileNotFoundError:
-                    continue
                 if record is not None:
                     purged.append(record[0])
         self._empty_trash()
