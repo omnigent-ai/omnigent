@@ -561,6 +561,46 @@ async def test_failed_launch_catalog_probe_is_not_rerun_within_its_ttl(
     assert len(launches) == failed_probe_launches
 
 
+async def test_launch_catalog_probes_a_new_cli_fingerprint_after_a_failed_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A Claude CLI version switch changes the catalog key, so it probes after a failure."""
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    fingerprint = ["test-cli-2.1.333"]
+    monkeypatch.setattr(claude_native, "claude_catalog_fingerprint", lambda _: fingerprint[0])
+    _stub_picker(monkeypatch, None, control_failure="exit", legacy_failure=True)
+    assert await claude_native.claude_launch_catalog(None) is None
+
+    fingerprint[0] = "test-cli-2.1.325"
+    model = {"value": "opus", "resolvedModel": "claude-opus-5", "displayName": "Opus 5"}
+    launches = _stub_picker(monkeypatch, [model])
+    rows = await claude_native.claude_launch_catalog(None)
+
+    assert rows
+    assert launches
+    assert model_catalog_store.read_catalog("claude-native", "test-cli-2.1.325") == rows
+
+
+async def test_launch_catalog_serves_a_catalog_stored_after_a_failed_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Rows stored for the same key after a failed probe serve at once, without a new probe.
+
+    The host and its runners share the on-disk store, so one process's successful probe
+    answers the others even right after their own probe failed.
+    """
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(claude_native, "claude_catalog_fingerprint", lambda _: "test-shared-store")
+    launches = _stub_picker(monkeypatch, None, control_failure="exit", legacy_failure=True)
+    assert await claude_native.claude_launch_catalog(None) is None
+    failed_probe_launches = len(launches)
+    rows = [{"id": "opus", "model": "claude-opus-5", "displayName": "Opus 5", "isDefault": True}]
+    model_catalog_store.write_catalog("claude-native", "test-shared-store", rows)
+
+    assert await claude_native.claude_launch_catalog(None) == rows
+    assert len(launches) == failed_probe_launches
+
+
 async def test_cancelled_catalog_probe_never_starts_a_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

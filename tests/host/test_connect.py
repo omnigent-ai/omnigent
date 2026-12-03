@@ -633,6 +633,36 @@ async def test_handle_model_options_claude_probe_failure_is_failed(
     _cleanup_host(host)
 
 
+async def test_handle_model_options_claude_failure_repeats_on_each_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every picker refresh after a failed Claude probe gets the same failed answer."""
+    from omnigent.harnesses.claude_native import main as claude_native
+
+    monkeypatch.setattr(
+        claude_native,
+        "resolve_native_claude_config",
+        lambda *, spec, refresh_models=True: None,
+    )
+
+    async def _failed_probe(_config: object) -> None:
+        return None
+
+    monkeypatch.setattr(claude_native, "probe_claude_model_options", _failed_probe)
+    host = _make_host_process()
+
+    for attempt in range(3):
+        result = await host._handle_model_options(
+            HostModelOptionsFrame(request_id=f"req_{attempt}", harness="claude-native"),
+        )
+        assert result == HostModelOptionsResultFrame(
+            request_id=f"req_{attempt}",
+            status="failed",
+            error="the claude model probe failed — see the host log",
+        )
+    _cleanup_host(host)
+
+
 async def test_handle_model_options_uses_host_pi_configuration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
