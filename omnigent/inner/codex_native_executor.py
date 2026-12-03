@@ -122,6 +122,7 @@ _CODEX_STARTUP_WAIT_MESSAGE = (
 # Large-thread compaction can take longer than a minute. Retain refused input
 # through a bounded recovery window while still honoring cancellation and rebinds.
 _COMPACTION_WAIT_TIMEOUT_SECONDS = 240.0
+_UNTRACKED_COMPACTION_RETRY_SECONDS = 1.0
 _DELIVERY_RPC_TIMEOUT_SECONDS = 30.0
 _GOAL_RPC_TIMEOUT_SECONDS = 30.0
 _DELIVERY_RECEIPT_TIMEOUT_SECONDS = 2.0
@@ -313,10 +314,25 @@ def _codex_binding_matches(
     )
 
 
-def _require_codex_binding(bridge_dir: Path, expected: CodexNativeBridgeState) -> None:
+def _require_codex_binding(
+    bridge_dir: Path,
+    expected: CodexNativeBridgeState,
+    *,
+    expected_idle_revision: int | None = None,
+) -> None:
     """Refuse unsent input when an await outlives the original session binding."""
     current = read_bridge_state(bridge_dir)
-    if current is None or not _codex_binding_matches(current, expected):
+    if (
+        current is None
+        or not _codex_binding_matches(current, expected)
+        or (
+            expected_idle_revision is not None
+            and (
+                current.active_turn_id is not None
+                or current.active_turn_revision != expected_idle_revision
+            )
+        )
+    ):
         raise _CodexNativeInputUndelivered(
             CodexStartupFailure(
                 message="Codex native session changed before this message could be delivered.",
@@ -396,9 +412,10 @@ async def _native_delivery_request(
     state: CodexNativeBridgeState,
     *,
     bridge_dir: Path,
+    expected_idle_revision: int | None = None,
 ) -> CodexMessage | None:
     """Reconnect once after an authoritative refusal; never retry socket loss."""
-    _require_codex_binding(bridge_dir, state)
+    _require_codex_binding(bridge_dir, state, expected_idle_revision=expected_idle_revision)
     try:
         return await _native_delivery_request_once(
             client, method, params, state, bridge_dir=bridge_dir
@@ -423,7 +440,7 @@ async def _native_delivery_request(
             # The rejected request cannot have delivered input, and reconnecting
             # does not send any. Keep the sender's copy if this step fails.
             raise _CodexNativeInputUndelivered(CODEX_APP_SERVER_STOPPED) from exc
-        _require_codex_binding(bridge_dir, state)
+        _require_codex_binding(bridge_dir, state, expected_idle_revision=expected_idle_revision)
         # A second refusal still proves non-delivery. Transport failure after
         # this submission remains ambiguous and cannot authorize another retry.
         return await _native_delivery_request_once(
@@ -692,6 +709,8 @@ async def _request_codex_turn_start(
     bridge_dir: Path,
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
+    *,
+    expected_idle_revision: int | None = None,
 ) -> str | None:
     """
     Send ``turn/start`` and record the turn id Codex acknowledges.
@@ -717,6 +736,7 @@ async def _request_codex_turn_start(
         },
         state,
         bridge_dir=bridge_dir,
+        expected_idle_revision=expected_idle_revision,
     )
     result = _json_object(response.get("result")) if response is not None else None
     turn = _json_object(result.get("turn")) if result is not None else None
@@ -935,8 +955,12 @@ async def _inject_codex_turn(
             settings_overrides=settings_overrides,
         )
     except CodexAppServerResponseError as error:
-        if state.active_turn_id is None or not is_compaction_steer_refusal(error):
+        if not is_compaction_steer_refusal(error):
             raise
+        if state.active_turn_id is None:
+            return await _start_after_untracked_compaction(
+                client, bridge_dir=bridge_dir, state=state, input_items=input_items
+            )
     recovered_state = await _wait_for_compaction_turn(bridge_dir, state)
     try:
         return await _inject_codex_turn_once(
@@ -951,6 +975,80 @@ async def _inject_codex_turn(
     except Exception as exc:
         # Codex may have accepted the resubmitted input before its reply was lost.
         raise InjectionDeliveryAmbiguous(str(exc)) from exc
+
+
+async def _start_after_untracked_compaction(
+    client: CodexAppServerClient,
+    *,
+    bridge_dir: Path,
+    state: CodexNativeBridgeState,
+    input_items: list[dict[str, object]],
+) -> NativeTurnAcceptance | None:
+    """Retain explicitly refused start input while an unrecorded compact task runs."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _COMPACTION_WAIT_TIMEOUT_SECONDS
+    log_input_event(
+        _logger,
+        "codex_native_compaction_wait",
+        session_id=state.session_id,
+        thread_id=state.thread_id,
+        stage="untracked_compaction",
+        outcome="waiting",
+    )
+    outcome = "error"
+    try:
+        while True:
+            _require_codex_binding(
+                bridge_dir, state, expected_idle_revision=state.active_turn_revision
+            )
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                outcome = "timed_out"
+                raise _CodexNativeInputUndelivered(
+                    _CODEX_COMPACTING_FAILURE, preserve_session=True
+                )
+            await asyncio.sleep(min(_UNTRACKED_COMPACTION_RETRY_SECONDS, remaining))
+            if loop.time() >= deadline:
+                continue
+            try:
+                async with asyncio.timeout(deadline - loop.time()):
+                    turn_id = await _request_codex_turn_start(
+                        client,
+                        bridge_dir,
+                        state,
+                        input_items,
+                        expected_idle_revision=state.active_turn_revision,
+                    )
+            except CodexAppServerResponseError as error:
+                if is_compaction_steer_refusal(error):
+                    continue
+                raise
+            except TimeoutError as error:
+                # The deadline can interrupt a submitted request before its acknowledgement.
+                outcome = "delivery_unconfirmed"
+                raise InjectionDeliveryAmbiguous(str(error)) from error
+            outcome = "submitted"
+            return (
+                NativeTurnAcceptance(
+                    session_id=state.session_id,
+                    thread_id=state.thread_id,
+                    response_id=f"codex_{turn_id}",
+                )
+                if turn_id is not None
+                else None
+            )
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
+    finally:
+        log_input_event(
+            _logger,
+            "codex_native_compaction_wait",
+            session_id=state.session_id,
+            thread_id=state.thread_id,
+            stage="untracked_compaction",
+            outcome=outcome,
+        )
 
 
 async def _wait_for_compaction_turn(
