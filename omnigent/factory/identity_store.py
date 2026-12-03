@@ -127,7 +127,7 @@ def _stored_overrides(stored: str | None) -> dict[str, Any]:
 
 def _identity(row: SqlProjectIdentity, session_ids: SessionIdCodec) -> ProjectIdentity:
     overrides = _stored_overrides(row.session_overrides)
-    legacy_agent = overrides.get("agent_id")
+    legacy_agent = overrides.pop("agent_id", None)
     agent_id = row.agent_id or (parse_id(legacy_agent) if isinstance(legacy_agent, str) else None)
     return ProjectIdentity(
         project_id=row.project_id,
@@ -614,11 +614,12 @@ class SqlAlchemyProjectIdentityStore:
         session_overrides: Mapping[str, Any] | None = None,
         agent_id: object = UNCHANGED_AGENT,
     ) -> ProjectIdentity | None:
-        """Change the given fields; *session_overrides* replaces the whole overlay.
+        """Change the given fields; replace the editable session override overlay.
 
         Managers in person edit protected identities: the Lead, router and Reviewer.
         An agent (*by_agent*) may edit only unprotected identities an agent created,
-        and never their owner-only overrides. The Lead keeps its name.
+        and never their owner-only overrides. Omitted owner-only keys are preserved
+        unless the owner edits in person. The Lead keeps its name.
 
         :returns: The identity, or ``None`` when it doesn't exist.
         """
@@ -666,22 +667,30 @@ class SqlAlchemyProjectIdentityStore:
             # Canonicalize old rows even when this edit only changes ordinary metadata.
             previous = _identity(row, self._session_ids)
             row.agent_id = previous.agent_id
-            if "agent_id" in previous.session_overrides:
-                remaining = dict(previous.session_overrides)
+            remaining = _stored_overrides(row.session_overrides)
+            if "agent_id" in remaining:
                 remaining.pop("agent_id")
                 row.session_overrides = _overrides(remaining)
             if agent_id is not UNCHANGED_AGENT:
                 _require_owner_in_person(project, actor_user_id, by_agent, ["agent_id"], "set")
                 row.agent_id = _agent_reference(agent_id)
             if session_overrides is not None:
+                next_overrides = stored_overrides
+                if by_agent or project.user_id != actor_user_id:
+                    kept = {
+                        key: value
+                        for key, value in _stored_overrides(row.session_overrides).items()
+                        if key in OWNER_ONLY_OVERRIDE_KEYS and key not in session_overrides
+                    }
+                    next_overrides = _overrides({**kept, **session_overrides})
                 _require_owner_in_person(
                     project,
                     actor_user_id,
                     by_agent,
-                    _owner_only_changes(row.session_overrides, stored_overrides),
+                    _owner_only_changes(row.session_overrides, next_overrides),
                     "change",
                 )
-                row.session_overrides = stored_overrides
+                row.session_overrides = next_overrides
             row.updated_at = now_epoch()
             session.flush()
             return _identity(row, self._session_ids)

@@ -646,14 +646,31 @@ async def test_a_manager_is_refused_each_launch_override_the_owner_sets(
     owned = await client.patch(url, json={"session_overrides": overrides}, headers=AS_ALICE)
     assert owned.status_code == 200, owned.text
     assert owned.json()["session_overrides"] == overrides
-    for changed in ({}, {key: other}):
-        refused = await client.patch(url, json={"session_overrides": changed}, headers=AS_BOB)
-        assert refused.status_code == 403, (changed, refused.text)
+    assert owned.json()["owner_set"] == [key]
+    refused = await client.patch(url, json={"session_overrides": {key: other}}, headers=AS_BOB)
+    assert refused.status_code == 403, refused.text
     # The Manager's own keys still change alongside it, leaving it as the owner set it.
     kept = {**overrides, **MANAGER_OVERRIDES}
     managed = await client.patch(url, json={"session_overrides": kept}, headers=AS_BOB)
     assert managed.status_code == 200, managed.text
-    assert managed.json()["session_overrides"] == kept
+    assert managed.json()["session_overrides"] == MANAGER_OVERRIDES
+    assert managed.json()["owner_set"] == [key] and "agent_id" not in managed.json()
+    omitted = await client.patch(url, json={"session_overrides": {}}, headers=AS_BOB)
+    assert omitted.status_code == 200 and omitted.json()["session_overrides"] == {}
+    assert (await client.get(url, headers=AS_ALICE)).json()["session_overrides"] == overrides
+    _share(db_uri, project_id, LEVEL_EDIT)
+    for shown in (
+        (await client.get(url, headers=AS_BOB)).json(),
+        next(
+            item
+            for item in (await client.get(_url(project_id), headers=AS_BOB)).json()["data"]
+            if item["id"] == pm
+        ),
+    ):
+        assert shown["session_overrides"] == {} and shown["owner_set"] == [key]
+        assert "agent_id" not in shown
+    cleared = await client.patch(url, json={"session_overrides": {}}, headers=AS_ALICE)
+    assert cleared.status_code == 200 and cleared.json()["owner_set"] == []
 
 
 async def test_a_manager_still_sets_model_effort_cost_control_and_subagent_routing(
@@ -745,7 +762,9 @@ async def test_agent_reference_patch_preserves_omitted_and_clears_explicit_null(
     url = _url(project_id, f"/{role['id']}")
     _share(db_uri, project_id, LEVEL_MANAGE)
     preserved = await client.patch(url, json={"instructions": "Build carefully."}, headers=AS_BOB)
-    assert preserved.status_code == 200 and preserved.json()["agent_id"] == agent_id
+    assert preserved.status_code == 200 and "agent_id" not in preserved.json()
+    assert preserved.json()["owner_set"] == ["agent_id"]
+    assert (await client.get(url, headers=AS_ALICE)).json()["agent_id"] == agent_id
     for headers in (AS_BOB, _from_agent(db_uri, ALICE)):
         for selection in ({"agent_id": None}, {"session_overrides": {"agent_id": None}}):
             refused = await client.patch(url, json=selection, headers=headers)
@@ -785,6 +804,57 @@ async def test_agent_reference_patch_preserves_omitted_and_clears_explicit_null(
     assert cleared.json()["instructions"] == "Build carefully."
     stored = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, role["id"])
     assert stored is not None and stored.agent_id is None
+
+
+@pytest.mark.parametrize("actor", ["manager", "owner_agent"])
+async def test_legacy_agent_echo_preserves_hidden_owner_settings(
+    board: Any, db_uri: str, tmp_path: Path, actor: str
+) -> None:
+    client, app, project_id = board
+    agent_id = _server_agent(db_uri, tmp_path)
+    agent_headers = _from_agent(db_uri, ALICE)
+    created = await client.post(_url(project_id), json={"name": "Helper"}, headers=agent_headers)
+    assert created.status_code == 200, created.text
+    role_id = created.json()["id"]
+    store = app.state.factory.identities
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectIdentity)
+            .where(
+                SqlProjectIdentity.workspace_id == current_workspace_id(),
+                SqlProjectIdentity.project_id == project_id,
+                SqlProjectIdentity.id == role_id,
+            )
+            .values(
+                agent_id=None,
+                session_overrides=json.dumps({"agent_id": agent_id, "permission_mode": "plan"}),
+            )
+        )
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    headers = AS_BOB if actor == "manager" else agent_headers
+    url = _url(project_id, f"/{role_id}")
+    owner = (await client.get(url, headers=AS_ALICE)).json()
+    assert owner["agent_id"] == agent_id
+    assert owner["session_overrides"] == {"permission_mode": "plan"}
+    assert owner["owner_set"] == ["agent_id", "permission_mode"]
+    viewed = (await client.get(url, headers=headers)).json()
+    assert "agent_id" not in viewed["session_overrides"]
+    for overrides in (
+        viewed["session_overrides"],
+        {"agent_id": str(uuid.UUID(agent_id)), "model": "m1"},
+    ):
+        response = await client.patch(url, json={"session_overrides": overrides}, headers=headers)
+        assert response.status_code == 200, response.text
+        stored = store.get_identity(project_id, role_id)
+        assert stored is not None and stored.agent_id == agent_id
+        assert stored.session_overrides["permission_mode"] == "plan"
+        assert "agent_id" not in stored.session_overrides
+    for value, status in ((None, 403), (uuid.uuid4().hex, 403), ("invalid", 400)):
+        refused = await client.patch(
+            url, json={"session_overrides": {"agent_id": value}}, headers=headers
+        )
+        assert refused.status_code == status, refused.text
+        assert store.get_identity(project_id, role_id).agent_id == agent_id
 
 
 class _NoSocket:

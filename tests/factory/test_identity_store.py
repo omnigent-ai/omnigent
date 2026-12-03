@@ -288,14 +288,10 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
         "model": "m2",
         "effort": "high",
     }
-    _refused(
-        ErrorCode.FORBIDDEN,
-        store.update_identity,
-        project,
-        identity.id,
-        actor_user_id=MANAGER,
-        session_overrides={"model": "m2"},
+    preserved = store.update_identity(
+        project, identity.id, actor_user_id=MANAGER, session_overrides={"model": "m2"}
     )
+    assert preserved is not None and preserved.session_overrides == {**kept, "model": "m2"}
     cleared = store.update_identity(
         project, identity.id, actor_user_id=OWNER, session_overrides={}
     )
@@ -334,15 +330,11 @@ def test_a_manager_cant_set_placement_or_tool_overrides(
         actor_user_id=MANAGER,
         session_overrides={key: value},
     )
-    # Clearing the owner's choice is a change too.
-    _refused(
-        ErrorCode.FORBIDDEN,
-        store.update_identity,
-        project,
-        placed.id,
-        actor_user_id=MANAGER,
-        session_overrides={},
+    # Hidden owner choices survive replacement of the Manager's editable overlay.
+    preserved = store.update_identity(
+        project, placed.id, actor_user_id=MANAGER, session_overrides={}
     )
+    assert preserved is not None and preserved.session_overrides == {key: value}
     updated = store.update_identity(
         project, plain.id, actor_user_id=OWNER, session_overrides={key: value}
     )
