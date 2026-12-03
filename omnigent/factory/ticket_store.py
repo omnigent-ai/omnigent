@@ -59,6 +59,7 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
 from omnigent.factory.ticket_kinds import project_kinds
+from omnigent.stores.project_store import FACTORY_TICKET_FILTERS_READY
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.uuid import parse_uuid as parse_id
 
@@ -113,7 +114,7 @@ DELETE_BATCH = 200
 FILTER_BACKFILL_BATCH = 100
 # Bump to force a refill once every deployment writes filter columns through.
 TICKET_FILTER_GENERATION = 1
-TICKET_FILTERS_READY = "ticket_filters_ready"
+TICKET_FILTERS_READY = FACTORY_TICKET_FILTERS_READY
 
 _ItemT = TypeVar("_ItemT")
 _T = TypeVar("_T")

@@ -24,7 +24,7 @@ from omnigent.factory.ticket_store import (
     move_locked_ticket,
     ticket_filters_ready,
 )
-from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore, encode_config
 from tests._helpers.statements import recorded_statements
 
 OWNER = "owner@example.test"
@@ -177,10 +177,20 @@ def test_fill_repairs_populated_stale_values_and_keeps_labels(
 
 
 def test_fill_is_bounded_and_marks_only_after_the_last_batch(
-    tickets: SqlAlchemyProjectTicketStore, project: str
+    tickets: SqlAlchemyProjectTicketStore, project: str, db_uri: str
 ) -> None:
+    projects = SqlAlchemyProjectStore(db_uri)
+    settings_store = SqlAlchemyFactorySettingsStore(db_uri)
+    settings_store.update(project, actor_user_id=OWNER, changes={"mandate": "a"})
+    config = projects.get(project, user_id=OWNER).config
+    config["padding"] = ""
+    config["padding"] = "x" * (65536 - len(encode_config(config)))
+    assert len(encode_config(config)) == 65536
+    projects.update(project, user_id=OWNER, config=config)
     for _ in range(FILTER_BACKFILL_BATCH + 1):
         _create(tickets, project, [])
+    with tickets._session_immediate("seed_stale_batch") as session:
+        session.execute(update(SqlProjectTicket).values(owner_id="stale"))
     first = _fill(tickets, project)
     assert first.updated == 100 and not first.ready and first.next_cursor
     with tickets._session("inspect_incomplete_generation") as session:
@@ -196,6 +206,16 @@ def test_fill_is_bounded_and_marks_only_after_the_last_batch(
             ticket_store.project_entity(row).config["factory"]["ticket_filters_ready"]
             == TICKET_FILTER_GENERATION
         )
+        assert set(session.scalars(select(SqlProjectTicket.owner_id))) == {OWNER}
+    updated = projects.update(project, user_id=OWNER, config=config)
+    expected = {
+        **config,
+        "factory": {**config["factory"], "ticket_filters_ready": TICKET_FILTER_GENERATION},
+    }
+    assert updated.config == expected
+    settings_store.update(project, actor_user_id=OWNER, changes={"mandate": "b"})
+    expected["factory"]["mandate"] = "b"
+    assert projects.get(project, user_id=OWNER).config == expected
 
 
 @pytest.mark.parametrize("marker", [True, False, 0, "1", None])
