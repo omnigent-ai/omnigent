@@ -3259,6 +3259,10 @@ describe("Sidebar project sections", () => {
       }
       const pinned = screen.getByText("Pinned").closest("section")!;
       expect(within(pinned).queryAllByRole("link")).toHaveLength(0);
+      // The error and Retry stay reachable after the user collapses Pinned.
+      const pinnedHeader = within(pinned).getByRole("button", { name: /^Pinned/ });
+      fireEvent.click(pinnedHeader);
+      expect(pinnedHeader).toHaveAttribute("aria-expanded", "false");
       expect(within(pinned).getByRole("status")).toHaveTextContent(
         "Pinned sessions could not be loaded.",
       );

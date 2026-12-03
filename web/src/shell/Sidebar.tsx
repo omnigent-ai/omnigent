@@ -4210,7 +4210,7 @@ function ConversationList({
                           selectedIds={selectedIds}
                           onToggleSelected={onToggleSelected}
                           onProjectAssigned={expandProject}
-                          footer={pinnedStatus}
+                          afterHeader={pinnedStatus}
                         />
                       </PinOrderContext.Provider>
                     </PinDropZone>

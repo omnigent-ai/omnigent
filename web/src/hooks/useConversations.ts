@@ -2063,11 +2063,10 @@ function patchPinnedCaches(
   queryClient.setQueryData<Session>(["session", id], (old) => (old ? { ...old, labels } : old));
   // Add the row on pin (its label carries the pin timestamp the sidebar sorts
   // by) built from the existing row + labels; drop it on unpin.
-  queryClient.setQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY, (old) => {
-    // Preserve the query's `filterHonored` flag; the toggle only mutates the
-    // list. If the query hasn't loaded yet, an optimistic patch implies the
-    // server can store pins, so treat it as honored.
-    const prev = old ?? { conversations: [], filterHonored: true };
+  queryClient.setQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY, (prev) => {
+    // Leave an unloaded list unset; seeding it would make the sidebar treat a
+    // partial list as every pin. Preserve the query's `filterHonored` flag.
+    if (!prev) return prev;
     const rest = prev.conversations.filter(
       (c) => c.id !== id && (includeShared || sessionVisibility(c, viewerId) === "mine"),
     );
@@ -2123,8 +2122,7 @@ export function useTogglePinnedConversation() {
 
   // Whether the server can store pins. Sourced from the pinned query's
   // `filterHonored`; defaults to true when the query hasn't loaded (a manual
-  // toggle implies a reachable, working server — the same assumption the cache
-  // patch below makes).
+  // toggle implies a reachable, working server).
   const serverCanStorePins = (): boolean =>
     queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY)?.filterHonored ??
     true;

@@ -1836,6 +1836,10 @@ describe("useTogglePinnedConversation cache patching", () => {
 
   it("adds a pinned row that keeps its updated_at (not the timestamp-less PATCH body)", async () => {
     const { queryClient, rendered } = seed(true);
+    queryClient.setQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY, {
+      conversations: [],
+      filterHonored: true,
+    });
 
     rendered.result.current.mutate({ id: "conv_x", pinned: true });
     await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
@@ -1847,6 +1851,27 @@ describe("useTogglePinnedConversation cache patching", () => {
     expect(row.updated_at).toBe(150);
     expect(row.labels?.[PINNED_LABEL_KEY]).toBe("1721760000000");
   });
+
+  it.each([true, false])(
+    "leaves a pinned list that has not loaded unset (pinned: %s)",
+    async (pinned) => {
+      // The loaded rows hold only some pins, so the toggle must not stand in for the full list.
+      const { queryClient, rendered } = seed(pinned);
+
+      rendered.result.current.mutate({ id: "conv_x", pinned });
+      await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
+
+      expect(queryClient.getQueryData(PINNED_CONVERSATIONS_KEY)).toBeUndefined();
+      const list = queryClient.getQueryData<ConversationsInfiniteData>([
+        "conversations",
+        "",
+        false,
+      ]);
+      expect(list!.pages[0].data[0].labels?.[PINNED_LABEL_KEY]).toBe(
+        pinned ? "1721760000000" : undefined,
+      );
+    },
+  );
 
   it("removes the row from the pinned cache on unpin", async () => {
     const { queryClient, rendered } = seed(false);

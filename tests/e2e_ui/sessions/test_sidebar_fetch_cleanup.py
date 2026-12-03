@@ -723,31 +723,56 @@ def test_pinned_section_never_lists_part_of_the_pins(
             return
         respond(route)
 
+    def pin_session(route: Route) -> None:
+        if route.request.method != "PATCH":
+            route.fallback()
+            return
+        session = next(s for s in by_recency if route.request.url.endswith(f"/{s['id']}"))
+        session["labels"] = route.request.post_data_json["labels"]
+        pins.append(session)
+        route.fulfill(json=session)
+
+    titles = {session["id"]: session["title"] for session in by_recency}
+
+    def assert_pinned_section_never_partial() -> None:
+        pin_ids = {pin["id"] for pin in pins}
+        partial_states = [
+            [titles[session_id] for session_id in state.split(",")]
+            for state in page.evaluate("window.__pinnedSectionStates")
+            if state and set(state.split(",")) != pin_ids
+        ]
+        assert not partial_states, (
+            f"Pinned section listed only some of the {len(pins)} pins: {partial_states}"
+        )
+
     page.route_web_socket("**/v1/sessions/updates*", lambda _socket: None)
     page.route("**/v1/sessions?*", sessions)
+    page.route("**/v1/sessions/*", pin_session)
     page.add_init_script(_RECORD_PINNED_SECTION)
     page.goto(base_url, wait_until="domcontentloaded")
     expect(page.get_by_text("Recent 01", exact=True)).to_be_visible()
-    page.wait_for_timeout(2_000)
-    pinned_links = (
-        page.locator("section")
-        .filter(has=page.get_by_role("button", name="Pinned", exact=True))
-        .locator('a[href^="/c/"]')
+    pinned_section = page.locator("section").filter(
+        has=page.get_by_role("button", name="Pinned", exact=True)
     )
     if pins_unavailable:
+        assert_pinned_section_never_partial()
+        status = pinned_section.get_by_role("status")
+        # Allow for the pinned query's retry backoff before it reports the failure.
+        expect(status).to_contain_text("Pinned sessions could not be loaded.", timeout=30_000)
         assert failed_pin_requests > 0
+        pins_ready = True
+        status.get_by_role("button", name="Retry").click()
     else:
+        page.wait_for_timeout(2_000)
         assert held
+        # Pinning a visible session while the pinned list is pending must not show part of it.
+        recent_row = page.locator("li").filter(has=page.get_by_text("Recent 01", exact=True))
+        recent_row.hover()
+        with page.expect_response(lambda response: response.request.method == "PATCH"):
+            recent_row.get_by_test_id("quick-pin-conversation").click()
+        assert_pinned_section_never_partial()
         pins_ready = True
         for route in held:
             respond(route)
-        expect(pinned_links).to_have_count(len(pins))
-
-    pin_ids = {pin["id"] for pin in pins}
-    titles = {session["id"]: session["title"] for session in by_recency}
-    partial_states = [
-        [titles[session_id] for session_id in state.split(",")]
-        for state in page.evaluate("window.__pinnedSectionStates")
-        if state and set(state.split(",")) != pin_ids
-    ]
-    assert not partial_states, f"Pinned section listed only some of the 12 pins: {partial_states}"
+    expect(pinned_section.locator('a[href^="/c/"]')).to_have_count(len(pins))
+    assert_pinned_section_never_partial()
