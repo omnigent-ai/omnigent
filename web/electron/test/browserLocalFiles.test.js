@@ -250,6 +250,7 @@ describe("browserLocalFiles — serving a grant", () => {
     assert.equal(local.displayUrl("p1", at("bad%E0%A4%A.html")), null);
     assert.equal(local.displayUrl("p1", at("css%2F..%2F..%2Foutside%2Fsecret.html")), null);
     assert.equal(local.displayUrl("p1", at(".env")), null);
+    assert.equal(local.displayUrl("p1", at("%00index.html")), null);
     // A folder address the bar shows opens that folder's index page again.
     const folder = local.displayUrl("p1", at("docs/"));
     assert.equal(folder, `${fileUrl("site/docs")}/`);

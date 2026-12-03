@@ -199,20 +199,27 @@ function createLocalFileGrants({
   }
 
   /** The `file:` URL a local page shows the user, or null for any other URL. */
+  /** The path a local page URL names under its grant, or null if it can't be decoded safely. */
+  function requestedPath(grant, url) {
+    let relative;
+    try {
+      relative = decodeURIComponent(new URL(url).pathname).replace(/^\/+/, "");
+    } catch {
+      return null;
+    }
+    // Encoded separators or NUL could name a different path than the URL shows.
+    if (relative.includes("\0") || (path.sep === "\\" && relative.includes("\\"))) return null;
+    return path.join(grant.root, relative);
+  }
+
   function displayUrl(partition, url) {
     const id = grantIdOf(url);
     const grant = id ? byPartition.get(partition)?.get(id) : null;
     if (!grant) return null;
-    const { pathname, search, hash } = new URL(url);
-    let relative;
-    try {
-      relative = decodeURIComponent(pathname).replace(/^\/+/, "");
-    } catch {
-      return null;
-    }
-    const target = path.join(grant.root, relative);
+    const { search, hash } = new URL(url);
+    const target = requestedPath(grant, url);
     // Show a file address only for what the grant can serve.
-    if (relative.includes("\0") || !covers(grant, target)) return null;
+    if (!target || !covers(grant, target)) return null;
     return pathToFileURL(target).href + search + hash;
   }
 
@@ -225,17 +232,8 @@ function createLocalFileGrants({
     const id = grantIdOf(url);
     const grant = id ? byPartition.get(partition)?.get(id) : null;
     if (!grant) return { ok: false, status: 404 };
-    let relative;
-    try {
-      relative = decodeURIComponent(new URL(url).pathname).replace(/^\/+/, "");
-    } catch {
-      return { ok: false, status: 400 };
-    }
-    // Encoded separators or NUL could name a different path than the URL shows.
-    if (relative.includes("\0") || (path.sep === "\\" && relative.includes("\\"))) {
-      return { ok: false, status: 400 };
-    }
-    let target = path.join(grant.root, relative);
+    let target = requestedPath(grant, url);
+    if (!target) return { ok: false, status: 400 };
     if (!isWithin(grant.root, target) || hasHiddenSegment(grant.root, target)) {
       return { ok: false, status: 404 };
     }

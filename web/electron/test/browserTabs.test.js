@@ -222,6 +222,19 @@ describe("one page per tab", () => {
       next: record(["t1"]),
     });
 
+  it("lists another window's local page by its file address", async () => {
+    const local = "omnigent-local://grant1/index.html";
+    const a = shellWindow("a", { [TAB]: local }, []);
+    a.state.browserRegistry.displayUrl = (id, url) =>
+      id === TAB && url === local ? "file:///work/site/index.html" : url;
+    const b = shellWindow("b", {}, []);
+    const main = mainWith([a, b]);
+    withRecord(main, b);
+    const listed = await main.call(b, "omnigent:browser-has-view", { conversationId: TAB });
+    assert.equal(listed.elsewhere, true);
+    assert.equal(listed.url, "file:///work/site/index.html");
+  });
+
   it("runs every agent call in the window with the page, whichever window claimed it", async () => {
     const log = [];
     const a = shellWindow("a", { [TAB]: "https://a.example/" }, log);

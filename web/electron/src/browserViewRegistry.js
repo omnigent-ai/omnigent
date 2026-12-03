@@ -173,12 +173,19 @@ function createBrowserViewRegistry({
    *   once the user answers; a superseded request records no grant
    * @returns {Promise<{ ok: true, url: string } | { ok: false, error: string, cancelled?: true }>}
    */
+  const LOCAL_FILE_CANCELLED = Object.freeze({
+    ok: false,
+    cancelled: true,
+    error: "Opening the local file was cancelled.",
+  });
+
   async function openLocalFile(conversationId, fileUrl, confirm, { isCurrent = () => true } = {}) {
     const inspected = await localFiles.inspect(fileUrl);
     if (!inspected.ok) return inspected;
     const partition = partitionOf(conversationId);
     let grant = localFiles.find(partition, inspected.filePath);
     if (!grant) {
+      if (!isCurrent()) return LOCAL_FILE_CANCELLED;
       if (localFilePromptOpen) {
         return { ok: false, error: "Another local file is waiting for your answer." };
       }
@@ -191,9 +198,7 @@ function createBrowserViewRegistry({
       } finally {
         localFilePromptOpen = false;
       }
-      if (!approved || !isCurrent()) {
-        return { ok: false, cancelled: true, error: "Opening the local file was cancelled." };
-      }
+      if (!approved || !isCurrent()) return LOCAL_FILE_CANCELLED;
       grant =
         localFiles.find(partition, inspected.filePath) ?? localFiles.add(partition, inspected);
     }

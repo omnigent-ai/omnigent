@@ -543,12 +543,13 @@ function registerBrowserIpc({
         return !isCurrentNavigation();
       },
     };
+    const isUnsuperseded = () => isCurrentNavigation() && isPinnedOriginSender(event);
     // A forwarded agent navigation also ends at its caller's deadline.
-    const isCurrent = () =>
-      isCurrentNavigation() && isPinnedOriginSender(event) && !pastAgentDeadline(opts);
+    const isCurrent = () => isUnsuperseded() && !pastAgentDeadline(opts);
     if (!isCurrent()) return cancelled;
     if (isFileUrl(url)) {
-      // Main asks the user; a renderer's request alone never opens a file.
+      // Main asks the user; a renderer's request alone never opens a file. The
+      // user's answer is kept even when it outlasts the agent's deadline.
       const local = await g.registry.openLocalFile(
         conversationId,
         url,
@@ -558,11 +559,12 @@ function registerBrowserIpc({
             requestedBy: purpose,
             parentWindow: getWindowForEvent(event),
           }),
-        { isCurrent },
+        { isCurrent: isUnsuperseded },
       );
-      if (!isCurrent()) return cancelled;
-      // The agent learns only that the file didn't open, not whether it exists.
-      if (!local.ok && purpose === "agent") {
+      if (!isUnsuperseded()) return cancelled;
+      // The agent gets one error for every failure, so the message names no file
+      // state. A late approval stays granted, so a retry opens without asking.
+      if (purpose === "agent" && (!local.ok || pastAgentDeadline(opts))) {
         return { ok: false, created: false, error: AGENT_LOCAL_FILE_ERROR };
       }
       if (!local.ok) {

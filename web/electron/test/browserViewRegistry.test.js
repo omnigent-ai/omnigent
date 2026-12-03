@@ -1813,6 +1813,19 @@ describe("browserViewRegistry — local files", () => {
     assert.equal(asked, 1, "the late approval granted nothing");
   });
 
+  it("doesn't ask when the request is superseded before the prompt", async () => {
+    const { registry } = localRegistry();
+    let asked = 0;
+    const approve = async () => ++asked > 0;
+    const result = await registry.openLocalFile("conv", fileUrl("index.html"), approve, {
+      isCurrent: () => false,
+    });
+    assert.equal(result.cancelled, true);
+    assert.equal(asked, 0, "no confirmation for an abandoned request");
+    await registry.openLocalFile("conv", fileUrl("index.html"), approve);
+    assert.equal(asked, 1, "nothing was granted");
+  });
+
   it("returns the file check's error without asking", async () => {
     const { registry } = localRegistry();
     const result = await registry.openLocalFile(

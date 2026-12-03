@@ -7,6 +7,7 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const { createBrowserViewRegistry } = require("../src/browserViewRegistry");
 const { createBrowserViewBoundsController } = require("../src/browserViewBounds");
+const { createLocalFileGrants } = require("../src/browserLocalFiles");
 
 describe("browserViewRegistry — agent history navigation", () => {
   /** A registry whose one view has a scripted history and load events. */
@@ -19,6 +20,7 @@ describe("browserViewRegistry — agent history navigation", () => {
     vetoed = false,
     stays = false,
     historyLoadTimeoutMs = 300,
+    localFiles,
   } = {}) {
     const listeners = new Map();
     const emit = (event, ...args) => {
@@ -101,6 +103,7 @@ describe("browserViewRegistry — agent history navigation", () => {
       allowsLocalhost,
       resolveHost,
       historyLoadTimeoutMs,
+      ...(localFiles && { localFiles }),
     });
     registry.getOrCreate("conv_1");
     const moveTo = (url) => {
@@ -170,6 +173,22 @@ describe("browserViewRegistry — agent history navigation", () => {
     const result = await hanging.registry.agentNavigateHistory("conv_1", "reload");
     assert.equal(result.ok, false);
     assert.ok(hanging.calls.includes("stop"));
+  });
+
+  it("reports a local page by its file address after a history step", async () => {
+    const local = "omnigent-local://grant1/index.html";
+    const { registry } = makeHistoryRegistry({
+      history: [local],
+      active: 0,
+      localFiles: {
+        ...createLocalFileGrants(),
+        allows: (_partition, url) => url === local,
+        displayUrl: (_partition, url) => (url === local ? "file:///work/site/index.html" : null),
+      },
+    });
+    const result = await registry.agentNavigateHistory("conv_1", "reload");
+    assert.equal(result.ok, true);
+    assert.equal(result.url, "file:///work/site/index.html");
   });
 
   it("drops the last snapshot's refs after a history step", async () => {

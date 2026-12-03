@@ -818,6 +818,29 @@ describe("browser IPC local files", () => {
     assert.deepEqual(ctx.navigated, ["https://example.com/"]);
   });
 
+  it("keeps an agent request's approval that arrives after its deadline, without navigating", async () => {
+    let stillWanted;
+    const ctx = localSetup({
+      openLocalFile: async (_id, _url, confirm, opts) => {
+        await confirm({ filePath: "/work/site/index.html" });
+        stillWanted = opts.isCurrent();
+        return { ok: true, url: PAGE };
+      },
+      confirmLocalFile: () =>
+        new Promise((resolve) => {
+          setTimeout(() => resolve(true), 40);
+        }),
+    });
+    const result = await ctx.navigate(FILE, { agent: true, deadlineAt: Date.now() + 10 });
+    assert.equal(stillWanted, true, "the registry records the user's approval");
+    assert.deepEqual(result, {
+      ok: false,
+      created: false,
+      error: "The local file couldn't be opened in the Browser pane.",
+    });
+    assert.deepEqual(ctx.navigated, [], "an expired call changes no page");
+  });
+
   it("leaves web URLs to the URL policy without asking about files", async () => {
     const ctx = localSetup({
       openLocalFile: async () => assert.fail("a web URL is not a local file"),
