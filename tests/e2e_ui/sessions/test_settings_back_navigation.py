@@ -120,14 +120,14 @@ def _describe(samples: list[dict[str, Any]]) -> str:
 
 
 def _assert_settings_painted_whole(samples: list[dict[str, Any]]) -> None:
-    """Fail on any Settings frame with an empty main or a layout short of the settled one."""
+    """Fail on any Settings frame without General or its loader, or short of the settled layout."""
     settled = samples[-1]
     half_drawn = [
         sample
         for sample in samples
         if sample["settingsNav"]
         and (
-            sample["mainContent"] == "empty"
+            sample["mainContent"] not in ("loading", "settings:General")
             or sample["asideCollapsed"]
             or (sample["aside"], sample["main"]) != (settled["aside"], settled["main"])
         )

@@ -538,7 +538,7 @@ describe("Settings routes", () => {
   it("redirects bare settings to General and reports one page view", async () => {
     const actual = await vi.importActual<typeof AnalyticsModule>("@/lib/analytics");
     vi.mocked(useOmnigentPageView).mockImplementation(actual.useOmnigentPageView);
-    const analytics = vi.fn();
+    const analytics = vi.fn(() => screen.queryByTestId("settings-location")?.textContent);
     setOmnigentHostConfig({ analytics });
     try {
       renderRoute("/settings");
@@ -548,6 +548,7 @@ describe("Settings routes", () => {
         type: "page_view",
         pageId: "settings.general",
       });
+      expect(analytics).toHaveReturnedWith("/settings/general");
     } finally {
       setOmnigentHostConfig({});
       vi.mocked(useOmnigentPageView).mockReset();

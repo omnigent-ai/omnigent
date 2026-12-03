@@ -701,10 +701,9 @@ function AppShellImpl() {
     if (canvasMode) setSidebarPeek(false);
   }, [canvasMode]);
 
-  // Desktop settings need the sidebar's Back row. Mobile section links keep
-  // the drawer state chosen by navigation; the header can reopen the menu.
-  // Pin before paint so no Settings frame shows a collapsed sidebar, and
-  // restore the prior sidebar preference when leaving settings.
+  // Desktop Settings pins the sidebar open before paint for its Back row and
+  // restores the prior preference on leave. Mobile keeps the drawer state chosen
+  // by navigation; the header can reopen the menu.
   const { inSettings } = useSettingsRoute();
   const sidebarOpenBeforeSettingsRef = useRef<boolean | null>(null);
   useLayoutEffect(() => {

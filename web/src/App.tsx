@@ -418,11 +418,9 @@ function AppRoutes({ basename }: AppProps) {
               </FeatureGatedPage>
             }
           />
-          {/* Settings renders into the chat outlet so the conversations
-              sidebar stays put — entering settings only swaps the card's
-              content (the section nav) and the main area. The active section
-              is carried in the URL (/settings/<section>); bare /settings
-              shows General and is replaced with /settings/general. */}
+          {/* Settings renders into the shell outlet, so the sidebar stays mounted
+              and swaps to the section nav. The URL carries the section; bare
+              /settings shows General and is replaced with /settings/general. */}
           <Route
             path={`${prefix}/settings/:section?/:subSection?`}
             element={<SettingsRoute canonicalPath={`${prefix}/settings/general`} />}
