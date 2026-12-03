@@ -1261,7 +1261,7 @@ describe("task and conversation helpers", () => {
 describe("task guide sections", () => {
   it("preserves the full Hill climber guide byte-for-byte", () => {
     expect(createHash("sha256").update(HILL_CLIMBER_GUIDE).digest("hex")).toBe(
-      "44e0e41b9dc163521cef46bfc6c3e0744bfbb78b200469da0659d9044fe90cb5",
+      "31c454cd9d57d86cb6a8b0a280cf03a9db7590544669307bd2ce18f741cb86ea",
     );
   });
 
@@ -1304,9 +1304,7 @@ describe("task guide sections", () => {
     expect(guide).toContain("the shepherd session must not own it");
     expect(guide).toContain("a child session's timer is kept only in that runner");
     expect(guide).toContain("sys_session_send only reaches direct children");
-    expect(guide).toContain(
-      "cancel the timer and omit `stall_timer_id` from the record (never null)",
-    );
+    expect(guide).toContain("cancel the timer and omit `stall_timer_id`");
     expect(guide).toContain("Check the PR's review status.");
   });
 

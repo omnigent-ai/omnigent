@@ -9,6 +9,24 @@ const id = (max: number) => ({ type: "string", minLength: 1, maxLength: max });
 const text = (max: number) => ({ type: "string", maxLength: max });
 const time = { type: "string", minLength: 10, maxLength: 40 };
 
+/**
+ * The server's byte limits. Each value mirrors a server constant: spaceServiceLimits.json holds
+ * the same numbers, a Python test checks that file against the server, and the guide contract
+ * test checks the guides' numbers against these values.
+ */
+export const SPACE_SERVICE_LIMITS = {
+  /** A single record's serialized size; the store refuses a larger value. */
+  documentBytes: 32 * 1024,
+  /** A guarded write's derived state (the rule guard); the write is refused above it. */
+  guardBytes: 30 * 1024,
+} as const;
+
+/**
+ * The per-record budget the guides give the session for records under rules, leaving guard
+ * headroom for operation metadata. Nothing enforces it on the page; the session keeps to it.
+ */
+export const SPACE_RECORD_BUDGET_BYTES = 26 * 1024;
+
 // What the session designed: the structure it chose and why, and the revisions it moved between.
 export const SPACE_LAYOUT_SCHEMA = {
   type: "object",
@@ -914,7 +932,7 @@ export function checkingForStallsGuide(options: StallCheckGuideOptions): string[
     "",
     "A copied " +
       work +
-      "'s source timer is not this session's: omit its ID from the record without cancelling it. Only the owning space session may run, cancel, or restart its hourly stall check with sys_timer_set. Its timers are saved on the server and wake it after its runner stops; a child session's timer is kept only in that runner, so the " +
+      "'s source timer is not this session's: omit its ID without cancelling it. Only the owning space session may run, cancel, or restart its hourly stall check with sys_timer_set. Its timers are saved on the server and wake it after its runner stops; a child session's timer is kept only in that runner, so the " +
       coordinator +
       " session must not own it.",
     "",
@@ -941,7 +959,7 @@ export function checkingForStallsGuide(options: StallCheckGuideOptions): string[
       work +
       " " +
       options.stopCondition +
-      ", including when a firing finds it so, cancel the timer and omit `stall_timer_id` from the record (never null).",
+      ", including when a firing finds it so, cancel the timer and omit `stall_timer_id`.",
     "",
   ];
 }

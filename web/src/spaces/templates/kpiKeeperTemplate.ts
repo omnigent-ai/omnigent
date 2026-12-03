@@ -1478,7 +1478,7 @@ export const KPI_KEEPER_GUIDE = [
   "",
   "Before Go, while stage is `new`, `evaluating`, `planned` or `not_feasible` and no owner is recorded, the receiving space session handles the watch's actions without an owner or loop. `start_watch` conditionally sets `watching`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session can control the watch or run passes. Check `sys_session_get_info` and ownership; if missing or different, or the loop belongs to another session, refuse without starting a loop, doing its work or cancelling timers. Only the owner may replace its own ended loop.",
   "",
-  "If `owner_space_id` is set and differs from this space's ID, this watch was copied. Before handling an action, adopt it: never message the source loop; omit `series_timer_id` and `stall_timer_id` from the record without calling sys_timer_cancel (they belong to the source; the schema takes no null). First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note; a task whose worker belongs to the source becomes `blocked`, and this space's session asks whether to drive it here or leave it there. Conditionally set `owner_session_id` and `owner_space_id` to this session and space using `if_version`; if the stage was `watching`, set `paused` with agent `feedback` and a `status_note` that it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Resume starts this space's loop and timers; Pause or Stop need no source loop.",
+  "If `owner_space_id` is set and differs from this space's ID, this watch was copied. Before handling an action, adopt it: never message the source loop; omit `series_timer_id` and `stall_timer_id` from the record without calling sys_timer_cancel. First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note; a task whose worker belongs to the source becomes `blocked`, and this space's session asks whether to drive it here or leave it there. Conditionally set `owner_session_id` and `owner_space_id` to this session and space using `if_version`; if the stage was `watching`, set `paused` with agent `feedback` and a `status_note` that it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Resume starts this space's loop and timers; Pause or Stop need no source loop.",
   "",
   "## Flow",
   "",
@@ -1493,11 +1493,9 @@ export const KPI_KEEPER_GUIDE = [
   "",
   "## When an action fails",
   "",
-  "If an action cannot finish, report `failed` with the reason as its summary and leave the watch in a state the page can act on. The page shows the summary, and offers Check again or a different KPI when no verdict was written, so a session that ends mid-way does not leave the person stuck.",
-  "",
-  "- `evaluate_watch`: restore the stage it had before (`new`, or `not_feasible` for a re-check) and set `status_note` to the reason. Leave an earlier `plan` and `feasibility` as they were.",
-  "- `revise_plan`: leave the plan and its revision unchanged. The person's feedback stays in the conversation, so they can send it again.",
-  "- `start_watch`: if the loop was not started, leave stage `planned` and omit `owner_session_id` and `owner_space_id` if you wrote them. If the loop is running, keep stage `watching`, set `status_note` to what failed, and let the stall check wake it.",
+  "- `evaluate_watch`: restore the stage it had before (`new`, or `not_feasible` for a re-check) and set `status_note` to the reason.",
+  "- `revise_plan`: leave the plan and its revision unchanged.",
+  "- `start_watch`: if the loop was not started, leave stage `planned` and omit the owner fields you wrote. If it runs, keep `watching` and set `status_note`.",
   "",
   "## Evaluating the KPI",
   "",
@@ -1533,13 +1531,15 @@ export const KPI_KEEPER_GUIDE = [
   '4. Create a `needs_input` task for the new change and start a short triage worker (sys_session_create, a child of the loop, then sys_session_send with the change ID) that asks the person to choose investigate, a known cause, or ignore and sends the choice back to the loop, so the loop keeps running its passes while the question waits; set `session_id` on the task to that worker. Triaging a change withdraws its open questions and approvals: when the loop sees an `ignored` or `dismissed` change, it stops waiting for those answers, marks that change\'s unanswered, `todo` and `running` tasks `skipped` with the reason "withdrawn: its change was dismissed", stops their workers, and never acts on an approval for it — a rollback or flag change above all. After creating or reopening a task linked to a change, re-read the change: if it is now triaged, mark the task `skipped` with the same reason.',
   "5. Keep `status_note`, task statuses and `updated_at` current, so the page shows what is happening now.",
   "",
+  "When the pass timer fires, the space session sends the loop a request for one pass, unless a pass is still running (the newest point or `status_note` shows it). If the loop has ended, the space session runs that pass itself under the measure_now rules, parents any triage worker it starts, and says so in `status_note`.",
+  "",
   "## Investigating a change",
   "",
   "The person picks which changes to investigate: by answering the task's question, or with the change card's **Investigate** button. The space session relays the request to the loop, which starts the worker with sys_session_create as its own child (sys_session_create makes the caller the parent; sys_session_send reaches only direct children) and records the worker in the change's `session_id`. If the relay cannot be delivered, return the change to `new` and ask the person to Resume so a loop exists; never leave it `investigating` without a worker. The worker investigates read-only:",
   "",
   "1. Set the change `investigating` (with `if_version`; re-read on conflict), then investigate read-only: read the change sources in the correlation window, match candidate causes against the change's shape and timing, and record each with short evidence in `causes`.",
   "2. Write what was learned to `findings`, one line in `proposed_fix` when a next step is clear, and set `explained` with its evidence when the cause is established. If the cause cannot be established, say so in `findings` and ask the person.",
-  "3. A fix may be implemented and its pull request opened without another approval; drive it to merge-ready as review and CI allow. Merging, deploying, rolling back, changing a feature flag, and any change to shared, staging or production systems need a `needs_approval` task and the person's explicit answer.",
+  "3. A fix may be implemented and pushed to its branch. Opening its pull request needs the person's explicit approval first (a `needs_approval` task); once it is open, drive it to merge-ready as review and CI allow. Merging, deploying, rolling back, changing a feature flag, and any change to shared, staging or production systems need a `needs_approval` task and the person's explicit answer.",
   "4. After an approved fix or rollback, the next passes show whether the metric returned to its band; record that in `findings`.",
   "",
   "Never assert a cause without evidence, and never mark a change `ignored` or `dismissed` yourself; the person sets those.",
@@ -1570,6 +1570,8 @@ export const KPI_KEEPER_GUIDE = [
   "- Read a record right before replacing it, and retry on a conflict.",
   "- `series.points` holds at most 200 passes and the whole serialized UTF-8 series record must fit within 26,624 bytes plus rule-guard headroom. Thin the oldest passes the detection rule already cleared before each write, keeping the first and newest; shorten notes or labels if needed.",
   "- `changes` is capped at 12 `new` and 3 `investigating` records and 50 total. Before creating one, delete the oldest `explained`, `ignored` or `dismissed` records; keep recent ones for context.",
+  "- `tasks` is capped at 100 records. Before creating one, delete the oldest `done`, `failed` or `skipped` tasks until there is room. Never delete a `todo`, `running`, `needs_input`, `needs_approval` or `blocked` task; if no settled task is left, ask the person in the session instead of dropping work.",
+  "- The store refuses a record over 32,768 bytes (`value exceeds 32768 bytes`). A write under rules must also fit the 30,720-byte rule guard, or it fails with `This change is too large for a collection with rules`. Keep records within 26,624 bytes; on either error, shorten feedback, notes or labels and retry.",
 ].join("\n");
 
 export const KPI_KEEPER_REVISION: CreateSpaceRevisionRequest = {
@@ -1851,7 +1853,7 @@ export const KPI_KEEPER_REVISION: CreateSpaceRevisionRequest = {
         'read-only as the guide\'s "Investigating a change" section says, and ' +
         "records the worker on the change. The worker writes `findings` and `proposed_fix` back with " +
         "`if_version` and sets `explained` when the cause is established. The worker asks the person in " +
-        "its own session when it needs them. A fix pull request is allowed; merging, deploying, rolling back, feature-flag changes, " +
+        "its own session when it needs them. Opening a fix pull request needs the person's explicit approval first (a `needs_approval` task); merging, deploying, rolling back, feature-flag changes, " +
         "and changing shared, staging or production systems need a `needs_approval` task. " +
         "params.question is extra context from the person: pass it through the relay. If it cannot be " +
         "delivered (the loop ended or refuses), return the change to `new` with `if_version` " +
