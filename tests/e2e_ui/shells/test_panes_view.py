@@ -328,6 +328,80 @@ def test_a_chat_in_a_split_paints_the_lone_chat_cards_colors(
     assert page.evaluate(_CHAT_SURFACE_JS, "[data-chat-pane-body-host]") == lone
 
 
+# The floating cards' border colors: the sidebar body's, each shown main-view pane's, and the
+# active border's, read from a probe painted with it.
+_CARD_BORDERS_JS = """() => {
+  const probe = document.createElement("div");
+  probe.style.border = "1px solid var(--pane-active-border, var(--ring))";
+  document.body.append(probe);
+  const active = getComputedStyle(probe).borderTopColor;
+  probe.remove();
+  const sidebar = document.querySelector(
+    'aside[aria-label="Workspace"] [data-workspace-panel-content]'
+  );
+  const panes = [
+    ...document.querySelectorAll(
+      '[data-testid="split-panes-main-view"] [data-terminal-pane]:not([data-pane-hidden]) > div'
+    ),
+  ];
+  return {
+    active,
+    sidebar: getComputedStyle(sidebar).borderTopColor,
+    panes: panes.map((pane) => getComputedStyle(pane).borderTopColor),
+  };
+}"""
+
+
+def _expect_active_cards(page: Page, *, sidebar: bool, panes: int) -> None:
+    """Wait until the sidebar card shows the active border or not, and ``panes`` main panes do.
+    While the sidebar shows it, the split's panes show plain cards."""
+    expected = {"sidebar": sidebar, "panes": panes}
+    seen: dict[str, object] = {}
+    for _ in range(50):
+        borders = page.evaluate(_CARD_BORDERS_JS)
+        seen = {
+            "sidebar": borders["sidebar"] == borders["active"],
+            "panes": sum(color == borders["active"] for color in borders["panes"]),
+        }
+        # A pane that steps back shows a plain card: its own border at 60%, as border-border/60.
+        plain = not sidebar or all(color.endswith("/ 0.6)") for color in borders["panes"])
+        if seen == expected and plain:
+            return
+        page.wait_for_timeout(100)
+    raise AssertionError(f"active card borders {seen}, expected {expected}: {borders}")
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_the_active_card_border_follows_the_keyboard_into_the_workspace_sidebar(
+    page: Page, panes_session: tuple[str, str], scheme: str
+) -> None:
+    """Floating beside a split, the workspace sidebar's card shows the active border while it has
+    the keyboard, and the split's focused pane takes it back once the keyboard returns. Beside a
+    lone pane, as before, no card shows it."""
+    page.emulate_media(color_scheme=scheme)
+    base_url, session_id = panes_session
+    _open(page, base_url, session_id, floating=True)
+    _select_view(page, "terminal")
+    panes = _main_panes(page)
+    agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    open_right_rail(page)
+    sidebar_body = page.get_by_role("complementary", name="Workspace").locator(
+        "[data-workspace-panel-content]"
+    )
+    sidebar_body.click(position={"x": 40, "y": 200})
+    _expect_active_cards(page, sidebar=False, panes=0)
+
+    shell = _split_from(page, panes, agent)
+    expect(shell).to_be_focused(timeout=30_000)
+    _expect_active_cards(page, sidebar=False, panes=1)
+
+    sidebar_body.click(position={"x": 40, "y": 200})
+    _expect_active_cards(page, sidebar=True, panes=0)
+
+    shell.focus()
+    _expect_active_cards(page, sidebar=False, panes=1)
+
+
 def test_a_tabs_sidebar_shell_splits_keeps_both_shells_through_a_reload_and_closes_whole(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
