@@ -1,6 +1,7 @@
 import {
   BellIcon,
   BellOffIcon,
+  Columns3Icon,
   MessageCirclePlusIcon,
   MoreHorizontalIcon,
   PencilIcon,
@@ -10,7 +11,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useRef } from "react";
+import { useCallback, useRef, useState } from "react";
 import { create } from "zustand";
 import { ProjectLandingIcon } from "@/components/ProjectIconPicker";
 import { useProjectHomePaletteCommands } from "@/projectHome/useProjectHomePaletteCommands";
@@ -37,6 +38,7 @@ import { useProjectFolderMenu } from "@/shell/Sidebar";
 import { projectHomePath } from "./projectHomeNavigation";
 import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
 import { FactoryProjectActions } from "./FactoryProjectActions";
+import { FactoryStagesDialog } from "./FactoryStagesDialog";
 
 interface ProjectComposerState {
   open: boolean;
@@ -204,7 +206,12 @@ function ProjectHomeActionsMenu({
     (_oldName, newName) => navigate(projectHomePath(newName), { replace: true }),
     () => navigate("/", { replace: true }),
   );
-  const { canCreateSession } = useFactoryProject(projectName);
+  const factory = useFactoryProject(projectName);
+  const { canCreateSession } = factory;
+  const stagesProjectId = factory.canEdit ? factory.projectId : null;
+  const [editingStages, setEditingStages] = useState(false);
+  // Set as the menu closes, so its focus return doesn't pull focus out of the dialog.
+  const openingStages = useRef(false);
   const openComposer = useOpenProjectComposer(projectName, canCreateSession);
   useProjectHomePaletteCommands(
     projectName,
@@ -214,7 +221,8 @@ function ProjectHomeActionsMenu({
   const buttonClass = cn("text-muted-foreground", isMobile && "mobile-touch-target");
   const iconClass = isMobile ? "size-5" : undefined;
   const itemClass = cn("mobile-touch-target", isMobile && "gap-2.5 px-2.5 py-2");
-  if (!ownerActions) return null;
+  // A shared project's Editor still edits its stages; the rest is the owner's.
+  if (!ownerActions && stagesProjectId === null) return null;
   return (
     <div className={isMobile ? "contents" : "flex shrink-0 items-center gap-0.5"}>
       {ownerActions && (
@@ -260,7 +268,15 @@ function ProjectHomeActionsMenu({
             MOBILE_GLASS_SURFACE,
             isMobile && "w-[calc(100vw-2rem)] max-w-[calc(100vw-2rem)]",
           )}
-          onCloseAutoFocus={actions.onCloseAutoFocus}
+          onCloseAutoFocus={(event) => {
+            if (!openingStages.current) {
+              actions.onCloseAutoFocus(event);
+              return;
+            }
+            event.preventDefault();
+            openingStages.current = false;
+            setEditingStages(true);
+          }}
         >
           {isMobile && <SessionMenuHeader title={projectName} />}
           {ownerActions && (
@@ -269,7 +285,18 @@ function ProjectHomeActionsMenu({
               Rename project
             </DropdownMenuItem>
           )}
-          {actions.mute && (
+          {stagesProjectId !== null && (
+            <DropdownMenuItem
+              className={itemClass}
+              onSelect={() => {
+                openingStages.current = true;
+              }}
+            >
+              <Columns3Icon className="size-3.5" />
+              Edit stages
+            </DropdownMenuItem>
+          )}
+          {ownerActions && actions.mute && (
             <DropdownMenuItem
               className={itemClass}
               data-testid="mute-project"
@@ -300,6 +327,9 @@ function ProjectHomeActionsMenu({
         </DropdownMenuContent>
       </DropdownMenu>
       {dialogs}
+      {editingStages && stagesProjectId !== null && (
+        <FactoryStagesDialog projectId={stagesProjectId} onClose={() => setEditingStages(false)} />
+      )}
     </div>
   );
 }

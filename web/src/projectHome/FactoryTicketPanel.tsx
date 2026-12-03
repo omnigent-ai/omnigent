@@ -18,7 +18,9 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
@@ -36,6 +38,7 @@ import {
   type TicketEdit,
   type TicketEvent,
 } from "@/lib/factoryApi";
+import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
 import { Link } from "@/lib/routing";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import type { LanePage } from "./FactoryTicketBoard";
@@ -125,17 +128,29 @@ export function FactoryTicketPanel({
                 <SelectValue>{stage?.name ?? ticket.stage_id}</SelectValue>
               </SelectTrigger>
               <SelectContent position="popper" side="bottom" align="start">
-                {stages.map((candidate) => (
-                  <SelectItem key={candidate.id} value={candidate.id}>
-                    {candidate.name}
-                  </SelectItem>
-                ))}
+                {activeStages(stages).length > 0 && (
+                  <SelectGroup>
+                    {activeStages(stages).map((candidate) => (
+                      <SelectItem key={candidate.id} value={candidate.id}>
+                        {candidate.name}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                )}
+                <SelectGroup>
+                  <SelectLabel>Finish as</SelectLabel>
+                  {endStages(stages).map((candidate) => (
+                    <SelectItem key={candidate.id} value={candidate.id}>
+                      {candidate.name}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
               </SelectContent>
             </Select>
           ) : (
             <Badge variant="outline">{stage?.name ?? ticket.stage_id}</Badge>
           )}
-          {canEdit && stages.length > 1 && stages.at(-1)?.id === ticket.stage_id && (
+          {canEdit && stages.length > 1 && isEndStage(stages, stage) && (
             <Button
               size="sm"
               variant="outline"
