@@ -812,6 +812,11 @@ def test_mysql_event_queries_use_indexes(
 def test_a_reply_settles_one_bounded_page_of_handoffs_in_each_state(
     store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
     monkeypatch.setattr(ticket_store, "EVENT_PAGE_MAX", 2)
     ticket = _create(store, project, "Handoffs")
     worker, other = uuid.uuid4().hex, uuid.uuid4().hex
@@ -842,7 +847,11 @@ def test_a_reply_settles_one_bounded_page_of_handoffs_in_each_state(
         def edit(*_: Any) -> TicketChange:
             return TicketChange(comment={"text": "Answered."}, settles_handoffs_for=by)
 
-        with _statements(store) as statements:
+        def refuse_single(_value: bytes) -> Any:
+            pytest.fail("reply autoflushed an unbatched envelope")
+
+        with monkeypatch.context() as patch, _statements(store) as statements:
+            patch.setattr(cipher, "encrypt", refuse_single)
             assert store.edit_ticket(project, ticket.id, actor=AGENT, edit=edit) is not None
         return [s for s in _selects(statements) if "notification_state" in s]
 
@@ -894,6 +903,8 @@ def test_a_reply_settles_one_bounded_page_of_handoffs_in_each_state(
     assert store.awaiting_worker(project, ticket.id, session_id=worker)
     assert len(reply(worker)) == 2
     assert list(handoffs().values()) == [done] * 7
+
+    assert len(reply(worker)) == 2
 
 
 def test_sessions_link_once_and_page_by_session_id(

@@ -1338,8 +1338,7 @@ def _awaiting_events(
         )
         if lock:
             stmt = stmt.with_for_update()
-        if rows:
-            flush_envelope_rows(session)
+        flush_envelope_rows(session)
         rows += select_envelope_rows(session, stmt, SqlProjectTicketEvent)
     return rows
 

@@ -3755,33 +3755,21 @@ def create_app(
     @app.exception_handler(EnvelopeCipherUnavailableError)
     @app.exception_handler(EnvelopeDecodeError)
     async def _handle_envelope_error(
-        _request: Request, exc: EnvelopeCipherUnavailableError | EnvelopeDecodeError
+        request: Request, exc: EnvelopeCipherUnavailableError | EnvelopeDecodeError
     ) -> JSONResponse:
         unavailable = isinstance(exc, EnvelopeCipherUnavailableError)
         code = (
             ErrorCode.STORAGE_UNAVAILABLE if unavailable else ErrorCode.STORED_CONTENT_UNREADABLE
         )
-        status = 503 if unavailable else 500
-        add_audit_attrs(
-            code=code,
-            http_status=str(status),
-            error_category=ErrorCategory.SERVER.value,
-            error_impact=(ErrorImpact.TRANSIENT if unavailable else ErrorImpact.BLOCKING).value,
-            error_phase=ErrorPhase.REQUEST.value,
+        message = (
+            "Stored content is temporarily unavailable."
+            if unavailable
+            else "Stored content could not be read."
         )
-        _logger.warning("Envelope storage request failed: %s", code)
-        return JSONResponse(
-            status_code=status,
-            content={
-                "error": {
-                    "code": code,
-                    "message": "Stored content is temporarily unavailable."
-                    if unavailable
-                    else "Stored content could not be read.",
-                }
-            },
-            headers={"Retry-After": "1"} if unavailable else None,
-        )
+        response = await _handle_omnigent_error(request, OmnigentError(message, code=code))
+        if unavailable:
+            response.headers["Retry-After"] = "1"
+        return response
 
     @app.exception_handler(StatementError)
     async def _handle_statement_error(

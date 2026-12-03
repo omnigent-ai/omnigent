@@ -871,3 +871,28 @@ def test_identity_pages_batch_their_names_and_instructions(
         store.create_identity(project, name="Not committed", actor_user_id=OWNER)
     cipher.failure = None
     assert len(store.list_identities(project).items) == 3
+
+
+@pytest.mark.parametrize("update", [False, True])
+def test_identity_storage_size_failure_is_validation_error(
+    store: SqlAlchemyProjectIdentityStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    update: bool,
+) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    role = store.create_identity(project, name="Before", actor_user_id=OWNER)
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    monkeypatch.setattr(
+        cipher, "encrypt_many", lambda _workspace, values: [({}, b"x" * 20_000) for _ in values]
+    )
+    with pytest.raises(OmnigentError) as caught:
+        if update:
+            store.update_identity(project, role.id, name="After", actor_user_id=OWNER)
+        else:
+            store.create_identity(project, name="After", actor_user_id=OWNER)
+    assert caught.value.http_status == 400
+    assert store.get_identity(project, role.id).name == "Before"

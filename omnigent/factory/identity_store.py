@@ -32,7 +32,7 @@ from omnigent.db.db_models import (
     SqlProjectIdentity,
     current_workspace_id,
 )
-from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, open_text_envelopes
+from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopeSizeError, open_text_envelopes
 from omnigent.db.envelope_rows import (
     flush_envelope_rows,
     get_envelope_row,
@@ -369,6 +369,8 @@ def _forget_identity(project: SqlProject, identity_id: str) -> None:
 def _sized(write: Callable[[], _T]) -> _T:
     try:
         return write()
+    except EnvelopeSizeError as exc:
+        raise _invalid(str(exc)) from exc
     except StatementError as exc:
         if isinstance(exc.orig, ValueError):
             raise _invalid(str(exc.orig)) from exc
