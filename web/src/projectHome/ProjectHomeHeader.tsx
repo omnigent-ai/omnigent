@@ -46,6 +46,16 @@ export const useProjectComposerStore = create<ProjectComposerState>((set) => ({
   setOpen: (open) => set({ open }),
 }));
 
+function useOpenProjectComposer(projectName: string) {
+  const isMobile = useIsMobileViewport();
+  const navigate = useNavigate();
+  const setOpen = useProjectComposerStore((state) => state.setOpen);
+  return useCallback(() => {
+    if (isMobile) void navigate(`/?project=${encodeURIComponent(projectName)}`);
+    else setOpen(true);
+  }, [isMobile, navigate, projectName, setOpen]);
+}
+
 interface ProjectBoardSearchState {
   query: string;
   setQuery: (query: string) => void;
@@ -93,8 +103,7 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
 /** The header's right-hand actions; phones add the project actions as the session page's icon buttons. */
 export function ProjectHomeHeaderActions({ projectName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
-  const navigate = useNavigate();
-  const setComposerOpen = useProjectComposerStore((state) => state.setOpen);
+  const openComposer = useOpenProjectComposer(projectName);
   const { projectId, pending, error, canEdit } = useFactoryProject(projectName);
   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
   if (pending || error) searchLabel = "Search project";
@@ -102,14 +111,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
     <>
       <ProjectBoardSearch label={searchLabel} />
       {projectId !== null && canEdit ? (
-        <FactoryProjectActions
-          key={projectId}
-          projectId={projectId}
-          onNewSession={() => {
-            if (isMobile) void navigate(`/?project=${encodeURIComponent(projectName)}`);
-            else setComposerOpen(true);
-          }}
-        />
+        <FactoryProjectActions key={projectId} projectId={projectId} onNewSession={openComposer} />
       ) : (
         <ProjectNewSessionButton projectName={projectName} />
       )}
@@ -130,16 +132,8 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
     (_oldName, newName) => navigate(projectHomePath(newName), { replace: true }),
     () => navigate("/", { replace: true }),
   );
-  const setComposerOpen = useProjectComposerStore((state) => state.setOpen);
-  useProjectHomePaletteCommands(
-    projectName,
-    actions,
-    // As the New session button: the floating composer, or the full-screen one on phones.
-    useCallback(() => {
-      if (isMobile) void navigate(`/?project=${encodeURIComponent(projectName)}`);
-      else setComposerOpen(true);
-    }, [isMobile, navigate, projectName, setComposerOpen]),
-  );
+  const openComposer = useOpenProjectComposer(projectName);
+  useProjectHomePaletteCommands(projectName, actions, openComposer);
   const buttonClass = cn("text-muted-foreground", isMobile && "mobile-touch-target");
   const iconClass = isMobile ? "size-5" : undefined;
   const itemClass = cn("mobile-touch-target", isMobile && "gap-2.5 px-2.5 py-2");
@@ -273,7 +267,7 @@ export function ProjectBoardSearch({ label = "Filter sessions" }: { label?: stri
  */
 export function ProjectNewSessionButton({ projectName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
-  const navigate = useNavigate();
+  const openComposer = useOpenProjectComposer(projectName);
   const open = useProjectComposerStore((state) => state.open);
   const setOpen = useProjectComposerStore((state) => state.setOpen);
   if (isMobile) {
@@ -284,7 +278,7 @@ export function ProjectNewSessionButton({ projectName }: { projectName: string }
         aria-label="New session"
         data-testid="project-new-session-button"
         className="mobile-touch-target text-muted-foreground"
-        onClick={() => navigate(`/?project=${encodeURIComponent(projectName)}`)}
+        onClick={openComposer}
       >
         <MessageCirclePlusIcon className="size-5" />
       </MobileHeaderButton>
@@ -294,7 +288,7 @@ export function ProjectNewSessionButton({ projectName }: { projectName: string }
     <Button
       aria-expanded={open}
       data-testid="project-new-session-button"
-      onClick={() => setOpen(!open)}
+      onClick={() => (open ? setOpen(false) : openComposer())}
     >
       <MessageCirclePlusIcon />
       New session

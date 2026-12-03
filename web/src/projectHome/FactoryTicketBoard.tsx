@@ -241,12 +241,10 @@ function FactoryTicketBoard({
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {searchTerm !== "" && (
         <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
-          {searchTerm !== "" && (
-            <p className="text-sm text-muted-foreground" aria-live="polite">
-              {searchStatus}
-            </p>
-          )}
-          {searchTerm !== "" && search.isError && (
+          <p className="text-sm text-muted-foreground" aria-live="polite">
+            {searchStatus}
+          </p>
+          {search.isError && (
             <Button
               variant="outline"
               size="xs"
