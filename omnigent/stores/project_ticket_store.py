@@ -5,7 +5,7 @@ from __future__ import annotations
 import builtins
 import re
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import batched
@@ -227,6 +227,20 @@ def _stages(project: SqlProject) -> TicketStages:
     return TicketStages.model_validate(
         with_configured_outcomes(project.ticket_stages, _decode_config(project.config))
     )
+
+
+def _finished_at(history: Sequence[Mapping[str, Any]]) -> int | None:
+    """When a ticket entered the end stages it's in now, as ``project_kpis.completed_at`` has it.
+
+    ``None`` when it isn't in one, or was created in one and never moved into one.
+    """
+    since = None
+    for entry in reversed(history):
+        if not entry["is_complete"]:
+            break
+        if not entry.get("created"):
+            since = entry["at"]
+    return since
 
 
 def _inherit_end_stages(body: UpdateTicketStages, current: TicketStages) -> TicketStages:
@@ -1106,16 +1120,16 @@ class ProjectTicketStore:
     def completed_since(
         self, project_id: str, since_epoch: int, *, user_id: str | None
     ) -> builtins.set[str]:
-        """Tickets now in a completed stage that last entered it at or after *since_epoch*."""
+        """Tickets now in an end stage that finished at or after *since_epoch*.
+
+        A ticket finished when it entered the end stages it's in now, so moving it between
+        end stages, such as from Merged to Cancelled, keeps that date.
+        """
+        histories = self.stage_histories(project_id, user_id=user_id, since_epoch=since_epoch)
         return {
             ticket_id
-            for ticket_id, history in self.stage_histories(
-                project_id, user_id=user_id, since_epoch=since_epoch
-            ).items()
-            if history
-            and history[-1]["is_complete"]
-            and not history[-1].get("created")
-            and history[-1]["at"] >= since_epoch
+            for ticket_id, history in histories.items()
+            if (finished := _finished_at(history)) is not None and finished >= since_epoch
         }
 
     def activity_actors(

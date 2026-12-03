@@ -963,6 +963,37 @@ def test_several_end_stages_finish_tickets_and_keep_outcomes_out_of_the_document
     assert "ticket_outcomes" not in projects.get(project.id, user_id="alice").config
 
 
+def test_finished_since_dates_a_ticket_by_when_it_entered_the_end_stages(board, monkeypatch):
+    tickets, _, project = board
+    actor = TicketActor("alice")
+    clock = {"now": 1_000}
+    monkeypatch.setattr(project_ticket_store, "now_epoch", lambda: clock["now"])
+    stages = [
+        {"id": "open", "name": "Open"},
+        {"id": "merged", "name": "Merged", "is_complete": True},
+        {"id": "cancelled", "name": "Cancelled", "is_complete": True, "outcome": "cancelled"},
+    ]
+    tickets.update_stages(project.id, UpdateTicketStages(stages=stages), actor)
+    moved = tickets.create(project.id, CreateTicket(title="Merged, then cancelled"), actor)
+    reopened = tickets.create(project.id, CreateTicket(title="Reopened, then merged"), actor)
+    clock["now"] = 2_000
+    for ticket in (moved, reopened):
+        tickets.update(project.id, ticket["id"], UpdateTicket(stage_id="merged"), actor)
+    clock["now"] = 3_000
+    tickets.update(project.id, moved["id"], UpdateTicket(stage_id="cancelled"), actor)
+    tickets.update(project.id, reopened["id"], UpdateTicket(stage_id="open"), actor)
+    clock["now"] = 4_000
+    tickets.update(project.id, reopened["id"], UpdateTicket(stage_id="merged"), actor)
+
+    # Moving between end stages keeps the date it finished; reopening starts a new one.
+    assert tickets.completed_since(project.id, 2_000, user_id="alice") == {
+        moved["id"],
+        reopened["id"],
+    }
+    assert tickets.completed_since(project.id, 2_500, user_id="alice") == {reopened["id"]}
+    assert tickets.completed_since(project.id, 4_001, user_id="alice") == set()
+
+
 def test_stage_moves_preserve_ordinary_content_and_human_labels(board):
     tickets, _, project = board
     actor = TicketActor("alice")
