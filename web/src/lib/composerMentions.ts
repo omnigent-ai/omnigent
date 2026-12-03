@@ -685,9 +685,9 @@ export function mergeTaggedDrafts(
     sessions.push({ ...session, token: next });
     claim(token, next);
   }
-  // Scan both namespaces so a longer token is never split by a shorter rename.
+  // Scan every token of ``second`` so a longer one is never split by a shorter rename.
   let text = second.text;
-  for (const range of findMentionTokens(text, [...secondTokens, ...taken]).reverse()) {
+  for (const range of findMentionTokens(text, secondTokens).reverse()) {
     const next = renamed.get(range.token);
     if (next !== undefined) text = text.slice(0, range.start) + next + text.slice(range.end);
   }

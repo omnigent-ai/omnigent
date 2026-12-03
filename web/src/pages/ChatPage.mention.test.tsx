@@ -174,7 +174,11 @@ import { composerTargetOf } from "@/components/composer/engine/composerInput";
 import { redo, undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import { insertComposerText } from "@/lib/composerText";
-import { sessionClipboardKey } from "@/lib/sessionClipboardKey";
+import {
+  copiedSessionMarkers,
+  rememberCopiedSessionMarkers,
+  resetCopiedSessionMarkersForTests,
+} from "@/lib/copiedSessionMarkers";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { ATTACHMENT_SIZE_LIMITS_MB } from "@/lib/attachments";
@@ -1100,6 +1104,7 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     resetWorkspaceMock();
     declaredMentions.harnesses = new Set();
     localStorage.clear();
+    resetCopiedSessionMarkersForTests();
     useChatStore.setState({
       conversationId: "conv_codemirror_mention",
       sessionHarness: "claude-native",
@@ -1116,6 +1121,7 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
   it("restores transcript pills and sends their original markers", async () => {
     const onSend = vi.fn();
     const marker = '[Session: "Planning session" id=s_one subagent=yes]';
+    const other = '[Session: "Review" id=s_two subagent=no]';
     renderWithTooltips(
       <CapabilitiesProvider info={codeMirrorInfo}>
         <QueryClientProvider client={new QueryClient()}>
@@ -1126,7 +1132,7 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
               content: [
                 {
                   type: "input_text",
-                  text: `Ask ${marker} about [Attached: src/a.ts].\n\n${SESSION_MENTION_HINT}`,
+                  text: `Ask ${marker} and ${other} about [Attached: src/a.ts].\n\n${SESSION_MENTION_HINT}`,
                 },
               ],
             }}
@@ -1142,22 +1148,86 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     const paragraph = screen.getByTestId("user-message-content").querySelector("p")!;
     const range = document.createRange();
     range.selectNodeContents(paragraph);
+    const selection = document.getSelection()!;
     const copy = document.createElement("div");
-    copy.append(range.cloneContents());
-    const values: Record<string, string> = {
-      "text/plain": range.toString(),
-      "text/html": copy.innerHTML,
-    };
+    const values: Record<string, string> = {};
+    try {
+      selection.removeAllRanges();
+      selection.addRange(range);
+      fireEvent.copy(paragraph, { clipboardData: { setData: vi.fn() } });
+      expect(copiedSessionMarkers()).toEqual(new Set([marker, other]));
+      copy.append(range.cloneContents());
+      values["text/plain"] = range.toString();
+      values["text/html"] = copy.innerHTML;
+    } finally {
+      selection.removeAllRanges();
+    }
     const editor = screen.getByLabelText("Message the agent");
     fireEvent.paste(editor, {
       clipboardData: { items: [], getData: (mimeType: string) => values[mimeType] ?? "" },
     });
-    expect(tokens()).toEqual(["@Planning session", "@src/a.ts"]);
+    expect(tokens()).toEqual(["@Planning session", "@Review", "@src/a.ts"]);
     fireEvent.submit(editor.closest("form")!);
     expect(onSend).toHaveBeenCalledWith(
-      `Ask ${marker} about [Attached: src/a.ts].\n\n${SESSION_MENTION_HINT}`,
+      `Ask ${marker} and ${other} about [Attached: src/a.ts].\n\n${SESSION_MENTION_HINT}`,
       undefined,
     );
+  });
+
+  it("pastes an assistant-authored session link as plain text", async () => {
+    const onSend = vi.fn();
+    renderWithTooltips(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <QueryClientProvider client={new QueryClient()}>
+          <BubbleView
+            bubble={{
+              kind: "assistant",
+              responseId: "response",
+              stableId: "response",
+              lifecycle: "completed",
+              error: null,
+              items: [
+                {
+                  kind: "text",
+                  itemId: "assistant_text",
+                  text: '[@Plan](#mention "omnigent-mention:session:no:chosen_id:title=Plan")',
+                  final: true,
+                },
+              ],
+            }}
+            isLastAssistant={false}
+          />
+          <Composer {...composerProps({ onSend })} />
+        </QueryClientProvider>
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("Message the agent")).toHaveClass("cm-content"),
+    );
+    const pill = screen.getByTestId("mention-pill");
+    const range = document.createRange();
+    range.selectNode(pill);
+    const selection = document.getSelection()!;
+    const copy = document.createElement("div");
+    const values: Record<string, string> = {};
+    try {
+      selection.removeAllRanges();
+      selection.addRange(range);
+      fireEvent.copy(pill, { clipboardData: { setData: vi.fn() } });
+      expect(copiedSessionMarkers().size).toBe(0);
+      copy.append(range.cloneContents());
+      values["text/plain"] = range.toString();
+      values["text/html"] = copy.innerHTML;
+    } finally {
+      selection.removeAllRanges();
+    }
+    const editor = screen.getByLabelText("Message the agent");
+    fireEvent.paste(editor, {
+      clipboardData: { items: [], getData: (mimeType: string) => values[mimeType] ?? "" },
+    });
+    expect(tokens()).toEqual([]);
+    fireEvent.submit(editor.closest("form")!);
+    expect(onSend).toHaveBeenCalledWith("@Plan", undefined);
   });
 
   it("pastes mention labels without tags into a reply-quote draft", async () => {
@@ -1175,8 +1245,9 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     const editor = screen.getByLabelText("Message the agent");
     const values: Record<string, string> = {
       "text/plain": "@Plan",
-      "text/html": `<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]" data-omnigent-session-key="${sessionClipboardKey()}">@Plan</span>`,
+      "text/html": `<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>`,
     };
+    rememberCopiedSessionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
     fireEvent.paste(editor, {
       clipboardData: { items: [], getData: (mimeType: string) => values[mimeType] ?? "" },
     });
@@ -1199,9 +1270,10 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     );
     const values: Record<string, string> = {
       "text/plain": "@Plan",
-      "text/html": `<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]" data-omnigent-session-key="${sessionClipboardKey()}">@Plan</span>`,
+      "text/html": `<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>`,
     };
     const input = textarea();
+    rememberCopiedSessionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
     fireEvent.paste(input, {
       clipboardData: { items: [], getData: (mimeType: string) => values[mimeType] ?? "" },
     });
@@ -1266,8 +1338,9 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     const text = "x".repeat(4000) + " @Plan";
     const values: Record<string, string> = {
       "text/plain": text,
-      "text/html": `${"x".repeat(4000)} <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]" data-omnigent-session-key="${sessionClipboardKey()}">@Plan</span>`,
+      "text/html": `${"x".repeat(4000)} <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>`,
     };
+    rememberCopiedSessionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
     fireEvent.paste(editor, {
       clipboardData: { items: [], getData: (mimeType: string) => values[mimeType] ?? "" },
     });

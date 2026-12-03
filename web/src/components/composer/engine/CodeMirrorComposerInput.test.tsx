@@ -9,16 +9,18 @@ import {
 } from "@codemirror/commands";
 import { Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { act, fireEvent, render, renderHook, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import userEvents from "@testing-library/user-event";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import { MENTION_TOKEN_CLASS } from "@/components/composer/MentionTokenOverlay";
 import { insertComposerText, insertPastedText } from "@/lib/composerText";
 import { quoteLine } from "@/lib/replyDraftDocument";
-import { useMentionBrowser } from "@/hooks/useMentionBrowser";
 import { readMentionClipboard } from "@/lib/composerMentionClipboard";
-import { sessionClipboardKey } from "@/lib/sessionClipboardKey";
+import {
+  copiedSessionMarkers,
+  resetCopiedSessionMarkersForTests,
+} from "@/lib/copiedSessionMarkers";
 import { CodeMirrorComposerInput } from "./testing/codeMirrorComposer";
 import { COMPOSER_EDITING_KEYMAP, leadingCommandSpan } from "./CodeMirrorComposerInput";
 import {
@@ -850,21 +852,9 @@ describe("CodeMirrorComposerInput reply quotes", () => {
   it("copies, drags and cuts quotes as markdown", () => {
     const value = lines("Intro", b, "Reply @readme.md");
     const markdown = lines("Intro", "> Beta", "> more", "Reply @readme.md");
-    const { result } = renderHook(() =>
-      useMentionBrowser({
-        mention: null,
-        setMention: () => {},
-        mentionEntries: [],
-        text: value,
-        setText: () => {},
-        textareaRef: { current: null },
-        hasReplyQuotes: true,
-        initialMentions: { files: [{ path: "readme.md", isDir: false }], sessions: [] },
-      }),
-    );
     const { content, caretAt, target, run } = mountQuotes(value, {
       mentionTokens: ["@readme.md"],
-      clipboardMentions: result.current.clipboardMentions,
+      clipboardMentions: { mentions: undefined, paste: vi.fn(() => false) },
     });
     try {
       act(() => target().focus());
@@ -918,6 +908,10 @@ describe("CodeMirrorComposerInput reply quotes", () => {
 });
 
 describe("mention clipboard events", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    resetCopiedSessionMarkersForTests();
+  });
   const mentions = { files: [{ path: "readme.md", isDir: false }], sessions: [] };
   const html =
     '<span data-omnigent-token="@readme.md" data-omnigent-mention="[Attached: readme.md]">@readme.md</span>';
@@ -1014,7 +1008,7 @@ describe("mention clipboard events", () => {
       readMentionClipboard(
         transfer.getData("text/plain"),
         transfer.getData("text/html"),
-        sessionClipboardKey(),
+        copiedSessionMarkers(),
       ),
     ).not.toBeNull();
     fireEvent.paste(content, { clipboardData: transfer });
@@ -1022,18 +1016,55 @@ describe("mention clipboard events", () => {
     expect(clipboardMentions.paste).not.toHaveBeenCalled();
   });
 
-  it.each([null, "wrong-key"])("pastes a session with an untrusted key as plain text", (key) => {
+  it("pastes an unknown session marker as plain text", () => {
     const clipboardMentions = capability();
     const onPaste = vi.fn((event: ComposerPasteEvent) => {
       insertPastedText(event);
     });
     const { content, target } = mount({ onPaste, clipboardMentions });
-    const attribute = key ? ` data-omnigent-session-key="${key}"` : "";
-    const session = `<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]"${attribute}>@Plan</span>`;
+    const session =
+      '<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>';
     fireEvent.paste(content, { clipboardData: data("@Plan", [], session) });
     expect(clipboardMentions.paste).not.toHaveBeenCalled();
     expect(onPaste).toHaveBeenCalledOnce();
     expect(target().value).toBe("@Plan");
+  });
+
+  it.each(["copy", "cut"] as const)("recovers a session after composer %s", (kind) => {
+    const session = { id: "s_one", title: "Plan", isSubagent: false };
+    const source = mount({
+      value: "@Plan",
+      mentionTokens: ["@Plan"],
+      clipboardMentions: { mentions: { files: [], sessions: [session] }, paste: vi.fn() },
+    });
+    const destinationCapability = capability();
+    const destination = mount({ clipboardMentions: destinationCapability });
+    const values = new Map<string, string>();
+    const clipboardData = {
+      items: [],
+      setData: (type: string, value: string) => values.set(type, value),
+      getData: (type: string) => values.get(type) ?? "",
+    };
+    try {
+      act(() => {
+        source.target().focus();
+        source.target().setSelectionRange(0, 5);
+      });
+      fireEvent[kind](source.content, { clipboardData });
+      if (kind === "cut") expect(source.target().value).toBe("");
+      fireEvent.paste(destination.content, { clipboardData });
+      expect(destinationCapability.paste).toHaveBeenCalledOnce();
+      expect(destinationCapability.paste).toHaveBeenCalledWith(
+        destination.target(),
+        expect.objectContaining({
+          mentions: expect.objectContaining({
+            sessions: [expect.objectContaining({ id: "s_one" })],
+          }),
+        }),
+      );
+    } finally {
+      document.getSelection()?.removeAllRanges();
+    }
   });
 
   it("recovers mentions before normal paste", () => {

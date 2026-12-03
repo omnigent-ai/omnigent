@@ -14,7 +14,7 @@ import {
   type LiveMentions,
   type TaggedMentions,
 } from "@/lib/composerMentions";
-import { SESSION_CLIPBOARD_KEY_ATTRIBUTE, sessionClipboardKey } from "@/lib/sessionClipboardKey";
+import { rememberCopiedSessionMarkers } from "@/lib/copiedSessionMarkers";
 
 const MARKER_ATTRIBUTE = "data-omnigent-mention";
 const TOKEN_ATTRIBUTE = "data-omnigent-token";
@@ -37,8 +37,21 @@ export function copySelectedTranscriptChip(
   >,
 ): void {
   const selection = document.getSelection();
-  if (event.defaultPrevented || !event.clipboardData || !selection || selection.rangeCount !== 1)
+  const container = event.currentTarget;
+  if (
+    !selection ||
+    selection.isCollapsed ||
+    !selection.rangeCount ||
+    !(container instanceof Element)
+  )
     return;
+  // shortcut: selections starting outside a user bubble are not recorded; broaden capture to support them.
+  const copied = Array.from(container.querySelectorAll(`[${MARKER_ATTRIBUTE}]`))
+    .filter((chip) => selection.containsNode(chip, true))
+    .map((chip) => chip.getAttribute(MARKER_ATTRIBUTE)!)
+    .filter((marker) => marker.startsWith("[Session: "));
+  rememberCopiedSessionMarkers(copied);
+  if (event.defaultPrevented || !event.clipboardData || selection.rangeCount !== 1) return;
   const node = selection.getRangeAt(0).commonAncestorContainer;
   const element = node instanceof Element ? node : node.parentElement;
   const chip = element?.closest(`[${MARKER_ATTRIBUTE}][${TOKEN_ATTRIBUTE}]`);
@@ -78,13 +91,13 @@ export function copyMentionSelection(
   if (!ranges.length) return false;
   const container = document.createElement("div");
   let cursor = from;
+  const copiedSessions: string[] = [];
   for (const range of ranges) {
     container.append(document.createTextNode(text.slice(cursor, range.start)));
     const chip = document.createElement("span");
     chip.setAttribute(MARKER_ATTRIBUTE, markers.get(range.token)!);
     chip.setAttribute(TOKEN_ATTRIBUTE, range.token);
-    if (sessions.has(range.token))
-      chip.setAttribute(SESSION_CLIPBOARD_KEY_ATTRIBUTE, sessionClipboardKey());
+    if (sessions.has(range.token)) copiedSessions.push(markers.get(range.token)!);
     chip.textContent = range.token;
     container.append(chip);
     cursor = range.end;
@@ -92,6 +105,7 @@ export function copyMentionSelection(
   container.append(document.createTextNode(text.slice(cursor, to)));
   clipboard.setData("text/plain", text.slice(from, to));
   clipboard.setData("text/html", container.innerHTML);
+  rememberCopiedSessionMarkers(copiedSessions);
   return true;
 }
 
@@ -113,7 +127,7 @@ export interface MentionClipboardDraft {
 export function readMentionClipboard(
   clipboardText: string,
   html: string,
-  sessionKey: string,
+  copiedMarkers: ReadonlySet<string>,
 ): MentionClipboardDraft | null {
   if (!clipboardText || !html.includes(MARKER_ATTRIBUTE)) return null;
   const plain = clipboardText.replace(/\r\n?/g, "\n");
@@ -168,8 +182,7 @@ export function readMentionClipboard(
     if (sessions.length + files.length !== 1) continue;
     let token: string;
     if (sessions.length) {
-      if (!sessionKey || chip.getAttribute(SESSION_CLIPBOARD_KEY_ATTRIBUTE) !== sessionKey)
-        continue;
+      if (!copiedMarkers.has(marker)) continue;
       const session = sessions[0]!;
       if (sessionMentionMarker(session) !== marker) continue;
       token = sessionMentionToken(session, []);

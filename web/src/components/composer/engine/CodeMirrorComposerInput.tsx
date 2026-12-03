@@ -49,7 +49,7 @@ import {
 import { cn } from "@/lib/utils";
 import { clipboardFiles } from "@/lib/attachments";
 import { copyMentionSelection, readMentionClipboard } from "@/lib/composerMentionClipboard";
-import { sessionClipboardKey } from "@/lib/sessionClipboardKey";
+import { copiedSessionMarkers } from "@/lib/copiedSessionMarkers";
 
 import type {
   ComposerEditorSurface,
@@ -838,7 +838,7 @@ function CodeMirrorComposer({
                   const draft = readMentionClipboard(
                     text,
                     clipboard.getData("text/html"),
-                    sessionClipboardKey(),
+                    copiedSessionMarkers(),
                   );
                   if (draft && capability.paste(surfaceRef.current!, draft)) {
                     pasteEvent.preventDefault();

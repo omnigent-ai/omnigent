@@ -69,7 +69,7 @@ export function parseMentionPillTitle(title: unknown): MentionPillTarget | null 
     try {
       target.marker = decodeURIComponent(encodedMarker);
     } catch {
-      /* Keep the file target. */
+      /* A malformed marker should not hide the file link. */
     }
   }
   return target;

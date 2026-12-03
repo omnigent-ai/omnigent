@@ -101,10 +101,13 @@ export interface MentionBrowserParams {
   text: string;
   setText: (next: string) => void;
   textareaRef: RefObject<ComposerTextTarget | null>;
-  /** Whether this surface may tag files or sessions, and whether its draft has reply quotes. */
+  /** Whether this surface may tag workspace files. */
   fileMentionsEnabled?: boolean;
+  /** Whether this surface may tag sessions. */
   sessionMentionsEnabled?: boolean;
+  /** Whether the draft contains reply quotes. */
   hasReplyQuotes?: boolean;
+  /** Whether the attachment policy converts this paste to a file. */
   isLargePasteAttachment?: (data: DataTransfer) => boolean;
   /** On mobile, Enter inserts a newline rather than acting on the menu. */
   isMobile?: boolean;
@@ -741,18 +744,30 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
       const sessions = sessionMentionsEnabled ? draft.mentions.sessions : [];
       const files = fileMentionsEnabled ? draft.mentions.files : [];
       if (!files.length && !sessions.length) return false;
-      const allowed = new Set([...files.map(fileMentionToken), ...sessions.map(sessionTagToken)]);
-      let pastedText = draft.text;
-      for (const range of [...draft.ranges].reverse()) {
-        if (!allowed.has(range.token))
-          pastedText =
-            pastedText.slice(0, range.start) + range.original + pastedText.slice(range.end);
-      }
       const merged = mergeTaggedDrafts(
         owned,
-        { text: pastedText, mentions: { files, sessions } },
+        { text: "", mentions: { files, sessions } },
         owned.attachments.map((item) => item.token),
       );
+      const replacements = new Map<string, string>();
+      for (const file of files) {
+        const result = merged.mentions!.files.find(
+          (item) => composerAttachmentKey(item) === composerAttachmentKey(file),
+        )!;
+        replacements.set(fileMentionToken(file), fileMentionToken(result));
+      }
+      for (const session of sessions) {
+        const result = merged.mentions!.sessions.find((item) => item.id === session.id)!;
+        replacements.set(sessionTagToken(session), sessionTagToken(result));
+      }
+      let pastedText = "";
+      let cursor = 0;
+      for (const range of draft.ranges) {
+        pastedText +=
+          draft.text.slice(cursor, range.start) + (replacements.get(range.token) ?? range.original);
+        cursor = range.end;
+      }
+      pastedText += draft.text.slice(cursor);
       const fileKeys = new Set(files.map(composerAttachmentKey));
       const sessionIds = new Set(sessions.map((session) => session.id));
       const restored = {
@@ -772,7 +787,7 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
           (session) => !owned.sessions.some((item) => item.id === session.id),
         ),
       };
-      if (!insertComposerText(target, merged.text, undefined, undefined, { separateUndo: true }))
+      if (!insertComposerText(target, pastedText, undefined, undefined, { separateUndo: true }))
         return false;
       setMention(null);
       setMentionIndex(-1);

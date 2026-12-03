@@ -60,7 +60,6 @@ import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { cn } from "@/lib/utils";
 import { parseMentionPillTitle } from "@/lib/mentionPills";
-import { SESSION_CLIPBOARD_KEY_ATTRIBUTE, sessionClipboardKey } from "@/lib/sessionClipboardKey";
 import { mentionMarkerFor, sessionMentionMarker } from "@/lib/composerMentions";
 import {
   useFileViewer,
@@ -895,7 +894,6 @@ function sessionMentionAttributes({
   return {
     "data-omnigent-mention": sessionMentionMarker({ id, title: mentionTitle, isSubagent }),
     "data-omnigent-token": `@${mentionTitle}`,
-    [SESSION_CLIPBOARD_KEY_ATTRIBUTE]: sessionClipboardKey(),
   };
 }
 

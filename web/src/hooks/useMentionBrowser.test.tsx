@@ -18,13 +18,20 @@ import {
 } from "@/lib/sessionDrafts";
 import {
   SESSION_MENTION_CAP,
+  composerInlineMentions,
+  expandMentionTokens,
+  sessionMentionMarker,
   type MentionState,
   type SessionMention,
   type TaggedMentions,
 } from "@/lib/composerMentions";
 import { useMentionBrowser } from "./useMentionBrowser";
 import { readMentionClipboard } from "@/lib/composerMentionClipboard";
-import { sessionClipboardKey } from "@/lib/sessionClipboardKey";
+import {
+  copiedSessionMarkers,
+  rememberCopiedSessionMarkers,
+  resetCopiedSessionMarkersForTests,
+} from "@/lib/copiedSessionMarkers";
 
 const childId = "conv_hook_child";
 const readme = { path: "readme.md", isDir: false, token: "@readme.md" };
@@ -664,6 +671,10 @@ describe("pasted chips", () => {
 });
 
 describe("mention clipboard eligibility", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    resetCopiedSessionMarkersForTests();
+  });
   const file = { path: "file.txt", isDir: false };
   const session = { id: "session_plan", title: "Plan", isSubagent: false };
   const draft = {
@@ -714,6 +725,8 @@ describe("mention clipboard eligibility", () => {
       handled = result.current.clipboardMentions.paste(input, draft);
     });
     expect(handled).toBe(false);
+    if ("hasReplyQuotes" in options && options.hasReplyQuotes)
+      expect(result.current.clipboardMentions.mentions).toBeUndefined();
     expect(input.value).toBe("");
     expect(result.current.mentionedItems).toEqual([]);
     expect(result.current.mentionedSessions).toEqual([]);
@@ -721,8 +734,10 @@ describe("mention clipboard eligibility", () => {
 
   it("keeps a forged unsupported file label beside an allowed session and closes the menu", () => {
     const { input, result, setMention } = setup({ sessionMentionsEnabled: true });
-    const html = `<span data-omnigent-token="@fake" data-omnigent-mention="[Attached: real.txt]">@fake</span> <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=session_plan subagent=no]" data-omnigent-session-key="${sessionClipboardKey()}">@Plan</span>`;
-    const parsed = readMentionClipboard("@fake @Plan", html, sessionClipboardKey())!;
+    const html =
+      '<span data-omnigent-token="@fake" data-omnigent-mention="[Attached: real.txt]">@fake</span> <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=session_plan subagent=no]">@Plan</span>';
+    rememberCopiedSessionMarkers([sessionMentionMarker(session)]);
+    const parsed = readMentionClipboard("@fake @Plan", html, copiedSessionMarkers())!;
     act(() => {
       result.current.clipboardMentions.paste(input, parsed);
     });
@@ -748,7 +763,7 @@ describe("mention clipboard eligibility", () => {
       }
       const html =
         '<span data-omnigent-token="@fake" data-omnigent-mention="[Attached: file.txt]">@fake</span>';
-      const parsed = readMentionClipboard("@fake", html, sessionClipboardKey())!;
+      const parsed = readMentionClipboard("@fake", html, copiedSessionMarkers())!;
       act(() => {
         result.current.clipboardMentions.paste(input, parsed);
       });
@@ -759,6 +774,79 @@ describe("mention clipboard eligibility", () => {
       expect(result.current.mentionTokens).toEqual(["@file.txt"]);
     },
   );
+
+  it("does not let a longer destination token swallow a pasted chip and its following words", () => {
+    const first = { id: "sess_x", title: "Plan", isSubagent: false, token: "@Plan" };
+    const longer = { id: "sess_y", title: "Plan review", isSubagent: false, token: "@Plan review" };
+    const incoming = { id: "sess_z", title: "Plan", isSubagent: false, token: "@Plan" };
+    const { input, result } = setup(
+      { sessionMentionsEnabled: true, initialMentions: { files: [], sessions: [first, longer] } },
+      "@Plan @Plan review ",
+    );
+    act(() => {
+      result.current.clipboardMentions.paste(input, {
+        text: "@Plan review",
+        ranges: [{ start: 0, end: 5, token: "@Plan", original: "@Plan" }],
+        mentions: { files: [], sessions: [incoming] },
+      });
+    });
+    expect(input.value).toBe("@Plan @Plan review @Plan (sess_z) review");
+    const sent = expandMentionTokens(
+      input.value,
+      composerInlineMentions({ files: [], sessions: result.current.mentionedSessions }, null),
+    );
+    expect(sent).toContain(`${sessionMentionMarker(incoming)} review`);
+    expect(result.current.mentionedSessions.map((item) => item.id)).toEqual([
+      "sess_x",
+      "sess_y",
+      "sess_z",
+    ]);
+  });
+
+  it("renames only the copied chip, not an identical literal in the pasted text", () => {
+    const first = { id: "sess_x", title: "Plan", isSubagent: false, token: "@Plan" };
+    const incoming = { id: "sess_z", title: "Plan", isSubagent: false, token: "@Plan" };
+    const { input, result } = setup(
+      { sessionMentionsEnabled: true, initialMentions: { files: [], sessions: [first] } },
+      "@Plan ",
+    );
+    act(() => {
+      result.current.clipboardMentions.paste(input, {
+        text: "@Plan see @Plan",
+        ranges: [{ start: 0, end: 5, token: "@Plan", original: "@Plan" }],
+        mentions: { files: [], sessions: [incoming] },
+      });
+    });
+    expect(input.value).toBe("@Plan @Plan (sess_z) see @Plan");
+    const sent = expandMentionTokens(
+      input.value,
+      composerInlineMentions({ files: [], sessions: result.current.mentionedSessions }, null),
+    );
+    expect(sent).toBe(
+      `${sessionMentionMarker(first)} ${sessionMentionMarker(incoming)} see ${sessionMentionMarker(first)}`,
+    );
+  });
+
+  it("does not rename the restored label of an ineligible chip", () => {
+    const first = { id: "sess_x", title: "Plan", isSubagent: false, token: "@Plan" };
+    const incoming = { id: "sess_z", title: "Plan", isSubagent: false, token: "@Plan" };
+    const { input, result } = setup(
+      { sessionMentionsEnabled: true, initialMentions: { files: [], sessions: [first] } },
+      "@Plan ",
+    );
+    act(() => {
+      result.current.clipboardMentions.paste(input, {
+        text: "@other @Plan",
+        ranges: [
+          { start: 0, end: 6, token: "@other", original: "@Plan" },
+          { start: 7, end: 12, token: "@Plan", original: "@Plan" },
+        ],
+        mentions: { files: [{ path: "other", isDir: false }], sessions: [incoming] },
+      });
+    });
+    expect(input.value).toBe("@Plan @Plan @Plan (sess_z)");
+    expect(result.current.mentionedItems).toEqual([]);
+  });
 
   it("allows more session tags than the menu row cap", () => {
     const sessions = Array.from({ length: SESSION_MENTION_CAP }, (_, index) => ({
@@ -774,7 +862,7 @@ describe("mention clipboard eligibility", () => {
     act(() => {
       handled = result.current.clipboardMentions.paste(input, {
         text: "@Plan",
-        ranges: [],
+        ranges: [{ start: 0, end: 5, token: "@Plan", original: "@Plan" }],
         mentions: { files: [], sessions: [session] },
       });
     });
@@ -798,7 +886,7 @@ describe("mention clipboard eligibility", () => {
       act(() => {
         result.current.clipboardMentions.paste(input, {
           text: "@Plan",
-          ranges: [],
+          ranges: [{ start: 0, end: 5, token: "@Plan", original: "@Plan" }],
           mentions: { files: [], sessions: [session] },
         });
       });

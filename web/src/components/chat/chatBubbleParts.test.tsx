@@ -13,7 +13,10 @@ import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import type { ConversationItem } from "@/lib/conversationItems";
 import type { PendingInput } from "@/lib/types";
 import { SESSION_MENTION_HINT } from "@/lib/composerMentions";
-import { sessionClipboardKey } from "@/lib/sessionClipboardKey";
+import {
+  copiedSessionMarkers,
+  resetCopiedSessionMarkersForTests,
+} from "@/lib/copiedSessionMarkers";
 import { PEER_SESSION_MESSAGES_STORAGE_KEY } from "@/lib/peerSessionMessagePreferences";
 import { formatLocalReviewComments } from "@/lib/localReviewComments";
 import type { Comment } from "@/hooks/useComments";
@@ -261,6 +264,10 @@ describe("message navigation highlight", () => {
 });
 
 describe("UserBubble inline mentions", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    resetCopiedSessionMarkersForTests();
+  });
   it("renders tagged sessions and files as pills in the sentence", () => {
     const text =
       'Ask [Session: "auth" id=s_child subagent=yes] to compare [Attached: src/a.ts] ' +
@@ -284,7 +291,7 @@ describe("UserBubble inline mentions", () => {
       "@src/a.ts",
       "@Alpha *planning*",
     ]);
-    expect(pills[0]).toHaveAttribute("data-omnigent-session-key", sessionClipboardKey());
+    expect(pills[0]).not.toHaveAttribute("data-omnigent-session-key");
     expect(pills[1]).toHaveAttribute("data-omnigent-mention", "[Attached: src/a.ts]");
     // Session pills open the tagged session; the pill sits inside the paragraph.
     expect(pills[0]).toHaveAttribute("href", "/c/s_child");
@@ -334,6 +341,9 @@ describe("UserBubble inline mentions", () => {
     const label = screen.getByTestId("mention-pill").querySelector("span")!;
     const selection = document.getSelection()!;
     const range = document.createRange();
+    const containsNode = vi
+      .spyOn(selection, "containsNode")
+      .mockImplementation((node) => !!node && range.intersectsNode(node));
     const setData = vi.fn();
     try {
       range.setStart(label.firstChild!, 0);
@@ -343,6 +353,7 @@ describe("UserBubble inline mentions", () => {
       const partial = fireEvent.copy(label, { clipboardData: { setData } });
       expect(partial).toBe(true);
       expect(setData).not.toHaveBeenCalled();
+      expect(copiedSessionMarkers().has('[Session: "Plan" id=s_one subagent=no]')).toBe(true);
       range.selectNodeContents(label);
       selection.removeAllRanges();
       selection.addRange(range);
@@ -355,6 +366,7 @@ describe("UserBubble inline mentions", () => {
       );
     } finally {
       selection.removeAllRanges();
+      containsNode.mockRestore();
     }
   });
 });

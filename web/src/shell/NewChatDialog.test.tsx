@@ -6,7 +6,10 @@ import {
 } from "@/components/composer/engine/codeMirrorComposerLoader";
 import { composerTargetOf } from "@/components/composer/engine/composerInput";
 import { insertComposerText } from "@/lib/composerText";
-import { sessionClipboardKey } from "@/lib/sessionClipboardKey";
+import {
+  rememberCopiedSessionMarkers,
+  resetCopiedSessionMarkersForTests,
+} from "@/lib/copiedSessionMarkers";
 import { testAgent } from "@/test/agentFixtures";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import { fetchSandboxProfiles, SANDBOX_PROFILES_QUERY_KEY } from "@/lib/sandboxProfilesApi";
@@ -14189,7 +14192,10 @@ describe("NewChatLandingScreen composer highlight", () => {
 });
 
 describe("New Chat composer engine", () => {
-  beforeEach(() => setupLandingMocks());
+  beforeEach(() => {
+    setupLandingMocks();
+    resetCopiedSessionMarkersForTests();
+  });
   afterEach(() => {
     cleanup();
     resetCodeMirrorComposerLoadForTests();
@@ -14244,8 +14250,9 @@ describe("New Chat composer engine", () => {
     const editor = screen.getByTestId("new-chat-landing-input");
     const values: Record<string, string> = {
       "text/plain": "Ask @Plan",
-      "text/html": `Ask <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]" data-omnigent-session-key="${sessionClipboardKey()}">@Plan</span>`,
+      "text/html": `Ask <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>`,
     };
+    rememberCopiedSessionMarkers(['[Session: "Plan" id=s_one subagent=no]']);
     fireEvent.paste(editor, {
       clipboardData: { items: [], getData: (type: string) => values[type] ?? "" },
     });
