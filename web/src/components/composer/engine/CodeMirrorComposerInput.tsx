@@ -569,8 +569,8 @@ function attributes(
     EditorState.readOnly.of(locked),
     EditorView.contentAttributes.of({
       [environment.inputAttribute]: "",
-      // CodeMirror turns these off by default; a textarea keeps the browser's behaviour.
-      spellcheck: "true",
+      // CodeMirror turns these off by default; the prompt wants autocorrect and capitalization but not spellcheck.
+      spellcheck: "false",
       autocorrect: "on",
       autocapitalize: "sentences",
       "aria-disabled": props.disabled ? "true" : "false",

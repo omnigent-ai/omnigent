@@ -132,9 +132,9 @@ describe("CodeMirrorComposerInput", () => {
     expect(content.getAttribute("aria-readonly")).toBe("true");
   });
 
-  it("leaves spelling, autocorrect and capitalization on, as a textarea does", () => {
+  it("turns spellcheck off, and leaves autocorrect and capitalization on", () => {
     const { content } = mount();
-    expect(content.getAttribute("spellcheck")).toBe("true");
+    expect(content.getAttribute("spellcheck")).toBe("false");
     expect(content.getAttribute("autocorrect")).toBe("on");
     expect(content.getAttribute("autocapitalize")).toBe("sentences");
   });
