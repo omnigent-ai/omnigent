@@ -971,6 +971,7 @@ class SqlAlchemyBetaFactoryStore:
         if created_at is not None and (type(created_at) is not int or created_at < 0):
             raise BetaStoreError("an event timestamp must be a non-negative integer")
         timestamp = int(now) if created_at is None else created_at
+        milliseconds = int(now * 1000) if created_at is None else created_at * 1000
         day = day_of(timestamp)
         if not day_of(now) - spec.ttl_days < day <= day_of(now):
             return 0
@@ -993,7 +994,7 @@ class SqlAlchemyBetaFactoryStore:
             ids = (
                 list(event_ids[:granted])
                 if event_ids is not None
-                else [f"{timestamp * 1000:012x}{os.urandom(10).hex()}" for _ in kept]
+                else [f"{milliseconds:012x}{os.urandom(10).hex()}" for _ in kept]
             )
             existing: set[str] = set()
             if event_ids is not None:
