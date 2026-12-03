@@ -262,6 +262,35 @@ describe("copy events", () => {
     expect(matchMentionCopy("Ask @README.md")).toBeNull();
   });
 
+  it.each([
+    ["copyText", (text: string) => copyText(text), "writeText"],
+    ["copyRichText", (text: string) => copyRichText({ html: `<p>${text}</p>`, text }), "write"],
+  ])("keeps a copy made while %s's write is pending", async (_helper, copy, method) => {
+    let finishWrite = () => {};
+    const write = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishWrite = resolve;
+        }),
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      value: { [method]: write },
+      configurable: true,
+    });
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+    try {
+      const pending = copy("Other text");
+      fireEvent.copy(sentMessageCopied());
+      finishWrite();
+      await pending;
+    } finally {
+      Reflect.deleteProperty(navigator, "clipboard");
+      vi.unstubAllGlobals();
+    }
+
+    expect(matchMentionCopy("Ask @README.md")).not.toBeNull();
+  });
+
   it("clears an unrecorded copy that follows a record made outside any copy", () => {
     rememberMentionCopy({ copiedText: "Ask @README.md", text: "Ask @README.md", chips: [] });
     const elsewhere = document.createElement("p");
@@ -319,18 +348,22 @@ describe("matchMentionCopy", () => {
   it("keeps only the latest copy", () => {
     const later: MentionCopyRecord = { copiedText: "@README.md", text: "@README.md", chips: [] };
     rememberMentionCopy(record);
+    expect(matchMentionCopy(record.copiedText)).toBe(record);
+
     rememberMentionCopy(later);
 
-    expect(matchMentionCopy("Ask @Planning session to review")).toBeNull();
-    expect(matchMentionCopy("@README.md")).toBe(later);
+    expect(matchMentionCopy(record.copiedText)).toBeNull();
+    expect(matchMentionCopy(later.copiedText)).toBe(later);
   });
 
   it("matches nothing before a copy is remembered, or once a copy clears the record", () => {
-    expect(matchMentionCopy("Ask @Planning session to review")).toBeNull();
+    expect(matchMentionCopy(record.copiedText)).toBeNull();
 
     rememberMentionCopy(record);
+    expect(matchMentionCopy(record.copiedText)).toBe(record);
+
     rememberMentionCopy(null);
 
-    expect(matchMentionCopy("Ask @Planning session to review")).toBeNull();
+    expect(matchMentionCopy(record.copiedText)).toBeNull();
   });
 });

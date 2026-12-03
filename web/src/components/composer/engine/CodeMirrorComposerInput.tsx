@@ -763,7 +763,7 @@ function CodeMirrorComposer({
     const host = hostRef.current;
     if (!host) return;
     const event = (): ComposerInputEvent => ({ currentTarget: surfaceRef.current! });
-    // Records what a copy or cut takes, or clears the record; the editor's own copy still runs.
+    // Returning false lets CodeMirror's own copy/cut still write the clipboard.
     const recordCopy = (_event: Event, editor: EditorView) => {
       const { main, ranges } = editor.state.selection;
       const single = ranges.length === 1 && !main.empty ? { from: main.from, to: main.to } : null;

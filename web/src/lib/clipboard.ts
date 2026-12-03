@@ -43,12 +43,13 @@ export async function copyRichText({ html, text }: RichTextPayload): Promise<voi
 }
 
 /**
- * Writes `text` with the async clipboard API, then drops any mention copy it replaces, since a
- * programmatic write fires no copy event. Rejects when the API refuses the write.
+ * Drops any mention copy the write replaces, then writes `text` with the async clipboard API. A
+ * programmatic write fires no copy event, and clearing first keeps a copy made while it is pending.
+ * Rejects when the API refuses the write.
  */
 export async function writeClipboardText(text: string): Promise<void> {
-  await navigator.clipboard.writeText(text);
   clearMentionCopy();
+  await navigator.clipboard.writeText(text);
 }
 
 async function writeTextWithClipboardApi(text: string): Promise<boolean> {
@@ -77,13 +78,13 @@ async function writeFlavorsWithClipboardApi({ html, text }: RichTextPayload): Pr
     return false;
   }
   try {
+    clearMentionCopy();
     await navigator.clipboard.write([
       new ClipboardItem({
         "text/html": new Blob([html], { type: "text/html" }),
         "text/plain": new Blob([text], { type: "text/plain" }),
       }),
     ]);
-    clearMentionCopy();
     return true;
   } catch {
     // Multi-flavor `write` can be unavailable or permission gated where the

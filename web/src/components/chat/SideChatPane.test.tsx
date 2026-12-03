@@ -3780,6 +3780,41 @@ describe("grid cell @-mention picker", () => {
       { pinnedConversationId: childId },
     );
   });
+
+  it("pastes a copied prompt back as plain text in a side chat outside a grid cell", async () => {
+    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
+    // The same record restores a session chip in a grid cell; a plain side chat keeps the text.
+    const copied = "@Fix CI ";
+    rememberMentionCopy({
+      copiedText: copied,
+      text: copied,
+      chips: [{ start: 0, end: 7, marker: '[Session: "Fix CI" id=sess_fix subagent=no]' }],
+    });
+    renderPane(
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { chat_composer_codemirror: true } }}
+      >
+        <SideChatPane childId={childId} />
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() =>
+      expect(document.querySelector('[data-composer-engine="codemirror"]')).not.toBeNull(),
+    );
+    const editor = screen.getByTestId("side-chat-input");
+
+    fireEvent.paste(editor, {
+      clipboardData: {
+        items: [{ kind: "string", type: "text/plain", getAsFile: () => null }],
+        getData: (format: string) => (format === "text/plain" ? copied : ""),
+      },
+    });
+
+    expect(composerTargetOf(editor)?.value).toBe(copied);
+    // Backspace after the label removes one character; a restored chip would remove the whole tag.
+    act(() => composerTargetOf(editor)!.setSelectionRange(7, 7));
+    fireEvent.keyDown(editor, { key: "Backspace" });
+    expect(composerTargetOf(editor)?.value).toBe("@Fix C ");
+  });
 });
 
 describe("side-chat composer engine", () => {

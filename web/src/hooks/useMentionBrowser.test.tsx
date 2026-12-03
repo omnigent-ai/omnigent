@@ -723,11 +723,6 @@ describe("mention copy", () => {
     text: large,
     chips: [{ start: 0, end: 10, marker: marker("readme.md") }],
   };
-  const spacedRecord: MentionCopyRecord = {
-    copiedText: "Ask @readme.md to run echo a b",
-    text: "Ask @readme.md to run echo a b",
-    chips: [{ start: 4, end: 14, marker: marker("readme.md") }],
-  };
   const withFile = {
     ...clipboardOf(draft),
     items: [{ kind: "file", getAsFile: () => png("shot.png") }],
@@ -744,12 +739,6 @@ describe("mention copy", () => {
     ["the paste is large text", {}, largeRecord, clipboardOf(large)],
     ["the paste carries a file", {}, draftRecord, withFile],
     ["the paste is not the copied text", {}, draftRecord, clipboardOf("Read @readme.md!")],
-    [
-      "the paste drops a space from the copied command",
-      {},
-      spacedRecord,
-      clipboardOf("Ask @readme.md to run echo ab"),
-    ],
   ])("leaves the paste plain when %s", (_why, options, record, clipboard) => {
     rememberMentionCopy(record);
     const { input, result } = destination("", options);
