@@ -530,6 +530,7 @@ export function SpaceFrame({
     serverRows: serverPendingRows,
     sidebar,
     bySession: pendingApprovals.bySession,
+    failed: pendingApprovals.failed,
     kindsReady: pendingInputActive && !pendingKindsLoading,
   };
   const pendingLatestRef = useRef(pendingLatest);
@@ -549,7 +550,8 @@ export function SpaceFrame({
   // count: `unknown` when the session isn't among the loaded rows (for example, pushed out of the
   // sidebar's window), which is not an answer.
   // A child session has no row: it waits while a row mirrors its prompts, and is answered once
-  // the row it was last mirrored under no longer does.
+  // that row's loaded snapshot no longer does, or the row has nothing waiting. While the row's
+  // snapshot reloads or fails, the child keeps waiting: that says nothing about an answer.
   const mirroredUnderRef = useRef(new Map<string, string>());
   const sessionState = useCallback(
     (waitingSessionId: string, { confirmed = false } = {}): "waiting" | "answered" | "unknown" => {
@@ -563,9 +565,12 @@ export function SpaceFrame({
         return "waiting";
       }
       const parentId = mirroredUnderRef.current.get(waitingSessionId);
-      return parentId !== undefined && rows.some((candidate) => candidate.id === parentId)
-        ? "answered"
-        : "unknown";
+      const parent =
+        parentId === undefined ? undefined : rows.find((candidate) => candidate.id === parentId);
+      if (!parent || parentId === undefined) return "unknown";
+      if ((parent.pending_elicitations_count ?? 0) <= 0) return "answered";
+      const loaded = Object.hasOwn(latest.bySession, parentId) && !latest.failed.includes(parentId);
+      return loaded ? "answered" : "waiting";
     },
     [],
   );
@@ -657,6 +662,23 @@ export function SpaceFrame({
   useEffect(() => {
     if (shownPendingInput !== null && !shownSessionWaits) closePendingInput();
   }, [closePendingInput, shownPendingInput, shownSessionWaits]);
+
+  // The shown session's prompts, kept while its row's snapshot reloads so the card stays put.
+  const currentTarget =
+    shownPendingInput === null
+      ? undefined
+      : pendingInputTargets(pendingRows, pendingApprovals.bySession).get(
+          shownPendingInput.sessionId,
+        );
+  const lastTargetRef = useRef<{ sessionId: string; target: PendingInputTarget } | null>(null);
+  if (shownPendingInput && currentTarget) {
+    lastTargetRef.current = { sessionId: shownPendingInput.sessionId, target: currentTarget };
+  }
+  const shownTarget =
+    currentTarget ??
+    (lastTargetRef.current?.sessionId === shownPendingInput?.sessionId
+      ? lastTargetRef.current?.target
+      : undefined);
 
   const settleSessionsAccess = useCallback((allowed: boolean) => {
     setSessionsAccess((pending) => {
@@ -869,9 +891,7 @@ export function SpaceFrame({
         <ShownPendingInputPopover
           shown={shownPendingInput}
           rows={pendingRows}
-          target={pendingInputTargets(pendingRows, pendingApprovals.bySession).get(
-            shownPendingInput.sessionId,
-          )}
+          target={shownTarget}
           failed={pendingApprovals.failed}
           snapshotVersionKey={snapshotVersionKey}
           areaRef={frameHostRef}

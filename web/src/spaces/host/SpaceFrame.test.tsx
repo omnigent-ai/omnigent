@@ -740,12 +740,14 @@ describe("SpaceFrame", () => {
     interface Counts {
       local: Record<string, number>;
       server: Record<string, number>;
+      /** When the server's rows last changed; a change reloads their snapshots. */
+      serverUpdatedAt?: number;
     }
-    const sidebarFor = ({ local, server }: Counts) =>
+    const sidebarFor = ({ local, server, serverUpdatedAt = 1_700_000_000 }: Counts) =>
       ({
         inboxRows: Object.entries(local).map(([id, count]) => row(id, count)),
         serverInboxRows: Object.entries(server).map(([id, count], index) =>
-          row(id, count, 1_700_000_000 + index),
+          row(id, count, serverUpdatedAt + index),
         ),
       }) as never;
 
@@ -949,6 +951,47 @@ describe("SpaceFrame", () => {
           expect.objectContaining({ token, answered: true }),
         ]),
       );
+    });
+
+    it("keeps a mirrored child's card open while its parent's snapshot reloads or fails", async () => {
+      const mirrored = { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } };
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [mirrored],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      const { allow, show, eventsOf, responseFor, setCounts } = connectWithPendingInput({
+        local: { parent: 1 },
+        server: { parent: 1 },
+      });
+      await allow("p1");
+      await waitFor(() =>
+        expect(responseFor("p1")).toMatchObject({
+          result: {
+            items: expect.arrayContaining([expect.objectContaining({ sessionId: "child" })]),
+          },
+        }),
+      );
+      await show("s1", "child");
+      await screen.findByTestId("space-pending-input-popover");
+      const settle = () =>
+        act(async () => {
+          await new Promise((resolve) => {
+            setTimeout(resolve, 50);
+          });
+        });
+
+      // The parent changed while it still waits: its snapshot reloads, and hasn't answered yet.
+      vi.mocked(sessionsApi.getSession).mockReturnValue(new Promise(() => {}));
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_500 });
+      await settle();
+      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+
+      // Nor does a reload that fails.
+      vi.mocked(sessionsApi.getSession).mockRejectedValue(new Error("offline"));
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_900 });
+      await settle();
+      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
     });
 
     it("keeps the card open until the server confirms, and brings it back when the answer fails", async () => {

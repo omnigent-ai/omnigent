@@ -2036,6 +2036,8 @@ describe("hill climber template", () => {
     expect(byId("needs-t7").textContent).toContain("Blocked");
     expect(byId("needs-t7").textContent).toContain("Awaiting response");
     expect(document.querySelectorAll(".needs-item button")).toHaveLength(0);
+    // Nor does it ask to see the viewer's real sessions.
+    expect(button("Show what to answer")).toBeUndefined();
     expect(button("Pause")?.disabled).toBe(true);
     await waitFor(() => expect(button("Show all (5)")).toBeDefined());
     expect(button("Show all (5)")?.disabled).toBe(false);

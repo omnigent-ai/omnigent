@@ -692,7 +692,7 @@ export const SPACE_TASK_HELPERS = `
   function createTaskCards(options) {
     const { h, ui, refAttrs, badge, TASK, NEEDS, md, errLine, getTasks, getRelated, waiting, rel, openSessionBtn, detailsBox, pending } = options;
     function needsPanel(items) {
-      const offer = pending.status === "off" || pending.status === "denied";
+      const offer = !ui.demo && (pending.status === "off" || pending.status === "denied");
       return h("section", { class: "card attn attn-target", "aria-label": "Waiting on you" },
         h("h3", {}, "⚑ Waiting on you (" + items.length + ")"),
         h("p", { class: "sub small-text" }, "These are blocked until you answer. Answer opens the session's own question or approval; the agent picks it up from there."),
