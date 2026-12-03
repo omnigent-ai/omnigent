@@ -4016,16 +4016,26 @@ def test_read_transcript_items_since_reports_each_blocked_agent_message(tmp_path
     assert 'subagent "worker-1"' in items[1].data["message"]
 
 
+_BLOCKED_PERSON_PROMPT = "Deploy with key FLAGGED-REPORT-VALUE"
+
+
 @pytest.mark.parametrize(
-    "fields",
-    [{}, {"promptSubmitEnding": {"ending": {"kind": "blocked_by_hook", "reason": "Blocked"}}}],
-    ids=["notice-only", "structured"],
+    ("prompt", "fields"),
+    [
+        (_BLOCKED_PERSON_PROMPT, {}),
+        (
+            _BLOCKED_PERSON_PROMPT,
+            {"promptSubmitEnding": {"ending": {"kind": "blocked_by_hook", "reason": "Blocked"}}},
+        ),
+        (f'\n\n<pasted_content id="x">\n{_BLOCKED_PERSON_PROMPT}\n</pasted_content id="x">\n', {}),
+    ],
+    ids=["notice-only", "structured", "pasted"],
 )
 def test_read_transcript_items_since_keeps_hook_blocked_person_prompt(
-    tmp_path: Path, fields: dict[str, Any]
+    tmp_path: Path, prompt: str, fields: dict[str, Any]
 ) -> None:
     """A person's blocked prompt stays their message, followed by the hook's refusal."""
-    record = _hook_blocked_record("Blocked", "Deploy with key FLAGGED-REPORT-VALUE", **fields)
+    record = _hook_blocked_record("Blocked", prompt, **fields)
     transcript_path = tmp_path / "session.jsonl"
     transcript_path.write_text(
         json.dumps(
@@ -4045,18 +4055,18 @@ def test_read_transcript_items_since_keeps_hook_blocked_person_prompt(
         transcript_path, 0, agent_name="claude-native-ui"
     )
 
-    assistant, prompt, error = items
+    assistant, message, error = items
     assert response_id == assistant.response_id
-    assert (prompt.source_id, prompt.item_type, prompt.data) == (
+    assert (message.source_id, message.item_type, message.data) == (
         "hook-block:0:message",
         "message",
         {
             "role": "user",
-            "content": [{"type": "input_text", "text": "Deploy with key FLAGGED-REPORT-VALUE"}],
+            "content": [{"type": "input_text", "text": _BLOCKED_PERSON_PROMPT}],
         },
     )
-    assert not prompt.agent_message_candidate
-    assert (error.source_id, error.response_id) == ("hook-block:0:error", prompt.response_id)
+    assert not message.agent_message_candidate
+    assert (error.source_id, error.response_id) == ("hook-block:0:error", message.response_id)
     assert error.data == {
         "source": "harness",
         "code": "native_prompt_blocked_by_hook",
@@ -4097,6 +4107,11 @@ _NESTED_ENVELOPE_TASK_NOTIFICATION = (
             _NESTED_ENVELOPE_TASK_NOTIFICATION,
             promptSubmitEnding={"ending": {"kind": "blocked_by_hook", "reason": "Blocked"}},
         ),
+        _hook_blocked_record("Blocked", '<agent-message from="worker">Use key FLAGGED'),
+        _hook_blocked_record(
+            "Blocked", '<agent-message from="worker">Use key FLAGGED</agent-message> trailing'
+        ),
+        _hook_blocked_record("Blocked", "Another Claude session sent a message:\nUse key FLAGGED"),
     ],
     ids=[
         "prompt-suppressed",
@@ -4105,6 +4120,9 @@ _NESTED_ENVELOPE_TASK_NOTIFICATION = (
         "other-notice",
         "envelope-inside-task-output",
         "envelope-inside-task-output-structured",
+        "unclosed-envelope",
+        "envelope-with-trailing-text",
+        "peer-preamble-without-envelope",
     ],
 )
 def test_read_transcript_items_since_ignores_other_system_notices(

@@ -10803,7 +10803,10 @@ def _blocked_person_prompt_items(
 ) -> list[ClaudeTranscriptItem]:
     """Keep a person's blocked prompt as their message, followed by the hook's refusal."""
     text = _unwrap_pasted_content_markers(prompt)
-    if not text.strip() or _is_agent_notification_text(text):
+    body, wrapped = _strip_teammate_message_prefix(text)
+    # A delivery that failed to parse is still another agent's hook-flagged text.
+    agent_framed = wrapped or any(tag.match(body) for tag in _AGENT_MESSAGE_TAG_RES.values())
+    if not body or agent_framed or _is_agent_notification_text(text):
         return []
     message = "A UserPromptSubmit hook blocked this message, so the agent never received it."
     if reason.strip():
