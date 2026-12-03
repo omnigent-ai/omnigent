@@ -38,6 +38,7 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
           frame.ticket_id === ticketId
         ) {
           if (frame.type === "ticket_removed") {
+            // Activity can be mounted without the ticket panel.
             client.removeQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
             setState((current) => ({ ...current, live: false, removed: true }));
           } else if (Number.isSafeInteger(frame.position) && frame.position >= 0) {
@@ -56,7 +57,5 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
       stopStatus();
     };
   }, [projectId, ticketId, enabled, client]);
-  return {
-    ...(state.key === key ? state : { key, position: null, live: false, removed: false }),
-  };
+  return state.key === key ? state : { key, position: null, live: false, removed: false };
 }

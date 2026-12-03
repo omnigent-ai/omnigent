@@ -55,29 +55,6 @@ export function FactoryTicketPanel({
   canEdit: boolean;
 } & TicketPanelLayoutProps) {
   const client = useQueryClient();
-  const removalRevision = useRef(0);
-  const ticketKey = `${projectId}:${ticketId}`;
-  const [removedKey, setRemovedKey] = useState<string | null>(null);
-  const unavailable = removedKey === ticketKey;
-  useEffect(() => {
-    return sessionUpdatesSocket.subscribe((frame) => {
-      if (
-        frame.type === "ticket_removed" &&
-        frame.project_id === projectId &&
-        frame.ticket_id === ticketId
-      ) {
-        removalRevision.current += 1;
-        setRemovedKey(`${projectId}:${ticketId}`);
-        client.removeQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
-      }
-    });
-  }, [projectId, ticketId, client]);
-  const ticketQuery = useQuery({
-    queryKey: factoryKeys.ticket(projectId, ticketId),
-    queryFn: () => getTicket(projectId, ticketId),
-    enabled: !unavailable,
-  });
-  const ticket = unavailable ? undefined : ticketQuery.data;
   const editor = useTicketEditor(projectId, ticketId);
   const {
     formId,
@@ -91,6 +68,33 @@ export function FactoryTicketPanel({
     changeStage,
     writePending,
   } = editor;
+  const removalRevision = useRef(0);
+  const ticketKey = `${projectId}:${ticketId}`;
+  const [removedKey, setRemovedKey] = useState<string | null>(null);
+  const unavailable = removedKey === ticketKey;
+  useEffect(() => {
+    return sessionUpdatesSocket.subscribe((frame) => {
+      if (
+        frame.type === "ticket_removed" &&
+        frame.project_id === projectId &&
+        frame.ticket_id === ticketId
+      ) {
+        removalRevision.current += 1;
+        setRemovedKey(`${projectId}:${ticketId}`);
+        setEditing(false);
+        setTitle("");
+        setDescription("");
+        // Details can still be loading before activity subscribes.
+        client.removeQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
+      }
+    });
+  }, [projectId, ticketId, client, setEditing, setTitle, setDescription]);
+  const ticketQuery = useQuery({
+    queryKey: factoryKeys.ticket(projectId, ticketId),
+    queryFn: () => getTicket(projectId, ticketId),
+    enabled: !unavailable,
+  });
+  const ticket = unavailable ? undefined : ticketQuery.data;
   if (!ticket) {
     return (
       <FactoryTicketLayout title="Ticket" {...layout}>

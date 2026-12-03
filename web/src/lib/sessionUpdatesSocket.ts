@@ -31,7 +31,7 @@ import {
   type UpdatesTransport,
   type TicketWatch,
   type WatchOptions,
-  ticketWatchKey,
+  ticketWatchesKey,
 } from "@/lib/sharedSessionUpdates";
 
 /** A frame pushed by the server over the updates stream. */
@@ -206,8 +206,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   setWatched(ids: string[], options?: WatchOptions): void {
     const key = [...ids].sort().join(",");
     const tickets = options?.tickets?.slice(0, SERVER_MAX_WATCHED_TICKETS);
-    const ticketsKey =
-      tickets === undefined ? this.ticketsKey : tickets.map(ticketWatchKey).sort().join(",");
+    const ticketsKey = tickets === undefined ? this.ticketsKey : ticketWatchesKey(tickets);
     if (
       key === this.watchedKey &&
       ticketsKey === this.ticketsKey &&

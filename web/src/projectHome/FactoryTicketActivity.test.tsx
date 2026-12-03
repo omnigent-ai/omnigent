@@ -144,21 +144,28 @@ afterEach(() => {
 });
 
 describe("Factory activity paging", () => {
-  it("refreshes a legacy cached ticket immediately on reopen while reusing older pages", async () => {
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const key = [...factoryKeys.ticket("project", "ticket"), "events", true];
-    const older = { data: [entry(1), entry(0)], next_cursor: null };
-    client.setQueryData(key, {
-      pages: [{ data: [entry(3), entry(2)], next_cursor: "older" }, older],
-      pageParams: [null, "older"],
-    });
-    fetchEvents.mockResolvedValue({ data: [entry(4), entry(3)], next_cursor: "overlap" });
-    open({ queryClient: client });
-    await screen.findByText("Comment 4");
-    expect(fetchEvents).toHaveBeenCalledTimes(1);
-    expect(screen.getByText("Comment 0")).toBeInTheDocument();
-    expect(client.getQueryData<{ pages: unknown[] }>(key)?.pages[1]).toBe(older);
-  });
+  it.each([false, true])(
+    "refreshes cached activity immediately before push is live (%s)",
+    async (push) => {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const key = [...factoryKeys.ticket("project", "ticket"), "events", true];
+      const older = { data: [entry(1), entry(0)], next_cursor: null };
+      client.setQueryData(key, {
+        pages: [{ data: [entry(3), entry(2)], next_cursor: "older" }, older],
+        pageParams: [null, "older"],
+      });
+      fetchEvents.mockResolvedValue({
+        data: push ? [entry(4)] : [entry(4), entry(3)],
+        next_cursor: push ? null : "overlap",
+      });
+      open({ queryClient: client, push });
+      await screen.findByText("Comment 4");
+      expect(fetchEvents).toHaveBeenCalledTimes(1);
+      if (push) expect(fetchEvents).toHaveBeenCalledWith("project", "ticket", null, false, 3);
+      expect(screen.getByText("Comment 0")).toBeInTheDocument();
+      expect(client.getQueryData<{ pages: unknown[] }>(key)?.pages[1]).toBe(older);
+    },
+  );
 
   it("catches a push after a stale in-flight read settles without a fast no-progress loop", async () => {
     vi.useFakeTimers();
@@ -250,9 +257,10 @@ describe("Factory activity paging", () => {
       });
     act(ack);
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(5100);
+      await vi.advanceTimersByTimeAsync(15000);
     });
     expect(fetchEvents).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Comment 1")).toBeInTheDocument();
     act(() => {
       connected = false;
       status();
@@ -349,28 +357,6 @@ describe("Factory activity paging", () => {
     } finally {
       stop();
     }
-  });
-
-  it("makes no timed reads for an acknowledged idle ticket", async () => {
-    vi.useFakeTimers();
-    fetchEvents.mockResolvedValue({ data: [entry(1)], next_cursor: null });
-    open({ push: true });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10);
-    });
-    act(() =>
-      pushFrame?.({
-        type: "ticket_activity",
-        project_id: "project",
-        ticket_id: "ticket",
-        position: 1,
-      }),
-    );
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(15000);
-    });
-    expect(fetchEvents).toHaveBeenCalledTimes(1);
-    expect(screen.getByText("Comment 1")).toBeInTheDocument();
   });
 
   it("coalesces notices and preserves history through push and own-write refetch", async () => {

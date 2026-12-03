@@ -32,6 +32,10 @@ export function ticketWatchKey(ticket: TicketWatch): string {
   return `${ticket.project_id}:${ticket.ticket_id}`;
 }
 
+export function ticketWatchesKey(tickets: TicketWatch[]): string {
+  return watchKey(tickets.map(ticketWatchKey));
+}
+
 function isTicketWatchArray(value: unknown): value is TicketWatch[] {
   return (
     Array.isArray(value) &&
@@ -67,7 +71,7 @@ export interface UpdatesTransport {
    * processed that request yet.
    */
   isWatching: (id: string) => boolean;
-  setWatchedTickets?: (tickets: TicketWatch[], options?: { force?: boolean }) => void;
+  setWatchedTickets: (tickets: TicketWatch[], options?: { force?: boolean }) => void;
   subscribe: (listener: FrameListener) => () => void;
 }
 
@@ -373,7 +377,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     this.transport.stop();
     // A later start() may run alone, so the socket must hold this tab's own ids.
     this.transport.setWatched(this.watched);
-    this.transport.setWatchedTickets?.(this.tickets);
+    this.transport.setWatchedTickets(this.tickets);
     this.syncConnected();
   }
 
@@ -417,7 +421,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
   }
 
   setWatchedTickets(tickets: TicketWatch[], options?: { force?: boolean }): void {
-    const key = tickets.map(ticketWatchKey).sort().join(",");
+    const key = ticketWatchesKey(tickets);
     if (key === this.ticketsKey && options?.force !== true) return;
     this.tickets = tickets;
     this.ticketsKey = key;
@@ -430,7 +434,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
         this.watchUnion(false, options?.force === true);
         return;
       default:
-        this.transport.setWatchedTickets?.(tickets, options);
+        this.transport.setWatchedTickets(tickets, options);
         if (this.mode === "detached" && this.leaderId !== null) this.tryRejoin(this.leaderId);
     }
   }
@@ -708,8 +712,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     const previous = new Set(this.members.get(message.from) ?? []);
     const previousTickets = this.memberTickets.get(message.from) ?? [];
     const nextTickets = message.tickets ?? [];
-    const ticketChange =
-      watchKey(previousTickets.map(ticketWatchKey)) !== watchKey(nextTickets.map(ticketWatchKey));
+    const ticketChange = ticketWatchesKey(previousTickets) !== ticketWatchesKey(nextTickets);
     // Re-inserted last, so a set that no longer fits turns away its own tab.
     this.members.delete(message.from);
     this.members.set(message.from, message.ids);

@@ -558,15 +558,33 @@ describe("Factory ticket board levels", () => {
         activity = undefined;
       };
     });
-    serve({ owned: true, level: LEVEL_EDIT });
+    let detailReads = 0;
+    let finishRetry!: (reply: Reply) => void;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`) {
+          detailReads += 1;
+          if (detailReads === 2)
+            return [403, { error: { code: "forbidden", message: "Access denied" } }];
+          if (detailReads === 3)
+            return new Promise<Reply>((resolve) => {
+              finishRetry = resolve;
+            });
+        }
+        return undefined;
+      },
+    });
     const client = renderHome(true, "/projects/Payments", { push: true });
     const panel = await openTicketCard();
     await within(panel).findByText("Seen on staging too.");
+    const registrations = vi.mocked(watchTicketActivity).mock.calls.length;
     fireEvent.click(within(panel).getByRole("button", { name: "Edit" }));
     fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
       target: { value: "Pending title draft" },
     });
-    act(() => {
+    const removeTicket = () => {
       const frame = {
         type: "ticket_removed" as const,
         project_id: PROJECT_ID,
@@ -574,15 +592,42 @@ describe("Factory ticket board levels", () => {
       };
       activity?.(frame);
       for (const listener of listeners) listener(frame);
-    });
+    };
+    act(removeTicket);
     expect(within(panel).queryByText("It loops after sign-in.")).not.toBeInTheDocument();
     expect(client.getQueryData(factoryKeys.ticket(PROJECT_ID, TICKET_ID))).toBeUndefined();
     expect(activity).toBeUndefined();
     expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
     expect(within(panel).queryByDisplayValue("Pending title draft")).toBeNull();
     fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.ticket(PROJECT_ID, TICKET_ID))?.status).toBe("error"),
+    );
+    expect(activity).toBeUndefined();
+    expect(within(panel).queryByText("Seen on staging too.")).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(detailReads).toBe(3));
+    act(removeTicket);
+    await act(async () => {
+      finishRetry([200, ticket()]);
+    });
+    expect(within(panel).getByRole("alert")).toBeInTheDocument();
+    expect(client.getQueryData(factoryKeys.ticket(PROJECT_ID, TICKET_ID))).toBeUndefined();
+    expect(activity).toBeUndefined();
+    expect(within(panel).queryByText("Seen on staging too.")).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
     await within(panel).findByText("Seen on staging too.");
     expect(activity).toBeDefined();
+    expect(vi.mocked(watchTicketActivity).mock.calls.length).toBe(registrations + 1);
+    expect(within(panel).queryByDisplayValue("Pending title draft")).toBeNull();
+    expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit" }));
+    expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue(
+      "Fix the login redirect",
+    );
+    expect(within(panel).getByRole("textbox", { name: "Description" })).toHaveValue(
+      "It loops after sign-in.",
+    );
   });
 
   it("purges a revoked ticket whose first detail read is still pending", async () => {

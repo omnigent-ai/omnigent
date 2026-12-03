@@ -3,6 +3,7 @@ import type { SessionListWireItem } from "./sessionListCache";
 import type { SessionUpdatesFrame } from "./sessionUpdatesSocket";
 import {
   frameForTab,
+  ticketWatchesKey,
   JOIN_TIMEOUT_MS,
   LEADER_SILENCE_MS,
   MEMBER_PRUNE_INTERVAL_MS,
@@ -155,13 +156,9 @@ class FakeTransport implements UpdatesTransport {
 
   setWatched(watched: string[], options?: WatchOptions): void {
     const unchanged = [...watched].sort().join(",") === [...this.watched].sort().join(",");
-    const ticketKey = (tickets: TicketWatch[]) =>
-      tickets
-        .map((ticket) => `${ticket.project_id}:${ticket.ticket_id}`)
-        .sort()
-        .join(",");
     const ticketsChanged =
-      options?.tickets !== undefined && ticketKey(options.tickets) !== ticketKey(this.tickets);
+      options?.tickets !== undefined &&
+      ticketWatchesKey(options.tickets) !== ticketWatchesKey(this.tickets);
     if (unchanged && !ticketsChanged && options?.force !== true && options?.forceTickets !== true)
       return;
     this.watched = watched;
@@ -345,6 +342,29 @@ describe("SharedSessionUpdates", () => {
     first.updates.setWatchedTickets([]);
     first.transport.push({ type: "ticket_activity", ...ticket, position: 5 });
     expect(second.frames.at(-1)).toEqual({ type: "ticket_activity", ...ticket, position: 5 });
+  });
+
+  it("receives fresh ticket acknowledgements after the covering snapshot resets health", async () => {
+    const first = openTab(["leader"]);
+    await settle();
+    const second = openTab(["follower"]);
+    await settle();
+    await vi.advanceTimersByTimeAsync(LEADER_SILENCE_MS);
+    const ticket = { project_id: "project", ticket_id: "ticket" };
+    second.updates.setWatchedTickets([ticket]);
+    second.transport.setConnected(true);
+    second.transport.push({ type: "ticket_activity", ...ticket, position: 4 });
+    first.transport.push({ type: "heartbeat" });
+    const watches = first.transport.watches.length;
+    expect(first.transport.tickets).toEqual([ticket]);
+    second.frames.length = 0;
+    first.transport.push({ type: "snapshot", items: [row("leader")] });
+    expect(second.transport.running).toBe(false);
+    expect(second.frames).toEqual([{ type: "ticket_subscriptions_reset" }]);
+    // A combined server watch sends its ticket acknowledgements after its snapshot.
+    first.transport.push({ type: "ticket_activity", ...ticket, position: 4 });
+    expect(second.frames.at(-1)).toEqual({ type: "ticket_activity", ...ticket, position: 4 });
+    expect(first.transport.watches).toHaveLength(watches);
   });
 
   it("re-acknowledges its existing own socket when a handoff stalls", async () => {
