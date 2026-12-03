@@ -61,9 +61,6 @@ export const COMPOSER_COLUMN_WIDTH = `w-full ${CHAT_COLUMN_WIDTH}`;
 export const COMPOSER_CONTENT_INSET_CLASS = "px-3";
 export const COMPOSER_BLOCK_INSET_CLASS = "mx-3";
 export const COMPOSER_TRAY_INSET_CLASS = "mx-3";
-/** Clicks on these keep their own behaviour instead of focusing the composer input. */
-const COMPOSER_BODY_CLICK_PASSTHROUGH =
-  "button, a, input, textarea, select, label, [role='button'], [role='menuitem'], [role='option'], .cm-editor";
 
 /**
  * Minimum free space (px) the action row keeps between its leading and
@@ -241,9 +238,8 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
     [input.ref],
   );
   const focusInputOnBodyClick = (event: MouseEvent<HTMLDivElement>) => {
-    if (event.target instanceof Element && event.target.closest(COMPOSER_BODY_CLICK_PASSTHROUGH)) {
-      return;
-    }
+    // Only the body's own empty space: its text, chips, controls and editor keep their clicks.
+    if (event.target !== event.currentTarget || event.button !== 0) return;
     // Keeps focus from falling to the page, so the input's own selection stays put.
     event.preventDefault();
     inputHandle.current?.focus();

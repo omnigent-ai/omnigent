@@ -700,4 +700,44 @@ describe("ChatComposer body clicks", () => {
     // fireEvent returns false when the handler called preventDefault.
     expect(fireEvent.mouseDown(screen.getByRole("button", { name: "Skill" }))).toBe(true);
   });
+
+  it("leaves text in the body, such as a quoted reply, selectable", () => {
+    render(
+      <ChatComposer
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft" }}
+        slots={{ inputPrefix: <blockquote>quoted reply</blockquote> }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    expect(fireEvent.mouseDown(screen.getByText("quoted reply"))).toBe(true);
+    expect(document.activeElement).not.toBe(screen.getByRole("textbox"));
+  });
+
+  it("leaves a right-click on the empty body to the browser", () => {
+    render(
+      <ChatComposer
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft" }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    const body = document.querySelector("[data-composer-input-area]")!;
+    expect(fireEvent.mouseDown(body, { button: 2 })).toBe(true);
+    expect(document.activeElement).not.toBe(screen.getByRole("textbox"));
+  });
+
+  it("focuses the caller's input ref through the body click", () => {
+    const ref = createRef<HTMLTextAreaElement>();
+    render(
+      <ChatComposer
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft", ref }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    expect(ref.current).toBe(screen.getByRole("textbox"));
+    fireEvent.mouseDown(document.querySelector("[data-composer-input-area]")!);
+    expect(document.activeElement).toBe(ref.current);
+  });
 });
