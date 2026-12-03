@@ -42,7 +42,9 @@ _PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _FAILED_STATES = frozenset({"failure", "error"})
 _NO_CHECKS = {"failing": 0, "pending": 0, "total": 0, "partial": False}
 # Reads a token may not see are retried without one; errors and rate limits aren't.
-_RETRY_PUBLIC = frozenset({401, 404})
+_RETRY_PUBLIC = frozenset({401, 403, 404})
+#: Longest pause GitHub's rate-limit headers may set.
+_PAUSE_MAX_S = 3600.0
 
 _cache: WorkspaceScopedCache[tuple[str, str], tuple[float, dict[str, Any] | None]] = (
     WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
@@ -88,18 +90,28 @@ async def viewer_credential(app_state: Any, user_id: str | None) -> tuple[str, s
 
 
 def _rate_limited(response: httpx.Response) -> bool:
-    return response.status_code == 429 or (
-        response.status_code == 403 and response.headers.get("x-ratelimit-remaining") == "0"
+    """A primary (no requests left) or secondary (``retry-after``) rate limit."""
+    if response.status_code not in (403, 429):
+        return False
+    headers = response.headers
+    return (
+        response.status_code == 429
+        or headers.get("x-ratelimit-remaining") == "0"
+        or "retry-after" in headers
     )
 
 
 def _pause_public(response: httpx.Response) -> None:
     global _public_paused_until
+    now = time.time()
     try:
-        reset = float(response.headers.get("x-ratelimit-reset", ""))
+        if "retry-after" in response.headers:
+            until = now + float(response.headers["retry-after"])
+        else:
+            until = float(response.headers.get("x-ratelimit-reset", ""))
     except ValueError:
-        reset = time.time() + PUBLIC_CACHE_TTL_S
-    _public_paused_until = max(_public_paused_until, reset)
+        until = now + PUBLIC_CACHE_TTL_S
+    _public_paused_until = max(_public_paused_until, min(until, now + _PAUSE_MAX_S))
 
 
 def _client_fetch(client: httpx.AsyncClient, token: str | None) -> Fetch:
@@ -107,25 +119,29 @@ def _client_fetch(client: httpx.AsyncClient, token: str | None) -> Fetch:
     accept = {"Accept": "application/vnd.github+json"}
     reads = asyncio.Semaphore(_CONCURRENT_READS)
 
-    async def get(path: str, headers: dict[str, str]) -> httpx.Response | None:
+    async def get(path: str, headers: dict[str, str], *, public: bool) -> httpx.Response | None:
         async with reads:
+            # Checked as each read starts, so reads queued behind a refused one don't go out.
+            if public and time.time() < _public_paused_until:
+                return None
             try:
-                return await client.get(path, headers=headers)
+                response = await client.get(path, headers=headers)
             except httpx.HTTPError:
                 return None
+        if public and _rate_limited(response):
+            _pause_public(response)
+        return response
 
     async def fetch(path: str) -> Any:
-        response = None
         if token:
-            response = await get(path, {**accept, "Authorization": f"Bearer {token}"})
+            authorized = {**accept, "Authorization": f"Bearer {token}"}
+            response = await get(path, authorized, public=False)
+            # Not seeing it, unlike a rate limit or error, is worth a read without credentials.
             if response is None or response.status_code not in _RETRY_PUBLIC:
                 return _json(response, path)
-        if time.time() < _public_paused_until:
-            raise GitHubReadError(path)
-        response = await get(path, accept)
-        if response is not None and _rate_limited(response):
-            _pause_public(response)
-        return _json(response, path)
+            if _rate_limited(response):
+                return _json(response, path)
+        return _json(await get(path, accept, public=True), path)
 
     return fetch
 

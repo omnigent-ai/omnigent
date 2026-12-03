@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 
@@ -21,7 +22,9 @@ PUBLIC = github_pr_status.PUBLIC_SCOPE
 
 
 @pytest.fixture(autouse=True)
-def _fresh_cache() -> None:
+def _fresh_cache() -> Iterator[None]:
+    github_pr_status.clear_cache()
+    yield
     github_pr_status.clear_cache()
 
 
@@ -171,7 +174,7 @@ def _github(handler: Any) -> httpx.MockTransport:
 
 async def test_reads_go_as_the_viewer_then_publicly_only_when_the_token_cant_see() -> None:
     seen: list[tuple[str, str | None]] = []
-    answers = {"Bearer hidden": 404, "Bearer broken": 502}
+    answers = {"Bearer hidden": 404, "Bearer forbidden": 403, "Bearer broken": 502}
 
     def handler(request: httpx.Request) -> httpx.Response:
         auth = request.headers.get("Authorization")
@@ -185,6 +188,10 @@ async def test_reads_go_as_the_viewer_then_publicly_only_when_the_token_cant_see
     hidden = await _one(scope="user:a", token="hidden", transport=_github(handler))
     assert hidden is not None and hidden["state"] == "CLOSED"
     assert seen == [(f"/{PR_PATH}", "Bearer hidden"), (f"/{PR_PATH}", None)]
+    # A 403 that isn't a rate limit, such as an App without checks access, reads publicly too.
+    seen.clear()
+    forbidden = await _one(scope="user:c", token="forbidden", transport=_github(handler))
+    assert forbidden is not None and seen[-1] == (f"/{PR_PATH}", None)
     # A GitHub error isn't retried without credentials, which would spend the shared allowance.
     seen.clear()
     assert await _one(scope="user:b", token="broken", transport=_github(handler)) is None
@@ -199,9 +206,29 @@ async def test_a_spent_public_allowance_pauses_public_reads_until_it_resets() ->
         headers = {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "4102444800"}
         return httpx.Response(403, headers=headers)
 
-    assert await _one(transport=_github(handler)) is None
-    other = "https://github.com/example/repo/pull/8"
+    urls = [f"https://github.com/example/repo/pull/{number}" for number in range(1, 11)]
+    statuses = await github_pr_status.pull_request_statuses(
+        urls, scope=PUBLIC, transport=_github(handler)
+    )
+    # Reads queued behind the refused ones don't go out, and later views send none.
+    assert statuses == [] and len(seen) <= github_pr_status._CONCURRENT_READS
+    sent = len(seen)
+    other = "https://github.com/example/other/pull/1"
     assert await _one(other, transport=_github(handler)) is None
+    assert len(seen) == sent
+
+
+async def test_a_secondary_rate_limit_pauses_public_reads_for_its_retry_after() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(403, headers={"retry-after": "60"})
+
+    assert await _one(transport=_github(handler)) is None
+    assert (
+        await _one("https://github.com/example/other/pull/1", transport=_github(handler)) is None
+    )
     assert seen == [f"/{PR_PATH}"]
 
 
