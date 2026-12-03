@@ -332,6 +332,9 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     row.get_by_text(_TITLE, exact=True).click()
     sidebar.get_by_role("tab", name=re.compile(r"^Changes")).click()
     expect(sidebar.get_by_text("parser/split.py").first).to_be_visible(timeout=60_000)
+    # Only a push whose patch has loaded is kept, and the file list can land before the patch.
+    drawn_line = sidebar.locator("diffs-container").get_by_text("return text.split()")
+    expect(drawn_line.first).to_be_visible(timeout=60_000)
 
     # The new push's files and patch wait in the browser until the test lets them through.
     parked: list[Route] = []
@@ -357,6 +360,7 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     expect(sidebar.get_by_text("Updating to the latest push…")).to_be_visible(timeout=30_000)
     expect(sidebar.get_by_text("Outdated", exact=True)).to_be_visible()
     expect(sidebar.get_by_text("parser/split.py").first).to_be_visible()
+    expect(drawn_line.first).to_be_visible()
     expect(sidebar.get_by_text("Loading changes…")).to_have_count(0)
     page.screenshot(
         path=str(tmp_path / "changes-previous-push-outdated.png"), animations="disabled"
