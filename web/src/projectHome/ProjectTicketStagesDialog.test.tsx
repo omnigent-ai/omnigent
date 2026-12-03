@@ -447,3 +447,108 @@ describe("Project stage editor", () => {
     expect(createProject).toHaveBeenCalledExactlyOnceWith("Shipping");
   });
 });
+
+// A server that reports outcomes: Merged and Cancelled both end tickets.
+const END_STAGES: api.TicketStages = {
+  stages: [
+    { id: "open", name: "Open", instructions: "", is_complete: false, outcome: null },
+    { id: "review", name: "Review", instructions: "", is_complete: false, outcome: null },
+    { id: "merged", name: "Merged", instructions: "", is_complete: true, outcome: "done" },
+    {
+      id: "cancelled",
+      name: "Cancelled",
+      instructions: "Say why.",
+      is_complete: true,
+      outcome: "cancelled",
+    },
+  ],
+  initial_stage_id: "open",
+  review_stage_id: "review",
+  pinned_review_stage_id: null,
+};
+
+describe("Project stage editor with several end stages", () => {
+  beforeEach(() => {
+    vi.mocked(api.getTicketStages).mockResolvedValue(structuredClone(END_STAGES));
+  });
+
+  it("groups stages, edits outcomes and saves end stages after the others", async () => {
+    const user = userEvent.setup();
+    const { onClose } = renderEditor();
+    const activeList = await screen.findByRole("list", { name: "Stages" });
+    const endList = screen.getByRole("list", { name: "End stages" });
+    expect(within(activeList).getAllByRole("listitem")).toHaveLength(2);
+    expect(within(endList).getAllByRole("listitem")).toHaveLength(2);
+    expect(within(activeList).queryByRole("radiogroup")).toBeNull();
+    const merged = screen.getByRole("radiogroup", { name: "Outcome of Merged" });
+    expect(within(merged).getByRole("radio", { name: "Done" })).toBeChecked();
+    expect(
+      within(screen.getByRole("radiogroup", { name: "Outcome of Cancelled" })).getByRole("radio", {
+        name: "Cancelled",
+      }),
+    ).toBeChecked();
+
+    await user.click(within(merged).getByRole("radio", { name: "Cancelled" }));
+    await user.click(screen.getByRole("button", { name: "Add stage" }));
+    await user.type(screen.getByLabelText("Stage name 3"), "Verified");
+    await user.click(screen.getByRole("button", { name: "Add end stage" }));
+    await user.type(screen.getByLabelText("Stage name 6"), "Shipped");
+    expect(
+      within(screen.getByRole("radiogroup", { name: "Outcome of Shipped" })).getByRole("radio", {
+        name: "Done",
+      }),
+    ).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Save stages" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    const saved = vi.mocked(api.updateTicketStages).mock.calls[0][1];
+    expect(saved.stages.map((stage) => [stage.name, stage.is_complete, stage.outcome])).toEqual([
+      ["Open", false, null],
+      ["Review", false, null],
+      ["Verified", false, null],
+      ["Merged", true, "cancelled"],
+      ["Cancelled", true, "cancelled"],
+      ["Shipped", true, "done"],
+    ]);
+  });
+
+  it("keeps one end stage, and offers only active stages as the review stage", async () => {
+    const user = userEvent.setup();
+    renderEditor();
+    await user.click(await screen.findByRole("button", { name: "Remove Cancelled" }));
+    const lastEnd = screen.getByRole("button", { name: "Remove Merged" });
+    expect(lastEnd).toBeDisabled();
+    expect(lastEnd).toHaveAttribute("title", "A project needs at least one end stage");
+    await user.click(screen.getByRole("combobox", { name: "Review stage" }));
+    const options = screen.getAllByRole("option").map((option) => option.textContent);
+    expect(options).toEqual(["Automatic (Review)", "Review"]);
+  });
+
+  it("makes a stage dragged among the end stages an end stage", async () => {
+    renderEditor();
+    const activeList = await screen.findByRole("list", { name: "Stages" });
+    const endList = screen.getByRole("list", { name: "End stages" });
+    const rows = [
+      ...within(activeList).getAllByRole("listitem"),
+      ...within(endList).getAllByRole("listitem"),
+    ];
+    const handles = screen.getAllByRole("button", { name: /^Reorder / });
+    rows.forEach((row, index) =>
+      vi.spyOn(row, "getBoundingClientRect").mockReturnValue(new DOMRect(0, index * 100, 500, 90)),
+    );
+    handles.forEach((handle, index) =>
+      vi
+        .spyOn(handle, "getBoundingClientRect")
+        .mockReturnValue(new DOMRect(0, index * 100, 24, 24)),
+    );
+    const review = handles[1];
+    review.focus();
+    fireEvent.keyDown(review, { key: " ", code: "Space" });
+    await waitFor(() => expect(review).toHaveAttribute("aria-pressed", "true"));
+    fireEvent.keyDown(review, { key: "ArrowDown", code: "ArrowDown" });
+    fireEvent.keyDown(review, { key: " ", code: "Space" });
+    await waitFor(() => expect(within(endList).getAllByRole("listitem")).toHaveLength(3));
+    expect(screen.getByRole("radiogroup", { name: "Outcome of Review" })).toBeVisible();
+    // Only Open is left before the end stages.
+    expect(within(activeList).getAllByRole("listitem")).toHaveLength(1);
+  });
+});

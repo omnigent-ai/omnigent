@@ -35,7 +35,10 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
+  SelectSeparator,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
@@ -618,30 +621,49 @@ function TicketDetails({
           <SelectValue placeholder={ticket.stage_id} />
         </SelectTrigger>
         <SelectContent>
-          {stages.map((stage) => (
-            <SelectItem key={stage.id} value={stage.id}>
-              <TicketStageIcon stage={stage} />
-              {stage.name}
-            </SelectItem>
-          ))}
+          {stages
+            .filter((stage) => !stage.is_complete)
+            .map((stage) => (
+              <SelectItem key={stage.id} value={stage.id}>
+                <TicketStageIcon stage={stage} />
+                {stage.name}
+              </SelectItem>
+            ))}
+          {/* End stages finish the ticket; with several, they're grouped as the ways to finish. */}
+          {stages.filter((stage) => stage.is_complete).length > 1 && <SelectSeparator />}
+          <SelectGroup>
+            {stages.filter((stage) => stage.is_complete).length > 1 && (
+              <SelectLabel>Finish as</SelectLabel>
+            )}
+            {stages
+              .filter((stage) => stage.is_complete)
+              .map((stage) => (
+                <SelectItem key={stage.id} value={stage.id}>
+                  <TicketStageIcon stage={stage} />
+                  {stage.name}
+                </SelectItem>
+              ))}
+          </SelectGroup>
         </SelectContent>
       </Select>
-      {stages.length > 1 && stages.at(-1)?.id === ticket.stage_id && (
-        <Button
-          size="sm"
-          variant="outline"
-          className="shrink-0"
-          disabled={update.isPending}
-          title={`Move back to ${stages[0].name}`}
-          onClick={() => {
-            update.reset();
-            update.mutate({ id: ticketId, changes: { stage_id: stages[0].id } });
-          }}
-        >
-          <RotateCcwIcon aria-hidden />
-          Reopen
-        </Button>
-      )}
+      {stages.length > 1 &&
+        stages.some((stage) => stage.id === ticket.stage_id && stage.is_complete) && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="shrink-0"
+            disabled={update.isPending}
+            aria-label={`Reopen: move back to ${stages[0].name}`}
+            title={`Move back to ${stages[0].name}`}
+            onClick={() => {
+              update.reset();
+              update.mutate({ id: ticketId, changes: { stage_id: stages[0].id } });
+            }}
+          >
+            <RotateCcwIcon aria-hidden />
+            Reopen
+          </Button>
+        )}
     </>
   );
   const assigneePicker = (className?: string) => (

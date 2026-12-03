@@ -6,6 +6,7 @@ import {
   CircleDashedIcon,
   CircleDotIcon,
   CircleIcon,
+  CircleSlashIcon,
   ClipboardListIcon,
   ClockIcon,
   EyeIcon,
@@ -22,7 +23,12 @@ import { Button } from "@/components/ui/button";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import type { TicketStage, TicketStageColor, TicketStageIconName } from "@/lib/projectTicketsApi";
+import {
+  isCancelledStage,
+  type TicketStage,
+  type TicketStageColor,
+  type TicketStageIconName,
+} from "@/lib/projectTicketsApi";
 import { cn } from "@/lib/utils";
 
 const COLORS = [
@@ -77,14 +83,25 @@ const DEFAULT_ICONS = new Map<string, TicketStageIconName>([
   ["review", "eye"],
 ]);
 
+// A cancelled end stage's default icon. Only the web draws it: it isn't a stored choice,
+// so older servers still read a stage that uses it.
+const CANCELLED_ICON: { value: string; label: string; component: LucideIcon } = {
+  value: "cancelled",
+  label: "Cancelled",
+  component: CircleSlashIcon,
+};
+
 function appearance(stage?: TicketStage | null) {
-  const defaultColor = stage?.is_complete
-    ? "green"
-    : stage?.id === "open"
-      ? "gray"
-      : stage?.id === "review"
-        ? "amber"
-        : "blue";
+  const cancelled = isCancelledStage(stage ?? undefined);
+  const defaultColor = cancelled
+    ? "red"
+    : stage?.is_complete
+      ? "green"
+      : stage?.id === "open"
+        ? "gray"
+        : stage?.id === "review"
+          ? "amber"
+          : "blue";
   const defaultIcon = stage?.is_complete
     ? "circle-check"
     : (DEFAULT_ICONS.get(stage?.id ?? "") ?? "circle-dot");
@@ -94,7 +111,7 @@ function appearance(stage?: TicketStage | null) {
       COLORS.find((color) => color.value === defaultColor)!,
     icon:
       ICONS.find((icon) => icon.value === stage?.icon) ??
-      ICONS.find((icon) => icon.value === defaultIcon)!,
+      (cancelled ? CANCELLED_ICON : ICONS.find((icon) => icon.value === defaultIcon)!),
   };
 }
 

@@ -2489,12 +2489,12 @@ describe("Project ticket board", () => {
     expect(followUps).toHaveTextContent("Follow-up:Clearer restart message");
     expect(followUps).not.toHaveTextContent("Older link");
 
-    fireEvent.click(screen.getByRole("button", { name: "Reopen" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Reopen/ }));
     await waitFor(() =>
       expect(api.updateTicket).toHaveBeenLastCalledWith("project", "ticket", { stage_id: "open" }),
     );
     // Off the completed stage, neither the Reopen control nor the follow-up banner shows.
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Reopen" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("button", { name: /^Reopen/ })).toBeNull());
     expect(screen.queryByRole("region", { name: "Follow-ups" })).toBeNull();
   });
 

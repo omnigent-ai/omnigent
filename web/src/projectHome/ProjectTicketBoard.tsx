@@ -38,7 +38,7 @@ import { useNow } from "@/hooks/useNow";
 import { Link, useSearchParams } from "@/lib/routing";
 import { absoluteTime, relativeTime } from "@/lib/relativeTime";
 import { getCurrentUserId } from "@/lib/identity";
-import type { ProjectTicket, TicketStage } from "@/lib/projectTicketsApi";
+import { isCancelledStage, type ProjectTicket, type TicketStage } from "@/lib/projectTicketsApi";
 import { PersonAvatar, personLabel, RequesterName } from "./TicketActor";
 import {
   boardLanes,
@@ -215,6 +215,26 @@ function TicketBoard({
     configuration.data?.initial_stage_id,
     boardWidth,
   );
+  // Several end stages fold into one Finished strip while all of them are folded. A drag
+  // shows each one again, so a card can be dropped into a particular end stage.
+  const endStages = stages.filter((stage) => stage.is_complete);
+  const filteredIntoEnd =
+    ticketIds.length > 0 &&
+    selectedTickets.some((ticket) => endStages.some((stage) => stage.id === ticket.stage_id));
+  const finishedFolded =
+    !isPhone &&
+    dragged === null &&
+    endStages.length > 1 &&
+    !filteredIntoEnd &&
+    endStages.every((stage) => collapsed.has(stage.id));
+  // An end lane folds and opens with the others, as one Finished group.
+  const setStageCollapsed = (stage: TicketStage, next: boolean) => {
+    if (stage.is_complete && endStages.length > 1) {
+      for (const end of endStages) setLaneCollapsed(end.id, next);
+    } else {
+      setLaneCollapsed(stage.id, next);
+    }
+  };
   const related = useRelatedTickets(projectId, lifecycle ? (hoveredId ?? focusedId) : null);
   const { hasNextPage, isFetching, isError, fetchNextPage } = related;
   const relatedIds = new Set(
@@ -341,9 +361,10 @@ function TicketBoard({
                 stage={stage}
                 initial={stage.id === configuration.data?.initial_stage_id}
                 collapsedByLayout={!isPhone && collapsed.has(stage.id)}
+                inFinishedStrip={finishedFolded && stage.is_complete}
                 phone={isPhone ? { shown: stage.id === phoneLane } : undefined}
-                onShownCountChange={isPhone ? reportShownCount : undefined}
-                onCollapsedChange={(next) => setLaneCollapsed(stage.id, next)}
+                onShownCountChange={isPhone || stage.is_complete ? reportShownCount : undefined}
+                onCollapsedChange={(next) => setStageCollapsed(stage, next)}
                 projectId={projectId}
                 selectedTicketId={selectedTicketId}
                 dragging={dragged !== null}
@@ -365,6 +386,15 @@ function TicketBoard({
                 onCountChange={reportLaneCount}
               />
             ))}
+            {finishedFolded && (
+              <FinishedStrip
+                stages={endStages}
+                counts={shownCounts}
+                onExpand={() => {
+                  for (const end of endStages) setLaneCollapsed(end.id, false);
+                }}
+              />
+            )}
           </div>
         )}
         <DragOverlay dropAnimation={null}>
@@ -727,6 +757,57 @@ function GroupedTicketBoard({
   );
 }
 
+/** Several folded end stages as one strip: the total, with each stage's count in its label. */
+function FinishedStrip({
+  stages,
+  counts,
+  onExpand,
+}: {
+  stages: readonly TicketStage[];
+  /** Each end stage's shown count, such as "3" or "50+", once its lane has loaded. */
+  counts: Readonly<Record<string, string>>;
+  onExpand: () => void;
+}) {
+  const shown = stages.map((stage) => counts[stage.id]);
+  const loaded = shown.every((count) => count !== undefined);
+  const total = shown.reduce((sum, count) => sum + (parseInt(count ?? "0", 10) || 0), 0);
+  const more = shown.some((count) => count?.endsWith("+"));
+  const split = stages.map((stage, index) => `${shown[index] ?? "…"} ${stage.name}`).join(", ");
+  const label = `Finished: ${split}`;
+  return (
+    <section
+      aria-label="Finished"
+      data-testid="finished-stages-strip"
+      className="flex w-12 shrink-0 flex-col items-center gap-3 rounded-xl border border-transparent bg-muted/30 py-2"
+    >
+      <Button
+        variant="ghost"
+        size="icon"
+        aria-label={`Expand finished stages. ${label}`}
+        title={label}
+        onClick={onExpand}
+      >
+        <ChevronLeftIcon />
+      </Button>
+      <span
+        className="text-sm font-medium text-muted-foreground tabular-nums"
+        title={label}
+        data-testid="finished-stages-count"
+      >
+        {loaded ? `${total}${more ? "+" : ""}` : "…"}
+      </span>
+      <button
+        type="button"
+        onClick={onExpand}
+        title={label}
+        className="text-sm font-medium text-muted-foreground [writing-mode:vertical-rl]"
+      >
+        Finished
+      </button>
+    </section>
+  );
+}
+
 /** A lane's slot in a collapsed column: how many of its tickets are there; a drop target too. */
 function LaneStripCell({
   laneKey,
@@ -814,7 +895,7 @@ function LaneCell({
           related={relatedIds.has(ticket.id)}
           onHover={onHover}
           onFocus={onFocus}
-          finished={stage.is_complete}
+          delivered={stage.is_complete && !isCancelledStage(stage)}
         />
       ))}
     </div>
@@ -886,6 +967,7 @@ function TicketColumn({
   stage,
   initial,
   collapsedByLayout,
+  inFinishedStrip = false,
   onCollapsedChange,
   selectedTicketId,
   dragging,
@@ -909,6 +991,8 @@ function TicketColumn({
   initial: boolean;
   /** Collapsed to a strip, by the person's choice or because the board ran out of width. */
   collapsedByLayout: boolean;
+  /** Folded into the shared Finished strip, so this lane draws no strip of its own. */
+  inFinishedStrip?: boolean;
   onCollapsedChange: (collapsed: boolean) => void;
   selectedTicketId: string | null;
   dragging: boolean;
@@ -963,6 +1047,7 @@ function TicketColumn({
     filteredTickets === undefined && query.isError
       ? shownLoadError(query.error, query.data !== undefined)
       : null;
+  if (collapsed && inFinishedStrip) return null;
   if (collapsed) {
     return (
       <section
@@ -1071,7 +1156,7 @@ function TicketColumn({
             related={relatedIds.has(ticket.id)}
             onHover={onHover}
             onFocus={onFocus}
-            finished={stage.is_complete}
+            delivered={stage.is_complete && !isCancelledStage(stage)}
           />
         ))}
         {!selectionPending &&
@@ -1115,7 +1200,7 @@ function TicketCard({
   related,
   onHover,
   onFocus,
-  finished = false,
+  delivered = false,
 }: {
   ticket: ProjectTicket;
   selected: boolean;
@@ -1124,8 +1209,8 @@ function TicketCard({
   related: boolean;
   onHover: (id: string | null) => void;
   onFocus: (id: string | null) => void;
-  /** In the project's completed stage. */
-  finished?: boolean;
+  /** In an end stage that counts as done, not a cancelled one. */
+  delivered?: boolean;
 }) {
   const [search] = useSearchParams();
   const now = useNow().getTime();
@@ -1162,7 +1247,7 @@ function TicketCard({
           selected && "border-primary ring-1 ring-primary/20",
         )}
       >
-        <TicketCardContent ticket={ticket} finished={finished} />
+        <TicketCardContent ticket={ticket} delivered={delivered} />
       </Link>
       {/* Over the card's footer corner, outside the link so each icon stays its own control. */}
       <TicketCardCorner ticket={ticket} nowMs={now} />
@@ -1182,14 +1267,14 @@ function TicketCardCorner({ ticket, nowMs }: { ticket: ProjectTicket; nowMs: num
 
 function TicketCardContent({
   ticket,
-  finished = false,
+  delivered = false,
 }: {
   ticket: ProjectTicket;
-  finished?: boolean;
+  delivered?: boolean;
 }) {
   const now = useNow();
   const playful = usePlayfulTouches();
-  const showDone = playful && finished && isRecentlyFinishedForViewer(ticket, now.getTime());
+  const showDone = playful && delivered && isRecentlyFinishedForViewer(ticket, now.getTime());
   const isNew = useContext(NewTicketContext)(ticket);
   return (
     <>

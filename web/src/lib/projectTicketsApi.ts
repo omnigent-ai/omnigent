@@ -18,13 +18,24 @@ export type TicketStageIconName =
   | "wrench"
   | "rocket";
 
+/** What finishing in an end stage means: delivered, or dropped. */
+export type TicketOutcome = "done" | "cancelled";
+
 export interface TicketStage {
   id: string;
   name: string;
   instructions: string;
+  /** An end stage: moving a ticket here finishes it. End stages come after the others. */
   is_complete: boolean;
+  /** An end stage's outcome; `null` on other stages, absent on older servers (done). */
+  outcome?: TicketOutcome | null;
   color?: TicketStageColor | null;
   icon?: TicketStageIconName | null;
+}
+
+/** Whether a ticket finished in *stage* was dropped rather than delivered. */
+export function isCancelledStage(stage: TicketStage | undefined): boolean {
+  return stage?.is_complete === true && stage.outcome === "cancelled";
 }
 export interface TicketStages {
   stages: TicketStage[];

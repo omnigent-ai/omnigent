@@ -8,6 +8,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useViewerId } from "@/hooks/useViewerId";
+import { isCancelledStage, type TicketStage } from "@/lib/projectTicketsApi";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { cn } from "@/lib/utils";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
@@ -221,6 +222,11 @@ function MandateRules({ projectName, projectId }: { projectName: string; project
   );
 }
 
+/** An end stage's tag on the Rules page: what finishing there counts as. */
+function endStageTag(stage: TicketStage): string {
+  return isCancelledStage(stage) ? "Ends · Cancelled" : "Ends · Done";
+}
+
 function StageRules({ projectName, projectId }: { projectName: string; projectId: string }) {
   const stages = useTicketStages(projectId);
   const project = useProjectMandate(projectId);
@@ -254,8 +260,8 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
       }
     >
       <p className="text-sm text-muted-foreground">
-        The board's columns, in order. Tickets start in the first; the last means done. Agents
-        follow each stage's instructions.
+        The board's columns, in order. Tickets start in the first, and moving one into an end stage
+        finishes it; only Done ones count as delivered. Agents follow each stage's instructions.
         {!canEdit && " Only the owner or a product approver can change them."}
       </p>
       {reviewerUnreachable && (
@@ -286,7 +292,7 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
               {stage.name}
               {stage.is_complete && (
                 <span className="rounded-full border border-border px-2 py-px text-xs font-normal text-muted-foreground sm:hidden">
-                  Complete
+                  {endStageTag(stage)}
                 </span>
               )}
               {stage.id === reviewStageId && (
@@ -311,9 +317,9 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
             {stage.is_complete && (
               <span
                 aria-hidden
-                className="hidden self-start rounded-full border border-border px-2 py-px text-xs text-muted-foreground sm:block"
+                className="hidden self-start rounded-full border border-border px-2 py-px text-xs whitespace-nowrap text-muted-foreground sm:block"
               >
-                Complete
+                {endStageTag(stage)}
               </span>
             )}
           </li>

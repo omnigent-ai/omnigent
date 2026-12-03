@@ -78,7 +78,8 @@ export function TicketFollowUps({
   const related = useRelatedTickets(projectId, ticket.id);
   const [searchParams] = useSearchParams();
   const completedAt = ticket.final_update?.created_at;
-  if (completedAt === undefined || stages.at(-1)?.id !== ticket.stage_id) return null;
+  const ended = stages.some((stage) => stage.id === ticket.stage_id && stage.is_complete);
+  if (completedAt === undefined || !ended) return null;
   const followUps = (related.data?.pages.flatMap((page) => page.data) ?? []).filter(
     (other) => other.created_at > completedAt,
   );

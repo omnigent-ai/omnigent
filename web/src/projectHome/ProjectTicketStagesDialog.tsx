@@ -37,10 +37,12 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import {
   updateTicketStages,
+  type TicketOutcome,
   type TicketStage,
   type TicketStageChanges,
   type TicketStages,
 } from "@/lib/projectTicketsApi";
+import { cn } from "@/lib/utils";
 import { TicketError } from "./TicketControls";
 import { TicketStageAppearancePicker, TicketStageIcon } from "./TicketStageAppearance";
 import { useTicketProject, useTicketStages } from "./useProjectTickets";
@@ -122,6 +124,11 @@ export function ProjectTicketStagesDialog({
   );
 }
 
+/** Active stages first, then end stages, each group keeping its own order. */
+function partitioned(stages: TicketStage[]): TicketStage[] {
+  return [...stages.filter((stage) => !stage.is_complete), ...stages.filter((s) => s.is_complete)];
+}
+
 function StageEditor({
   configuration,
   pending,
@@ -135,13 +142,23 @@ function StageEditor({
   onSave: (changes: TicketStageChanges) => void;
   onClose: () => void;
 }) {
-  const [stages, setStages] = useState(() => configuration.stages.map((stage) => ({ ...stage })));
+  // Servers that report outcomes keep several end stages; older ones end tickets in the last.
+  const severalEnds = configuration.stages.some((stage) => stage.outcome !== undefined);
+  const [edited, setStages] = useState(() =>
+    partitioned(configuration.stages.map((stage) => ({ ...stage }))),
+  );
+  const stages = severalEnds
+    ? edited
+    : edited.map((stage, index) => ({ ...stage, is_complete: index === edited.length - 1 }));
+  const active = stages.filter((stage) => !stage.is_complete);
+  const ends = stages.filter((stage) => stage.is_complete);
   const [moves, setMoves] = useState<Record<string, string>>({});
   const pinned = configuration.pinned_review_stage_id ?? null;
   const [reviewChoice, setReviewChoice] = useState(pinned ?? AUTOMATIC_REVIEW_STAGE);
   // Servers that predate the choice don't report a review stage, and refuse one.
   const choosesReviewStage = configuration.review_stage_id !== undefined;
-  const between = stages.slice(1, -1);
+  // The review stage is an active stage after the first, never an end stage.
+  const between = active.slice(1);
   const reviewStage = between.some((stage) => stage.id === reviewChoice)
     ? reviewChoice
     : AUTOMATIC_REVIEW_STAGE;
@@ -163,7 +180,11 @@ function StageEditor({
     ? "Give every stage a name."
     : new Set(names).size !== names.length
       ? "Stage names must be unique."
-      : null;
+      : ends.length === 0
+        ? "Keep at least one end stage."
+        : stages.length > 1 && active.length === 0
+          ? "Keep at least one stage before the end stages: tickets start in the first."
+          : null;
   const missingMoveDestination = removed.some(
     (stage) => occupied.has(stage.id) && !stages.some((target) => target.id === moves[stage.id]),
   );
@@ -172,6 +193,14 @@ function StageEditor({
     setStages((current) =>
       current.map((stage) => (stage.id === id ? { ...stage, ...fields } : stage)),
     );
+  const removeStage = (id: string) =>
+    setStages((current) => current.filter((stage) => stage.id !== id));
+  const groups = severalEnds
+    ? [
+        { key: "active", label: "Stages", hint: "Tickets start in the first.", items: active },
+        { key: "end", label: "End stages", hint: "Moving a ticket here finishes it.", items: ends },
+      ]
+    : [{ key: "all", label: "Project stages", hint: null, items: stages }];
   return (
     <form
       className="space-y-4"
@@ -179,11 +208,14 @@ function StageEditor({
         event.preventDefault();
         if (pending || !canSave) return;
         onSave({
-          stages: stages.map((stage, index) => ({
+          stages: stages.map((stage) => ({
             ...stage,
             name: stage.name.trim(),
             instructions: stage.instructions.trim(),
-            is_complete: index === stages.length - 1,
+            // Older servers refuse an outcome field, so only send it to ones that report it.
+            ...(severalEnds && {
+              outcome: stage.is_complete ? (stage.outcome ?? "done") : null,
+            }),
           })),
           initial_stage_id: stages[0].id,
           // Automatic unpins, leaving the default.
@@ -201,49 +233,104 @@ function StageEditor({
       <DndContext
         sensors={sensors}
         collisionDetection={closestCenter}
-        onDragEnd={({ active, over }) => {
-          if (pending || !over || active.id === over.id) return;
-          const from = stages.findIndex((stage) => stage.id === active.id);
-          const to = stages.findIndex((stage) => stage.id === over.id);
-          if (from >= 0 && to >= 0) setStages(arrayMove(stages, from, to));
+        onDragEnd={({ active: dragged, over }) => {
+          if (pending || !over || dragged.id === over.id) return;
+          const from = edited.findIndex((stage) => stage.id === dragged.id);
+          const to = edited.findIndex((stage) => stage.id === over.id);
+          if (from < 0 || to < 0) return;
+          // Dropped among the other group's stages, a stage joins that group.
+          const target = edited[to];
+          const moved = arrayMove(edited, from, to).map((stage) =>
+            stage.id === dragged.id && severalEnds
+              ? {
+                  ...stage,
+                  is_complete: target.is_complete,
+                  outcome: target.is_complete ? (stage.outcome ?? "done") : null,
+                }
+              : stage,
+          );
+          setStages(severalEnds ? partitioned(moved) : moved);
         }}
       >
-        <SortableContext
-          items={stages.map((stage) => stage.id)}
-          strategy={verticalListSortingStrategy}
-        >
-          <ol aria-label="Project stages" className="space-y-2">
-            {stages.map((stage, index) => (
-              <StageRow
-                key={stage.id}
-                stage={{ ...stage, is_complete: index === stages.length - 1 }}
-                index={index}
-                pending={pending}
-                onlyStage={stages.length === 1}
-                onChange={(fields) => change(stage.id, fields)}
-                onRemove={() => {
-                  const remaining = stages.filter((current) => current.id !== stage.id);
-                  setStages(remaining);
+        {groups.map((group) => (
+          <section key={group.key} className="space-y-2" aria-label={group.label}>
+            {group.hint && (
+              <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+                <p className="text-sm font-medium">{group.label}</p>
+                <p className="text-sm text-muted-foreground">{group.hint}</p>
+              </div>
+            )}
+            <SortableContext
+              items={group.items.map((stage) => stage.id)}
+              strategy={verticalListSortingStrategy}
+            >
+              <ol aria-label={group.label} className="space-y-2">
+                {group.items.map((stage) => (
+                  <StageRow
+                    key={stage.id}
+                    stage={stage}
+                    index={stages.indexOf(stage)}
+                    pending={pending}
+                    onlyStage={stages.length === 1}
+                    lastEndStage={severalEnds && stage.is_complete && ends.length === 1}
+                    showOutcome={severalEnds && stage.is_complete}
+                    onChange={(fields) => change(stage.id, fields)}
+                    onRemove={() => removeStage(stage.id)}
+                  />
+                ))}
+              </ol>
+            </SortableContext>
+            {group.key === "end" && (
+              <p className="text-sm text-muted-foreground">
+                Done counts as delivered; Cancelled is finished but not delivered. Changing it also
+                re-counts the tickets already there.
+              </p>
+            )}
+            {group.key !== "end" && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={pending || stages.length >= 20}
+                onClick={() => {
+                  const added = {
+                    id: `stage-${stageToken()}`,
+                    name: "",
+                    instructions: "",
+                    is_complete: false,
+                  };
+                  // With end stages, a new stage goes before them; otherwise it ends the list.
+                  setStages(severalEnds ? [...active, added, ...ends] : [...stages, added]);
                 }}
-              />
-            ))}
-          </ol>
-        </SortableContext>
+              >
+                <PlusIcon aria-hidden /> Add stage
+              </Button>
+            )}
+            {group.key === "end" && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={pending || stages.length >= 20}
+                onClick={() =>
+                  setStages([
+                    ...stages,
+                    {
+                      id: `stage-${stageToken()}`,
+                      name: "",
+                      instructions: "",
+                      is_complete: true,
+                      outcome: "done",
+                    },
+                  ])
+                }
+              >
+                <PlusIcon aria-hidden /> Add end stage
+              </Button>
+            )}
+          </section>
+        ))}
       </DndContext>
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        disabled={pending || stages.length >= 20}
-        onClick={() =>
-          setStages([
-            ...stages,
-            { id: `stage-${stageToken()}`, name: "", instructions: "", is_complete: false },
-          ])
-        }
-      >
-        <PlusIcon aria-hidden /> Add stage
-      </Button>
       {choosesReviewStage && (
         <div className="space-y-1.5">
           <p className="text-sm font-medium">Review stage</p>
@@ -261,7 +348,7 @@ function StageEditor({
               </SelectItem>
               {between.map((stage) => (
                 <SelectItem key={stage.id} value={stage.id}>
-                  <TicketStageIcon stage={{ ...stage, is_complete: false }} />
+                  <TicketStageIcon stage={stage} />
                   {stage.name || "Unnamed stage"}
                 </SelectItem>
               ))}
@@ -269,7 +356,7 @@ function StageEditor({
           </Select>
           <p className="text-sm text-muted-foreground">
             Tickets moved into this stage go to the project's Reviewer. Automatic uses a stage with
-            "review" in its name.
+            "review" in its name. End stages can't be the review stage.
           </p>
         </div>
       )}
@@ -285,7 +372,9 @@ function StageEditor({
               size="sm"
               aria-label={`Undo removal of ${stage.name}`}
               disabled={pending || stages.length >= 20}
-              onClick={() => setStages([...stages, stage])}
+              onClick={() =>
+                setStages(severalEnds ? partitioned([...edited, stage]) : [...edited, stage])
+              }
             >
               <Undo2Icon aria-hidden />
               Undo
@@ -311,11 +400,9 @@ function StageEditor({
               <SelectItem value={NO_MOVE_DESTINATION}>
                 {occupied.has(stage.id) ? "Choose a stage…" : "No fallback"}
               </SelectItem>
-              {stages.map((target, index) => (
+              {stages.map((target) => (
                 <SelectItem key={target.id} value={target.id}>
-                  <TicketStageIcon
-                    stage={{ ...target, is_complete: index === stages.length - 1 }}
-                  />
+                  <TicketStageIcon stage={target} />
                   {target.name || "Unnamed stage"}
                 </SelectItem>
               ))}
@@ -337,10 +424,52 @@ function StageEditor({
   );
 }
 
+/** Done or Cancelled for an end stage, as a two-option radio group. */
+function OutcomeSwitch({
+  stage,
+  disabled,
+  onChange,
+}: {
+  stage: TicketStage;
+  disabled: boolean;
+  onChange: (outcome: TicketOutcome) => void;
+}) {
+  const current = stage.outcome ?? "done";
+  const name = stage.name || "this stage";
+  return (
+    <div
+      role="radiogroup"
+      aria-label={`Outcome of ${name}`}
+      className="inline-flex shrink-0 rounded-lg bg-muted p-0.5 text-xs"
+    >
+      {(["done", "cancelled"] as const).map((outcome) => (
+        <button
+          key={outcome}
+          type="button"
+          role="radio"
+          aria-checked={current === outcome}
+          disabled={disabled}
+          onClick={() => onChange(outcome)}
+          className={cn(
+            "rounded-md px-2.5 py-1 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
+            current === outcome
+              ? "bg-background text-foreground shadow-sm ring-1 ring-border"
+              : "text-muted-foreground hover:text-foreground",
+          )}
+        >
+          {outcome === "done" ? "Done" : "Cancelled"}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function StageRow({
   stage,
   index,
   onlyStage,
+  lastEndStage,
+  showOutcome,
   pending,
   onChange,
   onRemove,
@@ -348,6 +477,9 @@ function StageRow({
   stage: TicketStage;
   index: number;
   onlyStage: boolean;
+  /** The only end stage left: a project needs one, so it can't be removed. */
+  lastEndStage: boolean;
+  showOutcome: boolean;
   pending: boolean;
   onChange: (fields: Partial<TicketStage>) => void;
   onRemove: () => void;
@@ -406,12 +538,20 @@ function StageRow({
           onChange={(event) => onChange({ instructions: event.target.value })}
         />
       </div>
+      {showOutcome && (
+        <OutcomeSwitch
+          stage={stage}
+          disabled={pending}
+          onChange={(outcome) => onChange({ outcome })}
+        />
+      )}
       <Button
         type="button"
         variant="ghost"
         size="icon-sm"
-        disabled={pending || onlyStage}
+        disabled={pending || onlyStage || lastEndStage}
         aria-label={`Remove ${stage.name || `stage ${index + 1}`}`}
+        title={lastEndStage ? "A project needs at least one end stage" : undefined}
         onClick={onRemove}
       >
         <Trash2Icon aria-hidden />
