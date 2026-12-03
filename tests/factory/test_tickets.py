@@ -10,7 +10,9 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from sqlalchemy import select
 
+from omnigent.db.db_models import SqlProjectTicket
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import project_settings, ticket_store, tickets
@@ -1468,24 +1470,26 @@ def test_damaged_role_name_only_blocks_views_that_need_roles(
     assert role.name not in caplog.text
 
 
-@pytest.mark.parametrize("kind", ["off_list_id", "private prose", "Bug", "a" * 65, ""])
-def test_new_kind_labels_must_be_project_listed_ids(
+@pytest.mark.parametrize(
+    "kind", ["bug", "off_list_id", "private prose", "Bug", "a" * 65, "", " bug "]
+)
+def test_kind_labels_preserved_and_only_listed_ids_projected(
     factory: FactoryRuntime, project: Project, kind: str
 ) -> None:
     caller = _as(project)
     label = {"key": "kind", "value": kind}
-    _refused(
-        lambda: tickets.create_ticket(factory, caller, title="Work", labels=[label]),
-        ErrorCode.INVALID_INPUT,
-    )
+    created = tickets.create_ticket(factory, caller, title="Work", labels=[label])
+    assert created["labels"] == [label]
     ticket = _file(factory, project)
-    _refused(
-        lambda: tickets.update_ticket(factory, caller, ticket, add_labels=[label]),
-        ErrorCode.INVALID_INPUT,
-    )
-    # Old binaries could write arbitrary labels. An unrelated edit keeps them.
-    factory.tickets.update_ticket(
-        project.id, ticket, actor=EventActor(user_id=OWNER), labels=[label]
-    )
+    result = tickets.update_ticket(factory, caller, ticket, add_labels=[label])
+    assert result["labels"] == [label]
     result = tickets.update_ticket(factory, caller, ticket, title="Retitled")
     assert result["labels"] == [label]
+    with factory.tickets._session("inspect_kind_projection") as session:
+        rows = session.execute(
+            select(SqlProjectTicket.id, SqlProjectTicket.kind).where(
+                SqlProjectTicket.project_id == project.id
+            )
+        )
+        expected = "bug" if kind == "bug" else None
+        assert dict(rows.all()) == {created["id"]: expected, ticket: expected}

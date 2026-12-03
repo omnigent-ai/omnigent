@@ -34,11 +34,7 @@ from omnigent.stores.project_store import (
 )
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
-# Max user config length; internal readiness has a bounded extra allowance. It is persisted
-# verbatim and reflected back on every read, so an unbounded blob is a mild
-# storage/response-size amplifier on an otherwise cheap CRUD row. 64 KiB is far
-# above any realistic set of default-session hints (a few short keys) while
-# still capping abuse.
+# Cap user config size because every read echoes it; bounded readiness metadata is exempt.
 _CONFIG_MAX_SERIALIZED_LEN = 64 * 1024
 _PROJECT_ORDER_KEY = "project_order"
 _PREFERENCE_MAX_STORED_BYTES = 65535
