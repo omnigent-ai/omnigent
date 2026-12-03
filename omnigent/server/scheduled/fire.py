@@ -1529,7 +1529,9 @@ def session_approval_skipping_mode(conv: Conversation) -> str | None:
     """The approval-skipping permission mode *conv* is running in, or ``None``.
 
     The Claude label tracks the live mode, including switches made inside the
-    CLI, so it wins over the launch flags it may have replaced.
+    CLI, so it wins over the launch flags it may have replaced. Without a live
+    label, check every original argument first, then permission options using
+    the equals spelling, without inferring CLI-specific parsing rules.
     """
     claude_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
     if claude_mode:
@@ -1537,9 +1539,10 @@ def session_approval_skipping_mode(conv: Conversation) -> str | None:
     if conv.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
         return "bypass"
     options = list(getattr(conv, "terminal_launch_args", None) or ())
-    if "--" in options:
-        options = options[: options.index("--")]
-    # Check every skipping value because CLI precedence is not verified for every harness.
+    for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
+        if launch_args_contain(options, needle):
+            return " ".join(needle)
+    # Add equals spellings without removing any match from the original arguments.
     launch_args = [
         part
         for arg in options
