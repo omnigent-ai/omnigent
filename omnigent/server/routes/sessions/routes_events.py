@@ -326,7 +326,12 @@ from omnigent.server.schemas import (
     SessionEventInput,
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
-from omnigent.server.session_level_cap import has_level_cap, refuse_capped_source
+from omnigent.server.session_level_cap import (
+    has_level_cap,
+    hosted_by_requesting_runner,
+    refuse_capped_runner,
+    refuse_capped_source,
+)
 from omnigent.server.session_live_state import (
     forget_live_status,
     handoff_count,
@@ -1686,6 +1691,12 @@ def register_events_routes(
             raise OmnigentError(
                 "A session with a level cap can't send messages to other sessions",
                 code=ErrorCode.FORBIDDEN,
+            )
+        elif isinstance(request, Request) and not hosted_by_requesting_runner(request, conv):
+            # A runner's own request counts as its capped session's, if it hosts one, so
+            # it sends nothing to a session it doesn't host.
+            await refuse_capped_runner(
+                request, conversation_store, "send messages to other sessions"
             )
         native_shell_authorized = False
         if (

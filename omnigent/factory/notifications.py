@@ -9,6 +9,11 @@ events in pages across workspaces and settles each one:
   ticket is there, an agent's comment passes between the Reviewer and the worker.
 - Anything else waits for the router's digest (``DIGEST``).
 
+Activity from a session with a level cap records the cap, and its turns act at that
+cap. They go only to sessions capped as low (see :func:`session_takes_capped_turn`).
+An event that none of its sessions can take is ``SKIPPED`` once, with a warning, and
+stays on its ticket.
+
 Each project's events are read in their workspace and as the project's owner, and only
 while Factory is on for that owner and the project has turned it on. Each turn acts as
 the event's author, at the level they hold when it's delivered: a comment never lets
@@ -407,7 +412,10 @@ class FactoryNotifications:
         plan = await asyncio.to_thread(self._plan, project, event)
         if isinstance(plan, int):
             return plan
-        actor = TurnActor(event.actor.user_id)
+        from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
+
+        # Activity from a capped session's turn acts at that session's cap wherever it goes.
+        actor = TurnActor(event.actor.user_id, level_cap=event.actor.level_cap)
         if await asyncio.to_thread(turn_level, self._runtime, project, actor) is None:
             _logger.warning(
                 "Not delivering ticket event %s of project %s: its author no longer has "
@@ -416,8 +424,24 @@ class FactoryNotifications:
                 project.id,
             )
             return NOTIFICATION_SKIPPED
+        # Sessions that can't take the event's cap, such as an uncapped Lead, and whether
+        # any session that can was offered the event.
+        refused: list[str] = []
+        offered = False
         tiers = iter(plan.tiers)
         while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
+            if actor.level_cap is not None:
+                # The delivery would refuse them anyway; leaving them out keeps the
+                # event from waiting on them and being retried.
+                takers: list[_Delivery] = []
+                for delivery in tier:
+                    session_cap = delivery.session.labels.get(_TURN_LEVEL_CAP_LABEL)
+                    if session_takes_capped_turn(session_cap, actor.level_cap):
+                        takers.append(delivery)
+                    else:
+                        refused.append(delivery.session.id)
+                tier = takers
+            offered = offered or bool(tier)
             if (
                 event.kind == "comment"
                 and event.actor.session_id is None
@@ -458,6 +482,17 @@ class FactoryNotifications:
                 person = event.kind == "comment" and event.actor.session_id is None
                 worker = person and any(delivery.worker for delivery in taken)
                 return NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
+        if refused and not offered:
+            # A later pass would refuse them again. The event stays on the ticket, where
+            # people and roles read it in their own turns.
+            _logger.warning(
+                "Not delivering ticket event %s of project %s: a session with a level cap "
+                "wrote it, and none of the sessions it's for (%s) has a cap as low",
+                event.id,
+                project.id,
+                ", ".join(refused),
+            )
+            return NOTIFICATION_SKIPPED
         return None
 
     # ── Planning, on a worker thread ────────────────────────────────────────

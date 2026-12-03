@@ -440,72 +440,93 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
         assert stored.json()["state"] == ("paused" if expected_status == 200 else "active")
 
 
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
 @pytest.mark.parametrize("capped", [True, False], ids=["capped", "uncapped"])
-async def test_a_capped_session_schedules_only_runs_that_continue_it(
+async def test_a_capped_session_and_its_runner_change_no_automation(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
     db_uri: str,
     capped: bool,
 ) -> None:
-    """A capped session's agent may set its own reminders, but no run that would start
-    a session or message another one at the user's own level, and no session copies
-    it into an automation."""
+    """A task's runs act as its owner, at the owner's own level, whichever session they
+    continue. So a capped session's agent creates, changes, runs and deletes no task,
+    its own reminders included, and neither does its runner, whose own requests name no
+    session. People still manage their tasks, but can't copy a capped session into one."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    # A runner's own requests are checked while Factory may be on.
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {
+            "OMNIGENT_FEATURES": (
+                "automations_v2,one_time_automations,session_timers,session_loops,factory"
+            )
+        }
+    )
     token = "capped-automation-token"
     conversations = SqlAlchemyConversationStore(db_uri)
     source_id = _session_with_history(db_uri)
-    other = _owned_session(db_uri)
     conversations.set_runner_id(source_id, token_bound_runner_id(token))
     if capped:
         # Written as the server's capped create writes it.
         conversations.set_labels(source_id, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
-    agent = {
-        **_headers(),
-        ORCHESTRATION_SOURCE_HEADER: source_id,
-        RUNNER_TUNNEL_TOKEN_HEADER: token,
-    }
+    # The runner's own requests, such as sys_scheduled_task_delete's, and the agent's.
+    runner = {**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: token}
+    agent = {**runner, ORCHESTRATION_SOURCE_HEADER: source_id}
+    own_runs = _create_body(session_mode="continue", session_id=source_id)
+    made = await auth_client.post("/v1/scheduled-tasks", json=own_runs, headers=_headers())
+    assert made.status_code == 200, made.text
+    task_url = f"/v1/scheduled-tasks/{made.json()['id']}"
+    refusal = "A session with a level cap can't change automations"
     transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        # A new session on every run, runs into another session, or runs from a copy.
-        for body in (
-            _create_body(),
-            _create_body(session_mode="continue", session_id=other),
-            _create_body(source_session_id=source_id),
-        ):
-            created = await client.post("/v1/scheduled-tasks", json=body, headers=agent)
-            if capped:
-                assert created.status_code == 403, created.text
-                assert "level cap" in created.text
-            else:
-                assert created.status_code == 200, created.text
-        # Its own reminders: runs that continue it.
-        own = await client.post(
-            "/v1/scheduled-tasks",
-            json=_create_body(session_mode="continue", session_id=source_id),
-            headers=agent,
-        )
-        assert own.status_code == 200, own.text
-        task_url = f"/v1/scheduled-tasks/{own.json()['id']}"
-        paused = await client.patch(task_url, json={"state": "paused"}, headers=agent)
-        assert paused.status_code == 200, paused.text
-        # An update can't send them anywhere else.
-        for change in ({"session_id": other}, {"session_mode": "new"}):
-            moved = await client.patch(task_url, json=change, headers=agent)
-            assert moved.status_code == (403 if capped else 200), moved.text
-            if not capped:
-                await client.patch(
-                    task_url,
-                    json={"session_mode": "continue", "session_id": source_id},
-                    headers=agent,
+        for headers in (agent, runner):
+            for method, url, body in (
+                ("POST", "/v1/scheduled-tasks", own_runs),
+                ("PATCH", task_url, {"state": "paused"}),
+                ("POST", f"{task_url}/run", None),
+                ("PUT", "/v1/scheduled-tasks/default-timezone", {"timezone": "UTC"}),
+            ):
+                response = await client.request(method, url, json=body, headers=headers)
+                if capped:
+                    assert response.status_code == 403, (method, url, response.text)
+                    assert refusal in response.text, response.text
+                else:
+                    assert refusal not in response.text, response.text
+        # sys_reminder_set, which only continues the session itself.
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test", headers=runner
+        ) as server_client:
+            reminder = json.loads(
+                await execute_tool(
+                    tool_name="sys_reminder_set",
+                    arguments=json.dumps({"message": "Check CI", "delay_seconds": 7200}),
+                    server_client=server_client,
+                    conversation_id=source_id,
                 )
-    stored = await auth_client.get(task_url, headers=_headers())
-    assert (stored.json()["session_mode"], stored.json()["session_id"]) == ("continue", source_id)
-    # The person can't copy a capped session into an automation either.
+            )
+        if capped:
+            assert refusal in reminder.get("details", ""), reminder
+        else:
+            assert reminder.get("status") == "scheduled", reminder
+        # The delete sys_scheduled_task_delete sends, with only the runner's token.
+        deleted = await client.delete(task_url, headers=runner)
+        assert deleted.status_code == (403 if capped else 200), deleted.text
+        if capped:
+            deleted = await client.delete(task_url, headers=agent)
+            assert deleted.status_code == 403 and refusal in deleted.text, deleted.text
+    if capped:
+        stored = await auth_client.get(task_url, headers=_headers())
+        assert stored.status_code == 200 and stored.json()["state"] == "active", stored.text
+        # The person manages it as before.
+        paused = await auth_client.patch(task_url, json={"state": "paused"}, headers=_headers())
+        assert paused.status_code == 200, paused.text
+        deleted = await auth_client.delete(task_url, headers=_headers())
+        assert deleted.status_code == 200, deleted.text
+    # Nobody copies a capped session into an automation.
     copied = await auth_client.post(
         "/v1/scheduled-tasks", json=_create_body(source_session_id=source_id), headers=_headers()
     )
     assert copied.status_code == (403 if capped else 200), copied.text
-    listed = (await auth_client.get("/v1/scheduled-tasks", headers=_headers())).json()
-    assert len(listed["scheduled_tasks"]) == (1 if capped else 5)
 
 
 async def test_automations_gate_is_checked_per_request(

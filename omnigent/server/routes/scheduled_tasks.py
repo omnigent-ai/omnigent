@@ -43,6 +43,7 @@ from omnigent.entities.scheduled_task import (
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime import pending_elicitations
 from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
@@ -58,7 +59,7 @@ from omnigent.server.proactive_agent import (
     is_proactive_task,
     reject_proactive_agent_id,
 )
-from omnigent.server.routes._agent_origin import require_agent_origin
+from omnigent.server.routes._agent_origin import require_agent_origin, resolve_agent_origin
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
 from omnigent.server.routes._host_launch import resolve_host_owner
 from omnigent.server.routes._session_create_validation import (
@@ -133,7 +134,11 @@ from omnigent.server.scheduled.workflow_automations import (
     workflow_session_reuse_error,
     workflow_skill_prefix,
 )
-from omnigent.server.session_level_cap import has_level_cap, refuse_capped_source
+from omnigent.server.session_level_cap import (
+    has_level_cap,
+    refuse_capped_runner,
+    refuse_capped_source,
+)
 from omnigent.server.session_mcp_selection import (
     MAX_SESSION_MCP_SERVICES,
     SessionMcpSelection,
@@ -1180,34 +1185,44 @@ def create_scheduled_tasks_router(
                 code=ErrorCode.INVALID_INPUT,
             )
 
-    async def _require_runs_of_itself_when_capped(
-        source_id: str | None, session_mode: str | None, session_id: str | None
+    async def _refuse_capped_agent(
+        request: Request, owner: str, source_id: str | None = None
     ) -> None:
-        """Let an agent's session with a level cap schedule only runs that continue it,
-        such as its own reminders.
+        """Refuse an automation change from an agent whose session has a level cap, or
+        from the runner of such a session.
 
-        Any other run would send its message into, or start, a session at the
-        user's own level.
+        A task's runs act as its owner, at the owner's own level, whichever session they
+        continue or start. So a capped session creates, changes, runs and deletes no
+        task, its own reminders included.
 
-        :param source_id: The verified agent session the request comes from, or
-            ``None`` for a person.
-        :param session_mode: The task's session mode once the request applies.
-        :param session_id: The session the task's runs continue once it applies.
-        :raises OmnigentError: ``FORBIDDEN`` otherwise.
+        :param owner: The calling user.
+        :param source_id: The agent session the route has already verified, or ``None``
+            to verify the one the request names, if any.
+        :raises OmnigentError: ``FORBIDDEN`` for a capped source session or runner.
         """
-        if source_id is None:
+        if source_id is None and ORCHESTRATION_SOURCE_HEADER in request.headers:
+            origin = await asyncio.to_thread(
+                resolve_agent_origin,
+                request,
+                owner=owner,
+                auth_provider=auth_provider,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            )
+            # A named source verifies at most one session. One that doesn't verify is
+            # left to the route, as before.
+            source_id = next(iter(origin.session_ids), None)
+        if source_id is not None:
+            labels = await asyncio.to_thread(
+                conversation_store.get_labels, source_id, (_TURN_LEVEL_CAP_LABEL,)
+            )
+            if has_level_cap(labels):
+                raise OmnigentError(
+                    "A session with a level cap can't change automations",
+                    code=ErrorCode.FORBIDDEN,
+                )
             return
-        labels = await asyncio.to_thread(
-            conversation_store.get_labels, source_id, (_TURN_LEVEL_CAP_LABEL,)
-        )
-        if not has_level_cap(labels):
-            return
-        if session_mode == "continue" and normalize_uuid(session_id or "") == source_id:
-            return
-        raise OmnigentError(
-            "A session with a level cap can only schedule runs that continue it",
-            code=ErrorCode.FORBIDDEN,
-        )
+        await refuse_capped_runner(request, conversation_store, "change automations")
 
     async def _require_source_session(
         source_id: str, owner: str, *, cloned_task_id: str | None = None
@@ -1699,7 +1714,7 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
-        await _require_runs_of_itself_when_capped(source_id, body.session_mode, body.session_id)
+        await _refuse_capped_agent(request, owner, source_id)
         await require_automation_scope(request, body.session_id, body.project_id, rrule=body.rrule)
         _reject_proactive_agent(body.agent_id)
         workflow: Workflow | None = None
@@ -1916,6 +1931,8 @@ def create_scheduled_tasks_router(
     ) -> dict[str, str]:
         """Record the caller's local zone for tasks that explicitly request the default."""
         owner = _owner(request)
+        # The default time zone changes when the caller's tasks run.
+        await _refuse_capped_agent(request, owner)
         _validate_timezone_or_400(body.timezone)
         try:
             await asyncio.to_thread(
@@ -2435,6 +2452,7 @@ def create_scheduled_tasks_router(
         The database scheduler also returns ``run_id`` to identify the queued run.
         """
         owner = _owner(request)
+        await _refuse_capped_agent(request, owner)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(task)
@@ -2491,13 +2509,9 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
+        await _refuse_capped_agent(request, owner, source_id)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         stored = _require_owned(scheduled_task_id, owner_id)
-        await _require_runs_of_itself_when_capped(
-            source_id,
-            body.session_mode if "session_mode" in body.model_fields_set else stored.session_mode,
-            body.session_id if "session_id" in body.model_fields_set else stored.session_id,
-        )
         await require_automation_scope(
             request, stored.session_id, stored.project_id, rrule=stored.rrule
         )
@@ -2851,6 +2865,7 @@ def create_scheduled_tasks_router(
         The ownership lookup remains synchronous; remove the timer after deletion.
         """
         owner = _owner(request)
+        await _refuse_capped_agent(request, owner)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
         await require_automation_scope(request, task.session_id, task.project_id)

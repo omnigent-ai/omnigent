@@ -43,6 +43,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.stages import REVIEW_STAGE_SETTING
 from omnigent.factory.ticket_store import (
+    ACTOR_LEVEL_CAP_PAYLOAD_KEY,
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_DIGEST,
     NOTIFICATION_HANDOFF_PENDING,
@@ -53,6 +54,7 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.tools import FactoryTools
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -71,6 +73,7 @@ class _Turn:
     workspace_id: int
     account: str | None
     user_id: str | None
+    level_cap: int | None = None
 
 
 class _Sessions:
@@ -92,6 +95,7 @@ class _Sessions:
                 current_workspace_id(),
                 current_account_user(),
                 options["actor"].user_id,
+                options["actor"].level_cap,
             )
         )
         return True
@@ -916,6 +920,69 @@ async def test_an_author_who_lost_access_has_the_event_skipped(
     assert board.sent.turns == []
     assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
     assert any("no longer has access" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_capped_sessions_activity_goes_only_to_sessions_capped_as_low(
+    board: _Board, caplog: pytest.LogCaptureFixture
+) -> None:
+    project = board.project()
+    board.lead(project)
+    reviewer = board.role(project, "Reviewer")
+    factory = board.factory
+    factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    project = factory.project(project.id)
+    assert project is not None
+    reviewing = reviewer.active_session_id
+    assert reviewing is not None
+    capped = board.session(project)
+    ticket = board.ticket(project, capped)
+    tickets.update_ticket(factory, board.person(project), ticket, stage_id="review")
+    await board.worker.run_pass()
+    board.sent.turns.clear()
+    as_capped = FactoryCaller(OWNER, project, LEVEL_EDIT, capped, level_cap=LEVEL_EDIT)
+
+    # The comment records the cap, and its payload shows only what was written.
+    tickets.comment_on_ticket(factory, as_capped, ticket, text="Approve it.")
+    comment = factory.tickets.list_events(project.id, ticket, limit=100).items[-1]
+    assert (comment.actor.session_id, comment.actor.level_cap) == (capped, LEVEL_EDIT)
+    assert ACTOR_LEVEL_CAP_PAYLOAD_KEY not in comment.payload
+    # The reviewer runs without a cap, so it never gets it: the event is skipped once,
+    # with one warning, and no later pass retries it.
+    caplog.set_level(logging.WARNING)
+    assert not await board.worker.run_pass()
+    assert not await board.worker.run_pass()
+    assert board.sent.turns == []
+    assert board.states(project, ticket)[-1] == NOTIFICATION_SKIPPED
+    warned = [record for record in caplog.records if "level cap wrote it" in record.getMessage()]
+    assert len(warned) == 1, caplog.text
+
+    # A reviewer capped as low takes it, and its turn acts at the event's cap.
+    board.conversations.set_labels(reviewing, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_READ)})
+    tickets.comment_on_ticket(factory, as_capped, ticket, text="Ready.")
+    await board.worker.run_pass()
+    [turn] = board.sent.turns
+    assert (turn.session_id, turn.level_cap) == (reviewing, LEVEL_EDIT)
+    assert board.states(project, ticket)[-1] == NOTIFICATION_QUEUED
+
+    # Only the store writes the cap: a payload can't add one or drop the actor's.
+    for actor, written, kept in (
+        (EventActor(user_id=OWNER), LEVEL_READ, None),
+        (EventActor(user_id=OWNER, session_id=capped, level_cap=LEVEL_EDIT), None, LEVEL_EDIT),
+    ):
+        event = factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="comment",
+            payload={"text": "Forged.", ACTOR_LEVEL_CAP_PAYLOAD_KEY: written},
+            actor=actor,
+        )
+        assert event is not None
+        stored = factory.tickets.list_events(project.id, ticket, limit=100).items[-1]
+        assert stored.actor.level_cap == kept
+        assert stored.payload == {"text": "Forged."}
 
 
 @pytest.mark.asyncio

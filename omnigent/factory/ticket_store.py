@@ -83,6 +83,9 @@ NOTIFICATION_ESCALATED = 5
 # A worker may answer during delivery; keep the handoff retryable until it settles.
 NOTIFICATION_HANDOFF_PENDING = 6
 HANDOFF_PAYLOAD_KEY = "notification_handoff"
+#: Where an event's payload stores its actor's level cap (see :attr:`EventActor.level_cap`).
+#: Only the store reads and writes it, so no reader of an event's payload sees it.
+ACTOR_LEVEL_CAP_PAYLOAD_KEY = "actor_level_cap"
 #: Every delivery state. The outbox reads and writes only these, so an outbox read runs
 #: at most one query for each of them.
 NOTIFICATION_STATES = frozenset(
@@ -154,11 +157,17 @@ class DeleteProgress:
 
 @dataclass(frozen=True)
 class EventActor:
-    """Who caused an event: a person, an agent's session, or both."""
+    """Who caused an event: a person, an agent's session, or both.
+
+    :param level_cap: The level cap of the session the event came from, as a level
+        number, or ``None``. It's saved with the event, so whoever delivers the event
+        to other sessions later still knows the cap.
+    """
 
     user_id: str | None = None
     session_id: str | None = None
     agent_id: str | None = None
+    level_cap: int | None = None
 
 
 @dataclass(frozen=True)
@@ -323,6 +332,8 @@ def _ticket(row: SqlProjectTicket) -> Ticket:
 
 
 def _event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> TicketEvent:
+    payload = dict(row.payload or {})
+    written_cap = payload.pop(ACTOR_LEVEL_CAP_PAYLOAD_KEY, None)
     return TicketEvent(
         workspace_id=row.workspace_id,
         project_id=row.project_id,
@@ -334,8 +345,12 @@ def _event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> TicketEve
             user_id=row.user_id,
             session_id=public_session_id(session_ids, row.session_id),
             agent_id=row.agent_id,
+            # A damaged cap still marks the event as capped, at no level at all.
+            level_cap=(
+                None if written_cap is None else written_cap if type(written_cap) is int else 0
+            ),
         ),
-        payload=dict(row.payload or {}),
+        payload=payload,
         created_at=row.created_at,
         notification_state=row.notification_state,
     )
@@ -1716,6 +1731,12 @@ def _event_row(
         if actor.session_id is not None
         else None
     )
+    # The actor's cap is written by the store alone, so a payload can't add or drop it.
+    stored_payload = {
+        key: value for key, value in payload.items() if key != ACTOR_LEVEL_CAP_PAYLOAD_KEY
+    }
+    if actor.level_cap is not None:
+        stored_payload[ACTOR_LEVEL_CAP_PAYLOAD_KEY] = actor.level_cap
     return SqlProjectTicketEvent(
         project_id=ticket.project_id,
         ticket_id=ticket.id,
@@ -1725,7 +1746,7 @@ def _event_row(
         user_id=actor.user_id,
         session_id=stored_session,
         agent_id=parse_id(actor.agent_id),
-        payload=payload,
+        payload=stored_payload,
         created_at=now,
         notification_state=notification_state,
     )

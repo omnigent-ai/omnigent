@@ -4,25 +4,39 @@ Server code can create a session with a level cap (see ``_TURN_LEVEL_CAP_LABEL``
 so that it does less in its project than its user could. Every other session the user
 has runs at the user's own level. So a capped session can't create sessions, be copied
 into one, or message one: children, sub-agents, forks, side chats, siblings, workers
-and automations that run anywhere else are all refused. A cap that can't be read
-refuses too, since the label alone marks the session as capped.
+and automations are all refused. A cap that can't be read refuses too, since the
+label alone marks the session as capped.
 
 The one exception is a continuation of the session itself, made by ``/clear`` or
 ``/rewind``. It replaces the session, so it keeps the session's cap, written in its
 own insert.
 
-The checks here read the label of a session row the caller has already loaded with
+The checks on a session read the label of a row the caller has already loaded with
 its labels, so they run no query of their own, and they hold whether or not Factory
 is on.
+
+A runner also makes requests of its own for its sessions' agents, carrying only its
+token, such as ``sys_scheduled_task_delete``. Such a request doesn't say which of the
+runner's sessions asked, so a runner that hosts a capped session is treated as that
+session: see :func:`refuse_capped_runner`.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
+
+from starlette.requests import HTTPConnection
 
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
+from omnigent.stores import ConversationStore
 
 
 def has_level_cap(labels: Mapping[str, str] | None) -> bool:
@@ -79,3 +93,66 @@ def continuation_level_cap(source: Conversation, requested: int | None = None) -
             code=ErrorCode.FORBIDDEN,
         ) from exc
     return cap if requested is None else min(cap, requested)
+
+
+def requesting_runner(connection: HTTPConnection) -> str | None:
+    """The runner that sent *connection* when the request carries only that runner's
+    token and names no session, or ``None``. Reads no store.
+
+    A runner sends such requests for the tools of whichever of its sessions called them,
+    so the request alone doesn't say which session asked.
+    """
+    if ORCHESTRATION_SOURCE_HEADER in connection.headers:
+        return None
+    token = (connection.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+    return token_bound_runner_id(token) if token else None
+
+
+def hosted_by_requesting_runner(connection: HTTPConnection, session: Conversation) -> bool:
+    """Whether *session* is bound to the runner whose token alone *connection* carries.
+
+    Such a request is that runner's own work for a session it hosts.
+    """
+    runner_id = requesting_runner(connection)
+    return runner_id is not None and session.runner_id == runner_id
+
+
+def _runner_hosts_capped_session(conversation_store: ConversationStore, runner_id: str) -> bool:
+    """Whether one of the first sessions bound to *runner_id* has a level cap.
+
+    One bounded read of at most ``MAX_RUNNER_SESSIONS`` sessions, with only the cap label.
+    A capped session starts no other session, so its runner hosts only the session and
+    its continuations. Only a runner shared with many other sessions could have more,
+    and its sessions past the limit aren't checked.
+    """
+    from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
+
+    bound = conversation_store.list_conversations_by_runner_id(
+        runner_id, limit=MAX_RUNNER_SESSIONS, label_keys=(_TURN_LEVEL_CAP_LABEL,)
+    )
+    return any(has_level_cap(session.labels) for session in bound)
+
+
+async def refuse_capped_runner(
+    connection: HTTPConnection, conversation_store: ConversationStore, action: str
+) -> None:
+    """Refuse *action* for a request that carries only a runner's token, when that runner
+    hosts a session with a level cap.
+
+    The request may come from the capped session's agent, so it's treated as that
+    session's. Requests with a source session, and requests from people, read nothing
+    here. The runner's sessions are read only while Factory, the only creator of
+    capped sessions, may be on.
+
+    :param action: What the request would do, completing "A session with a level cap
+        can't ...", e.g. ``"start other sessions"``.
+    :raises OmnigentError: ``FORBIDDEN`` when the runner hosts a capped session.
+    """
+    runner_id = requesting_runner(connection)
+    if runner_id is None:
+        return
+    factory = getattr(connection.app.state, "factory", None)
+    if factory is None or not factory.may_be_enabled():
+        return
+    if await asyncio.to_thread(_runner_hosts_capped_session, conversation_store, runner_id):
+        raise OmnigentError(f"A session with a level cap can't {action}", code=ErrorCode.FORBIDDEN)

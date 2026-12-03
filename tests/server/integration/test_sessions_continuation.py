@@ -10,12 +10,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import threading
+import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+import pytest_asyncio
 from fastapi import FastAPI
 from sqlalchemy import select
 from starlette.datastructures import Headers
@@ -24,8 +28,13 @@ from omnigent.db.db_models import SqlConversation, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.host.frames import HostHelloFrame
+from omnigent.host.frames import CAP_MCP_REGISTRY, HostHelloFrame
+from omnigent.mcp_selection import FACTORY_MCP_SELECTION, MCP_SELECTION_PREFIX
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
@@ -34,12 +43,18 @@ from omnigent.server.routes.sessions import routes_events
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.sharing_settings import DefaultPublicSessions
 from omnigent.server.startup_inputs import ManagedStartupInputs
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.tools.browser_agent_tools import BROWSER_AGENT_TOOLS_LABEL
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
+from tests.server.helpers import register_test_runner
 from tests.server.integration._session_continuation import (
     _COMPACT_INPUT,
     _HOST_ID,
@@ -53,6 +68,7 @@ from tests.server.integration._session_continuation import (
     bind_to_host,
     continue_session,
     create_placed_session,
+    install_live_runner,
     install_managed_sandbox,
     message_texts,
     resolve_harness_as,
@@ -925,3 +941,98 @@ async def test_a_session_whose_cap_cant_be_read_doesnt_continue(
     sent = live_runner.posts[posts_before:]
     assert [body for _path, body in sent if body.get("type") == "clear"] == []
     assert not orchestration._session_is_moving(source_id)
+
+
+@pytest_asyncio.fixture
+async def factory_app(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[tuple[FastAPI, httpx.AsyncClient, LiveRunner]]:
+    """A single-user app with Factory on, so a runner's own requests are checked
+    against the capped sessions it hosts, and a live runner."""
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        project_store=SqlAlchemyProjectStore(db_uri),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}),
+    )
+    async with (
+        install_live_runner(app, monkeypatch) as runner,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client,
+    ):
+        yield app, client, runner
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+async def test_a_capped_sessions_runner_continues_it_with_its_cap_and_tools_and_nothing_else(
+    factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    """A continuation replaces its session, so it keeps the session's cap and what the
+    session runs with: its agent and harness, its model settings and launch arguments,
+    and the labels that choose its tools. The capped session's runner may ask for it,
+    but it forks and continues no other session."""
+    app, client, live_runner = factory_app
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    store = SqlAlchemyConversationStore(db_uri)
+    token = f"runner-{uuid.uuid4().hex}"
+    runner_id = token_bound_runner_id(token)
+    # A runner that can run the MCP services the session's labels choose.
+    register_test_runner(app, runner_id, capabilities=[CAP_MCP_REGISTRY])
+    try:
+        source_id = await create_placed_session(client, store, runner_id=runner_id)
+        # Another session, on the shared live runner.
+        other_id = await create_placed_session(client, store)
+        store.update_conversation(source_id, harness_override="claude-sdk")
+        tool_labels = {
+            FACTORY_MCP_SELECTION: "1",
+            f"{MCP_SELECTION_PREFIX}github": "1",
+            BROWSER_AGENT_TOOLS_LABEL: "on",
+        }
+        # Written as the server's capped create writes them.
+        store.set_labels(source_id, {**tool_labels, _TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+        source = store.get_conversation(source_id)
+        assert source is not None
+        runner = {RUNNER_TUNNEL_TOKEN_HEADER: token}
+        before = _all_session_ids(db_uri)
+
+        for refused in (
+            await client.post(f"/v1/sessions/{other_id}/fork", json={}, headers=runner),
+            await continue_session(client, store, other_id, command, headers=runner),
+        ):
+            assert refused.status_code == 403, refused.text
+            assert "A session with a level cap can't" in refused.text
+        assert _all_session_ids(db_uri) == before
+        assert live_runner.superseded == []
+
+        continued = await continue_session(client, store, source_id, command, headers=runner)
+
+        assert continued.is_success, continued.text
+        new = store.get_conversation(continued.json()["session_id"])
+        assert new is not None
+        assert live_runner.superseded == [(source_id, new.id, command)]
+        assert new.labels.get(_TURN_LEVEL_CAP_LABEL) == str(LEVEL_EDIT)
+        assert {key: new.labels.get(key) for key in tool_labels} == tool_labels
+        assert (
+            new.agent_id,
+            new.harness_override,
+            new.model_override,
+            new.reasoning_effort,
+            new.terminal_launch_args,
+        ) == (
+            source.agent_id,
+            source.harness_override,
+            source.model_override,
+            source.reasoning_effort,
+            source.terminal_launch_args,
+        )
+        assert new.runner_id == runner_id
+    finally:
+        app.state.tunnel_registry.deregister(runner_id)
