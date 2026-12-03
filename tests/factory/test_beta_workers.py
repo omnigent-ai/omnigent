@@ -1692,6 +1692,9 @@ def test_sweep_background_provider_outage_isolated_and_retried(
     for workspace in (0, 7, 9):
         with workspace_scope(workspace):
             store.put_doc(project, "note", "x", {"v": 1})
+    other_project = uuid.uuid4().hex
+    with workspace_scope(7):
+        store.put_doc(other_project, "note", "x", {"v": 1})
     principal: ContextVar[int | None] = ContextVar("test_principal", default=None)
     acquire, release, delete_batch = (
         store.acquire_lease,
@@ -1736,6 +1739,9 @@ def test_sweep_background_provider_outage_isolated_and_retried(
     monkeypatch.setattr(background, "_provider", provider)
     run_sweep(store, holder="scope-test", sleep=lambda _seconds: None)
     assert set(visited) == {0, 7, 9}
+    assert visited.count(7) == 1
+    with workspace_scope(7):
+        assert store.get_doc(other_project, "note", "x") is not None
     for workspace in (0, 7, 9):
         with workspace_scope(workspace):
             assert bool(store.get_doc(project, "note", "x")) == (workspace == 7)
@@ -1745,3 +1751,4 @@ def test_sweep_background_provider_outage_isolated_and_retried(
     run_sweep(store, holder="scope-test", sleep=lambda _seconds: None)
     with workspace_scope(7):
         assert store.get_doc(project, "note", "x") is None
+        assert store.get_doc(other_project, "note", "x") is None
