@@ -3218,11 +3218,18 @@ class ProjectTicketStore:
                 getattr(row, key) != value for key, value in changes.items() if key != "stage_id"
             ):
                 summary = "Updated the ticket"
+            # Only the fields that differ are recorded: repeating current values, such as
+            # saving labels unchanged, adds no activity.
+            edited = {
+                key: value
+                for key, value in changes.items()
+                if (_stage_id(row) if key == "stage_id" else getattr(row, key)) != value
+            }
             for key, value in changes.items():
                 setattr(row, key, value)
             if target is not None:
                 row.status = LEGACY_STATUS_CODES.get(target.id, 2 if target.is_complete else 0)
-            if changes:
+            if edited:
                 if summary is not None:
                     row.latest_update = summary[:300]
                 self._append(
@@ -3232,8 +3239,12 @@ class ProjectTicketStore:
                     actor,
                     "updated",
                     {
-                        "changes": changes,
-                        **({"stage": _stage_snapshot(target)} if target else {}),
+                        "changes": edited,
+                        **(
+                            {"stage": _stage_snapshot(target)}
+                            if target is not None and "stage_id" in edited
+                            else {}
+                        ),
                         **({"gate_labels_added": gates_added} if gates_added else {}),
                         **({"sign_off": _sign_off_record(signed, actor)} if signed else {}),
                         **({"answered_ask": True} if label_answers_ask else {}),

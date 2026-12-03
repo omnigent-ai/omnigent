@@ -1656,6 +1656,16 @@ describe("Project ticket board", () => {
       }),
     );
     expect(ticket.stage_id).toBe("open");
+    // The save is acknowledged, and saving the same values again isn't offered.
+    expect(await screen.findByText("Saved area")).toHaveAttribute("role", "status");
+    const save = screen.getByRole("button", { name: "Save label" });
+    expect(save).toBeDisabled();
+    const calls = vi.mocked(api.updateTicket).mock.calls.length;
+    fireEvent.submit(save.closest("form") as HTMLFormElement);
+    expect(api.updateTicket).toHaveBeenCalledTimes(calls);
+    fireEvent.change(screen.getByLabelText("Label value"), { target: { value: "inbox" } });
+    expect(save).toBeEnabled();
+    expect(screen.queryByText("Saved area")).toBeNull();
   });
 
   it("renders ticket prose as Markdown and hides empty optional sections", async () => {

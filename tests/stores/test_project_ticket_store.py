@@ -113,6 +113,43 @@ def test_only_a_real_edit_or_a_note_for_people_changes_the_card_summary(board):
     )
 
 
+def test_saving_unchanged_values_records_no_activity_and_keeps_the_ask(board):
+    tickets, _, project = board
+    worker, person = TicketActor("alice", uuid4().hex, uuid4().hex), TicketActor("alice")
+    labels = [{"key": "priority", "value": "P1"}, {"key": "needs-human"}]
+    ticket = tickets.create(project.id, CreateTicket(title="Card"), worker)
+    tickets.update(
+        project.id, ticket["id"], UpdateTicket(labels=labels, comment="Ship it?"), worker
+    )
+
+    def activity() -> list[dict]:
+        return tickets.events(project.id, ticket["id"], user_id="alice")["data"]
+
+    before = activity()
+    waiting = tickets.get(project.id, ticket["id"], user_id="alice")["waiting_on"]
+    assert waiting is not None
+    # A person saves the same labels again, as a full list, as adds and as no-op removes.
+    for unchanged in (
+        UpdateTicket(labels=labels),
+        UpdateTicket(add_labels=[{"key": "priority", "value": "P1"}]),
+        UpdateTicket(add_labels=[], remove_labels=["not-there"]),
+        UpdateTicket(title="Card", stage_id="open"),
+    ):
+        saved = tickets.update(project.id, ticket["id"], unchanged, person)
+        assert saved["labels"] == labels and saved["waiting_on"] == waiting
+    assert activity() == before
+    # A real change is still one event, with only what changed.
+    tickets.update(
+        project.id,
+        ticket["id"],
+        UpdateTicket(add_labels=[{"key": "priority", "value": "P2"}]),
+        person,
+    )
+    [edit] = activity()[len(before) :]
+    assert edit["kind"] == "updated" and set(edit["payload"]["changes"]) == {"labels"}
+    assert "stage" not in edit["payload"]
+
+
 def test_atomic_edits_and_append_only_outputs(board):
     tickets, _, project = board
     actor = TicketActor("alice", uuid4().hex, uuid4().hex)

@@ -1239,6 +1239,13 @@ function LabelEditor({
 }) {
   const [key, setKey] = useState("");
   const [value, setValue] = useState("");
+  // The label last saved from this form, so it can say the save went through.
+  const [submitted, setSubmitted] = useState<TicketLabel | null>(null);
+  const isSaved = (label: TicketLabel) =>
+    labels.some((item) => item.key === label.key && (item.value ?? "") === (label.value ?? ""));
+  // Saving what's already there would change nothing, so Save waits for an edit.
+  const unchanged = isSaved({ key: key.trim(), value });
+  const saved = submitted !== null && !error && isSaved(submitted);
   return (
     <Popover>
       <PopoverTrigger asChild>
@@ -1283,8 +1290,9 @@ function LabelEditor({
           className="grid gap-2"
           onSubmit={(event) => {
             event.preventDefault();
-            if (disabled || !key.trim()) return;
+            if (disabled || !key.trim() || unchanged) return;
             const next = { key: key.trim(), ...(value ? { value } : {}) };
+            setSubmitted(next);
             onChange([...labels.filter((label) => label.key !== next.key), next]);
           }}
         >
@@ -1298,7 +1306,10 @@ function LabelEditor({
             required
             disabled={disabled}
             value={key}
-            onChange={(event) => setKey(event.target.value)}
+            onChange={(event) => {
+              setKey(event.target.value);
+              setSubmitted(null);
+            }}
           />
           <Input
             name="label_value"
@@ -1309,7 +1320,10 @@ function LabelEditor({
             maxLength={256}
             disabled={disabled}
             value={value}
-            onChange={(event) => setValue(event.target.value)}
+            onChange={(event) => {
+              setValue(event.target.value);
+              setSubmitted(null);
+            }}
           />
           <Button
             type="submit"
@@ -1318,12 +1332,16 @@ function LabelEditor({
             disabled={
               disabled ||
               !key.trim() ||
+              unchanged ||
               (labels.length >= 20 && !labels.some((label) => label.key === key.trim()))
             }
           >
             <PlusIcon aria-hidden />
             Save label
           </Button>
+          <p role="status" className="text-xs text-muted-foreground">
+            {saved ? `Saved ${submitted.key}` : ""}
+          </p>
         </form>
         <TicketError error={error} />
       </PopoverContent>
