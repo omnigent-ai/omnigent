@@ -15,7 +15,7 @@ from sqlalchemy import event
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlProject, current_workspace_id
+from omnigent.db.db_models import SqlFile, SqlProject, current_workspace_id
 from omnigent.entities import StoredFile
 from omnigent.errors import OmnigentError
 from omnigent.factory import file_lifecycle
@@ -30,6 +30,7 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     SqlAlchemyProjectStore,
     encode_config,
 )
+from tests._helpers.statements import recorded_statements
 
 OWNER = "owner@example.com"
 
@@ -62,9 +63,8 @@ def _register(lifecycle: FactoryFileLifecycle, project_id: str) -> StoredFile:
     )
 
 
-@pytest.mark.parametrize("fault", ["blob", "references"])
 def test_cleanup_retains_retry_key_after_storage_failure(
-    lifecycle: Any, monkeypatch: pytest.MonkeyPatch, fault: str
+    lifecycle: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service, files, blobs, project = lifecycle
     pending = _register(service, project)
@@ -75,10 +75,7 @@ def test_cleanup_retains_retry_key_after_storage_failure(
         raise OSError("Storage unavailable")
 
     with monkeypatch.context() as failing:
-        if fault == "blob":
-            failing.setattr(blobs, "delete", fail)
-        else:
-            failing.setattr(file_lifecycle, "has_blob_references", fail)
+        failing.setattr(blobs, "delete", fail)
         with pytest.raises(OSError, match="Storage unavailable"):
             service.remove(project, pending.id, blobs)
     retained = files.get(pending.id)
@@ -230,57 +227,38 @@ def test_settings_cannot_reset_deletion_marker_after_lead_cleanup(
         assert row is not None and file_lifecycle.FILES_DELETING in row.config
 
 
-def test_shared_deletions_from_independent_connections_keep_a_retry_owner(
-    lifecycle: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("ownership", ["owned", "legacy", "foreign"])
+def test_cleanup_deletes_only_owned_bytes_without_reference_scan(
+    lifecycle: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, ownership: str
 ) -> None:
     service, files, blobs, project = lifecycle
     source = _register(service, project)
+    assert source.blob_key == source.id
     service.publish(project, source.id, b"notes", blobs)
-    alias = files.create("copy.txt", 5, session_id=scope(project), blob_key=source.id)
-    service.queue_delete(project, source.id)
-    service.queue_delete(project, alias.id)
-    other = FactoryFileLifecycle(SqlAlchemyFileStore(db_uri), db_uri)
-    at_references = threading.Barrier(2)
-    second_writer = threading.Event()
-    writers: set[int] = set()
-    writers_lock = threading.Lock()
-    original_references = file_lifecycle.has_blob_references
-
-    def before_sql(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        if statement == "BEGIN IMMEDIATE":
-            with writers_lock:
-                writers.add(threading.get_ident())
-                if len(writers) == 2:
-                    second_writer.set()
-
-    def references(*args: Any, **kwargs: Any) -> bool:
-        if files._engine.dialect.name == "sqlite":
-            assert second_writer.wait(10)
-        else:
-            at_references.wait(timeout=10)
-        return original_references(*args, **kwargs)
-
-    def finish(instance: FactoryFileLifecycle, file_id: str) -> None:
-        try:
-            instance.finish_delete(project, file_id, blobs)
-        except DBAPIError:
-            # A deadlock victim retains its already-committed deletion row.
-            assert files.get(file_id) is not None
-
-    event.listen(files._engine, "before_cursor_execute", before_sql)
-    try:
-        with monkeypatch.context() as paused, ThreadPoolExecutor(max_workers=2) as pool:
-            paused.setattr(file_lifecycle, "has_blob_references", references)
-            first = pool.submit(finish, service, source.id)
-            second = pool.submit(finish, other, alias.id)
-            first.result(timeout=15)
-            second.result(timeout=15)
-    finally:
-        event.remove(files._engine, "before_cursor_execute", before_sql)
-    for row in (source, alias):
-        service.finish_delete(project, row.id, blobs)
-    assert files.get(source.id) is None and files.get(alias.id) is None
-    assert not blobs.exists(source.id)
+    target = source
+    if ownership == "legacy":
+        with files._session("make_legacy_file") as session:
+            row = session.get(SqlFile, (current_workspace_id(), source.id))
+            assert row is not None
+            row.blob_key = None
+    elif ownership == "foreign":
+        # A foreign reference does not transfer ownership of the source bytes.
+        target = files.create("reference.txt", 5, session_id=scope(project), blob_key=source.id)
+    delete = Mock(wraps=blobs.delete)
+    monkeypatch.setattr(blobs, "delete", delete)
+    with recorded_statements(db_uri) as statements:
+        assert service.remove(project, target.id, blobs)
+    assert files.get(target.id) is None
+    selects = [sql for sql in statements if "FROM files" in sql]
+    assert selects
+    assert all("files.id =" in sql.split("WHERE", 1)[1] for sql in selects)
+    assert all("coalesce" not in sql.lower() for sql in selects)
+    if ownership == "foreign":
+        delete.assert_not_called()
+        assert files.get(source.id) is not None and blobs.get(source.id) == b"notes"
+    else:
+        delete.assert_called_once_with(source.id)
+        assert not blobs.exists(source.id)
 
 
 @pytest.mark.parametrize("operation", ["publish", "delete"])

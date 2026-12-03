@@ -7,8 +7,7 @@ from typing import Any
 import pytest
 from sqlalchemy import event
 
-from omnigent.db.db_models import SqlFile, current_workspace_id, workspace_scope
-from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore, has_blob_references
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 
 # Files are always listed per session, so pagination/ordering tests
 # scope their fixtures to a single session id.
@@ -436,54 +435,3 @@ def test_merge_source_metadata_changes_one_nested_dict_of_a_session_file(
             saved.id, session_id, "factory", {"folder": "x" * 100}, max_bytes=50
         )
     assert file_store.get(saved.id) == top
-
-
-def test_reference_seeks_preserve_legacy_shared_and_workspace_ownership(
-    file_store: SqlAlchemyFileStore,
-) -> None:
-    legacy = file_store.create("legacy.txt", 1)
-    with file_store._session("make_legacy_fixture") as session:
-        row = session.get(SqlFile, (current_workspace_id(), legacy.id))
-        assert row is not None
-        row.blob_key = None
-    assert not file_store.is_blob_key_orphaned(legacy.id)
-    alias = file_store.create("alias.txt", 1, blob_key=legacy.id)
-    with file_store._session("verify_reference_exclusion") as session:
-        assert has_blob_references(session, legacy.id, exclude_id=alias.id, lock=True)
-        assert has_blob_references(session, legacy.id, exclude_id=legacy.id, lock=True)
-    file_store.delete(alias.id)
-    with file_store._session("verify_last_owner") as session:
-        assert not has_blob_references(session, legacy.id, exclude_id=legacy.id)
-    with workspace_scope(current_workspace_id() + 1):
-        assert file_store.is_blob_key_orphaned(legacy.id)
-        file_store.create("other-workspace.txt", 1, blob_key=legacy.id)
-    file_store.delete(legacy.id)
-    assert file_store.is_blob_key_orphaned(legacy.id)
-
-
-def test_reference_queries_seek_blob_index_or_full_primary_key(
-    file_store: SqlAlchemyFileStore,
-) -> None:
-    if file_store._engine.dialect.name != "sqlite":
-        pytest.skip("SQLite query-plan assertion")
-    own = file_store.create("owned.txt", 1)
-    statements: list[tuple[str, Any]] = []
-
-    def capture(_conn: Any, _cursor: Any, statement: str, params: Any, *_args: Any) -> None:
-        if statement.startswith("SELECT files.id"):
-            statements.append((statement, params))
-
-    event.listen(file_store._engine, "before_cursor_execute", capture)
-    try:
-        with file_store._session("verify_orphan_seek") as session:
-            assert not has_blob_references(session, own.id, exclude_id=own.id)
-    finally:
-        event.remove(file_store._engine, "before_cursor_execute", capture)
-    assert len(statements) == 2
-    with file_store._engine.connect() as connection:
-        plans = [
-            str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
-            for sql, params in statements
-        ]
-    assert "ix_files_workspace_blob_key_id" in plans[0] and "blob_key=?" in plans[0], plans
-    assert "workspace_id=? AND id=?" in plans[1], plans

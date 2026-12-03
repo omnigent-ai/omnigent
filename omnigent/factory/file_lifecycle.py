@@ -27,7 +27,6 @@ from omnigent.stores.file_store.sqlalchemy_store import (
     SqlAlchemyFileStore,
     _effective_blob_key,
     _to_entity,
-    has_blob_references,
 )
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
 from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
@@ -69,7 +68,10 @@ def _project(session: Session, project_id: str) -> SqlProject:
 
 
 class FactoryFileLifecycle:
-    """Wrap core file storage without exposing row-only mutation as a lifecycle API."""
+    """Own fresh blobs per Factory file, with durable publication and deletion.
+
+    Producers must not alias these blobs; shared session files use the core store.
+    """
 
     def __init__(self, file_store: FileStore | None, project_storage_location: str) -> None:
         if not supported(file_store, project_storage_location):
@@ -169,7 +171,8 @@ class FactoryFileLifecycle:
             if row.session_id != scope(project_id, "deleting"):
                 return False
             key = _effective_blob_key(row)
-            if not has_blob_references(session, key, exclude_id=row.id, lock=True):
+            # Factory writers own fresh blobs; foreign keys never transfer ownership.
+            if key == row.id:
                 artifacts.delete(key)
             session.delete(row)
         return True
