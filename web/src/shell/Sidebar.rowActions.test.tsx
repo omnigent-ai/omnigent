@@ -177,6 +177,7 @@ import { type Conversation, useConversations } from "@/hooks/useConversations";
 import { resetReadStateForTests, seedReadState } from "@/hooks/useUnseenConversations";
 import { HeaderTitle } from "./HeaderTitle";
 import { Sidebar } from "./Sidebar";
+import { SIDEBAR_FAMILY_LINE } from "./sidebarStyles";
 
 const useConvMock = vi.mocked(useConversations);
 
@@ -683,6 +684,33 @@ describe("double-click to rename", () => {
     // the kebab's Rename item.
     expect(mocks.rename.mutate).toHaveBeenCalledTimes(1);
     expect(mocks.rename.mutate).toHaveBeenCalledWith({ id: "conv_1", title: "Renamed Session" });
+  });
+
+  it("keeps a nested session's indent and family line while its rename input is open", () => {
+    const family = { id: "family", representative_id: "conv_parent", pinned: true };
+    mockConversations([
+      { ...CONV, id: "conv_parent", title: "Parent session", family },
+      { ...CONV, family },
+      { ...CONV, id: "conv_2", title: "Other nested", family },
+    ]);
+    mocks.pinnedStore.set(["conv_parent", "conv_1", "conv_2"]);
+    renderSidebar();
+    const pinned = screen.getByText("Pinned").closest("section")!;
+    const nestedLink = within(pinned).getByRole("link", { name: /My Session/ });
+    expect(nestedLink.closest("li")).toHaveClass("ml-6");
+
+    fireEvent.dblClick(nestedLink);
+
+    const editRow = within(pinned).getByTestId("rename-conversation-input").closest("li")!;
+    expect(editRow).toHaveClass("relative", "ml-6");
+    expect(editRow).toHaveAttribute("data-sibling-session", "true");
+    expect(editRow.firstElementChild).toHaveClass(SIDEBAR_FAMILY_LINE);
+
+    fireEvent.keyDown(within(editRow).getByTestId("rename-conversation-input"), { key: "Escape" });
+    fireEvent.dblClick(within(pinned).getByRole("link", { name: /Parent session/ }));
+    const parentEditRow = within(pinned).getByTestId("rename-conversation-input").closest("li")!;
+    expect(parentEditRow).not.toHaveClass("ml-6");
+    expect(parentEditRow).not.toHaveAttribute("data-sibling-session");
   });
 
   it("shows the committed title the moment the editor closes, before the list updates", () => {

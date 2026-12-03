@@ -6867,10 +6867,16 @@ function ConversationRowImpl({
       return true;
     });
   }, [canRenameInline, conversation.id, isEditing]);
+  const familyLine = familyIndented && <span aria-hidden="true" className={SIDEBAR_FAMILY_LINE} />;
 
   if (isEditing) {
     return (
-      <li ref={rowRef}>
+      <li
+        ref={rowRef}
+        data-sibling-session={familyIndented || undefined}
+        className={cn("relative", familyIndented && "ml-6")}
+      >
+        {familyLine}
         <SidebarEditRow
           // Prefer the just-committed name so a rename reopened before the
           // prop catches up starts from what the row shows.
@@ -7099,7 +7105,7 @@ function ConversationRowImpl({
         data-sibling-session={familyIndented ? "true" : undefined}
         className={cn("group relative", familyIndented && "ml-6")}
       >
-        {familyIndented && <span aria-hidden="true" className={SIDEBAR_FAMILY_LINE} />}
+        {familyLine}
         {draftSourceId && !selectionMode ? (
           <ContextMenu>
             <ContextMenuTrigger asChild>{rowLink}</ContextMenuTrigger>
@@ -7152,7 +7158,7 @@ function ConversationRowImpl({
       )}
       data-sibling-session={familyIndented || undefined}
     >
-      {familyIndented && <span aria-hidden="true" className={SIDEBAR_FAMILY_LINE} />}
+      {familyLine}
       {insertion && (
         <span
           data-testid={pinInsertion ? "pin-order-insertion" : "session-order-insertion"}
