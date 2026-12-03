@@ -107,19 +107,27 @@ it("Retry runs only after an explicit move onto its row", () => {
   expect(retry).toHaveBeenCalledOnce();
   expect(onChoose).not.toHaveBeenCalled();
 });
-it("a locked stage ignores choose and retry", () => {
+it("a stage locked after capture ignores choose and retry", () => {
   const retry = vi.fn();
   const onChoose = vi.fn();
-  const view = stage({
+  const props = {
+    text: "/model ",
+    draftKey: "a" as string | null,
     rows: [row("old")],
-    status: "error",
+    status: "error" as const,
     retry,
     onChoose,
-    allowOpen: false,
+    allowOpen: true,
+    targetRef: { current: null },
+    setText: vi.fn(),
+  };
+  const view = renderHook((next: typeof props) => useSlashArgumentStage(next), {
+    initialProps: props,
   });
-  expect(view.result.current.open).toBe(false);
-  view.result.current.choose(row("old"));
-  view.result.current.retry();
+  const { choose, retry: runRetry } = view.result.current;
+  view.rerender({ ...props, allowOpen: false });
+  choose(row("old"));
+  runRetry();
   expect(retry).not.toHaveBeenCalled();
   expect(onChoose).not.toHaveBeenCalled();
 });

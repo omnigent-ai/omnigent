@@ -51,6 +51,7 @@ export async function changeSessionModel(
     ...(sessionId === undefined ? {} : { sessionId }),
   });
   if (currentConversationId() !== sourceSessionId) return;
+  let effortFailure: unknown;
   try {
     if (
       selectedEffort !== null &&
@@ -64,14 +65,25 @@ export async function changeSessionModel(
     )
       await store.setEffort(null, ...target);
   } catch (cause) {
-    throw new ModelFollowUpError("The model applied, but clearing the effort failed.", cause);
+    // Routing still turns off; the report says both failed when it does too.
+    effortFailure = cause;
   }
   if (costRoutingEligible && routingOn) {
     if (currentConversationId() !== sourceSessionId) return;
     try {
       await store.setCostControlMode("off", ...target);
     } catch (cause) {
-      throw new ModelFollowUpError("The model applied, but turning routing off failed.", cause);
+      throw new ModelFollowUpError(
+        effortFailure === undefined
+          ? "The model applied, but turning routing off failed."
+          : "The model applied, but clearing the effort and turning routing off failed.",
+        cause,
+      );
     }
   }
+  if (effortFailure !== undefined)
+    throw new ModelFollowUpError(
+      "The model applied, but clearing the effort failed.",
+      effortFailure,
+    );
 }

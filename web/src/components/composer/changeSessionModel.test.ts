@@ -126,6 +126,50 @@ it("skips the runner confirmation for a launch preview's pick", async () => {
   expect(setModel).toHaveBeenCalledWith("m", { expectConfirmation: false });
 });
 
+it("tries routing off even when the effort reset refuses, reporting both", async () => {
+  const setModel = vi.fn().mockResolvedValue(undefined);
+  const setEffort = vi.fn().mockRejectedValue(new Error("Effort refused"));
+  const setCostControlMode = vi.fn().mockRejectedValue(new Error("Routing refused"));
+  useChatStore.setState({ conversationId: "one", setModel, setEffort, setCostControlMode });
+  const outcome = await changeSessionModel("fusion-a-sidekick-b", {
+    modelPickerKind: "devin",
+    selectedEffort: "high",
+    codexModelOptions: [],
+    costRoutingEligible: true,
+    routingOn: true,
+  }).then(
+    () => null,
+    (error: unknown) => error,
+  );
+  expect(outcome).toBeInstanceOf(ModelFollowUpError);
+  expect((outcome as ModelFollowUpError).message).toBe(
+    "The model applied, but clearing the effort and turning routing off failed.",
+  );
+  expect(setCostControlMode).toHaveBeenCalledOnce();
+});
+
+it("reports the effort refusal alone when routing off lands", async () => {
+  const setModel = vi.fn().mockResolvedValue(undefined);
+  const setEffort = vi.fn().mockRejectedValue(new Error("Effort refused"));
+  const setCostControlMode = vi.fn().mockResolvedValue(undefined);
+  useChatStore.setState({ conversationId: "one", setModel, setEffort, setCostControlMode });
+  const outcome = await changeSessionModel("fusion-a-sidekick-b", {
+    modelPickerKind: "devin",
+    selectedEffort: "high",
+    codexModelOptions: [],
+    costRoutingEligible: true,
+    routingOn: true,
+  }).then(
+    () => null,
+    (error: unknown) => error,
+  );
+  expect(outcome).toBeInstanceOf(ModelFollowUpError);
+  expect((outcome as ModelFollowUpError).message).toBe(
+    "The model applied, but clearing the effort failed.",
+  );
+  expect(setCostControlMode).toHaveBeenCalledOnce();
+});
+
 it("reports a refused follow-up without losing the applied model", async () => {
   const setModel = vi.fn().mockResolvedValue(undefined);
   const setEffort = vi.fn().mockRejectedValue(new Error("Effort refused"));

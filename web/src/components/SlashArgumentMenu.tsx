@@ -22,6 +22,11 @@ function retryLabel(errorText: string | null | undefined): string {
   return `${errorText ?? ERROR_TEXT} Retry`;
 }
 
+/** The live-region count for *n* choices. */
+function choiceCount(n: number): string {
+  return n === 1 ? "1 choice" : `${n} choices`;
+}
+
 function statusLine(
   stage: SlashArgumentStage,
   pending: boolean,
@@ -31,12 +36,11 @@ function statusLine(
   if (stage.status === "error" && stage.retry) {
     const retry = retryLabel(errorText);
     if (stage.options.length === 0) return retry;
-    const count = stage.options.length === 1 ? "1 choice" : `${stage.options.length} choices`;
-    return `${count}. ${retry}`;
+    return `${choiceCount(stage.options.length)}. ${retry}`;
   }
   if (stage.status !== "ready" || stage.options.length === 0)
     return emptyLine(stage, pending, errorText, typedHint);
-  return stage.options.length === 1 ? "1 choice" : `${stage.options.length} choices`;
+  return choiceCount(stage.options.length);
 }
 
 const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-1 text-ui text-foreground";

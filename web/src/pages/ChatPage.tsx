@@ -2942,21 +2942,44 @@ function ComposerImpl(
   const codexApprovalMode = useChatStore((s) => s.codexApprovalMode);
   // A config change (model pick, permission mode) is busy only for the session
   // it started in, so another session's composer stays unlocked meanwhile.
-  const [configBusyChange, setConfigBusyChange] = useState<{ session: string | null } | null>(null);
-  const configBusyChangeRef = useRef<{ session: string | null } | null>(null);
-  const setConfigBusy = (busy: boolean) => {
-    const session = useChatStore.getState().conversationId;
-    configBusyChangeRef.current = busy ? { session } : null;
-    setConfigBusyChange(busy ? { session } : null);
+  const configFlightCountsRef = useRef(new Map<string | null, number>());
+  const [, setConfigFlightsVersion] = useState(0);
+  const beginConfigChange = (session: string | null) => {
+    const counts = configFlightCountsRef.current;
+    counts.set(session, (counts.get(session) ?? 0) + 1);
+    setConfigFlightsVersion((version) => version + 1);
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      const remaining = (counts.get(session) ?? 1) - 1;
+      if (remaining > 0) counts.set(session, remaining);
+      else counts.delete(session);
+      setConfigFlightsVersion((version) => version + 1);
+    };
   };
-  const configBusy = configBusyChange !== null && configBusyChange.session === conversationId;
+  // The picker's single-flight apply toggles this flag twice per change (its
+  // busyRef write and its setBusy call), so the first begin is stored and its
+  // end released exactly once.
+  const configPickerEndRef = useRef<(() => void) | null>(null);
+  const setConfigBusy = (busy: boolean) => {
+    if (busy) {
+      if (configPickerEndRef.current === null)
+        configPickerEndRef.current = beginConfigChange(useChatStore.getState().conversationId);
+      return;
+    }
+    const end = configPickerEndRef.current;
+    configPickerEndRef.current = null;
+    end?.();
+  };
+  const configBusy = (configFlightCountsRef.current.get(conversationId) ?? 0) > 0;
   const configBusyRef = useMemo(
     () => ({
       get current() {
-        const flight = configBusyChangeRef.current;
-        return flight !== null && flight.session === useChatStore.getState().conversationId;
+        const session = useChatStore.getState().conversationId;
+        return (configFlightCountsRef.current.get(session) ?? 0) > 0;
       },
-      // The picker writes the flag directly; route it through the same scoping.
+      // The picker writes the flag directly; route it through the same flights.
       set current(busy: boolean) {
         setConfigBusy(busy);
       },
@@ -3058,9 +3081,8 @@ function ComposerImpl(
   /** Applies *mode*; resolves whether the session landed on it. */
   const changePermission = async (mode: string): Promise<boolean> => {
     if (isReadOnly || unreachable || configBusyRef.current) return false;
-    configBusyRef.current = true;
-    setConfigBusy(true);
     const sourceSessionId = useChatStore.getState().conversationId;
+    const endConfigChange = beginConfigChange(sourceSessionId);
     try {
       const store = useChatStore.getState();
       if (showClaudePermissionMode) await store.setClaudePermissionMode(mode);
@@ -3075,8 +3097,7 @@ function ComposerImpl(
         setCommandError(error instanceof Error ? error.message : "Unable to change permissions");
       return false;
     } finally {
-      configBusyRef.current = false;
-      setConfigBusy(false);
+      endConfigChange();
     }
   };
   // Leaving a mode the chip can't switch back to (e.g. Codex read-only) stays a menu pick.
@@ -4307,8 +4328,7 @@ function ComposerImpl(
         clearComposerAfterSend(false);
         return;
       }
-      configBusyRef.current = true;
-      setConfigBusy(true);
+      const endConfigChange = beginConfigChange(conversationId);
       const sourceSessionId = conversationId;
       const sourceText = fullText;
       // The choice applies like a sent command: the draft empties now, so a
@@ -4345,8 +4365,7 @@ function ComposerImpl(
           if (switched) toast.error(message);
         })
         .finally(() => {
-          configBusyRef.current = false;
-          setConfigBusy(false);
+          endConfigChange();
         });
     },
     setText: (completed) => {

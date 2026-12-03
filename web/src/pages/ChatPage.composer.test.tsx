@@ -11607,6 +11607,51 @@ describe("Composer with the CodeMirror release flag on", () => {
       ).toBeVisible();
       await settle();
     });
+    it("keeps each session's flight independent until its own end", async () => {
+      const flights: ReturnType<typeof deferred<void>>[] = [];
+      const setModel = vi.fn(() => {
+        const flight = deferred<void>();
+        flights.push(flight);
+        return flight.promise;
+      });
+      setComposerState({ setModel });
+      const { editor } = await modelComposer();
+      type(editor, "/model two");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(setModel).toHaveBeenCalledOnce();
+      // Another session starts its own change while the first is still running.
+      act(() => useChatStore.setState({ conversationId: "another-session" }));
+      type(editor, "/model one");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(setModel).toHaveBeenCalledTimes(2);
+      // Returning to the first session shows its flight still busy.
+      act(() => useChatStore.setState({ conversationId: "model-session" }));
+      type(editor, "/model ");
+      expect(
+        within(screen.getByTestId("slash-argument-menu")).getByTestId("slash-argument-option-two"),
+      ).toHaveAttribute("aria-disabled", "true");
+      // The first flight settles: the second session stays busy.
+      await act(async () => flights[0].resolve());
+      act(() => useChatStore.setState({ conversationId: "another-session" }));
+      type(editor, "/model tw");
+      expect(
+        within(screen.getByTestId("slash-argument-menu")).getByTestId("slash-argument-option-two"),
+      ).toHaveAttribute("aria-disabled", "true");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(
+        screen.getByText("A session change is still applying. Try again in a moment."),
+      ).toBeVisible();
+      expect(setModel).toHaveBeenCalledTimes(2);
+      // The second flight settles and unlocks.
+      await act(async () => flights[1].resolve());
+      await waitFor(() =>
+        expect(
+          within(screen.getByTestId("slash-argument-menu")).getByTestId(
+            "slash-argument-option-two",
+          ),
+        ).not.toHaveAttribute("aria-disabled", "true"),
+      );
+    });
     it("keeps another session's composer unlocked while a change is in flight", async () => {
       const { setModel, settle } = pendingSetModel();
       setComposerState({ setModel });
