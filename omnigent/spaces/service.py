@@ -236,40 +236,41 @@ def canonical_bytes(value: Any) -> bytes:
         raise InvalidInput("Expected a finite JSON value") from exc
 
 
-_verified_revisions: OrderedDict[tuple[str, str, str], tuple[dict, int]] = OrderedDict()
+# Canonical JSON of each verified revision; a hit parses a fresh object, never a shared one.
+_verified_revisions: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
 _verified_revision_bytes = 0
 _verified_revisions_lock = threading.Lock()
 
 
 def _verified_revision(space_id: str, revision_id: str, digest: str) -> dict | None:
     """A revision already checked against this digest. The key names the space, the revision and
-    the digest the publication names, so a republish or another space never matches it. Callers
-    treat the returned revision as read-only."""
+    the digest the publication names, so a republish or another space never matches it."""
     key = (space_id, revision_id, digest)
     with _verified_revisions_lock:
-        entry = _verified_revisions.get(key)
-        if entry is None:
+        content = _verified_revisions.get(key)
+        if content is None:
             return None
         _verified_revisions.move_to_end(key)
-        return entry[0]
+    return json.loads(content)
 
 
 def _remember_verified_revision(
-    space_id: str, revision_id: str, digest: str, revision: dict, size: int
+    space_id: str, revision_id: str, digest: str, content: bytes
 ) -> None:
     global _verified_revision_bytes
+    size = len(content)
     if size > MAX_VERIFIED_REVISION_BYTES:
         return
     key = (space_id, revision_id, digest)
     with _verified_revisions_lock:
         previous = _verified_revisions.pop(key, None)
         if previous is not None:
-            _verified_revision_bytes -= previous[1]
-        _verified_revisions[key] = (revision, size)
+            _verified_revision_bytes -= len(previous)
+        _verified_revisions[key] = content
         _verified_revision_bytes += size
         while _verified_revision_bytes > MAX_VERIFIED_REVISION_BYTES:
-            _, (_, evicted) = _verified_revisions.popitem(last=False)
-            _verified_revision_bytes -= evicted
+            _, evicted = _verified_revisions.popitem(last=False)
+            _verified_revision_bytes -= len(evicted)
 
 
 def _requested_by(value: Any) -> str | None:
@@ -2068,7 +2069,7 @@ class SpaceService:
             content = canonical_bytes(revision)
             if hashlib.sha256(content).hexdigest() != digest:
                 raise CorruptData("Published frontend content changed outside the space service")
-            _remember_verified_revision(space.id, revision_id, digest, revision, len(content))
+            _remember_verified_revision(space.id, revision_id, digest, content)
         approved = publication["value"].get("approved_capabilities", [])
         if not isinstance(approved, list) or any(not isinstance(item, str) for item in approved):
             raise CorruptData("Published capabilities are invalid")

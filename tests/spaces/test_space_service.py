@@ -497,17 +497,41 @@ def test_the_verified_revision_memo_stays_within_its_byte_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _forget_verified_revisions()
-    monkeypatch.setattr(service_module, "MAX_VERIFIED_REVISION_BYTES", 100)
+    content = json.dumps({"id": 0, "pad": "x" * 40}).encode()
+    monkeypatch.setattr(service_module, "MAX_VERIFIED_REVISION_BYTES", 2 * len(content))
     for index in range(3):
         service_module._remember_verified_revision(
-            "space", f"rev{index}", "digest", {"id": index}, 40
+            "space", f"rev{index}", "digest", json.dumps({"id": index, "pad": "x" * 40}).encode()
         )
-    assert service_module._verified_revision_bytes <= 100
+    assert service_module._verified_revision_bytes <= 2 * len(content)
     assert service_module._verified_revision("space", "rev0", "digest") is None
-    assert service_module._verified_revision("space", "rev2", "digest") == {"id": 2}
+    assert service_module._verified_revision("space", "rev2", "digest") == {
+        "id": 2,
+        "pad": "x" * 40,
+    }
 
-    service_module._remember_verified_revision("space", "huge", "digest", {}, 101)
+    service_module._remember_verified_revision(
+        "space", "huge", "digest", b"{" + b"x" * 2 * len(content)
+    )
     assert service_module._verified_revision("space", "huge", "digest") is None
+
+
+def test_mutating_returned_revision_does_not_change_published_validation(
+    spaces: Fixture,
+) -> None:
+    _forget_verified_revisions()
+    service = spaces.service()
+    app = publish_board(service)
+    space, _ = service._resolve(app["id"])
+    publication = service._publication(space)
+    first = service._published(space, publication)
+    first["collections"]["cards"]["required"].clear()
+    first["collections"]["cards"]["properties"]["title"]["type"] = "number"
+
+    again = service._published(space, publication)
+    assert again["collections"] == CARDS
+    with pytest.raises(InvalidInput):
+        rpc(service, app, "create", value={"title": 7}, operation_id="create:typed")
 
 
 def test_external_schema_references_are_rejected_even_for_direct_uploads(
