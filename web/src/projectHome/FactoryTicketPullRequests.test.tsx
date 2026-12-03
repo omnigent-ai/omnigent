@@ -248,6 +248,9 @@ describe("FactoryTicketPullRequests", () => {
         ticketId={TICKET_ID}
         stages={[{ id: "open", name: "Open" }]}
         canEdit={false}
+        boardHref={`/projects/${PROJECT_ID}`}
+        expanded={false}
+        onExpandedChange={() => undefined}
         onClose={() => undefined}
       />,
     );
