@@ -50,6 +50,7 @@ from omnigent.host.frames import (
     SERVER_CAP_TMUX_READINESS,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeProfileSetupSettingsFrame,
     HostCloneRepositoryFrame,
     HostCloneRepositoryResultFrame,
     HostConnectionErrorFrame,
@@ -1259,6 +1260,64 @@ def _relayed_launch_frame(body: dict[str, str], request_id: str) -> HostLaunchRu
     )
     assert isinstance(frame, HostLaunchRunnerFrame)
     return frame
+
+
+_HOST_PROFILE_SETUP = '{"setup_start_url": "https://host.example.com/start"}'
+_SERVER_PROFILE_SETUP = {"setup_start_url": "https://server.example.com/start"}
+
+
+@pytest.mark.parametrize(
+    ("host_value", "server_value", "expected"),
+    [
+        (_HOST_PROFILE_SETUP, None, _HOST_PROFILE_SETUP),
+        (None, _SERVER_PROFILE_SETUP, json.dumps(_SERVER_PROFILE_SETUP)),
+        (_HOST_PROFILE_SETUP, _SERVER_PROFILE_SETUP, json.dumps(_SERVER_PROFILE_SETUP)),
+        (None, None, None),
+    ],
+    ids=["host-only", "server-only", "server-wins", "neither"],
+)
+async def test_launch_passes_the_chrome_profile_setup_with_the_server_value_winning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_value: str | None,
+    server_value: dict[str, object] | None,
+    expected: str | None,
+) -> None:
+    """Runners get the server's setting when it sent one, else the host's own."""
+    if host_value is None:
+        monkeypatch.delenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", host_value)
+    host = _make_host_process()
+    host._auth_token_factory = lambda: "host-bootstrap-bearer"
+    host._auth_token_factory_resolved = True
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    if server_value is not None:
+        await host._dispatch_host_frame(  # type: ignore[arg-type]
+            None, HostChromeProfileSetupSettingsFrame(profile_setup=server_value)
+        )
+    spawned_env: dict[str, str] = {}
+    original_popen = subprocess.Popen
+
+    def _fake_popen(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        spawned_env.update(kwargs["env"])  # type: ignore[arg-type]
+        return original_popen(
+            ["sleep", "10"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+    try:
+        with patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_popen):
+            result = await host._handle_launch(
+                HostLaunchRunnerFrame(
+                    request_id="req_profile", binding_token="tok_profile", workspace=str(workspace)
+                )
+            )
+        assert result.status == "launched", result.error
+    finally:
+        _cleanup_host(host)
+
+    assert spawned_env.get("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP") == expected
 
 
 @_FORWARDS_SESSION_ENV

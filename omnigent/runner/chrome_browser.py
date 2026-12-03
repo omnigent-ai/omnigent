@@ -8,7 +8,7 @@ frames, and sends back pointer, keyboard and navigation messages.
 Wire protocol, viewer side:
 
 - Binary, runner to viewer: one frame, see :func:`encode_frame`.
-- Text JSON, runner to viewer: ``ready``, ``state``, ``notice``.
+- Text JSON, runner to viewer: ``ready``, ``state``, ``notice``, ``profile``.
 - Text JSON, viewer to runner: ``frame_ack``, ``resize``, ``mouse``, ``key``,
   ``text``, ``navigate``, ``back``, ``forward``, ``reload``, ``select_tab``.
 
@@ -40,6 +40,13 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from fastapi import FastAPI, Query, WebSocket
 
+from omnigent.runner.chrome_browser_profile import (
+    ChromeBrowserProfileSetup,
+    ProfileStateReader,
+    ProfileStatus,
+    configured_profile_setup,
+    profile_status,
+)
 from omnigent.runner.chrome_browser_state import (
     CHROME_BROWSER_STATE_FILE_ENV,
     CLOSING_TAB_OWNER,
@@ -68,6 +75,8 @@ _JPEG_QUALITY: Final[int] = 70
 # Frames a viewer may hold unacknowledged before newer ones replace the waiting one.
 _MAX_FRAMES_IN_FLIGHT: Final[int] = 2
 _FRAME_ACK_TIMEOUT_S: Final[float] = 2.0
+# How often an attached viewer re-checks the host's Chrome browser state file.
+_PROFILE_STATE_POLL_S: Final[float] = 1.0
 
 _MIN_VIEWPORT: Final[int] = 200
 _MAX_VIEWPORT_WIDTH: Final[int] = 3840
@@ -565,6 +574,8 @@ class ChromeBrowserSession:
         *,
         read_only: bool,
         ownership: TabOwnership | None = None,
+        profile_setup: ChromeBrowserProfileSetup | None = None,
+        profile_state: ProfileStateReader | None = None,
     ) -> None:
         self._viewer = viewer
         self._cdp = cdp
@@ -572,6 +583,10 @@ class ChromeBrowserSession:
         self._ownership = ownership
         # This session's tabs; unused without ownership, where every tab is shown.
         self._owned: set[str] = set()
+        self._profile_setup = profile_setup
+        self._profile_state = profile_state or ProfileStateReader(None)
+        self._page_url = ""
+        self._profile_status: ProfileStatus | None = None
         self._frames = _ViewerFrames()
         self._send_lock = asyncio.Lock()
         self._tabs: dict[str, dict[str, Any]] = {}
@@ -601,14 +616,15 @@ class ChromeBrowserSession:
 
         events = asyncio.create_task(self._pump_events())
         inputs = asyncio.create_task(self._pump_viewer())
+        profile = asyncio.create_task(self._watch_profile_state())
         try:
             done, _pending = await asyncio.wait(
-                {events, inputs}, return_when=asyncio.FIRST_COMPLETED
+                {events, inputs, profile}, return_when=asyncio.FIRST_COMPLETED
             )
             for task in done:
                 task.result()
         finally:
-            for task in (events, inputs):
+            for task in (events, inputs, profile):
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
@@ -799,6 +815,7 @@ class ChromeBrowserSession:
         entries = history.get("entries", [])
         index = history.get("currentIndex", 0)
         current = entries[index] if 0 <= index < len(entries) else {}
+        self._page_url = str(current.get("url", ""))
         await self._send_json(
             {
                 "type": "state",
@@ -811,6 +828,27 @@ class ChromeBrowserSession:
                 "tabs": [self._tabs[target_id] for target_id in self._shown_tab_ids()],
             }
         )
+        await self._report_profile()
+
+    async def _report_profile(self) -> None:
+        """Send a ``profile`` message when the page or the host's setup state changed it."""
+        state, _changed = self._profile_state.read()
+        status = profile_status(self._page_url, self._profile_setup, state)
+        if status == self._profile_status:
+            return
+        if self._profile_status is not None or status.status != "ready":
+            _logger.info("Chrome browser profile status is %s", status.status)
+        self._profile_status = status
+        await self._send_json(status.to_message())
+
+    async def _watch_profile_state(self) -> None:
+        """Pick up the host's setup state while attached; re-reads only on change."""
+        while True:
+            await asyncio.sleep(_PROFILE_STATE_POLL_S)
+            _state, changed = self._profile_state.read()
+            if changed:
+                # read() above consumed the change; report from the cached state.
+                await self._report_profile()
 
     async def _pump_events(self) -> None:
         while True:
@@ -1064,7 +1102,14 @@ async def bridge_chrome_browser_to_websocket(
             )
         websocket_url = await resolve_browser_websocket_url(validate_cdp_url(endpoint))
         cdp = await connect_cdp(websocket_url)
-        await ChromeBrowserSession(websocket, cdp, read_only=read_only, ownership=ownership).run()
+        await ChromeBrowserSession(
+            websocket,
+            cdp,
+            read_only=read_only,
+            ownership=ownership,
+            profile_setup=configured_profile_setup(),
+            profile_state=ProfileStateReader(state_path),
+        ).run()
     except ChromeBrowserError as exc:
         if exc.close_code == WS_CLOSE_CHROME_BROWSER_UNREACHABLE and ownership is not None:
             # The host records why it couldn't start Chrome, e.g. its port is taken.

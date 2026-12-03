@@ -37,10 +37,29 @@ export interface ChromeBrowserState {
   tabs: ChromeBrowserTab[];
 }
 
+/** Whether the host's Chrome profile can open the shown page; see the runner's `chrome_browser_profile.py`. */
+export type ChromeBrowserProfileStatus = "ready" | "needs_setup" | "setting_up" | "setup_failed";
+
+const PROFILE_STATUSES: readonly ChromeBrowserProfileStatus[] = [
+  "ready",
+  "needs_setup",
+  "setting_up",
+  "setup_failed",
+];
+
+export interface ChromeBrowserProfile {
+  status: ChromeBrowserProfileStatus;
+  /** A fixed reason from the host, e.g. why setup failed. */
+  message?: string;
+  /** The session that started a running setup. */
+  startedBySession?: string;
+}
+
 export type ChromeBrowserServerMessage =
   | { type: "ready"; readOnly: boolean }
   | { type: "state"; state: ChromeBrowserState }
-  | { type: "notice"; message: string };
+  | { type: "notice"; message: string }
+  | { type: "profile"; profile: ChromeBrowserProfile };
 
 export type ChromeBrowserClientMessage =
   | { type: "frame_ack"; seq: number }
@@ -129,6 +148,16 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
   if (message.type === "ready") return { type: "ready", readOnly: message.read_only === true };
   if (message.type === "notice" && typeof message.message === "string") {
     return { type: "notice", message: message.message };
+  }
+  if (message.type === "profile") {
+    const status = PROFILE_STATUSES.find((known) => known === message.status);
+    if (!status) return null;
+    const profile: ChromeBrowserProfile = { status };
+    if (typeof message.message === "string" && message.message) profile.message = message.message;
+    if (typeof message.started_by_session === "string" && message.started_by_session) {
+      profile.startedBySession = message.started_by_session;
+    }
+    return { type: "profile", profile };
   }
   if (message.type === "state") {
     return {

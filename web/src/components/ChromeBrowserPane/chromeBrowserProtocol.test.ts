@@ -91,6 +91,27 @@ describe("parseServerMessage", () => {
     expect(parseServerMessage('{"type":"future"}')).toBeNull();
     expect(parseServerMessage("not json")).toBeNull();
   });
+
+  it("reads a profile status and drops unknown statuses", () => {
+    expect(parseServerMessage('{"type":"profile","status":"needs_setup"}')).toEqual({
+      type: "profile",
+      profile: { status: "needs_setup" },
+    });
+    expect(
+      parseServerMessage(
+        JSON.stringify({
+          type: "profile",
+          status: "setting_up",
+          message: "Finish signing in.",
+          started_by_session: "conv_2",
+        }),
+      ),
+    ).toEqual({
+      type: "profile",
+      profile: { status: "setting_up", message: "Finish signing in.", startedBySession: "conv_2" },
+    });
+    expect(parseServerMessage('{"type":"profile","status":"future"}')).toBeNull();
+  });
 });
 
 describe("frameMatchesImage", () => {
