@@ -48,7 +48,7 @@ export function useBoardRequesterFilter(projectId: string | null) {
   return [mine, setMine] as const;
 }
 
-/** A board view's chip, such as "Needs input (N)": the cards in that view, and its choice. */
+/** A board view's chip, such as "Needs you (N)": the cards in that view, and its choice. */
 export interface BoardViewChip {
   count: number;
   active: boolean;
@@ -57,11 +57,13 @@ export interface BoardViewChip {
 
 /**
  * "All tickets" / "Your tickets" switch; "yours" means tickets you own. The compact chips add
- * the Needs input and Stalled views, with Yours as a toggle that narrows whichever is shown.
+ * the Needs you, Needs input and Stalled views, with Yours as a toggle that narrows whichever
+ * is shown.
  */
 export function TicketBoardRequesterFilter({
   mine,
   onChange,
+  needsYou,
   needsInput,
   stalled,
   onShowAll,
@@ -69,11 +71,13 @@ export function TicketBoardRequesterFilter({
 }: {
   mine: boolean;
   onChange: (mine: boolean) => void;
+  /** "Needs you (N)", shown in the compact chips while any loaded card waits on the viewer. */
+  needsYou?: BoardViewChip;
   /** "Needs input (N)", shown in the compact chips while any loaded card waits on a person. */
   needsInput?: BoardViewChip;
   /** "Stalled (N)", shown in the compact chips while any loaded card is stalled. */
   stalled?: BoardViewChip;
-  /** Leaves the Needs input or Stalled view for all tickets. */
+  /** Leaves the Needs you, Needs input or Stalled view for all tickets. */
   onShowAll?: () => void;
   /** A small row of chips, for the end of the page's tab row. */
   compact?: boolean;
@@ -87,6 +91,7 @@ export function TicketBoardRequesterFilter({
       <RequesterFilterChips
         mine={mine}
         onChange={onChange}
+        needsYou={needsYou}
         needsInput={needsInput}
         stalled={stalled}
         onShowAll={onShowAll}
@@ -122,18 +127,20 @@ const CHIP_OFF = "text-muted-foreground ring-border hover:bg-accent hover:text-f
 function RequesterFilterChips({
   mine,
   onChange,
+  needsYou,
   needsInput,
   stalled,
   onShowAll,
 }: {
   mine: boolean;
   onChange: (mine: boolean) => void;
+  needsYou?: BoardViewChip;
   needsInput?: BoardViewChip;
   stalled?: BoardViewChip;
   onShowAll?: () => void;
 }) {
   const viewerId = useViewerId();
-  const allActive = !needsInput?.active && !stalled?.active;
+  const allActive = !needsYou?.active && !needsInput?.active && !stalled?.active;
   const viewChip = (selected: boolean) =>
     cn(CHIP, selected ? "bg-brand-accent/10 text-brand-accent ring-brand-accent/35" : CHIP_OFF);
   return (
@@ -151,11 +158,23 @@ function RequesterFilterChips({
       >
         <span className="text-optical">All tickets</span>
       </button>
+      {needsYou && (needsYou.count > 0 || needsYou.active) && (
+        <button
+          type="button"
+          aria-pressed={needsYou.active}
+          title="Only tickets waiting on you, or on a group you're in such as the product approvers"
+          data-testid="ticket-needs-you-filter"
+          onClick={needsYou.onSelect}
+          className={viewChip(needsYou.active)}
+        >
+          <span className="text-optical">Needs you ({needsYou.count})</span>
+        </button>
+      )}
       {needsInput && (needsInput.count > 0 || needsInput.active) && (
         <button
           type="button"
           aria-pressed={needsInput.active}
-          title="Only tickets waiting on someone's input"
+          title="Only tickets waiting on anyone's input"
           data-testid="ticket-needs-input-filter"
           onClick={needsInput.onSelect}
           className={viewChip(needsInput.active)}

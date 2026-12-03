@@ -38,11 +38,13 @@ describe("TicketBoardRequesterFilter", () => {
       <TicketBoardRequesterFilter
         mine
         onChange={() => {}}
+        needsYou={{ count: 1, active: false, onSelect }}
         needsInput={{ count: 1, active: false, onSelect }}
         stalled={{ count: 2, active: true, onSelect }}
         compact
       />,
     );
+    expect(screen.getByTestId("ticket-needs-you-filter")).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByRole("button", { name: "Stalled (2)" })).toHaveAttribute(
       "aria-pressed",
       "true",
@@ -113,6 +115,32 @@ describe("TicketBoardRequesterFilter", () => {
     expect(shown).toHaveTextContent("Needs input (2)");
     expect(shown).toHaveAttribute("aria-pressed", "false");
     fireEvent.click(shown);
+    expect(onSelect).toHaveBeenCalledOnce();
+  });
+
+  it("shows Needs you (N) first, apart from Needs input, and presses it when it's the view", () => {
+    const onSelect = vi.fn();
+    render(
+      <TicketBoardRequesterFilter
+        mine={false}
+        onChange={() => {}}
+        needsYou={{ count: 2, active: true, onSelect }}
+        needsInput={{ count: 3, active: false, onSelect: () => {} }}
+        compact
+      />,
+    );
+    const needsYou = screen.getByTestId("ticket-needs-you-filter");
+    expect(needsYou).toHaveTextContent("Needs you (2)");
+    expect(needsYou).toHaveAttribute("aria-pressed", "true");
+    expect(needsYou).toHaveAttribute("title", expect.stringContaining("a group you're in"));
+    expect(screen.getByTestId("ticket-needs-input-filter")).toHaveTextContent("Needs input (3)");
+    expect(screen.getByRole("button", { name: "All tickets" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    const chips = screen.getAllByRole("button").map((button) => button.textContent);
+    expect(chips.indexOf("Needs you (2)")).toBeLessThan(chips.indexOf("Needs input (3)"));
+    fireEvent.click(needsYou);
     expect(onSelect).toHaveBeenCalledOnce();
   });
 });

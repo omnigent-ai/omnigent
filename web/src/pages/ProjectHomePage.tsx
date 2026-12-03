@@ -298,12 +298,26 @@ function ProjectHomeContent({
   const [boardGrouping, setBoardGrouping] = useBoardGrouping(projectId ?? null);
   const leadSessionId = useProjectAgentSession(tickets ? (projectId ?? null) : null).sessionId;
   const now = useNow();
-  // Both counts follow the Yours toggle, since they read the lanes it filters.
+  // The counts follow the Yours toggle, since they read the lanes it filters.
   const boardProjectId = tickets ? (projectId ?? null) : null;
-  const needsInputIds = useBoardCardIds(boardProjectId, boardMine, "needs-input", now.getTime());
-  const stalledIds = useBoardCardIds(boardProjectId, boardMine, "stalled", now.getTime());
+  const viewerId = useViewerId();
+  const needsYouIds = useBoardCardIds(
+    boardProjectId,
+    boardMine,
+    "needs-you",
+    now.getTime(),
+    viewerId,
+  );
+  const needsInputIds = useBoardCardIds(
+    boardProjectId,
+    boardMine,
+    "needs-input",
+    now.getTime(),
+    viewerId,
+  );
+  const stalledIds = useBoardCardIds(boardProjectId, boardMine, "stalled", now.getTime(), viewerId);
   const cardFilter = boardCardFilter(searchParams);
-  /** Show the Needs input or Stalled view, or all tickets; Yours stays as it is. */
+  /** Show the Needs you, Needs input or Stalled view, or all tickets; Yours stays as it is. */
   const setBoardFilter = (filter: BoardCardFilter | null) => {
     const next = withBoardCardFilter(searchParams, filter);
     next.delete("tickets");
@@ -455,6 +469,11 @@ function ProjectHomeContent({
                   <TicketBoardRequesterFilter
                     mine={boardMine}
                     onChange={setBoardMine}
+                    needsYou={{
+                      count: needsYouIds.length,
+                      active: cardFilter === "needs-you",
+                      onSelect: () => setBoardFilter("needs-you"),
+                    }}
                     needsInput={{
                       count: needsInputIds.length,
                       active: cardFilter === "needs-input",

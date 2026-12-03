@@ -4,6 +4,7 @@ import {
   boardCardFilter,
   matchesCardFilter,
   ticketNeedsInput,
+  ticketNeedsViewer,
   withBoardCardFilter,
 } from "./boardCardFilter";
 
@@ -22,9 +23,9 @@ const ASK = {
 } as unknown as ProjectTicket["waiting_on"];
 
 describe("boardCardFilter", () => {
-  it("reads the view from the address, including links saved before the rename", () => {
+  it("reads the view from the address", () => {
     expect(boardCardFilter(new URLSearchParams("needs=input"))).toBe("needs-input");
-    expect(boardCardFilter(new URLSearchParams("needs=you"))).toBe("needs-input");
+    expect(boardCardFilter(new URLSearchParams("needs=you"))).toBe("needs-you");
     expect(boardCardFilter(new URLSearchParams("stalled=1"))).toBe("stalled");
     expect(boardCardFilter(new URLSearchParams("ticket=t1"))).toBeNull();
   });
@@ -33,6 +34,7 @@ describe("boardCardFilter", () => {
     const search = new URLSearchParams("ticket=t1&needs=you");
     expect(withBoardCardFilter(search, "stalled").toString()).toBe("ticket=t1&stalled=1");
     expect(withBoardCardFilter(search, "needs-input").toString()).toBe("ticket=t1&needs=input");
+    expect(withBoardCardFilter(search, "needs-you").toString()).toBe("ticket=t1&needs=you");
     expect(withBoardCardFilter(search, null).toString()).toBe("ticket=t1");
   });
 });
@@ -53,8 +55,37 @@ describe("ticketNeedsInput", () => {
 
   it("is the Needs input view's test, and stalled is the other", () => {
     const stalled = card({ stall: { idle_since: 0, after_s: 10 } });
-    expect(matchesCardFilter(card({ waiting_on: ASK }), "needs-input", 50_000)).toBe(true);
-    expect(matchesCardFilter(stalled, "needs-input", 50_000)).toBe(false);
-    expect(matchesCardFilter(stalled, "stalled", 50_000)).toBe(true);
+    expect(matchesCardFilter(card({ waiting_on: ASK }), "needs-input", 50_000, null)).toBe(true);
+    expect(matchesCardFilter(stalled, "needs-input", 50_000, null)).toBe(false);
+    expect(matchesCardFilter(stalled, "stalled", 50_000, null)).toBe(true);
+  });
+});
+
+describe("ticketNeedsViewer", () => {
+  const approvers = {
+    ...ASK,
+    reason: "product-ok",
+    responders: ["ann@example.com", "owen@example.com"],
+    raised_by_user_id: "dan@example.com",
+  } as ProjectTicket["waiting_on"];
+
+  it("matches an ask for you by name, or through a group you're in", () => {
+    expect(ticketNeedsViewer(card({ waiting_on: ASK }), "ann@example.com")).toBe(true);
+    // A product-ok ask waits on every product approver.
+    expect(ticketNeedsViewer(card({ waiting_on: approvers }), "owen@example.com")).toBe(true);
+    expect(
+      matchesCardFilter(card({ waiting_on: approvers }), "needs-you", 0, "ann@example.com"),
+    ).toBe(true);
+  });
+
+  it("leaves out asks for other people, your own asks and answered ones", () => {
+    expect(ticketNeedsViewer(card({ waiting_on: ASK }), "sam@example.com")).toBe(false);
+    expect(ticketNeedsViewer(card({ waiting_on: approvers }), "dan@example.com")).toBe(false);
+    expect(ticketNeedsViewer(card({ waiting_on: null }), "ann@example.com")).toBe(false);
+    expect(ticketNeedsViewer(card({ waiting_on: ASK }), null)).toBe(false);
+    // An older server says only that someone is needed, not who.
+    expect(
+      ticketNeedsViewer(card({ labels: [{ key: "needs-human", value: "x" }] }), "ann@example.com"),
+    ).toBe(false);
   });
 });

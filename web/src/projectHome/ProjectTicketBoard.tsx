@@ -522,7 +522,7 @@ function GroupedTicketBoard({
   const stageTickets = (stageId: string) => {
     const tickets = loads[stageId]?.tickets ?? [];
     return cardFilter
-      ? tickets.filter((ticket) => matchesCardFilter(ticket, cardFilter, now))
+      ? tickets.filter((ticket) => matchesCardFilter(ticket, cardFilter, now, viewerId))
       : tickets;
   };
   const stageCount = (stage: TicketStage) => {
@@ -1024,7 +1024,9 @@ function TicketColumn({
   const query = useTickets(projectId, stage.id, filteredTickets === undefined, mine);
   const loaded = filteredTickets ?? query.data?.pages.flatMap((page) => page.data) ?? [];
   const tickets = cardFilter
-    ? loaded.filter((ticket) => matchesCardFilter(ticket, cardFilter, now.getTime()))
+    ? loaded.filter((ticket) =>
+        matchesCardFilter(ticket, cardFilter, now.getTime(), getCurrentUserId()),
+      )
     : loaded;
   const hasNextPage = filteredTickets === undefined && !cardFilter && query.hasNextPage;
   const laneCount =

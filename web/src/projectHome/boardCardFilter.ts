@@ -2,20 +2,24 @@ import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
 import { STALLED_PARAM, STALLED_VALUE, ticketStalled } from "./ticketStall";
+import { needsWhom } from "./ticketWaitingOn";
 
 /** A board view that narrows every lane to some of its cards. */
-export type BoardCardFilter = "needs-input" | "stalled";
+export type BoardCardFilter = "needs-you" | "needs-input" | "stalled";
 
-/** `?needs=input` narrows the board to the cards waiting on someone's input. */
+/**
+ * `?needs=you` narrows the board to the cards waiting on the viewer, and `?needs=input` to
+ * those waiting on anyone's input.
+ */
 export const NEEDS_INPUT_PARAM = "needs";
 export const NEEDS_INPUT_VALUE = "input";
-// Links saved before the rename say `?needs=you`.
-const OLD_NEEDS_INPUT_VALUE = "you";
+export const NEEDS_YOU_VALUE = "you";
 
 /** The view the board's address picks, or null for all tickets. */
 export function boardCardFilter(search: URLSearchParams): BoardCardFilter | null {
   const needs = search.get(NEEDS_INPUT_PARAM);
-  if (needs === NEEDS_INPUT_VALUE || needs === OLD_NEEDS_INPUT_VALUE) return "needs-input";
+  if (needs === NEEDS_YOU_VALUE) return "needs-you";
+  if (needs === NEEDS_INPUT_VALUE) return "needs-input";
   if (search.get(STALLED_PARAM) === STALLED_VALUE) return "stalled";
   return null;
 }
@@ -28,6 +32,7 @@ export function withBoardCardFilter(
   const next = new URLSearchParams(search);
   next.delete(NEEDS_INPUT_PARAM);
   next.delete(STALLED_PARAM);
+  if (filter === "needs-you") next.set(NEEDS_INPUT_PARAM, NEEDS_YOU_VALUE);
   if (filter === "needs-input") next.set(NEEDS_INPUT_PARAM, NEEDS_INPUT_VALUE);
   if (filter === "stalled") next.set(STALLED_PARAM, STALLED_VALUE);
   return next;
@@ -40,12 +45,27 @@ export function ticketNeedsInput(ticket: Pick<ProjectTicket, "waiting_on" | "lab
   return ticket.labels.some((label) => label.key === "needs-human");
 }
 
+/**
+ * Whether the card's open ask waits on *viewer*: asked by name, or through a group they're
+ * in, such as the product approvers on a product-ok or risk-ok ask. The card's "Needs you"
+ * tag uses the same rule, and so does the Inbox.
+ */
+export function ticketNeedsViewer(
+  ticket: Pick<ProjectTicket, "waiting_on">,
+  viewer: string | null,
+): boolean {
+  return needsWhom(ticket.waiting_on, viewer)?.kind === "you";
+}
+
 export function matchesCardFilter(
   ticket: ProjectTicket,
   filter: BoardCardFilter,
   nowMs: number,
+  viewer: string | null,
 ): boolean {
-  return filter === "stalled" ? ticketStalled(ticket, nowMs) : ticketNeedsInput(ticket);
+  if (filter === "stalled") return ticketStalled(ticket, nowMs);
+  if (filter === "needs-you") return ticketNeedsViewer(ticket, viewer);
+  return ticketNeedsInput(ticket);
 }
 
 const NO_IDS: string[] = [];
@@ -59,6 +79,7 @@ export function useBoardCardIds(
   mine: boolean,
   filter: BoardCardFilter,
   nowMs: number,
+  viewer: string | null,
 ): string[] {
   const client = useQueryClient();
   const cache = client.getQueryCache();
@@ -72,7 +93,7 @@ export function useBoardCardIds(
         const data = query.state.data as InfiniteData<{ data: ProjectTicket[] }> | undefined;
         for (const page of data?.pages ?? [])
           for (const ticket of page.data)
-            if (matchesCardFilter(ticket, filter, nowMs)) ids.add(ticket.id);
+            if (matchesCardFilter(ticket, filter, nowMs, viewer)) ids.add(ticket.id);
       }
       return [...ids].sort().join(",");
     },
