@@ -184,6 +184,42 @@ def test_space_frame_navigation_is_blocked(
     assert landing_server.requested_paths() == []
 
 
+# Drops the frame's early leave notice, so only the frame policy can stop a navigation.
+_SUPPRESS_LEAVE_NOTICE = """
+(() => {
+  if (window.top === window) return;
+  const addEventListener = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function (type, listener, options) {
+    if (this === window && type === 'beforeunload') return;
+    return addEventListener.call(this, type, listener, options);
+  };
+  window.__leaveNoticeSuppressed = true;
+})();
+"""
+# Later than the default, so the frame can report the suppression before it navigates.
+_SUPPRESSED_NAVIGATION_DELAY_MS = 3000
+
+
+@pytest.mark.parametrize("case", list(NAVIGATION_CASES))
+@pytest.mark.timeout(180)
+def test_space_frame_navigation_is_blocked_by_frame_policy_alone(
+    case: str, page: Page, spaces_server: str, landing_server: LandingServer
+) -> None:
+    """Without the early leave notice, the frame policy alone keeps the navigation from leaving."""
+    page.add_init_script(_SUPPRESS_LEAVE_NOTICE)
+    script = (
+        f"const LANDING = {_js_string(landing_server.page_url)}; "
+        "log('leave notice suppressed: ' + Boolean(window.__leaveNoticeSuppressed));"
+        + NAVIGATION_CASES[case].replace("300)", f"{_SUPPRESSED_NAVIGATION_DELAY_MS})")
+    )
+    space_id = _make_space(spaces_server, f"policy alone {case}", _space_page(script))
+    _open(page, spaces_server, space_id)
+    poll_until(lambda: "leave notice suppressed: true" in _frame_text(page), timeout_s=30.0)
+    time.sleep(_SETTLE_S)
+
+    assert landing_server.requested_paths() == []
+
+
 @pytest.mark.timeout(180)
 def test_space_frame_reload_stops_the_frame(page: Page, spaces_server: str) -> None:
     """A space whose document reloads is stopped by the host, with or without a leave notice."""

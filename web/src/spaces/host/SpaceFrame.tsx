@@ -173,13 +173,14 @@ function escapeAttribute(value: string): string {
 export function buildSpaceHostDocument(
   spaceDocument: string,
   mount: { frameId: string; nonce: string },
+  title: string,
 ): string {
   return (
     `<!DOCTYPE html><html><head><meta charset="utf-8">` +
     `<meta http-equiv="Content-Security-Policy" content="frame-src 'none'">` +
     `<style>${SPACE_HOST_DOCUMENT_STYLE}</style></head>` +
     `<body data-frame-id="${escapeAttribute(mount.frameId)}" data-nonce="${escapeAttribute(mount.nonce)}">` +
-    `<iframe id="space" sandbox="${SPACE_FRAME_SANDBOX}" allow="" referrerpolicy="no-referrer" ` +
+    `<iframe id="space" title="${escapeAttribute(title)}" sandbox="${SPACE_FRAME_SANDBOX}" allow="" referrerpolicy="no-referrer" ` +
     `srcdoc="${escapeAttribute(spaceDocument)}"></iframe>` +
     `<script>${SPACE_RELAY_SCRIPT}</script></body></html>`
   );
@@ -399,9 +400,10 @@ export function SpaceFrame({
     () => buildSpaceFrameDocument(content.html, buildOmnigentSdkBootstrapScript(mount)),
     [content.html, mount],
   );
+  const title = `Space: ${app.name}`;
   const hostDocument = useMemo(
-    () => buildSpaceHostDocument(htmlContent, mount),
-    [htmlContent, mount],
+    () => buildSpaceHostDocument(htmlContent, mount, title),
+    [htmlContent, mount, title],
   );
 
   // Actions and navigation need a gesture inside the space (see `spaceGestureGate`).
@@ -958,7 +960,6 @@ export function SpaceFrame({
     [],
   );
 
-  const title = `Space: ${app.name}`;
   return (
     <div className="relative flex min-h-[480px] flex-1 flex-col">
       {sessionId !== undefined && !preview && (

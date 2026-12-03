@@ -134,17 +134,27 @@ afterEach(() => {
 
 describe("buildSpaceHostDocument", () => {
   it("embeds the space document in a sandboxed frame under a frame-src policy", () => {
-    const hostDocument = buildSpaceHostDocument("<p>Hi</p>", { frameId: "frame-1", nonce: "n-1" });
+    const hostDocument = buildSpaceHostDocument(
+      "<p>Hi</p>",
+      { frameId: "frame-1", nonce: "n-1" },
+      "Space: Team board",
+    );
 
     expect(hostDocument).toContain(`content="frame-src 'none'"`);
     expect(hostDocument).toContain('data-frame-id="frame-1"');
     expect(hostDocument).toContain('data-nonce="n-1"');
     expect(hostDocument).toContain('sandbox="allow-scripts"');
+    expect(hostDocument).toContain('title="Space: Team board"');
     expect(hostDocument).toContain('srcdoc="&lt;p&gt;Hi&lt;/p&gt;"');
   });
 
-  it("reports a second load of the space frame as leaving, and nothing on the first", () => {
-    const hostDocument = buildSpaceHostDocument("<p>Hi</p>", { frameId: "frame-1", nonce: "n-1" });
+  /** Runs the host document's relay with stub windows and returns the handles the tests drive. */
+  function runRelay() {
+    const hostDocument = buildSpaceHostDocument(
+      "<p>Hi</p>",
+      { frameId: "frame-1", nonce: "n-1" },
+      "Space: Team board",
+    );
     const relayScript = /<script>([\s\S]*?)<\/script>/.exec(hostDocument)?.[1] ?? "";
     const spaceLoadListeners: (() => void)[] = [];
     const spaceWindow = { postMessage: vi.fn() };
@@ -154,27 +164,64 @@ describe("buildSpaceHostDocument", () => {
         if (type === "load") spaceLoadListeners.push(listener);
       },
     };
-    const sentToHost: unknown[] = [];
-    const parentWindow = { postMessage: (data: unknown) => sentToHost.push(data) };
+    const parentWindow = { postMessage: vi.fn() };
     const attributes: Record<string, string> = { "data-frame-id": "frame-1", "data-nonce": "n-1" };
     const fakeDocument = {
       getElementById: (id: string) => (id === "space" ? space : null),
       body: { getAttribute: (name: string) => attributes[name] ?? null },
     };
-    const fakeWindow = { parent: parentWindow, addEventListener: vi.fn() };
-    const runRelay = new Function("window", "document", relayScript) as (
+    const messageListeners: ((event: unknown) => void)[] = [];
+    const fakeWindow = {
+      parent: parentWindow,
+      addEventListener: (type: string, listener: (event: unknown) => void) => {
+        if (type === "message") messageListeners.push(listener);
+      },
+    };
+    const run = new Function("window", "document", relayScript) as (
       window: unknown,
       document: unknown,
     ) => void;
+    run(fakeWindow, fakeDocument);
+    const deliver = (event: unknown) => messageListeners.forEach((listener) => listener(event));
+    return { spaceLoadListeners, spaceWindow, parentWindow, deliver };
+  }
 
-    runRelay(fakeWindow, fakeDocument);
-    spaceLoadListeners.forEach((listener) => listener());
-    expect(sentToHost).toEqual([]);
+  it("reports a second load of the space frame as leaving, and nothing on the first", () => {
+    const { spaceLoadListeners, parentWindow } = runRelay();
 
     spaceLoadListeners.forEach((listener) => listener());
-    expect(sentToHost).toEqual([
+    expect(parentWindow.postMessage).not.toHaveBeenCalled();
+
+    spaceLoadListeners.forEach((listener) => listener());
+    expect(parentWindow.postMessage).toHaveBeenCalledTimes(1);
+    expect(parentWindow.postMessage).toHaveBeenCalledWith(
       { type: SPACE_LEAVING_MESSAGE_TYPE, frameId: "frame-1", nonce: "n-1" },
-    ]);
+      "*",
+    );
+  });
+
+  it("forwards the app's messages and their ports to the space, and the space's to the app", () => {
+    const { spaceWindow, parentWindow, deliver } = runRelay();
+    const transferredPort = { name: "port2" };
+    const connectMessage = { type: SPACE_CONNECT_MESSAGE_TYPE, frameId: "frame-1", nonce: "n-1" };
+
+    deliver({ source: parentWindow, data: connectMessage, ports: [transferredPort] });
+    expect(spaceWindow.postMessage).toHaveBeenCalledWith(connectMessage, "*", [transferredPort]);
+
+    const helloMessage = { type: SPACE_HELLO_MESSAGE_TYPE, frameId: "frame-1", nonce: "n-1" };
+    deliver({ source: spaceWindow, data: helloMessage, ports: [] });
+    expect(parentWindow.postMessage).toHaveBeenCalledWith(helloMessage, "*");
+  });
+
+  it("ignores messages from any window other than the app and the space frame", () => {
+    const { spaceWindow, parentWindow, deliver } = runRelay();
+    const unrelated = { postMessage: vi.fn() };
+
+    deliver({ source: unrelated, data: { type: SPACE_CONNECT_MESSAGE_TYPE }, ports: [{}] });
+    deliver({ source: unrelated, data: { type: SPACE_HELLO_MESSAGE_TYPE }, ports: [] });
+
+    expect(spaceWindow.postMessage).not.toHaveBeenCalled();
+    expect(parentWindow.postMessage).not.toHaveBeenCalled();
   });
 });
 
