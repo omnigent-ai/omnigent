@@ -889,7 +889,7 @@ describe("Factory activity presentation", () => {
     expect(items[3]).toHaveTextContent("An agent commented Final update");
   });
 
-  it("folds each run of agent notes, and opens one that a link points into", async () => {
+  it("folds each run of agent notes behind one control", async () => {
     const notes = {
       data: [
         activity(0, "comment", { text: "Can you look?", audience: "human" }),
@@ -913,15 +913,6 @@ describe("Factory activity presentation", () => {
     fireEvent.click(fold);
     expect(screen.getByRole("button", { name: "Hide 2 agent notes" })).toBeInTheDocument();
     expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(4);
-    cleanup();
-
-    fetchEvents.mockResolvedValueOnce(notes);
-    open({ newest: false, search: "&event=2" });
-    const linked = await screen.findByText("Handoff notes");
-    expect(linked.closest("li")).toHaveAttribute("aria-current", "true");
-    // The reader can still fold it away again.
-    fireEvent.click(screen.getByRole("button", { name: "Hide 2 agent notes" }));
-    expect(screen.queryByText("Handoff notes")).toBeNull();
   });
 
   it("keeps an open fold open, in place, when an earlier page adds notes to it", async () => {
@@ -943,11 +934,23 @@ describe("Factory activity presentation", () => {
     open();
     fireEvent.click(await screen.findByRole("button", { name: "1 agent note" }));
     const fold = screen.getByRole("button", { name: "Hide 1 agent note" });
+    // Each entry is 50px tall, and the reader has scrolled 40px into the fold at the top.
+    const scroller = screen.getByTestId("activity-scroller");
+    Object.defineProperty(scroller, "clientHeight", { value: 500 });
+    scroller.scrollTop = 40;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const index = this.tagName === "LI" ? [...this.parentElement!.children].indexOf(this) : 0;
+      const top = this === scroller ? 0 : index * 50 - scroller.scrollTop;
+      return { top, bottom: top + 50, height: 50 } as DOMRect;
+    });
     fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
     await screen.findByText("Older note");
-    // The same control, now over both notes, so the reader's place and the open fold hold.
+    // The same control, now over both notes, stays open, and the page above it keeps the place.
     expect(fold.isConnected).toBe(true);
     expect(fold).toHaveTextContent("Hide 2 agent notes");
+    expect(scroller.scrollTop).toBe(90);
   });
 
   it("keeps an open fold open, in place, when a live update adds a note to it", async () => {
@@ -991,7 +994,11 @@ describe("Factory activity presentation", () => {
       next_cursor: null,
     });
     open({ newest: false, search: "&event=1" });
-    await screen.findByText("Plan for agents");
+    // A link into a fold opens it at the linked note, and the reader can fold it away again.
+    expect((await screen.findByText("Plan for agents")).closest("li")).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
     fireEvent.click(screen.getByRole("button", { name: "Hide 2 agent notes" }));
     expect(screen.queryByText("Handoff notes")).toBeNull();
     fireEvent.click(screen.getByRole("link", { name: "Jump to event 2" }));
@@ -1021,9 +1028,13 @@ describe("Factory activity presentation", () => {
     expect(screen.queryByText("Step 20.")).toBeNull();
     fireEvent.click(more);
     expect(screen.getByText("Step 20.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Show less" })).toHaveAttribute(
+    const less = screen.getByRole("button", { name: "Show less" });
+    expect(less).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(less);
+    expect(screen.queryByText("Step 20.")).toBeNull();
+    expect(screen.getByRole("button", { name: "Show more" })).toHaveAttribute(
       "aria-expanded",
-      "true",
+      "false",
     );
   });
 });

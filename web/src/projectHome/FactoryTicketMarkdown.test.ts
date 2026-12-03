@@ -34,10 +34,24 @@ describe("long ticket text excerpts", () => {
     expect(markdownExcerpt(`## Plan\n\n${"word ".repeat(200)}`)?.text).not.toBe("## Plan");
   });
 
-  it("clips one long paragraph at a word, with an ellipsis", () => {
-    const excerpt = markdownExcerpt("word ".repeat(200).trim());
-    expect(excerpt?.text.endsWith("word…")).toBe(true);
+  it("clips one long paragraph at a word as plain text, so a cut leaves no markup", () => {
+    const excerpt = markdownExcerpt(`${"**bold** word ".repeat(60)}[a link](https://example.com)`);
+    expect(excerpt?.markdown).toBe(false);
+    expect(excerpt?.text.endsWith("…")).toBe(true);
+    expect(excerpt?.text).not.toContain("**");
     expect(excerpt!.text.length).toBeLessThanOrEqual(601);
+  });
+
+  it.each([
+    ["a backtick fence", ["```ini", "[section]: value", "```"]],
+    ["a tilde line inside a backtick fence", ["```ini", "~~~", "[section]: value", "```"]],
+    ["a shorter fence inside a longer one", ["````md", "```", "[section]: value", "```", "````"]],
+  ])("reads a bracketed line in %s as code, not as a link definition", (_name, fence) => {
+    const code = fence.join("\n");
+    const body = `${code}\n\n${lines(12, (index) => `Note ${index}.\n`)}`;
+    const excerpt = markdownExcerpt(body);
+    expect(excerpt?.markdown).toBe(true);
+    expect(excerpt?.text.startsWith(code)).toBe(true);
   });
 
   it("previews text that defines links as plain text, without the definitions", () => {
