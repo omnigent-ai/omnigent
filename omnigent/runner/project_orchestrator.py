@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 
 import httpx
 
@@ -131,6 +133,15 @@ _logger = logging.getLogger(__name__)
 # too slow for the first read gets one longer try, so a busy server doesn't cost a turn.
 SNAPSHOT_TIMEOUT_S = 5.0
 SNAPSHOT_RETRY_TIMEOUT_S = 20.0
+# A session given no project text yet, such as one launching, must not start without
+# it, so its read keeps retrying a briefly unavailable server with these pauses, for up
+# to this long in all. Native launchers wait 60 s for the terminal, so this leaves time
+# to start it once the text arrives.
+LAUNCH_READ_BUDGET_S = 40.0
+_LAUNCH_READ_PAUSES_S = (1.0, 2.0, 4.0, 8.0)
+# Indirection so tests can run the retry schedule without waiting for it.
+_pause = asyncio.sleep
+_clock = time.monotonic
 
 
 def _server_briefly_unavailable(exc: httpx.HTTPError) -> bool:
@@ -290,31 +301,58 @@ async def _project_instructions_despite_slow_server(
     session_id: str,
     spec: AgentSpec | None,
 ) -> str | None:
-    """Project text for a turn, retrying a slow read and then reusing the last text given.
+    """Project text for a launch or turn, waiting out a briefly unavailable server.
 
-    A failed read used to fail the turn before its message reached the harness, so the
-    message was lost. A session this runner never gave project text still fails, since
-    it must not start without its mandate.
+    A slow or failed read gets one longer try. After that, a session this runner already
+    gave project text reuses it, since a failed read used to fail the turn and lose its
+    message. A session given none, such as one launching, keeps retrying with backoff for
+    up to :data:`LAUNCH_READ_BUDGET_S` and then fails closed: it must not start without
+    its mandate. A refusal, such as a 403, fails at once.
     """
+    started = _clock()
     try:
         return await project_instructions(server_client, session_id, spec)
     except httpx.HTTPError as exc:
         if not _server_briefly_unavailable(exc):
             raise
-        first_error = exc
-    try:
-        return await project_instructions(
-            server_client, session_id, spec, timeout=SNAPSHOT_RETRY_TIMEOUT_S
-        )
-    except httpx.HTTPError as exc:
+        last_error = exc
+    errors = [type(last_error).__name__]
+    retries = 0
+    while True:
+        remaining = LAUNCH_READ_BUDGET_S - (_clock() - started)
+        try:
+            return await project_instructions(
+                server_client,
+                session_id,
+                spec,
+                timeout=max(1.0, min(SNAPSHOT_RETRY_TIMEOUT_S, remaining)),
+            )
+        except httpx.HTTPError as exc:
+            if not _server_briefly_unavailable(exc):
+                raise
+            last_error = exc
+            errors.append(type(exc).__name__)
         known = _GIVEN_PROJECT_TEXT.get(session_id)
-        if not _server_briefly_unavailable(exc) or known is None:
-            raise
-        _logger.warning(
-            "Reusing session %s's last project text: the server did not answer (%s, then %s)",
-            session_id,
-            type(first_error).__name__,
-            type(exc).__name__,
-            extra={"session_id": session_id},
-        )
-        return known[1]
+        if known is not None:
+            _logger.warning(
+                "Reusing session %s's last project text: the server did not answer (%s)",
+                session_id,
+                ", then ".join(errors),
+                extra={"session_id": session_id},
+            )
+            return known[1]
+        pause = _LAUNCH_READ_PAUSES_S[min(retries, len(_LAUNCH_READ_PAUSES_S) - 1)]
+        retries += 1
+        if _clock() - started + pause >= LAUNCH_READ_BUDGET_S:
+            break
+        await _pause(pause)
+    _logger.warning(
+        "Session %s can't start without its project text: the server did not answer "
+        "%d reads over %.0f s (%s)",
+        session_id,
+        len(errors),
+        _clock() - started,
+        ", then ".join(errors),
+        extra={"session_id": session_id},
+    )
+    raise last_error

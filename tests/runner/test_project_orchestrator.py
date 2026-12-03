@@ -3,6 +3,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from omnigent.runner import project_orchestrator
 from omnigent.runner.native.orchestration import _native_startup_instructions
 from omnigent.runner.project_orchestrator import (
     PROJECT_ORCHESTRATOR_INSTRUCTION,
@@ -241,15 +242,65 @@ async def test_agent_without_project_tools_gets_no_ticket_guidance_or_role():
     assert await append_project_instructions("Author", None, "session", spec) == "Author"
 
 
-async def test_unavailable_role_lookup_does_not_silently_start_an_ordinary_worker():
+@pytest.fixture
+def _fake_retry_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Run the launch read's retry schedule on a fake clock; return the pauses it took."""
+    now = {"t": 0.0}
+    pauses: list[float] = []
+
+    async def pause(seconds: float) -> None:
+        pauses.append(seconds)
+        now["t"] += seconds
+
+    monkeypatch.setattr(project_orchestrator, "_clock", lambda: now["t"])
+    monkeypatch.setattr(project_orchestrator, "_pause", pause)
+    return pauses
+
+
+async def test_unavailable_role_lookup_does_not_silently_start_an_ordinary_worker(
+    _fake_retry_clock: list[float],
+):
     """A session this runner never gave its project text must not start without it."""
     spec = AgentSpec(spec_version=1)
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(503)
+
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: httpx.Response(503)),
-        base_url="http://server.test",
+        transport=httpx.MockTransport(respond), base_url="http://server.test"
     ) as client:
         with pytest.raises(httpx.HTTPStatusError):
             await append_project_instructions("Author", client, "never-given", spec)
+
+    # It waited out the server with backoff within the launch budget, then failed closed.
+    assert _fake_retry_clock == [1.0, 2.0, 4.0, 8.0, 8.0, 8.0, 8.0]
+    assert sum(_fake_retry_clock) < project_orchestrator.LAUNCH_READ_BUDGET_S
+    assert len(calls) == 2 + len(_fake_retry_clock)
+
+
+async def test_a_launch_outlasts_a_server_that_times_out_for_a_while(
+    _fake_retry_clock: list[float],
+):
+    """A scheduled launch failed on a busy server's read timeouts; it now waits them out."""
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(projects=True))
+    timeouts: list[float | None] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        timeouts.append(request.extensions["timeout"]["read"])
+        if len(timeouts) <= 3:
+            raise httpx.ReadTimeout("slow", request=request)
+        return httpx.Response(200, json={"project_id": "project", "project_mandate": "Rules."})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server.test"
+    ) as client:
+        prompt = await append_project_instructions("Author", client, "launching", spec)
+
+    assert prompt is not None and "Rules." in prompt
+    assert timeouts == [5.0, 20.0, 20.0, 20.0]
+    assert _fake_retry_clock == [1.0, 2.0]
 
 
 async def test_a_slow_project_read_gets_one_longer_try_before_the_turn_needs_it():
