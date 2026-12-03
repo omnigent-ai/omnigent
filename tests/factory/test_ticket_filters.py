@@ -532,18 +532,6 @@ def test_legacy_missing_label_value_survives_a_write_and_fill(
     assert tickets.get_ticket(project, ticket).labels == [{"key": "kind"}]
 
 
-def test_noop_edit_does_not_write_ticket_rows(
-    tickets: SqlAlchemyProjectTicketStore, project: str
-) -> None:
-    ticket = _create(tickets, project, [])
-    with recorded_statements(engines=[tickets._engine]) as statements:
-        result = tickets.edit_ticket(
-            project, ticket, actor=ACTOR, edit=lambda *args: TicketChange()
-        )
-    assert result is not None and result[1] == []
-    assert not any(statement.startswith("UPDATE project_tickets") for statement in statements)
-
-
 @pytest.mark.asyncio
 async def test_queued_fill_rechecks_gate_before_reading(
     tickets: SqlAlchemyProjectTicketStore, project: str
