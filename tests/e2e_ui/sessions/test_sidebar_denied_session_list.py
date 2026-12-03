@@ -68,7 +68,7 @@ def test_sidebar_lists_sessions_again_after_edge_denial_ends(
         page.reload(wait_until="domcontentloaded")
         denial = page.get_by_role("status").filter(has_text=f"Failed to load: {EDGE_MESSAGE}")
         expect(denial).to_be_visible(timeout=45_000)
-        expect(page.get_by_role("button", name="Retry")).to_be_visible()
+        expect(denial.get_by_role("button", name="Retry")).to_be_visible()
         expect(_session_row(page, session_id)).to_have_count(0)
 
         with page.expect_response(
