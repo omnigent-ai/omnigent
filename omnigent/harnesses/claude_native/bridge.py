@@ -1496,6 +1496,7 @@ class ClaudeNativeToolRelay:
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
         self._tool_executor = tool_executor
         self._closed = closed
+        self._tool_update_lock = asyncio.Lock()
 
     def update_tools(self, tools: list[_JsonObject], tool_executor: ToolExecutor) -> None:
         """Refresh tools on the owning event loop without changing cached relay credentials.
@@ -1503,15 +1504,70 @@ class ClaudeNativeToolRelay:
         :param tools: Replacement tool schemas.
         :param tool_executor: Callback dispatching against the updated spec.
         """
-        relay_info = {
+        if self._tool_update_lock.locked():
+            raise RuntimeError("An asynchronous relay tool update is in progress")
+        relay_info = self._updated_relay_info(tools)
+        staged = self._stage_tool_update(relay_info)
+        try:
+            self._publish_tool_update(staged, relay_info, tool_executor)
+        finally:
+            staged.unlink(missing_ok=True)
+
+    async def update_tools_async(
+        self, tools: list[_JsonObject], tool_executor: ToolExecutor
+    ) -> None:
+        """Publish tools off-loop, then replace dispatch state on the owning loop.
+
+        :param tools: Replacement tool schemas.
+        :param tool_executor: Callback dispatching against the updated spec.
+        """
+        from omnigent.runner.slow_io import run_slow_io
+
+        async with self._tool_update_lock:
+            relay_info = self._updated_relay_info(tools)
+            writer = asyncio.create_task(run_slow_io(self._stage_tool_update, relay_info))
+            cancelled: asyncio.CancelledError | None = None
+            while True:
+                try:
+                    staged = await asyncio.shield(writer)
+                    break
+                except asyncio.CancelledError as exc:
+                    if writer.cancelled():
+                        raise
+                    cancelled = exc
+            try:
+                self._publish_tool_update(staged, relay_info, tool_executor)
+            finally:
+                staged.unlink(missing_ok=True)
+            if cancelled is not None:
+                raise cancelled
+
+    def _updated_relay_info(self, tools: list[_JsonObject]) -> _JsonObject:
+        return {
             **self._relay_info,
             "tools": _normalize_relay_tool_specs(tools),
             "updated_at": time.time(),
         }
-        _write_json_file(self._bridge_dir / _TOOL_RELAY_FILE, relay_info)
-        self._relay_info = relay_info
-        self._advertised_tool_names = _relay_info_tool_names(relay_info)
-        self._tool_executor = tool_executor
+
+    def _stage_tool_update(self, relay_info: _JsonObject) -> Path:
+        return _stage_private_file(
+            self._bridge_dir / _TOOL_RELAY_FILE,
+            json.dumps(relay_info, separators=(",", ":")),
+        )
+
+    def _publish_tool_update(
+        self, staged: Path, relay_info: _JsonObject, tool_executor: ToolExecutor
+    ) -> None:
+        with native_bridge_common.bridge_dir_preparation_lock(self._bridge_dir):
+            relay_file = self._bridge_dir / _TOOL_RELAY_FILE
+            if self._closed.is_set():
+                raise RuntimeError("The tool relay has closed")
+            if _read_json_file(relay_file).get("url") not in (None, self._advertised_url):
+                raise RuntimeError("The tool relay advertisement has been replaced")
+            os.replace(staged, relay_file)
+            self._relay_info = relay_info
+            self._advertised_tool_names = _relay_info_tool_names(relay_info)
+            self._tool_executor = tool_executor
 
     def close(self) -> None:
         """
@@ -1528,14 +1584,15 @@ class ClaudeNativeToolRelay:
 
         :returns: None.
         """
+        self._closed.set()
         relay_file = self._bridge_dir / _TOOL_RELAY_FILE
         # A newer relay that overwrote the file advertises a different url
         # (this relay's socket is still bound, so its port is unique), so the
         # file is left for that relay to own.
-        if _read_json_file(relay_file).get("url") == self._advertised_url:
-            with contextlib.suppress(FileNotFoundError):
-                relay_file.unlink()
-        self._closed.set()
+        with native_bridge_common.bridge_dir_preparation_lock(self._bridge_dir):
+            if _read_json_file(relay_file).get("url") == self._advertised_url:
+                with contextlib.suppress(FileNotFoundError):
+                    relay_file.unlink()
         self._httpd.shutdown()
         self._httpd.server_close()
 
@@ -8706,13 +8763,32 @@ def start_tool_relay(
     }
     if session_id is not None:
         relay_info["session_id"] = session_id
-    _write_json_file(bridge_dir / _TOOL_RELAY_FILE, relay_info)
-    # token_urlsafe's alphabet is [A-Za-z0-9_-], safe inside single quotes.
-    # Hooks source this file whenever they run, so it is replaced whole.
-    _write_private_file(
-        bridge_dir / _TOOL_RELAY_ENV_FILE,
-        f"OMNIGENT_RELAY_URL='{advertised_url}'\nOMNIGENT_RELAY_TOKEN='{token}'\n",
-    )
+    staged_files: list[tuple[Path, Path]] = []
+    try:
+        relay_file = bridge_dir / _TOOL_RELAY_FILE
+        staged_files.append(
+            (
+                relay_file,
+                _stage_private_file(relay_file, json.dumps(relay_info, separators=(",", ":"))),
+            )
+        )
+        # token_urlsafe's alphabet is safe inside shell single quotes.
+        relay_env = bridge_dir / _TOOL_RELAY_ENV_FILE
+        staged_files.append(
+            (
+                relay_env,
+                _stage_private_file(
+                    relay_env,
+                    f"OMNIGENT_RELAY_URL='{advertised_url}'\nOMNIGENT_RELAY_TOKEN='{token}'\n",
+                ),
+            )
+        )
+        with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+            for target, staged in staged_files:
+                os.replace(staged, target)
+    finally:
+        for _, staged in staged_files:
+            staged.unlink(missing_ok=True)
     relay = ClaudeNativeToolRelay(
         bridge_dir=bridge_dir,
         httpd=httpd,
@@ -12401,6 +12477,15 @@ def _write_json_file(path: Path, payload: _JsonObject) -> None:
 
 def _write_private_file(path: Path, text: str) -> None:
     """Atomically write *text* to *path* with owner-only permissions."""
+    staged = _stage_private_file(path, text)
+    try:
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _stage_private_file(path: Path, text: str) -> Path:
+    """Write an owner-only temporary file, leaving atomic publication to the caller."""
     _ensure_secure_dir(path.parent)
     tmp_path: Path | None = None
     try:
@@ -12417,11 +12502,12 @@ def _write_private_file(path: Path, text: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
-    finally:
+        return tmp_path
+    except BaseException:
         if tmp_path is not None:
             with contextlib.suppress(FileNotFoundError):
                 tmp_path.unlink()
+        raise
 
 
 if __name__ == "__main__":

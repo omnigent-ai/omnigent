@@ -6199,7 +6199,7 @@ def create_runner_app(
             if current is not None and current.bridge_dir == bridge_dir:
                 # Native policy hooks can cache the relay URL/token at startup.
                 relay = current.relay
-                relay.update_tools(relay_schemas, _relay_tool_executor)
+                await relay.update_tools_async(relay_schemas, _relay_tool_executor)
             else:
                 with scheduled_run_scope(None, session_id=session_id):
                     relay = start_tool_relay(

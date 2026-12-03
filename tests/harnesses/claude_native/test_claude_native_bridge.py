@@ -16299,8 +16299,9 @@ def _relay_request_raw(bridge_dir: Path, path: str, payload: dict[str, object]) 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_update", [False, True])
 async def test_relay_tool_update_preserves_cached_policy_endpoint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, async_update: bool
 ) -> None:
     """Cached native credentials keep enforcing policy as tools and callbacks change."""
     verdict = {"result": "POLICY_ACTION_DENY", "reason": "blocked by test"}
@@ -16325,7 +16326,11 @@ async def test_relay_tool_update_preserves_cached_policy_endpoint(
             trust_env=False,
         ) as client:
             for name, executor in (("first", first_executor), ("second", second_executor)):
-                relay.update_tools([{"name": name, "parameters": {"type": "object"}}], executor)
+                tools = [{"name": name, "parameters": {"type": "object"}}]
+                if async_update:
+                    await relay.update_tools_async(tools, executor)
+                else:
+                    relay.update_tools(tools, executor)
                 updated = json.loads(relay_file.read_text())
                 assert updated["url"] == initial["url"]
                 assert updated["token"] == initial["token"]
@@ -16342,6 +16347,146 @@ async def test_relay_tool_update_preserves_cached_policy_endpoint(
             assert policy_client.bodies == [_PRE_TOOL_USE_PAYLOAD, _PRE_TOOL_USE_PAYLOAD]
     finally:
         relay.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["complete", "cancel", "close", "replace", "write_error"])
+async def test_relay_async_update_settles_before_cancellation_or_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """A queued publication cannot outlive cancellation or resurrect a retired relay."""
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, _ScriptedPolicyClient({}))
+    relay_file = bridge_dir / claude_native_bridge._TOOL_RELAY_FILE
+    initial = json.loads(relay_file.read_text())
+    entered = threading.Event()
+    release = threading.Event()
+    stage_update = relay._stage_tool_update
+    calls: list[str] = []
+
+    async def execute(name: str, arguments: dict[str, object]) -> str:
+        calls.append(name)
+        return "new result"
+
+    def queued_write(info: dict[str, object]) -> Path:
+        entered.set()
+        assert release.wait(5), "test did not release the relay publication"
+        if outcome == "write_error":
+            raise OSError("advertisement disk refused")
+        return stage_update(info)
+
+    monkeypatch.setattr(relay, "_stage_tool_update", queued_write)
+    update = asyncio.create_task(
+        relay.update_tools_async([{"name": "new", "parameters": {"type": "object"}}], execute)
+    )
+    replacement = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        assert json.loads(relay_file.read_text()) == initial
+        async with httpx.AsyncClient(
+            base_url=initial["url"],
+            headers={"Authorization": f"Bearer {initial['token']}"},
+            trust_env=False,
+        ) as client:
+            refused = await client.post("/tool", json={"name": "new", "arguments": {}})
+            assert refused.json()["isError"] is True
+            if outcome == "cancel":
+                update.cancel()
+                await asyncio.sleep(0)
+                assert not update.done()
+                with pytest.raises(RuntimeError, match="asynchronous relay tool update"):
+                    relay.update_tools([], execute)
+            elif outcome == "close":
+                relay.close()
+            elif outcome == "replace":
+                replacement = start_tool_relay(
+                    bridge_dir=bridge_dir,
+                    tools=[],
+                    tool_executor=execute,
+                    loop=asyncio.get_running_loop(),
+                )
+            release.set()
+            if outcome == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await update
+            elif outcome in ("close", "replace"):
+                with pytest.raises(RuntimeError, match=r"closed|replaced"):
+                    await update
+            elif outcome == "write_error":
+                with pytest.raises(OSError, match="disk refused"):
+                    await update
+            else:
+                await update
+            if outcome in ("complete", "cancel"):
+                accepted = await client.post("/tool", json={"name": "new", "arguments": {}})
+                assert "isError" not in accepted.json()
+                assert calls == ["new"]
+                assert [tool["name"] for tool in json.loads(relay_file.read_text())["tools"]] == [
+                    "new"
+                ]
+            elif outcome == "close":
+                assert not relay_file.exists()
+            elif outcome == "replace":
+                assert json.loads(relay_file.read_text())["url"] != initial["url"]
+            else:
+                assert json.loads(relay_file.read_text()) == initial
+                refused = await client.post("/tool", json={"name": "new", "arguments": {}})
+                assert refused.json()["isError"] is True
+    finally:
+        release.set()
+        await asyncio.gather(update, return_exceptions=True)
+        relay.close()
+        if replacement is not None:
+            replacement.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retire", ["close", "replace"])
+async def test_relay_retirement_keeps_loop_live_while_secure_write_is_stalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retire: str
+) -> None:
+    """A slow staging worker never holds the relay's publication/lifetime lock."""
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, _ScriptedPolicyClient({}))
+    relay_file = bridge_dir / claude_native_bridge._TOOL_RELAY_FILE
+    initial_url = json.loads(relay_file.read_text())["url"]
+    entered = threading.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    ensure_secure_dir = claude_native_bridge._ensure_secure_dir
+
+    def stalled_secure_write(path: Path) -> None:
+        if path == bridge_dir and threading.get_ident() != loop_thread:
+            entered.set()
+            assert release.wait(5), "relay retirement blocked the loop on the disk worker"
+        ensure_secure_dir(path)
+
+    async def execute(name: str, arguments: dict[str, object]) -> str:
+        return "new result"
+
+    monkeypatch.setattr(claude_native_bridge, "_ensure_secure_dir", stalled_secure_write)
+    update = asyncio.create_task(relay.update_tools_async([], execute))
+    replacement = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        loop.call_soon(release.set)
+        if retire == "close":
+            relay.close()
+        else:
+            replacement = start_tool_relay(
+                bridge_dir=bridge_dir, tools=[], tool_executor=execute, loop=loop
+            )
+        with pytest.raises(RuntimeError, match=r"closed|replaced"):
+            await update
+        if retire == "close":
+            assert not relay_file.exists()
+        else:
+            assert json.loads(relay_file.read_text())["url"] != initial_url
+    finally:
+        release.set()
+        await asyncio.gather(update, return_exceptions=True)
+        relay.close()
+        if replacement is not None:
+            replacement.close()
 
 
 @pytest.mark.asyncio
