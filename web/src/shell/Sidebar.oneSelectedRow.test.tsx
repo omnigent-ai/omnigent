@@ -11,9 +11,9 @@ vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { forwardRef } from "react";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import type { Conversation } from "@/hooks/useConversations";
@@ -94,8 +94,10 @@ const HeldLink = forwardRef<HTMLAnchorElement, OmnigentLinkProps>(
 );
 
 let currentPath = "";
+let navigateTo: ReturnType<typeof useNavigate> = () => {};
 function PathProbe() {
   currentPath = useLocation().pathname;
+  navigateTo = useNavigate();
   return null;
 }
 
@@ -205,5 +207,10 @@ describe("only one sidebar row is selected", () => {
     await waitFor(() => expect(currentPath).toBe("/projects/p_auto"));
     expect(forkRow()).not.toHaveClass(SELECTED);
     expect(selectedElements()).toEqual([projectRow("Automation")]);
+
+    act(() => void navigateTo(-1));
+    await waitFor(() => expect(currentPath).toBe("/c/conv_fork"));
+    expect(projectRow("Automation")).not.toHaveAttribute("aria-current");
+    expect(selectedElements()).toEqual([forkRow()]);
   });
 });

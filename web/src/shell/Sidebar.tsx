@@ -598,6 +598,19 @@ interface SidebarProps {
   peek?: boolean;
 }
 
+/** No nav button or project row selected: a clicked session row's page is opening. */
+const NO_ROUTE_HIGHLIGHT: ReturnType<typeof useActiveNavItem> = {
+  isNewChatPage: false,
+  isInboxPage: false,
+  isCanvasPage: false,
+  isTasksPage: false,
+  isWorkflowsPage: false,
+  isUsagePage: false,
+  activeExtensionPageId: null,
+  newSessionProjectName: null,
+  projectHomeRef: null,
+};
+
 /**
  * Which top-level nav button (New session / Inbox / Automations) is active for
  * the current route.
@@ -612,19 +625,6 @@ interface SidebarProps {
  * Conversation ids are `conv_…`-prefixed, so a chat route's leaf can never
  * collide with "inbox" or "tasks".
  */
-/** No nav button or project row selected: a clicked session row's page is opening. */
-const NO_ROUTE_HIGHLIGHT: ReturnType<typeof useActiveNavItem> = {
-  isNewChatPage: false,
-  isInboxPage: false,
-  isCanvasPage: false,
-  isTasksPage: false,
-  isWorkflowsPage: false,
-  isUsagePage: false,
-  activeExtensionPageId: null,
-  newSessionProjectName: null,
-  projectHomeRef: null,
-};
-
 function useActiveNavItem(): {
   isNewChatPage: boolean;
   isInboxPage: boolean;
