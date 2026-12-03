@@ -9,10 +9,24 @@ const ITEM_HEIGHT = 50;
 let listTop = 200;
 let keepPlace: () => void = () => {};
 
-function List({ items, heading = false }: { items: string[]; heading?: boolean }) {
+function List({
+  items,
+  heading = false,
+  pending,
+}: {
+  items: string[];
+  heading?: boolean;
+  pending?: boolean;
+}) {
   const listRef = useRef<HTMLOListElement>(null);
   const regionRef = useRef<HTMLElement>(null);
-  keepPlace = useKeepPlaceWhenEarlierLoads(listRef, items[0], heading ? regionRef : listRef);
+  keepPlace = useKeepPlaceWhenEarlierLoads(
+    listRef,
+    items[0],
+    heading ? regionRef : listRef,
+    undefined,
+    pending,
+  );
   return (
     <div data-testid="scroller" style={{ overflowY: "auto" }}>
       <section ref={regionRef}>
@@ -82,6 +96,17 @@ describe("useKeepPlaceWhenEarlierLoads", () => {
       expect(scroller().scrollTop).toBe(top);
     },
   );
+
+  it("discards a settled request's unused anchor before an unrelated prepend", () => {
+    const items = ["d", "e", "f", "g", "h", "i", "j"];
+    const view = render(<List items={items} pending={false} />);
+    readerScrollsTo(400);
+    keepPlace();
+    view.rerender(<List items={items} pending />);
+    view.rerender(<List items={items} pending={false} />);
+    view.rerender(<List items={["a", "b", "c", ...items]} pending={false} />);
+    expect(scroller().scrollTop).toBe(400);
+  });
 
   it("keeps the first visible item in place when earlier items are added above it", () => {
     const view = render(<List items={["d", "e", "f", "g", "h", "i", "j"]} />);

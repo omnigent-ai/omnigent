@@ -135,6 +135,19 @@ describe("Factory activity paging", () => {
     ).toEqual(["ticket"]);
   });
 
+  it("retries an initial failure without marking unread activity before it renders", async () => {
+    fetchEvents
+      .mockRejectedValueOnce(new Error("activity unavailable"))
+      .mockResolvedValueOnce({ data: [entry(5)], next_cursor: null });
+    open();
+    await screen.findByRole("alert");
+    expect(markTicketSeen).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText("Comment 5");
+    await waitFor(() => expect(markTicketSeen).toHaveBeenCalledWith("project", "ticket", 5));
+    expect(fetchEvents).toHaveBeenCalledTimes(2);
+  });
+
   it("starts on the newest page and prepends an earlier page in time order", async () => {
     fetchEvents
       .mockResolvedValueOnce({ data: [entry(5), entry(4)], next_cursor: "4:cursor" })
@@ -145,6 +158,7 @@ describe("Factory activity paging", () => {
       screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
     ).toEqual(["4", "5"]);
     expect(fetchEvents).toHaveBeenNthCalledWith(1, "project", "ticket", null, true);
+    await waitFor(() => expect(markTicketSeen).toHaveBeenLastCalledWith("project", "ticket", 5));
     expect(observers.at(-1)?.root).toBe(screen.getByTestId("activity-scroller"));
     expect(observers.at(-1)?.margin).toBe("200px");
     intersect();

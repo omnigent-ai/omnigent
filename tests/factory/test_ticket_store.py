@@ -733,8 +733,9 @@ def test_the_delivery_outbox_reads_states_across_workspaces_in_key_order(
     assert len(_selects(statements)) == len(NOTIFICATION_STATES)
 
 
-def test_mysql_outbox_uses_notification_index_with_sparse_states(
-    store: SqlAlchemyProjectTicketStore, project: str
+@pytest.mark.parametrize("query_kind", ["outbox", "reverse_activity"])
+def test_mysql_event_queries_use_indexes(
+    store: SqlAlchemyProjectTicketStore, project: str, query_kind: str
 ) -> None:
     if store._dialect != "mysql":
         pytest.skip("This plan regression requires MySQL 8.")
@@ -775,21 +776,32 @@ def test_mysql_outbox_uses_notification_index_with_sparse_states(
 
     sa.event.listen(store._engine, "before_cursor_execute", explain)
     try:
-        first = store.pending_notifications((NOTIFICATION_PENDING,), limit=1)
-        assert first.items[0].ticket_id == ticket.id and first.items[0].position == 0
-        assert first.next_cursor is not None
-        continued = store.pending_notifications(
-            (NOTIFICATION_PENDING,), after=first.next_cursor, limit=1
-        )
+        if query_kind == "outbox":
+            first = store.pending_notifications((NOTIFICATION_PENDING,), limit=1)
+            assert first.items[0].ticket_id == ticket.id and first.items[0].position == 0
+            assert first.next_cursor is not None
+            continued = store.pending_notifications(
+                (NOTIFICATION_PENDING,), after=first.next_cursor, limit=1
+            )
+        else:
+            first = store.list_events(project, ticket.id, newest_first=True, limit=1)
+            assert first.items[0].position == 1000
+            assert first.next_cursor is not None
+            continued = store.list_events(
+                project, ticket.id, newest_first=True, after=first.next_cursor, limit=1
+            )
         assert [event.position for event in continued.items] == [999]
     finally:
         sa.event.remove(store._engine, "before_cursor_execute", explain)
     assert len(plans) == 2
-    print(f"MySQL sparse outbox EXPLAIN: {plans!r}")
+    print(f"MySQL {query_kind} EXPLAIN: {plans!r}")
     for plan in plans:
-        # Only this index may be considered, even when another plan looks cheaper.
-        assert plan["possible_keys"] == "ix_project_ticket_events_notification", plan
-        assert plan["key"] == "ix_project_ticket_events_notification", plan
+        expected_index = "ix_project_ticket_events_position"
+        if query_kind == "outbox":
+            expected_index = "ix_project_ticket_events_notification"
+            # The outbox hint must hold even when another plan looks cheaper.
+            assert plan["possible_keys"] == expected_index, plan
+        assert plan["key"] == expected_index, plan
         assert plan["type"] in ("ref", "range"), plan
         assert "filesort" not in (plan["Extra"] or "").lower(), plan
 

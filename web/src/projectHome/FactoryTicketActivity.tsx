@@ -91,6 +91,7 @@ export function FactoryTicketActivity({
     entries[0]?.position,
     regionRef,
     recordAdjustment,
+    query.isFetchingNextPage,
   );
   const { fetchNextPage } = query;
   const loadEarlier = useCallback(() => {

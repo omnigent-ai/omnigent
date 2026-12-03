@@ -28,7 +28,7 @@ export function useLoadMoreWhenVisible<Element extends HTMLElement>({
   limit = Number.POSITIVE_INFINITY,
   scopeKey,
   paused = false,
-  pauseAfterError = false,
+  pauseAfterError = true,
 }: {
   hasMore: boolean;
   isFetching: boolean;
@@ -68,6 +68,7 @@ export function useLoadMoreWhenVisible<Element extends HTMLElement>({
       try {
         pending = fetchMore();
       } catch {
+        if (pauseAfterError) lastLoadFailed.current = true;
         pending = undefined;
       }
       // Look again after each page, unless it was the last; the render that drops `hasMore`
@@ -139,6 +140,7 @@ export function InfiniteScrollSentinel({
     budget,
     limit,
     scopeKey,
+    pauseAfterError: false,
   });
   if (!hasMore) return null;
   return (

@@ -24,7 +24,7 @@ it("limits automatic loads, allows manual loads, and resets on a scope change", 
       disconnect() {}
     },
   );
-  const fetchMore = vi.fn().mockResolvedValue(undefined);
+  const fetchMore = vi.fn().mockResolvedValueOnce({ isError: true }).mockResolvedValue(undefined);
   const root = createRef<HTMLElement>();
   const props = { hasMore: true, isFetching: false, fetchMore, scrollRoot: root };
   const view = render(<InfiniteScrollSentinel {...props} scopeKey="mine" />);
@@ -109,3 +109,53 @@ it("applies the hook limit without a supplied budget", async () => {
   await act(async () => intersect());
   expect(fetchMore).toHaveBeenCalledTimes(2);
 });
+
+it.each(["result", "rejection", "throw"])(
+  "pauses unlimited automatic loading after a %s failure by default",
+  async (failure) => {
+    let intersect: () => void = () => {};
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(callback: IntersectionObserverCallback) {
+          intersect = () =>
+            callback(
+              [{ isIntersecting: true } as IntersectionObserverEntry],
+              this as unknown as IntersectionObserver,
+            );
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const fetchMore = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        if (failure === "throw") throw new Error("page unavailable");
+        return failure === "rejection"
+          ? Promise.reject(new Error("page unavailable"))
+          : Promise.resolve({ isError: true });
+      })
+      .mockResolvedValue(undefined);
+    const root = createRef<HTMLElement>();
+    function Loader() {
+      const { sentinelRef, load } = useLoadMoreWhenVisible<HTMLButtonElement>({
+        hasMore: true,
+        isFetching: false,
+        fetchMore,
+        scrollRoot: root,
+      });
+      return (
+        <button type="button" ref={sentinelRef} onClick={() => load(false)}>
+          Retry
+        </button>
+      );
+    }
+    render(<Loader />);
+    await act(async () => intersect());
+    await act(async () => intersect());
+    expect(fetchMore).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(fetchMore).toHaveBeenCalledTimes(2));
+  },
+);
