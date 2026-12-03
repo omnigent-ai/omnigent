@@ -308,6 +308,13 @@ def test_nothing_is_decided_while_the_cipher_is_unavailable(
     _live(db_uri, holder, taker)
     binding = uuid.uuid4().hex
     _link(store, holder, binding, "C0HELD")
+    abandoned = uuid.uuid4().hex
+    _live(db_uri, abandoned)
+    for channel in ("C0ABANDONED1", "C0ABANDONED2"):
+        _link(store, abandoned, uuid.uuid4().hex, channel)
+    docs = SqlBetaFactoryDoc
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(sa.delete(docs).where(docs.project_id == abandoned))
     clock.now += 86_400
 
     def stored() -> list[Any]:
@@ -330,12 +337,29 @@ def test_nothing_is_decided_while_the_cipher_is_unavailable(
             with pytest.raises(Exception) as refused:
                 attempt()
             assert cipher_unavailable(refused.value), refused.value
+    assert stored() == before
+
+    with monkeypatch.context() as patch:
         if down == "decrypt":
-            assert _sweep(store) == 0
+            _cipher_down(patch, cipher, down)
+        else:
+            count = store._count
+            calls = 0
+
+            def fail_after_first_release(*args: Any, **kwargs: Any) -> Any:
+                nonlocal calls
+                result = count(*args, **kwargs)
+                calls += 1
+                if calls == 1:
+                    _cipher_down(patch, cipher, down)
+                return result
+
+            patch.setattr(store, "_count", fail_after_first_release)
+        assert _sweep(store) == 0
     assert stored() == before
 
     # Once the cipher is back, the sweep renews the claim and the unlink goes through.
-    assert _sweep(store) == 0
+    assert _sweep(store) == 2
     assert _expiry(db_uri, "C0HELD") == day_of(clock.now) + CLAIM_TTL_DAYS
     assert _unlink(store, holder, binding) == {"v": 1, "channel_id": "C0HELD"}
     assert _claims(store) == {}
@@ -358,8 +382,9 @@ def test_a_damaged_counter_is_not_mistaken_for_an_outage(
     assert list(_claims(store)) == ["C0FIRST"]
 
 
+@pytest.mark.parametrize("down", ["decrypt", "encrypt"])
 def test_a_workspace_that_can_t_be_opened_doesn_t_hold_up_the_others(
-    db_uri: str, store: SqlAlchemyBetaFactoryStore, monkeypatch: pytest.MonkeyPatch
+    db_uri: str, store: SqlAlchemyBetaFactoryStore, monkeypatch: pytest.MonkeyPatch, down: str
 ) -> None:
     """The walk moves past claims it can't open, so the next workspace's are still checked."""
     cipher = _encrypted(monkeypatch)
@@ -367,16 +392,26 @@ def test_a_workspace_that_can_t_be_opened_doesn_t_hold_up_the_others(
     for workspace in (4, 9):
         with workspace_scope(workspace):
             _link(store, gone, uuid.uuid4().hex, "C0GONE")
-    decrypt = cipher.decrypt
+    operation = getattr(cipher, down)
 
-    def closed_in_workspace_4(metadata: dict[str, str], ciphertext: bytes) -> bytes:
+    def closed_in_workspace_4(*args: Any) -> Any:
         if beta_store.current_workspace_id() == 4:
             raise RuntimeError("the key service is down")
-        return decrypt(metadata, ciphertext)
+        return operation(*args)
 
-    monkeypatch.setattr(cipher, "decrypt", closed_in_workspace_4)
+    monkeypatch.setattr(cipher, down, closed_in_workspace_4)
+    queue_states = []
+    sweep_queue = store.sweep_queue
+
+    def queue_swept(state: dict[str, Any]) -> Any:
+        result = sweep_queue(state)
+        queue_states.append(dict(state))
+        return result
+
+    monkeypatch.setattr(store, "sweep_queue", queue_swept)
     _sweep(store)
     assert _expiry(db_uri, "C0GONE", 4) is not None and _expiry(db_uri, "C0GONE", 9) is None
+    assert queue_states[-1]["queue_complete"] is True
 
 
 def test_the_sweep_opens_a_page_s_claims_and_their_holders_with_one_cipher_call_each(

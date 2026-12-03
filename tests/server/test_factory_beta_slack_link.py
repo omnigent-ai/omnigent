@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Any
 
@@ -207,6 +208,62 @@ async def test_links_change_nothing_and_answer_503_while_the_cipher_is_unavailab
     # The same unlink works once the cipher is back.
     assert (await client.delete(unlink)).is_success
     assert _claim(app) is None
+
+
+@pytest.mark.asyncio
+async def test_audit_cipher_outage_preserves_committed_success(
+    make: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    cipher = _XorCipher()
+    monkeypatch.setitem(envelope._ciphers, envelope.FACTORY_ENVELOPE_DOMAIN, cipher)
+    append = app.state.factory.beta.append_events
+
+    def unavailable_audit(*args: Any, **kwargs: Any) -> Any:
+        with monkeypatch.context() as patch:
+            _cipher_down(patch, cipher, "encrypt")
+            return append(*args, **kwargs)
+
+    monkeypatch.setattr(app.state.factory.beta, "append_events", unavailable_audit)
+    with caplog.at_level(logging.WARNING, logger=slack_link.__name__):
+        response = await _link(client, project)
+        assert response.status_code == 200, response.text
+        binding = response.json()["id"]
+        assert _claim(app) is not None
+        assert (await client.get(_links(project))).json()["data"] == [response.json()]
+        assert (await client.delete(f"{_links(project)}/{binding}")).status_code == 200
+    assert _claim(app) is None
+    assert (await client.get(_links(project))).json()["data"] == []
+    assert (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"] == []
+    assert sum("Couldn't record a Slack link change" in r.message for r in caplog.records) == 2
+
+
+@pytest.mark.asyncio
+async def test_link_and_audit_lists_skip_unsupported_payload_versions(make: Any) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    store = app.state.factory.beta
+    # Ordered ids put a future version on an empty first page with a valid cursor.
+    for number, version in enumerate((2, 1), start=1):
+        store.put_with_claim(
+            project,
+            slack_link.BINDING_KIND,
+            f"{number:032x}",
+            {"v": version, "channel_id": f"C0VERSION{number}"},
+            claim_kind=slack_link.CLAIM_KIND,
+        )
+    store.append_events(project, slack_link.AUDIT_STREAM, [{"v": 2, "action": "future"}])
+    clock = store._clock
+    store._clock = lambda: clock() + 1
+    store.append_events(project, slack_link.AUDIT_STREAM, [{"v": 1, "action": "linked"}])
+    for path, field, expected in (
+        (_links(project), "channel_id", "C0VERSION2"),
+        (f"/v1/projects/{project}/slack/audit", "action", "linked"),
+    ):
+        page = (await client.get(path, params={"limit": 1})).json()
+        assert page["data"] == [] and page["next_cursor"] is not None
+        rest = (await client.get(path, params={"after": page["next_cursor"]})).json()
+        assert [item[field] for item in rest["data"]] == [expected]
+        assert rest["next_cursor"] is None
 
 
 @pytest.mark.asyncio

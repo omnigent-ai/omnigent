@@ -1981,9 +1981,10 @@ class SqlAlchemyBetaFactoryStore:
         document is missing, damaged for good, or names another claim. A claim is left
         to expire when it doesn't say who holds it, or its holder's document doesn't say
         what it names. The page's claims are opened with one cipher call and their
-        holders with another; when either can't be opened now, the whole page is left
-        as it is. The page is read by primary key under row locks, skipping claims a
-        write holds, so each decision is about the claim as it is now. Not gated.
+        holders with another; when the cipher is unavailable during any read or write,
+        the whole page is left as it is. The page is read by primary key under row locks,
+        skipping claims a write holds, so each decision is about the claim as it is now.
+        Not gated.
         Callers hold the global sweep lease and run it in the claims' workspace.
 
         :param after: The hex key the previous page's cursor returned.
@@ -2013,30 +2014,21 @@ class SqlAlchemyBetaFactoryStore:
                 raise BetaStoreError("malformed cursor") from exc
         renewed = day_of(now) + (claim.ttl_days or 0)
 
+        skipped = PurgeBatch(0, 0, None)
+
         def write(session: Session) -> PurgeBatch:
+            nonlocal skipped
             rows = list(session.execute(page))
             more = len(rows) == DELETE_BATCH
             cursor = [rows[-1].doc_key.hex()] if more else None
-            try:
-                payloads = _open_page(workspace, [row[1] for row in rows])
-                named = {
-                    row.doc_key: holder
-                    for row, payload in zip(rows, payloads, strict=True)
-                    if (holder := _claim_holder(pair, payload or {})) is not None
-                }
-                held = self._held_targets(session, workspace, pair, set(named.values()))
-            except EnvelopeCipherUnavailableError as error:
-                # The walk still moves past a page it can't open: a workspace whose
-                # payloads stay closed must not hold up the others. The next walk
-                # checks these claims again, well inside their expiry.
-                _logger.warning(
-                    "Left a page of %s claims unchecked while the cipher is unavailable "
-                    "in workspace %d (%s)",
-                    claim_kind,
-                    workspace,
-                    type(error).__name__,
-                )
-                return PurgeBatch(0, len(rows), cursor)
+            skipped = PurgeBatch(0, len(rows), cursor)
+            payloads = _open_page(workspace, [row[1] for row in rows])
+            named = {
+                row.doc_key: holder
+                for row, payload in zip(rows, payloads, strict=True)
+                if (holder := _claim_holder(pair, payload or {})) is not None
+            }
+            held = self._held_targets(session, workspace, pair, set(named.values()))
             if len(named) < len(rows):
                 _logger.warning(
                     "Left %d %s claims that don't say who holds them to expire in workspace %d",
@@ -2060,7 +2052,9 @@ class SqlAlchemyBetaFactoryStore:
                     with session.begin_nested():
                         session.execute(delete(docs).where(*scope, docs.doc_key == row.doc_key))
                         self._count(session, workspace, WORKSPACE_SCOPE, claim, -1, now)
-                except BetaUnreadableCounterError:
+                except BetaUnreadableCounterError as error:
+                    if cipher_unavailable(error):
+                        raise
                     continue
                 released += 1
             if renew:
@@ -2069,7 +2063,25 @@ class SqlAlchemyBetaFactoryStore:
                 )
             return PurgeBatch(released, len(rows), cursor)
 
-        return self._write("sweep_claims", write)
+        try:
+            return self._write("sweep_claims", write)
+        except (
+            EnvelopeCipherUnavailableError,
+            BetaUnreadableCounterError,
+            StatementError,
+        ) as error:
+            if not cipher_unavailable(error):
+                raise
+            # The transaction has rolled back. Advance past the untouched page so an
+            # unavailable workspace does not hold up the rest of this walk.
+            _logger.warning(
+                "Left a page of %s claims unchanged while the cipher is unavailable "
+                "in workspace %d (%s)",
+                claim_kind,
+                workspace,
+                type(error).__name__,
+            )
+            return skipped
 
     # ── Internals ───────────────────────────────────────────────────────────
 

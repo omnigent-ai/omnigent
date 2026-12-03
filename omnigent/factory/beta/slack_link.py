@@ -26,6 +26,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import SQLAlchemyError
 
+from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import (
@@ -100,7 +101,10 @@ def list_links(
 ) -> Page[dict[str, Any]]:
     """One page of the project's links, in id order."""
     page = store.list_docs(project_id, BINDING_KIND, after=after, limit=limit)
-    return Page([_link_json(doc.key, doc.payload) for doc in page.items], page.next_cursor)
+    return Page(
+        [_link_json(doc.key, doc.payload) for doc in page.items if doc.payload["v"] == 1],
+        page.next_cursor,
+    )
 
 
 def _link_for(
@@ -127,7 +131,7 @@ def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **de
     """
     try:
         store.append_events(project_id, AUDIT_STREAM, [{"v": 1, "action": action, **detail}])
-    except (BetaStoreError, SQLAlchemyError):
+    except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError):
         _logger.warning("Couldn't record a Slack link change in the audit stream", exc_info=True)
 
 
@@ -282,5 +286,5 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             after=after,
             limit=limit,
         )
-        events = [_audit_json(event) for event in page.items]
+        events = [_audit_json(event) for event in page.items if event.payload["v"] == 1]
         return {"object": "list", "data": events, "next_cursor": page.next_cursor}
