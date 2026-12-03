@@ -11,12 +11,22 @@ import { useSessionPickerInputs } from "./sessionPickerInputs";
 const hostProbe = vi.hoisted(() => ({
   options: undefined as NativeModelOption[] | undefined,
   harness: "",
+  isFetching: false,
+  isError: false,
+  isFetched: false,
+  refetch: vi.fn(),
 }));
 vi.mock("@/hooks/useHosts", () => ({
   useHosts: () => ({ data: undefined }),
   useHostModelOptions: (_hostId: string | null, harness: string) => {
     hostProbe.harness = harness;
-    return { data: hostProbe.options };
+    return {
+      data: hostProbe.options,
+      isFetching: hostProbe.isFetching,
+      isError: hostProbe.isError,
+      isFetched: hostProbe.isFetched,
+      refetch: hostProbe.refetch,
+    };
   },
 }));
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
@@ -38,6 +48,10 @@ afterEach(() => {
   useChatStore.setState(initialState, true);
   hostProbe.options = undefined;
   hostProbe.harness = "";
+  hostProbe.isFetching = false;
+  hostProbe.isError = false;
+  hostProbe.isFetched = false;
+  hostProbe.refetch.mockClear();
 });
 
 it("reads a background session's options and model, not the active conversation's", () => {
@@ -113,4 +127,60 @@ it("prefers the host's probed catalog over the launch preview, unless the sessio
   expect(configured.result.current.codexModelOptions).toBe(
     useChatStore.getState().codexModelOptions,
   );
+});
+
+it("exposes the active host catalog's loading, failure, and retry", () => {
+  useChatStore.setState({ conversationId: "active", codexModelOptions: [] });
+  const session = {
+    id: "active",
+    hostId: "host-1",
+    harness: "codex-native",
+    labels: {},
+  } as Session;
+  hostProbe.isFetching = true;
+  const { result, rerender } = renderHook(() => useSessionPickerInputs(undefined, session));
+  expect(result.current.modelCatalogStatus).toBe("loading");
+  hostProbe.isFetching = false;
+  hostProbe.isError = true;
+  hostProbe.isFetched = true;
+  rerender();
+  expect(result.current.modelCatalogStatus).toBe("error");
+  act(() => result.current.onRetryModelCatalog?.());
+  expect(hostProbe.refetch).toHaveBeenCalledOnce();
+  hostProbe.isFetching = true;
+  rerender();
+  expect(result.current.modelCatalogStatus).toBe("error");
+  // A retry without cached data resets TanStack's error flag while fetching.
+  hostProbe.isError = false;
+  rerender();
+  expect(result.current.modelCatalogStatus).toBe("error");
+  hostProbe.isFetching = false;
+  hostProbe.options = [];
+  rerender();
+  expect(result.current.modelCatalogStatus).toBe("ready");
+  hostProbe.isFetching = true;
+  rerender();
+  expect(result.current.modelCatalogStatus).toBe("ready");
+  hostProbe.isError = true;
+  rerender();
+  expect(result.current.modelCatalogStatus).toBe("error");
+  hostProbe.isFetching = false;
+  hostProbe.isError = false;
+  hostProbe.options = ACTIVE_OPTIONS;
+  rerender();
+  expect(result.current.modelCatalogStatus).toBe("ready");
+});
+
+it("only exposes retry for an applicable host probe", () => {
+  useChatStore.setState({ conversationId: "active", codexModelOptions: [] });
+  const session = {
+    id: "active",
+    hostId: "host-1",
+    harness: "codex-native",
+    labels: {},
+    inferenceConfigured: true,
+  } as Session;
+  const { result } = renderHook(() => useSessionPickerInputs(undefined, session));
+  expect(result.current.modelCatalogStatus).toBe("ready");
+  expect(result.current.onRetryModelCatalog).toBeUndefined();
 });

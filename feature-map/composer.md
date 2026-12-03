@@ -185,6 +185,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   harness as text. A claude-sdk `/clear` continues in a new, empty session on
   the same machine and the view follows it. States: loading, error/retry,
   unavailable while disconnected, and an incomplete catalog.
+- `inline-model-menu`: in the main chat's CodeMirror editor, `/model ` filters
+  the same rows as the settings picker; submitting bare `/model` opens the list.
+  Enter applies a highlighted choice; Tab fills its catalog ID without applying.
+  Escape closes the list until the draft changes. A failed catalog load offers Retry.
+  The textarea keeps the existing bare `/model` settings modal.
 - `command-and-shell-tint`: in the main chat, side chats, Canvas grid cells
   and the new-session composer (textarea or CodeMirror), a leading known
   command or skill is tinted (the main chat's built-ins in any case, as they

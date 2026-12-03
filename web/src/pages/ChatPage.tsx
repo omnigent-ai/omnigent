@@ -20,6 +20,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useImperativeHandle,
   useLayoutEffect,
   useMemo,
@@ -256,6 +257,11 @@ import {
 import { useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { useComposerAttachments } from "@/hooks/useComposerAttachments";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
+import { useSlashArgumentStage } from "@/hooks/useSlashArgumentStage";
+import { SlashArgumentMenu, slashArgumentOptionId } from "@/components/SlashArgumentMenu";
+import { pickListInputProps } from "@/lib/listNavigationKeys";
+import { modelPickerRows } from "@/lib/modelPickerRows";
+import { changeSessionModel } from "@/components/composer/changeSessionModel";
 import {
   INVENTORY_HARNESS_IDS,
   isBrandHarness,
@@ -366,7 +372,10 @@ import {
 } from "@/lib/workflow";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { ConnectionIndicator } from "./ChatIndicators";
-import { SessionHarnessPicker } from "@/components/composer/SessionHarnessPicker";
+import {
+  SessionHarnessPicker,
+  useResolvedComposerModel,
+} from "@/components/composer/SessionHarnessPicker";
 import {
   capabilitySourceForSession,
   useSessionPickerInputs,
@@ -1174,6 +1183,8 @@ export function ChatPage() {
     effortLevels,
     showEffort,
     codexModelOptions,
+    modelCatalogStatus,
+    onRetryModelCatalog,
     modelLabelOptions,
     modelsFromLaunchPreview,
     inferenceConfigured,
@@ -1279,6 +1290,8 @@ export function ChatPage() {
       showModels={showModels}
       modelPickerKind={modelPickerKind}
       codexModelOptions={codexModelOptions}
+      modelCatalogStatus={modelCatalogStatus}
+      onRetryModelCatalog={onRetryModelCatalog}
       inferenceConfigured={inferenceConfigured}
       inferenceError={inferenceError}
       modelsFromLaunchPreview={modelsFromLaunchPreview}
@@ -1454,6 +1467,8 @@ interface MainAgentSurfaceProps {
   modelPickerKind: NativeModelPickerKind | null;
   /** Runner-owned model picker rows for native sessions. */
   codexModelOptions: readonly NativeModelOption[];
+  modelCatalogStatus?: "loading" | "error" | "ready";
+  onRetryModelCatalog?: () => void;
   inferenceConfigured?: boolean;
   inferenceError?: string | null;
   /** The rows are a launching sandbox's preview, so a pick has no runner to confirm it. */
@@ -1624,6 +1639,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   showModels,
   modelPickerKind,
   codexModelOptions,
+  modelCatalogStatus,
+  onRetryModelCatalog,
   inferenceConfigured,
   inferenceError,
   modelsFromLaunchPreview,
@@ -2001,6 +2018,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             showModels={showModels}
             modelPickerKind={modelPickerKind}
             codexModelOptions={codexModelOptions}
+            modelCatalogStatus={modelCatalogStatus}
+            onRetryModelCatalog={onRetryModelCatalog}
             inferenceConfigured={inferenceConfigured}
             inferenceError={inferenceError}
             modelsFromLaunchPreview={modelsFromLaunchPreview}
@@ -2202,6 +2221,8 @@ interface ComposerProps {
   modelPickerKind: NativeModelPickerKind | null;
   /** Runner-owned model picker rows for native sessions. */
   codexModelOptions: readonly NativeModelOption[];
+  modelCatalogStatus?: "loading" | "error" | "ready";
+  onRetryModelCatalog?: () => void;
   inferenceConfigured?: boolean;
   inferenceError?: string | null;
   /** The rows are a launching sandbox's preview, so a pick has no runner to confirm it. */
@@ -2566,6 +2587,8 @@ function ComposerImpl(
     showModels,
     modelPickerKind,
     codexModelOptions,
+    modelCatalogStatus = "ready",
+    onRetryModelCatalog,
     inferenceConfigured,
     inferenceError,
     modelsFromLaunchPreview,
@@ -4190,6 +4213,95 @@ function ComposerImpl(
     ? { "/mcp": BUILTIN_SLASH_COMMANDS["/mcp"]! }
     : slashCommands;
 
+  const {
+    modelOptions,
+    pickerSelectedModel,
+    modelLabel,
+    modelLabelLoading,
+    modelLabelUnavailable,
+  } = useResolvedComposerModel(
+    undefined,
+    modelPickerKind,
+    codexModelOptions,
+    modelLabelOptions,
+    composerSession?.hostId,
+  );
+  const selectedEffort = useChatStore((state) => state.sessionReasoningEffort);
+  const pendingModelChange = useChatStore((state) => state.pendingModelChange);
+  const costControlModeOverride = useChatStore((state) => state.costControlModeOverride);
+  const routingOn = costRoutingEligible && costControlModeOverride === "on";
+  const modelSummary = modelLabelLoading
+    ? "Loading model…"
+    : modelLabelUnavailable
+      ? "Model name unavailable"
+      : modelLabel;
+  const modelRows = modelPickerRows({
+    options: modelOptions,
+    selected: pickerSelectedModel,
+    summary: modelSummary,
+    supportsModelReset,
+    inferenceConfigured,
+    routingOn,
+    disabled: configBusy || pendingModelChange !== null || !!inferenceError,
+  });
+  const canOfferModelChoices =
+    showModel &&
+    tailTextareaNode !== null &&
+    !isComposerTextarea(tailTextareaNode) &&
+    !isReadOnly &&
+    !inputDisabled &&
+    !disabled &&
+    sendDisabledReason === null &&
+    !unreachable &&
+    !hasPendingElicitation &&
+    !mentionOpen &&
+    !mentionListingPending &&
+    !carriesMessageContext(draft, files, sendContext);
+  const argumentStage = useSlashArgumentStage({
+    text: value,
+    draftKey: conversationId,
+    rows: modelRows,
+    status: inferenceError ? "error" : modelCatalogStatus,
+    retry: onRetryModelCatalog,
+    allowOpen: canOfferModelChoices && inputFocused,
+    targetRef: textareaRef,
+    onChoose: (row) => {
+      if (
+        !canOfferModelChoices ||
+        row.disabled ||
+        configBusyRef.current ||
+        useChatStore.getState().pendingModelChange !== null
+      )
+        return;
+      configBusyRef.current = true;
+      setConfigBusy(true);
+      dirtyRef.current = true;
+      clearComposerAfterSend(false);
+      setCommandError(null);
+      const sourceSessionId = conversationId;
+      void changeSessionModel(row.value, {
+        modelPickerKind,
+        modelsFromLaunchPreview,
+        selectedEffort,
+        codexModelOptions,
+        costRoutingEligible,
+        routingOn,
+      })
+        .catch((error: unknown) => {
+          if (useChatStore.getState().conversationId === sourceSessionId)
+            setCommandError(error instanceof Error ? error.message : "Failed to set model");
+        })
+        .finally(() => {
+          configBusyRef.current = false;
+          setConfigBusy(false);
+        });
+    },
+    setText: (completed) => {
+      setValue(completed);
+      dirtyRef.current = true;
+    },
+  });
+  const argumentListId = useId();
   // Complete the token at the caret; inline suggestions only insert skills.
   const slashCompletion = useSlashCompletion({
     text: value,
@@ -4203,7 +4315,8 @@ function ComposerImpl(
     mobile: isMobile,
     mobileEnterCompletes: false,
     escapeClearsOnlyWithContent: true,
-    allowOpen: inputFocused && draft.quotes.length === 0 && files.length === 0,
+    allowOpen:
+      inputFocused && draft.quotes.length === 0 && files.length === 0 && !argumentStage.active,
     onSelect: applyMenuSelection,
     onTabComplete: completeMenuSelection,
     clearText: () => setValue(""),
@@ -4448,6 +4561,18 @@ function ComposerImpl(
       pendingSideChatSessionsRef.current.has(useChatStore.getState().conversationId ?? "")
     )
       return;
+
+    if (
+      cmd === "/model" &&
+      /^\/model$/i.test(value) &&
+      canOfferModelChoices &&
+      (skill === null || skill.command === parts[0])
+    ) {
+      tailTextareaRef.current?.focus({ preventScroll: true });
+      argumentStage.complete("/model", "");
+      setCommandError(null);
+      return;
+    }
 
     // A send is actually happening: report it for both pointer clicks (which
     // reach here via the form submit) and Enter-key sends. Placed after the
@@ -4741,6 +4866,13 @@ function ComposerImpl(
     // Slash-completion menu keys (shared useSlashCompletion) — dismiss,
     // navigate, or complete; takes priority over history recall and
     // submission.
+    if (argumentStage.handleKey(e, { shouldPreferSendOverCompletion })) return;
+    if (
+      argumentStage.open &&
+      (e.key === "ArrowUp" || e.key === "ArrowDown") &&
+      (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey)
+    )
+      return;
     if (slashCompletion.handleKey(e, { shouldPreferSendOverCompletion })) return;
 
     if (isPermissionModeCycleKey(e) && cyclePermissionMode()) {
@@ -4829,6 +4961,7 @@ function ComposerImpl(
     const input = e.currentTarget;
     noteMentionTextChange(e);
     slashCompletion.onSelectionChange(input);
+    argumentStage.onSelectionChange(input);
     // Any edit but dictation's own keeps the take from being discarded, even one undone by hand.
     if (voiceTakeRef.current && !writingDictationRef.current) voiceTakeRef.current.clean = false;
     if (replyDocument !== null) setReplyDocument(input.value);
@@ -5008,7 +5141,10 @@ function ComposerImpl(
           isDragActive && "ring-2 ring-ring ring-inset",
           highlight.cardClassName,
         )}
-        data-suggestions-open={slashCompletion.open || mentionOpen ? "true" : undefined}
+        data-suggestions-open={
+          slashCompletion.open || argumentStage.open || mentionOpen ? "true" : undefined
+        }
+        {...pickListInputProps(argumentStage.open)}
         engine={composerEngine}
         dictating={dictation.hasInterim}
         draftKey={conversationId ?? null}
@@ -5023,7 +5159,10 @@ function ComposerImpl(
           commandToken: highlight.input.commandToken,
           mentionTokens: draft.quotes.length === 0 ? mentionTokens : [],
           onChange: (e) => handleTextChange(null, e),
-          onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
+          onSelect: (e) => {
+            slashCompletion.onSelectionChange(e.currentTarget);
+            argumentStage.onSelectionChange(e.currentTarget);
+          },
           onFocus: (e) => {
             setInputFocused(true);
             handleTextFocus(null, e.currentTarget);
@@ -5039,6 +5178,14 @@ function ComposerImpl(
           "aria-label": "Message the agent",
           "aria-describedby": highlight.input["aria-describedby"],
           "aria-keyshortcuts": nextFromSelected === null ? undefined : "Shift+Tab",
+          role: argumentStage.open ? "combobox" : undefined,
+          "aria-autocomplete": argumentStage.open ? "list" : undefined,
+          "aria-controls": argumentStage.open ? argumentListId : undefined,
+          "aria-expanded": argumentStage.open ? true : undefined,
+          "aria-activedescendant":
+            argumentStage.index >= 0
+              ? slashArgumentOptionId(argumentListId, argumentStage.index)
+              : undefined,
           placeholder: composerLockedByBtw
             ? "Side chat open — press Esc to close"
             : readOnlyReason !== null
@@ -5111,6 +5258,15 @@ function ComposerImpl(
                 />
               )}
               {/* Slash-command suggestions — floats above the composer box */}
+              {argumentStage.stage && (
+                <SlashArgumentMenu
+                  listId={argumentListId}
+                  stage={argumentStage.stage}
+                  title="Choose a model for this session"
+                  activeIndex={argumentStage.index}
+                  onChoose={argumentStage.choose}
+                />
+              )}
               {slashCompletion.open && (
                 <SlashCommandMenu
                   query={slashCompletion.query}

@@ -32,7 +32,10 @@ import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 import type { ChildSessionInfo } from "@/hooks/useChildSessions";
 import type * as FileViewerContextModule from "@/shell/FileViewerContext";
 import * as CodeMirrorModule from "@/components/composer/engine/CodeMirrorComposerInput";
-import { resetCodeMirrorComposerLoadForTests } from "@/components/composer/engine/codeMirrorComposerLoader";
+import {
+  codeMirrorComposerLoad,
+  resetCodeMirrorComposerLoadForTests,
+} from "@/components/composer/engine/codeMirrorComposerLoader";
 import { composerTargetOf } from "@/components/composer/engine/composerInput";
 import { insertComposerText } from "@/lib/composerText";
 import { quoteLine } from "@/lib/replyDraftDocument";
@@ -131,11 +134,12 @@ vi.mock("@/components/composer/composerSectionSettings", async (importOriginal) 
     },
   };
 });
+const workspaceFilesFixture = vi.hoisted(() => ({ isLoading: false }));
 vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => {
   const actual = await importOriginal<typeof UseWorkspaceChangedFilesModule>();
   return {
     ...actual,
-    useWorkspaceAllFiles: () => ({ data: undefined }),
+    useWorkspaceAllFiles: () => ({ data: undefined, isLoading: workspaceFilesFixture.isLoading }),
     useWorkspaceDirectory: () => ({ data: undefined }),
     useWorkspaceFileSearch: () => ({ data: undefined }),
   };
@@ -7212,6 +7216,33 @@ describe("Composer pending elicitation", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
   });
 
+  it("does not offer model choices while an elicitation is pending", async () => {
+    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
+    onTestFinished(() => {
+      cleanup();
+      resetCodeMirrorComposerLoadForTests();
+    });
+    clearSessionDrafts();
+    onTestFinished(clearSessionDrafts);
+    useChatStore.setState({ blocks: [elicitationBlock()] });
+    renderComposerWith(
+      composerProps({
+        showModels: true,
+        modelPickerKind: "codex",
+        codexModelOptions: [{ id: "one" }],
+      }),
+      codeMirrorServerInfo,
+    );
+    const editor = await editorReady();
+    act(() => {
+      composerTargetOf(editor)!.focus();
+      insertComposerText(composerTargetOf(editor)!, "/model ");
+    });
+    expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(composerTargetOf(editor)!.value).toBe("/model ");
+  });
+
   it("keeps the interrupt button live while an elicitation is pending", () => {
     // Cancelling the turn is the other legitimate way out of a parked
     // elicitation — the lock must not take the stop control with it.
@@ -11329,6 +11360,282 @@ describe("Composer with the CodeMirror release flag on", () => {
   const codeMirrorInfo = codeMirrorServerInfo;
   beforeEach(() => resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule));
   afterEach(() => resetCodeMirrorComposerLoadForTests());
+
+  describe("inline model choices", () => {
+    const models = [
+      { id: "one", displayName: "One" },
+      { id: "default", displayName: "Catalog default" },
+    ];
+    beforeEach(() => {
+      const previous = useChatStore.getState();
+      clearSessionDrafts();
+      setComposerState({
+        conversationId: "model-session",
+        sessionHarness: "codex-native",
+        llmModel: "one",
+        sessionModelOverride: null,
+        pendingModelChange: null,
+        sessionReasoningEffort: null,
+        costControlModeOverride: "off",
+        blocks: [],
+        setModel: vi.fn().mockResolvedValue(undefined),
+        setCostControlMode: vi.fn().mockResolvedValue(undefined),
+        skills: [],
+      });
+      onTestFinished(() => {
+        cleanup();
+        clearSessionDrafts();
+        useChatStore.setState(previous, true);
+      });
+    });
+    async function modelComposer(overrides: Partial<Parameters<typeof Composer>[0]> = {}) {
+      const props = composerProps({
+        showModels: true,
+        modelPickerKind: "codex",
+        codexModelOptions: models,
+        ...overrides,
+      });
+      const view = renderComposerWith(props, codeMirrorInfo);
+      const editor = await editorReady();
+      act(() => composerTargetOf(editor)!.focus());
+      return { editor, props, ...view };
+    }
+    const type = (editor: HTMLElement, text: string) =>
+      act(() => insertComposerText(composerTargetOf(editor)!, text));
+
+    it("opens after typing and applies a catalog id directly through picker confirmation and routing", async () => {
+      useChatStore.setState({ costControlModeOverride: "on" });
+      const { editor } = await modelComposer({ costRoutingEligible: true });
+      type(editor, "/model default");
+      const row = screen.getByTestId("slash-argument-option-default");
+      expect(editor).toHaveAttribute("role", "combobox");
+      expect(document.getElementById(editor.getAttribute("aria-controls")!)).toHaveAttribute(
+        "role",
+        "listbox",
+      );
+      expect(editor).toHaveAttribute("aria-activedescendant", row.id);
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("default", {
+          expectConfirmation: true,
+        }),
+      );
+      await waitFor(() =>
+        expect(useChatStore.getState().setCostControlMode).toHaveBeenCalledWith("off"),
+      );
+      expect(composerTargetOf(editor)!.value).toBe("");
+    });
+    it("leaves modified arrows to the editor even during history recall", async () => {
+      const historyKey = "omnigent:prompt-history:model-session";
+      localStorage.setItem(historyKey, JSON.stringify(["/model one"]));
+      onTestFinished(() => localStorage.removeItem(historyKey));
+      const { editor } = await modelComposer();
+      fireEvent.keyDown(editor, { key: "ArrowUp" });
+      await waitFor(() => expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(composerTargetOf(editor)!.selectionStart).toBe("/model one".length),
+      );
+      fireEvent.keyDown(editor, { key: "ArrowDown", shiftKey: true });
+      expect(composerTargetOf(editor)!.value).toBe("/model one");
+    });
+    it("filters and applies a multiword display label", async () => {
+      const { editor } = await modelComposer();
+      type(editor, "/model Catalog default");
+      expect(screen.getByTestId("slash-argument-option-default")).toBeInTheDocument();
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("default", {
+          expectConfirmation: true,
+        }),
+      );
+    });
+    it("applies configured reset and Fusion rows as their resolved values", async () => {
+      const { editor, unmount } = await modelComposer({
+        modelPickerKind: "configured",
+        inferenceConfigured: true,
+        codexModelOptions: [{ id: "primary", displayName: "Primary", isDefault: true }],
+      });
+      type(editor, "/model primary");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith(null, {
+          expectConfirmation: false,
+        }),
+      );
+      unmount();
+      vi.mocked(useChatStore.getState().setModel).mockClear();
+      const fusion = {
+        id: "fusion",
+        displayName: "Fusion",
+        fusion: { default: "fusion-a-sidekick-b", combos: [] },
+      };
+      const next = await modelComposer({ modelPickerKind: "devin", codexModelOptions: [fusion] });
+      type(next.editor, "/model fusion");
+      fireEvent.keyDown(next.editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("fusion-a-sidekick-b", {
+          expectConfirmation: false,
+        }),
+      );
+    });
+    it("opens model choices when Enter completes bare /model", async () => {
+      const { editor } = await modelComposer();
+      type(editor, "/model");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(composerTargetOf(editor)!.value).toBe("/model ");
+      expect(composerTargetOf(editor)!.selectionStart).toBe("/model ".length);
+      expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
+    });
+    it("intercepts bare submit after blur, restores focus and emits no send telemetry", async () => {
+      const analytics = vi.fn();
+      setOmnigentHostConfig({ analytics });
+      onTestFinished(() => setOmnigentHostConfig({}));
+      const { editor } = await modelComposer();
+      type(editor, "/model");
+      act(() => composerTargetOf(editor)!.blur());
+      fireEvent.submit(editor.closest("form")!);
+      expect(composerTargetOf(editor)!.value).toBe("/model ");
+      expect(composerTargetOf(editor)!.selectionStart).toBe("/model ".length);
+      expect(editor).toHaveFocus();
+      expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
+      expect(
+        analytics.mock.calls.filter(([event]) => event.componentId === "chat.composer.send"),
+      ).toHaveLength(0);
+    });
+    it("lets a typed unlisted model submit rather than choosing the disabled current row", async () => {
+      useChatStore.setState({ llmModel: "retired" });
+      const { editor } = await modelComposer();
+      type(editor, "/model retired");
+      expect(editor).not.toHaveAttribute("aria-activedescendant");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("retired", {
+          expectConfirmation: true,
+        }),
+      );
+    });
+    it("leaves an empty-filter Enter unconsumed when the checked row is unlisted", async () => {
+      useChatStore.setState({ llmModel: "retired" });
+      const { editor } = await modelComposer();
+      type(editor, "/model ");
+      expect(editor).not.toHaveAttribute("aria-activedescendant");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(screen.getByTestId("composer-agent-config-menu")).toBeInTheDocument(),
+      );
+      expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
+    });
+    it.each([{ sendDisabledReason: "Starting" }, { unreachable: true }])(
+      "keeps the list closed when the composer cannot send (%o)",
+      async (gate) => {
+        const { editor } = await modelComposer(gate);
+        type(editor, "/model ");
+        expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+      },
+    );
+    it("offers an accessible no-match hint and sends an unlisted id", async () => {
+      const { editor } = await modelComposer();
+      type(editor, "/model unknown");
+      expect(screen.getByRole("status")).toHaveTextContent("Press Enter to use it as typed");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("unknown", {
+          expectConfirmation: true,
+        }),
+      );
+    });
+    it("closes choices while an @-mention listing is pending", async () => {
+      workspaceFilesFixture.isLoading = true;
+      onTestFinished(() => {
+        workspaceFilesFixture.isLoading = false;
+      });
+      useChatStore.setState({ sessionHarness: "claude-native" });
+      const { editor, props } = await modelComposer();
+      type(editor, "/model ");
+      expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
+      type(editor, "@");
+      expect(screen.getByTestId("file-mention-menu")).toHaveTextContent("Loading…");
+      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(props.onSend).not.toHaveBeenCalled();
+      expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
+    });
+    it("closes choices when an attachment is added", async () => {
+      const { editor } = await modelComposer();
+      type(editor, "/model ");
+      expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
+      fireEvent.change(document.querySelector('input[type="file"]')!, {
+        target: { files: [new File(["text"], "note.txt", { type: "text/plain" })] },
+      });
+      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+    });
+    it("shows the announced error alongside disabled rows when no retry applies", async () => {
+      const { editor } = await modelComposer({
+        modelPickerKind: "configured",
+        inferenceConfigured: true,
+        inferenceError: "Unavailable",
+        codexModelOptions: [{ id: "one" }],
+      });
+      type(editor, "/model ");
+      const menu = screen.getByTestId("slash-argument-menu");
+      expect(within(menu).getByRole("status")).toHaveTextContent("Couldn’t load the choices.");
+      expect(
+        within(menu).getByRole("option", { name: "Couldn’t load the choices." }),
+      ).toBeVisible();
+      expect(screen.queryByTestId("slash-argument-retry")).toBeNull();
+    });
+    it("shows loading and an explicitly navigated Retry", async () => {
+      const retry = vi.fn();
+      useChatStore.setState({ llmModel: null });
+      const { editor, props, rerender } = await modelComposer({
+        codexModelOptions: [],
+        modelCatalogStatus: "loading",
+      });
+      type(editor, "/model ");
+      expect(screen.getByTestId("slash-argument-menu")).toHaveTextContent("Loading choices…");
+      rerender(
+        <CapabilitiesProvider info={codeMirrorInfo}>
+          <TooltipProvider>
+            <Composer {...props} modelCatalogStatus="error" onRetryModelCatalog={retry} />
+          </TooltipProvider>
+        </CapabilitiesProvider>,
+      );
+      expect(editor).not.toHaveAttribute("aria-activedescendant");
+      fireEvent.keyDown(editor, { key: "ArrowDown" });
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(retry).toHaveBeenCalledOnce();
+    });
+    it("waits for the rendered engine when a composition delays handoff", async () => {
+      const props = composerProps({
+        showModels: true,
+        modelPickerKind: "codex",
+        codexModelOptions: models,
+      });
+      const view = renderComposerWith(props, FALLBACK_SERVER_INFO);
+      const input = textarea();
+      fireEvent.focus(input);
+      fireEvent.compositionStart(input);
+      view.switchTo(codeMirrorInfo);
+      await waitFor(() => expect(codeMirrorComposerLoad().status).toBe("ready"));
+      fireEvent.change(input, { target: { value: "/model one" } });
+      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+      fireEvent.compositionEnd(input);
+      await editorReady();
+      await waitFor(() => expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument());
+    });
+    it("does not offer choices for a quoted document", async () => {
+      const { editor, ref, props } = await modelComposer();
+      act(() => ref.current!.appendReplyQuote("A quote"));
+      type(editor, "/model ");
+      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(props.onSend).toHaveBeenCalledWith(
+        expect.stringContaining("A quote"),
+        undefined,
+        expect.anything(),
+      );
+    });
+  });
 
   it("keeps the CodeMirror draft and its quote card moving into a space's popover and back", async () => {
     const popover = document.createElement("div");
