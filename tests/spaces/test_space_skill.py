@@ -238,12 +238,42 @@ def _without_comments(text: str) -> str:
     return re.sub(r"^\s*//.*$", "", text, flags=re.MULTILINE)
 
 
-def _norm(text: str) -> str:
-    """Whitespace and trailing separators removed, so a wrapped signature compares equal."""
-    text = re.sub(r"^export\s+", "", text.strip())
+_STRING_LITERAL = re.compile(r'"[^"\n]*"|\'[^\'\n]*\'')
+
+
+def _collapse(text: str) -> str:
     text = re.sub(r"\s+", "", text)
-    text = re.sub(r"[,;](?=[)}\]])", "", text)
-    return text.rstrip(";,")
+    return re.sub(r"[,;](?=[)}\]])", "", text)
+
+
+def _norm(text: str) -> str:
+    """Whitespace and trailing separators removed, so a wrapped signature compares equal.
+
+    String literals keep their contents: ``"needs input"`` and ``"needsinput"`` differ.
+    """
+    text = re.sub(r"^export\s+", "", text.strip())
+    parts: list[str] = []
+    last = 0
+    for literal in _STRING_LITERAL.finditer(text):
+        parts.append(_collapse(text[last : literal.start()]))
+        parts.append(literal.group(0))
+        last = literal.end()
+    parts.append(_collapse(text[last:]))
+    return "".join(parts).rstrip(";,")
+
+
+def _statement_end(text: str, start: int) -> int:
+    """Index of the semicolon that ends the statement at *start*, outside any brackets."""
+    depth = 0
+    for index in range(start, len(text)):
+        char = text[index]
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == ";" and depth == 0:
+            return index
+    raise ValueError("declaration has no end")
 
 
 def _split_members(body: str) -> list[str]:
@@ -286,7 +316,7 @@ def _declarations(source: str) -> dict[str, dict]:
             members = [_member(text) for text in _split_members(body)]
         else:
             equals = clean.index("=", match.end())
-            end = clean.index(";", equals)
+            end = _statement_end(clean, equals)
             header = clean[match.start() : equals]
             members = [("value", _norm(clean[equals + 1 : end]))]
             index = end
@@ -325,6 +355,10 @@ def _member(text: str) -> tuple[str, str]:
 
 
 def test_the_sdk_reference_matches_the_sdk_types_exactly() -> None:
+    # The comparison must see a changed string literal and a changed later member.
+    assert _norm('kind: "needs input";') != _norm('kind: "needsinput";')
+    pair = _declarations("type Pair = { id: string; count: number };")["Pair"]
+    assert pair["members"] == [("value", _norm("{ id: string; count: number }"))]
     types = _declarations(SDK_TYPES.read_text())
     protocol = _declarations(SPACE_PROTOCOL.read_text())
     referenced = _protocol_closure(SDK_TYPES.read_text(), protocol)
