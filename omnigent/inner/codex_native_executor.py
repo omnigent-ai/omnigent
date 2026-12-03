@@ -958,7 +958,9 @@ async def _inject_codex_turn(
     while True:
         try:
             if deadline is not None and asyncio.get_running_loop().time() >= deadline:
-                raise _CodexNativeInputUndelivered(_CODEX_COMPACTING_FAILURE)
+                raise _CodexNativeInputUndelivered(
+                    _CODEX_COMPACTING_FAILURE, preserve_session=True
+                )
             remaining = None if deadline is None else deadline - asyncio.get_running_loop().time()
             async with asyncio.timeout(remaining):
                 return await _inject_codex_turn_once(
@@ -1015,7 +1017,9 @@ async def _wait_for_compaction_start(
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 outcome = "timed_out"
-                raise _CodexNativeInputUndelivered(_CODEX_COMPACTING_FAILURE)
+                raise _CodexNativeInputUndelivered(
+                    _CODEX_COMPACTING_FAILURE, preserve_session=True
+                )
             known, active_turn_id = await _probe_codex_active_turn(
                 client, state, min(_SHELL_RECONCILIATION_RPC_SECONDS, remaining)
             )

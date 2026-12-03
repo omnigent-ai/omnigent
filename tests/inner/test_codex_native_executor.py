@@ -5743,3 +5743,24 @@ async def test_compaction_start_idle_probe_preserves_newer_turn_notifications(
     assert draining_client.requests[-1][0] == "turn/steer"
     assert draining_client.requests[-1][1]["expectedTurnId"] == "turn_steered"
     assert read_bridge_state(tmp_path) == replacement
+
+
+def test_compaction_start_timeout_preserves_a_live_terminal_without_a_bridge_turn(
+    draining_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _seed_bridge(tmp_path)
+    original = read_bridge_state(tmp_path)
+    draining_client.delivery_errors = [_compact_steer_refusal(legacy=True)]
+    draining_client.native_active_turn_id = "unadvertised-compact-turn"
+    monkeypatch.setattr(codex_native_executor, "_COMPACTION_WAIT_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(codex_native_executor, "_BRIDGE_STATE_SLOW_POLL_SECONDS", 0.001)
+
+    [failure] = _collect_turn_events(CodexNativeExecutor(bridge_dir=tmp_path), "held input")
+
+    assert isinstance(failure, ExecutorError)
+    assert failure.code == "codex_compacting"
+    assert failure.undelivered is True
+    assert failure.preserve_session is True
+    assert read_bridge_state(tmp_path) == original
+    assert draining_client.accepted_inputs == []
+    assert sum(method == "turn/start" for method, _ in draining_client.requests) == 1
