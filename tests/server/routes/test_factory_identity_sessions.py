@@ -64,7 +64,7 @@ NATIVE_PARENT_AGENT_ID = "787b7cb7ac30abf4debfaa578d052ec6"
 SDK_PARENT_AGENT_ID = "887b7cb7ac30abf4debfaa578d052ec6"
 # The sub-agents each parent agent declares; all but ``careful`` opt into skipping approval.
 SUB_AGENTS = {
-    "careful": "harness: claude-sdk",
+    "careful": "harness: claude-sdk\n    permission_mode: default",
     "default_native": "harness: codex-native",
     "sneaky": "harness: claude-native\n    permission_mode: bypassPermissions",
     "sdkbypass": "harness: claude-sdk\n    permission_mode: bypassPermissions",
@@ -72,8 +72,8 @@ SUB_AGENTS = {
 # Each test agent's name and executor config; bypass, yolo and sdk opt into skipping
 # approval, and the parents keep it but declare ``SUB_AGENTS``.
 AGENT_SPECS = {
-    PROJECT_AGENT_ID: ("project-agent", "harness: claude-sdk"),
-    IDENTITY_AGENT_ID: ("role-agent", "harness: claude-sdk"),
+    PROJECT_AGENT_ID: ("project-agent", "harness: claude-sdk\n    permission_mode: default"),
+    IDENTITY_AGENT_ID: ("role-agent", "harness: claude-sdk\n    permission_mode: default"),
     NATIVE_AGENT_ID: (CLAUDE_NATIVE_AGENT_NAME, "harness: claude-native"),
     BYPASS_AGENT_ID: (
         "bypass-agent",
@@ -85,7 +85,7 @@ AGENT_SPECS = {
         "harness: claude-sdk\n    permission_mode: bypassPermissions",
     ),
     NATIVE_PARENT_AGENT_ID: ("native-parent", "harness: claude-native"),
-    SDK_PARENT_AGENT_ID: ("sdk-parent", "harness: claude-sdk"),
+    SDK_PARENT_AGENT_ID: ("sdk-parent", "harness: claude-sdk\n    permission_mode: default"),
 }
 PARENT_AGENT_IDS = (NATIVE_PARENT_AGENT_ID, SDK_PARENT_AGENT_ID)
 
@@ -325,7 +325,11 @@ async def test_clients_cant_set_the_identity_label(
         ),
         ({"model": "m1"}, {"model_override"}, {}),
         ({"agent_id": IDENTITY_AGENT_ID}, set(), {}),
-        ({"use_worktree": True, "base_branch": "main"}, set(), {"git": {"base_branch": "main"}}),
+        (
+            {"use_worktree": True, "base_branch": "main"},
+            set(),
+            {"git": {"branch_name": "worktree-000000000000", "base_branch": "main"}},
+        ),
         ({"use_worktree": True}, {"git"}, {}),
         # A request that picks how it runs drops the identity's permission mode.
         ({"permission_mode": "plan"}, {"terminal_launch_args"}, {}),
@@ -335,8 +339,12 @@ async def test_clients_cant_set_the_identity_label(
     ],
 )
 async def test_overrides_map_onto_create_fields_the_request_left_open(
-    overrides: dict[str, Any], explicit: set[str], expected: dict[str, Any]
+    overrides: dict[str, Any],
+    explicit: set[str],
+    expected: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("omnigent.factory.session_overlay.uuid.uuid4", lambda: uuid.UUID(int=1))
     assert identity_create_fields(overrides, explicit=explicit) == expected
 
 
@@ -628,7 +636,8 @@ async def test_the_owners_agents_in_the_project_start_identities_but_never_the_l
     conversations.set_labels(
         side_chat[ORCHESTRATION_SOURCE_HEADER], {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}
     )
-    conversations.delete_conversation(started.json()["session_id"])
+    await conversations.delete_conversation(started.json()["session_id"])
+    assert conversations.get_conversation(started.json()["session_id"]) is None
     for headers in (side_chat, descendant):
         refused = await _start(client, project_id, identity_id, headers)
         assert refused.status_code == 403, refused.text
@@ -1611,7 +1620,9 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
                     "agent.tar.gz",
                     bundle_files(
                         {
-                            "config.yaml": _spec("mutable-role", "harness: claude-sdk"),
+                            "config.yaml": _spec(
+                                "mutable-role", "harness: claude-sdk\n    permission_mode: default"
+                            ),
                         }
                     ),
                     "application/gzip",

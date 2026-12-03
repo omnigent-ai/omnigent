@@ -131,10 +131,11 @@ _TOTAL_KEY = b"total"
 _USER_SCOPE_KEY = "factory_user_scope"
 _USER_SCOPE_TTL_DAYS = 30
 _DAY_SECONDS = 86_400
-#: What reading a damaged row raises: ValueError for a bad envelope, JSON or UTF-8,
-#: ZstdError for a corrupt compression frame, the missing-cipher error for encrypted
+# Workers leave rows untouched on EnvelopeCipherUnavailableError so a later run can retry.
+#: What reading an unreadable row raises: ValueError for a bad envelope, JSON or UTF-8,
+#: ZstdError for a corrupt compression frame, EnvelopeCipherUnavailableError for encrypted
 #: data, and RecursionError for JSON nested too deeply to parse.
-_UNREADABLE = (ValueError, zstandard.ZstdError, EnvelopeCipherUnavailableError, RecursionError)
+_UNREADABLE = (ValueError, zstandard.ZstdError, RecursionError, EnvelopeCipherUnavailableError)
 
 # Keyed by the item's queue code, then its id.
 _DEAD_LETTERS = DocKind(
@@ -943,14 +944,7 @@ class SqlAlchemyBetaFactoryStore:
                 try:
                     payload = _payload(row[3])
                 except EnvelopeCipherUnavailableError as error:
-                    _logger.warning(
-                        "Left a beta row in place while the cipher is unavailable "
-                        "in workspace %d, project %s: %s (%s)",
-                        current_workspace_id(),
-                        row.project_id,
-                        f"{queue} queue item {row.id}",
-                        type(error).__name__,
-                    )
+                    _log_cipher_unavailable(error, row.project_id, f"{queue} queue item {row.id}")
                     break
                 except _UNREADABLE as error:
                     _log_skipped(error, row.project_id, f"{queue} queue item {row.id}")
@@ -1559,12 +1553,10 @@ class SqlAlchemyBetaFactoryStore:
 
         try:
             self._write("dead_letter_work", write)
-        except (
-            BetaUnreadableCounterError,
-            BetaCapError,
-            BetaValueTooLargeError,
-        ) as exc:
-            if isinstance(exc.__cause__, EnvelopeCipherUnavailableError):
+        except (BetaUnreadableCounterError, BetaCapError, BetaValueTooLargeError) as exc:
+            if isinstance(exc, BetaUnreadableCounterError) and isinstance(
+                exc.__cause__, EnvelopeCipherUnavailableError
+            ):
                 _log_cipher_unavailable(
                     exc.__cause__, item.project_id, f"{item.queue} queue item {item.id}"
                 )

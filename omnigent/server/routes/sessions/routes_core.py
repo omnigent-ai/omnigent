@@ -6665,7 +6665,9 @@ def register_core_routes(
                 await asyncio.to_thread(
                     factory.identities.get_identity, source.project_id, identity_id
                 )
-                if factory is not None and source.project_id is not None
+                if factory is not None
+                and factory.may_be_enabled()
+                and source.project_id is not None
                 else None
             )
             if (

@@ -160,6 +160,15 @@ describe("useSkills", () => {
     await waitFor(() => expect(result.current.skillsStatus).toBe("ready"));
   });
 
+  it("returns the same empty lists on every render while no catalog is available", () => {
+    const { result, rerender } = renderHook(() => useSkills({ target: null }), { wrapper });
+    const { skills: first, skillsWarnings: firstWarnings } = result.current;
+    rerender();
+    // Callers memoize on these; a fresh array per render re-rendered the whole transcript.
+    expect(result.current.skills).toBe(first);
+    expect(result.current.skillsWarnings).toBe(firstWarnings);
+  });
+
   it("stops loading when launch fails and no host is available", () => {
     const { result, rerender } = renderHook(
       ({ starting }) => useSkills({ target: null, starting }),

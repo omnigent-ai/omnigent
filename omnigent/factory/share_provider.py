@@ -357,17 +357,17 @@ class SqlProjectShareProvider:
         del project
 
     def on_project_deleted(self, project: Project) -> None:
-        """Delete the project's grants, with their read markers, in batches of ``DELETE_BATCH``."""
-        while True:
-            if (
-                run_write_transaction(
-                    self._session_immediate,
-                    "delete_project_shares",
-                    lambda session: delete_project_shares_batch(session, project.id),
-                )
-                < DELETE_BATCH
-            ):
-                return
+        """Commit one batch of grant cleanup; ask the caller to retry a full batch."""
+        deleted = run_write_transaction(
+            self._session_immediate,
+            "delete_project_shares",
+            lambda session: delete_project_shares_batch(session, project.id),
+        )
+        if deleted == DELETE_BATCH:
+            raise OmnigentError(
+                "Project share cleanup is incomplete; try deleting it again",
+                code=ErrorCode.CONFLICT,
+            )
 
     @staticmethod
     def _project_of_share() -> Any:

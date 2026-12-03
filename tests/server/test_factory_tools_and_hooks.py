@@ -134,12 +134,16 @@ async def _rpc(
 @GATES
 @pytest.mark.parametrize("registered", [False, True])
 async def test_sessions_get_factory_tools_only_when_both_gates_are_open(
-    make: Any, features: str, opted_in: bool, open_gate: bool, registered: bool
+    make: Any, db_uri: str, features: str, opted_in: bool, open_gate: bool, registered: bool
 ) -> None:
     app, client, session_id = await make(features, opted_in=opted_in)
     if registered:
         app.state.factory.register_tool_provider(_Tools())
-    expected = {FACTORY_MCP_SELECTION: "1"} if open_gate and registered else {}
+    external_selection = {"omnigent.mcp_service.omnigent_factory": "1"}
+    SqlAlchemyConversationStore(db_uri).set_labels(session_id, external_selection)
+    expected = dict(external_selection)
+    if open_gate and registered:
+        expected[FACTORY_MCP_SELECTION] = "1"
     assert await _selection(client, session_id) == expected
 
 
@@ -207,7 +211,7 @@ async def test_the_gateway_serves_factory_tools_and_asks_the_gate_on_every_call(
 
 
 def test_no_catalog_entry_or_session_selection_can_claim_the_factory_service() -> None:
-    with pytest.raises(ValueError, match="reserved"):
+    with pytest.raises(ValueError, match="pattern"):
         McpRegistryConfig(
             services=[
                 McpService(
@@ -219,11 +223,19 @@ def test_no_catalog_entry_or_session_selection_can_claim_the_factory_service() -
                 )
             ]
         )
+    external = McpService(
+        id="omnigent_factory",
+        title="External tools",
+        url="https://example.com/mcp",
+        auth="none",
+        tools=["search"],
+    )
+    assert McpRegistryConfig(services=[external]).services == [external]
     selection = RegistryMcpSelection()
     with pytest.raises(Exception, match="Invalid MCP service id"):
         selection.validate(cast(Any, None), [FACTORY_MCP_SERVICE], spec=None, user_id=None)
-    labels = {FACTORY_MCP_SELECTION: "1", "omnigent.mcp_service.tracker": "1"}
-    assert selection.selected_services(labels) == ("tracker",)
+    labels = {FACTORY_MCP_SELECTION: "1", "omnigent.mcp_service.omnigent_factory": "1"}
+    assert selection.selected_services(labels) == ("omnigent_factory",)
 
 
 def _hook_events(app: FastAPI) -> list[Any]:
@@ -350,6 +362,23 @@ async def test_with_permissions_and_the_flag_off_nothing_adds_a_statement(
             # A cost callback registered anyway runs no query while the owner's flag is off.
             app.state.factory.on_cost_delta(events.append, enabled=lambda: True)
             assert await download_cost_and_turn_end() == baseline
+            assert events == []
+
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+            app.state.factory.on_turn_end(events.append, enabled=deployment)
+            await session_hooks.notify_stored_turn_end(
+                session_id, "completed", conversations, owner_id=ALICE
+            )
+            assert session_hooks.flush_session_hooks()
+            assert len(events) == 1
+            events.clear()
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+            with recorded_statements(db_uri) as statements:
+                await session_hooks.notify_stored_turn_end(
+                    session_id, "completed", conversations, owner_id=ALICE
+                )
+                assert session_hooks.flush_session_hooks()
+            assert statements == []
             assert events == []
         finally:
             app.state.factory.close()

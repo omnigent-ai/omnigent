@@ -589,9 +589,9 @@ class ManagedStartupInputs:
 
         async def serve() -> None:
             after = None
-            delay = 0.25
+            idle_delay = 0.25
+            scan_busy = False
             while tunnels.get(runner_id) is connection:
-                busy = False
                 try:
                     conversations = await asyncio.to_thread(
                         self.conversations.list_conversations_by_runner_id,
@@ -606,13 +606,16 @@ class ManagedStartupInputs:
                             continue
                         await restore_pending_inputs(self.conversations, conv.id)
                         if await self.has_undelivered(conv.id):
-                            busy |= await self.deliver_pending(app, conv.id, conv)
+                            scan_busy |= await self.deliver_pending(app, conv.id, conv)
                     after = conversations[-1].id if len(conversations) == 32 else None
                 except Exception:
                     _logger.exception("Unable to recover saved inputs on runner %s", runner_id)
                     after = None
-                delay = 0.25 if busy or after else min(delay * 2, 30.0)
-                await asyncio.sleep(delay)
+                if after is None:
+                    # Full pages alone must not reset the backoff for an idle runner.
+                    idle_delay = 0.25 if scan_busy else min(idle_delay * 2, 30.0)
+                    scan_busy = False
+                await asyncio.sleep(0.25 if after is not None else idle_delay)
 
         task = asyncio.create_task(serve(), name=f"runner-inputs-{runner_id}")
         self._runner_workers[key] = (connection, task)

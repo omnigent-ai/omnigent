@@ -135,7 +135,7 @@ async def test_identities_run_personal_project_and_server_agents_and_inherit_oth
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     factory = client._transport.app.state.factory
-    sdk = "harness: claude-sdk"
+    sdk = "harness: claude-sdk\n    permission_mode: default"
     personal = _user_agent(db_uri, tmp_path, ALICE, "mine", sdk)
     here = _user_agent(db_uri, tmp_path, ALICE, "here", sdk, project_id=project_id)
     elsewhere = _user_agent(db_uri, tmp_path, ALICE, "there", sdk, project_id=uuid.uuid4().hex)
@@ -202,7 +202,9 @@ async def test_the_owner_forks_agents_in_and_promotes_them_out_in_person(
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     agents_url = f"/v1/projects/{project_id}/agents"
-    personal = _user_agent(db_uri, tmp_path, ALICE, "mine", "harness: claude-sdk")
+    personal = _user_agent(
+        db_uri, tmp_path, ALICE, "mine", "harness: claude-sdk\n    permission_mode: default"
+    )
     forked = await client.post(
         f"{agents_url}/fork",
         json={"agent_id": personal, "name": "Reviewer agent"},
@@ -229,7 +231,9 @@ async def test_the_owner_forks_agents_in_and_promotes_them_out_in_person(
 
     # Only the owner's own agents fork in; a server agent, another user's agent, even
     # one his session uses, or a copy that stores another agent's bundle doesn't.
-    bobs = _user_agent(db_uri, tmp_path, BOB, "bobs", "harness: claude-sdk")
+    bobs = _user_agent(
+        db_uri, tmp_path, BOB, "bobs", "harness: claude-sdk\n    permission_mode: default"
+    )
     await _used_by_a_session(client, db_uri, bobs, AS_BOB)
     legacy = _legacy_copy(db_uri, personal, ALICE)
     for source in (bobs, legacy, IDENTITY_AGENT_ID, uuid.uuid4().hex):
