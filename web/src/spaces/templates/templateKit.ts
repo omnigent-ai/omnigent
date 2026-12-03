@@ -9,6 +9,24 @@ const id = (max: number) => ({ type: "string", minLength: 1, maxLength: max });
 const text = (max: number) => ({ type: "string", maxLength: max });
 const time = { type: "string", minLength: 10, maxLength: 40 };
 
+/**
+ * The server's byte limits. Each value mirrors a server constant: spaceServiceLimits.json holds
+ * the same numbers, a Python test checks that file against the server, and the guide contract
+ * test checks the guides' numbers against these values.
+ */
+export const SPACE_SERVICE_LIMITS = {
+  /** A single record's serialized size; the store refuses a larger value. */
+  documentBytes: 32 * 1024,
+  /** A guarded write's derived state (the rule guard); the write is refused above it. */
+  guardBytes: 30 * 1024,
+} as const;
+
+/**
+ * The per-record budget the guides give the session for records under rules, leaving guard
+ * headroom for operation metadata. Nothing enforces it on the page; the session keeps to it.
+ */
+export const SPACE_RECORD_BUDGET_BYTES = 26 * 1024;
+
 // What the session designed: the structure it chose and why, and the revisions it moved between.
 export const SPACE_LAYOUT_SCHEMA = {
   type: "object",
