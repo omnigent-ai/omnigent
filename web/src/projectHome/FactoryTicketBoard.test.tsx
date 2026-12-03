@@ -1695,6 +1695,7 @@ describe("Factory board groups", () => {
     capped = [],
     filters = () => true,
     groups = () => ["assignee", "kind"],
+    stages,
     override,
   }: {
     lanePages: TicketGroupLane[][];
@@ -1703,6 +1704,8 @@ describe("Factory board groups", () => {
     /** `null` leaves ticket_filters out, and `undefined` groups the list, as older servers do. */
     filters?: () => boolean | null;
     groups?: () => string[] | undefined;
+    /** Stages in place of the default Open and Done. */
+    stages?: { id: string; name: string; is_complete: boolean; outcome?: string | null }[];
     override?: (
       method: string,
       path: string,
@@ -1715,6 +1718,7 @@ describe("Factory board groups", () => {
       extraSettings: () => ({
         ticket_filters: filters() ?? undefined,
         ticket_filter_groups: groups(),
+        ...(stages && { stages: { stages } }),
       }),
       override: async (method, path, _body, url) => {
         const fromTest = await override?.(method, path, url);
@@ -1736,7 +1740,7 @@ describe("Factory board groups", () => {
           const values = url.searchParams.getAll("value");
           const lanes = values.map((value) => ({
             value,
-            stages: STAGE_IDS.map((id) => count(value, id)),
+            stages: (stages?.map((stage) => stage.id) ?? STAGE_IDS).map((id) => count(value, id)),
           }));
           return [200, { group, lanes }];
         }
@@ -1842,6 +1846,23 @@ describe("Factory board groups", () => {
     expect(paths.filter((path) => path.includes("kind=")).toSorted()).toEqual(
       cellQueries.map((query) => `${PROJECT}/tickets?${query}&limit=10`).toSorted(),
     );
+  });
+
+  it("marks grouped cards in a cancelled end stage as the stage columns do", async () => {
+    serveGroups({
+      lanePages: [[{ value: "bug", name: "Bug" }]],
+      cells: { "bug|cancelled": [[ticket({ title: "Dropped bug", stage_id: "cancelled" })]] },
+      stages: [
+        { id: "open", name: "Open", is_complete: false, outcome: null },
+        { id: "cancelled", name: "Cancelled", is_complete: true, outcome: "cancelled" },
+      ],
+    });
+    renderHome(true);
+    await chooseGroup("Group tickets into lanes", "Kind");
+    const card = await within(await laneCell("Bug", "Cancelled")).findByRole("link", {
+      name: /Dropped bug/,
+    });
+    expect(card).toHaveAttribute("data-cancelled");
   });
 
   it("pages each cell on its own and starts every cell again when the grouping changes", async () => {
