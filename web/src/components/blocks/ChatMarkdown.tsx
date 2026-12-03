@@ -70,6 +70,10 @@ import {
 import { resolveChatFilePath, useWorkspaceFileExists } from "@/hooks/useWorkspaceChangedFiles";
 import { usePullRequestInfoSnapshot } from "@/hooks/usePullRequests";
 import { showToast } from "@/components/ui/toast";
+import { FileCommandMenuItem } from "@/shell/fileCommands/FileCommandMenuItem";
+import { type FileCommandTarget, useFileCommandTarget } from "@/shell/fileCommands/target";
+import { useFileCommandsForTarget } from "@/shell/fileCommands/useFileCommands";
+import { useFileActionHostMounted } from "@/shell/fileCommands/fileActionStore";
 
 // Streamdown hands each component override the source hast node alongside the
 // element's own props. Overrides here spread their props onto a DOM element, so
@@ -100,6 +104,8 @@ interface WorkspaceFileOpener {
   copyPath: string;
   /** True when `open` shows a folder in the Files tree rather than a file. */
   isFolder: boolean;
+  /** What its file actions act on: the resolved path; null when the cited path doesn't resolve. */
+  targetPath: string | null;
 }
 
 /**
@@ -130,6 +136,8 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
   const resolution = cited ? resolveChatFilePath(cited, root, home) : null;
   const linkPath = resolution?.path ?? null;
   const copyPath = linkPath === null ? cited : (absoluteWorkspacePath(linkPath, root) ?? linkPath);
+  // Only paths accepted by the resolver get shared file actions.
+  const targetPath = linkPath;
 
   // Only relative paths can be in the changed-files list (it speaks
   // workspace-relative); an outside-workspace absolute is never a change.
@@ -149,6 +157,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       resolvedPath: linkPath,
       copyPath,
       isFolder: true,
+      targetPath,
     };
   }
 
@@ -168,6 +177,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       resolvedPath: linkPath ?? "",
       copyPath,
       isFolder: false,
+      targetPath,
     };
   }
   return {
@@ -183,6 +193,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
     resolvedPath: linkPath,
     copyPath,
     isFolder: false,
+    targetPath,
   };
 }
 
@@ -364,6 +375,7 @@ function WorkspaceFileLink({
     resolvedPath,
     copyPath,
     isFolder,
+    targetPath,
   } = useWorkspaceFileOpener(path, true);
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
@@ -455,7 +467,12 @@ function WorkspaceFileLink({
             : `Can't open ${path}: it doesn't resolve to an openable file path.`,
         );
       return (
-        <FileLinkContextMenu path={copyPath}>
+        <FileLinkContextMenu
+          copyPath={copyPath}
+          targetPath={targetPath}
+          directory={isFolder}
+          onOpen={null}
+        >
           <span
             role="button"
             tabIndex={0}
@@ -480,7 +497,12 @@ function WorkspaceFileLink({
     // Not verified yet (existence check still in flight, or it can't run), or
     // a folder with no Files tree to show it: plain text, with the path on hover.
     return (
-      <FileLinkContextMenu path={copyPath}>
+      <FileLinkContextMenu
+        copyPath={copyPath}
+        targetPath={targetPath}
+        directory={isFolder}
+        onOpen={null}
+      >
         <span className={className} title={title ?? path}>
           {children}
         </span>
@@ -499,7 +521,12 @@ function WorkspaceFileLink({
   // No href: the parked fragment would still navigate on cmd/middle-click, and
   // no URL opens the FileViewer. role/tabIndex/onKeyDown restore button semantics.
   const link = (
-    <FileLinkContextMenu path={copyPath}>
+    <FileLinkContextMenu
+      copyPath={copyPath}
+      targetPath={targetPath}
+      directory={isFolder}
+      onOpen={openWorkspaceFile}
+    >
       <a
         {...props}
         role="button"
@@ -579,8 +606,37 @@ function PullRequestRefLink({
   );
 }
 
+/**
+ * A file link's right-click menu: the shared file actions for a resolved path where a host runs
+ * them, as with the tabs sidebar; otherwise it copies the path as cited.
+ */
+function FileLinkContextMenu({
+  copyPath,
+  targetPath,
+  directory,
+  onOpen,
+  children,
+}: {
+  copyPath: string;
+  targetPath: string | null;
+  directory: boolean;
+  /** Opens the file at the cited position; `null` while the link can't open it. */
+  onOpen: (() => void) | null;
+  children: React.ReactElement;
+}) {
+  const hostMounted = useFileActionHostMounted();
+  if (!hostMounted || targetPath === null) {
+    return <CopyPathMenu path={copyPath}>{children}</CopyPathMenu>;
+  }
+  return (
+    <FileCommandsMenu path={targetPath} directory={directory} onOpen={onOpen}>
+      {children}
+    </FileCommandsMenu>
+  );
+}
+
 /** Right-click menu that copies the path a file link names. */
-function FileLinkContextMenu({ path, children }: { path: string; children: React.ReactElement }) {
+function CopyPathMenu({ path, children }: { path: string; children: React.ReactElement }) {
   const copyPath = () =>
     void copyText(path).then(
       () => toast.success("Copied path"),
@@ -597,6 +653,45 @@ function FileLinkContextMenu({ path, children }: { path: string; children: React
       </ContextMenuContent>
     </ContextMenu>
   );
+}
+
+/** The shared file actions for the file a link names. */
+function FileCommandsMenu({
+  path,
+  directory,
+  onOpen,
+  children,
+}: {
+  path: string;
+  directory: boolean;
+  onOpen: (() => void) | null;
+  children: React.ReactElement;
+}) {
+  const target = useFileCommandTarget(path, { directory });
+  if (!target) return children;
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
+      <ContextMenuContent>
+        <FileLinkMenuItems target={target} onOpen={onOpen} />
+      </ContextMenuContent>
+    </ContextMenu>
+  );
+}
+
+/** Mounted only while the menu is open, so links at rest don't derive their actions. */
+function FileLinkMenuItems({
+  target,
+  onOpen,
+}: {
+  target: FileCommandTarget;
+  onOpen: (() => void) | null;
+}) {
+  // Opening from the menu keeps the link's cited line.
+  const { commands, run } = useFileCommandsForTarget(target, { onOpen });
+  return commands.map((command) => (
+    <FileCommandMenuItem key={command.id} command={command} onRun={run} Item={ContextMenuItem} />
+  ));
 }
 
 function citesSamePlace(
