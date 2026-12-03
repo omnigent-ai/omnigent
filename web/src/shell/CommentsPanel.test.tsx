@@ -72,6 +72,34 @@ afterEach(cleanup);
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
+describe("CommentsPanel close control", () => {
+  it("closes through its header control when onClose is given", () => {
+    const onClose = vi.fn();
+    render(
+      <CommentsPanel
+        comments={[]}
+        addressedComments={[]}
+        activeSelection={null}
+        onAddComment={vi.fn()}
+        onAddressAll={vi.fn()}
+        onEditComment={vi.fn()}
+        onDeleteComment={vi.fn()}
+        onClickComment={vi.fn()}
+        canAddress={false}
+        addressPending={false}
+        onClose={onClose}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("has no close control when onClose is not given", () => {
+    renderPanel([], []);
+    expect(screen.queryByRole("button", { name: "Close comments" })).toBeNull();
+  });
+});
+
 describe("CommentsPanel copy-comment-link", () => {
   it("shows a link button for each open comment when onCopyCommentLink is provided", () => {
     renderPanel([makeComment("c1"), makeComment("c2")], [], vi.fn());
