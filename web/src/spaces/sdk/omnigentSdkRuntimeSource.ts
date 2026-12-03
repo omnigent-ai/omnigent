@@ -10,6 +10,7 @@
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
   SPACE_HELLO_MESSAGE_TYPE,
+  SPACE_LEAVING_MESSAGE_TYPE,
   SPACE_LIMITS,
   SPACE_METHOD_CAPABILITY,
   SPACE_MUTATING_METHODS,
@@ -18,8 +19,98 @@ import {
 
 export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   'use strict';
+  // A nested browsing context is a second window with its own constructors, so the frame
+  // refuses to create one: the markup and DOM APIs that make frames are wrapped before the
+  // space's script runs, and the wrappers cannot be replaced afterwards.
+  var FRAME_MARKUP_PATTERN = /<[/]?(iframe|frame|frameset|object|embed|portal|fencedframe)(?:[^a-z0-9_-]|$)/i;
+  var FRAME_NAME_PATTERN = /^(iframe|frame|frameset|object|embed|portal|fencedframe)$/i;
+  function refuseFrameMarkup(value) {
+    if (FRAME_MARKUP_PATTERN.test(String(value))) {
+      throw new Error('Frames are not available in a space.');
+    }
+  }
+  function refuseFrameName(value) {
+    if (FRAME_NAME_PATTERN.test(String(value).split(':').pop())) {
+      throw new Error('Frames are not available in a space.');
+    }
+  }
+  function guardMethod(owner, name, check) {
+    try {
+      var descriptor = Object.getOwnPropertyDescriptor(owner, name);
+      if (!descriptor || typeof descriptor.value !== 'function') return;
+      var original = descriptor.value;
+      Object.defineProperty(owner, name, {
+        value: function () {
+          check(arguments);
+          return original.apply(this, arguments);
+        },
+        writable: false,
+        configurable: false,
+        enumerable: descriptor.enumerable,
+      });
+    } catch (error) {
+      // A browser without the API, or one that does not allow redefining it.
+    }
+  }
+  function guardSetter(owner, name) {
+    try {
+      var descriptor = Object.getOwnPropertyDescriptor(owner, name);
+      if (!descriptor || !descriptor.set) return;
+      var set = descriptor.set;
+      Object.defineProperty(owner, name, {
+        get: descriptor.get,
+        set: function (value) {
+          refuseFrameMarkup(value);
+          return set.call(this, value);
+        },
+        configurable: false,
+        enumerable: descriptor.enumerable,
+      });
+    } catch (error) {
+      // A browser without the API, or one that does not allow redefining it.
+    }
+  }
+  function refuseAllMarkup(args) {
+    for (var i = 0; i < args.length; i += 1) refuseFrameMarkup(args[i]);
+  }
+  function refuseTransform() {
+    throw new Error('Frames are not available in a space.');
+  }
+  function refuseFrameNameAt(index) {
+    return function (args) {
+      refuseFrameName(args[index]);
+    };
+  }
+  [window.Element, window.ShadowRoot].forEach(function (owner) {
+    if (typeof owner !== 'function') return;
+    guardSetter(owner.prototype, 'innerHTML');
+    guardSetter(owner.prototype, 'outerHTML');
+    guardMethod(owner.prototype, 'insertAdjacentHTML', refuseAllMarkup);
+    guardMethod(owner.prototype, 'setHTMLUnsafe', refuseAllMarkup);
+  });
+  if (typeof window.Document === 'function') {
+    guardMethod(window.Document.prototype, 'write', refuseAllMarkup);
+    guardMethod(window.Document.prototype, 'writeln', refuseAllMarkup);
+    guardMethod(window.Document.prototype, 'createElement', refuseFrameNameAt(0));
+    guardMethod(window.Document.prototype, 'createElementNS', refuseFrameNameAt(1));
+    guardMethod(window.Document, 'parseHTMLUnsafe', refuseAllMarkup);
+  }
+  if (typeof window.Range === 'function') {
+    guardMethod(window.Range.prototype, 'createContextualFragment', refuseAllMarkup);
+  }
+  if (typeof window.DOMParser === 'function') {
+    guardMethod(window.DOMParser.prototype, 'parseFromString', refuseAllMarkup);
+  }
+  if (typeof window.DOMImplementation === 'function') {
+    guardMethod(window.DOMImplementation.prototype, 'createDocument', refuseFrameNameAt(1));
+  }
+  // A transform can build frame elements from a stylesheet, so no transform runs in a space.
+  if (typeof window.XSLTProcessor === 'function') {
+    guardMethod(window.XSLTProcessor.prototype, 'transformToDocument', refuseTransform);
+    guardMethod(window.XSLTProcessor.prototype, 'transformToFragment', refuseTransform);
+  }
   // WebRTC opens connections the frame's CSP does not cover, so its constructors go before the
-  // space's script runs. Best effort: a nested about:blank frame the space creates has its own.
+  // space's script runs. A frame the space creates would have its own, so none is created above.
   ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection', 'RTCIceTransport'].forEach(function (name) {
     try {
       Object.defineProperty(window, name, { value: undefined, writable: false, configurable: false });
@@ -1224,6 +1315,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     enumerable: true,
   });
   window.addEventListener('message', onWindowMessage);
+  // A navigation the frame starts reaches this point first; the host stops the frame on it.
+  window.addEventListener('beforeunload', function () {
+    window.parent.postMessage({ type: config.leavingType, frameId: config.frameId, nonce: config.nonce }, '*');
+  });
   window.parent.postMessage({ type: config.helloType, frameId: config.frameId, nonce: config.nonce }, '*');
 })`;
 
@@ -1255,6 +1350,7 @@ export function buildOmnigentSdkBootstrapScript({
     nonce,
     protocol: SPACE_PROTOCOL_VERSION,
     helloType: SPACE_HELLO_MESSAGE_TYPE,
+    leavingType: SPACE_LEAVING_MESSAGE_TYPE,
     connectType: SPACE_CONNECT_MESSAGE_TYPE,
     limits: SPACE_LIMITS,
     methodCapability: SPACE_METHOD_CAPABILITY,

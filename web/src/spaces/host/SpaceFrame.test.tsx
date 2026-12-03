@@ -17,7 +17,11 @@ import {
   selectionPopupPosition,
 } from "./SpaceFrame";
 import type { Space, SpaceContent } from "../api/spaceApi";
-import { SPACE_CONNECT_MESSAGE_TYPE, SPACE_HELLO_MESSAGE_TYPE } from "../sdk/spaceProtocol";
+import {
+  SPACE_CONNECT_MESSAGE_TYPE,
+  SPACE_HELLO_MESSAGE_TYPE,
+  SPACE_LEAVING_MESSAGE_TYPE,
+} from "../sdk/spaceProtocol";
 import { setOmnigentHostConfig, type SpaceFrameHostProps } from "@/lib/host";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
@@ -139,6 +143,18 @@ describe("buildSpaceFrameDocument", () => {
 
   it("adds a doctype to HTML without one", () => {
     expect(buildSpaceFrameDocument("<p>Hi</p>", "").startsWith("<!DOCTYPE html><meta")).toBe(true);
+  });
+
+  it("shows markup for nested frames as text rather than creating them", () => {
+    const document = buildSpaceFrameDocument(
+      '<p>Hi</p><iframe srcdoc="<b>x</b>"></iframe><FRAME src="a"><object data="b"></object>',
+      "",
+    );
+
+    expect(document).toContain('&lt;iframe srcdoc="<b>x</b>"');
+    expect(document).toContain('&lt;FRAME src="a"');
+    expect(document).toContain("&lt;object data");
+    expect(document).toContain("<p>Hi</p>");
   });
 
   it("sets a content security policy that lists no network sources", () => {
@@ -1222,6 +1238,22 @@ describe("SpaceFrame", () => {
       expect(responseFor("s2")).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
       expect(screen.queryByTestId("space-pending-input-popover")).toBeNull();
     });
+  });
+
+  it("stops a frame that announces it is leaving its page, before it goes", () => {
+    const { frame } = renderFrame();
+    const first = mountOf(frame());
+    const frameWindow = frame().contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...first });
+
+    greet(frameWindow, { type: SPACE_LEAVING_MESSAGE_TYPE, ...first });
+
+    expect(FakeMessageChannel.created[0].port1.close).toHaveBeenCalled();
+    expect(document.querySelector("iframe")).toBeNull();
+    expect(
+      screen.getByText("This space tried to leave its page, so Omnigent stopped it"),
+    ).toBeInTheDocument();
   });
 
   // Teardown after the navigation, not prevention: its request has already left by then.

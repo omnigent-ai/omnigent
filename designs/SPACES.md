@@ -217,14 +217,15 @@ The frame's write and action controls follow these: the SDK disables controls ma
 ## What space code can send out
 
 The frame's CSP is set to block every network request a page can make on its own: `fetch`,
-XHR, WebSockets, scripts, styles, fonts, images and other subresources, and forms. The tests
-check the policy the web app sets, not a browser enforcing it, so this rests on the browser's
-CSP and sandbox support. It cannot stop the
-space's document from navigating itself (setting `location`, for example), and browsers offer
-no policy that does: that navigation's request leaves the browser before the web app can react,
-and its URL can carry anything the space had read. Peer connections are another such channel:
-the policy sets no `webrtc` directive, since browsers that support one don't enforce it
-everywhere and the rest only warn about it. So treat space code as able to send out anything it can read:
+XHR, WebSockets, scripts, styles, fonts, images, and forms. Nested frames are refused, both in
+the space's markup and by the frame runtime, which wraps the APIs that create them. The app's
+own policy (`frame-src 'none'` in `web/index.html`) stops the frame's document from navigating to
+another page. If a frame starts to leave its page anyway, it reports that before its document
+goes, and the host stops it and says so. The frame's window has no peer connection constructor,
+and the policy sets no `webrtc` directive, since browsers that support one don't enforce it
+everywhere. The tests check the policy the web app sets, not a browser enforcing it, so this
+rests on the browser's CSP and sandbox support. So treat space code as able to send out anything
+it can read:
 
 - the space's own records and comments, which everyone the space is shared with can read
   anyway;
