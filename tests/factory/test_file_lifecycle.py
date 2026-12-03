@@ -259,13 +259,15 @@ def test_registration_rejects_a_project_deleted_after_authorization(
 def test_upload_admission_fails_without_waiting_or_writing(lifecycle: Any) -> None:
     service, files, blobs, project = lifecycle
     pending = _register(service, project)
-    for _ in range(4):
-        assert service._publications.acquire(blocking=False)
+    held = 0
+    while service._publications.acquire(blocking=False):
+        held += 1
+    assert held == (1 if files._engine.dialect.name == "sqlite" else 4)
     try:
         with pytest.raises(OmnigentError, match="Too many file uploads"):
             service.publish(project, pending.id, b"notes", blobs)
     finally:
-        for _ in range(4):
+        for _ in range(held):
             service._publications.release()
     assert files.get(pending.id).session_id == scope(project, "pending")
     assert not blobs.exists(pending.id)

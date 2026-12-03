@@ -84,7 +84,8 @@ class FactoryFileLifecycle:
         self._read = make_named_managed_session_maker(
             file_store._engine, query_name_prefix="omnigent.factory.files"
         )
-        self._publications = threading.BoundedSemaphore(4)
+        publications = 1 if file_store._engine.dialect.name == "sqlite" else 4
+        self._publications = threading.BoundedSemaphore(publications)
 
     def register(
         self,
