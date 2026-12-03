@@ -220,7 +220,7 @@ export async function clearProjectTickets(
     onProgress?.(progress.remaining);
     if (progress.remaining === 0) return;
     const noProgress = progress.removed_rows > 0 ? 0 : stalled + 1;
-    if (batch >= 499 || noProgress >= 10) {
+    if (batch >= 12_499 || noProgress >= 10) {
       throw new Error(
         "Ticket cleanup is incomplete. Try again to continue; the project was not deleted.",
       );

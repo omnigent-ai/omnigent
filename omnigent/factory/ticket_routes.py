@@ -19,7 +19,12 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from omnigent.factory import inbox, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
 from omnigent.factory.module import gate
-from omnigent.factory.ticket_store import EVENT_PAGE_MAX, RELATED_IDS_MAX, TICKET_PAGE_MAX
+from omnigent.factory.ticket_store import (
+    DELETE_BATCH,
+    EVENT_PAGE_MAX,
+    RELATED_IDS_MAX,
+    TICKET_PAGE_MAX,
+)
 from omnigent.server.auth import LEVEL_EDIT
 
 #: Default page of the ticket and activity listings.
@@ -138,14 +143,22 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         factory = factory_for(request, caller.project.user_id)
         return await asyncio.to_thread(action, factory, caller, *args, **kwargs)
 
-    @router.post(tickets_path + ":delete-all")
+    @router.post(
+        tickets_path + ":delete-all",
+        description=(
+            "Preview or delete one bounded batch, for a human owner or Manager. "
+            "Repeat until remaining is zero before deleting a Factory project. "
+            f"Each write removes at most {DELETE_BATCH:,} rows; dry_run never changes data."
+        ),
+    )
     async def delete_all_tickets(
         request: Request, project_id: str, dry_run: bool = False
     ) -> dict[str, int]:
         """Preview or delete one bounded batch, for a human owner or Manager.
 
         Repeat until ``remaining`` is zero before DELETE of a Factory project.
-        Each write removes at most 5,000 rows; ``dry_run`` never changes data.
+        Each write uses the ticket store's ``DELETE_BATCH`` row limit.
+        ``dry_run`` never changes data.
         """
         caller = await require_project(request, project_id, access, cleanup=True)
         factory = request.app.state.factory
