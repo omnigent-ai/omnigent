@@ -1076,7 +1076,7 @@ class SqlProjectTicket(OmnigentBase):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
-    # Maintained on ticket writes; ordinary reads defer these until filtered lanes ship.
+    # Maintained on ticket writes; ordinary reads defer this until filtered lanes ship.
     # Owner ids compare exactly on MySQL too. Its default collation ignores case
     # and accents, so one owner filter or lane could match several people.
     owner_id: Mapped[str | None] = mapped_column(
@@ -1088,17 +1088,11 @@ class SqlProjectTicket(OmnigentBase):
         deferred=True,
         deferred_raiseload=True,
     )
-    assignee_id: Mapped[str | None] = mapped_column(
-        Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
-    )
-    kind: Mapped[str | None] = mapped_column(
-        String(64).evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
-    )
 
     __table_args__ = (
         *sqlite_value_checks(
             "project_tickets",
-            text_chars={"stage_id": 64, "requested_by": 256, "owner_id": 256, "kind": 64},
+            text_chars={"stage_id": 64, "requested_by": 256, "owner_id": 256},
             binary_bytes={
                 "title": PROJECT_TICKET_TITLE_MAX_STORED_BYTES,
                 "description": PROJECT_TICKET_DESCRIPTION_MAX_STORED_BYTES,
@@ -1106,7 +1100,7 @@ class SqlProjectTicket(OmnigentBase):
                 "related_ids": PROJECT_TICKET_RELATED_IDS_MAX_STORED_BYTES,
                 "latest_update": PROJECT_TICKET_LATEST_UPDATE_MAX_STORED_BYTES,
             },
-            uuids=("project_id", "id", "assignee_id"),
+            uuids=("project_id", "id"),
             integers=(
                 "workspace_id",
                 "comment_count",
@@ -1131,24 +1125,6 @@ class SqlProjectTicket(OmnigentBase):
             "workspace_id",
             "project_id",
             "owner_id",
-            "stage_id",
-            "created_at",
-            "id",
-        ),
-        Index(
-            "ix_project_tickets_assignee",
-            "workspace_id",
-            "project_id",
-            "assignee_id",
-            "stage_id",
-            "created_at",
-            "id",
-        ),
-        Index(
-            "ix_project_tickets_kind",
-            "workspace_id",
-            "project_id",
-            "kind",
             "stage_id",
             "created_at",
             "id",

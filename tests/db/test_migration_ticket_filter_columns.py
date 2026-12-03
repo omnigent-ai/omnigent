@@ -22,7 +22,7 @@ from omnigent.db.db_models import (
     SqlProjectTicketSession,
     workspace_scope,
 )
-from omnigent.db.utils import _build_alembic_config, _run_migrations
+from omnigent.db.utils import _build_alembic_config
 from omnigent.factory import ticket_store
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 
@@ -78,7 +78,8 @@ def previous_revision_engine(tmp_path: Path) -> Iterator[sa.Engine]:
                 if index.name in _INDEXES:
                     table.indexes.remove(index)
             for column in _COLUMNS:
-                table._columns.remove(table.c[column])
+                if column in table.c:
+                    table._columns.remove(table.c[column])
             # Table copies lose the SQLite-only guards on these value checks.
             # CockroachDB's old schema has none of these constraints.
             for copied_table in metadata.tables.values():
@@ -218,7 +219,11 @@ def test_upgrade_preserves_rows_and_downgrade_can_upgrade_again(
     with workspace_scope(0), Session(engine) as session:
         row = session.get(SqlProjectTicket, (0, ticket.project_id, ticket.id))
         assert row is not None
-        row.owner_id, row.assignee_id, row.kind = "owner@example.com", uuid4().hex, "task"
+        row.owner_id = "owner@example.com"
+        session.execute(
+            sa.text("UPDATE project_tickets SET assignee_id = :assignee, kind = 'task'"),
+            {"assignee": uuid4().bytes},
+        )
         session.commit()
     populated = _ticket_schema_and_rows(engine)
     _migrate(engine, "downgrade", _PREVIOUS)
@@ -372,7 +377,7 @@ def test_downgrade_in_caller_owned_transaction(postgres_revision_engine: sa.Engi
 
 def test_model_defers_unset_filter_columns() -> None:
     mapper = sa.inspect(SqlProjectTicket)
-    for name in _COLUMNS:
+    for name in ("owner_id",):
         prop = mapper.attrs[name]
         assert prop.deferred and prop.raiseload
         column = SqlProjectTicket.__table__.c[name]
@@ -456,19 +461,17 @@ def test_ticket_store_reads_before_and_writes_after_filter_columns(
         with Session(engine) as session:
             row = session.get(SqlProjectTicket, (0, ticket.project_id, ticket.id))
             assert row is not None
-            for name in _COLUMNS:
+            for name in ("owner_id",):
                 with pytest.raises(sa.exc.InvalidRequestError, match="raiseload"):
                     getattr(row, name)
-            row.owner_id, row.assignee_id, row.kind = "owner@example.com", uuid4().hex, None
-            expected = (row.owner_id, row.assignee_id, row.kind)
+            row.owner_id = "owner@example.com"
+            expected = row.owner_id
             session.commit()
         with Session(engine) as session:
             loaded = session.execute(
-                sa.select(SqlProjectTicket).options(
-                    *(undefer(getattr(SqlProjectTicket, name)) for name in _COLUMNS)
-                )
+                sa.select(SqlProjectTicket).options(undefer(SqlProjectTicket.owner_id))
             ).scalar_one()
-            assert (loaded.owner_id, loaded.assignee_id, loaded.kind) == expected
+            assert loaded.owner_id == expected
 
 
 @pytest.fixture(params=["sqlite", "cloudflare_d1+local_sqlite"])
@@ -574,7 +577,7 @@ def test_autocommitting_downgrade_preserves_rows_across_interruption(
                 conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
                 == expected
             )
-        _run_migrations(engine, engine.url.render_as_string(hide_password=False))
+        _migrate(engine, "upgrade", _REVISION)
         assert _ticket_schema_and_rows(engine) == upgraded
         _migrate(engine, "downgrade", _PREVIOUS)
     finally:

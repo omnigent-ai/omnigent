@@ -1496,10 +1496,3 @@ def test_kind_labels_preserved_without_a_filter_projection(
     assert result["labels"] == [label]
     result = tickets.update_ticket(factory, caller, ticket, title="Retitled")
     assert result["labels"] == [label]
-    with factory.tickets._session("inspect_kind_projection") as session:
-        rows = session.execute(
-            select(SqlProjectTicket.id, SqlProjectTicket.kind).where(
-                SqlProjectTicket.project_id == project.id
-            )
-        )
-        assert dict(rows.all()) == {created["id"]: None, ticket: None}

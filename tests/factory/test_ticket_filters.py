@@ -64,9 +64,7 @@ def _columns(tickets: SqlAlchemyProjectTicketStore, project: str, ticket: str) -
     with tickets._session("inspect_ticket_filters") as session:
         return tuple(
             session.execute(
-                select(
-                    SqlProjectTicket.owner_id, SqlProjectTicket.assignee_id, SqlProjectTicket.kind
-                ).where(
+                select(SqlProjectTicket.owner_id).where(
                     SqlProjectTicket.workspace_id == ticket_store.current_workspace_id(),
                     SqlProjectTicket.project_id == project,
                     SqlProjectTicket.id == ticket,
@@ -110,7 +108,7 @@ def test_every_writer_keeps_only_the_owner_filter(
                 actor=ACTOR,
                 session_ids=UUID_SESSION_IDS,
             )
-    assert _columns(tickets, project, ticket) == (requested_by, None, None)
+    assert _columns(tickets, project, ticket) == (requested_by,)
     assert tickets.get_ticket(project, ticket).labels == labels
 
 
@@ -145,7 +143,7 @@ def test_projection_write_avoids_extra_flush_and_unused_project_read(
     assert sum(statement.startswith("UPDATE project_tickets") for statement in statements) == 1
     project_reads = [statement for statement in statements if "FROM projects" in statement]
     assert project_reads == []
-    assert _columns(tickets, project, ticket) == (OWNER, None, None)
+    assert _columns(tickets, project, ticket) == (OWNER,)
 
 
 def test_legacy_missing_label_value_survives_a_write(
@@ -156,5 +154,5 @@ def test_legacy_missing_label_value_survives_a_write(
         row = session.get(SqlProjectTicket, (0, project, ticket))
         row.labels = [{"key": "kind"}]
     tickets.update_ticket(project, ticket, actor=ACTOR, title="Renamed")
-    assert _columns(tickets, project, ticket)[2] is None
+    assert _columns(tickets, project, ticket) == (OWNER,)
     assert tickets.get_ticket(project, ticket).labels == [{"key": "kind"}]
