@@ -9,6 +9,8 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useMemo } from "react";
+import { GitCompareIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { isPinnedTab } from "./pinnedTabs";
@@ -60,9 +62,12 @@ import { LOCAL_RECONNECT_DESCRIPTION, LOCAL_RECONNECT_TITLE } from "@/shell/Reco
 import {
   isCommandAvailable,
   isCommandListed,
+  type PaletteCommand,
+  usePaletteCommands,
   usePaletteCommandsStore,
 } from "@/store/paletteCommands";
 import { usePullRequestListCounts } from "@/store/pullRequestListCounts";
+import { useOwnsPaneCommands } from "@/store/PaletteCommandScope";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 
 import type { WorkspacePlaceViewProps } from "./placeViews/WorkspacePlaceView";
@@ -88,12 +93,36 @@ import { placeIdentity } from "./workspacePlace";
 const placeViews = vi.hoisted(() => ({
   latest: new Map<string, WorkspacePlaceViewProps>(),
   bySession: new Map<string, WorkspacePlaceViewProps>(),
+  /** The views whose ⌘K command ran, by the key `latest` keeps them under. */
+  ran: [] as string[],
+  /** Whether each view owns its own keys now, such as a pull request's `/` and stack steps. */
+  owns: new Map<string, boolean>(),
 }));
 vi.mock("./placeViews/WorkspacePlaceView", () => ({
   WorkspacePlaceView: (props: WorkspacePlaceViewProps) => {
     const place = props.place;
-    placeViews.latest.set(`${place.kind}:${"path" in place ? (place.path ?? "") : ""}`, props);
+    const key = `${place.kind}:${"path" in place ? (place.path ?? "") : ""}`;
+    placeViews.latest.set(key, props);
     placeViews.bySession.set(props.conversationId, props);
+    placeViews.owns.set(key, useOwnsPaneCommands());
+    // A Diffs view offers ⌘K a command under one source per session while it's on screen.
+    const offers = place.kind === "changes" && props.active;
+    const commands = useMemo(
+      (): PaletteCommand[] =>
+        offers
+          ? [
+              {
+                id: "stub-diffs-command",
+                label: "Stub Diffs Command",
+                icon: GitCompareIcon,
+                keywords: [],
+                run: () => void placeViews.ran.push(key),
+              },
+            ]
+          : [],
+      [offers, key],
+    );
+    usePaletteCommands(`stub-diffs:${props.conversationId}`, "Diffs", commands);
     return <div data-testid="place-view-stub" />;
   },
 }));
@@ -254,6 +283,8 @@ beforeEach(() => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
   placeViews.latest.clear();
   placeViews.bySession.clear();
+  placeViews.ran.length = 0;
+  placeViews.owns.clear();
   floatingPanes.on = false;
   floatingPanes.wide = true;
 });
@@ -2821,6 +2852,163 @@ describe("a tab shown as a pane", () => {
     await waitFor(() => expect(paneFile().active).toBe(true));
     expect(paneFile().keyboardTarget).toBe(false);
     expect(sidebarFiles().keyboardTarget).toBe(true);
+  });
+
+  it("keeps the focused pane's commands while ⌘K or a menu takes focus", async () => {
+    const conversationId = "s-pane-keyboard-palette";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    const { store } = workspaceTabsSession(conversationId);
+    let fileTab = "";
+    await act(async () => {
+      const opened = await store.open(
+        { place: { kind: "files", path: "src/a.ts" } },
+        { opener: "user", disposition: "new" },
+      );
+      if (opened.ok) fileTab = opened.tabId;
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    const host = newHost();
+    act(() => {
+      openTabAsPane(conversationId, fileTab, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, fileTab, host);
+    });
+    const sidebarFiles = () => placeViews.latest.get("files:")!;
+    const paneFile = () => placeViews.latest.get("files:src/a.ts")!;
+    const inPane = host.appendChild(document.createElement("button"));
+    act(() => inPane.focus());
+    expect(paneFile().keyboardTarget).toBe(true);
+
+    // ⌘K opens over everything and takes focus; the pane still owns what it lists.
+    for (const role of ["dialog", "menu"]) {
+      const layer = newHost();
+      layer.setAttribute("role", role);
+      layer.setAttribute("data-state", "open");
+      const input = layer.appendChild(document.createElement("input"));
+      act(() => input.focus());
+      expect(paneFile().keyboardTarget).toBe(true);
+      expect(sidebarFiles().keyboardTarget).toBe(false);
+      // It closes, returning focus to the pane.
+      act(() => {
+        layer.remove();
+        inPane.focus();
+      });
+      expect(paneFile().keyboardTarget).toBe(true);
+    }
+
+    // A Select opened from ⌘K lists its options outside the dialog; the pane keeps them still.
+    const palette = newHost();
+    palette.setAttribute("role", "dialog");
+    palette.setAttribute("data-state", "open");
+    const trigger = palette.appendChild(document.createElement("button"));
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.setAttribute("aria-controls", "palette-select");
+    const list = newHost();
+    list.setAttribute("role", "listbox");
+    list.id = "palette-select";
+    const option = list.appendChild(document.createElement("div"));
+    option.setAttribute("role", "option");
+    option.tabIndex = -1;
+    act(() => trigger.focus());
+    act(() => option.focus());
+    expect(paneFile().keyboardTarget).toBe(true);
+    act(() => trigger.focus());
+    expect(paneFile().keyboardTarget).toBe(true);
+    act(() => {
+      palette.remove();
+      list.remove();
+      inPane.focus();
+    });
+    expect(paneFile().keyboardTarget).toBe(true);
+
+    // Focus moving into the sidebar itself still hands its tab the commands.
+    act(() => screen.getByRole("tab", { name: /^Files/ }).focus());
+    expect(sidebarFiles().keyboardTarget).toBe(true);
+    expect(paneFile().keyboardTarget).toBe(false);
+  });
+
+  it("leaves a sidebar pull request its own keys only while no pane has focus", async () => {
+    const conversationId = "s-pane-pull-keys";
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: AGENT_KEY,
+        permissionLevel: LEVEL_OWNER,
+        showGithubTab: true,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    let fileTab = "";
+    await act(async () => {
+      const opened = await store.open(
+        { place: { kind: "files", path: "src/a.ts" } },
+        { opener: "user", disposition: "new" },
+      );
+      if (opened.ok) fileTab = opened.tabId;
+      await store.open({ place: { kind: "pulls" } }, { opener: "user", disposition: "new" });
+    });
+    const host = newHost();
+    act(() => {
+      openTabAsPane(conversationId, fileTab, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, fileTab, host);
+    });
+    await waitFor(() => expect(placeViews.latest.get("pulls:")?.active).toBe(true));
+    expect(placeViews.owns.get("pulls:")).toBe(true);
+    expect(placeViews.owns.get("files:src/a.ts")).toBe(false);
+
+    // With focus in the Files pane, `/` and the stack-step keys aren't the pull request's.
+    const inPane = host.appendChild(document.createElement("button"));
+    act(() => inPane.focus());
+    expect(placeViews.owns.get("pulls:")).toBe(false);
+    expect(placeViews.owns.get("files:src/a.ts")).toBe(true);
+  });
+
+  it("gives two Diffs views, a pane and the sidebar's, one command each, kept as the other closes", async () => {
+    const conversationId = "s-pane-two-diffs";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    const { store } = workspaceTabsSession(conversationId);
+    let paneTab = "";
+    let sidebarTab = "";
+    await act(async () => {
+      const pane = await store.open(
+        { place: { kind: "changes", path: "b.ts", fileTab: true } },
+        { opener: "user", disposition: "new" },
+      );
+      if (pane.ok) paneTab = pane.tabId;
+      const sidebar = await store.open(
+        { place: { kind: "changes" } },
+        { opener: "user", disposition: "new" },
+      );
+      if (sidebar.ok) sidebarTab = sidebar.tabId;
+    });
+    const host = newHost();
+    act(() => {
+      openTabAsPane(conversationId, paneTab, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, paneTab, host);
+    });
+    await waitFor(() => expect(placeViews.latest.get("changes:b.ts")?.active).toBe(true));
+    expect(placeViews.latest.get("changes:")?.active).toBe(true);
+    const diffsCommands = () =>
+      registeredPaletteCommands().filter((command) => command.label === "Stub Diffs Command");
+    // The view this run reached: the command must answer each run, not repeat an earlier one.
+    const runDiffsCommand = () => {
+      const offered = diffsCommands();
+      expect(offered).toHaveLength(1);
+      const before = placeViews.ran.length;
+      act(() => void offered[0].run());
+      expect(placeViews.ran).toHaveLength(before + 1);
+      return placeViews.ran.at(-1);
+    };
+
+    // The sidebar's Diffs view owns the command until focus moves into the pane's.
+    expect(runDiffsCommand()).toBe("changes:");
+    const inPane = host.appendChild(document.createElement("button"));
+    act(() => inPane.focus());
+    expect(runDiffsCommand()).toBe("changes:b.ts");
+
+    // Closing the sidebar's Diffs tab leaves the pane's command in place.
+    await act(async () => void (await store.close(sidebarTab)));
+    await waitFor(() => expect(store.findTab(sidebarTab)).toBeUndefined());
+    expect(runDiffsCommand()).toBe("changes:b.ts");
   });
 
   it("opens the selected tab as a pane from ⌘K, through the same command", async () => {
