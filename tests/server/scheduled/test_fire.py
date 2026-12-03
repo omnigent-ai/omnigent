@@ -3113,6 +3113,20 @@ async def test_continue_sends_the_prompt_into_the_session(
 
 
 @pytest.mark.asyncio
+async def test_continue_accepts_prompt_text_that_looks_like_a_bypass_flag() -> None:
+    session = _continued_session(
+        terminal_launch_args=["--append-system-prompt=--dangerously-skip-permissions"]
+    )
+    conv_store = _ExistingConversationStore(session)
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(permission_mode="auto")})
+
+    launched = await _fire_once(_deps(store, conversation_store=conv_store))
+
+    assert [conv.id for conv in launched] == ["conv_prev"]
+    assert [run["status"] for run in store.runs] == ["succeeded"]
+
+
+@pytest.mark.asyncio
 async def test_continue_without_a_session_creates_one_and_keeps_it() -> None:
     conv_store = FakeConversationStore()
     store = FakeScheduledTaskStore(rows={"task_1": _task(session_mode="continue")})
@@ -4820,6 +4834,9 @@ async def test_sdk_agent_default_mode_gates_a_continued_session(
         ),
         ({}, ["--permission-mode=auto"], None),
         ({}, ["--sandbox=read-only", "--ask-for-approval=on-request"], None),
+        # Other options keep their values intact, even when they look like flags.
+        ({}, ["--append-system-prompt=--dangerously-skip-permissions"], None),
+        ({}, ["--system-prompt=--yolo"], None),
         (
             {"omnigent.claude_native.permission_mode": "auto"},
             ["--permission-mode=bypassPermissions"],

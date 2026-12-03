@@ -1513,6 +1513,9 @@ _APPROVAL_SKIPPING_LAUNCH_ARGS: tuple[tuple[str, ...], ...] = (
     ("--dangerously-bypass-approvals-and-sandbox",),
     ("--ask-for-approval", "never"),
 )
+_APPROVAL_SKIPPING_VALUE_OPTIONS = frozenset(
+    arg for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS for arg in needle[:-1] if arg.startswith("--")
+)
 
 
 def launch_args_skip_approval(launch_args: Sequence[str]) -> bool:
@@ -1533,11 +1536,15 @@ def session_approval_skipping_mode(conv: Conversation) -> str | None:
         return claude_mode if claude_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
     if conv.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
         return "bypass"
-    # The CLIs read ``--option=value`` the same as ``--option value``.
+    # Normalize permission options without exposing other options' values as flags.
     launch_args = [
         part
         for arg in getattr(conv, "terminal_launch_args", None) or []
-        for part in (arg.split("=", 1) if arg.startswith("--") else [arg])
+        for part in (
+            arg.split("=", 1)
+            if arg.partition("=")[0] in _APPROVAL_SKIPPING_VALUE_OPTIONS
+            else [arg]
+        )
     ]
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(launch_args, needle):
