@@ -4,11 +4,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
+import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
+from omnigent.harnesses.muse_native.bridge import inject_user_message
 from omnigent.inner.muse.msp_transport import MspTransport
 from omnigent.inner.muse.muse_executor import (
     MuseTextDelta,
@@ -121,6 +127,136 @@ async def run_validation(muse_bin: str) -> None:
             await transport.close()
 
 
+def tmux_capture(env: dict[str, str], socket_name: str, target: str) -> str:
+    result = subprocess.run(
+        ["tmux", "-L", socket_name, "capture-pane", "-p", "-t", target],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    return result.stdout if result.returncode == 0 else ""
+
+
+def validate_native_tui_injection(muse_bin: str) -> None:
+    tmux_bin = shutil.which("tmux")
+    if not tmux_bin:
+        report("positive native TUI injection", False, "tmux is not installed")
+        return
+
+    with tempfile.TemporaryDirectory() as root:
+        root_path = Path(root)
+        socket_name = f"muse-validation-{os.getpid()}"
+        target = "validation:0.0"
+        run_cwd = root_path / "cwd"
+        run_cwd.mkdir()
+        env = os.environ.copy()
+        env.update(
+            {
+                "TMUX_TMPDIR": root,
+                "XDG_DATA_HOME": str(root_path / "xdg-data"),
+                "XDG_CONFIG_HOME": str(root_path / "xdg-config"),
+            }
+        )
+        env.pop("TMUX", None)
+        command = f"cd {shlex.quote(str(run_cwd))} && exec " + shlex.join(
+            [muse_bin, "--provider", "echo", "--echo-delay-ms", "1", "--trust-workspace"]
+        )
+        started = subprocess.run(
+            [
+                tmux_bin,
+                "-L",
+                socket_name,
+                "new-session",
+                "-d",
+                "-s",
+                "validation",
+                "-x",
+                "120",
+                "-y",
+                "30",
+                command,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if started.returncode != 0:
+            report(
+                "positive native TUI injection",
+                False,
+                f"tmux session did not start: {started.stderr.strip()[:160]}",
+            )
+            return
+        try:
+            socket_path = next(root_path.glob(f"tmux-*/{socket_name}"), None)
+            if socket_path is None:
+                report("positive native TUI injection", False, "tmux socket did not appear")
+                return
+
+            deadline = time.monotonic() + 8
+            pane = ""
+            while time.monotonic() < deadline:
+                pane = tmux_capture(env, socket_name, target)
+                if "Muse Code" in pane and "❯" in pane:
+                    break
+                time.sleep(0.2)
+            if "Muse Code" not in pane:
+                report("positive native TUI injection", False, "Muse TUI did not render")
+                return
+
+            bridge_dir = root_path / "bridge"
+            bridge_dir.mkdir()
+            (bridge_dir / "tmux.json").write_text(
+                json.dumps({"socket": str(socket_path), "target": target}),
+                encoding="utf-8",
+            )
+            marker = f"muse-native-validation-{os.getpid()}"
+            inject_user_message(bridge_dir, content=marker, timeout_s=3)
+            deadline = time.monotonic() + 5
+            pane = tmux_capture(env, socket_name, target)
+            while marker not in pane or f"echo: {marker}" not in pane:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.2)
+                pane = tmux_capture(env, socket_name, target)
+            report(
+                "positive native TUI injection",
+                f"echo: {marker}" in pane,
+                "submitted draft reached the echo provider"
+                if f"echo: {marker}" in pane
+                else f"echo missing in pane tail {pane[-240:]!r}",
+            )
+        finally:
+            subprocess.run(
+                [tmux_bin, "-L", socket_name, "kill-server"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+
+    with tempfile.TemporaryDirectory() as empty_root:
+        try:
+            inject_user_message(Path(empty_root), content="should not send", timeout_s=0.1)
+        except RuntimeError as exc:
+            report(
+                "negative missing tmux target",
+                "not ready" in str(exc),
+                f"rejected as {str(exc)[:160]}",
+            )
+        else:
+            report(
+                "negative missing tmux target",
+                False,
+                "injection unexpectedly succeeded without tmux coordinates",
+            )
+
+
 def main() -> int:
     muse_bin = shutil.which("muse") or str(Path.home() / ".local" / "bin" / "muse")
     if not Path(muse_bin).is_file():
@@ -128,6 +264,7 @@ def main() -> int:
         return 1
     try:
         asyncio.run(run_validation(muse_bin))
+        validate_native_tui_injection(muse_bin)
     except Exception as exc:  # noqa: BLE001 - validation must print one unambiguous failure
         report("muse validation runtime", False, f"{type(exc).__name__}: {exc}")
     return 1 if _FAILURES else 0

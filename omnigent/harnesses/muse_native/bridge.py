@@ -31,6 +31,10 @@ _TMUX_FILENAME = "tmux.json"
 _BRIDGE_ROOT_NAME = "muse-native"
 _TMUX_TIMEOUT_S = 10.0
 _INJECT_POLL_INTERVAL_S = 0.2
+_PASTE_COMMIT_TIMEOUT_S = 3.0
+_PASTE_SETTLE_S = 0.1
+_SUBMIT_VERIFY_TIMEOUT_S = 5.0
+_ENTER_RETRY_INTERVAL_S = 0.35
 
 
 @dataclass(frozen=True)
@@ -138,13 +142,82 @@ def _run_tmux(
     )
 
 
+def _capture_pane(coords: MuseTmuxTarget) -> str:
+    """Return the visible pane text, or an empty string when capture fails."""
+    result = _run_tmux(coords, "capture-pane", "-p", "-t", coords.target)
+    if result.returncode != 0:
+        return ""
+    return result.stdout
+
+
+def _submit_needle(content: str) -> str:
+    """Return a short tail-line marker used to recognize the composed draft."""
+    for line in reversed(content.splitlines()):
+        stripped = line.strip()
+        if len(stripped) >= 2:
+            return stripped[:20]
+    stripped = content.strip()
+    return stripped[:20] if len(stripped) >= 2 else ""
+
+
+def _is_horizontal_rule(line: str) -> bool:
+    stripped = line.strip()
+    return len(stripped) >= 10 and set(stripped) == {"─"}
+
+
+def _composer_has_needle(pane: str, needle: str) -> bool:
+    """Return whether *needle* is inside Muse's bottom composer, not transcript output."""
+    if not needle:
+        return False
+    lines = pane.splitlines()
+    rules = [index for index, line in enumerate(lines) if _is_horizontal_rule(line)]
+    if len(rules) < 2:
+        return False
+    composer = lines[rules[-2] + 1 : rules[-1]]
+    return any(needle in line for line in composer)
+
+
+def _await_draft_commit(coords: MuseTmuxTarget, needle: str) -> str:
+    """Wait until the pasted draft is visible in the composer."""
+    deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
+    pane = _capture_pane(coords)
+    while needle and not _composer_has_needle(pane, needle) and time.monotonic() < deadline:
+        time.sleep(_INJECT_POLL_INTERVAL_S)
+        pane = _capture_pane(coords)
+    return pane
+
+
+def _send_enter(coords: MuseTmuxTarget) -> None:
+    submitted = _run_tmux(coords, "send-keys", "-t", coords.target, "Enter")
+    if submitted.returncode != 0:
+        raise RuntimeError(f"tmux send-keys Enter failed: {submitted.stderr.strip()}")
+
+
+def _verify_submit(coords: MuseTmuxTarget, needle: str) -> None:
+    """Re-send Enter while the verified draft remains in the composer."""
+    if not needle:
+        return
+    deadline = time.monotonic() + _SUBMIT_VERIFY_TIMEOUT_S
+    while time.monotonic() < deadline:
+        time.sleep(_INJECT_POLL_INTERVAL_S)
+        if not _composer_has_needle(_capture_pane(coords), needle):
+            return
+        time.sleep(_ENTER_RETRY_INTERVAL_S)
+        if not _composer_has_needle(_capture_pane(coords), needle):
+            return
+        _send_enter(coords)
+    raise RuntimeError(
+        "Muse did not accept the submitted message (the draft is still in the composer)"
+    )
+
+
 def inject_user_message(
     bridge_dir: Path,
     *,
     content: str,
     timeout_s: float = 30.0,
 ) -> None:
-    """Inject *content* into the running Muse TUI pane via bracketed paste + Enter."""
+    """Inject *content* into the running Muse TUI pane via bracketed paste + verified Enter."""
     deadline = time.monotonic() + timeout_s
     coords = read_tmux_target(bridge_dir)
     while (coords is None or not coords.socket.exists()) and time.monotonic() < deadline:
@@ -174,9 +247,13 @@ def inject_user_message(
         _run_tmux(coords, "delete-buffer", "-b", buffer_name)
         raise
 
-    submitted = _run_tmux(coords, "send-keys", "-t", coords.target, "Enter")
-    if submitted.returncode != 0:
-        raise RuntimeError(f"tmux send-keys Enter failed: {submitted.stderr.strip()}")
+    needle = _submit_needle(content)
+    pane = _await_draft_commit(coords, needle)
+    draft_seen = bool(needle) and _composer_has_needle(pane, needle)
+    time.sleep(_PASTE_SETTLE_S)
+    _send_enter(coords)
+    if draft_seen:
+        _verify_submit(coords, needle)
 
 
 def inject_interrupt(bridge_dir: Path) -> None:
