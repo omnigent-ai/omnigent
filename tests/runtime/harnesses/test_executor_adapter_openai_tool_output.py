@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
@@ -33,21 +34,23 @@ class _DispatchCtx:
         return self._output
 
 
-async def _callback_output(ctx: _DispatchCtx, *, tool_name: str = "sys_space_read") -> Any:
-    """Return what the SDK's FunctionTool callback hands back for one tool call.
+async def _tool_turn(
+    tool_executor: Callable[[str, dict[str, Any]], Awaitable[Any]],
+    *,
+    tool_name: str = "sys_space_read",
+) -> tuple[Any, str]:
+    """Run one FunctionTool callback and return ``(callback value, model text)``.
 
-    The SDK keeps this value on the tool-output item for result classification.
-    Wiring mirrors ``ExecutorAdapter.run_turn``: the adapter's stable bridge is installed
-    on the executor and reads the current turn's ctx at call time.
+    The callback value is what the SDK keeps on the tool-output item for classification;
+    the model text is that value after the SDK's own conversion to a function-call output.
     """
+    from agents.items import ItemHelpers
+    from openai.types.responses import ResponseFunctionToolCall
+
     from omnigent.inner.openai_agents_sdk_executor import _ensure_agents_sdk
 
     executor = OpenAIAgentsSDKExecutor(client=object())
-    adapter = ExecutorAdapter(executor_factory=lambda: executor)
-    executor._tool_executor = adapter._stable_tool_executor  # type: ignore[assignment]
-    adapter._current_ctx = ctx  # type: ignore[assignment]
-    adapter._current_agent = "agent"
-
+    executor._tool_executor = tool_executor  # type: ignore[assignment]
     tools = executor._build_tools(
         _ensure_agents_sdk(),
         [
@@ -59,23 +62,23 @@ async def _callback_output(ctx: _DispatchCtx, *, tool_name: str = "sys_space_rea
         ],
     )
     # The bridge ignores the SDK's ToolContext, so None stands in for it.
-    return await tools[0].on_invoke_tool(None, "{}")  # type: ignore[arg-type]
-
-
-async def _model_text(ctx: _DispatchCtx, *, tool_name: str = "sys_space_read") -> str:
-    """Return the text the model receives: the callback value after the SDK's conversion."""
-    from agents.items import ItemHelpers
-    from openai.types.responses import ResponseFunctionToolCall
-
-    output = await _callback_output(ctx, tool_name=tool_name)
+    value = await tools[0].on_invoke_tool(None, "{}")  # type: ignore[arg-type]
     call = ResponseFunctionToolCall(
         arguments="{}", call_id="call_model_text", name=tool_name, type="function_call"
     )
-    # The same conversion the SDK applies to every function-call result before the model call.
-    item: Any = ItemHelpers.tool_call_output_item(call, output)
+    item: Any = ItemHelpers.tool_call_output_item(call, value)
     text = item["output"]
     assert isinstance(text, str), f"model must receive text, got {type(text).__name__}"
-    return text
+    return value, text
+
+
+async def _bridge_turn(ctx: _DispatchCtx, *, tool_name: str = "sys_space_read") -> tuple[Any, str]:
+    """Run one tool call through the adapter's stable bridge, as ``run_turn`` installs it."""
+    executor = OpenAIAgentsSDKExecutor(client=object())
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+    adapter._current_ctx = ctx  # type: ignore[assignment]
+    adapter._current_agent = "agent"
+    return await _tool_turn(adapter._stable_tool_executor, tool_name=tool_name)
 
 
 def _run(coro: Any) -> Any:
@@ -85,7 +88,7 @@ def _run(coro: Any) -> Any:
 def test_dict_result_reaches_model_as_json() -> None:
     ctx = _DispatchCtx(output='{"space": {"read": true, "title": null}, "next_cursor": null}')
 
-    text = _run(_model_text(ctx))
+    _, text = _run(_bridge_turn(ctx))
 
     assert text == '{"space": {"read": true, "title": null}, "next_cursor": null}'
 
@@ -93,8 +96,8 @@ def test_dict_result_reaches_model_as_json() -> None:
 def test_error_result_reaches_model_as_json_and_classifies_as_error() -> None:
     ctx = _DispatchCtx(error=RuntimeError("space is locked"))
 
-    text = _run(_model_text(ctx))
-    classification = classify_tool_result(_run(_callback_output(ctx)))
+    value, text = _run(_bridge_turn(ctx))
+    classification = classify_tool_result(value)
 
     assert text == '{"error": "space is locked"}'
     assert classification.status == ToolCallStatus.ERROR
@@ -105,7 +108,7 @@ def test_non_json_output_is_wrapped_as_json_result() -> None:
     # Matches the other native harnesses: text that is not JSON is wrapped as {"result": ...}.
     ctx = _DispatchCtx(output="listing complete")
 
-    text = _run(_model_text(ctx))
+    _, text = _run(_bridge_turn(ctx))
 
     assert text == '{"result": "listing complete"}'
 
@@ -113,7 +116,7 @@ def test_non_json_output_is_wrapped_as_json_result() -> None:
 def test_list_result_reaches_model_as_json() -> None:
     ctx = _DispatchCtx(output='[{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]')
 
-    text = _run(_model_text(ctx))
+    _, text = _run(_bridge_turn(ctx))
 
     assert text == '{"result": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}'
 
@@ -123,9 +126,19 @@ def test_dict_with_type_key_stays_json_text() -> None:
     # The model must instead get the tool's own JSON, unchanged.
     ctx = _DispatchCtx(output='{"type": "text", "text": "hi"}')
 
-    text = _run(_model_text(ctx))
+    _, text = _run(_bridge_turn(ctx))
 
     assert text == '{"type": "text", "text": "hi"}'
+
+
+def test_string_callback_value_passes_through_unchanged() -> None:
+    async def raw_text_executor(tool_name: str, args: dict[str, Any]) -> str:
+        return "already text, not JSON"
+
+    value, text = _run(_tool_turn(raw_text_executor))
+
+    assert value == "already text, not JSON"
+    assert text == "already text, not JSON"
 
 
 @pytest.mark.parametrize(
@@ -153,8 +166,7 @@ def test_image_result_reaches_model_as_json_and_keeps_its_classification(
     expected_status: ToolCallStatus,
     expected_error: str,
 ) -> None:
-    # The envelope marker stays in the model text: the classifier parses that JSON and
-    # needs the marker to read the error flag. The model saw this marker before too.
+    # Keep the envelope marker so explicit image error flags control classification.
     output = encode_mcp_image_result(
         [
             {"type": "text", "text": text},
@@ -164,8 +176,8 @@ def test_image_result_reaches_model_as_json_and_keeps_its_classification(
     )
     ctx = _DispatchCtx(output=output)
 
-    model_text = _run(_model_text(ctx))
-    classification = classify_tool_result(_run(_callback_output(ctx)))
+    value, model_text = _run(_bridge_turn(ctx))
+    classification = classify_tool_result(value)
 
     assert model_text == output
     assert classification.status == expected_status
