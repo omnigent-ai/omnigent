@@ -1287,7 +1287,18 @@ def test_ticket_views_batch_fields_role_names_and_latest_ask(
 
     cipher = _BatchCipher()
     monkeypatch.setitem(envelope._ciphers, "factory", cipher)
-    role = factory.identities.create_identity(project.id, name="Builder", actor_user_id=OWNER)
+    role = factory.identities.create_identity(
+        project.id, name="Builder", actor_user_id=OWNER, instructions="private-role-instructions"
+    )
+    decrypted: list[bytes | envelope.EnvelopeDecodeError] = []
+    decrypt = cipher.decrypt_many
+
+    def record_decrypt(workspace, items):
+        result = decrypt(workspace, items)
+        decrypted.extend(result)
+        return result
+
+    monkeypatch.setattr(cipher, "decrypt_many", record_decrypt)
     caller = _as(project)
     filed = tickets.create_ticket(
         factory,
@@ -1298,19 +1309,28 @@ def test_ticket_views_batch_fields_role_names_and_latest_ask(
             {"key": "needs-human", "value": "Proceed?"},
         ],
     )
-    for read in (
-        lambda: tickets.get_ticket(factory, caller, filed["id"]),
-        lambda: tickets.list_tickets(factory, caller),
+    for detail, read in enumerate(
+        (
+            lambda: tickets.get_ticket(factory, caller, filed["id"]),
+            lambda: tickets.list_tickets(factory, caller),
+        )
     ):
         cipher.calls.clear()
+        decrypted.clear()
         result = read()
         view = result["data"][0] if "data" in result else result
         assert any(label["value"] == "Builder" for label in view["labels"])
         assert [(operation, workspace) for operation, workspace, _count in cipher.calls] == [
             ("decrypt", 0)
         ]
-        if "ask" in view:
+        assert not any(
+            isinstance(value, bytes) and b"private-role-instructions" in value
+            for value in decrypted
+        )
+        if detail == 0:
             assert view["ask"]["question"] == "Proceed?"
+            assert view["ask"]["position"] == filed["ask"]["position"]
+            assert view["ask"]["responders"] == filed["ask"]["responders"]
 
 
 @pytest.mark.parametrize("resolved", [False, True])

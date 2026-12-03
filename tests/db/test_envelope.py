@@ -597,3 +597,7 @@ def test_cipher_workspace_errors_are_never_reclassified(
         else:
             envelope.open_envelopes(workspace, stored, **bounds)
     assert caught.value is failure
+    if operation == "decrypt" and not batched:
+        with pytest.raises(envelope.EnvelopeWorkspaceError) as scalar:
+            envelope.open_envelope(stored[0])
+        assert scalar.value is failure
