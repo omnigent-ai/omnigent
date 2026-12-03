@@ -64,6 +64,7 @@ FILE_PAGE_MAX = 100
 FILE_PAGE_DEFAULT = 50
 ATTACHMENT_PAGE_DEFAULT = 20
 FILENAME_MAX_CHARS = 255
+CONTENT_TYPE_MAX_CHARS = 256
 TITLE_MAX_CHARS = 200
 DESCRIPTION_MAX_CHARS = 2_000
 #: File rows each transaction of a project delete removes.
@@ -114,6 +115,8 @@ def upload_type(filename: str, declared: str | None) -> tuple[str, int]:
             f"Project files can be images, PDFs or text, not {content_type}",
             code=ErrorCode.INVALID_INPUT,
         )
+    if len(content_type) > CONTENT_TYPE_MAX_CHARS:
+        raise _invalid(f"Content type can be at most {CONTENT_TYPE_MAX_CHARS} characters")
     return content_type, min(limit, MAX_ATTACHMENT_UPLOAD_BYTES)
 
 

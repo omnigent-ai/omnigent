@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from omnigent.db.utils import now_epoch
 from omnigent.factory import files
 from omnigent.factory import runtime as runtime_module
+from omnigent.factory.ticket_store import TicketStoreError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.file_store import sqlalchemy_store as file_store_module
@@ -151,6 +152,8 @@ async def test_uploads_take_the_session_attachment_types_and_limits(
     url = f"/v1/projects/{project_id}/files"
     archive = await _upload(client, url, "build.zip", b"PK", "application/zip")
     assert archive.status_code == 400 and "images, PDFs or text" in archive.text
+    long_type = await _upload(client, url, content_type="text/" + "x" * 252)
+    assert long_type.status_code == 400 and "Content type" in long_type.text
     assert (await _upload(client, url, "empty.txt", b"", "text/plain")).status_code == 400
     missing = await client.post(url, data={"title": "No file"}, headers=AS_ALICE)
     assert missing.status_code == 400
@@ -185,9 +188,9 @@ async def test_uploads_take_the_session_attachment_types_and_limits(
 
 
 async def test_ticket_attachments_come_from_the_tickets_output_events(
-    board: Any, db_uri: str
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    client, _app, project_id = board
+    client, app, project_id = board
     tickets_url = f"/v1/projects/{project_id}/tickets"
     ticket = _ok(await client.post(tickets_url, json={"title": "Fix the login"}, headers=AS_ALICE))
     other = _ok(await client.post(tickets_url, json={"title": "Slow page"}, headers=AS_ALICE))
@@ -241,6 +244,19 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
     missing = f"{tickets_url}/{'0' * 32}/attachments"
     assert (await _upload(client, missing)).status_code == 404
     assert (await client.get(missing, headers=AS_ALICE)).status_code == 404
+
+    failed_files: list[str] = []
+
+    def fail_output(*_args: Any, **kwargs: Any) -> None:
+        failed_files.append(kwargs["payload"]["file_id"])
+        raise TicketStoreError("Output unavailable")
+
+    monkeypatch.setattr(app.state.factory.tickets, "append_event", fail_output)
+    failed = await _upload(client, attachments)
+    assert failed.status_code == 400 and "Output unavailable" in failed.text
+    [file_id] = failed_files
+    assert app.state.factory.file_store.get(file_id) is None
+    assert not _blobs(app).exists(file_id)
 
 
 async def test_a_core_file_route_cannot_read_a_scope_file(board: Any, db_uri: str) -> None:

@@ -12,6 +12,7 @@ import pytest
 from omnigent.factory import files
 from omnigent.factory.tools import FILE_VIEW_MAX_CHARS
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.stores.artifact_store.local import LocalArtifactStore
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_identity_sessions import (
     HEADERS,
@@ -134,6 +135,7 @@ async def test_an_artifact_saved_to_a_ticket_is_its_output_and_reads_back_fenced
 async def test_file_view_pages_long_text_and_leaves_other_files_unread(
     client_for: Any,  # noqa: F811
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = client_for("factory")
     _with_tools(client, db_uri)
@@ -144,6 +146,14 @@ async def test_file_view_pages_long_text_and_leaves_other_files_unread(
         client, agent, "artifact_save", filename="log.txt", content=long_text
     )
     assert not failed, saved
+    read_keys: list[str] = []
+    original_get = LocalArtifactStore.get
+
+    def recorded_get(store: LocalArtifactStore, key: str) -> bytes:
+        read_keys.append(key)
+        return original_get(store, key)
+
+    monkeypatch.setattr(LocalArtifactStore, "get", recorded_get)
     failed, first = await _call(client, agent, "file_view", file_id=saved["id"])
     assert not failed and f'"next_offset": {FILE_VIEW_MAX_CHARS}' in first, first[:300]
     assert _fenced(first).split("\n\n", 1)[1] == "a" * FILE_VIEW_MAX_CHARS
@@ -151,6 +161,7 @@ async def test_file_view_pages_long_text_and_leaves_other_files_unread(
         client, agent, "file_view", file_id=saved["id"], offset=FILE_VIEW_MAX_CHARS
     )
     assert not failed and _fenced(rest).endswith("\n\ntail"), rest[-300:]
+    assert json.loads(_fenced(rest).split("\n\n", 1)[0])["next_offset"] is None
     image = await client.post(
         f"/v1/projects/{project_id}/files",
         files={"file": ("shot.png", b"\x89PNG\r\n\x1a\n", "image/png")},
@@ -159,6 +170,8 @@ async def test_file_view_pages_long_text_and_leaves_other_files_unread(
     assert image.status_code == 201, image.text
     failed, viewed = await _call(client, agent, "file_view", file_id=image.json()["id"])
     assert not failed and '"text": null' in _fenced(viewed), viewed
+    assert saved["id"] in read_keys
+    assert image.json()["id"] not in read_keys
 
 
 @pytest.mark.parametrize(
