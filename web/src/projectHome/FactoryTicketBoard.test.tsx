@@ -1680,23 +1680,23 @@ describe("Factory board groups", () => {
     lanePages,
     cells = {},
     capped = [],
-    filters = true,
+    filters = () => true,
     groups = () => ["assignee", "kind"],
     override,
   }: {
     lanePages: TicketGroupLane[][];
     cells?: Record<string, ReturnType<typeof ticket>[][]>;
     capped?: string[];
-    /** `null` leaves ticket_filters out, as older servers do. */
-    filters?: boolean | null;
-    groups?: () => string[];
+    /** `null` leaves ticket_filters out, and `undefined` groups the list, as older servers do. */
+    filters?: () => boolean | null;
+    groups?: () => string[] | undefined;
     override?: (method: string, path: string, url: URL) => Reply | undefined;
   }): Recorded[] {
     return serve({
       owned: true,
       level: LEVEL_READ,
       extraSettings: () => ({
-        ticket_filters: filters ?? undefined,
+        ticket_filters: filters() ?? undefined,
         ticket_filter_groups: groups(),
       }),
       override: (method, path, _body, url) => {
@@ -1988,7 +1988,7 @@ describe("Factory board groups", () => {
   ])(
     "offers no grouping on a server without ticket filters (ticket_filters $reported)",
     async ({ filters }) => {
-      const recorded = serveGroups({ lanePages: [[]], filters });
+      const recorded = serveGroups({ lanePages: [[]], filters: () => filters });
       renderHome(true);
       await screen.findByRole("link", { name: /Fix the login redirect/ });
       expect(screen.queryByRole("button", { name: "Group tickets into lanes" })).toBeNull();
@@ -2052,6 +2052,32 @@ describe("Factory board groups", () => {
       expect(screen.queryByTestId("factory-ticket-groups")).toBeNull();
     },
   );
+
+  it("keeps the chosen grouping through settings that omit the filter fields", async () => {
+    let reported = true;
+    serveGroups({
+      lanePages: [[{ value: "bug", name: "Bug" }]],
+      cells: { "bug|open": [[ticket()]] },
+      filters: () => (reported ? true : null),
+      groups: () => (reported ? ["assignee", "kind"] : undefined),
+    });
+    const client = renderHome(true);
+    await chooseGroup("Group tickets into lanes", "Kind");
+    await screen.findByTestId("factory-ticket-groups");
+    // An older replica answers without the fields: the grouping is hidden, not forgotten.
+    reported = false;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    await waitFor(() => expect(screen.queryByTestId("factory-ticket-groups")).toBeNull());
+    expect(screen.queryByRole("button", { name: /Group/ })).toBeNull();
+    reported = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    expect(await screen.findByTestId("factory-ticket-groups")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Group: Kind" })).toBeInTheDocument();
+  });
 
   it("keeps a refused grouping and its error when the settings re-read fails", async () => {
     let exact = ["owner", "assignee", "kind"];

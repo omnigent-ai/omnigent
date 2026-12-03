@@ -290,6 +290,7 @@ function FactoryProjectHome({
           stages={stages}
           canEdit={canEditBoard(level)}
           groupings={ticketGroupings(settings.data)}
+          groupingsReported={settings.data.ticket_filter_groups !== undefined}
           searchQuery={searchQuery}
           selectedTicketId={ticketId}
           teamButton={
@@ -368,6 +369,7 @@ function FactoryTicketBoard({
   stages,
   canEdit,
   groupings,
+  groupingsReported,
   searchQuery,
   selectedTicketId,
   overlayClearance,
@@ -381,16 +383,18 @@ function FactoryTicketBoard({
   shareButton: ReactNode;
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
+  /** Whether the settings list the groups; from a server that omits them, nothing is known. */
+  groupingsReported: boolean;
   searchQuery: string;
   selectedTicketId: string | null;
   overlayClearance?: string;
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
   const [chosenGroup, setChosenGroup] = useState<TicketGroup | null>(null);
-  // A grouping the server stops offering is dropped, so it doesn't come back by itself
-  // if the server offers it again.
+  // A grouping the server says it no longer offers is dropped, so it doesn't come back by
+  // itself; settings without the list (an older replica, say) only hide it meanwhile.
   const offered = chosenGroup !== null && groupings.includes(chosenGroup);
-  if (chosenGroup !== null && !offered) setChosenGroup(null);
+  if (chosenGroup !== null && !offered && groupingsReported) setChosenGroup(null);
   const group = offered ? chosenGroup : null;
   const summary = useQuery({
     queryKey: [...factoryKeys.board(projectId), "summary"],
