@@ -271,6 +271,8 @@ describe("Space page", () => {
     );
     fireEvent.click(await screen.findByRole("menuitem", { name: "Discard draft" }));
     const dialog = await screen.findByRole("dialog", { name: "Discard draft?" });
+    expect(dialog).toHaveTextContent("removes it for everyone it is shared with");
+    expect(dialog).toHaveTextContent("Sessions that worked on it are kept.");
     expect(dialog).toHaveTextContent("This can’t be undone.");
     // The server no longer lists the draft once it is discarded.
     vi.mocked(listSpaces).mockResolvedValue([]);

@@ -4627,3 +4627,6 @@ def test_a_discarded_draft_is_gone_and_its_description_goes_with_it(spaces: Fixt
     assert service.list_owned()["items"] == []
     with pytest.raises(NotFound):
         service.get(app["id"])
+    # The viewer's private folder for it, description included, goes with it.
+    own = spaces.store._user_dir(person(1)) / "spaces" / app["id"]
+    assert not own.exists() or not [path for path in own.rglob("*") if path.is_file()]

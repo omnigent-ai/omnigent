@@ -49,8 +49,9 @@ export function DeleteSpaceDialog({
             {draft ? (
               <>
                 “<span className="font-semibold break-all text-foreground">{space.name}</span>”
-                hasn’t been built yet. Discarding it removes the description you wrote for it. This
-                can’t be undone.
+                hasn’t been built by you yet. Discarding it removes it for everyone it is shared
+                with, and its description with it. Sessions that worked on it are kept. This can’t
+                be undone.
               </>
             ) : (
               <>

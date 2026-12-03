@@ -158,6 +158,7 @@ describe("New space", () => {
     expect(invalidate).not.toHaveBeenCalled();
     finishDelete();
     await waitFor(() => expect(invalidate).toHaveBeenCalled());
+    expect(location().pathname).toBe("/space");
   });
 
   it("keeps the description and explains a failed build", async () => {
