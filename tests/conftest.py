@@ -947,13 +947,25 @@ def db_uri(
     tables = [t for t in _sa.inspect(engine).get_table_names() if t != "alembic_version"]
     # No FK constraints exist (dropped in p1a2b3c4d5e6) so no need to toggle
     # FOREIGN_KEY_CHECKS — one less round-trip per test on MySQL.
-    operation = "DELETE FROM" if dialect == "cockroachdb" else "TRUNCATE TABLE"
-    with engine.begin() as conn:
-        for table in tables:
-            q = f"`{table}`" if dialect == "mysql" else f'"{table}"'
-            # CockroachDB implements TRUNCATE as a schema change. DELETE keeps
-            # per-test cleanup transactional and avoids seconds of DDL work.
-            conn.execute(_sa.text(f"{operation} {q}"))
+    if dialect == "cockroachdb":
+        from sqlalchemy.orm import Session
+
+        from omnigent.db.utils import make_named_managed_session_maker, run_write_transaction
+
+        def clear_tables(session: Session) -> None:
+            # DELETE avoids schema changes; replay all deletes if the transaction aborts.
+            for table in tables:
+                session.execute(_sa.text(f'DELETE FROM "{table}"'))
+
+        session_maker = make_named_managed_session_maker(
+            engine, query_name_prefix="omnigent.test_database", reuse_shared_reads=False
+        )
+        run_write_transaction(session_maker, "clear_tables", clear_tables)
+    else:
+        with engine.begin() as conn:
+            for table in tables:
+                q = f"`{table}`" if dialect == "mysql" else f'"{table}"'
+                conn.execute(_sa.text(f"TRUNCATE TABLE {q}"))
     yield _worker_db_uri
 
 

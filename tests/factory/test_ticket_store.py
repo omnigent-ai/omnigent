@@ -33,6 +33,7 @@ from omnigent.factory.ticket_store import (
     TicketValueTooLargeError,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 
 PERSON = EventActor(user_id="owner@example.com")
 AGENT = EventActor(session_id=uuid.uuid4().hex, agent_id=uuid.uuid4().hex)
@@ -267,10 +268,12 @@ def test_an_edit_chooses_its_change_from_the_locked_ticket(
     assert (edited.title, edited.latest_update, edited.comment_count) == ("Edited", "Edited it", 1)
     assert [(event.kind, event.position) for event in events] == [("updated", 1), ("comment", 2)]
     # A change to the current values records nothing.
-    unchanged = store.edit_ticket(
-        project, ticket.id, actor=PERSON, edit=lambda *_: TicketChange(title="Edited")
-    )
+    with recorded_statements(engines=[store._engine]) as statements:
+        unchanged = store.edit_ticket(
+            project, ticket.id, actor=PERSON, edit=lambda *_: TicketChange(title="Edited")
+        )
     assert unchanged == (edited, [])
+    assert not any(statement.startswith("UPDATE project_tickets") for statement in statements)
     assert store.edit_ticket(project, uuid.uuid4().hex, actor=PERSON, edit=edit) is None
 
     # Locking the project needs its row, and passes it to the edit.

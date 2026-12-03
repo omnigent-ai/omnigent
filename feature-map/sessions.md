@@ -480,7 +480,9 @@ the header menu), and each place is a separate entry point.
   sessions keep this side panel even when
   `workspace_sidebar_v2` is on, because space tabs and full screen live only in
   it. A space's toolbar renames it in place from its name, and has **Comments**
-  (where **Address all** sends the open comments to its session), **Share** (only where
+  (where **Address all** sends the open comments to its session; below the `md`
+  breakpoint the comments stack under the space, with a **Close comments** control
+  that returns focus to **Comments**), **Share** (only where
   the server offers space sharing; the bundled SQL store doesn't yet), and a **⋯** menu with
   **Space details**, **Create automation** (for viewers who can edit it: New automation
   opens over the space, filled in from the revision's `automation`, or a generic refresh,
