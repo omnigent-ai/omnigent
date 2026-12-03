@@ -130,8 +130,14 @@ const action = (id, status, requestedAt, summary = null) => ({
 (async () => {
   vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
   await flush();
+  // Unsorted, with an unrelated action newer than the summaries: the newest summary wins.
   const old = action("a1", "done", "2026-01-01T00:00:00Z", "Old");
-  deliverRecent([old]);
+  const newest = action("a3", "done", "2026-01-05T00:00:00Z", "Newest summary");
+  const unrelated = {
+    ...action("b9", "done", "2026-01-09T00:00:00Z", "Unrelated"),
+    action: "other",
+  };
+  deliverRecent([unrelated, old, newest]);
   record("loaded");
   element("summarize").listeners.click();
   await flush();
@@ -179,7 +185,11 @@ def test_the_example_page_has_one_status_source_while_following_a_request(tmp_pa
         check=True,
     )
     observed = {step["step"]: step for step in json.loads(result.stdout)}
-    assert observed["loaded"] == {"step": "loaded", "status": "done: Old", "disabled": False}
+    assert observed["loaded"] == {
+        "step": "loaded",
+        "status": "done: Newest summary",
+        "disabled": False,
+    }
     # While a request is in flight, the recent-actions snapshot is not used.
     for step in (
         "requesting",
@@ -231,14 +241,23 @@ def test_the_tool_schemas_stay_small_and_point_to_the_skill() -> None:
 # -- SDK reference parity with web/src/spaces/sdk/omnigentSdkTypes.ts ---------------------------
 
 _DECLARATION = re.compile(r"^(export )?(interface|type|const) (\w+)", re.MULTILINE)
+# A string literal or a comment, whichever starts first; string contents are never comments.
+_STRING_OR_COMMENT = re.compile(
+    r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|/\*.*?\*/|//[^\n]*", re.DOTALL
+)
+_STRING_LITERAL = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'")
 
 
 def _without_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    return re.sub(r"^\s*//.*$", "", text, flags=re.MULTILINE)
+    return _STRING_OR_COMMENT.sub(lambda m: "" if m.group(0)[0] == "/" else m.group(0), text)
 
 
-_STRING_LITERAL = re.compile(r'"[^"\n]*"|\'[^\'\n]*\'')
+def _masked(text: str) -> str:
+    """*text* with each string literal's contents replaced, so brackets and semicolons
+    inside strings are not structure. Same length as *text*."""
+    return _STRING_LITERAL.sub(
+        lambda m: m.group(0)[0] + "x" * (len(m.group(0)) - 2) + m.group(0)[-1], text
+    )
 
 
 def _collapse(text: str) -> str:
@@ -262,11 +281,11 @@ def _norm(text: str) -> str:
     return "".join(parts).rstrip(";,")
 
 
-def _statement_end(text: str, start: int) -> int:
+def _statement_end(masked: str, start: int) -> int:
     """Index of the semicolon that ends the statement at *start*, outside any brackets."""
     depth = 0
-    for index in range(start, len(text)):
-        char = text[index]
+    for index in range(start, len(masked)):
+        char = masked[index]
         if char in "([{":
             depth += 1
         elif char in ")]}":
@@ -276,50 +295,53 @@ def _statement_end(text: str, start: int) -> int:
     raise ValueError("declaration has no end")
 
 
-def _split_members(body: str) -> list[str]:
-    """Split an interface body or a type's value at its top-level semicolons."""
-    members, depth, current = [], 0, []
-    for char in body:
+def _split_members(clean: str, masked: str) -> list[str]:
+    """The body's members, split at its top-level semicolons (structure read from *masked*)."""
+    members: list[str] = []
+    depth, begin = 0, 0
+    for index, char in enumerate(masked):
         if char in "([{":
             depth += 1
         elif char in ")]}":
             depth -= 1
-        if char == ";" and depth == 0:
-            members.append("".join(current))
-            current = []
-        else:
-            current.append(char)
-    if "".join(current).strip():
-        members.append("".join(current))
+        elif char == ";" and depth == 0:
+            members.append(clean[begin:index])
+            begin = index + 1
+    if clean[begin:].strip():
+        members.append(clean[begin:])
     return [member for member in members if member.strip()]
 
 
 def _declarations(source: str) -> dict[str, dict]:
     """Each top-level interface or type alias: its header, and its members or value."""
     clean = _without_comments(source)
+    masked = _masked(clean)
     found: dict[str, dict] = {}
-    for match in _DECLARATION.finditer(clean):
+    for match in _DECLARATION.finditer(masked):
         kind, name = match.group(2), match.group(3)
         if kind == "interface":
-            open_brace = clean.index("{", match.end())
+            open_brace = masked.index("{", match.end())
             header = clean[match.start() : open_brace]
             depth, index = 0, open_brace
             while True:
-                if clean[index] == "{":
+                if masked[index] == "{":
                     depth += 1
-                elif clean[index] == "}":
+                elif masked[index] == "}":
                     depth -= 1
                     if depth == 0:
                         break
                 index += 1
-            body = clean[open_brace + 1 : index]
-            members = [_member(text) for text in _split_members(body)]
+            members = [
+                _member(text)
+                for text in _split_members(
+                    clean[open_brace + 1 : index], masked[open_brace + 1 : index]
+                )
+            ]
         else:
-            equals = clean.index("=", match.end())
-            end = _statement_end(clean, equals)
+            equals = masked.index("=", match.end())
+            index = _statement_end(masked, equals)
             header = clean[match.start() : equals]
-            members = [("value", _norm(clean[equals + 1 : end]))]
-            index = end
+            members = [("value", _norm(clean[equals + 1 : index]))]
         found[name] = {
             "exported": match.group(1) is not None,
             "kind": kind,
@@ -355,10 +377,16 @@ def _member(text: str) -> tuple[str, str]:
 
 
 def test_the_sdk_reference_matches_the_sdk_types_exactly() -> None:
-    # The comparison must see a changed string literal and a changed later member.
+    # The comparison must see a changed string literal, a changed later member, and comment
+    # delimiters or semicolons that sit inside a string literal.
     assert _norm('kind: "needs input";') != _norm('kind: "needsinput";')
     pair = _declarations("type Pair = { id: string; count: number };")["Pair"]
     assert pair["members"] == [("value", _norm("{ id: string; count: number }"))]
+    first = _declarations('const Label = ["/* first */"] as const;')["Label"]
+    second = _declarations('const Label = ["/* second */"] as const;')["Label"]
+    assert first["members"] != second["members"]
+    semicolon = _declarations('type Text = { sample: "x;y" };')["Text"]
+    assert '"x;y"' in semicolon["members"][0][1]
     types = _declarations(SDK_TYPES.read_text())
     protocol = _declarations(SPACE_PROTOCOL.read_text())
     referenced = _protocol_closure(SDK_TYPES.read_text(), protocol)
