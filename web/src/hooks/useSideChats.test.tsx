@@ -183,6 +183,31 @@ describe("side-chat soft tabs", () => {
     expect(result.current.selected).toBe(local[0]);
   });
 
+  it("names a tab, keeps the name through rekey and reload, and forgets it on close", () => {
+    const { result, unmount } = renderHook(() => useSideChats("session-a"));
+    let pendingId = "";
+    act(() => {
+      pendingId = result.current.openPending();
+    });
+    act(() => result.current.rename(pendingId, "  Auth bug  "));
+    expect(result.current.names).toEqual({ [pendingId]: "Auth bug" });
+    // An id that isn't an open side-chat tab takes no name.
+    act(() => result.current.rename("conv_unknown", "Ignored"));
+    act(() => result.current.rekey(pendingId, "conv_real"));
+    expect(result.current.names).toEqual({ conv_real: "Auth bug" });
+
+    unmount();
+    const reloaded = renderHook(() => useSideChats("session-a")).result;
+    expect(reloaded.current.names).toEqual({ conv_real: "Auth bug" });
+    // A blank name restores the numbered label.
+    act(() => reloaded.current.rename("conv_real", "   "));
+    expect(reloaded.current.names).toEqual({});
+    act(() => reloaded.current.rename("conv_real", "Deploy"));
+    act(() => reloaded.current.close("conv_real"));
+    expect(reloaded.current.names).toEqual({});
+    expect(readSessionWorkspaceState("session-a").sideChatNames).toBeUndefined();
+  });
+
   it("select changes the active tab and can clear it", () => {
     const { result } = renderHook(() => useSideChats("session-a"));
     act(() => result.current.open("conv_1"));

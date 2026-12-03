@@ -4,6 +4,7 @@ import {
   readSessionWorkspaceState,
   saveSessionWorkspaceState,
 } from "@/lib/sessionWorkspaceState";
+import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
 import { newPendingSideChatId } from "@/lib/sideChat";
 import { setSessionParent } from "@/lib/sessionHost";
 import { subagentTabId, subagentSessionIdFromTab } from "@/lib/subagentTabs";
@@ -17,11 +18,23 @@ interface SideChatTabsState {
   closed: string[];
   /** The selected tab of either kind, or null when another rail view is active. */
   selected: string | null;
+  /** User-chosen names for open side-chat tabs, keyed by tab id. */
+  names: Record<string, string>;
 }
 
 type TabsChange = (current: SideChatTabsState) => SideChatTabsState;
 
 const MAX_UNSAVED_CHANGES = 50;
+
+/** `names` limited to the given open side-chat tabs. */
+function namesForTabs(names: Record<string, string>, tabs: string[]): Record<string, string> {
+  return Object.fromEntries(Object.entries(names).filter(([id]) => tabs.includes(id)));
+}
+
+/** `names` without the entry for `tabId`. */
+function withoutName(names: Record<string, string>, tabId: string): Record<string, string> {
+  return Object.fromEntries(Object.entries(names).filter(([id]) => id !== tabId));
+}
 
 function readSideChatTabsState(conversationId: string): SideChatTabsState {
   const saved = readSessionWorkspaceState(conversationId);
@@ -35,6 +48,7 @@ function readSideChatTabsState(conversationId: string): SideChatTabsState {
     subagentTabs,
     closed: saved.closedSideChats ?? [],
     selected: tabs.includes(selected) || subagentTabs.includes(selected) ? selected : null,
+    names: namesForTabs(saved.sideChatNames ?? {}, tabs),
   };
 }
 
@@ -63,12 +77,14 @@ export function useSideChats(conversationId: string) {
         (current, change) => change(current),
         readSideChatTabsState(conversationId),
       );
+      const names = namesForTabs(next.names, next.tabs);
       const saved = saveSessionWorkspaceState(conversationId, {
         openSideChats: next.tabs,
         closedSideChats: next.closed.length > 0 ? next.closed : undefined,
         // Omitted when empty, so a session without sub-agent tabs is stored as before.
         openSubagentTabs: next.subagentTabs.length > 0 ? next.subagentTabs : undefined,
         selectedSideChatId: next.selected,
+        sideChatNames: Object.keys(names).length > 0 ? names : undefined,
       });
       // Past the cap, keep only the result so a long storage outage can't grow the replay.
       const kept = changes.length > MAX_UNSAVED_CHANGES ? [() => next] : changes;
@@ -147,12 +163,18 @@ export function useSideChats(conversationId: string) {
         const index = current.tabs.indexOf(oldId);
         if (index === -1) return current;
         const selected = current.selected === oldId ? newId : current.selected;
+        // A name given to the pending tab follows it to the real child.
+        const oldName = current.names[oldId];
+        const names =
+          oldName === undefined || current.names[newId] !== undefined
+            ? withoutName(current.names, oldId)
+            : { ...withoutName(current.names, oldId), [newId]: oldName };
         if (current.tabs.includes(newId)) {
-          return { ...current, tabs: current.tabs.filter((id) => id !== oldId), selected };
+          return { ...current, tabs: current.tabs.filter((id) => id !== oldId), selected, names };
         }
         const tabs = [...current.tabs];
         tabs[index] = newId;
-        return { ...current, tabs, selected };
+        return { ...current, tabs, selected, names };
       }),
     [update],
   );
@@ -178,7 +200,20 @@ export function useSideChats(conversationId: string) {
           tabs: current.tabs.filter((id) => id !== childId),
           subagentTabs: current.subagentTabs.filter((id) => id !== childId),
           selected,
+          names: withoutName(current.names, childId),
         };
+      }),
+    [update],
+  );
+
+  /** Name an open side-chat tab; a blank name restores its numbered label. */
+  const rename = useCallback(
+    (childId: string, name: string) =>
+      update((current) => {
+        if (!current.tabs.includes(childId)) return current;
+        const names = withoutName(current.names, childId);
+        const trimmed = name.trim().slice(0, USER_SESSION_TITLE_MAX_CHARS);
+        return { ...current, names: trimmed === "" ? names : { ...names, [childId]: trimmed } };
       }),
     [update],
   );
@@ -188,11 +223,13 @@ export function useSideChats(conversationId: string) {
   return {
     tabs,
     selected: state.selected,
+    names: state.names,
     open,
     openPending,
     rekey,
     restore,
     close,
+    rename,
     select,
   };
 }

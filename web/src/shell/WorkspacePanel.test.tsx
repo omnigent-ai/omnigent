@@ -2242,6 +2242,47 @@ describe("WorkspacePanel mobile side chats", () => {
     }
   });
 
+  it.each(["rail double-click", "rail menu", "drawer double-click"])(
+    "renames a side chat tab (%s)",
+    async (entry) => {
+      const mobile = entry.startsWith("drawer");
+      isMobileMock.mockReturnValue(mobile);
+      openTabs();
+      renderWorkspace({ rightRailTab: "sidechat", mobileSideChatsOpen: true });
+      const surface = mobile
+        ? screen.getByTestId("side-chats-panel-drawer")
+        : screen.getByRole("complementary", { name: "Workspace" });
+      const startRename = async (name: string) => {
+        const tab = within(surface).getByRole("tab", { name });
+        if (entry === "rail menu") {
+          fireEvent.contextMenu(tab);
+          fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
+        } else {
+          fireEvent.doubleClick(tab);
+        }
+        return within(surface).findByRole("textbox", { name: "Side chat name" });
+      };
+
+      const input = await startRename("Side chat 2");
+      await waitFor(() => expect(input).toHaveFocus());
+      fireEvent.change(input, { target: { value: "Auth bug" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+
+      // The other tab keeps its number; the name is saved with the session's tabs.
+      expect(within(surface).getByRole("tab", { name: "Auth bug" })).toBeInTheDocument();
+      expect(within(surface).getByRole("tab", { name: "Side chat 1" })).toBeInTheDocument();
+      expect(readSessionWorkspaceState("conv_ws").sideChatNames).toEqual({
+        conv_side_b: "Auth bug",
+      });
+
+      // Escape leaves the name unchanged.
+      const again = await startRename("Auth bug");
+      fireEvent.change(again, { target: { value: "Discarded" } });
+      fireEvent.keyDown(again, { key: "Escape" });
+      expect(within(surface).getByRole("tab", { name: "Auth bug" })).toBeInTheDocument();
+    },
+  );
+
   it("shows the selected side chat in the drawer, not the hidden rail", () => {
     isMobileMock.mockReturnValue(true);
     openTabs();

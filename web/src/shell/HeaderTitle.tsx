@@ -1,11 +1,10 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useState } from "react";
 import { ALT_KEY, ARIA_MOD_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useRenameConversation } from "@/hooks/useConversations";
 import { useRenameSessionHotkey } from "@/hooks/useRenameSessionHotkey";
-import { isImeCompositionKeyEvent } from "@/lib/ime";
-import { INLINE_RENAME_FIELD_PROPS } from "@/lib/inlineRename";
 import { cn } from "@/lib/utils";
+import { InlineRenameInput } from "./InlineRenameInput";
 import { startSidebarRename } from "./sidebarRename";
 
 /**
@@ -49,9 +48,11 @@ export function HeaderTitle({ conversationId, title }: { conversationId: string;
   }
 
   return (
-    <HeaderTitleInput
-      initialTitle={title}
-      pending={rename.isPending}
+    <InlineRenameInput
+      initialValue={title}
+      ariaLabel="Session name"
+      testId="header-title-input"
+      disabled={rename.isPending}
       onCommit={(next) => {
         const trimmed = next.trim();
         if (trimmed && trimmed !== title) {
@@ -60,73 +61,6 @@ export function HeaderTitle({ conversationId, title }: { conversationId: string;
         setEditing(false);
       }}
       onCancel={() => setEditing(false)}
-    />
-  );
-}
-
-/**
- * Inline rename input. Auto-focuses and selects the whole title on mount so a
- * user can type to replace. Enter commits, Escape cancels, blur commits — with
- * an IME-composition guard so the Enter that confirms a candidate (e.g.
- * Japanese conversion) doesn't commit the rename, and a cancel flag so the
- * unmount blur doesn't re-commit after Escape.
- */
-function HeaderTitleInput({
-  initialTitle,
-  pending,
-  onCommit,
-  onCancel,
-}: {
-  initialTitle: string;
-  pending: boolean;
-  onCommit: (title: string) => void;
-  onCancel: () => void;
-}) {
-  const [value, setValue] = useState(initialTitle);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const cancelledRef = useRef(false);
-  const isComposingRef = useRef(false);
-
-  useEffect(() => {
-    inputRef.current?.focus();
-    inputRef.current?.select();
-  }, []);
-
-  function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-    if (isImeCompositionKeyEvent(event, isComposingRef.current)) return;
-    if (event.key === "Enter") {
-      event.preventDefault();
-      onCommit(value);
-      return;
-    }
-    if (event.key === "Escape") {
-      event.preventDefault();
-      cancelledRef.current = true;
-      onCancel();
-    }
-  }
-
-  return (
-    <input
-      ref={inputRef}
-      {...INLINE_RENAME_FIELD_PROPS}
-      type="text"
-      aria-label="Session name"
-      data-testid="header-title-input"
-      value={value}
-      disabled={pending}
-      onChange={(event) => setValue(event.target.value)}
-      onCompositionStart={() => {
-        isComposingRef.current = true;
-      }}
-      onCompositionEnd={() => {
-        isComposingRef.current = false;
-      }}
-      onKeyDown={handleKeyDown}
-      onBlur={() => {
-        if (cancelledRef.current) return;
-        onCommit(value);
-      }}
       className={cn(
         // Sit flush with the static title: no vertical padding or box border,
         // just a subtle focus ring so edit mode doesn't change the title's
