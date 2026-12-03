@@ -320,6 +320,32 @@ def test_notes_are_numbered_in_order_and_the_end_is_found(tmp_path) -> None:
     assert log.read(3).collections == frozenset()
 
 
+def test_a_note_retries_past_a_slot_another_writer_took_first(tmp_path) -> None:
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
+    space = store.create("alice@example.com", "Board")
+    files = store.space_files(space.id)
+    writer = ChangeLog(files, "data")
+    writer.note("catalog")  # entry 1
+
+    # Another writer takes entry 2 after this writer found the end at 1.
+    ChangeLog(files, "data").note("progress")
+    real_end = writer.end
+    stale_once = [True]
+
+    def first_probe_is_stale(known: int = 0) -> int:
+        if stale_once[0]:
+            stale_once[0] = False
+            return 1
+        return real_end(known)
+
+    writer.end = first_probe_is_stale  # type: ignore[method-assign]
+    writer.note("catalog")  # must take entry 3 after losing entry 2
+
+    fresh = ChangeLog(files, "data")
+    assert fresh.end() == 3
+    assert fresh.read(0).collections == frozenset({"catalog", "progress"})
+
+
 def test_tracking_is_opt_in_so_other_roots_keep_no_change_log(tmp_path) -> None:
     store = LocalSpaceStore(str(tmp_path / "spaces"))
     space = store.create("alice@example.com", "Board")

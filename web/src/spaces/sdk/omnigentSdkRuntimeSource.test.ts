@@ -200,9 +200,16 @@ function requestsWithMethod(hostPort: FakePort, method: string): Record<string, 
 }
 
 /** Answers the change check a watch's first read waits for; "unsupported" plays a host without the feed. */
+/** The refusals a host or server gives for a change check it does not support. */
+function refusalOf(refusal: "unsupported" | "invalid-argument") {
+  return refusal === "unsupported"
+    ? { code: "UNSUPPORTED", message: "No change feed." }
+    : { code: "INVALID_ARGUMENT", message: "Unknown method." };
+}
+
 async function answerChangeCheck(
   hostPort: FakePort,
-  answer: ChangeAnswer | "unsupported" = RESYNC_ANSWER,
+  answer: ChangeAnswer | "unsupported" | "invalid-argument" = RESYNC_ANSWER,
 ) {
   if (
     lastFrameMessage(hostPort) === undefined ||
@@ -213,8 +220,8 @@ async function answerChangeCheck(
   const id = lastRequestId(hostPort);
   respond(
     hostPort,
-    answer === "unsupported"
-      ? { id, ok: false, error: { code: "UNSUPPORTED", message: "No change feed." } }
+    typeof answer === "string"
+      ? { id, ok: false, error: refusalOf(answer) }
       : { id, ok: true, result: answer },
   );
   await vi.advanceTimersByTimeAsync(0);
@@ -827,6 +834,7 @@ describe("omnigent SDK runtime", () => {
 
       it("gives the seed to one watch only, so a recreated watch starts loading", async () => {
         const first = startCards();
+        await answerChangeCheck(hostPort, "unsupported");
         await answerPoll({ ok: true, result: { items: [{ id: "c2" }], nextCursor: null } });
         first.dispose();
         snapshots.length = 0;
@@ -1038,16 +1046,21 @@ describe("omnigent SDK runtime", () => {
         expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(2);
       });
 
-      it("keeps each watch on its own interval when the host predates the feed", async () => {
-        client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
-        await answerChangeCheck(hostPort, "unsupported");
-        await answerListReads(hostPort);
+      it.each(["unsupported", "invalid-argument"] as const)(
+        "keeps each watch on its own interval when the host predates the feed (%s)",
+        async (refusal) => {
+          client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
+          await answerChangeCheck(hostPort, refusal);
+          await answerListReads(hostPort);
 
-        await vi.advanceTimersByTimeAsync(1_000);
+          await vi.advanceTimersByTimeAsync(1_000);
+          expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
 
-        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
-        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(1);
-      });
+          // Once refused, the change check is not sent again, however long the watch runs.
+          await vi.advanceTimersByTimeAsync(30_000);
+          expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(1);
+        },
+      );
 
       it("stops checking once its last watch is disposed", async () => {
         const watch = client.data.collection("cards").watch(() => undefined);
