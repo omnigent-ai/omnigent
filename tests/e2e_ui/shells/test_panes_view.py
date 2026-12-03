@@ -30,6 +30,7 @@ import httpx
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
+from tests._helpers.polling import poll_until
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
 from tests.e2e_ui._shell_states import wait_until_shells_read
 from tests.e2e_ui.conftest import _ensure_runner_online, _server_state, open_right_rail
@@ -364,19 +365,25 @@ def _expect_active_cards(page: Page, *, sidebar: bool, panes: int) -> None:
     """Wait until the sidebar card shows the active border or not, and ``panes`` main panes do.
     While the sidebar shows it, the split's panes show plain cards."""
     expected = {"sidebar": sidebar, "panes": panes}
-    seen: dict[str, object] = {}
-    for _ in range(50):
+    last: dict[str, object] = {}
+
+    def settled() -> bool:
         borders = page.evaluate(_CARD_BORDERS_JS)
         seen = {
             "sidebar": borders["sidebar"] == borders["active"],
             "panes": sum(pane["color"] == borders["active"] for pane in borders["panes"]),
         }
+        last.update(seen=seen, borders=borders)
         # A pane that steps back shows exactly a plain card's border, in its own colors.
         plain = not sidebar or all(pane["color"] == pane["plain"] for pane in borders["panes"])
-        if seen == expected and plain:
-            return
-        page.wait_for_timeout(100)
-    raise AssertionError(f"active card borders {seen}, expected {expected}: {borders}")
+        return seen == expected and plain
+
+    try:
+        poll_until(settled, timeout_s=5.0, interval_s=0.1)
+    except AssertionError:
+        raise AssertionError(
+            f"active card borders {last['seen']}, expected {expected}: {last['borders']}"
+        ) from None
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
