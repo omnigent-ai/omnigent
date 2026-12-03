@@ -1387,3 +1387,40 @@ def test_cleanup_count_is_capped_before_aggregation(
     for invalid in (0, 5_001):
         with pytest.raises(ValueError, match="limit"):
             store.count_project_tickets(project, limit=invalid)
+
+
+@pytest.mark.parametrize("boundary", ["empty", "oversized", "mixed-workspace"])
+def test_notification_page_boundaries_do_not_query_or_decrypt(
+    store: SqlAlchemyProjectTicketStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+) -> None:
+    from dataclasses import replace
+
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    event = ticket_store.PendingNotification(
+        workspace_id=0,
+        project_id=project,
+        ticket_id=uuid.uuid4().hex,
+        id=uuid.uuid4().hex,
+        position=0,
+        kind="comment",
+        actor=PERSON,
+        created_at=0,
+        notification_state=0,
+    )
+    with _statements(store) as statements:
+        if boundary == "empty":
+            assert store.notification_events([]) == {}
+        elif boundary == "oversized":
+            with pytest.raises(TicketStoreError):
+                store.notification_events([event] * (ticket_store.OUTBOX_PAGE_MAX + 1))
+        else:
+            with pytest.raises(envelope.EnvelopeWorkspaceError):
+                store.notification_events([event, replace(event, workspace_id=1)])
+    assert statements == [] and cipher.calls == []
