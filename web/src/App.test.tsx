@@ -5,6 +5,7 @@ import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { PROJECT_KANBAN_BOARD_STORAGE_KEY } from "@/lib/projectKanbanPreferences";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { setOmnigentHostConfig } from "@/lib/host";
+import type * as AnalyticsModule from "@/lib/analytics";
 import { RoutingProvider, basenamedRouting, reactRouterRouting } from "@/lib/routing";
 
 vi.mock("@/lib/analytics", () => ({
@@ -535,7 +536,7 @@ describe("Settings routes", () => {
   });
 
   it("redirects bare settings to General and reports one page view", async () => {
-    const actual = await vi.importActual<typeof import("@/lib/analytics")>("@/lib/analytics");
+    const actual = await vi.importActual<typeof AnalyticsModule>("@/lib/analytics");
     vi.mocked(useOmnigentPageView).mockImplementation(actual.useOmnigentPageView);
     const analytics = vi.fn();
     setOmnigentHostConfig({ analytics });
