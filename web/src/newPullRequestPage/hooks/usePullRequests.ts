@@ -1,10 +1,9 @@
 // Serves every git provider. Runtime names (query keys, routes, test ids) keep
 // the `github` prefix because they are stable wire ids.
 //
-// TanStack Query hooks for a session's pull requests. The hooks below read or write
-// through a workspace API method the session's host serves, answered as the same JSON
-// as the session's `/resources/github` route. Only linking and unlinking a PR still
-// posts to that route.
+// TanStack Query hooks for a session's pull requests, read and written through workspace
+// API methods on the session's host in `/resources/github`'s JSON. Linking and unlinking a
+// PR posts to that route.
 //
 //   usePullRequestInfo           — getPullRequest
 //                                  repo / branch / base ref / associated PR + CI summary.
@@ -34,8 +33,7 @@
 //   uploadPullRequestAttachment  — uploadAttachment
 //                                  upload an image or video to embed in the description.
 //
-// An offline runner and a missing workspace answer as they did over that route, so the
-// panel shows them the same way.
+// An offline runner fails as `RunnerOfflineError`, and a missing workspace reads as `no_os_env`.
 
 import { resetPullRequestInfoOnUserSwitch } from "@/pullRequestPage/pullRequestInfoUserSwitch";
 import type { TimedThreadsPage } from "@/lib/reviewThreadsReadAt";
