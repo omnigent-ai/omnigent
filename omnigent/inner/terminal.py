@@ -30,7 +30,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
-from omnigent._platform import IS_WINDOWS
+from omnigent._platform import IS_LINUX, IS_WINDOWS
 from omnigent.cli_invocation import cli_invocation
 from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
@@ -52,6 +52,7 @@ from .datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from .egress import EgressProxyHandle, apply_egress_env, start_egress_proxy
 from .git_ssh import GitSshBroker, apply_git_ssh_env, start_git_ssh_broker
 from .os_env import (
+    CallerProcessOSEnvironment,
     OSEnvironment,
     _copy_tree,
     build_helper_env,
@@ -1019,6 +1020,15 @@ def _terminals_tmp_root() -> Path:
     return Path(tempfile.gettempdir())
 
 
+def _terminal_socket_path(private_dir: Path, *, reserve: bool = False) -> Path:
+    if IS_LINUX:
+        from omnigent.sandbox.docker_paths import docker_control_root, ensure_docker_control_root
+
+        root = ensure_docker_control_root() if reserve else docker_control_root()
+        return root / f"{private_dir.name}.sock"
+    return private_dir / "tmux.sock"
+
+
 def reap_orphaned_terminals() -> int:
     """
     Kill terminal tmux servers whose owning process is gone.
@@ -1043,7 +1053,9 @@ def reap_orphaned_terminals() -> int:
         claim = owner_claim.read_owner_claim(entry)
         if claim is None or not owner_claim.owner_is_gone(claim, process_alive=_process_alive):
             continue
-        socket_path = entry / "tmux.sock"
+        socket_path = _terminal_socket_path(entry)
+        if not socket_path.exists():
+            socket_path = entry / "tmux.sock"
         had_socket = socket_path.exists()
         if had_socket:
             try:
@@ -1069,6 +1081,7 @@ def reap_orphaned_terminals() -> int:
                         entry,
                     )
                     continue
+        socket_path.unlink(missing_ok=True)
         shutil.rmtree(entry, ignore_errors=True)
         # Record what the sweep destroyed. The socket path is the join key
         # against the owning session's "no server running on <socket>" exit,
@@ -1181,7 +1194,7 @@ class TerminalInstance:
     :param name: Terminal name from the agent spec, e.g. ``"bash"``.
     :param session_key: Per-launch session key, e.g. ``"s1"``.
     :param socket_path: Private tmux socket path for this instance.
-    :param private_dir: Private directory holding the tmux socket and
+    :param private_dir: Private directory holding terminal runtime files and
         any forked workspace state.
     :param os_env: Optional OS environment backing this terminal.
     :param command: Executable to run inside tmux, e.g. ``"bash"``.
@@ -1264,6 +1277,7 @@ class TerminalInstance:
     _launch_command_tmpdir: Path | None = field(default=None, init=False, repr=False)
     _launch_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _resource_cleanup_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    _owns_os_env: bool = field(default=True, init=False, repr=False)
     _clipboard_bridge: TerminalClipboardBridge | None = field(default=None, init=False, repr=False)
     _idle_task: asyncio.Task[None] | None = field(default=None, repr=False)
     # Threaded idle-watcher state. Mirrors :attr:`_idle_task` but for
@@ -2334,8 +2348,11 @@ class TerminalInstance:
                 try:
                     self._release_exec_launcher()
                 finally:
-                    if self.os_env is not None:
-                        self.os_env.close()
+                    try:
+                        self.socket_path.unlink(missing_ok=True)
+                    finally:
+                        if self.os_env is not None and self._owns_os_env:
+                            self.os_env.close()
             finally:
                 if self.private_dir.exists():
                     shutil.rmtree(self.private_dir, ignore_errors=True)
@@ -3303,9 +3320,12 @@ def create_terminal_instance(
     socket_path = private_dir / "tmux.sock"
 
     os_env: OSEnvironment | None = None
+    owns_os_env = True
+    docker_env: dict[str, str] = {}
     cwd: Path
 
     try:
+        socket_path = _terminal_socket_path(private_dir, reserve=True)
         # The owner claim lets startup reap a tmux server after an abrupt parent exit.
         owner_claim.write_owner_claim(private_dir)
         if effective_os_env_spec.fork:
@@ -3330,16 +3350,33 @@ def create_terminal_instance(
                 spec.os_env is None or spec.os_env == "inherit"
             ):
                 inherited_policy = getattr(parent_environment, "sandbox", None)
+                if (
+                    inherited_policy is not None
+                    and inherited_policy.docker
+                    and (cwd_override is not None or sandbox_override is not None)
+                ):
+                    inherited_policy = None
                 parent_cwd = getattr(parent_environment, "cwd", None)
                 if inherited_policy is not None and parent_cwd is not None:
                     inherited_policy = with_additional_read_roots(inherited_policy, [parent_cwd])
-            os_env = create_os_environment(
-                effective_os_env_spec,
-                sandbox_policy=inherited_policy,
-                copy_on_write_environment=(
-                    parent_environment.copy_on_write_environment if parent_environment else None
-                ),
-            )
+            if (
+                inherited_policy is not None
+                and inherited_policy.docker
+                and effective_os_env_spec.sandbox is not None
+                and effective_os_env_spec.sandbox.docker
+            ):
+                os_env = parent_environment
+                owns_os_env = False
+            else:
+                os_env = create_os_environment(
+                    effective_os_env_spec,
+                    sandbox_policy=inherited_policy,
+                    copy_on_write_environment=(
+                        parent_environment.copy_on_write_environment
+                        if parent_environment
+                        else None
+                    ),
+                )
 
         # Resolve sandbox policy for the terminal process.
         sandbox: SandboxPolicy | None = None
@@ -3351,6 +3388,22 @@ def create_terminal_instance(
                 sandbox = getattr(os_env, "sandbox", None) or resolve_sandbox(
                     effective_os_env_spec, cwd
                 )
+                if not owns_os_env:
+                    if not isinstance(os_env, CallerProcessOSEnvironment):
+                        raise RuntimeError(
+                            "Shared Docker terminals require a local OS environment"
+                        )
+                    if model_access is not None:
+                        os_env.isolate_model_credentials(model_access)
+                    # The session owns this helper and engine, including a terminal-first launch.
+                    with os_env._helper._lock:
+                        if os_env._helper._closed:
+                            raise RuntimeError("The shared Docker environment is closed")
+                        os_env._helper._ensure_started_locked()
+                        service = os_env._helper._docker_environment
+                        if service is None:
+                            raise RuntimeError("The shared Docker engine is unavailable")
+                        sandbox, docker_env = service.prepare()
                 if sandbox.active:
                     if os_env is not None:
                         os_env.prepare_sandbox(sandbox)
@@ -3358,13 +3411,8 @@ def create_terminal_instance(
                     # tree (``private_dir/root``) and the instance dir stay
                     # writable inside the pane.
                     sandbox = with_additional_write_roots(sandbox, [private_dir])
-                    # The tmux control socket lives inside that
-                    # now-writable ``private_dir``. Deny the sandboxed pane
-                    # from reaching it so it cannot ``tmux -S <sock> run-shell``
-                    # against the unsandboxed server. bwrap overlays /dev/null
-                    # onto the socket path; seatbelt emits a network-outbound
-                    # unix-socket deny (its default allow_network=true would
-                    # otherwise permit the connect).
+                    # Linux also hides the reserved socket root from engines
+                    # started before this terminal's socket denial existed.
                     sandbox = with_denied_unix_sockets(sandbox, [socket_path])
             # Plumb the egress allow-list from the OSEnvSandboxSpec
             # onto the instance so :meth:`launch` can start a
@@ -3384,7 +3432,7 @@ def create_terminal_instance(
             os_env=os_env,
             command=spec.command or "bash",
             args=list(spec.args),
-            env=dict(spec.env),
+            env={**spec.env, **docker_env},
             env_unset=list(spec.env_unset),
             inherit_env=spec.inherit_env,
             sandbox_policy=sandbox,
@@ -3396,12 +3444,14 @@ def create_terminal_instance(
             tmux_start_on_attach=spec.tmux_start_on_attach,
             keep_alive_after_exit=spec.keep_alive_after_exit,
         )
+        instance._owns_os_env = owns_os_env
         instance._clipboard_bridge = TerminalClipboardBridge(private_dir, socket_path)
 
         return TerminalCreateResult(instance=instance, cwd=cwd)
     except BaseException:
         with contextlib.suppress(Exception):
-            if os_env is not None:
+            if os_env is not None and owns_os_env:
                 os_env.close()
+        socket_path.unlink(missing_ok=True)
         shutil.rmtree(private_dir, ignore_errors=True)
         raise

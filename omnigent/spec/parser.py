@@ -1200,6 +1200,14 @@ def _parse_terminals(
     return terminals or None
 
 
+def _parse_sandbox_docker(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise OmnigentError(
+            "os_env.sandbox.docker must be a boolean", code=ErrorCode.INVALID_INPUT
+        )
+    return value
+
+
 def _parse_os_env_sandbox(
     raw: object,
 ) -> OSEnvSandboxSpec | None:
@@ -1239,6 +1247,7 @@ def _parse_os_env_sandbox(
             code=ErrorCode.INVALID_INPUT,
         )
     read_paths_raw = raw.get("read_paths")
+    docker = _parse_sandbox_docker(raw.get("docker", False))
     write_paths_raw = raw.get("write_paths")
     write_files_raw = raw.get("write_files")
     cwd_allow_hidden = _parse_cwd_allow_hidden(raw.get("cwd_allow_hidden"))
@@ -1327,6 +1336,7 @@ def _parse_os_env_sandbox(
         )
     return OSEnvSandboxSpec(
         type=sandbox_type,
+        docker=docker,
         read_paths=[str(p) for p in read_paths_raw] if read_paths_raw is not None else None,
         write_paths=parsed_write_paths,
         write_files=[str(p) for p in write_files_raw] if write_files_raw is not None else None,

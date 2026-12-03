@@ -133,8 +133,10 @@ async def test_cancelled_terminal_preparation_keeps_loop_responsive_and_reclaims
                 await task
 
 
+@pytest.mark.parametrize("resource", ["copy_on_write", "docker"])
 async def test_cancelled_shared_environment_resolution_keeps_loop_responsive(
     tmp_path: Path,
+    resource: str,
 ) -> None:
     started = threading.Event()
     release = threading.Event()
@@ -146,17 +148,22 @@ async def test_cancelled_shared_environment_resolution_keeps_loop_responsive(
         return cast(OSEnvironment, object())
 
     terminal_registry.environment_resolver = resolve_environment
-    spec = TerminalEnvSpec(
-        command="cat",
-        os_env=OSEnvSpec(
-            cwd=str(tmp_path),
-            sandbox=OSEnvSandboxSpec(
-                type="linux_bwrap",
-                write_paths=[WritePathSpec(str(tmp_path), copy_on_write=True)],
-            ),
+    environment_spec = OSEnvSpec(
+        cwd=str(tmp_path),
+        sandbox=OSEnvSandboxSpec(
+            type="linux_bwrap",
+            docker=resource == "docker",
+            write_paths=[WritePathSpec(str(tmp_path), copy_on_write=resource == "copy_on_write")],
         ),
     )
-    launch = asyncio.create_task(terminal_registry.launch("owned-session", "shell", "main", spec))
+    spec = TerminalEnvSpec(
+        command="cat", os_env=environment_spec if resource == "copy_on_write" else "inherit"
+    )
+    launch = asyncio.create_task(
+        terminal_registry.launch(
+            "owned-session", "shell", "main", spec, parent_os_env=environment_spec
+        )
+    )
     try:
         assert await asyncio.to_thread(started.wait, 5)
         heartbeat = asyncio.Event()

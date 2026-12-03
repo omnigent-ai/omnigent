@@ -67,6 +67,8 @@ from .sandbox import (
 from .tcp_egress import TcpEgressBroker, apply_tcp_egress_env, start_tcp_egress_broker
 
 if TYPE_CHECKING:
+    from omnigent.sandbox.docker import DockerEnvironment
+
     from ._bwrap_shell_request import BwrapShellRequest
     from ._posix_shell_request import StandaloneShellRequest
     from .claude_model_access import ClaudeModelAccess
@@ -266,6 +268,8 @@ def build_helper_env(
         return env
 
     allowed = set(_DEFAULT_ENV_PASSTHROUGH)
+    if sandbox.docker:
+        allowed.add("OMNIGENT_DOCKER_CGROUPS")
     if sandbox.env_passthrough is not None:
         allowed.update(sandbox.env_passthrough)
     prefixes = _DEFAULT_ENV_PASSTHROUGH_PREFIXES
@@ -525,12 +529,16 @@ class _HelperProcessClient:
         # exits, and each request runs on its own short-lived thread.
         self._spawner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="os-env-helper")
         self._closed = False
+        self._docker_environment: DockerEnvironment | None = None
         self._model_access: ClaudeModelAccess | None = None
         atexit.register(self.close)
 
     def isolate_model_credentials(self, access: ClaudeModelAccess) -> SandboxPolicy:
         with self._lock:
             protected = access.protect_sources(self.sandbox, self.cwd)
+            if protected.docker:
+                # The model relay denies ordinary egress even without explicit rules.
+                protected = replace(protected, allow_network=False)
             # Callbacks re-derive equal access; keep the running relay's placeholder.
             if self._model_access != access:
                 self._stop_locked()
@@ -833,7 +841,8 @@ class _HelperProcessClient:
             and not self._launch_is_stale_locked()
         ):
             return
-        if self._proc is not None:
+        # Docker teardown can fail after clearing the helper process.
+        if self._proc is not None or self._docker_environment is not None:
             self._stop_locked()
         self._start_locked()
 
@@ -860,6 +869,12 @@ class _HelperProcessClient:
 
     def _prepare_locked(self) -> _PreparedHelper:
         sandbox = self.sandbox
+        docker_env: dict[str, str] = {}
+        if sandbox.docker:
+            from omnigent.sandbox.docker import DockerEnvironment
+
+            self._docker_environment = DockerEnvironment(sandbox, self.cwd)
+            sandbox, docker_env = self._docker_environment.prepare()
         if sandbox.active:
             # Editable installs need the framework inside the helper's mount namespace.
             sandbox = with_additional_read_roots(sandbox, [Path(__file__).resolve().parents[1]])
@@ -869,6 +884,7 @@ class _HelperProcessClient:
             self._copy_on_write_environment.prepare(sandbox)
         env = build_helper_env(os.environ, sandbox)
         self._launch_env = env.copy() if self._relaunch_when_stale else None
+        env.update(docker_env)
         project_root = str(_project_root())
         existing_pythonpath = env.get("PYTHONPATH")
         env["PYTHONPATH"] = (
@@ -1150,6 +1166,9 @@ class _HelperProcessClient:
                     self._sandbox_handle.close()
                 self._sandbox_handle = None
             self._stop_egress_proxy_locked()
+            if self._docker_environment is not None:
+                self._docker_environment.close()
+                self._docker_environment = None
             if self._git_ssh_broker is not None:
                 try:
                     self._git_ssh_broker.stop()
@@ -1439,6 +1458,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
 
         if (
             self._disposable_shell
+            and not self.sandbox.docker
             and supports_standalone_shell(self.sandbox)
             and not self.spec.fork
             and not self._start_in_scratch

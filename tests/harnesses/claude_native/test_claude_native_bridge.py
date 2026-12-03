@@ -7336,9 +7336,11 @@ def test_kill_session_raises_on_unexpected_tmux_failure(
         kill_session(bridge_dir)
 
 
+@pytest.mark.parametrize("relocated", [False, True])
 def test_expected_close_marks_the_pane_before_the_kill(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    relocated: bool,
 ) -> None:
     """
     A kill Omnigent asks for marks the pane's private dir before tmux kills it.
@@ -7348,11 +7350,14 @@ def test_expected_close_marks_the_pane_before_the_kill(
     """
     private_dir = tmp_path / "omnigent-terminal-pane"
     private_dir.mkdir()
+    socket_dir = tmp_path / "controls" if relocated else private_dir
+    socket_dir.mkdir(exist_ok=True)
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(
         bridge_dir,
-        socket_path=private_dir / "tmux.sock",
+        socket_path=socket_dir / "tmux.sock",
         tmux_target="main",
+        private_dir=private_dir if relocated else None,
     )
     marked_at_kill: list[bool] = []
 
@@ -7366,20 +7371,28 @@ def test_expected_close_marks_the_pane_before_the_kill(
 
     assert marked_at_kill == [True]
     assert pane_closed_by_omnigent(private_dir)
+    if relocated:
+        assert not pane_closed_by_omnigent(socket_dir)
+        assert not pane_killed_by_omnigent(socket_dir)
 
 
+@pytest.mark.parametrize("relocated", [False, True])
 def test_failed_expected_close_kill_leaves_no_marker(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    relocated: bool,
 ) -> None:
     """A kill that fails did not close the pane, so a later exit is still a crash."""
     private_dir = tmp_path / "omnigent-terminal-pane"
     private_dir.mkdir()
+    socket_dir = tmp_path / "controls" if relocated else private_dir
+    socket_dir.mkdir(exist_ok=True)
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(
         bridge_dir,
-        socket_path=private_dir / "tmux.sock",
+        socket_path=socket_dir / "tmux.sock",
         tmux_target="main",
+        private_dir=private_dir if relocated else None,
     )
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
@@ -7394,18 +7407,23 @@ def test_failed_expected_close_kill_leaves_no_marker(
     assert not pane_killed_by_omnigent(private_dir)
 
 
+@pytest.mark.parametrize("relocated", [False, True])
 def test_kill_session_without_expected_close_leaves_no_marker(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    relocated: bool,
 ) -> None:
     """The stop affordance marks Omnigent's kill but not an expected close."""
     private_dir = tmp_path / "omnigent-terminal-pane"
     private_dir.mkdir()
+    socket_dir = tmp_path / "controls" if relocated else private_dir
+    socket_dir.mkdir(exist_ok=True)
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(
         bridge_dir,
-        socket_path=private_dir / "tmux.sock",
+        socket_path=socket_dir / "tmux.sock",
         tmux_target="main",
+        private_dir=private_dir if relocated else None,
     )
 
     monkeypatch.setattr(

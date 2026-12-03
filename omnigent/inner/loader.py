@@ -879,6 +879,7 @@ def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandb
         _credential_proxy_macos_unsupported_reason,
         _parse_credential_proxy,
         _parse_git_ssh,
+        _parse_sandbox_docker,
     )
 
     from .tcp_egress_policy import parse_tcp_egress
@@ -917,6 +918,7 @@ def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandb
     mask_paths_raw = data.get("mask_paths")
     return OSEnvSandboxSpec(
         type=sandbox_type,
+        docker=_parse_sandbox_docker(data.get("docker", False)),
         read_paths=data.get("read_paths"),
         write_paths=parsed_write_paths,
         write_files=(

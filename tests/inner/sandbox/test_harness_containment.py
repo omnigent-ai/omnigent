@@ -34,7 +34,12 @@ _HARNESSES = ["acp", "claude-sdk", "codex", "goose", "kimi", "pi", "qwen"]
 
 @contextlib.contextmanager
 def _prepared_launch(
-    harness: str, executable: Path, workspace: Path, spec: OSEnvSpec | None
+    harness: str,
+    executable: Path,
+    workspace: Path,
+    spec: OSEnvSpec | None,
+    *,
+    worker_env: dict[str, str] | None = None,
 ) -> Iterator[str]:
     runtime_home = executable.parent / "runtime-home"
     runtime_home.mkdir(exist_ok=True)
@@ -52,7 +57,7 @@ def _prepared_launch(
             codex_home=runtime_home,
             os_env=spec,
             spawn_env_names=names,
-            worker_env={},
+            worker_env=worker_env if worker_env is not None else {},
         )
         launch_path = worker.launch_path
     elif harness == "claude-sdk":

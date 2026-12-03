@@ -35,6 +35,30 @@ _PROXY_ENV: Final = {
 
 
 @pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
+def test_docker_delegation_survives_daemon_and_runner_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    server_url: str | None,
+) -> None:
+    delegation = '{"unified":"/sys/fs/cgroup/runner-docker"}'
+    monkeypatch.setenv("OMNIGENT_DOCKER_CGROUPS", delegation)
+    monkeypatch.delenv(RUNNER_ENV_PASSTHROUGH_ENV_VAR, raising=False)
+    monkeypatch.setenv("UNRELATED_SECRET", "synthetic-secret")
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
+    daemon = _build_host_daemon_env(server_url=server_url)
+    runner = _build_runner_env(
+        daemon,
+        server_url=server_url or "http://localhost:6767",
+        runner_id="runner_docker",
+        binding_token="synthetic-binding-token",
+        workspace="/tmp/workspace",
+        parent_pid=12345,
+    )
+    assert daemon["OMNIGENT_DOCKER_CGROUPS"] == delegation
+    assert runner["OMNIGENT_DOCKER_CGROUPS"] == delegation
+    assert "UNRELATED_SECRET" not in daemon and "UNRELATED_SECRET" not in runner
+
+
+@pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
 @pytest.mark.parametrize(
     "path_env", ["OMNIGENT_CLAUDE_PATH", "OMNIGENT_CODEX_PATH", "OMNIGENT_PI_PATH"]
 )

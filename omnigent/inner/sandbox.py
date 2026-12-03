@@ -472,11 +472,19 @@ class SandboxPolicy:
     # Framework scratch roots must survive launcher serialization without
     # masking their private runtime files, including the egress socket.
     mask_scan_skip_roots: list[Path] | None = None
+    docker: bool = False
+    docker_client_dir: str | None = None
+    docker_cgroups: str | None = None
+    docker_workload: dict[str, JsonValue] | None = None
 
     def to_jsonable(self) -> dict[str, JsonValue]:
         result: dict[str, JsonValue] = {
             "backend_type": self.backend_type,
             "active": self.active,
+            "docker": self.docker,
+            "docker_client_dir": self.docker_client_dir,
+            "docker_cgroups": self.docker_cgroups,
+            "docker_workload": self.docker_workload,
             "read_roots": (
                 _json_string_list(self.read_roots) if self.read_roots is not None else None
             ),
@@ -615,6 +623,14 @@ class SandboxPolicy:
             copy_on_write_namespace=namespace,
             backend_type=str(data.get("backend_type", "none")),
             active=bool(data.get("active", False)),
+            docker=data.get("docker", False) is True,
+            docker_client_dir=str(data["docker_client_dir"])
+            if data.get("docker_client_dir")
+            else None,
+            docker_cgroups=str(data["docker_cgroups"]) if data.get("docker_cgroups") else None,
+            docker_workload=data["docker_workload"]
+            if isinstance(data.get("docker_workload"), dict)
+            else None,
             read_roots=read_roots,
             write_roots=[Path(str(root)) for root in write_roots_data],
             write_files=[Path(str(path)) for path in write_files_data],
@@ -1006,6 +1022,10 @@ def reject_unsupported_harness_sandbox(spec: OSEnvSpec | None, harness: str) -> 
 
 def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
     sandbox_spec = spec.sandbox or _default_sandbox_for_platform()
+    if sandbox_spec.docker and sandbox_spec.type != "linux_bwrap":
+        raise ValueError("sandbox.docker requires an active linux_bwrap sandbox")
+    if sandbox_spec.docker and sandbox_spec.egress_rules:
+        raise ValueError("sandbox.docker does not yet support HTTP egress_rules")
     if sandbox_spec.git_ssh:
         if sandbox_spec.type not in ("linux_bwrap", "darwin_seatbelt"):
             raise ValueError("git_ssh requires linux_bwrap or darwin_seatbelt")
@@ -1081,6 +1101,8 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
         from omnigent.sandbox.copy_on_write import attach_shared_environment
 
         attach_shared_environment(policy)
+    if policy.docker:
+        policy.docker_workload = replace(policy, docker=False).to_jsonable()
     return policy
 
 
@@ -1385,6 +1407,10 @@ def _clone_policy_with(
         copy_on_write_namespace=policy.copy_on_write_namespace,
         backend_type=policy.backend_type,
         active=policy.active,
+        docker=policy.docker,
+        docker_client_dir=policy.docker_client_dir,
+        docker_cgroups=policy.docker_cgroups,
+        docker_workload=policy.docker_workload,
         read_roots=read_roots,
         write_roots=write_roots,
         write_files=write_files,
@@ -1707,6 +1733,17 @@ def run_launcher(
     # Only the trusted inner pass may skip this step.
     if sandbox.active and sandbox.backend_type in _SPAWN_WRAP_BACKENDS and not _spawn_wrapped:
         backend = get_backend(sandbox.backend_type)
+        docker_environment = None
+        if sandbox.docker and sandbox.docker_client_dir is None:
+            from omnigent.sandbox.docker import DockerEnvironment
+
+            docker_environment = DockerEnvironment(sandbox, Path(cwd or os.getcwd()))
+            sandbox, docker_env = docker_environment.prepare()
+            os.environ.update(docker_env)
+            if sandbox.spawn_env_allowlist is not None:
+                sandbox = with_spawn_env_allowlist(
+                    sandbox, [*sandbox.spawn_env_allowlist, *docker_env]
+                )
         # Mint the private scratch tmpdir HERE, on the host, before the
         # wrap is built — the reference pattern from
         # ``_HelperProcessClient._start_locked``. The wrap bakes the
@@ -1769,6 +1806,8 @@ def run_launcher(
             os.execvp(wrapped[0], wrapped)
         except BaseException:
             cleanup_private_tmpdir(host_tmpdir)
+            if docker_environment is not None:
+                docker_environment.close()
             raise
 
     tmpdir: Path | None = None

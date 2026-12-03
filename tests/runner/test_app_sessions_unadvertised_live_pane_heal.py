@@ -25,7 +25,11 @@ from tests.runner.test_app_sessions_native_session_change_heal import (
 
 
 def _advertisement_of(instance: TerminalInstance) -> dict[str, str]:
-    return {"socket_path": str(instance.socket_path), "tmux_target": instance.tmux_target}
+    return {
+        "socket_path": str(instance.socket_path),
+        "tmux_target": instance.tmux_target,
+        "private_dir": str(instance.private_dir),
+    }
 
 
 def _inject_requiring_advertisement(
@@ -192,7 +196,10 @@ async def test_live_advertised_pane_advertisement_is_left_untouched(
     instance = _plant_live_claude_pane(registry, conv_id, tmp_path, bridge_dir)
     # The planter advertises a different target; publish the pane's own first.
     write_tmux_target(
-        bridge_dir, socket_path=instance.socket_path, tmux_target=instance.tmux_target
+        bridge_dir,
+        socket_path=instance.socket_path,
+        tmux_target=instance.tmux_target,
+        private_dir=instance.private_dir,
     )
     advertised_before = (bridge_dir / _TMUX_FILE).read_text(encoding="utf-8")
 
@@ -246,7 +253,10 @@ def test_repair_does_not_overwrite_a_replacement_pane(
         # The pause point: A is closed and B launched and advertised before A publishes.
         pane_b = _plant_live_claude_pane(registry, conv_id, tmp_path / "b", bridge_dir)
         write_tmux_target(
-            bridge_dir, socket_path=pane_b.socket_path, tmux_target=pane_b.tmux_target
+            bridge_dir,
+            socket_path=pane_b.socket_path,
+            tmux_target=pane_b.tmux_target,
+            private_dir=pane_b.private_dir,
         )
         replacement.append(pane_b)
         return missing

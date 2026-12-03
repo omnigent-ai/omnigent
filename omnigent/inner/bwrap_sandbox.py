@@ -391,6 +391,25 @@ class BwrapSandboxBackend(SandboxBackend):
             copy_on_write_roots=copy_on_write_roots or None,
             backend_type=self.type_name,
             active=True,
+            docker=sandbox_spec.docker,
+            docker_cgroups=os.environ.get("OMNIGENT_DOCKER_CGROUPS")
+            if sandbox_spec.docker
+            else None,
+            deny_unix_socket_paths=(
+                [
+                    Path("/run/docker.sock"),
+                    Path("/var/run/docker.sock"),
+                    Path(f"/run/user/{os.getuid()}/docker.sock"),
+                    Path.home() / ".docker/run/docker.sock",
+                    *(
+                        [Path(os.environ["DOCKER_HOST"][7:])]
+                        if os.environ.get("DOCKER_HOST", "").startswith("unix://")
+                        else []
+                    ),
+                ]
+                if sandbox_spec.docker
+                else None
+            ),
             read_roots=read_roots,
             write_roots=write_roots,
             write_files=write_files,
@@ -654,6 +673,29 @@ class BwrapSandboxBackend(SandboxBackend):
         # AFTER the write-root binds so it is the last mount and wins
         # (same deny-wins ordering as the dotfile mask above).
         bwrap_args.extend(_socket_mask_args(policy))
+
+        # Engine controls remain hidden even when a session grants broad /tmp access.
+        from omnigent.sandbox.docker_paths import ensure_docker_control_root
+
+        control_root = ensure_docker_control_root()
+        bwrap_args += ["--tmpfs", str(control_root)]
+        if policy.docker_client_dir is not None:
+            client = Path(policy.docker_client_dir)
+            if (
+                not client.is_relative_to(control_root)
+                or client.name != "client"
+                or len(client.relative_to(control_root).parts) != 2
+            ):
+                raise ValueError("Invalid Docker sandbox client directory")
+            bwrap_args += [
+                "--ro-bind",
+                str(client),
+                str(client),
+                "--bind",
+                str(client / "config"),
+                str(client / "config"),
+            ]
+        bwrap_args += ["--remount-ro", str(control_root)]
 
         # Set $TMPDIR (and friends) to the first write_root that lives
         # under the system temp dir — the parent's

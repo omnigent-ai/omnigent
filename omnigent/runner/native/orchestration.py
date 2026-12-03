@@ -199,6 +199,7 @@ def _publish_tmux_target_for_bridge(
         bridge_dir_for_bridge_id(bridge_id),
         socket_path=instance.socket_path,
         tmux_target=instance.tmux_target,
+        private_dir=instance.private_dir,
     )
 
 
@@ -226,7 +227,11 @@ def _readvertise_live_claude_tmux_target(
     """
     from omnigent.harnesses.claude_native.bridge import read_tmux_target, write_tmux_target
 
-    expected = {"socket_path": str(instance.socket_path), "tmux_target": instance.tmux_target}
+    expected = {
+        "socket_path": str(instance.socket_path),
+        "tmux_target": instance.tmux_target,
+        "private_dir": str(instance.private_dir),
+    }
     try:
         advertised = read_tmux_target(bridge_dir)
         if advertised == expected:
@@ -240,6 +245,7 @@ def _readvertise_live_claude_tmux_target(
                 bridge_dir,
                 socket_path=instance.socket_path,
                 tmux_target=instance.tmux_target,
+                private_dir=instance.private_dir,
             ),
         )
         if published:

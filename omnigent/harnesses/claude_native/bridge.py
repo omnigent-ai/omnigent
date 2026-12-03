@@ -5009,6 +5009,7 @@ def write_tmux_target(
     socket_path: Path,
     tmux_target: str,
     pid: int | None = None,
+    private_dir: Path | None = None,
 ) -> None:
     """
     Advertise the tmux socket + target for the Claude terminal.
@@ -5023,6 +5024,7 @@ def write_tmux_target(
         socket, e.g. ``Path("/tmp/.../tmux.sock")``.
     :param tmux_target: tmux pane target string, e.g. ``"claude:0.0"``.
     :param pid: Optional Claude process pid, recorded for diagnostics.
+    :param private_dir: Terminal state directory, independent of the control socket.
     :returns: None.
     """
     _ensure_secure_dir(bridge_dir)
@@ -5033,6 +5035,8 @@ def write_tmux_target(
     }
     if pid is not None:
         payload["pid"] = pid
+    if private_dir is not None:
+        payload["private_dir"] = str(private_dir)
     _write_json_file(bridge_dir / _TMUX_FILE, payload)
 
 
@@ -5690,7 +5694,7 @@ def kill_session(
         time, or if ``tmux kill-session`` fails for an unexpected reason.
     """
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
-    private_dir = Path(info["socket_path"]).parent
+    private_dir = Path(info.get("private_dir", str(Path(info["socket_path"]).parent)))
     markers = [private_dir / _OMNIGENT_KILL_FILE]
     if expected_close:
         markers.append(private_dir / _EXPECTED_CLOSE_FILE)
@@ -5715,8 +5719,8 @@ def pane_closed_by_omnigent(private_dir: Path) -> bool:
     """
     Return whether Omnigent itself killed the Claude pane in *private_dir*.
 
-    :param private_dir: The terminal instance's private dir, which holds its
-        tmux socket, e.g. ``/tmp/omnigent-terminal-abc/``.
+    :param private_dir: The terminal instance's state directory,
+        e.g. ``/tmp/omnigent-terminal-abc/``.
     :returns: ``True`` when :func:`kill_session` was asked for an expected
         close and the kill did not fail.
     """
@@ -5727,8 +5731,8 @@ def pane_killed_by_omnigent(private_dir: Path) -> bool:
     """
     Return whether Omnigent itself killed the Claude pane in *private_dir*.
 
-    :param private_dir: The terminal instance's private dir, which holds its
-        tmux socket, e.g. ``/tmp/omnigent-terminal-abc/``.
+    :param private_dir: The terminal instance's state directory,
+        e.g. ``/tmp/omnigent-terminal-abc/``.
     :returns: ``True`` when :func:`kill_session` ran for this pane (a stop or a
         reap) and the kill did not fail.
     """
@@ -8598,14 +8602,19 @@ def read_tmux_target(bridge_dir: Path) -> dict[str, str] | None:
     Read the ``tmux.json`` advertisement once.
 
     :param bridge_dir: Bridge directory path.
-    :returns: ``{"socket_path": ..., "tmux_target": ...}``, or ``None`` when
-        the file is absent or lacks valid fields.
+    :returns: Socket, target, and optional terminal state directory, or ``None``
+        when the file is absent or lacks valid fields.
     """
     payload = _read_json_file(bridge_dir / _TMUX_FILE)
-    socket_path = payload.get("socket_path") if isinstance(payload, dict) else None
-    tmux_target = payload.get("tmux_target") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return None
+    socket_path = payload.get("socket_path")
+    tmux_target = payload.get("tmux_target")
     if isinstance(socket_path, str) and isinstance(tmux_target, str):
-        return {"socket_path": socket_path, "tmux_target": tmux_target}
+        result = {"socket_path": socket_path, "tmux_target": tmux_target}
+        if isinstance(payload.get("private_dir"), str):
+            result["private_dir"] = payload["private_dir"]
+        return result
     return None
 
 

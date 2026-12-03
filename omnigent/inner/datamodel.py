@@ -600,6 +600,8 @@ class OSEnvSandboxSpec:
     # which picks ``linux_bwrap`` on Linux (with ``bwrap`` on PATH)
     # and ``darwin_seatbelt`` on macOS.
     type: str = "linux_bwrap"
+    # Opt in to a private Linux Docker service with the same workload policy.
+    docker: bool = False
     # Read-only filesystem grants. Each entry is a path string the
     # backend resolves (``~`` is expanded; ``$VAR`` is intentionally
     # NOT expanded — see ``_resolve_root`` for the rationale).
