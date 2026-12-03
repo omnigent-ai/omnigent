@@ -24,6 +24,8 @@ from omnigent.server.auth import LEVEL_EDIT
 
 #: Default page of the ticket and activity listings.
 TICKET_PAGE = 50
+#: Latest ``completed_since`` the ticket list takes, in Unix seconds (year 9999).
+COMPLETED_SINCE_MAX = 253_402_300_799
 _ID_MAX_CHARS = 64
 _CURSOR_MAX_CHARS = 200
 _QUERY_MAX_CHARS = 500
@@ -33,7 +35,7 @@ _AUDIENCE = (
 )
 _FINAL = (
     "Post the comment as the ticket's final update, for the human. Only for a ticket "
-    "in its completed stage, or that this edit moves there; needs Editor."
+    "in an end stage, or that this edit moves to one; needs Editor."
 )
 
 Audience = Literal["human", "agents"]
@@ -143,10 +145,18 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         stage_id: StageFilter = None,
         after: Cursor = None,
         limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+        completed_since: int | None = Query(default=None, ge=0, le=COMPLETED_SINCE_MAX),
     ) -> dict[str, Any]:
-        """The project's tickets, newest first, optionally in one stage."""
+        """The project's tickets, newest first, optionally in one stage, or only those that
+        finished at or after *completed_since* (Unix seconds), a bounded scan at a time."""
         page = await run(
-            request, caller, tickets.list_tickets, stage_id=stage_id, after=after, limit=limit
+            request,
+            caller,
+            tickets.list_tickets,
+            stage_id=stage_id,
+            after=after,
+            limit=limit,
+            completed_since=completed_since,
         )
         return _listing(page)
 
@@ -185,7 +195,8 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.get(tickets_path + "/summary")
     async def ticket_summary(request: Request, caller: reader) -> dict[str, Any]:
-        """How many tickets each stage holds, counted up to a bound per stage."""
+        """How many tickets each stage holds, counted up to a bound per stage, with the
+        delivered and cancelled totals of the end stages."""
         return await run(request, caller, tickets.ticket_summary)
 
     @router.get(ticket_path)
@@ -221,10 +232,19 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         ticket_id: TicketId,
         caller: reader,
         after: Cursor = None,
+        newest_first: bool = False,
         limit: int = Query(default=TICKET_PAGE, ge=1, le=EVENT_PAGE_MAX),
     ) -> dict[str, Any]:
-        """A ticket's activity, oldest first."""
-        page = await run(request, caller, tickets.list_events, ticket_id, after=after, limit=limit)
+        """Activity in position order; *newest_first* pages backwards through older events."""
+        page = await run(
+            request,
+            caller,
+            tickets.list_events,
+            ticket_id,
+            after=after,
+            limit=limit,
+            newest_first=newest_first,
+        )
         return _listing(page)
 
     @router.get(ticket_path + "/sessions")

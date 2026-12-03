@@ -875,11 +875,7 @@ def test_bug_burndown_rule_guard_accepts_budgeted_records(spaces: Fixture) -> No
         operation_id="t" * 128,
     )
     assert saved["value"] == task
-    answered = {
-        **task,
-        "ask": "",
-        "response": {"decision": "answer", "text": "Continue", "answer_id": "a" * 100},
-    }
+    answered = {**task, "ask": "", "status": "running", "result": "Continuing with more detail."}
     answered["ask"] = "y" * (7168 - size(answered))
     assert size(answered) == 7168 and len(answered["ask"]) <= 4000
     assert (
@@ -964,7 +960,6 @@ def test_bug_burndown_retention_cannot_unlink_waiting_tasks(spaces: Fixture) -> 
         "kind": "merge",
         "status": "needs_approval",
         "ask": "Merge this fix?",
-        "asked_at": "2026-01-01T00:00:00Z",
     }
     task = rpc(
         service, app, "create", collection="tasks", id="t1", value=task_value, operation_id="task"

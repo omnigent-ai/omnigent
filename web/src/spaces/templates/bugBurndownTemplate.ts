@@ -5,7 +5,7 @@ import {
   SPACE_INTERACTION_HELPERS,
   SPACE_KIT_HELPERS,
   SPACE_KIT_STYLE,
-  SPACE_QUESTION_HELPERS,
+  SPACE_BINDING_HELPERS,
   SPACE_TASK_HELPERS,
   waitingOnPersonGuide,
   workingInParallelGuide,
@@ -162,19 +162,6 @@ export const BUG_BURNDOWN_TASK_SCHEMA = {
       "skipped",
     ),
     ask: text(4000),
-    options: list(text(200), 8),
-    asked_at: time,
-    response: {
-      type: "object",
-      required: ["decision"],
-      properties: {
-        decision: oneOf("approve", "reject", "answer"),
-        text: text(4000),
-        answer_id: id(100),
-        at: time,
-        by: text(200),
-      },
-    },
     session_id: text(100),
     result: text(4000),
     order: { type: "number" },
@@ -330,7 +317,7 @@ const PAGE_SCRIPT = `
   // The 200-entry unique index and pending metadata share the 30 KiB guard.
   const BUG_RECORD_BUDGET = 7 * 1024;
   ${SPACE_TASK_HELPERS}
-  ${SPACE_QUESTION_HELPERS}
+  ${SPACE_BINDING_HELPERS}
   function append(node, children) { for (const child of children) { if (child === null || child === undefined || child === false) continue; if (Array.isArray(child)) append(node, child); else node.append(typeof child === "object" && child.nodeType ? child : document.createTextNode(String(child))); } }
   function h(tag, attrs, ...children) {
     const node = document.createElement(tag);
@@ -417,7 +404,6 @@ const PAGE_SCRIPT = `
   };
   const nowIso = () => new Date().toISOString();
   const isNum = (value) => typeof value === "number" && isFinite(value);
-  const question = taskQuestion;
   let client;
   try { client = await window.omnigent.connect(); } catch (error) { document.getElementById("main").replaceChildren(h("p", { class: "error" }, "Could not connect: " + msg(error))); return; }
   document.documentElement.dataset.theme = client.ui.colorScheme === "dark" ? "dark" : "light";
@@ -427,7 +413,7 @@ const PAGE_SCRIPT = `
   const complete = Object.fromEntries(COLLS.map((name) => [name, false]));
   const loaded = Object.fromEntries(COLLS.map((name) => [name, false]));
   const conn = Object.fromEntries(COLLS.map((name) => [name, "loading"]));
-  const fresh = new Map(), busy = new Set(), unresolved = new Map(), unresolvedTargets = new Map(), unresolvedRequests = new Map(), unresolvedAnswers = new Map(), errs = new Map(), drafts = {}, sentAnswers = new Map();
+  const fresh = new Map(), busy = new Set(), unresolved = new Map(), unresolvedTargets = new Map(), unresolvedRequests = new Map(), unresolvedByKey = new Map(), errs = new Map(), drafts = {};
   const actions = new Map(), tracked = [], recent = [];
   let pendingCreate = null, renderQueued = false;
   const example = {
@@ -443,16 +429,6 @@ const PAGE_SCRIPT = `
   const revision = (key, doc) => key === "eval" ? null : doc && doc.value.plan ? doc.value.plan.revision ?? null : null;
   const binding = (key, doc) => recordBinding(doc, revision(key, doc));
   const sameBinding = (key, original, doc) => sameRecordBinding(original, doc, revision(key, doc));
-  function questionChanged(taskId, oldQuestion) {
-    const key = "resp:" + taskId + ":a", pending = unresolvedAnswers.get(key);
-    if (pending && pending.question === oldQuestion) unresolvedAnswers.delete(key);
-    const error = errs.get(key); if (error && error.question === oldQuestion) errs.delete(key);
-    const saveKey = "resp:" + taskId, saveError = errs.get(saveKey);
-    if (saveError && saveError.question === oldQuestion) errs.delete(saveKey);
-    if (!errs.has(saveKey)) errs.set(saveKey, { message: "The question changed. Review it before answering." });
-    const sent = sentAnswers.get(taskId); if (sent && sent.question === oldQuestion) sentAnswers.delete(taskId);
-    delete drafts[answerLock("resp-" + taskId, oldQuestion)]; scheduleRender();
-  }
   function preStartRetryBlock(key, original) {
     const doc = current();
     if (original && !sameBinding(key, original, doc)) return "The target or plan changed.";
@@ -468,24 +444,14 @@ const PAGE_SCRIPT = `
     const issue = records.issues.get(task.value.issue_id);
     return !!issue && issue.value.queue_id === task.value.queue_id && !["done", "skipped"].includes(issue.value.stage);
   }
-  const actionClient = { agent: {
-    request: (name, params, options) => {
-      if (name === "respond_to_task") {
-        const task = live.tasks.get(params.task_id);
-        if (!task || !taskIssueActive(task, live)) throw Object.assign(new Error("This issue is finished or unavailable; its question cannot be answered."), { code: "INVALID_ARGUMENT" });
-      }
-      return client.agent.request(name, params, options);
-    },
-    watch: (listener, options) => client.agent.watch(listener, options),
-  } };
-  const tools = createActionTools({ client: actionClient, actions, tracked, recent, busy, unresolved, unresolvedTargets, unresolvedRequests, unresolvedByKey: unresolvedAnswers, errs, scheduleRender,
+  const tools = createActionTools({ client, actions, tracked, recent, busy, unresolved, unresolvedTargets, unresolvedRequests, unresolvedByKey, errs, scheduleRender,
     isDisabled: () => ui.demo || ui.preview || !client.can("action"), hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "discard", openStatuses: OPEN,
-    isKeyProtected: (key, name) => ["respond_to_task", "scan_queues", "control_queue", "refresh_queue"].includes(name), retryBlockedReason: preStartRetryBlock,
+    isKeyProtected: (key, name) => ["scan_queues", "control_queue", "refresh_queue"].includes(name), retryBlockedReason: preStartRetryBlock,
     currentTarget: current, bindingFor: binding, sameBinding, sameTarget: (original) => { const doc = current(); return !!doc && doc.id === original.targetId && (doc.createdAt || null) === original.createdAt; },
-    taskQuestion, getTask: (taskId) => live.tasks.get(taskId), questionChanged, answerLock, randomId,
-    textFields: { scan_queues: ["hint", 500], evaluate_queue: ["context", 4000], revise_plan: ["feedback", 4000], start_queue: ["note", 4000], respond_to_task: ["text", 4000] },
+    randomId,
+    textFields: { scan_queues: ["hint", 500], evaluate_queue: ["context", 4000], revise_plan: ["feedback", 4000], start_queue: ["note", 4000] },
   });
-  function request(key, name, params, after, original, taskQuestionValue) {
+  function request(key, name, params, after, original) {
     const pre = ["eval", "rev", "go"].includes(key);
     const bound = pre ? original || binding(key, current()) : null;
     if (pre && (!sameBinding(key, bound, current()) || protectedBusy())) return Promise.resolve(null);
@@ -493,16 +459,13 @@ const PAGE_SCRIPT = `
       const doc = current(), allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
       if (!allowed.includes(doc.value.stage) || (["go", "rev"].includes(key) && (!doc.value.plan || !isNum(doc.value.plan.revision) || doc.value.plan.revision < 1))) { errs.set(key, { message: "Review the current plan before continuing." }); scheduleRender(); return Promise.resolve(null); }
     }
-    return tools.act(key, name, params, undefined, after, false, taskQuestionValue, bound);
+    return tools.act(key, name, params, undefined, after, false, bound);
   }
   function setSnapshot(name, items, isComplete) {
     const previous = live[name];
     const map = mergeSnapshot(pagination.mergeKnown, previous, items, isComplete, fresh, name, Date.now());
     if (name === "queues" && pendingCreate && map.has(pendingCreate.id)) { retireObservedCreate(pendingCreate, pendingCreate.id); errs.delete("pick"); pendingCreate = null; }
-    if (name === "tasks") {
-      for (const [taskId, sent] of sentAnswers) { const doc = map.get(taskId); if (!doc || doc.value.response || !NEEDS.includes(doc.value.status)) sentAnswers.delete(taskId); else if (question(doc.value) !== sent.question) questionChanged(taskId, sent.question); }
-      for (const [key, pending] of unresolvedAnswers) { if (!pending || !pending.taskId) continue; const doc = map.get(pending.taskId); if (!doc || doc.value.response || !NEEDS.includes(doc.value.status)) { unresolvedAnswers.delete(key); errs.delete(key); } else if (question(doc.value) !== pending.question) questionChanged(pending.taskId, pending.question); }
-    }
+
     live[name] = map; loaded[name] = true; complete[name] = isComplete; scheduleRender();
   }
   COLLS.forEach((name, index) => {
@@ -533,53 +496,25 @@ const PAGE_SCRIPT = `
   }
   function field(fieldId, attrs) {
     const draftKey = attrs && attrs.draftKey || fieldId;
-    const node = h(attrs && attrs.multiline ? "textarea" : "input", Object.assign({}, attrs, { id: fieldId, value: drafts[draftKey] || "", "data-question-key": fieldId.startsWith("resp-") ? draftKey : null }));
+    const node = h(attrs && attrs.multiline ? "textarea" : "input", Object.assign({}, attrs, { id: fieldId, value: drafts[draftKey] || "" }));
     node.addEventListener("input", () => { drafts[draftKey] = node.value; }); return node;
   }
-  function errLine(key) { const e = errs.get(key); if (!e) return null; const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key, e.binding) : ""; const permission = ["scan", "eval", "rev", "go", "control", "refresh"].includes(key) || key.endsWith(":a") ? "action" : "write"; return h("p", { class: "error", role: "alert" }, e.message, e.retry ? h("button", { type: "button", class: "link", "data-omnigent-requires": permission, disabled: !!blocked, onclick: e.retry }, "Retry") : null, blocked ? " " + blocked : null); }
+  function errLine(key) { const e = errs.get(key); if (!e) return null; const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key, e.binding) : ""; const permission = ["scan", "eval", "rev", "go", "control", "refresh"].includes(key) ? "action" : "write"; return h("p", { class: "error", role: "alert" }, e.message, e.retry ? h("button", { type: "button", class: "link", "data-omnigent-requires": permission, disabled: !!blocked, onclick: e.retry }, "Retry") : null, blocked ? " " + blocked : null); }
   function detailsBox(key, title, content) { const node = h("details", { class: "card" }, h("summary", {}, title), content); node.open = !!ui.open[key]; node.addEventListener("toggle", () => { ui.open[key] = node.open; }); return node; }
   const refAttrs = (doc, label) => ui.demo ? {} : { "data-omnigent-ref": "tasks/" + doc.id, "data-omnigent-label": label };
   const openSessionBtn = (sessionId) => sessionId && !ui.demo ? h("button", { type: "button", class: "small", onclick: () => client.navigation.openSession(sessionId, { display: "tab" }).catch(() => {}) }, "Open session") : null;
   const TASK = { todo: ["To do", ""], running: ["Running", "accent"], needs_approval: ["Needs approval", "warn"], needs_input: ["Needs input", "warn"], blocked: ["Blocked", "serious"], done: ["Done", "good"], failed: ["Failed", "crit"], skipped: ["Skipped", ""] };
   const mine = (name, c) => [...store()[name].values()].filter((doc) => c && doc.value.queue_id === c.id);
-  const waiting = (task) => NEEDS.includes(task.value.status) && !task.value.response && !sentAnswers.has(task.id) && taskIssueActive(task, store());
-  const { needsPanel, tasksCard } = createTaskCards({ h, ui, busy, drafts, field, respondTask, refAttrs, badge, TASK, NEEDS, md, errLine, getTasks: (c) => mine("tasks", c), getRelated: (task) => task.value.issue_id && store().issues.get(task.value.issue_id), sentAnswers, waiting, rel, openSessionBtn, detailsBox, isAnswerLocked: (key, q) => unresolvedAnswers.get(key)?.question === q });
+  // A waiting task's session asks the person; Answer shows that session's own question there.
+  const pendingInput = createPendingInput(client, errs, scheduleRender, msg);
+  const waiting = (task) => NEEDS.includes(task.value.status) && taskIssueActive(task, store());
+  const { needsPanel, tasksCard } = createTaskCards({ h, ui, refAttrs, badge, TASK, NEEDS, md, errLine, getTasks: (c) => mine("tasks", c), getRelated: (task) => task.value.issue_id && store().issues.get(task.value.issue_id), waiting, rel, openSessionBtn, detailsBox, pending: pendingInput });
   async function addFeedback(c, text, kind, draftId) {
     return saveTextEntry({ text, draftId, drafts, canWrite: client.can("write"), run, key: "feedback", errorPrefix: "Sent, but saving feedback failed: ", save: async () => {
       await mutate("queues", c.id, (value) => { const entry = { text, kind, at: nowIso() }; value.updated_at = nowIso(); fitTextList(value, "feedback", entry, 50, BUG_RECORD_BUDGET, "There is no room for this feedback."); return value; });
     } });
   }
-  function respondTask(task, decision, text) {
-    const key = "resp:" + task.id, q = question(task.value);
-    const latestTask = live.tasks.get(task.id);
-    if (!latestTask || !taskIssueActive(latestTask, live)) { errs.set(key, { message: "This issue is finished or unavailable; its question cannot be answered." }); scheduleRender(); return; }
-    const response = { decision, text: text || "", answer_id: randomId("answer"), at: nowIso() };
-    const viewer = client.context.viewer && client.context.viewer.displayName; if (viewer) response.by = viewer;
-    return request(key + ":a", "respond_to_task", { task_id: task.id, decision, text: text || "", asked_at: task.value.asked_at || "", answer_id: response.answer_id, question: questionDigest(q) }, async () => {
-      const latest = live.tasks.get(task.id);
-      if (!latest || question(latest.value) !== q) { questionChanged(task.id, q); return; }
-      if (!taskIssueActive(latest, live)) { errs.set(key, { message: "This issue is finished or unavailable; its question cannot be answered." }); scheduleRender(); return; }
-      if (latest.value.response) { if (!sameAnswer(latest.value.response, response)) errs.set(key, { message: "Someone already answered this." }); scheduleRender(); return; }
-      sentAnswers.set(task.id, { question: q, response });
-      const draftKey = answerLock("resp-" + task.id, q);
-      if ((drafts[draftKey] || "") === (text || "")) drafts[draftKey] = "";
-      if (client.can("write")) await run(key, async () => {
-        let shortened = false, withdrawn = false;
-        const saved = await mutate("tasks", task.id, (value, doc) => {
-          if (!taskIssueActive(doc, live)) { withdrawn = true; sentAnswers.delete(task.id); errs.set(key, { message: "This issue is finished or unavailable; its question cannot be answered." }); scheduleRender(); return null; }
-          return applyFirstAnswer(value, doc, q, response, {
-            adopt: (current) => !!current.value.response || !NEEDS.includes(current.value.status), questionOf: question,
-            questionChanged: () => questionChanged(task.id, q), now: nowIso,
-            fit: (value) => { fitTextToBytes(value, value.response, "text", BUG_RECORD_BUDGET, "The task has no room for this answer."); shortened = value.response.text !== response.text; },
-          });
-        });
-        if (withdrawn) return;
-        if (saved.value.response && !sameAnswer(saved.value.response, response)) { sentAnswers.delete(task.id); errs.set(key, { message: "Someone already answered this." }); scheduleRender(); }
-        else if (shortened) { errs.set(key, { message: "The full answer was sent, but its saved copy was shortened to fit." }); scheduleRender(); }
-      }, "Sent, but saving the answer failed: ");
-    }, undefined, q);
-  }
-  function protectedBusy() { return unresolved.size > 0 || [...unresolvedAnswers.keys()].some((key) => key !== "scan") || [...busy].some((key) => ["eval", "rev", "go"].includes(key) || key.startsWith("resp:")) || [...actions.values()].some((a) => OPEN.includes(a.status) && ["evaluate_queue", "revise_plan", "start_queue", "respond_to_task"].includes(a.action)); }
+  function protectedBusy() { return unresolved.size > 0 || [...unresolvedByKey.keys()].some((key) => key !== "scan") || [...busy].some((key) => ["eval", "rev", "go"].includes(key)) || [...actions.values()].some((a) => OPEN.includes(a.status) && ["evaluate_queue", "revise_plan", "start_queue"].includes(a.action)); }
   async function pick(suggestion) {
     if (ui.demo || ui.preview || !client.can("write") || busy.has("pick") || (suggestion && busy.has("dismiss:" + suggestion.id)) || (pendingCreate && pendingCreate.key !== (suggestion ? suggestion.id : "own"))) return;
     if (!complete.queues || current()) return;
@@ -672,10 +607,9 @@ const PAGE_SCRIPT = `
     const name = action.action;
     if (name !== "scan_queues") {
       if (!queue) return null;
-      if (name === "respond_to_task") { const task = action.params && live.tasks.get(action.params.task_id); if (!task || task.value.queue_id !== queue.id) return null; }
-      else if (!action.params || action.params.queue_id !== queue.id) return null;
+      if (!action.params || action.params.queue_id !== queue.id) return null;
     }
-    const labels = { scan_queues: "Find queues", evaluate_queue: "Check queue", revise_plan: "Revise plan", start_queue: "Start burndown", control_queue: "Update burndown", refresh_queue: "Check for issues", respond_to_task: "Answer task" };
+    const labels = { scan_queues: "Find queues", evaluate_queue: "Check queue", revise_plan: "Revise plan", start_queue: "Start burndown", control_queue: "Update burndown", refresh_queue: "Check for issues" };
     const label = labels[name] || "Action";
     if (OPEN.includes(action.status)) return h("div", { class: "row sub small-text", role: "status" }, h("span", { class: "spinner", "aria-hidden": "true" }), label + " in progress");
     if (action.status === "done" && !action.summary && !action.reason) return null;
@@ -703,7 +637,7 @@ const PAGE_SCRIPT = `
     out.push(errLine("scan"), errLine("feedback"), ...[...actions.values()].map((action) => actionStatus(action, c)));
     if (!c) {
       out.push(h("h2", {}, "Which bugs should we work on?"), h("p", { class: "sub" }, "Choose an issue-tracker query to drain."), stepper(null));
-      out.push(h("div", { class: "grid2" }, h("section", { class: "card stack" }, h("h3", {}, "Suggest issue queues"), h("p", {}, "Look at recent sessions for a repository and issue filter."), field("hint", { placeholder: "Optional focus", maxlength: 500, "data-omnigent-requires": "action" }), h("button", { type: "button", "data-omnigent-requires": "action", disabled: busy.has("scan") || unresolvedAnswers.has("scan") || !!tools.openAction("scan_queues"), onclick: () => request("scan", "scan_queues", (drafts.hint || "").trim() ? { hint: drafts.hint.trim() } : {}) }, "Find queues")),
+      out.push(h("div", { class: "grid2" }, h("section", { class: "card stack" }, h("h3", {}, "Suggest issue queues"), h("p", {}, "Look at recent sessions for a repository and issue filter."), field("hint", { placeholder: "Optional focus", maxlength: 500, "data-omnigent-requires": "action" }), h("button", { type: "button", "data-omnigent-requires": "action", disabled: busy.has("scan") || unresolvedByKey.has("scan") || !!tools.openAction("scan_queues"), onclick: () => request("scan", "scan_queues", (drafts.hint || "").trim() ? { hint: drafts.hint.trim() } : {}) }, "Find queues")),
         h("section", { class: "card stack" }, h("h3", {}, "Name a queue"), field("title", { placeholder: "e.g. Widget bugs", maxlength: 200, "data-omnigent-requires": "write" }), field("description", { multiline: true, placeholder: "Repository and label or filter", maxlength: 4000, "data-omnigent-requires": "write" }), h("button", { type: "button", class: "primary", "data-omnigent-requires": "write", disabled: !complete.queues || busy.has("pick") || !!pendingCreate, onclick: () => pick(null) }, "Use this queue"), errLine("pick"))));
       out.push(h("section", { class: "suggestions" }, h("h3", { class: "group-title" }, "Suggestions"), h("div", { class: "sugg-list" }, [...store().suggestions.values()].filter((s) => s.value.status === "open").map((s) => h("div", { class: "card sugg" }, h("strong", {}, s.value.title), h("p", { class: "sub" }, s.value.description || ""), h("div", { class: "actions" }, h("button", { type: "button", class: "primary", "data-omnigent-requires": "write", disabled: !complete.queues || busy.has("pick") || !!pendingCreate || busy.has("dismiss:" + s.id), onclick: () => pick(s) }, "Use this queue"), h("button", { type: "button", "data-omnigent-requires": "write", disabled: busy.has("pick") || !!pendingCreate || busy.has("dismiss:" + s.id), onclick: () => dismissSuggestion(s) }, "Dismiss")), errLine("dismiss:" + s.id))))));
       if (!ui.preview) out.push(h("button", { type: "button", onclick: () => { ui.demo = true; scheduleRender(); } }, "See an example"));
@@ -723,13 +657,13 @@ const PAGE_SCRIPT = `
         out.push(errLine("discard"));
       } else {
         const copied = v.owner_space_id && v.owner_space_id !== client.context.app.id;
-        const controlBusy = busy.has("control") || busy.has("refresh") || unresolvedAnswers.has("control") || unresolvedAnswers.has("refresh") || !!tools.openAction("control_queue") || !!tools.openAction("refresh_queue") || !!tools.openAction("start_queue");
+        const controlBusy = busy.has("control") || busy.has("refresh") || unresolvedByKey.has("control") || unresolvedByKey.has("refresh") || !!tools.openAction("control_queue") || !!tools.openAction("refresh_queue") || !!tools.openAction("start_queue");
         const control = (command) => request("control", "control_queue", { queue_id: c.id, command });
         out.push(h("div", { class: "row" }, v.stage === "draining" ? h("button", { type: "button", "data-omnigent-requires": "action", disabled: controlBusy, onclick: () => control("pause") }, "Pause") : null,
           v.stage === "paused" || (copied && v.stage === "draining") ? h("button", { type: "button", "data-omnigent-requires": "action", disabled: controlBusy, onclick: () => control("resume") }, "Resume") : null,
           v.stage === "done" ? h("button", { type: "button", "data-omnigent-requires": "action", disabled: controlBusy, onclick: () => control("resume") }, "Resume queue") : null,
           v.stage !== "done" ? (ui.confirm === "stop" ? confirmInline(h, () => { ui.confirm = null; }, scheduleRender, "Stop working on this queue?", "Stop", () => control("stop"), controlBusy || !client.can("action")) : h("button", { type: "button", "data-omnigent-requires": "action", disabled: controlBusy, onclick: () => { ui.confirm = "stop"; scheduleRender(); } }, "Stop")) : null,
-          v.stage === "draining" && !copied ? h("button", { type: "button", "data-omnigent-requires": "action", disabled: controlBusy || busy.has("refresh") || unresolvedAnswers.has("refresh") || !!tools.openAction("refresh_queue"), onclick: () => request("refresh", "refresh_queue", { queue_id: c.id }) }, "Check for issues now") : null, v.status_note ? h("span", { class: "sub small-text" }, v.status_note) : null));
+          v.stage === "draining" && !copied ? h("button", { type: "button", "data-omnigent-requires": "action", disabled: controlBusy || busy.has("refresh") || unresolvedByKey.has("refresh") || !!tools.openAction("refresh_queue"), onclick: () => request("refresh", "refresh_queue", { queue_id: c.id }) }, "Check for issues now") : null, v.status_note ? h("span", { class: "sub small-text" }, v.status_note) : null));
       }
       if (needs.length) out.push(needsPanel(needs));
       if (pre) out.push(h("div", { class: "grid2", style: "margin-bottom:14px" }, feasibilityCard(v), queueCard(c)));
@@ -747,7 +681,7 @@ const PAGE_SCRIPT = `
 export const BUG_BURNDOWN_HTML = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Bug burndown</title><style>${STYLE}</style></head><body><div class="topbar"><h1 class="row" style="gap:6px"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 9h8v5a4 4 0 0 1-8 0V9Zm1-3 1 3m5-3-1 3M5 10h3m8 0h3M5 15h3m8 0h3M12 9v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>Bug burndown</h1><span id="crumb" class="crumb">Reproduce bugs and bring fixes to review</span><span class="spacer"></span><span id="conn" class="sub" role="status"></span><span id="needs-top"></span></div><main id="main"><p>Connecting…</p></main><script>${PAGE_SCRIPT}</script></body></html>`;
 
 const FINISHED_ISSUE_ANSWER_GUARD =
-  "If the task has issue_id, re-read that issue before accepting or relaying an answer; if it is missing or its stage is done or skipped, refuse without doing any work and report done with a short explanation. Queue-level tasks without issue_id remain answerable.";
+  "When an answer comes for a task with issue_id, re-read that issue before acting on it; if it is missing or its stage is done or skipped, do no work and mark the task skipped with a short reason. Queue-level tasks without issue_id stay answerable.";
 
 const PLANNING_STAGE_GUARD =
   "Before changing anything, read the queue and require its stage to be new, evaluating, planned or not_feasible. Otherwise refuse without changes and report done with a short summary that planning is no longer available after the queue starts. After any conditional-write conflict, reread and repeat all identity, stage and plan-revision checks before retrying.";
@@ -767,9 +701,9 @@ export const BUG_BURNDOWN_GUIDE = [
   "",
   "## Ownership, copies and timers",
   "",
-  "Before Go, answer a task in new, evaluating, planned or not_feasible with no owner in the receiving space session itself after the question and first-answer checks below; update evaluation or plan, bump a changed plan revision and move the task on without starting work. On Go conditionally claim owner_session_id and owner_space_id together and set stage `draining`; verify sys_session_get_info. Only the owning space session may control the queue, own its timers or relay answers. Verify the loop is its direct child; refuse another owner without messaging or cancelling its timers. On refusal clear only a response with the same nonempty answer_id via if_version, rereading on conflict.",
+  "Before Go, while the queue is new, evaluating, planned or not_feasible with no owner, the receiving space session asks pre-start questions itself; it updates evaluation or plan with the answer, bumps a changed plan revision and moves the task on without starting work. On Go conditionally claim owner_session_id and owner_space_id together and set stage `draining`; verify sys_session_get_info. Only the owning space session may control the queue or own its timers. Verify the loop is its direct child; refuse another owner without messaging or cancelling its timers.",
   "",
-  "If owner_space_id is set and differs from this space, adopt the copy without messaging the source loop or cancelling its timers. Clear queue_timer_id and stall_timer_id without sys_timer_cancel. Clear copied task session IDs with if_version, return running tasks to todo, and block in-flight work with a fresh asked_at and options to continue locally or leave it to the original. Conditionally claim the copy for this session and space, setting draining to paused; on conflict reread and refuse if another session claimed it. A missing owner_space_id alone does not prove a copy. For an answer without a local loop start a paused local loop and relay the answer without resuming work. Resume creates this space's loop and timers; Pause or Stop needs no source loop.",
+  "If owner_space_id is set and differs from this space, adopt the copy without messaging the source loop or cancelling its timers. Clear queue_timer_id and stall_timer_id without sys_timer_cancel. Clear copied task session IDs with if_version, return running tasks to todo, and block in-flight work, asking in this space's session whether to continue locally or leave it to the original. Conditionally claim the copy for this session and space, setting draining to paused; on conflict reread and refuse if another session claimed it. A missing owner_space_id alone does not prove a copy. Resume creates this space's loop and timers; Pause or Stop needs no source loop.",
   "",
   "The space session owns both repeating timers. On Go or Resume set sys_timer_set with seconds equal to the approved plan interval_s and repeat true, save its timer_id as queue_timer_id, and set the separate hourly stall timer below. A timer wakes this space session, which sends the loop a request to check for matching issues, avoiding overlapping checks. If sys_timer_set is unavailable, the result says durable false, this is not a top-level session, or the interval is below 120 seconds, record the limitation in status_note and ask the person how to schedule; never claim a durable schedule. Pause and Stop cancel only this session's timers and clear their IDs. Do not add a second schedule via automation.",
   "",
@@ -777,18 +711,14 @@ export const BUG_BURNDOWN_GUIDE = [
   "",
   'The loop reads the matching issues in priority order, deduplicates by reference and respects the approved parallelism. Make one bounded `issues` record per issue. Set `open` true for queued, reproducing, cannot_reproduce, test_written, fixing, pr_open, in_review and merge_ready; set it false for done or skipped in the same conditional write as the stage. The open cap is 40. Before deleting a finished issue, mark each unanswered linked task skipped with the result "withdrawn: its record was removed" using if_version when its status is needs_input, needs_approval or blocked. Stop or reconcile related todo and running work, and never delete an issue while a linked task is waiting, todo or running. Because `task_issue` restricts deletion while any task remains linked, delete only settled done or skipped task records after reconciliation, then delete the issue; never clear a task link to bypass the rule. Never delete open work or a still-waiting task. Keep at most 200 issues total, 200 tasks total and 100 suggestions total (at most 30 open); trim oldest finished records as needed. Keep every record within 7,168 compact UTF-8 JSON bytes, leaving guard space for 200 unique issue entries and pending-operation metadata. Keep tasks under 5,120 bytes before a response and retain at most 50 feedback entries. Use UTC timestamps and if_version, reread on conflicts.',
   "",
-  "For each issue reproduce locally, record concise reproduction notes, write a failing regression test and record its path, then implement and verify the fix. When reproduction fails, set cannot_reproduce and create a needs_input task with options such as 'more detail: ...', 'skip', or 'close as not reproducible'. Closing or commenting on an issue is outward-facing: draft the exact text and wait for approval before posting; never close without explicit approval. If a fix changes behavior according to the plan, set behavior_change and create a needs_approval task for the proposed approach before implementing it. Do not claim a failing test was observed without running it.",
+  "For each issue reproduce locally, record concise reproduction notes, write a failing regression test and record its path, then implement and verify the fix. When reproduction fails, set cannot_reproduce and set its task needs_input and ask in the session, offering more detail, skip, or close as not reproducible. Closing or commenting on an issue is outward-facing: draft the exact text and wait for approval before posting; never close without explicit approval. If a fix changes behavior according to the plan, set behavior_change and create a needs_approval task for the proposed approach before implementing it. Do not claim a failing test was observed without running it.",
   "",
   "A fix may be pushed and a PR opened without another approval. Record its link and drive review, feedback and CI to merge-ready; opening a PR is not completion. Ask the person to approve each merge and only proceed on an explicit approval. Merging, deploying, reverts, quarantines, feature-flag ramps, and any change to shared, staging or production systems require a separate needs_approval task. Go approves the plan, not those later actions. Verify completion and update the issue record; do not assert a merge or close without evidence.",
   "",
   ...waitingOnPersonGuide({
     additionalWaitingClause: "; a planned queue also waits for Go",
-    legacyAnswerQualifier: "after Go when",
-    preStartAnswer:
-      "Before Go require a matching nonempty answer_id and incorporate it in the plan or evaluation. ",
   }),
   FINISHED_ISSUE_ANSWER_GUARD,
-  "Re-read the queue before acting: if Go set an owner, use the owner/loop path. After Go relay task ID, answer, asked_at, question and answer_id via sys_session_send to this session's loop, which rechecks identity and the first answer and relays only to its direct worker. Never send directly to a grandchild.",
   "",
   ...workingInParallelGuide({
     coordinator: "loop",
@@ -811,7 +741,7 @@ export const BUG_BURNDOWN_GUIDE = [
 export const BUG_BURNDOWN_REVISION: CreateSpaceRevisionRequest = {
   html: BUG_BURNDOWN_HTML,
   sdk_version: 1,
-  capabilities: ["data.read", "data.write"],
+  capabilities: ["data.read", "data.write", "sessions.read"],
   guide: BUG_BURNDOWN_GUIDE,
   collections: {
     queues: BUG_BURNDOWN_QUEUE_SCHEMA,
@@ -943,25 +873,6 @@ export const BUG_BURNDOWN_REVISION: CreateSpaceRevisionRequest = {
         additionalProperties: false,
         required: ["queue_id"],
         properties: { queue_id: id(100) },
-      },
-    },
-    {
-      name: "respond_to_task",
-      description:
-        FINISHED_ISSUE_ANSWER_GUARD +
-        " Adopt copies and verify ownership as the guide says. For pre-start tasks with no owner this session handles answers itself. Check asked_at, question digest and authoritative first response, writing conditionally with if_version and requiring the matching nonempty answer_id. Re-read the queue; if Go occurred use the owner/loop path. The owner sends the answer to its child loop, which rechecks and relays to its direct worker. On ownership refusal remove only a matching answer_id. A repeated answer after the task moved on is a no-op. Never post comments or merge without explicit approval.",
-      params: {
-        type: "object",
-        additionalProperties: false,
-        required: ["task_id", "decision"],
-        properties: {
-          task_id: id(100),
-          decision: oneOf("approve", "reject", "answer"),
-          text: text(4000),
-          asked_at: time,
-          answer_id: id(100),
-          question: text(64),
-        },
       },
     },
   ],

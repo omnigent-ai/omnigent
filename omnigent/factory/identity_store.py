@@ -35,6 +35,7 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.redaction import log_stored_redactions, scan_text
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
 from omnigent.factory.ticket_store import DELETE_BATCH, Page, parse_id
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
@@ -214,6 +215,11 @@ def _overrides(overrides: Mapping[str, Any]) -> str | None:
     require_role_launch_flags(overrides.get("terminal_launch_args"))
     if overrides.get("permission_mode") in APPROVAL_SKIPPING_PERMISSION_MODES:
         raise _invalid("an identity's sessions can't use a mode that skips approval")
+    return _serialized_overrides(overrides)
+
+
+def _serialized_overrides(overrides: Mapping[str, Any]) -> str | None:
+    """Encode retained or validated values while enforcing the combined size limit."""
     if not overrides:
         return None
     try:
@@ -498,6 +504,12 @@ class SqlAlchemyProjectIdentityStore:
         creator = self._session_ids.to_stored(created_by_session_id)
         if created_by_session_id and creator is None:
             raise _invalid("created_by_session_id is not a session id")
+        found: list[dict[str, Any]] = []
+        if creator is not None:
+            stored_name = _name(scan_text(stored_name, "identity.name", found))
+            stored_instructions = _instructions(
+                scan_text(stored_instructions, "identity.instructions", found)
+            )
 
         def write(session: Session) -> ProjectIdentity:
             require_active_account(session, actor_user_id)
@@ -537,11 +549,13 @@ class SqlAlchemyProjectIdentityStore:
             session.flush()
             return _identity(row, self._session_ids)
 
-        return _sized(
+        identity = _sized(
             lambda: run_write_transaction(
                 self._session_immediate, "insert_project_identity", write
             )
         )
+        log_stored_redactions(project_id, found)
+        return identity
 
     @staticmethod
     def _other_names(session: Session, project_id: str, *, exclude_id: str | None) -> set[str]:
@@ -614,11 +628,12 @@ class SqlAlchemyProjectIdentityStore:
         session_overrides: Mapping[str, Any] | None = None,
         agent_id: object = UNCHANGED_AGENT,
     ) -> ProjectIdentity | None:
-        """Change the given fields; *session_overrides* replaces the whole overlay.
+        """Change the given fields; replace the editable session override overlay.
 
         Managers in person edit protected identities: the Lead, router and Reviewer.
         An agent (*by_agent*) may edit only unprotected identities an agent created,
-        and never their owner-only overrides. The Lead keeps its name.
+        and never their owner-only overrides. Omitted owner-only keys are preserved
+        unless the owner edits in person. The Lead keeps its name.
 
         :returns: The identity, or ``None`` when it doesn't exist.
         """
@@ -627,6 +642,14 @@ class SqlAlchemyProjectIdentityStore:
             return None
         stored_name = _name(name) if name is not None else None
         stored_instructions = _instructions(instructions) if instructions is not None else None
+        found: list[dict[str, Any]] = []
+        if by_agent:
+            if stored_name is not None:
+                stored_name = _name(scan_text(stored_name, "identity.name", found))
+            if stored_instructions is not None:
+                stored_instructions = _instructions(
+                    scan_text(stored_instructions, "identity.instructions", found)
+                )
         agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
         stored_overrides = _overrides(session_overrides) if session_overrides is not None else None
 
@@ -666,31 +689,42 @@ class SqlAlchemyProjectIdentityStore:
             # Canonicalize old rows even when this edit only changes ordinary metadata.
             previous = _identity(row, self._session_ids)
             row.agent_id = previous.agent_id
-            if "agent_id" in previous.session_overrides:
-                remaining = dict(previous.session_overrides)
+            remaining = _stored_overrides(row.session_overrides)
+            if "agent_id" in remaining:
                 remaining.pop("agent_id")
-                row.session_overrides = _overrides(remaining)
+                row.session_overrides = _serialized_overrides(remaining)
             if agent_id is not UNCHANGED_AGENT:
                 _require_owner_in_person(project, actor_user_id, by_agent, ["agent_id"], "set")
                 row.agent_id = _agent_reference(agent_id)
             if session_overrides is not None:
+                next_overrides = stored_overrides
+                if by_agent or project.user_id != actor_user_id:
+                    kept = {
+                        key: value
+                        for key, value in _stored_overrides(row.session_overrides).items()
+                        if key in OWNER_ONLY_OVERRIDE_KEYS and key not in session_overrides
+                    }
+                    next_overrides = _serialized_overrides({**kept, **session_overrides})
                 _require_owner_in_person(
                     project,
                     actor_user_id,
                     by_agent,
-                    _owner_only_changes(row.session_overrides, stored_overrides),
+                    _owner_only_changes(row.session_overrides, next_overrides),
                     "change",
                 )
-                row.session_overrides = stored_overrides
+                row.session_overrides = next_overrides
             row.updated_at = now_epoch()
             session.flush()
             return _identity(row, self._session_ids)
 
-        return _sized(
+        identity = _sized(
             lambda: run_write_transaction(
                 self._session_immediate, "update_project_identity", write
             )
         )
+        if identity is not None:
+            log_stored_redactions(key[1], found)
+        return identity
 
     def set_active_session(
         self,

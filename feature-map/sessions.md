@@ -154,10 +154,23 @@ the header menu), and each place is a separate entry point.
   folder expanded, and the new-session view follows a rename or leaves once the
   project is deleted. A session filed in a project the viewer doesn't have,
   such as a shared one, offers none, and a session's project label counts only
-  on the viewer's own session. The project home lists its own. **New project…**
+  on the viewer's own session. Owned project homes offer these actions; shared
+  Factory homes and homes with unresolved access offer no project commands.
+  A confirmed new personal project name can offer New session. Cached ownership
+  keeps owner commands available during a refresh.
+  **New project…**
   opens the Projects header's dialog while the sidebar lists projects
   (`web/src/shell/projectCommands/ProjectActionHost.test.tsx`,
   `web/src/shell/NewProjectButton.test.tsx`).
+- `factory-project-home`: when the server advertises `factory_available` and
+  the project has opted in, project home shows stage lanes and ticket search in
+  place of session Kanban. Selecting a card opens ticket details, comments and
+  linked sessions. Viewers can read; Editors and Managers can create, edit and
+  move tickets. Older servers without ticket-service availability retain the
+  sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
+  The board’s **Team** button opens the mandate, roles and role-session controls.
+  The owner’s **Factory** switch in Project settings enables or disables the board
+  (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
 - `archive`: archived sessions leave the main list and appear in the archived
   view (Settings › Archived), which can be searched by title or message text,
   filtered by project, and paged. A search with no match names the query;
@@ -432,8 +445,13 @@ the header menu), and each place is a separate entry point.
   changes, traffic) can be read, and proposes a watch plan. The person can revise
   the plan or approve it with **Go**, then follow the readings, the detected
   changes and their candidate causes, and answer triage, approval or blocked tasks
-  in **Waiting on you**; **Measure now** runs one pass early. Task-list badges and **Review and approve**, **Answer**,
-  and **Unblock** take the person to the matching controls. A separate
+  in **Waiting on you**; **Measure now** runs one pass early. In these templates and
+  Bug burndown, the session doing the work asks its own question or permission
+  prompt: **Show what to answer** lets the space see which sessions wait (Omnigent
+  asks first), a waiting task then shows **Awaiting response** and **Answer**, which
+  opens that session's own question or approval next to it, and a task whose session
+  isn't waiting points to **Open session**. Task-list badges and **Review and
+  approve**, **Answer**, and **Unblock** take the person to that task. A separate
   **Conversation** card shows the latest three notes or all notes. **See an example climb** shows a read-only example;
   **Suggest more** and the hypothesis **Add** box propose further ideas. **Pause**
   stops after the current step; **Resume** continues, **Stop** wraps up with the
@@ -494,6 +512,28 @@ the header menu), and each place is a separate entry point.
 
 ## How to get to it (user POV)
 
+- For an opted-in Factory project on a ticket-capable server, open
+  `/projects/<project-name>`. An owned project takes precedence; otherwise the
+  name must identify exactly one shared project. Select a ticket card to open
+  `?ticket=<ticket-id>`, search tickets from the header, or choose **New ticket**.
+  On an owned project, its chevron menu offers **New session**. Shared projects
+  allow ticket creation for Editors but do not offer personal session creation.
+  Edit the title in place, change the stage from its picker, and follow linked
+  sessions from ticket detail. Choose **Expand** for more room, then **Restore**
+  to return to the side panel; unsaved title, description and comment drafts
+  survive both actions. Expanded panels at least 900 px wide show properties in
+  a separately scrolling column; narrower panels and phones use one column.
+  The **Board** breadcrumb returns to the board. Editors can **Reopen** a ticket
+  in any end stage to move it to the first active stage; the stage picker lists
+  end stages under **Finish as**. Several end stages fold into one **Finished**
+  strip that opens them together, cards in a cancelled stage are muted, and
+  Editors change stages, end stages and their Done or Cancelled outcomes from the
+  project menu's **Edit stages**.
+  On desktop personal project boards, dismiss the
+  floating new-session composer with its toolbar **Close** control or Escape;
+  dismissal returns to the board without starting a session. Phones use the
+  existing full-screen composer.
+
 - For answering a session's waiting prompt from a space, with the `spaces` feature on, make a
   space from the **Where was I** template, run a scan, and press **Show live status**; choose
   **Allow** when it asks to see your sessions. A session card whose session waits for you
@@ -503,7 +543,9 @@ the header menu), and each place is a separate entry point.
   still for a moment; answering there updates the session and the Inbox at once, and the
   popover closes once the server records it, or when it's answered in the session or Inbox.
   Its **Close** button, Escape, a click outside it, or going back into the space also close it,
-  leaving the prompt waiting.
+  leaving the prompt waiting. Browser coverage:
+  `tests/e2e_ui/spaces/test_space_pending_input.py` answers a question and an approval from
+  the space and checks the Inbox and the waiting hook, then the reverse from the Inbox.
 - For ⌘K session actions, open a session you own and press Cmd/Ctrl+K, then
   type an action such as "rename session" and press Enter. With
   `quick_pick_palette` on, type "go to session" and press Enter to switch
@@ -1080,6 +1122,13 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
 Tests that stop a runner, restart the server, or read the database cannot run
 through `verify-env run`. They are marked "own environment" below; run them with
 plain `uv run pytest`, which starts a private server for the test.
+
+For the Factory board's gates, draft retention, ticket creation/search/detail and
+linked-session navigation, the focused non-browser contract is
+`pnpm --dir web exec vitest run src/projectHome/FactoryTicketBoard.test.tsx`.
+This command needs no running server. The board requires runtime
+`factory_available` and an opted-in project. UI-only
+feature overrides cannot enable unavailable ticket routes.
 
 - **`session-grid` (browser contract):**
   `tests/browser_ui/chat/test_session_grid.py` drives sidebar drops, previews,
@@ -1774,8 +1823,8 @@ its discoverability.
   work** (before a story exists) and **Refresh data**; `web/src/spaces/templates/*.test.ts`
   drive them. Hill climber's preview shows an example with controls off; **Use
   template** creates a space where a person picks a target, reviews the plan,
-  starts the climb with **Go**, and responds to approvals, questions or blocked
-  tasks with a suggested option or free text. Before starting, **Pick a different
+  starts the climb with **Go**, and answers approvals, questions or blocked tasks
+  through **Answer**, which shows the asking session's own prompt. Before starting, **Pick a different
   target** → **Discard** removes the target and its plan; a not-climbable target
   can take more context via **Re-evaluate**. When a previously picked suggestion
   is left without a target, **Offer again** makes it available. **See an example climb** opens sample
@@ -1789,7 +1838,7 @@ its discoverability.
   (its **Open investigation** link returns to the worker session) while
   **Ignore** and **Dismiss** triage it; **Dismiss** confirms that it withdraws
   the change's open questions, and a triaged change's tasks leave **Waiting on
-  you** and cannot be answered. The chart's **Table**/**Chart** switch flips
+  you** and offer no **Answer**. The chart's **Table**/**Chart** switch flips
   between the plot and the pass list. **See an example watch** opens made-up
   data in the picker, and **Back to picking a KPI** returns from it. Before
   starting, **Pick a different KPI** → **Discard** removes the KPI and its plan

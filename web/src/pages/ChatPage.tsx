@@ -2332,7 +2332,6 @@ export function buildSlashCommandMap(
     if (name === "/loop" && !showLoop) continue;
     // /btw is a Claude Code CLI built-in — only offer it on claude-native.
     if (name === "/btw" && !showBtw) continue;
-    // /side is a Codex CLI built-in (ephemeral fork) — only offer it on codex-native.
     if (name === "/side" && !showSide) continue;
     m[name] = name === "/model" && supportsModelReset ? `${description} | default` : description;
   }
@@ -3313,9 +3312,7 @@ function ComposerImpl(
   // vendor TUI (see submit) — the forwarder relays its answer to the overlay.
   const showBtw = sessionHarness === "claude-native";
   const skillPrefix = skillInvocationPrefix(sessionHarness);
-  // /side is a Codex Code CLI built-in (ephemeral fork side chat), so offer it
-  // only on codex-native sessions. Selected/typed, it sends as plaintext to the
-  // vendor turn path (see submit); the runner opens the fork as a sub-agent chat.
+  // /side is available across harnesses; Codex forks natively once given a question.
   const canStartSideChat = useCanStartSideChat(composerSessionId, permissionLevel);
   const showSide = supportsSideChat(sessionHarness, canStartSideChat);
   // "Run a workflow" opens a dialog that asks for the goal, or a saved workflow's
@@ -4408,6 +4405,13 @@ function ComposerImpl(
     textareaRef.current = tailTextareaRef.current;
   };
 
+  const openPendingSideChat = (sourceId: string) => {
+    const store = useChatStore.getState();
+    const pendingId = newPendingSideChatId();
+    store.requestSideChatFocus(pendingId);
+    store.openSideChatWithDraft(pendingId, "", sourceId);
+  };
+
   const submit = ({
     resetNativeInputSession = false,
     queue = false,
@@ -4554,9 +4558,19 @@ function ComposerImpl(
         );
         return;
       }
-      // /side opens a side chat. Codex forks in-process (falls through to the
-      // plaintext path so its runner forks); every other harness forks
-      // server-side here into an empty side chat, carrying the typed question.
+      // A bare Codex /side needs a draft tab: the native fork requires a question.
+      if (trimmed === "/side" && usesNativeSideChatFork(sessionHarness) && showSide) {
+        runCommand(() => {
+          const sourceId = useChatStore.getState().conversationId;
+          if (sourceId === null) return;
+          dirtyRef.current = true;
+          setValue("");
+          setCommandError(null);
+          openPendingSideChat(sourceId);
+        });
+        return;
+      }
+      // Codex questions fall through to its native fork; other harnesses fork server-side.
       if (opensGenericSideChat) {
         runCommand(() => openGenericSideChat(trimmed.slice(cmd.length).trim()));
         return;
@@ -5247,11 +5261,7 @@ function ComposerImpl(
                         }
                         const sourceId = useChatStore.getState().conversationId;
                         if (sourceId === null) return;
-                        const store = useChatStore.getState();
-                        const pendingId = newPendingSideChatId();
-                        // Show the draft now; its first send creates the fork.
-                        store.requestSideChatFocus(pendingId);
-                        store.openSideChatWithDraft(pendingId, "", sourceId);
+                        openPendingSideChat(sourceId);
                       }
                     : undefined
                 }

@@ -26,11 +26,12 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.feature_flags import FeatureFlags
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_access import _app, _RecordingShares
-from tests.server.test_factory_lifecycle import FACTORY_TABLES
+from tests.server.test_factory_lifecycle import FACTORY_TABLES, _PilotOnlyFlags
 from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
 
 AS_ALICE = {"X-Forwarded-Email": ALICE}
@@ -44,7 +45,9 @@ GATED_TABLES = (*FACTORY_TABLES, "beta_factory_", "factory_seen")
 async def server(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator[Any]:
     opened: list[tuple[FastAPI, httpx.AsyncClient]] = []
 
-    async def make(features: str) -> tuple[httpx.AsyncClient, _RecordingShares, FastAPI]:
+    async def make(
+        features: str | FeatureFlags,
+    ) -> tuple[httpx.AsyncClient, _RecordingShares, FastAPI]:
         app, provider = _app(db_uri, tmp_path, features)
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         opened.append((app, client))
@@ -113,6 +116,7 @@ def _counted(statements: list[str]) -> list[str]:
 @pytest.mark.asyncio
 async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db_uri: str) -> None:
     client, provider, app = await server("")
+    assert (await client.get("/v1/info", headers=AS_ALICE)).json()["factory_available"] is False
     project_id = await _project(client, db_uri)
     routes = _factory_routes(app)
     assert OPT_IN in routes and len(routes) >= 5
@@ -323,6 +327,62 @@ async def test_an_editor_edits_stages_and_their_tickets_move_with_them(
     assert (await client.put(url, json=duplicate, headers=AS_ALICE)).status_code == 400
 
 
+@pytest.mark.asyncio
+async def test_end_stages_and_outcomes_round_trip_and_an_edit_leaving_them_out_keeps_them(
+    server: Any, db_uri: str
+) -> None:
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    url = f"/v1/projects/{project_id}/factory/stages"
+    names = [("open", "Open"), ("review", "Review"), ("merged", "Merged"), ("dropped", "Dropped")]
+    plain = [{"id": stage_id, "name": name} for stage_id, name in names]
+    ended = [
+        *plain[:2],
+        {**plain[2], "is_complete": True, "outcome": "done"},
+        {**plain[3], "is_complete": True, "outcome": "cancelled"},
+    ]
+    moves = {"in_progress": "open", "done": "merged"}
+    edited = await client.put(url, json={"stages": ended, "moves": moves}, headers=AS_ALICE)
+    assert edited.status_code == 200, edited.text
+    outcomes = [(stage["id"], stage["outcome"]) for stage in edited.json()["stages"]]
+    assert outcomes == [
+        ("open", None),
+        ("review", None),
+        ("merged", "done"),
+        ("dropped", "cancelled"),
+    ]
+    # Fields left out, an older server's positional flags, or null outcomes keep them all.
+    positional = [{**stage, "is_complete": stage["id"] == "dropped"} for stage in plain]
+    nulls = [{**stage, "outcome": None} for stage in ended]
+    for stages in (plain, positional, nulls):
+        kept = await client.put(url, json={"stages": stages}, headers=AS_ALICE)
+        assert kept.status_code == 200, kept.text
+        assert kept.json() == edited.json()
+    view = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)).json()
+    assert view["stages"] == edited.json()
+    misplaced = {"stages": [*plain, {"id": "qa", "name": "QA"}]}
+    refused = await client.put(url, json=misplaced, headers=AS_ALICE)
+    assert refused.status_code == 400
+    assert "end stages must come after every active stage" in refused.text
+    # A ticket moved into an end stage reads with when it finished, and lists by it.
+    tickets_url = f"/v1/projects/{project_id}/tickets"
+    filed = await client.post(tickets_url, json={"title": "Ship it"}, headers=AS_ALICE)
+    ticket_id = filed.json()["id"]
+    assert filed.json()["completed_at"] is None
+    await client.patch(
+        f"{tickets_url}/{ticket_id}", json={"stage_id": "dropped"}, headers=AS_ALICE
+    )
+    read = (await client.get(f"{tickets_url}/{ticket_id}", headers=AS_ALICE)).json()
+    assert isinstance(read["completed_at"], int)
+    since = read["completed_at"]
+    listed = await client.get(tickets_url, params={"completed_since": since}, headers=AS_ALICE)
+    assert [(row["id"], row["completed_at"]) for row in listed.json()["data"]] == [
+        (ticket_id, since)
+    ]
+    later = await client.get(tickets_url, params={"completed_since": since + 1}, headers=AS_ALICE)
+    assert later.json()["data"] == []
+
+
 def _actor() -> Any:
     from omnigent.factory.ticket_store import EventActor
 
@@ -501,7 +561,7 @@ async def test_unknown_share_names_are_bad_input(server: Any, db_uri: str, name:
 async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
     server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    client, _, app = await server("factory")
+    client, _, app = await server(_PilotOnlyFlags())
     project_id = await _project(client, db_uri)
     checked = []
 
@@ -510,6 +570,9 @@ async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
         return user_id != BOB
 
     monkeypatch.setattr(app.state.factory, "_enabled_for", enabled_for)
+    info = (await client.get("/v1/info", headers=AS_BOB)).json()
+    assert info["factory_available"] is True
+    assert info["features"]["factory"] is False
     url = f"/v1/projects/{project_id}/factory/shares"
     response = await client.put(f"{url}/{BOB}", json={"level": "editor"}, headers=AS_ALICE)
     assert response.status_code == 200, response.text
@@ -666,3 +729,16 @@ async def test_agent_write_guard_bounds_grant_pages_and_fails_closed(
     monkeypatch.setattr(provider, "grants", grants)
     assert app.state.factory.shares_input(ALICE, session) is (ending != "complete")
     assert calls == [None, "1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features,supported", [("", False), ("factory", True)])
+async def test_event_paging_capability_requires_no_factory_queries(
+    server: Any, db_uri: str, features: str, supported: bool
+) -> None:
+    client, _provider, _app = await server(features)
+    with recorded_statements(db_uri) as statements:
+        response = await client.get("/v1/info", headers=AS_BOB)
+    assert response.status_code == 200
+    assert response.json()["factory_ticket_events_newest_first"] is supported
+    assert _counted(statements) == []

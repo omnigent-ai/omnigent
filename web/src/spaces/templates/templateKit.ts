@@ -382,9 +382,7 @@ export const SPACE_KIT_HELPERS = `
  * isKeyProtected selects independently interlocked requests in unresolvedByKey;
  * retryUnknownMessage and retryKeyUnknownMessage describe the two retry cases.
  * retryBlockedReason may block a retry of a globally protected request.
- * Bound requests supply currentTarget, bindingFor, sameBinding and sameTarget;
- * bound answers supply taskQuestion, getTask, questionChanged and answerLock;
- * isQuestionBound selects question-bearing actions (respond_to_task by default).
+ * Bound requests supply currentTarget, bindingFor, sameBinding and sameTarget.
  */
 export const SPACE_INTERACTION_HELPERS = `
   // The 30 KiB rules guard also stores metadata and reference updates; large plans may need more headroom.
@@ -468,11 +466,10 @@ export const SPACE_INTERACTION_HELPERS = `
   function createActionTools(options) {
     const { client, actions, tracked, recent, busy, unresolved, errs, scheduleRender, isDisabled, isProtected, blockedKey, openStatuses } = options;
     const OPEN = openStatuses;
-    const unresolvedAnswers = options.unresolvedByKey || new Map();
+    const unresolvedByKey = options.unresolvedByKey || new Map();
     const unresolvedTargets = options.unresolvedTargets || new Map();
     const unresolvedRequests = options.unresolvedRequests || new Map();
     const isKeyProtected = options.isKeyProtected || (() => false);
-    const isQuestionBound = options.isQuestionBound || ((_key, name) => name === "respond_to_task");
     const hideProgress = options.hideProgress || isDisabled;
     const retryBlockedReason = options.retryBlockedReason || (() => "");
     const retryUnknownMessage = options.retryUnknownMessage || "Retry to check its outcome before continuing.";
@@ -484,11 +481,6 @@ export const SPACE_INTERACTION_HELPERS = `
     const samePreStartBinding = options.sameBinding || (() => true);
     const sameTarget = options.sameTarget || (() => false);
     const invalidatePreStartRetries = options.invalidateRetries || (() => {});
-    const questionBound = !!options.taskQuestion;
-    const taskQuestion = options.taskQuestion;
-    const getTask = options.getTask;
-    const questionChanged = options.questionChanged || (() => {});
-    const answerLock = options.answerLock || ((key) => key);
     const randomId = options.randomId || ((prefix) => {
       const bytes = new Uint8Array(16); document.defaultView.crypto.getRandomValues(bytes);
       return prefix + "-" + Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -572,20 +564,14 @@ export const SPACE_INTERACTION_HELPERS = `
       return null;
     }
 
-    async function act(key, name, params, idem, onAccepted, retrying, question, originalBinding) {
+    async function act(key, name, params, idem, onAccepted, retrying, originalBinding) {
       const preStart = isProtected(key);
       const keyProtected = isKeyProtected(key, name);
-      const answer = keyProtected && questionBound && isQuestionBound(key, name);
-      const pending = preStart ? unresolved : keyProtected ? unresolvedAnswers : null;
-      const lock = answer ? answerLock(key, question) : key;
+      const pending = preStart ? unresolved : keyProtected ? unresolvedByKey : null;
+      const lock = key;
       if (isDisabled() || busy.has(lock) || (preStart && busy.has(blockedKey))) return null;
       if (preStart && unresolved.size && !(retrying && unresolved.has(key))) return null;
-      if (keyProtected) {
-        const doc = answer && getTask(params.task_id);
-        if (answer && (!doc || taskQuestion(doc.value) !== question)) { questionChanged(params.task_id, question); return null; }
-        const prior = unresolvedAnswers.get(key);
-        if ((answer ? prior && prior.question === question : unresolvedAnswers.has(key)) && !retrying) return null;
-      }
+      if (keyProtected && unresolvedByKey.has(key) && !retrying) return null;
       if (preStart && retrying && retryBlockedReason(key, originalBinding)) { scheduleRender(); return null; }
       if (preStart && originalBinding && !samePreStartBinding(key, originalBinding, theClimb())) {
         errs.set(key, { message: bindingChangedMessage });
@@ -597,7 +583,7 @@ export const SPACE_INTERACTION_HELPERS = `
       const over = actionPayloadOver(params, textFields[name], paramsBudget);
       if (over) {
         const { count, unit } = over;
-        errs.set(key, { question, binding, message: "This is too long to send (" + count + " " + unit + (count === 1 ? "" : "s") + " over). Shorten it and try again." });
+        errs.set(key, { binding, message: "This is too long to send (" + count + " " + unit + (count === 1 ? "" : "s") + " over). Shorten it and try again." });
         scheduleRender(); return null;
       }
       const attempt = preStart ? unresolvedRequests.get(key) || { name, params: JSON.stringify(stableParams(params)), requestId: params.request_id || null, startedAt: Date.now(), seen: new Set(actions.keys()), binding } : null;
@@ -607,24 +593,21 @@ export const SPACE_INTERACTION_HELPERS = `
         receipt = await client.agent.request(name, params, idem ? { idempotencyKey: idem } : undefined);
         actions.set(receipt.actionId, { id: receipt.actionId, status: "pending", action: name, params, summary: null, sessionIds: [] });
         track(receipt.actionId);
-        if (pending && (!answer || pending.get(key)?.question === question)) pending.delete(key);
+        if (pending) pending.delete(key);
         if (preStart) { unresolvedTargets.delete(key); unresolvedRequests.delete(key); }
       } catch (error) {
-        const current = answer && getTask(params.task_id);
-        if (answer && (!current || taskQuestion(current.value) !== question)) { questionChanged(params.task_id, question); return null; }
         // These failures reject before accepting this request; transport and unknown failures may not.
         const definite = definitelyRejected(error);
-        const prior = pending && pending.get(key);
-        const same = prior && (!answer || prior.question === question);
+        const same = !!pending && pending.has(key);
         const uncertain = pending && (same || !definite);
-        const operationId = same ? (answer ? prior.operationId : prior) : (error && error.operationId) || idem;
+        const operationId = same ? pending.get(key) : (error && error.operationId) || idem;
         if (uncertain) {
-          pending.set(key, answer ? { taskId: params.task_id, question, operationId: operationId || null } : operationId || null);
+          pending.set(key, operationId || null);
           if (preStart && !unresolvedTargets.has(key)) unresolvedTargets.set(key, targetId);
           if (preStart && !unresolvedRequests.has(key)) unresolvedRequests.set(key, attempt);
         }
         const message = uncertain ? "The request may have been accepted. " + (operationId ? (preStart ? retryUnknownMessage : retryKeyUnknownMessage) : "Its outcome cannot be verified here; check action progress before leaving.") : isGate(error) ? msg(error) : "Could not send the request: " + msg(error);
-        errs.set(key, { question, binding, gate: isGate(error), message, retry: !uncertain || operationId ? () => act(key, name, params, operationId, onAccepted, true, question, binding) : null });
+        errs.set(key, { binding, gate: isGate(error), message, retry: !uncertain || operationId ? () => act(key, name, params, operationId, onAccepted, true, binding) : null });
         if (preStart) {
           invalidatePreStartRetries();
           if (reconcileUnresolved([...actions.values()])) scheduleRender();
@@ -675,8 +658,7 @@ export const SPACE_INTERACTION_HELPERS = `
 
 /**
  * Opt-in cards and draft-safe note saving. Cards use the caller's DOM, state,
- * task accessors and CSS classes; isAnswerLocked checks each request key and question.
- * questionOf, lockFor and answerOf customize question-bound task state.
+ * task accessors and CSS classes, and createPendingInput's report for Answer.
  * saveTextEntry clears only the saved draft.
  */
 export const SPACE_TASK_HELPERS = `
@@ -704,58 +686,47 @@ export const SPACE_TASK_HELPERS = `
       fb.length > 3 ? h("button", { type: "button", class: "small", "aria-expanded": expanded ? "true" : "false", onclick: () => { open[key] = !expanded; scheduleRender(); } }, expanded ? "Show fewer" : "Show all (" + fb.length + ")") : null);
   }
 
-  // The caller supplies its DOM renderer, task state, styling classes and data access.
+  // The caller supplies its DOM renderer, task state, styling classes and data access. A waiting
+  // task's session asks the person itself; pending (createPendingInput) says which sessions wait,
+  // and Answer shows that session's own question or approval.
   function createTaskCards(options) {
-    const { h, ui, busy, drafts, field, respondTask, refAttrs, badge, TASK, NEEDS, md, errLine,
-      getTasks, getRelated, sentAnswers, waiting, rel, openSessionBtn, detailsBox } = options;
-    const isAnswerLocked = options.isAnswerLocked || (() => false);
-    const questionOf = options.questionOf || ((task) => {
-      const v = task.value;
-      return JSON.stringify([v.status, v.title || "", v.kind || "", v.ask || "", v.detail || "", v.options || [], v.asked_at || ""]);
-    });
-    const answerOf = options.answerOf || ((task) => {
-      const sent = sentAnswers.get(task.id);
-      return sent && sent.question === questionOf(task) ? sent.response : null;
-    });
-    const lockFor = options.lockFor || ((key, question) => key + ":" + question);
+    const { h, ui, refAttrs, badge, TASK, NEEDS, md, errLine, getTasks, getRelated, waiting, rel, openSessionBtn, detailsBox, pending } = options;
     function needsPanel(items) {
+      const offer = !ui.demo && (pending.status === "off" || pending.status === "denied");
       return h("section", { class: "card attn attn-target", "aria-label": "Waiting on you" },
         h("h3", {}, "⚑ Waiting on you (" + items.length + ")"),
-        h("p", { class: "sub small-text" }, "These are blocked until you answer. Approve, reject or reply here; the agent picks it up from there."),
+        h("p", { class: "sub small-text" }, "These are blocked until you answer. Answer opens the session's own question or approval; the agent picks it up from there."),
+        offer ? h("div", { class: "row", style: "margin-bottom:8px" },
+          h("button", { type: "button", id: "show-answers", class: "primary small", onclick: () => pending.start() }, "Show what to answer"),
+          pending.status === "denied" ? h("span", { class: "muted small-text" }, "This space can't see your sessions, so answer in each session.") : null) : null,
         items.map(needsTask));
+    }
+    // Answer only for a session Omnigent reports waiting; otherwise the session itself.
+    function answerControls(t) {
+      const sessionId = t.value.session_id;
+      if (ui.demo) return [badge("Awaiting response", "warn")];
+      if (sessionId && pending.waits(sessionId)) {
+        return [badge("Awaiting response", "warn"),
+          h("button", { type: "button", id: "answer-" + t.id, class: "primary small", onclick: (event) => pending.answer(t.id, sessionId, event.currentTarget) }, "Answer"),
+          openSessionBtn(sessionId)];
+      }
+      if (pending.status === "watching" || pending.status === "unsupported") {
+        return [h("span", { class: "muted small-text" }, "Blocked · open its session to answer"), openSessionBtn(sessionId)];
+      }
+      return [openSessionBtn(sessionId)];
     }
     function needsTask(t) {
       const v = t.value;
-      const key = "resp:" + t.id;
-      const question = questionOf(t);
-      const sending = busy.has(lockFor(key + ":save", question)) || busy.has(lockFor(key + ":a", question));
-      const locked = sending || isAnswerLocked(key + ":a", question);
-      const draftId = "resp-" + t.id;
-      const draftKey = lockFor(draftId, question);
-      const respond = (decision, text) => respondTask(t, decision, text);
-      const controls = [];
-      if (v.status === "needs_approval") {
-        controls.push(field(draftId, { draftKey, multiline: true, placeholder: "Optional note for the agent", rows: 2, disabled: locked, "data-omnigent-requires": "action" }));
-        controls.push(h("div", { class: "row", style: "margin-top:6px" },
-          h("button", { type: "button", id: "approve-" + t.id, class: "primary", disabled: locked, "data-omnigent-requires": "action", onclick: () => respond("approve", drafts[draftKey] || "") }, sending ? "Sending…" : "Approve"),
-          h("button", { type: "button", disabled: locked, "data-omnigent-requires": "action", onclick: () => respond("reject", drafts[draftKey] || "") }, "Reject")));
-      } else {
-        if ((v.options || []).length) controls.push(h("div", { class: "row", style: "margin-bottom:6px" },
-          v.options.slice(0, 8).map((o, i) => h("button", { type: "button", id: "opt-" + t.id + "-" + i, disabled: locked, "data-omnigent-requires": "action", onclick: () => respond("answer", o) }, o))));
-        controls.push(field(draftId, { draftKey, multiline: true, placeholder: v.status === "blocked" ? "Tell the agent how to unblock this" : (v.options || []).length ? "…or write your own answer" : "Your answer", rows: 2, disabled: locked, "data-omnigent-requires": "action" }));
-        controls.push(h("div", { class: "row", style: "margin-top:6px" },
-          h("button", { type: "button", class: "primary", disabled: locked, "data-omnigent-requires": "action", onclick: () => { const txt = (drafts[draftKey] || "").trim(); if (txt) respond("answer", txt); } }, sending ? "Sending…" : "Send answer")));
-      }
       const flashing = ui.flash && ui.flash.id === t.id && ui.flash.until > Date.now();
       const hasAsk = typeof v.ask === "string" && !!v.ask.trim();
       return h("div", Object.assign({ class: "needs-item" + (flashing ? " flash" : ""), id: "needs-" + t.id }, refAttrs(t, v.title)),
         h("div", { class: "row" }, badge(TASK[v.status][0], "warn"), h("span", { class: "t" }, v.title)),
         hasAsk ? md(v.ask) : v.status === "blocked" && v.detail ? md(v.detail) : null,
         v.detail && (hasAsk || v.status !== "blocked") ? h("details", {}, h("summary", {}, "Details"), md(v.detail, "small-text")) : null,
-        h("div", { style: "margin-top:6px" }, controls),
-        errLine(key), errLine(key + ":a"));
+        h("div", { class: "row", style: "margin-top:6px" }, answerControls(t)),
+        errLine("answer:" + t.id));
     }
-    // From a waiting task in the task list to its options in "Waiting on you".
+    // From a waiting task in the task list to it in "Waiting on you".
     function goToAnswer(t) {
       ui.flash = { id: t.id, until: Date.now() + 2500 };
       const item = document.getElementById("needs-" + t.id);
@@ -763,12 +734,11 @@ export const SPACE_TASK_HELPERS = `
       item.classList.remove("flash");
       void item.offsetWidth; // restarts the highlight
       item.classList.add("flash");
-      // Scrolls only this document, centering the options below the sticky top bar.
+      // Scrolls only this document, centering the item below the sticky top bar.
       const box = item.getBoundingClientRect();
       const top = (window.scrollY || 0) + box.top - Math.max(0, ((window.innerHeight || 0) - box.height) / 2);
       if (typeof window.scrollTo === "function") window.scrollTo(0, Math.max(0, Math.round(top)));
-      const v = t.value;
-      const first = document.getElementById(v.status === "needs_approval" ? "approve-" + t.id : (v.options || []).length ? "opt-" + t.id + "-0" : "resp-" + t.id);
+      const first = document.getElementById("answer-" + t.id) || document.getElementById("show-answers");
       if (first && !first.disabled) first.focus({ preventScroll: true });
     }
     function tasksCard(c) {
@@ -779,24 +749,18 @@ export const SPACE_TASK_HELPERS = `
       const activeList = list.filter((t) => !["done", "skipped"].includes(t.value.status));
       const finished = list.filter((t) => ["done", "skipped"].includes(t.value.status));
       const counts = {};
-      for (const t of list) {
-        const status = NEEDS.includes(t.value.status) && (t.value.response || answerOf(t)) ? "answered" : t.value.status;
-        counts[status] = (counts[status] || 0) + 1;
-      }
+      for (const t of list) counts[t.value.status] = (counts[t.value.status] || 0) + 1;
       const row = (t) => {
         const v = t.value, sx = TASK[v.status] || [v.status, ""];
         const hy = getRelated(t);
-        const answered = NEEDS.includes(v.status) && (v.response || answerOf(t));
         const waits = waiting(t);
         return h("div", Object.assign({ class: "item" }, refAttrs(t, v.title)),
           h("div", { class: "row" }, waits
-            ? h("button", { type: "button", class: "badge warn badge-button", title: "Go to its options in Waiting on you", onclick: () => goToAnswer(t) }, h("span", { class: "dot" }), sx[0] + " ↑")
-            : badge(answered ? "Answered" : sx[0], answered ? "accent" : sx[1]), v.status === "running" ? h("span", { class: "spinner", "aria-hidden": "true" }) : null,
+            ? h("button", { type: "button", class: "badge warn badge-button", title: "Go to it in Waiting on you", onclick: () => goToAnswer(t) }, h("span", { class: "dot" }), sx[0] + " ↑")
+            : badge(sx[0], sx[1]), v.status === "running" ? h("span", { class: "spinner", "aria-hidden": "true" }) : null,
             h("span", { class: "t" }, v.title), h("span", { class: "muted small-text", style: "margin-left:auto" }, rel(v.updated_at || t.updatedAt))),
           hy ? h("div", { class: "muted small-text" }, "For: " + hy.value.title) : null,
           v.result ? h("div", { class: "sub small-text" }, v.result) : (v.detail && !NEEDS.includes(v.status) ? h("div", { class: "sub small-text" }, v.detail) : null),
-          answered ? h("div", { class: "small-text sub" }, "You " + (answered.decision === "approve" ? "approved" : answered.decision === "reject" ? "rejected" : "answered") + (answered.text ? ": " + answered.text : "") + ". Waiting for the agent to continue.") : null,
-          errLine("resp:" + t.id),
           waits
             ? h("div", { class: "row", style: "margin-top:6px" },
               h("button", { type: "button", class: "primary small", onclick: () => goToAnswer(t) }, v.status === "needs_approval" ? "Review and approve" : v.status === "blocked" ? "Unblock" : "Answer"),
@@ -813,18 +777,50 @@ export const SPACE_TASK_HELPERS = `
 
     return { needsPanel, needsTask, goToAnswer, tasksCard };
   }
+
+  // Which of the viewer's sessions wait for their answer, as Omnigent reports them. It starts on
+  // the viewer's click (Omnigent asks them to let the space see their sessions) and stays live.
+  function createPendingInput(client, errs, scheduleRender, msg) {
+    const sessions = client && client.sessions;
+    const supported = !!(sessions && sessions.canList && sessions.onPendingInputChange && sessions.showPendingInput);
+    let status = supported ? "off" : "unsupported";
+    let waitingIds = new Set();
+    let stop = null;
+    return {
+      get status() { return status; },
+      waits: (sessionId) => waitingIds.has(sessionId),
+      start() {
+        if (status !== "off" && status !== "denied") return;
+        status = "watching";
+        scheduleRender();
+        stop = sessions.onPendingInputChange((items) => {
+          waitingIds = new Set((items || []).map((item) => item && item.sessionId).filter((id) => typeof id === "string"));
+          scheduleRender();
+        }, () => {
+          if (stop) stop();
+          stop = null;
+          status = "denied";
+          waitingIds = new Set();
+          scheduleRender();
+        });
+      },
+      answer(taskId, sessionId, button) {
+        errs.delete("answer:" + taskId);
+        return sessions.showPendingInput(sessionId, { anchor: button }).then(() => scheduleRender(), (error) => {
+          errs.set("answer:" + taskId, { message: "Could not show what it asks: " + msg(error) });
+          scheduleRender();
+        });
+      },
+    };
+  }
 `;
 
 /** Additional waiting states shown by a template alongside waiting tasks. */
 export interface WaitingOnPersonGuideOptions {
-  /** Additional clause beginning with punctuation, inserted after the panel mention. */
+  /** Additional clause beginning with punctuation, inserted after the `session_id` rule. */
   additionalWaitingClause?: string;
-  /** Optional template-specific question recheck before the response is written. */
-  afterQuestionCheck?: string;
-  /** Optional instructions for answering before the coordinator starts. */
+  /** Optional instructions for asking before the coordinator starts. */
   preStartAnswer?: string;
-  /** Optional qualifier before the legacy-answer rule. */
-  legacyAnswerQualifier?: string;
 }
 
 /** Template-specific work and record names for the shared parallel-work rules. */
@@ -863,15 +859,10 @@ export function waitingOnPersonGuide(options: WaitingOnPersonGuideOptions = {}):
   return [
     "## Waiting on the person",
     "",
-    'A task with status `needs_approval`, `needs_input`, or `blocked` and no `response` shows in "Waiting on you"' +
+    "A session that needs the person asks them in that same session, never through the page, with your harness's question tool (AskUserQuestion, or the question it offers). For an action that needs approval (a staging deploy, opening a pull request), ask an explicit approve-or-reject question before running it, whatever the session's permission mode: a tool's own permission prompt is not the approval, and some sessions run without one. For a choice or missing information, ask the question with its options. Before asking, set the task's status to `needs_approval`, `needs_input`, or `blocked`, put a one-line summary of what you ask in `ask`, and set `session_id` to the asking session" +
       (options.additionalWaitingClause || "") +
-      '. Fill `ask` with the action, question or blocker. Give `needs_input` and `blocked` up to 8 `options`; free text is also allowed. Set `asked_at` to a new ISO 8601 UTC timestamp for each new question, changing its status, title, kind, ask, detail or options, or removing `response` to ask again. For question identity, compute SHA-256 lowercase hex of UTF-8 `JSON.stringify([status, title || "", kind || "", ask || "", detail || "", options || [], asked_at || ""])` (compact JSON, unescaped Unicode). Reject if only one `asked_at` is present, both timestamps differ, a supplied `question` digest differs, or both timestamps are absent and the digest is absent or differs. ' +
-      (options.afterQuestionCheck || "") +
-      "The page requests `respond_to_task` with a unique `answer_id`, then conditionally writes `response` (`{decision: approve|reject|answer, text, answer_id, at, by}`). Before acting, read the task; if it waits without a response, write it via sys_space_records with `if_version` (SDK `ifVersion`), re-reading on conflict. Act only when nonempty `response.answer_id` equals `params.answer_id`, or " +
-      (options.legacyAnswerQualifier || "when") +
-      " a legacy response has no `answer_id` and decision and text match. If another answer won, do not act. " +
-      (options.preStartAnswer || "") +
-      "`approve` continues, `reject` skips with a reason, and `answer` unblocks. A repeat after the task moved on is a no-op. To ask again, remove `response` first, or create a new task.",
+      '. The task then shows in "Waiting on you", where **Answer** opens that session\'s own question. Once answered, re-read the task and the records it depends on before acting: if the task was skipped or withdrawn, or what it acts on finished meanwhile, do not act on the answer. Then move the task on: `running`, then `done`, or `skipped` with the reason in `result`. A rejection means skip it or ask how to continue. ' +
+      (options.preStartAnswer || ""),
     "",
   ];
 }
@@ -891,9 +882,9 @@ export function workingInParallelGuide(options: ParallelWorkGuideOptions): strin
       (options.coordinationNote || "") +
       ".",
     ...(options.additionalBullets || []).map((bullet) => "- " + bullet),
-    "- The approval rules still apply: a worker that needs approval asks through its own `needs_approval` task. The " +
+    "- The approval rules still apply: a worker that needs approval or an answer asks in its own session and keeps its own task's `session_id` pointing there (see Waiting on the person). The " +
       options.coordinator +
-      " receives the task ID and answer from the space session and relays them with sys_session_send to the worker that owns the task; include `asked_at` and `answer_id` and recheck the question and authoritative response before acting. It continues the work itself if the worker has ended." +
+      " doesn't relay answers; if the worker has ended, it asks in its own session instead." +
       (options.explainDirectChildren === false
         ? ""
         : " sys_session_send only reaches direct children."),
@@ -941,8 +932,8 @@ export function checkingForStallsGuide(options: StallCheckGuideOptions): string[
   ];
 }
 
-/** Question identity, answer identity, and random operation IDs. */
-export const SPACE_QUESTION_HELPERS = `
+/** Record bindings for requests tied to one record and revision, and random operation IDs. */
+export const SPACE_BINDING_HELPERS = `
   function recordBinding(doc, revision) {
     return { targetId: doc ? doc.id : null, createdAt: doc ? doc.createdAt || null : null, revision: revision ?? null };
   }
@@ -950,67 +941,10 @@ export const SPACE_QUESTION_HELPERS = `
     const current = recordBinding(doc, revision);
     return !!binding && !!doc && binding.targetId === current.targetId && binding.createdAt === current.createdAt && binding.revision === current.revision;
   }
-  function taskQuestion(value) {
-    return JSON.stringify([value.status, value.title || "", value.kind || "", value.ask || "", value.detail || "", value.options || [], value.asked_at || ""]);
-  }
-  function questionDigest(value) {
-    const input = unescape(encodeURIComponent(value));
-    const length = Math.ceil((input.length + 9) / 64) * 64;
-    const bytes = new Uint8Array(length);
-    for (let i = 0; i < input.length; i++) bytes[i] = input.charCodeAt(i);
-    bytes[input.length] = 128;
-    const bits = input.length * 8;
-    for (let i = 0; i < 8; i++) bytes[length - 1 - i] = Math.floor(bits / Math.pow(256, i)) & 255;
-    const k = [
-      0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
-    ];
-    const state = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
-    const rotr = (x, n) => (x >>> n) | (x << (32 - n));
-    for (let offset = 0; offset < length; offset += 64) {
-      const words = new Uint32Array(64);
-      for (let i = 0; i < 16; i++) { const at = offset + i * 4; words[i] = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; }
-      for (let i = 16; i < 64; i++) {
-        const x = words[i - 15], y = words[i - 2];
-        words[i] = (words[i - 16] + (rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3)) + words[i - 7] + (rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10))) >>> 0;
-      }
-      let [a,b,c,d,e,f,g,h] = state;
-      for (let i = 0; i < 64; i++) {
-        const t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + words[i]) >>> 0;
-        const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
-        h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
-      }
-      const next = [a,b,c,d,e,f,g,h];
-      for (let i = 0; i < 8; i++) state[i] = (state[i] + next[i]) >>> 0;
-    }
-    return state.map((part) => part.toString(16).padStart(8, "0")).join("");
-  }
-  function answerLock(key, question) { return key + ":" + question; }
   function randomId(prefix) {
     const bytes = new Uint8Array(16);
     document.defaultView.crypto.getRandomValues(bytes);
     return prefix + "-" + Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-  }
-  // A caller's compare-and-replace loop supplies the current document on each attempt.
-  function applyFirstAnswer(value, doc, question, response, options) {
-    if (options.adopt(doc)) return null;
-    if (options.questionOf(value) !== question) {
-      options.questionChanged(doc);
-      throw Object.assign(new Error("The question changed. Review it before answering."), { code: "QUESTION_CHANGED" });
-    }
-    value.response = Object.assign({}, response);
-    value.updated_at = options.now();
-    options.fit(value);
-    return value;
-  }
-  function sameAnswer(existing, response) {
-    return existing.answer_id ? existing.answer_id === response.answer_id : existing.decision === response.decision && (existing.text || "") === response.text;
   }
 `;
 

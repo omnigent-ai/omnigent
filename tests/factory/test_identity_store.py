@@ -18,7 +18,7 @@ from omnigent.db.db_models import (
     workspace_scope,
 )
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import identity_store
+from omnigent.factory import identity_store, redaction
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     LEAD_NAME,
@@ -288,14 +288,27 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
         "model": "m2",
         "effort": "high",
     }
+    preserved = store.update_identity(
+        project, identity.id, actor_user_id=MANAGER, session_overrides={"model": "m2"}
+    )
+    assert preserved is not None and preserved.session_overrides == {**kept, "model": "m2"}
+    large = store.update_identity(
+        project,
+        identity.id,
+        actor_user_id=OWNER,
+        session_overrides={"mcp_services": "x" * 4096},
+    )
+    assert large is not None
     _refused(
-        ErrorCode.FORBIDDEN,
+        ErrorCode.INVALID_INPUT,
         store.update_identity,
         project,
         identity.id,
         actor_user_id=MANAGER,
-        session_overrides={"model": "m2"},
+        name="Changed",
+        session_overrides={"model": "m" * 4096},
     )
+    assert store.get_identity(project, identity.id) == large
     cleared = store.update_identity(
         project, identity.id, actor_user_id=OWNER, session_overrides={}
     )
@@ -334,15 +347,11 @@ def test_a_manager_cant_set_placement_or_tool_overrides(
         actor_user_id=MANAGER,
         session_overrides={key: value},
     )
-    # Clearing the owner's choice is a change too.
-    _refused(
-        ErrorCode.FORBIDDEN,
-        store.update_identity,
-        project,
-        placed.id,
-        actor_user_id=MANAGER,
-        session_overrides={},
+    # Hidden owner choices survive replacement of the Manager's editable overlay.
+    preserved = store.update_identity(
+        project, placed.id, actor_user_id=MANAGER, session_overrides={}
     )
+    assert preserved is not None and preserved.session_overrides == {key: value}
     updated = store.update_identity(
         project, plain.id, actor_user_id=OWNER, session_overrides={key: value}
     )
@@ -664,7 +673,12 @@ def test_agent_reference_is_owner_only_and_independent_of_the_overlay(
         connection.execute(
             sa.update(SqlProjectIdentity)
             .where(SqlProjectIdentity.project_id == project, SqlProjectIdentity.id == role.id)
-            .values(agent_id=None, session_overrides=json.dumps({"agent_id": agent_id}))
+            .values(
+                agent_id=None,
+                session_overrides=json.dumps(
+                    {"agent_id": agent_id, "permission_mode": "bypassPermissions"}
+                ),
+            )
         )
     legacy = store.get_identity(project, role.id)
     assert legacy is not None and legacy.agent_id == agent_id
@@ -677,6 +691,15 @@ def test_agent_reference_is_owner_only_and_independent_of_the_overlay(
         session_overrides={"model": "m2"},
     )
     assert changed is not None and changed.agent_id == agent_id
+    assert changed.session_overrides == {"model": "m2", "permission_mode": "bypassPermissions"}
+    _refused(
+        ErrorCode.INVALID_INPUT,
+        store.update_identity,
+        project,
+        role.id,
+        actor_user_id=OWNER,
+        session_overrides={"permission_mode": "bypassPermissions"},
+    )
     for reference in (None, agent_id, uuid.uuid4().hex):
         _refused(
             ErrorCode.FORBIDDEN,
@@ -698,7 +721,7 @@ def test_agent_reference_is_owner_only_and_independent_of_the_overlay(
     )
     cleared = store.update_identity(project, role.id, actor_user_id=OWNER, agent_id=None)
     assert cleared is not None and cleared.agent_id is None
-    assert cleared.session_overrides == {"model": "m2"}
+    assert cleared.session_overrides == {"model": "m2", "permission_mode": "bypassPermissions"}
     restored = store.update_identity(project, role.id, actor_user_id=OWNER, agent_id=agent_id)
     assert restored is not None and restored.agent_id == agent_id
     for invalid in ("", "not-an-id", 123):
@@ -734,3 +757,92 @@ def test_agent_reference_is_owner_only_and_independent_of_the_overlay(
         )
         assert explicit is not None and explicit.agent_id == reference
         assert explicit.session_overrides == {}
+
+
+@pytest.mark.parametrize("by_agent", [False, True])
+@pytest.mark.parametrize("scan_fails", [False, True])
+def test_identity_text_is_scanned_only_for_agent_writes(
+    store: SqlAlchemyProjectIdentityStore,
+    project: str,
+    db_uri: str,
+    by_agent: bool,
+    scan_fails: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=OWNER, changes={"enabled": True}
+    )
+    caplog.set_level("INFO", logger=redaction.__name__)
+    secret = "gh" + "p_" + "Example0123456789abcdef"
+    if scan_fails:
+
+        def broken_scan(_text: str):
+            raise RuntimeError(f"scanner unavailable: {secret}")
+
+        monkeypatch.setattr(redaction, "redact_log_text_with_hits", broken_scan)
+    name, instructions = f"Role {secret}", f"Use {secret}"
+    session_id = uuid.uuid4().hex if by_agent else None
+    created = store.create_identity(
+        project,
+        actor_user_id=OWNER,
+        name=name,
+        instructions=instructions,
+        created_by_session_id=session_id,
+    )
+    expected_name = "[REDACTED]" if scan_fails else "Role [REDACTED]"
+    expected_instructions = "[REDACTED]" if scan_fails else "Use [REDACTED]"
+    assert (created.name, created.instructions) == (
+        (expected_name, expected_instructions) if by_agent else (name, instructions)
+    )
+    caplog.clear()
+    updated = store.update_identity(
+        project,
+        created.id,
+        actor_user_id=OWNER,
+        by_agent=by_agent,
+        name=name.replace("Role", "Changed"),
+        instructions=instructions.replace("Use", "Rotate"),
+    )
+    assert updated is not None
+    assert (updated.name, updated.instructions) == (
+        (expected_name.replace("Role", "Changed"), expected_instructions.replace("Use", "Rotate"))
+        if by_agent
+        else (name.replace("Role", "Changed"), instructions.replace("Use", "Rotate"))
+    )
+    assert store.get_identity(project, created.id) == updated
+    audits = [
+        record.args[1]
+        for record in caplog.records
+        if record.getMessage().startswith("Stored redacted Factory text")
+    ]
+    rule = "scan_failed" if scan_fails else "github_token"
+    assert audits == (
+        [
+            [
+                {"field": "identity.name", "rules": [rule]},
+                {"field": "identity.instructions", "rules": [rule]},
+            ]
+        ]
+        if by_agent
+        else []
+    )
+    assert secret not in caplog.text
+    if by_agent:
+        assert secret not in repr(updated)
+        if scan_fails:
+            assert "RuntimeError" in caplog.text
+        else:
+            caplog.clear()
+            for field, value in (("name", "token=x " * 7), ("instructions", "token=x " * 800)):
+                _refused(
+                    ErrorCode.INVALID_INPUT,
+                    store.update_identity,
+                    project,
+                    created.id,
+                    actor_user_id=OWNER,
+                    by_agent=True,
+                    **{field: value},
+                )
+            assert store.get_identity(project, created.id) == updated
+            assert not any("Stored redacted" in record.getMessage() for record in caplog.records)

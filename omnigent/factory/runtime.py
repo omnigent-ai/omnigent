@@ -299,13 +299,13 @@ class FactoryRuntime:
         )
 
     def session_active(self, conversation: Conversation, owner_id: str | None) -> bool:
-        """Whether *conversation* is a Factory session: Factory is on for its owner
-        *owner_id* (``None`` on a single-user server), and its project is a Factory project.
+        """Whether the session's project has Factory enabled for its project owner.
 
-        Runs no query unless the session is in a project and the flag is on for its
-        owner; then it reads the project by primary key.
+        The session owner's personal flag controls creation, not use of a shared
+        project. A globally disabled deployment still runs no query.
         """
-        if conversation.project_id is None or not self._enabled_for(owner_id):
+        del owner_id  # The project owner controls availability for every shared session.
+        if conversation.project_id is None or not self.may_be_enabled():
             return False
         project = self.project(conversation.project_id)
         return project is not None and self.project_active(project)
@@ -458,8 +458,6 @@ class FactoryRuntime:
         if not self._turn_callbacks or not self.may_be_enabled():
             return None
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
-            if not self._enabled_for(owner_id):
-                return None
             if last_item_id is not None:
                 before_position = store.transcript_boundary_after_item(session_id, last_item_id)
             if before_position is None and not capture_current:
@@ -494,7 +492,7 @@ class FactoryRuntime:
             self.turn_end(conversation, owner.user_id if owner else None, status)
 
     def turn_end(self, conversation: Conversation, owner_id: str | None, status: str) -> None:
-        """Check the event owner's flag before any read on the hook worker."""
+        """Check the project gate under the event owner's authority on the hook worker."""
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
             if (
                 self._turn_callbacks

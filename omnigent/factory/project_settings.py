@@ -10,7 +10,7 @@ Lead row exists.
 
 Known settings are checked before they're stored, and those naming identities
 (``router_identity``, ``retired_roles``) against the identities under the project
-row's lock. ``stages`` changes only through
+row's lock. ``stages`` and the end stages' ``stage_outcomes`` change only through
 :meth:`SqlAlchemyFactorySettingsStore.update_stages`, which also moves the tickets of
 removed stages.
 """
@@ -56,10 +56,12 @@ from omnigent.factory.identity_store import (
     insert_lead_if_missing,
     retired_identities,
 )
+from omnigent.factory.redaction import log_stored_redactions, scan_text
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.stages import (
     REVIEW_STAGE_SETTING,
     STAGE_EDIT_TICKET_MAX,
+    STAGE_OUTCOMES_SETTING,
     STAGES_SETTING,
     Stages,
     project_stages,
@@ -533,8 +535,11 @@ class SqlAlchemyFactorySettingsStore:
 
         Each key of *moves* is a removed stage and its value the remaining stage its
         tickets move to; a removed stage that still holds tickets must be listed. The
-        moves, their ``updated`` events and the new document commit together, under the
-        project row's lock, and at most :data:`STAGE_EDIT_TICKET_MAX` tickets move.
+        moves, their ``updated`` events, the new document and its end stages' outcomes
+        commit together, under the project row's lock, and at most
+        :data:`STAGE_EDIT_TICKET_MAX` tickets move. End stages change only in an edit
+        that sends ``outcome``, as :func:`~omnigent.factory.stages.stage_change`
+        describes.
         The owner may edit stages; anyone else needs *actor_level* to satisfy the
         ``stages`` level in :data:`NON_OWNER_SETTINGS`, EDIT.
 
@@ -549,7 +554,10 @@ class SqlAlchemyFactorySettingsStore:
             return None
         project_id = parsed
 
+        found: list[dict[str, Any]] = []
+
         def write(session: Session) -> Stages | None:
+            found.clear()
             require_active_account(session, actor.user_id)
             row = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
@@ -561,6 +569,13 @@ class SqlAlchemyFactorySettingsStore:
             settings = factory_settings(config)
             before = project_stages(settings)
             change = stage_change(before, document, moves)
+            if actor.session_id is not None:
+                scanned = change.stages.view()
+                for index, stage in enumerate(scanned["stages"]):
+                    for field in ("name", "instructions"):
+                        stage[field] = scan_text(stage[field], f"stage:{index}.{field}", found)
+                # Recheck size limits after replacements, before moving any tickets.
+                change = stage_change(before, scanned, moves)
             previous = {stage.id: stage for stage in before.stages}
             removed = sorted(previous.keys() - {stage.id for stage in change.stages.stages})
             moving: list[tuple[str, SqlProjectTicket]] = []
@@ -599,6 +614,12 @@ class SqlAlchemyFactorySettingsStore:
                     session_ids=self._session_ids,
                 )
             settings[STAGES_SETTING] = change.stages.document()
+            # Outside the document, which an older server's format-1 reader must still parse.
+            outcomes = change.stages.outcomes()
+            if outcomes:
+                settings[STAGE_OUTCOMES_SETTING] = outcomes
+            else:
+                settings.pop(STAGE_OUTCOMES_SETTING, None)
             config[FACTORY_CONFIG_KEY] = settings
             encoded = _encode_within_room(config, "these stages", "them or the mandate")
             if encoded != row.config:
@@ -606,4 +627,7 @@ class SqlAlchemyFactorySettingsStore:
                 row.updated_at = now_epoch()
             return change.stages
 
-        return run_write_transaction(self._session, "update_factory_stages", write)
+        stages = run_write_transaction(self._session, "update_factory_stages", write)
+        if stages is not None:
+            log_stored_redactions(project_id, found)
+        return stages

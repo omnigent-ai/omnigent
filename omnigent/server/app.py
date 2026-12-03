@@ -309,12 +309,14 @@ class FilesystemAttachmentsInfo(BaseModel):
 
 
 class ServerInfoResponse(BaseModel):
+    factory_available: bool = False
     accounts_enabled: bool
     single_user: bool
     login_url: str | None
     needs_setup: bool
     databricks_features: bool
     managed_sandboxes_enabled: bool
+    factory_ticket_events_newest_first: bool = False
     durable_initial_input: bool = False
     sandbox_provider: str | None
     sandbox_providers: list[str]
@@ -4440,12 +4442,18 @@ def create_app(
         )
         return ServerInfoResponse.model_validate(
             {
+                "factory_available": (
+                    app.state.factory is not None and app.state.factory.may_be_enabled()
+                ),
                 "accounts_enabled": accounts_enabled,
                 "single_user": single_user,
                 "login_url": login_url,
                 "needs_setup": needs_setup,
                 "databricks_features": databricks_features,
                 "managed_sandboxes_enabled": managed_sandboxes_enabled,
+                # Implementation support also applies to shared-project grantees.
+                "factory_ticket_events_newest_first": app.state.factory is not None
+                and app.state.feature_flags.may_be_enabled(Feature.FACTORY),
                 "durable_initial_input": startup_inputs is not None,
                 "sandbox_provider": sandbox_provider,
                 "sandbox_providers": sandbox_providers,

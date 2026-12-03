@@ -11,18 +11,25 @@ A write that sets a stage, or posts a final update, locks the project row before
 the ticket, the order a stage edit locks in, and checks the stage against the
 project's stages under that lock, so a ticket never lands in a stage the edit
 removes.
+
+Text an agent's session writes on a ticket (its title, description, label values
+and comments) is stored with any secret redacted. The activity entry that records
+the write lists each field and rule that matched under ``redacted``, never the
+secret. People's own writes are stored as written.
 """
 
 from __future__ import annotations
 
+import logging
 import re
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import Any, TypeVar
 
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory import redaction
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
 from omnigent.factory.asks import (
     ASK_EVENT,
@@ -30,6 +37,7 @@ from omnigent.factory.asks import (
     Ask,
     answers,
     needs_human,
+    normalize_question,
     open_ask,
     raises_ask,
     route_ask,
@@ -59,8 +67,9 @@ from omnigent.factory.signoffs import (
     given_sign_offs,
     pending_sign_offs,
 )
-from omnigent.factory.stages import Stage, Stages, project_stages
+from omnigent.factory.stages import CANCELLED, DONE, Stage, Stages, project_stages
 from omnigent.factory.ticket_store import (
+    EVENT_PAGE_MAX,
     HANDOFF_PAYLOAD_KEY,
     RELATED_IDS_MAX,
     TICKET_PAGE_MAX,
@@ -74,6 +83,8 @@ from omnigent.factory.ticket_store import (
     ticket_cursor,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+
+logger = logging.getLogger(__name__)
 
 TITLE_MAX_CHARS = 160
 DESCRIPTION_MAX_CHARS = 3_000
@@ -90,15 +101,27 @@ FINAL_UPDATE_MIN_CHARS = 160
 FINAL_UPDATE_MIN_PROSE_WORDS = 25
 #: Most tickets the board summary counts in one stage; it says "more" past that.
 SUMMARY_STAGE_COUNT_MAX = 500
-#: Most tickets one search call reads, newest first; its cursor resumes the scan.
-SEARCH_SCAN_MAX = 500
+#: Most tickets one search or ``completed_since`` call reads, newest first; its cursor
+#: resumes the scan.
+SCAN_MAX = 500
 SEARCH_PAGE_DEFAULT = 20
 SEARCH_TERMS_MAX = 8
 SEARCH_SNIPPET_CHARS = 160
+#: Stage moves a completion-date read takes at a time, newest first: a few, then pages.
+COMPLETION_FIRST_PAGE = 10
+COMPLETION_PAGE = EVENT_PAGE_MAX
+#: Activity reads one ``completed_since`` listing makes before it stops at a ticket:
+#: each history read counts one, plus one per entry it returns.
+COMPLETED_SINCE_EVENT_BUDGET = 1_000
+
+_Hit = TypeVar("_Hit")
 
 _CODE_OR_LINK = re.compile(r"`[^`]*`|https?://\S+|\S*/\S+")
 _IDENTIFIER = re.compile(r"\b(?=[0-9a-f]*\d)[0-9a-f]{7,}\b", re.IGNORECASE)
 _PROSE_WORD = re.compile(r"[A-Za-z][A-Za-z'’-]+")
+#: What an agent's text becomes when the secret scan fails, and the rule its audit names.
+_REDACTED_ALL = redaction.REDACTED_TEXT
+SCAN_FAILED_RULE = redaction.SCAN_FAILED_RULE
 
 
 def _invalid(message: str) -> OmnigentError:
@@ -209,6 +232,51 @@ def _related(ticket_id: str | None, related_ids: Sequence[str]) -> list[str]:
     return list(dict.fromkeys(value for value in parsed if value is not None))
 
 
+def _scanned(
+    caller: FactoryCaller, field: str, text: str, max_chars: int, found: list[dict[str, Any]]
+) -> str:
+    """Leave human text unchanged; fail closed for agents and bound the redacted text."""
+    session_id = caller.actor.session_id
+    if session_id is None or not text:
+        return text
+    count = len(found)
+    stored = redaction.scan_text(text, field, found)
+    if len(found) == count:
+        return text
+    rules = found[-1]["rules"]
+    logger.info(
+        "Secret scan matched the %s field for a ticket write in project %s, session %s: %s",
+        field,
+        caller.project.id,
+        session_id,
+        ", ".join(rules),
+    )
+    return stored[:max_chars]
+
+
+def _scanned_labels(
+    caller: FactoryCaller, labels: list[dict[str, str]], found: list[dict[str, Any]]
+) -> list[dict[str, str]]:
+    stored = []
+    for index, label in enumerate(labels):
+        value = _scanned(caller, f"label:{index}", label["value"], LABEL_VALUE_MAX_CHARS, found)
+        if label["key"] == ASSIGNEE_LABEL and value != label["value"]:
+            raise _invalid("The assignee cannot be stored because it matched the secret scan")
+        stored.append({**label, "value": value})
+    return stored
+
+
+def _redacted_writes(
+    found: list[dict[str, Any]], changes: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    """The hits in *found* on fields that *changes* writes."""
+    return [
+        entry
+        for entry in found
+        if ("labels" if entry["field"].startswith("label:") else entry["field"]) in changes
+    ]
+
+
 def _audience(caller: FactoryCaller, requested: str | None, *, final: bool) -> str:
     """People write for the human by default and agent sessions for agents; a final
     update is always for the human."""
@@ -260,8 +328,8 @@ def _stage(stages: Stages, stage_id: str) -> Stage:
 def _require_complete(stage: Stage | None) -> None:
     if stage is None or not stage.is_complete:
         raise _invalid(
-            "A final update is only for a ticket in its completed stage; "
-            "move it there in the same edit, or post an ordinary comment"
+            "A final update is only for a ticket in an end stage; "
+            "move it to one in the same edit, or post an ordinary comment"
         )
 
 
@@ -299,20 +367,38 @@ def _agent_default(
 def _comment(
     caller: FactoryCaller, text: str, audience: str | None, final: bool
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "text": text,
-        "audience": _audience(caller, audience, final=final),
-    }
+    shown_to = _audience(caller, audience, final=final)
+    found: list[dict[str, Any]] = []
+    field = "final_update" if final else "comment"
+    stored = _scanned(caller, field, text, COMMENT_MAX_CHARS, found)
+    payload: dict[str, Any] = {"text": stored, "audience": shown_to}
     if final:
-        _require_final_prose(text)
+        _require_final_prose(stored)
         payload["final"] = True
+    if found:
+        payload["redacted"] = found
     return payload
 
 
-def _summary(comment: dict[str, Any] | None) -> str | None:
+def _summary(comment: dict[str, Any] | None, original: str | None) -> str | None:
     if comment is None or comment["audience"] != "human":
         return None
-    return comment["text"][:LATEST_UPDATE_MAX_CHARS]
+    summary = comment["text"][:LATEST_UPDATE_MAX_CHARS]
+    found = comment.get("redacted", [])
+    if found and original is not None and summary != original[:LATEST_UPDATE_MAX_CHARS]:
+        if SCAN_FAILED_RULE in found[0]["rules"]:
+            rules = (SCAN_FAILED_RULE,)
+        else:
+            try:
+                _, rules = redaction.redact_log_text_with_hits(
+                    original, hit_prefix_chars=LATEST_UPDATE_MAX_CHARS
+                )
+            except Exception:  # noqa: BLE001 — the stored comment is already sanitized
+                rules = (SCAN_FAILED_RULE,)
+        comment["redacted"] = [entry for entry in found if entry["field"] != "latest_update"] + [
+            {"field": "latest_update", "rules": list(rules)}
+        ]
+    return summary
 
 
 # ── Views ───────────────────────────────────────────────────────────────────
@@ -391,9 +477,11 @@ def _with_ask(
     ticket: Ticket,
     raised: TicketEvent | None = None,
 ) -> dict[str, Any]:
-    """*ticket* with its open ask: why, who it's routed to and its question.
+    """*ticket* with its open ask, why, who it's routed to and its question, and when it
+    finished (see :func:`completed_at`).
 
-    Reads the latest ``ask`` event, by index, only while ``needs-human`` is set.
+    Reads the latest ``ask`` event, by index, only while ``needs-human`` is set, and its
+    stage moves only while it's in an end stage.
     """
     ask = None
     if needs_human(ticket.labels) is not None:
@@ -407,6 +495,7 @@ def _with_ask(
     return {
         **_shown(factory, caller.project, ticket),
         "ask": ask.view() if ask is not None else None,
+        "completed_at": completed_at(factory, ticket, _stages(caller.project)),
     }
 
 
@@ -481,6 +570,8 @@ def _settle(
     latest_ask: TicketEvent | None,
     comment: str | None,
     explicit: bool,
+    original_comment: str | None = None,
+    original_labels: Sequence[Mapping[str, Any]] | None = None,
 ) -> _Settled:
     """Check the sign-offs a write gives, and raise or answer an ask, from locked labels.
 
@@ -496,16 +587,23 @@ def _settle(
         from_router=reads.from_router,
     )
     current = open_ask(before, latest_ask, requested_by=requested_by, owner=owner)
-    if raises_ask(before, after):
+    routing_labels = original_labels if original_labels is not None else after
+    # Raw secret equality is not stored, so resubmitting a redacted question refreshes routing.
+    if raises_ask(before, routing_labels):
+        routing_question = original_comment if original_comment is not None else comment
         ask = route_ask(
-            after,
+            routing_labels,
             requested_by=requested_by,
             owner=owner,
             members=reads.members,
             asker=caller.user_id if caller.source_session_id is None else None,
-            question=comment if comment is not None else needs_human(after),
+            question=routing_question
+            if routing_question is not None
+            else needs_human(routing_labels),
             roles=reads.role_names,
         )
+        stored_question = comment if comment is not None else needs_human(after)
+        ask = replace(ask, question=normalize_question(stored_question))
         return _Settled(after, raised=ask, previous=current)
     acted = current is not None and answers(caller, current)
     if explicit or not acted:
@@ -543,8 +641,15 @@ def _marked(
     return comment
 
 
-def _ask_events(settled: _Settled) -> tuple[tuple[str, dict[str, Any]], ...]:
-    return ((ASK_EVENT, settled.raised.payload()),) if settled.raised is not None else ()
+def _ask_events(
+    settled: _Settled, *, redacted: Sequence[dict[str, Any]] = ()
+) -> tuple[tuple[str, dict[str, Any]], ...]:
+    if settled.raised is None:
+        return ()
+    payload = settled.raised.payload()
+    if redacted:
+        payload["redacted"] = list(redacted)
+    return ((ASK_EVENT, payload),)
 
 
 # ── Writes ──────────────────────────────────────────────────────────────────
@@ -566,9 +671,18 @@ def create_ticket(
     """
     require_level(caller, LEVEL_EDIT)
     factory.require_coordination(caller.source_session_id, "Filing tickets")
-    title = _text(title, "title", TITLE_MAX_CHARS)
-    description = _description(description)
-    stored = _labels(factory, caller.project, labels)
+    found: list[dict[str, Any]] = []
+    title = _scanned(
+        caller, "title", _text(title, "title", TITLE_MAX_CHARS), TITLE_MAX_CHARS, found
+    )
+    description = _scanned(
+        caller, "description", _description(description), DESCRIPTION_MAX_CHARS, found
+    )
+    validated_labels = _labels(factory, caller.project, labels)
+    stored = _scanned_labels(caller, validated_labels, found)
+    created: dict[str, Any] = {"title": title, "description": description, "labels": stored}
+    if found:
+        created["redacted"] = found
     related = _related(None, related_ids)
     settled = _settle(
         caller,
@@ -579,6 +693,7 @@ def create_ticket(
         latest_ask=None,
         comment=None,
         explicit=True,
+        original_labels=validated_labels,
     )
 
     def choose(project: Project | None) -> tuple[str, dict[str, Any]]:
@@ -598,7 +713,7 @@ def create_ticket(
             labels=stored,
             related_ids=related,
             requested_by=caller.user_id,
-            payload={"title": title, "description": description, "labels": stored},
+            payload=created,
             events=_ask_events(settled),
         )
     factory.ticket_events_written()
@@ -624,10 +739,10 @@ def update_ticket(
 
     Label adds and removes apply to the labels as they are when the write commits,
     so concurrent label edits all survive. A final update is valid only when the
-    ticket is in, or this edit moves it into, the completed stage. A stage move on
-    its own may use the activity entries kept for moves; one batched with other
-    edits can't, except a final update posted with a lone move into the completed
-    stage, which counts as part of the move.
+    ticket is in, or this edit moves it into, an end stage, done or cancelled. A stage
+    move on its own may use the activity entries kept for moves; one batched with other
+    edits can't, except a final update posted with a lone move into an end stage, which
+    counts as part of the move.
     """
     require_level(caller, LEVEL_EDIT)
     factory.require_coordination(caller.source_session_id, "Editing tickets")
@@ -636,9 +751,19 @@ def update_ticket(
         raise _ticket_not_found()
     if final and comment is None:
         raise _invalid("A final update needs its comment")
-    new_title = _text(title, "title", TITLE_MAX_CHARS) if title is not None else None
-    new_description = _description(description) if description is not None else None
-    added = _labels(factory, caller.project, add_labels)
+    found: list[dict[str, Any]] = []
+    new_title = (
+        _scanned(caller, "title", _text(title, "title", TITLE_MAX_CHARS), TITLE_MAX_CHARS, found)
+        if title is not None
+        else None
+    )
+    new_description = (
+        _scanned(caller, "description", _description(description), DESCRIPTION_MAX_CHARS, found)
+        if description is not None
+        else None
+    )
+    validated_labels = _labels(factory, caller.project, add_labels)
+    added = _scanned_labels(caller, validated_labels, found)
     removed = {key.strip() for key in remove_labels}
     if removed & {label["key"] for label in added}:
         raise _invalid("A label key can't be both added and removed")
@@ -649,16 +774,21 @@ def update_ticket(
         if comment is not None
         else None
     )
-    posted = (
-        _comment(caller, _text(comment, "comment", COMMENT_MAX_CHARS), audience or default, final)
-        if comment is not None
-        else None
-    )
+    comment = _text(comment, "comment", COMMENT_MAX_CHARS) if comment is not None else None
+    posted = _comment(caller, comment, audience or default, final) if comment is not None else None
     requested = (new_title, new_description, stage_id, related, posted)
     if all(value is None for value in requested) and not added and not removed:
         return get_ticket(factory, caller, ticket_key)
     reads = _reads(factory, caller, added, removed)
     explicit = NEEDS_HUMAN_LABEL in removed | {label["key"] for label in added}
+    ask_field = next(
+        (
+            f"label:{index}"
+            for index, label in enumerate(added)
+            if label["key"] == NEEDS_HUMAN_LABEL
+        ),
+        None,
+    )
 
     def edit(project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
         stages = _stages(project) if project is not None else None
@@ -676,9 +806,13 @@ def update_ticket(
             latest_ask=latest,
             comment=posted["text"] if posted is not None else None,
             explicit=explicit,
+            original_comment=comment,
+            original_labels=labels_after(ticket.labels, validated_labels, sorted(removed)),
         )
         comment_payload = _marked(posted, settled, audience, caller)
         labels = settled.labels if settled.labels != ticket.labels else None
+        # A refreshed ask can be the only write when sanitized labels are unchanged.
+        ask_redacted = [entry for entry in found if labels is None and entry["field"] == ask_field]
         changes: dict[str, Any] = {
             name: value
             for name, value, current in (
@@ -692,12 +826,14 @@ def update_ticket(
         payload: dict[str, Any] = {"changes": changes}
         if settled.cleared_by is not None:
             payload["cleared_by"] = settled.cleared_by
+        if redacted := _redacted_writes(found, changes):
+            payload["redacted"] = redacted
         if moved_to is not None:
             changes["stage_id"] = moved_to.id
             payload["stage"] = moved_to.snapshot()
             if previous is not None:
                 payload["previous_stage"] = previous.snapshot()
-        summary = _summary(comment_payload)
+        summary = _summary(comment_payload, comment)
         if summary is None and changes:
             summary = f"Moved to {moved_to.name}" if moved_to is not None else "Updated the ticket"
         return TicketChange(
@@ -711,7 +847,7 @@ def update_ticket(
             comment=comment_payload,
             comment_with_move=final and moved_to is not None,
             settles_handoffs_for=_settles_handoffs(caller, comment_payload, answering),
-            events=_ask_events(settled),
+            events=_ask_events(settled, redacted=ask_redacted),
         )
 
     with _store_errors():
@@ -747,9 +883,8 @@ def comment_on_ticket(
     require_level(caller, LEVEL_EDIT)
     answering = _answers_person(factory, caller, ticket_id)
     default = _agent_default(factory, caller, audience, final=final, answering=answering)
-    posted = _comment(
-        caller, _text(text, "comment", COMMENT_MAX_CHARS), audience or default, final
-    )
+    text = _text(text, "comment", COMMENT_MAX_CHARS)
+    posted = _comment(caller, text, audience or default, final)
 
     def edit(project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
         if final:
@@ -768,19 +903,19 @@ def comment_on_ticket(
         settles = _settles_handoffs(caller, comment_payload, answering)
         if settled.cleared_by is None:
             return TicketChange(
-                latest_update=_summary(comment_payload),
+                latest_update=_summary(comment_payload, text),
                 comment=comment_payload,
                 settles_handoffs_for=settles,
             )
         return TicketChange(
             labels=settled.labels,
             payload={"changes": {"labels": settled.labels}, "cleared_by": settled.cleared_by},
-            latest_update=_summary(comment_payload),
+            latest_update=_summary(comment_payload, text),
             comment=comment_payload,
             settles_handoffs_for=settles,
         )
 
-    hint = "; post the final update with the move into the completed stage" if final else ""
+    hint = "; post the final update with the move into an end stage" if final else ""
     with _store_errors(hint):
         written = factory.tickets.edit_ticket(
             caller.project.id,
@@ -832,12 +967,22 @@ def link_session(
     factory.require_coordination(caller.source_session_id, "Linking sessions to tickets")
     if involvement is not None and len(involvement) > INVOLVEMENT_MAX_CHARS:
         raise _invalid(f"involvement can be at most {INVOLVEMENT_MAX_CHARS} characters")
+    found: list[dict[str, Any]] = []
+    if involvement is not None:
+        involvement = _scanned(caller, "involvement", involvement, INVOLVEMENT_MAX_CHARS, found)
     with _store_errors():
         link = factory.tickets.link_session(
             caller.project.id, ticket_id, session_id, involvement=involvement
         )
     if link is None:
         raise _ticket_not_found()
+    if found:
+        logger.info(
+            "Stored redacted ticket involvement in project %s, session %s: %s",
+            caller.project.id,
+            session_id,
+            ", ".join(found[0]["rules"]),
+        )
     return _session_view(link)
 
 
@@ -866,8 +1011,76 @@ def _found(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> Ti
     return ticket
 
 
+def completed_at(factory: FactoryRuntime, ticket: Ticket, stages: Stages) -> int | None:
+    """When *ticket* entered the end stages it's in now, or ``None`` outside them.
+
+    That's the first move of its latest run of moves into end stages, so moving between
+    end stages keeps the date and reopening starts a new one. A move counts by its
+    stage as the project defines it now, or as the move recorded it for a stage since
+    removed, so a stage made an end stage later dates its tickets from when they moved
+    there, not from the edit. The moves are read newest first, a page at a time, back to the move
+    before that run. A ticket created in an end stage and never moved into one has no
+    date. A stage edit moves a ticket at its activity limit without an entry, so such
+    a ticket may show no date, or the date it last entered the end stages on record.
+    """
+    return _completion(factory, ticket, stages)
+
+
+@dataclass
+class _EventBudget:
+    """Activity reads a listing may still make, counting each read and its entries."""
+
+    left: int
+
+
+def _ends_tickets(stages: Stages, moved_to: Mapping[str, Any]) -> bool:
+    stage = stages.get(str(moved_to.get("id")))
+    return stage.is_complete if stage is not None else moved_to.get("is_complete") is True
+
+
+def _completion(
+    factory: FactoryRuntime,
+    ticket: Ticket,
+    stages: Stages,
+    *,
+    since: int | None = None,
+    budget: _EventBudget | None = None,
+) -> int | None:
+    """:func:`completed_at`, or with *since*, ``None`` as soon as the date is known to be
+    earlier than it. The entries it reads count against *budget*."""
+    stage = stages.get(ticket.stage_id)
+    if stage is None or not stage.is_complete:
+        return None
+    first: int | None = None
+    before, page = ticket.next_event_position, COMPLETION_FIRST_PAGE
+    while True:
+        events = factory.tickets.recent_events(
+            ticket.project_id, ticket.id, "updated", before=before, limit=page
+        )
+        if budget is not None:
+            budget.left -= 1 + len(events)
+        for event in events:
+            older = since is not None and event.created_at < since
+            moved_to = event.payload.get("stage")
+            if not isinstance(moved_to, Mapping):
+                # Its move into its stage is older still, so it finished before *since*.
+                if older and first is None:
+                    return None
+                continue
+            if first is None and moved_to.get("id") != ticket.stage_id:
+                return None
+            if not _ends_tickets(stages, moved_to):
+                return first
+            if older:
+                return None
+            first = event.created_at
+        if len(events) < page:
+            return first
+        before, page = events[-1].position, COMPLETION_PAGE
+
+
 def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> dict[str, Any]:
-    """A ticket, with its open ask: why, who it's routed to and its question."""
+    """A ticket, with its open ask and when it finished (see :func:`completed_at`)."""
     require_level(caller, LEVEL_READ)
     return _with_ask(factory, caller, _found(factory, caller, ticket_id))
 
@@ -879,9 +1092,23 @@ def list_tickets(
     stage_id: str | None = None,
     after: str | None = None,
     limit: int = 50,
+    completed_since: int | None = None,
 ) -> dict[str, Any]:
-    """One page of the project's tickets, newest first, optionally in one stage."""
+    """One page of the project's tickets, newest first, optionally in one stage.
+
+    With *completed_since*, only tickets that finished at or after it (see
+    :func:`completed_at`), each with its ``completed_at``, still newest filed first. A
+    call reads at most :data:`SCAN_MAX` tickets and about
+    :data:`COMPLETED_SINCE_EVENT_BUDGET` activity reads, so a page can hold few or none
+    while ``next_cursor`` continues. A ticket with only comments since then still costs
+    one indexed read of up to :data:`COMPLETION_FIRST_PAGE` entries, so a call may make
+    one per ticket it reads.
+    """
     require_level(caller, LEVEL_READ)
+    if completed_since is not None:
+        return _finished_since(
+            factory, caller, completed_since, stage_id=stage_id, after=after, limit=limit
+        )
     with _store_errors():
         page = factory.tickets.list_tickets(
             caller.project.id, stage_id=stage_id, after=after, limit=_page(limit)
@@ -900,13 +1127,18 @@ def list_events(
     *,
     after: str | None = None,
     limit: int = 50,
+    newest_first: bool = False,
 ) -> dict[str, Any]:
-    """One page of a ticket's activity, oldest first."""
+    """One page of activity; the cursor continues in the requested direction."""
     require_level(caller, LEVEL_READ)
     ticket = _found(factory, caller, ticket_id)
     with _store_errors():
         page = factory.tickets.list_events(
-            caller.project.id, ticket.id, after=after, limit=_page(limit)
+            caller.project.id,
+            ticket.id,
+            after=after,
+            limit=_page(limit),
+            newest_first=newest_first,
         )
     roles = _roles_for(factory, caller.project, [_event_labels(event) for event in page.items])
     return {
@@ -965,23 +1197,35 @@ def related_tickets(
 
 def ticket_summary(factory: FactoryRuntime, caller: FactoryCaller) -> dict[str, Any]:
     """How many tickets each of the project's stages holds, counted up to
-    :data:`SUMMARY_STAGE_COUNT_MAX` each."""
+    :data:`SUMMARY_STAGE_COUNT_MAX` each, with each stage's ``is_complete`` and
+    ``outcome``. ``delivered`` totals the done end stages and ``cancelled`` the cancelled
+    ones, so a ticket counts by the stage it's in now: one moved from a done stage to a
+    cancelled one is no longer delivered."""
     require_level(caller, LEVEL_READ)
     stages = _stages(caller.project).stages
     counts = factory.tickets.stage_counts(
         caller.project.id, [stage.id for stage in stages], cap=SUMMARY_STAGE_COUNT_MAX
     )
-    return {
-        "stages": [
-            {
-                "id": stage.id,
-                "name": stage.name,
-                "count": min(counts[stage.id], SUMMARY_STAGE_COUNT_MAX),
-                "more": counts[stage.id] > SUMMARY_STAGE_COUNT_MAX,
-            }
-            for stage in stages
-        ]
-    }
+    rows = [
+        {
+            "id": stage.id,
+            "name": stage.name,
+            "is_complete": stage.is_complete,
+            "outcome": stage.outcome,
+            "count": min(counts[stage.id], SUMMARY_STAGE_COUNT_MAX),
+            "more": counts[stage.id] > SUMMARY_STAGE_COUNT_MAX,
+        }
+        for stage in stages
+    ]
+
+    def total(outcome: str) -> dict[str, Any]:
+        ended = [row for row in rows if row["outcome"] == outcome]
+        return {
+            "count": sum(row["count"] for row in ended),
+            "more": any(row["more"] for row in ended),
+        }
+
+    return {"stages": rows, "delivered": total(DONE), "cancelled": total(CANCELLED)}
 
 
 def search_terms(query: str) -> list[str]:
@@ -1010,6 +1254,84 @@ def _match(ticket: Ticket, terms: list[str]) -> dict[str, str] | None:
     return {"field": "description", "snippet": search_snippet(ticket.description, terms[0])}
 
 
+class _ScanStop(Exception):
+    """Raised by a scan's *hit* to end the call before the ticket it was given."""
+
+
+def _scan(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    hit: Callable[[Ticket], _Hit | None],
+    *,
+    stage_id: str | None,
+    after: str | None,
+    limit: int,
+) -> tuple[list[tuple[Ticket, _Hit]], str | None]:
+    """Up to *limit* of the project's tickets, newest first, that *hit* finds something
+    in, reading at most :data:`SCAN_MAX` of them; the cursor resumes after the last one
+    read, or is ``None`` when none are left. *hit* may raise :class:`_ScanStop` to end
+    the call before a ticket, which the cursor then resumes at."""
+    found: list[tuple[Ticket, _Hit]] = []
+    cursor, scanned, more = after, 0, True
+    while more and scanned < SCAN_MAX and len(found) < limit:
+        with _store_errors():
+            page = factory.tickets.list_tickets(
+                caller.project.id,
+                stage_id=stage_id,
+                after=cursor,
+                limit=min(TICKET_PAGE_MAX, SCAN_MAX - scanned),
+            )
+        more = page.next_cursor is not None
+        for index, ticket in enumerate(page.items):
+            try:
+                found_in = hit(ticket)
+            except _ScanStop:
+                return found, cursor
+            scanned += 1
+            cursor = ticket_cursor(ticket)
+            if found_in is not None:
+                found.append((ticket, found_in))
+                if len(found) == limit:
+                    more = more or index < len(page.items) - 1
+                    break
+    return found, cursor if more else None
+
+
+def _finished_since(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    since: int,
+    *,
+    stage_id: str | None,
+    after: str | None,
+    limit: int,
+) -> dict[str, Any]:
+    stages = _stages(caller.project)
+    end_ids = {stage.id for stage in stages.end_stages}
+    budget = _EventBudget(COMPLETED_SINCE_EVENT_BUDGET)
+
+    def finished(ticket: Ticket) -> int | None:
+        # A ticket that finished since then has changed since then, so the rest are skipped.
+        if ticket.stage_id not in end_ids or ticket.updated_at < since:
+            return None
+        # A ticket that has begun always ends, so each call gets past at least one.
+        if budget.left <= 0:
+            raise _ScanStop
+        return _completion(factory, ticket, stages, since=since, budget=budget)
+
+    found, cursor = _scan(
+        factory, caller, finished, stage_id=stage_id, after=after, limit=_page(limit)
+    )
+    roles = _roles_for(factory, caller.project, [ticket.labels for ticket, _ in found])
+    return {
+        "data": [
+            {**ticket_view(ticket, roles), "completed_at": finished_at}
+            for ticket, finished_at in found
+        ],
+        "next_cursor": cursor,
+    }
+
+
 def search_tickets(
     factory: FactoryRuntime,
     caller: FactoryCaller,
@@ -1021,35 +1343,23 @@ def search_tickets(
 ) -> dict[str, Any]:
     """Tickets whose title or description holds every word of *query*, newest first.
 
-    One call reads at most :data:`SEARCH_SCAN_MAX` tickets; ``next_cursor`` resumes
+    One call reads at most :data:`SCAN_MAX` tickets; ``next_cursor`` resumes
     from the last one it read, so a long board is searched page by page.
     """
     require_level(caller, LEVEL_READ)
     terms = search_terms(query)
     if not terms:
         raise _invalid("Search for at least one word")
-    limit = _page(limit)
-    found: list[tuple[Ticket, dict[str, str]]] = []
-    cursor, scanned, more = after, 0, True
-    while more and scanned < SEARCH_SCAN_MAX and len(found) < limit:
-        with _store_errors():
-            page = factory.tickets.list_tickets(
-                caller.project.id,
-                stage_id=stage_id,
-                after=cursor,
-                limit=min(TICKET_PAGE_MAX, SEARCH_SCAN_MAX - scanned),
-            )
-        more = page.next_cursor is not None
-        for index, ticket in enumerate(page.items):
-            scanned += 1
-            cursor = ticket_cursor(ticket)
-            if (hit := _match(ticket, terms)) is not None:
-                found.append((ticket, hit))
-                if len(found) == limit:
-                    more = more or index < len(page.items) - 1
-                    break
+    found, cursor = _scan(
+        factory,
+        caller,
+        lambda ticket: _match(ticket, terms),
+        stage_id=stage_id,
+        after=after,
+        limit=_page(limit),
+    )
     roles = _roles_for(factory, caller.project, [ticket.labels for ticket, _ in found])
     return {
         "data": [{**ticket_view(ticket, roles), "match": hit} for ticket, hit in found],
-        "next_cursor": cursor if more else None,
+        "next_cursor": cursor,
     }

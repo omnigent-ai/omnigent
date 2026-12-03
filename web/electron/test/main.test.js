@@ -4186,18 +4186,25 @@ describe("floating panel wiring", () => {
     assert.equal(h.ipc.get("omnigent:get-desktop-features")(event).floatingComposerShortcut, false);
   });
 
-  it("Find does nothing while a panel has focus, instead of searching the window behind", (t) => {
+  it("Find does nothing while a panel has focus, instead of searching the window behind", async (t) => {
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
-    const panel = { isDestroyed: () => false, getParentWindow: () => null };
+    // No composer has claimed the key in either window.
+    const notClaimed = { executeJavaScript: async () => false };
+    h.webContents.executeJavaScript = notClaimed.executeJavaScript;
+    const panel = {
+      isDestroyed: () => false,
+      getParentWindow: () => null,
+      webContents: notClaimed,
+    };
     h.api.windows.set(panel, { origin: "https://host.example", role: "panel" });
     h.api.buildMenu();
     const find = h.calls.appMenu.getMenuItemById("find");
     h.electron.BrowserWindow.getFocusedWindow = () => panel;
-    find.click();
+    await find.click();
     assert.equal(h.findBars.length, 0);
     h.electron.BrowserWindow.getFocusedWindow = () => h.win;
-    find.click();
+    await find.click();
     assert.equal(h.findBars.length, 1);
   });
 
