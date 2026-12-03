@@ -84,7 +84,9 @@ Limits (see :class:`StoreLimits`; nothing is silently truncated)
   ``[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}``.
 * At most 10 million revisions per record (in segments of 1000) and 10000
   record IDs per collection, enforced by create-only slots under ``.capacity``
-  even with concurrent creates; removed records free their slots. A page
+  even with concurrent creates; a new record probes a short run of slots, so a
+  collection can report full a little before every slot is taken, and removed
+  records free their slots. A page
   limit of 1..200 with at most 500 records examined per ``list`` call and at
   most 48 KiB per page; when a budget runs out ``list`` returns the items found
   so far with a ``next_cursor``, so an empty page with a cursor is possible and a
@@ -168,7 +170,7 @@ _MAX_ROOT_PATH_LENGTH: Final = 1024
 _MAX_JSON_INTEGER: Final = 2**53 - 1
 # Bytes reserved for the page wrapper and a cursor when sizing a page.
 _PAGE_OVERHEAD_BYTES: Final = 320
-# Capacity slots a new record probes before the rest of the table; keeps the common create cheap.
+# Capacity slots one new record probes; enough that a collection fills nearly to its limit.
 _CAPACITY_PROBES: Final = 64
 # The characters a record ID starts with, in sort order; reclaim starts its search at one.
 _ID_ALPHABET: Final = "0123456789abcdefghijklmnopqrstuvwxyz"
@@ -1494,22 +1496,13 @@ class ImmutableDocumentStore:
                 raise
             return self._claim_capacity(collection, doc_id)
 
-    def _slot_order(self, collection: str, doc_id: str) -> Sequence[str]:
-        """Every capacity slot, in the order *doc_id* probes them, starting from its hash."""
+    def _probe_slots(self, collection: str, doc_id: str) -> Sequence[str]:
+        """The capacity slots *doc_id* may claim: a short run from its hash, in order."""
         capacity = self._limits.max_records_per_collection
         directory = f"{self._root}/.capacity/{collection}"
         start = int(hashlib.sha256(doc_id.encode()).hexdigest(), 16) % capacity
-        return [
-            f"{directory}/{(start + offset) % capacity:08d}.json" for offset in range(capacity)
-        ]
-
-    def _probe_slots(self, collection: str, doc_id: str) -> Sequence[str]:
-        """The short run of slots *doc_id* probes first."""
-        return self._slot_order(collection, doc_id)[:_CAPACITY_PROBES]
-
-    def _overflow_slots(self, collection: str, doc_id: str) -> Sequence[str]:
-        """The slots past the probe run, used only once that run is taken."""
-        return self._slot_order(collection, doc_id)[_CAPACITY_PROBES:]
+        probes = min(capacity, _CAPACITY_PROBES)
+        return [f"{directory}/{(start + offset) % capacity:08d}.json" for offset in range(probes)]
 
     def _read_claim(self, path: str, collection: str) -> dict[str, Any] | None:
         """The claim in slot *path*, or ``None`` when the slot is free."""
@@ -1539,40 +1532,33 @@ class ImmutableDocumentStore:
         """Claim one of the collection's record slots for *doc_id*, or find its claim.
 
         Slots are create-only files in a table of ``max_records_per_collection``, so admitted
-        records never exceed it. A create looks at its probe run first, which keeps the
-        common case to a bounded number of reads; only when that run holds no free slot
-        does it look through the rest of the table, so the collection fills to its limit.
-        Claims survive failed appends and tombstones, and a retry of that ID reuses its
-        claim; a claim whose record was never written is released after ``purge_abandon_s``
-        (:meth:`_release_abandoned_claims`). Returns the slot's path.
+        records never exceed it, and a record probes only a short run of slots from its
+        hash: a create costs bounded work, and a collection may fill up a little before
+        every slot is taken. Claims survive failed appends and tombstones, and a retry of
+        that ID reuses its claim; a claim whose record was never written is released after
+        ``purge_abandon_s`` (:meth:`_release_abandoned_claims`). Returns the slot's path.
         """
         directory = f"{self._root}/.capacity/{collection}"
         self._files.mkdirs(directory)
-        for slots in (
-            self._probe_slots(collection, doc_id),
-            self._overflow_slots(collection, doc_id),
-        ):
-            free: list[str] = []
-            for path in slots:
+        free: list[str] = []
+        for path in self._probe_slots(collection, doc_id):
+            owner = self._read_claim(path, collection)
+            if owner is None:
+                free.append(path)
+            elif owner["id"] == doc_id:
+                return path
+        for path in free:
+            try:
+                self._files.create_json(
+                    path, {"collection": collection, "id": doc_id, "at": self._now()}
+                )
+                return path
+            except Conflict:
                 owner = self._read_claim(path, collection)
-                if owner is None:
-                    free.append(path)
-                elif owner["id"] == doc_id:
+                if owner is not None and owner["id"] == doc_id:
                     return path
-            for path in free:
-                try:
-                    self._files.create_json(
-                        path, {"collection": collection, "id": doc_id, "at": self._now()}
-                    )
-                    return path
-                except Conflict:
-                    owner = self._read_claim(path, collection)
-                    if owner is not None and owner["id"] == doc_id:
-                        return path
-        raise CapacityExceeded(
-            f"collection is full: it holds at most {self._limits.max_records_per_collection} "
-            "records"
-        )
+        # No number here: a create can be refused before the collection reaches its record limit.
+        raise CapacityExceeded("collection is full: delete records to make room")
 
     def _release_abandoned_claims(self, collection: str, doc_id: str) -> bool:
         """Free the slots in *doc_id*'s probe run whose record was never written.
@@ -1582,12 +1568,12 @@ class ImmutableDocumentStore:
         ``purge_abandon_s`` whose record has no revision is released under that record's
         lock, which its writer also takes before the first revision and which makes the
         writer check its claim is still held: a slow writer is refused rather than adding a
-        record without a slot. Looks at the probe run first and then the rest of the table,
-        and stops at the first slot it frees. Returns whether it freed one.
+        record without a slot. Looks only at this create's probe run, so it costs bounded
+        work, and stops at the first slot it frees. Returns whether it freed one.
         """
         if not self._files.supports_delete:
             return False
-        for path in self._slot_order(collection, doc_id):
+        for path in self._probe_slots(collection, doc_id):
             try:
                 owner = self._read_claim(path, collection)
             except CorruptData:
@@ -1629,7 +1615,7 @@ class ImmutableDocumentStore:
 
     def _claim_path(self, collection: str, doc_id: str) -> str | None:
         """The capacity slot *doc_id* holds, or ``None`` if it holds none."""
-        for path in self._slot_order(collection, doc_id):
+        for path in self._probe_slots(collection, doc_id):
             # Released slots leave holes, so keep probing; claims never move.
             try:
                 owner = self._read_claim(path, collection)
@@ -1654,13 +1640,15 @@ class ImmutableDocumentStore:
     def _reclaim(self, collection: str, doc_id: str) -> bool:
         """Remove some records deleted longer than the retention ago; whether any went.
 
-        Looks at the records holding capacity slots, probe run first, so it frees a slot the
-        create can take. Called only when the create found no free slot.
+        Looks only at the records holding the capacity slots *doc_id* may claim (its probe
+        run), so each create costs bounded work and frees a slot it can actually take.
         """
         if not self._files.supports_delete:
             return False
+        # A new record can only take a slot in its own probe run, so the records worth
+        # removing are those holding those slots: a bounded, exact set of candidates.
         candidates: list[str] = []
-        for path in self._slot_order(collection, doc_id):
+        for path in self._probe_slots(collection, doc_id):
             try:
                 owner = self._read_claim(path, collection)
             except CorruptData:

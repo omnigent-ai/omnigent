@@ -920,9 +920,8 @@ def test_reclaiming_capacity_looks_at_a_bounded_number_of_records(tmp_path: Path
     assert files.examined <= 10 * 6 + 2 * 90 + 70
 
 
-def test_a_collection_takes_every_record_its_limit_allows(tmp_path: Path) -> None:
-    # Creates whose IDs hash into the same few slots used to find their probe run full well
-    # before the table was: this run of sequential IDs was refused at 215 of 256.
+def test_a_refused_create_does_not_promise_the_collection_limit(tmp_path: Path) -> None:
+    # Creates can be refused before the limit is reached, so the message must not name it.
     limit = 256
     env = Env(
         tmp_path,
@@ -935,18 +934,7 @@ def test_a_collection_takes_every_record_its_limit_allows(tmp_path: Path) -> Non
             purge_abandon_s=30,
         ),
     )
-    for n in range(limit):
-        env.docs.create("cards", f"c{n:03d}", {"n": n}, f"create-{n}", ACTOR)
-
-    with pytest.raises(CapacityExceeded, match=f"holds at most {limit} records"):
-        env.docs.create("cards", "one-too-many", {"n": 0}, "create-extra", ACTOR)
-    assert all(env.docs.get("cards", f"c{n:03d}") is not None for n in range(limit))
-
-    # Records that took slots beyond their probe run give them back once purged.
-    for n in range(limit):
-        record = env.docs.get("cards", f"c{n:03d}")
-        assert record is not None
-        env.docs.delete("cards", f"c{n:03d}", record.version, f"delete-{n}", ACTOR)
-    env.clock.advance(61)
-    for n in range(limit):
-        env.docs.create("cards", f"d{n:03d}", {"n": n}, f"recreate-{n}", ACTOR)
+    with pytest.raises(CapacityExceeded) as error:
+        for n in range(limit + 1):
+            env.docs.create("cards", f"c{n:03d}", {"n": n}, f"create-{n}", ACTOR)
+    assert str(error.value) == "collection is full: delete records to make room"
