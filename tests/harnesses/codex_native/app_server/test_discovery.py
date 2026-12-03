@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import logging
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+import psutil
 import pytest
 
 try:
@@ -21,6 +24,9 @@ from omnigent.harnesses.codex_native.app_server import (
     _model_discovery_cache,
     discover_codex_model_options,
 )
+from omnigent.inner import _proc
+from omnigent.inner._subprocess_lifecycle import close_subprocess_transport
+from tests._helpers.polling import poll_until_async
 from tests.harnesses.codex_native.app_server._support import (
     _disable_codex_startup_rpc,
     _test_app_server,
@@ -577,7 +583,7 @@ async def test_discovery_process_captures_stderr_in_memory(
         stderr.feed_eof()
 
         class _FakeProcess:
-            pass
+            pid = None
 
         process = _FakeProcess()
         process.stderr = stderr
@@ -625,6 +631,107 @@ async def test_discovery_spawn_failure_releases_owner_lock(
     assert list(owner_lock_dir.glob("*.lock")) == []
     registry_path = process_registry.codex_native_process_registry_path()
     assert process_registry._read_registry(registry_path) == []
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("cancel_cleanup", [False, True], ids=["exited-leader", "cancel-cleanup"])
+async def test_discovery_cleanup_reaps_a_child_that_keeps_stderr_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    cancel_cleanup: bool,
+) -> None:
+    """A failed launch cannot leave its child alive or block cleanup on inherited stderr."""
+    from omnigent.harnesses.codex_native import app_server, process_registry
+
+    caplog.set_level(logging.INFO, logger=app_server.__name__)
+    marker = tmp_path / "child.json"
+    terminated = tmp_path / "terminated"
+    peer = tmp_path / "codex"
+    peer.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "child = '''import json, os, signal, time\n"
+        "from pathlib import Path\n"
+        "def terminate(*_):\n"
+        "    Path(os.environ['PROBE_TERMINATED']).touch()\n"
+        "    if os.environ['PROBE_CANCEL'] == '0': raise SystemExit(0)\n"
+        "signal.signal(signal.SIGTERM, terminate)\n"
+        "Path(os.environ['PROBE_MARKER']).write_text(json.dumps([os.getppid(), os.getpid()]))\n"
+        "while True: time.sleep(1)\n'''\n"
+        "\nsubprocess.Popen([sys.executable, '-c', child])\n"
+        "while not Path(os.environ['PROBE_MARKER']).exists(): time.sleep(.01)\n"
+        "raise SystemExit(7)\n"
+    )
+    peer.chmod(0o755)
+    monkeypatch.setenv("OMNIGENT_CODEX_NATIVE_STATE_DIR", str(tmp_path / "state"))
+    discovery = await app_server._start_codex_model_discovery_process(
+        codex_path=str(peer),
+        listen_url="ws://127.0.0.1:1",
+        env={
+            "PROBE_MARKER": str(marker),
+            "PROBE_TERMINATED": str(terminated),
+            "PROBE_CANCEL": str(int(cancel_cleanup)),
+        },
+        cwd=tmp_path,
+    )
+    unrelated = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", "import time; time.sleep(30)", **_proc.spawn_kwargs()
+    )
+    cleanup: asyncio.Task[None] | None = None
+    child: psutil.Process | None = None
+    try:
+        await poll_until_async(marker.exists, timeout_s=5, interval_s=0.01)
+        leader_pid, child_pid = json.loads(marker.read_text())
+        child = psutil.Process(child_pid)
+        await poll_until_async(lambda: not _proc.process_alive(leader_pid), timeout_s=5)
+        assert _proc.process_alive(child_pid)
+
+        cleanup = asyncio.create_task(app_server._stop_codex_model_discovery_process(discovery))
+        if cancel_cleanup:
+            await poll_until_async(terminated.exists, timeout_s=2, interval_s=0.01)
+            cleanup.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(cleanup), timeout=8)
+        else:
+            await asyncio.wait_for(asyncio.shield(cleanup), timeout=2)
+
+        assert not _proc.process_alive(child_pid)
+        assert discovery.stderr_tail.done()
+        assert unrelated.returncode is None
+        assert _proc.process_alive(unrelated.pid)
+        assert (
+            process_registry._read_registry(process_registry.codex_native_process_registry_path())
+            == []
+        )
+        assert discovery.owner_lock is not None
+        assert not discovery.owner_lock.path.exists()
+        events = [
+            record.attributes
+            for record in caplog.records
+            if getattr(record, "event_name", None) == "codex_model_discovery_process"
+        ]
+        assert [event["phase"] for event in events] == ["started", "finished"]
+        assert events[0]["discovery_id"] == events[1]["discovery_id"]
+        assert events[1]["process_reaped"] is True
+        assert events[1]["stderr_drained"] is True
+    finally:
+        if child is not None:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                child.kill()
+        if cleanup is not None:
+            cleanup.cancel()
+            await asyncio.gather(cleanup, return_exceptions=True)
+        _proc.kill_tree(discovery.process)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(discovery.process.wait(), timeout=2)
+        discovery.stderr_tail.cancel()
+        await asyncio.gather(discovery.stderr_tail, return_exceptions=True)
+        close_subprocess_transport(discovery.process)
+        unrelated.terminate()
+        await unrelated.wait()
+        close_subprocess_transport(unrelated)
 
 
 async def test_discovery_early_exit_without_stderr_keeps_plain_error() -> None:

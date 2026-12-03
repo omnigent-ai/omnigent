@@ -93,7 +93,12 @@ from omnigent.harnesses.codex_native.timeouts import (
     APP_SERVER_READY_TIMEOUT_SECONDS as _APP_SERVER_READY_TIMEOUT_SECONDS,
 )
 from omnigent.inner import _proc
-from omnigent.inner._subprocess_lifecycle import subprocess_exited
+from omnigent.inner._subprocess_lifecycle import (
+    await_cleanup_task,
+    close_subprocess_transport,
+    subprocess_exited,
+    terminate_subprocess,
+)
 from omnigent.inner.codex_executor import (
     _CODEX_ROUTER_HOOK_MODULE,
     _clean_codex_env,
@@ -1797,19 +1802,20 @@ async def _start_codex_model_discovery_process(
     owner_lock = acquire_codex_native_process_owner_lock()
     try:
         process = await asyncio.create_subprocess_exec(
-            *argv,
+            *_proc.pipe_supervised_command(*argv, executable=codex_path, stream_stderr=True),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
             env=env,
             cwd=str(cwd),
-            executable=codex_path,
+            executable=None if os.name == "posix" else codex_path,
             **_proc.spawn_kwargs(),
         )
     except BaseException:
         if owner_lock is not None:
             owner_lock.close()
         raise
+    _proc.remember_process_group(process)
     if owner_lock is not None:
         register_codex_native_process(
             pid=process.pid,
@@ -1821,6 +1827,14 @@ async def _start_codex_model_discovery_process(
     stderr_tail = asyncio.create_task(
         _capture_codex_discovery_stderr_tail(process.stderr),
         name="codex-model-discovery-stderr",
+    )
+    _logger.info(
+        "Codex model discovery process started",
+        extra=debug_event(
+            "codex_model_discovery_process",
+            phase="started",
+            discovery_id=registry_tag,
+        ),
     )
     return _CodexModelDiscoveryProcess(
         process=process,
@@ -1857,21 +1871,48 @@ async def _capture_codex_discovery_stderr_tail(
 async def _stop_codex_model_discovery_process(discovery: _CodexModelDiscoveryProcess) -> None:
     """Terminate a discovery process, drain its stderr and drop its registration."""
     process = discovery.process
-    try:
-        _proc.terminate_tree(process)
+
+    async def cleanup() -> None:
+        reaped = False
+        stderr_drained = False
         try:
-            await asyncio.wait_for(process.wait(), timeout=5.0)
-        except TimeoutError:
-            _proc.kill_tree(process)
-            await process.wait()
-        await discovery.stderr_tail
-    finally:
-        # Keep the entry while the child may still be alive so reconcile can
-        # reap it; the released lock is what marks it as abandoned.
-        if discovery.registry_tag is not None and process.returncode is not None:
-            unregister_codex_native_process(discovery.registry_tag)
-        if discovery.owner_lock is not None:
-            discovery.owner_lock.close()
+            reaped = await terminate_subprocess(
+                process,
+                terminate_timeout=5.0,
+                kill_timeout=1.0,
+                label="Codex model discovery",
+            )
+            await asyncio.wait_for(discovery.stderr_tail, timeout=1.0)
+            stderr_drained = True
+        finally:
+            discovery.stderr_tail.cancel()
+            await asyncio.gather(discovery.stderr_tail, return_exceptions=True)
+            close_subprocess_transport(process)
+            try:
+                # Retain registrations for a process that has not been reaped.
+                if discovery.registry_tag is not None and process.returncode is not None:
+                    unregister_codex_native_process(discovery.registry_tag)
+            finally:
+                if discovery.owner_lock is not None:
+                    discovery.owner_lock.close()
+                _logger.info(
+                    "Codex model discovery process cleanup finished",
+                    extra=debug_event(
+                        "codex_model_discovery_process",
+                        phase="finished",
+                        discovery_id=discovery.registry_tag,
+                        process_reaped=reaped,
+                        stderr_drained=stderr_drained,
+                    ),
+                )
+
+    cleanup_task = asyncio.create_task(cleanup())
+    try:
+        await asyncio.shield(cleanup_task)
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):
+            await await_cleanup_task(cleanup_task)
+        raise
 
 
 def _allocate_loopback_port() -> int:

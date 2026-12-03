@@ -22,6 +22,7 @@ import pytest
 
 from omnigent import _platform
 from omnigent.inner import _proc
+from tests._helpers.stdio_jsonrpc import read_json_line
 
 
 def _spin_cmd() -> list[str]:
@@ -302,7 +303,10 @@ def test_process_alive_false_for_exited_process(
 
 @pytest.mark.posix_only
 @pytest.mark.parametrize("exit_code", [0, 7])
-def test_pipe_supervisor_preserves_command_io_and_status(tmp_path: Path, exit_code: int) -> None:
+@pytest.mark.parametrize("stream_stderr", [False, True], ids=["buffered", "streaming"])
+def test_pipe_supervisor_preserves_command_io_and_status(
+    tmp_path: Path, exit_code: int, stream_stderr: bool
+) -> None:
     """Both output pipes can exceed capacity without deadlocking the supervisor."""
     script = (
         "import os, sys; "
@@ -314,7 +318,9 @@ def test_pipe_supervisor_preserves_command_io_and_status(tmp_path: Path, exit_co
     )
     literal_arg = "spaces; $literal `argument`"
     result = subprocess.run(
-        _proc.pipe_supervised_command(sys.executable, "-c", script, literal_arg, str(exit_code)),
+        _proc.pipe_supervised_command(
+            sys.executable, "-c", script, literal_arg, str(exit_code), stream_stderr=stream_stderr
+        ),
         input=b"probe input\n",
         capture_output=True,
         cwd=tmp_path,
@@ -331,6 +337,48 @@ def test_pipe_supervisor_preserves_command_io_and_status(tmp_path: Path, exit_co
 
 
 @pytest.mark.posix_only
+def test_pipe_supervisor_preserves_tagged_argv0() -> None:
+    result = subprocess.run(
+        _proc.pipe_supervised_command(
+            "tagged executable",
+            "-c",
+            'printf "%s" "$0"',
+            executable="/bin/sh",
+            stream_stderr=True,
+        ),
+        capture_output=True,
+        timeout=5,
+        check=True,
+        **_proc.spawn_kwargs(),
+    )
+    assert result.stdout == b"tagged executable"
+
+
+@pytest.mark.posix_only
+def test_pipe_supervisor_streams_stderr_before_command_exit() -> None:
+    script = (
+        "import json, sys; "
+        "print(json.dumps({'ready': True}), file=sys.stderr, flush=True); "
+        "sys.stdin.readline()"
+    )
+    process = subprocess.Popen(
+        _proc.pipe_supervised_command(sys.executable, "-c", script, stream_stderr=True),
+        stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        **_proc.spawn_kwargs(),
+    )
+    _proc.remember_process_group(process)
+    try:
+        assert process.stderr is not None
+        assert read_json_line(process.stderr, timeout_s=5) == {"ready": True}
+        assert process.poll() is None
+    finally:
+        _proc.kill_tree(process)
+        process.wait(timeout=5)
+
+
+@pytest.mark.posix_only
 def test_pipe_supervisor_reports_missing_command(tmp_path: Path) -> None:
     missing = str(tmp_path / "missing-command")
     result = subprocess.run(
@@ -343,6 +391,9 @@ def test_pipe_supervisor_reports_missing_command(tmp_path: Path) -> None:
 def test_pipe_supervisor_keeps_windows_direct_launch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_proc, "IS_POSIX", False)
     assert _proc.pipe_supervised_command("claude", "-p", "/model") == ("claude", "-p", "/model")
+    assert _proc.pipe_supervised_command(
+        "tagged executable", "app-server", executable="codex", stream_stderr=True
+    ) == ("tagged executable", "app-server")
 
 
 def test_process_create_time_is_stable_for_a_live_process() -> None:
