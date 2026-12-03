@@ -212,8 +212,9 @@ test("a focus change mid-fade waits for the fade, which settles at the panel's r
   const { controller: other, created: otherCreated } = setup({ present });
   other.show("https://b.example");
   const [losing] = otherCreated;
-  losing.focused = false;
+  losing.focused = true;
   clock.advance(30);
+  losing.focused = false;
   losing.calls.length = 0;
   losing.emit("blur");
   assert.deepEqual(losing.calls, [], "no opacity drop while the fade runs");
@@ -577,6 +578,15 @@ test("reopening mid-fade stops the earlier fade, so the opacity never goes backw
     assert.ok(second[index] >= second[index - 1], `opacity fell: ${second.join(", ")}`);
   }
   assert.equal(panel.opacities.at(-1), 1);
+});
+
+test("with Reduce motion an unfocused panel appears at the faded opacity", () => {
+  const panel = fadingPanel();
+  panel.focused = false;
+  const clock = manualClock();
+  fadeInFloatingComposer(panel, () => {}, { reduceMotion: true, ...clock });
+  assert.deepEqual(panel.opacities, [FLOATING_COMPOSER_UNFOCUSED_OPACITY]);
+  assert.equal(clock.pending(), 0);
 });
 
 test("Reduce motion stops a fade still running from an earlier show", () => {
