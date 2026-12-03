@@ -1207,11 +1207,9 @@ describe("kpi keeper guide rules", () => {
     expect(conventions).toMatch(/Never delete a `todo`, `running`, `needs_input`/);
   });
 
-  it("names the store and rule-guard limits and the errors they produce", () => {
-    const { documentBytes, guardBytes } = SPACE_SERVICE_LIMITS;
-    expect(guide).toContain(`value exceeds ${documentBytes} bytes`);
-    expect(guide).toContain("30,720-byte rule guard");
-    expect(guardBytes).toBe(30720);
+  it("names the errors a write gets at the store and rule-guard limits", () => {
+    // The byte figures themselves are checked against the server limits by the shared contract test.
+    expect(guide).toContain(`value exceeds ${SPACE_SERVICE_LIMITS.documentBytes} bytes`);
     expect(guide).toContain("This change is too large for a collection with rules");
   });
 });

@@ -1498,7 +1498,7 @@ export const KPI_KEEPER_GUIDE = [
   '4. Create a `needs_input` task for the new change and start a short triage worker (sys_session_create, a child of the loop, then sys_session_send with the change ID) that asks the person to choose investigate, a known cause, or ignore and sends the choice back to the loop, so the loop keeps running its passes while the question waits; set `session_id` on the task to that worker. Triaging a change withdraws its open questions and approvals: when the loop sees an `ignored` or `dismissed` change, it stops waiting for those answers, marks that change\'s unanswered, `todo` and `running` tasks `skipped` with the reason "withdrawn: its change was dismissed", stops their workers, and never acts on an approval for it — a rollback or flag change above all. After creating or reopening a task linked to a change, re-read the change: if it is now triaged, mark the task `skipped` with the same reason.',
   "5. Keep `status_note`, task statuses and `updated_at` current, so the page shows what is happening now.",
   "",
-  "When the pass timer fires, the space session sends the loop a request for one pass, unless a pass is still running (the newest point or `status_note` shows it). If the loop has ended, the space session runs that pass itself under the measure_now rules and says so in `status_note`.",
+  "When the pass timer fires, the space session sends the loop a request for one pass, unless a pass is still running (the newest point or `status_note` shows it). If the loop has ended, the space session runs that pass itself under the measure_now rules, parents any triage worker it starts, and says so in `status_note`.",
   "",
   "## Investigating a change",
   "",

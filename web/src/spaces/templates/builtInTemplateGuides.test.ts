@@ -100,10 +100,20 @@ function backtickedNames(text: string): string[] {
 /** Field lists written as `{a, b, c}` or `{a: x, b: y}`: the names before each colon or comma. */
 function braceFieldNames(text: string): string[] {
   const names: string[] = [];
-  for (const match of text.matchAll(/\{([^{}`]*)\}/g)) {
-    const segments = match[1].split(",");
-    if (!segments.every((segment) => /^\s*[a-z][a-z0-9_]*\s*(:.*)?$/.test(segment))) continue;
-    for (const segment of segments) names.push(segment.split(":")[0].trim());
+  let work = text;
+  let replaced = true;
+  // Innermost blocks first: each pass reads the blocks no other block sits inside, then swaps
+  // them for a placeholder so the blocks around them are read on the next pass.
+  while (replaced) {
+    replaced = false;
+    work = work.replace(/\{([^{}`]*)\}/g, (_whole, body: string) => {
+      replaced = true;
+      const segments = body.split(",");
+      if (segments.every((segment) => /^\s*[a-z][a-z0-9_]*\s*(:.*)?$/.test(segment))) {
+        for (const segment of segments) names.push(segment.split(":")[0].trim());
+      }
+      return "<block>";
+    });
   }
   return names;
 }
@@ -187,21 +197,25 @@ describe("built-in template guides", () => {
       expect([...new Set(unknown)].sort()).toEqual([]);
     });
 
-    it("states each cap the guide names as the constraint enforces it", () => {
-      for (const { constraint, pattern } of STATED_CAPS[id] ?? []) {
-        const rule = revision.constraints?.find((item) => item.name === constraint);
-        expect(rule, constraint).toBeDefined();
-        expect(statedNumber(revision.guide, pattern), constraint).toBe(
-          (rule as { max: number }).max,
-        );
-      }
-    });
+    if (STATED_CAPS[id]) {
+      it("states each cap the guide names as the constraint enforces it", () => {
+        for (const { constraint, pattern } of STATED_CAPS[id]) {
+          const rule = revision.constraints?.find((item) => item.name === constraint);
+          expect(rule, constraint).toBeDefined();
+          expect(statedNumber(revision.guide, pattern), constraint).toBe(
+            (rule as { max: number }).max,
+          );
+        }
+      });
+    }
 
-    it("states each byte figure as the server or the template enforces it", () => {
-      for (const { pattern, expected } of STATED_BYTES[id] ?? []) {
-        expect(statedNumber(revision.guide, pattern), String(pattern)).toBe(expected);
-      }
-    });
+    if (STATED_BYTES[id]) {
+      it("states each byte figure as the server or the template enforces it", () => {
+        for (const { pattern, expected } of STATED_BYTES[id]) {
+          expect(statedNumber(revision.guide, pattern), String(pattern)).toBe(expected);
+        }
+      });
+    }
 
     it("never lets a pull request open without the person's approval", () => {
       const offending = instructionTexts(revision).filter(letsPullRequestOpenWithoutApproval);
@@ -211,6 +225,13 @@ describe("built-in template guides", () => {
 
   it("matches the service limits the guides quote", () => {
     expect(SPACE_SERVICE_LIMITS).toEqual(readServiceLimits());
+  });
+
+  it("reads field names inside nested field lists as well as outer ones", () => {
+    expect(braceFieldNames("{id, sources: [{name, kind}], effort: quick|medium}")).toEqual(
+      expect.arrayContaining(["id", "sources", "name", "kind", "effort"]),
+    );
+    expect(braceFieldNames("{sources: [{nam}]}")).toContain("nam");
   });
 
   it("flags only sentences that let a pull request open without approval", () => {

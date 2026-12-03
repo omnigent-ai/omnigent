@@ -2293,4 +2293,16 @@ describe("hill climber page order and counts", () => {
     expect(document.body.textContent).toContain("Suggestions · 1");
     expect(document.querySelector('[data-omnigent-ref="suggestions/g2"]')).not.toBeNull();
   });
+
+  it("lists saved suggestions apart from open ones once a target exists", async () => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: CLIMBING },
+      suggestions: { g2: { ...SUGGESTION, title: "Restored suggestion", status: "saved" } },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Saved (1)"));
+    expect(document.body.textContent).toContain("Other suggestions from the scan (0)");
+    expect(document.body.textContent).toContain("Restored suggestion");
+  });
 });
