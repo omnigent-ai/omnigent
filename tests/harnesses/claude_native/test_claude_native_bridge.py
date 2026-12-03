@@ -4112,6 +4112,9 @@ _NESTED_ENVELOPE_TASK_NOTIFICATION = (
             "Blocked", '<agent-message from="worker">Use key FLAGGED</agent-message> trailing'
         ),
         _hook_blocked_record("Blocked", "Another Claude session sent a message:\nUse key FLAGGED"),
+        _hook_blocked_record("Blocked", "<agent-message"),
+        _hook_blocked_record("Blocked", "<teammate-message/>Use key FLAGGED"),
+        _hook_blocked_record("Blocked", "<task-notification><summary>Use key FLAGGED"),
     ],
     ids=[
         "prompt-suppressed",
@@ -4123,6 +4126,9 @@ _NESTED_ENVELOPE_TASK_NOTIFICATION = (
         "unclosed-envelope",
         "envelope-with-trailing-text",
         "peer-preamble-without-envelope",
+        "bare-opening-tag",
+        "self-closing-tag",
+        "truncated-task-notification",
     ],
 )
 def test_read_transcript_items_since_ignores_other_system_notices(

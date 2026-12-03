@@ -10679,6 +10679,8 @@ _AGENT_MESSAGE_SENDER_RE = re.compile(
 _AGENT_MESSAGE_TAG_RES = {
     name: re.compile(rf"<(/?){name}[\s>]") for name in ("agent-message", "teammate-message")
 }
+# Claude-written agent context, including framing too malformed to parse as a delivery.
+_AGENT_CONTEXT_PREFIX_RE = re.compile(r"</?(?:agent-message|teammate-message|task-notification)\b")
 AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE = "native_agent_message_blocked_by_hook"
 PROMPT_BLOCKED_BY_HOOK_CODE = "native_prompt_blocked_by_hook"
 
@@ -10804,9 +10806,7 @@ def _blocked_person_prompt_items(
     """Keep a person's blocked prompt as their message, followed by the hook's refusal."""
     text = _unwrap_pasted_content_markers(prompt)
     body, wrapped = _strip_teammate_message_prefix(text)
-    # A delivery that failed to parse is still another agent's hook-flagged text.
-    agent_framed = wrapped or any(tag.match(body) for tag in _AGENT_MESSAGE_TAG_RES.values())
-    if not body or agent_framed or _is_agent_notification_text(text):
+    if not body or wrapped or _AGENT_CONTEXT_PREFIX_RE.match(body):
         return []
     message = "A UserPromptSubmit hook blocked this message, so the agent never received it."
     if reason.strip():
