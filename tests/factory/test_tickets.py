@@ -372,9 +372,15 @@ def test_a_ticket_finishes_in_a_done_or_cancelled_end_stage_and_can_be_reopened(
     assert "only for a ticket in an end stage" in refused.message
 
 
+@pytest.mark.parametrize("encrypted", [False, True])
 def test_a_ticket_finished_when_it_entered_the_end_stages_it_is_in(
-    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch, encrypted: bool
 ) -> None:
+    if encrypted:
+        from omnigent.db import envelope
+        from tests.db.test_envelope import _BatchCipher
+
+        monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
     clock = iter(range(1_800_000_000, 1_800_100_000, 7))
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: next(clock))
     # Two moves a page, so the latest run of moves into end stages spans pages.
