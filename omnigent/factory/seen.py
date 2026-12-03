@@ -1,20 +1,9 @@
-"""What each person has read on a Factory board, and their Inbox, in one row per project.
+"""What each person has read on a Factory board, in one preference row per project.
 
-A person's row is the ``preferences`` row keyed ``factory_seen:<project_hex>``. Its
-value, version 1, holds:
-
-- ``seen``: up to :data:`SEEN_MARKERS_MAX` markers, ``{ticket: [position, seen_at]}``,
-  the newest by ``seen_at``. Dropping old markers raises ``floor`` to the newest
-  dropped ``seen_at``, and a ticket without a marker counts as read while its
-  ``updated_at`` is at most ``floor``.
-- ``cc``: comments that cc'd the person, one per ticket, at most :data:`CC_MAX` and
-  :data:`CC_MAX_AGE_SECONDS` old.
-- ``asks``: open asks routed to the person, one per ticket, the newest
-  :data:`ASKS_MAX`; ``asks_more`` says some were dropped.
-
-The serialized value stays within :data:`SEEN_VALUE_MAX_BYTES`, dropping the oldest
-markers first, then the oldest cc entries. Every write locks the row and rewrites
-it, since marking read and the fan-outs can reach the same row at once.
+Version 1 stores up to SEEN_MARKERS_MAX read markers and a floor timestamp. Tickets
+without a marker count as read when their update time is at or below the floor.
+Old cc and asks fields are ignored when loading a row. Writes lock the row and
+bound the serialized value by dropping its oldest markers first.
 """
 
 from __future__ import annotations
@@ -42,9 +31,6 @@ from omnigent.factory.ticket_store import DELETE_BATCH, parse_id
 SEEN_KEY_PREFIX = "factory_seen:"
 SEEN_VERSION = 1
 SEEN_MARKERS_MAX = 200
-CC_MAX = 50
-CC_MAX_AGE_SECONDS = 30 * 24 * 3600
-ASKS_MAX = 50
 SEEN_VALUE_MAX_BYTES = 32 * 1024
 #: Most rows one listing of a person's boards returns.
 SEEN_ROWS_PAGE_MAX = 100
@@ -63,27 +49,12 @@ def board_cursor_key(cursor: str) -> str:
     raise ValueError("invalid board cursor")
 
 
-def _entries(value: object, fields: Sequence[str]) -> list[dict[str, Any]]:
-    """The well-formed entries of a stored list, one per ticket."""
-    entries: dict[str, dict[str, Any]] = {}
-    for entry in value if isinstance(value, list) else []:
-        if not isinstance(entry, dict) or not isinstance(entry.get("ticket_id"), str):
-            continue
-        if not all(type(entry.get(name)) is int for name in ("position", "raised_at")):
-            continue
-        entries[entry["ticket_id"]] = {name: entry.get(name) for name in fields}
-    return list(entries.values())
-
-
 @dataclass
 class SeenState:
-    """One person's read markers, cc entries and asks on one board."""
+    """One person's read markers on one board."""
 
     seen: dict[str, tuple[int, int]] = field(default_factory=dict)
     floor: int = 0
-    cc: list[dict[str, Any]] = field(default_factory=list)
-    asks: list[dict[str, Any]] = field(default_factory=list)
-    asks_more: bool = False
 
     @classmethod
     def parse(cls, raw: str | None) -> SeenState:
@@ -106,9 +77,6 @@ class SeenState:
         return cls(
             seen=markers,
             floor=floor if type(floor) is int else 0,
-            cc=_entries(value.get("cc"), ("ticket_id", "position", "raised_at", "raised_by")),
-            asks=_entries(value.get("asks"), ("ticket_id", "position", "raised_at")),
-            asks_more=value.get("asks_more") is True,
         )
 
     def document(self) -> dict[str, Any]:
@@ -116,9 +84,6 @@ class SeenState:
             "v": SEEN_VERSION,
             "seen": {ticket: list(marker) for ticket, marker in self.seen.items()},
             "floor": self.floor,
-            "cc": self.cc,
-            "asks": self.asks,
-            "asks_more": self.asks_more,
         }
 
     def serialized(self) -> str:
@@ -132,47 +97,23 @@ class SeenState:
         return marker[0] >= position
 
     def read_past(self, ticket_id: str, position: int) -> bool:
-        """Whether the person's marker on *ticket_id* is at or past *position*."""
+        """Whether the person's marker on the ticket is at or past the position."""
         marker = self.seen.get(ticket_id)
         return marker is not None and marker[0] >= position
 
     def mark(self, ticket_id: str, position: int, now: int) -> None:
-        """Record that the person read *ticket_id* up to *position*, and drop the cc
-        entries they've now read past."""
+        """Record that the person read the ticket, without moving its marker back."""
         previous = self.seen.get(ticket_id, (-1, 0))[0]
         self.seen[ticket_id] = (max(previous, position), now)
-        self.cc = [
-            entry
-            for entry in self.cc
-            if entry["ticket_id"] != ticket_id or entry["position"] > position
-        ]
 
-    def add(self, kind: str, entry: dict[str, Any]) -> None:
-        """Add a ``cc`` or ``asks`` entry, replacing the ticket's older one."""
-        kept = [item for item in getattr(self, kind) if item["ticket_id"] != entry["ticket_id"]]
-        setattr(self, kind, [*kept, entry])
-
-    def remove_ask(self, ticket_id: str) -> None:
-        self.asks = [entry for entry in self.asks if entry["ticket_id"] != ticket_id]
-
-    def fit(self, now: int) -> None:
-        """Hold every list to its bound and the whole value to its size."""
-        self.cc = sorted(
-            (entry for entry in self.cc if entry["raised_at"] >= now - CC_MAX_AGE_SECONDS),
-            key=lambda entry: entry["raised_at"],
-        )[-CC_MAX:]
-        asks = sorted(self.asks, key=lambda entry: entry["raised_at"])
-        if len(asks) > ASKS_MAX:
-            self.asks_more = True
-        self.asks = asks[-ASKS_MAX:]
+    def fit(self, _now: int) -> None:
+        """Bound the number of markers and the serialized value size."""
         newest_first = sorted(self.seen.items(), key=lambda item: item[1][1], reverse=True)
         self._drop_markers(newest_first[SEEN_MARKERS_MAX:])
         while len(self.serialized().encode()) > SEEN_VALUE_MAX_BYTES:
             if self.seen:
                 oldest = min(self.seen.items(), key=lambda item: item[1][1])
                 self._drop_markers([oldest])
-            elif self.cc:
-                self.cc = self.cc[1:]
             else:
                 break
 

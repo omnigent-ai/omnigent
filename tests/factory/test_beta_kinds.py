@@ -28,7 +28,6 @@ DOC_KINDS = {
     "slack_thread": (106, 10000, "id:slack_ts", "project", 2.0, 20, 30, None),
     "slack_msg": (107, 20000, "id:slack_ts", "project", 2.0, 20, 30, None),
     "mandate_proposal": (108, 50, "id", "project", 2.0, 20, None, None),
-    "attention": (109, 500, "session_id", "user", 2.0, 20, 30, None),
     "memory": (110, 1000, "hash", "project", 2.0, 20, None, None),
     "cost_day": (111, 20000, "revision:session_id", "project", 2.0, 20, 400, None),
     "kpi_head": (112, 50, "'project' | id", "project", 2.0, 20, None, None),

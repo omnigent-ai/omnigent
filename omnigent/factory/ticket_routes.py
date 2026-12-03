@@ -1,5 +1,5 @@
 """Factory's board routes: a project's tickets, their activity, linked sessions and search,
-what each person has read, and their Inbox.
+and what each person has read.
 
 The rules live in :mod:`omnigent.factory.tickets`. Each route passes the Factory gate
 at the least level its action needs, and the service checks the rest, such as who
@@ -16,14 +16,11 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from omnigent.db.utils import now_epoch
 from omnigent.factory import inbox, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.module import gate
-from omnigent.factory.seen import SEEN_ROWS_PAGE_MAX
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, RELATED_IDS_MAX, TICKET_PAGE_MAX
 from omnigent.server.auth import LEVEL_EDIT
-from omnigent.server.routes._auth_helpers import require_user
 
 #: Default page of the ticket and activity listings.
 TICKET_PAGE = 50
@@ -304,19 +301,5 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             request, caller, inbox.read_state, stage_id=stage_id, after=after, limit=limit
         )
         return _listing(page)
-
-    @router.get("/factory/requests")
-    async def ticket_requests(
-        request: Request,
-        after: Annotated[str | None, Query(max_length=inbox.REQUEST_CURSOR_MAX_CHARS)] = None,
-        limit: int = Query(default=SEEN_ROWS_PAGE_MAX, ge=1, le=SEEN_ROWS_PAGE_MAX),
-    ) -> dict[str, Any]:
-        """The caller's Inbox: open asks routed to them and unread cc's, newest first,
-        across one page of their boards."""
-        user_id = require_user(request, access.auth_provider)
-        factory = factory_for(request, user_id)
-        return await asyncio.to_thread(
-            inbox.requests, factory, user_id, now=now_epoch(), after=after, limit=limit
-        )
 
     return router

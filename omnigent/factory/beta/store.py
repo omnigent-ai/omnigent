@@ -468,21 +468,6 @@ def _opened_lease(stored: bytes) -> dict[str, Any] | None:
     return lease
 
 
-def _opened_attention(stored: bytes) -> dict[str, Any] | None:
-    attention = _opened(stored)
-    if (
-        attention is None
-        or attention["v"] != 1
-        or not isinstance(attention.get("project_id"), str)
-        or not isinstance(attention.get("message_id"), str)
-        or not isinstance(attention.get("status"), str)
-        or type(attention.get("generation")) is not int
-        or attention["generation"] < 0
-    ):
-        return None
-    return attention
-
-
 def _doc_pk(workspace: int, project: str, code: int, key: bytes) -> tuple[Any, ...]:
     return (
         SqlBetaFactoryDoc.workspace_id == workspace,
@@ -639,93 +624,6 @@ class SqlAlchemyBetaFactoryStore:
             _logger.warning("Refused a beta document over its cap: %s", exc)
             raise
         return True
-
-    def put_attention(
-        self,
-        project_id: str,
-        owner_id: str | None,
-        session_id: str,
-        message_id: str,
-        status: str,
-        *,
-        generation: int,
-    ) -> bool:
-        """Mark a session once per latest user message, evicting the oldest at 500.
-
-        The caller checks the event owner's flag first. This operation asks the
-        project's gate, so the hook does not depend on the account of the thread it runs on.
-        The kind counter serializes eviction and insertion across workers.
-        ``generation`` is the captured exclusive transcript position; older events are ignored.
-        """
-        project = _project(project_id)
-        if not self._gate(project):
-            return False
-        scope = self.ensure_user_scope(owner_id)
-        if scope is None:
-            return False
-        spec = _doc_kind("attention", scope)
-        key = _key(spec, session_id)
-        workspace, now = current_workspace_id(), int(self._clock())
-        table = SqlBetaFactoryDoc
-
-        def write(session: Session) -> bool:
-            counter_pk = _doc_pk(workspace, scope, COUNTER_KIND_CODE, spec.code.to_bytes(2, "big"))
-            counter = session.execute(
-                select(type_coerce(table.payload, LargeBinary))
-                .where(*counter_pk)
-                .with_for_update()
-            ).first()
-            count = _counter_value(
-                None if counter is None else counter[0],
-                workspace,
-                scope,
-                spec.code.to_bytes(2, "big"),
-            )
-            if counter is None:
-                self._count(session, workspace, scope, spec, 0, now)
-            pk = _doc_pk(workspace, scope, spec.code, key)
-            found = session.execute(
-                select(type_coerce(table.payload, LargeBinary)).where(*pk).with_for_update()
-            ).first()
-            previous = _opened_attention(found[0]) if found is not None else None
-            if previous is not None and (
-                previous.get("message_id") == message_id or previous["generation"] >= generation
-            ):
-                return False
-            bucket = ("doc", workspace, scope, spec.code)
-            if not self._limits.take(bucket, spec.writes_per_second, spec.burst, 1):
-                raise BetaRateLimitError(
-                    "too many attention writes for this user",
-                    retry_after_seconds=_retry_after(spec.writes_per_second),
-                )
-            if found is None and counter is not None and count >= spec.cap:
-                oldest = session.execute(
-                    select(table.doc_key)
-                    .where(
-                        table.workspace_id == workspace,
-                        table.project_id == scope,
-                        table.kind == spec.code,
-                    )
-                    .order_by(table.updated_at, table.doc_key)
-                    .limit(1)
-                    .with_for_update()
-                ).first()
-                if oldest is not None:
-                    session.execute(
-                        delete(table).where(*_doc_pk(workspace, scope, spec.code, oldest.doc_key))
-                    )
-                    self._count(session, workspace, scope, spec, -1, now)
-            payload = {
-                "v": 1,
-                "project_id": project,
-                "message_id": message_id,
-                "status": status,
-                "generation": generation,
-            }
-            self._upsert(session, workspace, scope, spec, key, now, payload)
-            return True
-
-        return self._write("put_attention", write)
 
     def get_doc(self, project_id: str, kind: str, key: str) -> Doc | None:
         """The document, or ``None`` when missing, unreadable or gated off."""

@@ -226,9 +226,6 @@ DOC_KINDS: dict[str, DocKind] = {
     "slack_thread": DocKind(code=106, cap=10_000, key=key_format(ID, SLACK_TS), ttl_days=30),
     "slack_msg": DocKind(code=107, cap=20_000, key=key_format(ID, SLACK_TS), ttl_days=30),
     "mandate_proposal": DocKind(code=108, cap=50, key=key_format(ID)),
-    "attention": DocKind(
-        code=109, cap=500, key=key_format(SESSION_ID), scope=Scope.USER, ttl_days=30
-    ),
     # Keyed by the sha256 of the memory's path; the path is in the payload.
     "memory": DocKind(code=110, cap=1_000, key=key_format(HASH)),
     # Day, then root session.

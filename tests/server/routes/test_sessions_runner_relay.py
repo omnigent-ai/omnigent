@@ -685,7 +685,7 @@ async def test_relay_output_free_failure_captures_input_before_queued_hooks_run(
     from omnigent.server import session_hooks
     from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
 
-    app, _, project_id, session_id = await factory_app("factory", opted_in=True)
+    app, _, _, session_id = await factory_app("factory", opted_in=True)
     store = SqlAlchemyConversationStore(db_uri)
 
     def append_input(text: str):
@@ -711,7 +711,6 @@ async def test_relay_output_free_failure_captures_input_before_queued_hooks_run(
 
     runtime = app.state.factory
     remove = runtime.on_turn_end(record_end, enabled=lambda: True)
-    runtime.start_beta_hooks()
     release_stream = asyncio.Event()
     release_stream.set()
     try:
@@ -727,21 +726,13 @@ async def test_relay_output_free_failure_captures_input_before_queued_hooks_run(
             store,
         )
         assert await asyncio.to_thread(entered.wait, _TASK_TIMEOUT_S)
-        later = append_input("The next turn must stay excluded")
+        append_input("The next turn must stay excluded")
         release_hook.set()
         assert await asyncio.to_thread(session_hooks.flush_session_hooks)
         assert len(ended) == 1 and ended[0].status == "failed"
         assert ended[0].conversation.next_position == store.transcript_boundary_after_item(
             session_id, first.id
         )
-        attention = runtime.beta.get_doc(
-            runtime.beta.get_user_scope(None), "attention", session_id
-        )
-        assert attention is not None
-        assert attention.payload["message_id"] == first.id
-        assert attention.payload["message_id"] != later.id
-        assert attention.payload["project_id"] == project_id
-        assert attention.payload["status"] == "failed"
     finally:
         release_hook.set()
         remove()

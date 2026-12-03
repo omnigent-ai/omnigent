@@ -23,7 +23,6 @@ from typing import Any
 
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import inbox
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
 from omnigent.factory.asks import (
     ASK_EVENT,
@@ -523,36 +522,6 @@ def _settle(
     )
 
 
-def _with_cc(payload: dict[str, Any] | None, cc: Sequence[str]) -> Any:
-    return {**payload, "cc": list(cc)} if payload is not None and cc else payload
-
-
-def _fan_out(
-    factory: FactoryRuntime,
-    caller: FactoryCaller,
-    ticket: Ticket,
-    settled: _Settled | None,
-    *,
-    cc: Sequence[str] = (),
-    cc_position: int | None = None,
-    ask_position: int | None = None,
-) -> None:
-    """After a write commits, tell Factory's listeners, put its cc's and raised ask in
-    people's Inbox, and take out the ask it answered or that lost its ``needs-human``."""
-    factory.ticket_events_written()
-    if cc and cc_position is not None:
-        inbox.fan_out_cc(factory, caller, ticket, cc_position, cc)
-    if settled is None:
-        return
-    previous = settled.previous.responders if settled.previous is not None else ()
-    if settled.raised is not None and ask_position is not None:
-        inbox.fan_out_ask(
-            factory, ticket, ask_position, settled.raised.responders, replaced=previous
-        )
-    elif settled.acted or needs_human(ticket.labels) is None:
-        inbox.withdraw_ask(factory, ticket.project_id, ticket.id, previous)
-
-
 def _marked(
     comment: dict[str, Any] | None,
     settled: _Settled,
@@ -611,7 +580,6 @@ def create_ticket(
         comment=None,
         explicit=True,
     )
-    cc = inbox.cc_recipients(factory, caller, description)
 
     def choose(project: Project | None) -> tuple[str, dict[str, Any]]:
         stages = _stages(project)
@@ -630,10 +598,10 @@ def create_ticket(
             labels=stored,
             related_ids=related,
             requested_by=caller.user_id,
-            payload=_with_cc({"title": title, "description": description, "labels": stored}, cc),
+            payload={"title": title, "description": description, "labels": stored},
             events=_ask_events(settled),
         )
-    _fan_out(factory, caller, ticket, settled, cc=cc, cc_position=0, ask_position=1)
+    factory.ticket_events_written()
     return _with_ask(factory, caller, ticket)
 
 
@@ -691,8 +659,6 @@ def update_ticket(
         return get_ticket(factory, caller, ticket_key)
     reads = _reads(factory, caller, added, removed)
     explicit = NEEDS_HUMAN_LABEL in removed | {label["key"] for label in added}
-    cc = inbox.cc_recipients(factory, caller, posted["text"]) if posted is not None else []
-    outcome: list[_Settled] = []
 
     def edit(project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
         stages = _stages(project) if project is not None else None
@@ -711,8 +677,7 @@ def update_ticket(
             comment=posted["text"] if posted is not None else None,
             explicit=explicit,
         )
-        outcome[:] = [settled]
-        comment_payload = _with_cc(_marked(posted, settled, audience, caller), cc)
+        comment_payload = _marked(posted, settled, audience, caller)
         labels = settled.labels if settled.labels != ticket.labels else None
         changes: dict[str, Any] = {
             name: value
@@ -770,15 +735,7 @@ def update_ticket(
             before=commented.position,
         )
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
-    _fan_out(
-        factory,
-        caller,
-        ticket,
-        outcome[0] if outcome else None,
-        cc=cc,
-        cc_position=commented.position if commented is not None else None,
-        ask_position=asked.position if asked is not None else None,
-    )
+    factory.ticket_events_written()
     return _with_ask(factory, caller, ticket, asked)
 
 
@@ -801,8 +758,6 @@ def comment_on_ticket(
     posted = _comment(
         caller, _text(text, "comment", COMMENT_MAX_CHARS), audience or default, final
     )
-    cc = inbox.cc_recipients(factory, caller, posted["text"])
-    outcome: list[_Settled] = []
 
     def edit(project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
         if final:
@@ -817,8 +772,7 @@ def comment_on_ticket(
             comment=posted["text"],
             explicit=False,
         )
-        outcome[:] = [settled]
-        comment_payload = _with_cc(_marked(posted, settled, audience, caller), cc)
+        comment_payload = _marked(posted, settled, audience, caller)
         if settled.cleared_by is None:
             return TicketChange(latest_update=_summary(comment_payload), comment=comment_payload)
         return TicketChange(
@@ -850,7 +804,7 @@ def comment_on_ticket(
             session_id=caller.source_session_id,
             before=event.position,
         )
-    _fan_out(factory, caller, ticket, outcome[0], cc=cc, cc_position=event.position)
+    factory.ticket_events_written()
     roles = _roles_for(factory, caller.project, [ticket.labels])
     return {"ticket": _with_ask(factory, caller, ticket), "comment": event_view(event, roles)}
 

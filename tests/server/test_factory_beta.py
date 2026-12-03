@@ -331,14 +331,21 @@ async def test_with_no_listed_callbacks_nothing_joins(
 
 @pytest.fixture
 def marks(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Sessions a turn-end callback marked, writing each one's attention document."""
+    """Sessions marked by a test callback using a temporary document kind."""
+    from omnigent.factory.beta.kinds import DOC_KINDS, SESSION_ID, DocKind, Scope, key_format
+
+    monkeypatch.setitem(
+        DOC_KINDS,
+        "hook_test",
+        DocKind(code=999, cap=500, key=key_format(SESSION_ID), scope=Scope.USER, ttl_days=30),
+    )
     marked: list[str] = []
 
     def mark(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
         marked.append(event.conversation.id)
         scope = runtime.beta.ensure_user_scope(event.owner_id)
         assert scope is not None
-        runtime.beta.put_doc(scope, "attention", event.conversation.id, {"v": 1})
+        runtime.beta.put_doc(scope, "hook_test", event.conversation.id, {"v": 1})
 
     monkeypatch.setattr(hooks, "TURN_END", [mark])
     monkeypatch.setattr(hooks, "COST_DELTA", [])
@@ -369,7 +376,7 @@ async def test_hooks_joined_with_factory_off_write_once_it_turns_on(
         await _turn_end(session_id, db_uri)
         assert marks == [session_id]
         assert app.state.factory.beta.get_doc(
-            app.state.factory.beta.get_user_scope(None), "attention", session_id
+            app.state.factory.beta.get_user_scope(None), "hook_test", session_id
         )
 
 
@@ -400,14 +407,22 @@ async def test_closing_the_scoped_gate_at_runtime_stops_every_beta_path(
 async def test_a_refused_hook_write_is_logged_counted_and_dropped(
     make: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, db_uri: str
 ) -> None:
+    from omnigent.factory.beta.kinds import DOC_KINDS, SESSION_ID, DocKind, Scope, key_format
+
+    monkeypatch.setitem(
+        DOC_KINDS,
+        "hook_test",
+        DocKind(code=999, cap=500, key=key_format(SESSION_ID), scope=Scope.USER, ttl_days=30),
+    )
+
     def refuse(_runtime: FactoryRuntime, _event: SessionTurnEnd) -> None:
-        raise BetaCapError("attention", 500)
+        raise BetaCapError("hook_test", 500)
 
     def mark(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
         # Idempotent: keyed by the session, so a repeated turn end rewrites one document.
         scope = runtime.beta.ensure_user_scope(event.owner_id)
         assert scope is not None
-        runtime.beta.put_doc(scope, "attention", event.conversation.id, {"v": 1})
+        runtime.beta.put_doc(scope, "hook_test", event.conversation.id, {"v": 1})
 
     monkeypatch.setattr(hooks, "TURN_END", [refuse, mark])
     monkeypatch.setattr(hooks, "REFUSED", Counter())
@@ -420,7 +435,7 @@ async def test_a_refused_hook_write_is_logged_counted_and_dropped(
     assert dict(hooks.REFUSED) == {"BetaCapError": 2}
     assert sum("refused and dropped" in record.getMessage() for record in caplog.records) == 2
     marks = app.state.factory.beta.list_docs(
-        app.state.factory.beta.get_user_scope(None), "attention"
+        app.state.factory.beta.get_user_scope(None), "hook_test"
     ).items
     assert [doc.key for doc in marks] == [session_id]
 
