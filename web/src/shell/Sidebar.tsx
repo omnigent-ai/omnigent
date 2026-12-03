@@ -3260,18 +3260,25 @@ function ConversationList({
     consumeProjectRename(hostRename.key);
   }, [quickPickRenames, hostRename, renameExpandedProject]);
 
-  const revealedDrafts = useRef(new Set<string>());
+  // Maps each revealed draft to whether it was revealed before pins loaded.
+  const revealedDrafts = useRef(new Map<string, boolean>());
   useEffect(() => {
     if (nestedDrafts.length === 0) revealedDrafts.current.clear();
     for (const draft of nestedDrafts) {
-      if (revealedDrafts.current.has(draft.key)) continue;
+      const revealedBeforePins = revealedDrafts.current.get(draft.key);
+      if (revealedBeforePins === false || (revealedBeforePins && !pinsLoaded)) continue;
       const source = allConversations.find((row) => row.id === draft.source.id) ?? draft.source;
       const pinned = pinsLoaded && isSessionPinned(source, pinnedSet);
+      // Once pins load, reveal again only if the source moved into Pinned.
+      if (revealedBeforePins && !pinned) {
+        revealedDrafts.current.set(draft.key, false);
+        continue;
+      }
       const projectName =
         projects.find((project) => project.id !== null && project.id === source.project_id)?.name ??
         source.labels[PROJECT_LABEL_KEY];
       if (source.project_id && !projectName) continue;
-      revealedDrafts.current.add(draft.key);
+      revealedDrafts.current.set(draft.key, !pinsLoaded);
       setCollapsedFamilies(
         (previous) => new Set([...previous].filter((id) => id !== source.family?.id)),
       );

@@ -230,8 +230,10 @@ import { useChatStore } from "@/store/chatStore";
 import { Sidebar } from "./Sidebar";
 import {
   COLLAPSED_SESSION_FAMILIES_STORAGE_KEY,
+  COLLAPSED_SIDEBAR_SECTIONS_STORAGE_KEY,
   EXPANDED_PROJECT_SECTIONS_STORAGE_KEY,
   MAX_STORED_COLLAPSED_SESSION_FAMILIES,
+  PINNED_CONVERSATION_IDS_STORAGE_KEY,
 } from "./sidebarNav";
 import { useSessionImportStore } from "@/store/sessionImport";
 import * as identity from "@/lib/identity";
@@ -3236,16 +3238,23 @@ describe("Sidebar project sections", () => {
 
   it.each(["loading", "failed"] as const)(
     "keeps labelled pins in their usual sections while the pinned list is %s",
-    (state) => {
+    async (state) => {
       // Loaded rows carry pin labels for only some pins, so they must not form a partial Pinned list.
       projectsMock.push("Alpha");
-      const pinLabel = { [PINNED_LABEL_KEY]: "1" };
+      const pinLabel: Record<string, string> = { [PINNED_LABEL_KEY]: "1" };
       mockConversations([
         conv("conv_pinned", "Claude Code", { labels: pinLabel }),
         conv("conv_filed_pin", "Claude Code", { labels: { ...pinLabel, omni_project: "Alpha" } }),
       ]);
+      seedPins(["conv_pinned", "conv_filed_pin"]);
       pinnedQueryStateRef.current = state;
-      renderSidebar();
+      localStorage.setItem(COLLAPSED_SIDEBAR_SECTIONS_STORAGE_KEY, JSON.stringify(["Pinned"]));
+      // Pins already in the legacy local list don't auto-expand Pinned when the server list loads.
+      localStorage.setItem(
+        PINNED_CONVERSATION_IDS_STORAGE_KEY,
+        JSON.stringify(pinnedIdsRef.current),
+      );
+      const { queryClient, refresh } = renderSidebar();
 
       const sessions = screen.getByText("Sessions").closest("section")!;
       expect(within(sessions).getByText("conv_pinned")).toBeInTheDocument();
@@ -3255,19 +3264,39 @@ describe("Sidebar project sections", () => {
 
       if (state === "loading") {
         expect(screen.queryByText("Pinned")).toBeNull();
-        return;
+      } else {
+        const pinned = screen.getByText("Pinned").closest("section")!;
+        expect(within(pinned).queryAllByRole("link")).toHaveLength(0);
+        // The error and Retry stay reachable while Pinned is collapsed.
+        expect(within(pinned).getByRole("button", { name: /^Pinned/ })).toHaveAttribute(
+          "aria-expanded",
+          "false",
+        );
+        expect(within(pinned).getByRole("status")).toHaveTextContent(
+          "Pinned sessions could not be loaded.",
+        );
+        fireEvent.click(within(pinned).getByRole("button", { name: "Retry" }));
+        expect(refetchPinsSpy).toHaveBeenCalledTimes(1);
       }
+
+      // A draft opened before pins load follows its source into the collapsed Pinned section.
+      const source = {
+        id: "conv_pinned",
+        title: "conv_pinned",
+        createdAt: 1,
+        labels: pinLabel,
+        permissionLevel: null,
+      } as Session;
+      act(() => addNestedSessionDraft(queryClient, "temp:nested", source));
+      expect(await within(sessions).findByText("New nested agent")).toBeInTheDocument();
+      pinnedQueryStateRef.current = "loaded";
+      refresh();
       const pinned = screen.getByText("Pinned").closest("section")!;
-      expect(within(pinned).queryAllByRole("link")).toHaveLength(0);
-      // The error and Retry stay reachable after the user collapses Pinned.
-      const pinnedHeader = within(pinned).getByRole("button", { name: /^Pinned/ });
-      fireEvent.click(pinnedHeader);
-      expect(pinnedHeader).toHaveAttribute("aria-expanded", "false");
-      expect(within(pinned).getByRole("status")).toHaveTextContent(
-        "Pinned sessions could not be loaded.",
+      expect(within(pinned).getByRole("button", { name: /^Pinned/ })).toHaveAttribute(
+        "aria-expanded",
+        "true",
       );
-      fireEvent.click(within(pinned).getByRole("button", { name: "Retry" }));
-      expect(refetchPinsSpy).toHaveBeenCalledTimes(1);
+      expect(within(pinned).getByText("New nested agent")).toBeInTheDocument();
     },
   );
 
