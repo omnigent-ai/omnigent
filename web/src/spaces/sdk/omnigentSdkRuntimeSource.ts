@@ -195,6 +195,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var reportedThisGesture = false;
   // A selection that is still changing (a drag, a handle, Shift+arrows) is reported once it pauses.
   var SELECTION_PAUSE_MS = 250;
+  // Wheel, touch and scroll keys scroll the page for the viewer; a scroll they did not cause moves
+  // the selection instead of dismissing it.
+  var VIEWER_SCROLL_WINDOW_MS = 500;
+  var VIEWER_SCROLL_KEYS = ['PageUp', 'PageDown', 'Home', 'End', ' ', 'ArrowUp', 'ArrowDown'];
+  var viewerScrolledAt = -Infinity;
   function selectionScope(node) {
     var element = node && node.nodeType === 1 ? node : node && node.parentElement;
     return element && element.closest ? element.closest('[data-omnigent-ref]') : null;
@@ -279,6 +284,18 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       if (!reportedThisGesture && lastSelection !== 'null') lastSelection = null;
     }
     document.addEventListener('pointerdown', beginPointerGesture, true);
+    function noteViewerScroll() {
+      viewerScrolledAt = Date.now();
+    }
+    document.addEventListener('wheel', noteViewerScroll, { capture: true, passive: true });
+    document.addEventListener('touchmove', noteViewerScroll, { capture: true, passive: true });
+    document.addEventListener(
+      'keydown',
+      function (event) {
+        if (VIEWER_SCROLL_KEYS.indexOf(event.key) !== -1) noteViewerScroll();
+      },
+      true
+    );
     document.addEventListener('mouseup', function () {
       forgetSelection();
       scheduleSelectionReport(0);
@@ -303,7 +320,19 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     document.addEventListener(
       'scroll',
       function () {
-        sendSelection(null);
+        var selected = window.getSelection ? window.getSelection() : null;
+        var selecting = Boolean(selected) && !selected.isCollapsed;
+        if (Date.now() - viewerScrolledAt <= VIEWER_SCROLL_WINDOW_MS) {
+          // The viewer scrolled: dismiss the actions, and drop a report still waiting for its pause.
+          clearTimeout(selectionTimer);
+          selectionTimer = null;
+          sendSelection(null);
+        } else if (selecting) {
+          // Auto-scroll moves the selection's rectangle; report it again once the selection settles.
+          scheduleSelectionReport(SELECTION_PAUSE_MS);
+        } else {
+          sendSelection(null);
+        }
       },
       true
     );

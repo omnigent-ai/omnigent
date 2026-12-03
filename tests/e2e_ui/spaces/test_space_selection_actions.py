@@ -1,11 +1,9 @@
 """E2E: a selection inside a space offers Reply without a mouse release.
 
-A space's text is selected inside its sandboxed frame, and the host shows Reply,
-Ask in side chat and Add comment for it. The SDK used to report a selection only
-after a mouse release or a Shift release, so a keyboard selection (Ctrl+A) and a
-selection that changes without any release (what a touch long-press or a moved
-selection handle produces) offered nothing. These drive the real SPA, the frame's
-SDK bridge and the host popup:
+Text selected inside a space's sandboxed frame reaches the host, which shows Reply,
+Ask in side chat and Add comment for it. Keyboard selections and selections that
+change without a release (a touch long-press, a moved selection handle) travel the
+same bridge. These drive the real SPA, the frame's SDK bridge and the host popup:
 
 - keyboard only: Tab into the frame, Ctrl+A, and the actions appear, announced
   in the live region, and Tab from the frame reaches Reply;
@@ -19,15 +17,10 @@ No LLM runs; the space is published straight through the revisions API.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
 
 import httpx
 import pytest
 from playwright.sync_api import Frame, Page, expect
-
-from tests._helpers.compat import compat_server_cwd, server_executable, server_pythonpath
-from tests._helpers.live_server import isolated_local_server
-from tests.e2e_ui.conftest import _BUILD_OUTPUT, _REPO_ROOT
 
 _REPLY = re.compile(r"^Reply")
 _UI_MS = 20_000
@@ -43,23 +36,6 @@ button{padding:8px 12px}</style>
 </head><body><h1>Selection probe</h1>
 <p id="story">Quarterly signups climbed sharply after the spring launch.</p>
 <button id="other">Other</button></body></html>"""
-
-
-@pytest.fixture(scope="module")
-def spaces_server(built_spa: None, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Run a server with ``OMNIGENT_FEATURES=spaces`` and yield its URL."""
-    with isolated_local_server(
-        tmp_path_factory.mktemp("selection_actions_server"),
-        env={
-            "OMNIGENT_FEATURES": "spaces",
-            "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
-            "PYTHONPATH": server_pythonpath(_REPO_ROOT),
-        },
-        executable=server_executable(),
-        cwd=compat_server_cwd(),
-        health_timeout=180.0,
-    ) as base_url:
-        yield base_url
 
 
 def _published_space(base: str) -> str:
@@ -84,10 +60,10 @@ def _published_space(base: str) -> str:
 def _open_space(page: Page, base: str) -> Frame:
     page.goto(f"{base}/space/{_published_space(base)}")
     expect(page.locator("iframe[sandbox]")).to_be_visible(timeout=_UI_MS)
-    # The frame loads its SDK and the host's handshake before the page is ready for selections.
     frame = next(f for f in page.frames if f != page.main_frame)
     expect(frame.locator("#story")).to_be_visible(timeout=_UI_MS)
-    page.wait_for_timeout(500)
+    # Selections are reported only once the host has connected the frame's SDK.
+    frame.evaluate("() => window.omnigent.connect().then(() => true)")
     return frame
 
 

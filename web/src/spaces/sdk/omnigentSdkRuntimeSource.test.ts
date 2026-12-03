@@ -1379,6 +1379,13 @@ describe("omnigent SDK while the space session starts", () => {
 // Selections reach the host on every route a viewer makes one: a mouse release, a touch lift, a
 // keyboard change that never releases a key, or a selection handle dragged after a long press.
 describe("omnigent SDK selection reports", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   // jsdom has no Selection, so this keeps one document's selected range the way a browser does.
   function selectionOf() {
     let range: Range | null = null;
@@ -1432,11 +1439,6 @@ describe("omnigent SDK selection reports", () => {
     selection.addRange(range);
   }
 
-  const pause = (ms: number) =>
-    new Promise<void>((resolve) => {
-      setTimeout(resolve, ms);
-    });
-
   function selectionReports(hostPort: FakePort): string[] {
     return (hostPort.peer?.posted ?? [])
       .filter((message) => (message as { method?: string }).method === "ui.v1.selection")
@@ -1447,45 +1449,37 @@ describe("omnigent SDK selection reports", () => {
       });
   }
 
-  it("reports a selection that changes without a mouse or key release, as a touch long-press does", async () => {
+  it("reports a selection that changes without a mouse or key release, as a keyboard or touch selection does", async () => {
     const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
     const { hostPort } = await connected(runtime);
 
     selectText(doc, selection, "signups climbed");
     doc.dispatchEvent(new Event("selectionchange"));
-    await pause(400);
+    await vi.advanceTimersByTimeAsync(300);
 
     expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
   });
 
-  it("reports a keyboard selection, such as Ctrl+A, that never gets a keyup", async () => {
+  it("reports a changing selection once, 250 ms after its last change", async () => {
     const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
     const { hostPort } = await connected(runtime);
 
-    doc.dispatchEvent(new KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true }));
-    selectText(doc, selection, "Quarterly signups climbed sharply");
-    doc.dispatchEvent(new Event("selectionchange"));
-    await pause(400);
-
-    expect(selectionReports(hostPort)).toEqual(["Quarterly signups climbed sharply"]);
-  });
-
-  it("waits for a pause before reporting a selection that is still changing", async () => {
-    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
-    const { hostPort } = await connected(runtime);
-
-    selectText(doc, selection, "Quarterly");
-    doc.dispatchEvent(new Event("selectionchange"));
-    await pause(60);
-    selectText(doc, selection, "Quarterly signups");
-    doc.dispatchEvent(new Event("selectionchange"));
-    await pause(60);
-    selectText(doc, selection, "Quarterly signups climbed");
-    doc.dispatchEvent(new Event("selectionchange"));
-    await pause(60);
+    const change = (text: string) => {
+      selectText(doc, selection, text);
+      doc.dispatchEvent(new Event("selectionchange"));
+    };
+    change("Quarterly");
+    await vi.advanceTimersByTimeAsync(200);
+    change("Quarterly signups");
+    await vi.advanceTimersByTimeAsync(200);
+    change("Quarterly signups climbed");
+    // Only 200 ms have passed since the last change, so nothing is reported yet.
+    await vi.advanceTimersByTimeAsync(200);
     expect(selectionReports(hostPort)).toEqual([]);
 
-    await pause(400);
+    await vi.advanceTimersByTimeAsync(49);
+    expect(selectionReports(hostPort)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
     expect(selectionReports(hostPort)).toEqual(["Quarterly signups climbed"]);
   });
 
@@ -1498,10 +1492,10 @@ describe("omnigent SDK selection reports", () => {
       selectText(doc, selection, "signups climbed");
       doc.dispatchEvent(new Event("selectionchange"));
       doc.dispatchEvent(new Event(release, { bubbles: true }));
-      await pause(0);
+      await vi.advanceTimersByTimeAsync(0);
 
       expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
-      await pause(400);
+      await vi.advanceTimersByTimeAsync(400);
       expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
     },
   );
@@ -1513,10 +1507,10 @@ describe("omnigent SDK selection reports", () => {
     doc.dispatchEvent(new Event("pointerdown", { bubbles: true }));
     selectText(doc, selection, "signups climbed");
     doc.dispatchEvent(new Event("selectionchange"));
-    await pause(400);
+    await vi.advanceTimersByTimeAsync(400);
     doc.dispatchEvent(new Event("pointerup", { bubbles: true }));
     doc.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
-    await pause(400);
+    await vi.advanceTimersByTimeAsync(400);
 
     expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
   });
@@ -1526,14 +1520,16 @@ describe("omnigent SDK selection reports", () => {
     const { hostPort } = await connected(runtime);
 
     // The page re-applies the same range three times, as a re-rendered selection would.
-    const reapply = async () => {
+    const reapply = () => {
       selectText(doc, selection, "signups climbed");
       doc.dispatchEvent(new Event("selectionchange"));
-      await pause(300);
     };
-    await reapply();
-    await reapply();
-    await reapply();
+    reapply();
+    await vi.advanceTimersByTimeAsync(300);
+    reapply();
+    await vi.advanceTimersByTimeAsync(300);
+    reapply();
+    await vi.advanceTimersByTimeAsync(300);
 
     expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
   });
@@ -1544,10 +1540,10 @@ describe("omnigent SDK selection reports", () => {
 
     selectText(doc, selection, "signups climbed");
     doc.dispatchEvent(new Event("selectionchange"));
-    await pause(400);
+    await vi.advanceTimersByTimeAsync(400);
     doc.dispatchEvent(new Event("pointerdown", { bubbles: true }));
     doc.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
-    await pause(0);
+    await vi.advanceTimersByTimeAsync(0);
 
     expect(selectionReports(hostPort)).toEqual(["signups climbed", "signups climbed"]);
   });
@@ -1558,14 +1554,54 @@ describe("omnigent SDK selection reports", () => {
 
     selectText(doc, selection, "signups climbed");
     doc.dispatchEvent(new Event("selectionchange"));
-    await pause(400);
+    await vi.advanceTimersByTimeAsync(400);
     selection.removeAllRanges();
     doc.dispatchEvent(new Event("selectionchange"));
-    await pause(300);
+    await vi.advanceTimersByTimeAsync(300);
     doc.dispatchEvent(new Event("selectionchange"));
-    await pause(300);
+    await vi.advanceTimersByTimeAsync(300);
 
     expect(selectionReports(hostPort)).toEqual(["signups climbed", ""]);
+  });
+
+  it("dismisses the actions when the viewer scrolls before the pending report, and does not reopen them", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new Event("wheel", { bubbles: true }));
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual([""]);
+  });
+
+  it("keeps a pending selection through a scroll the viewer did not cause", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("reports a selection the viewer makes after scrolling", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    doc.dispatchEvent(new Event("wheel", { bubbles: true }));
+    doc.dispatchEvent(new Event("scroll"));
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual(["", "signups climbed"]);
   });
 });
 
