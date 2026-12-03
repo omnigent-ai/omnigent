@@ -1,13 +1,15 @@
 // Starting points for a new space, each a working example of the SDK's patterns. A template's
 // revision is published as the space's first version.
 
+import { BUG_BURNDOWN_REVISION } from "./bugBurndownTemplate";
 import { DATA_STORY_REVISION } from "./dataStoryTemplate";
 import type { CreateSpaceRevisionRequest } from "../api/spaceApi";
 import { HILL_CLIMBER_REVISION } from "./hillClimberTemplate";
 import { AB_TESTER_REVISION } from "./abTesterTemplate";
 import { WHERE_WAS_I_REVISION } from "./whereWasITemplate";
 
-export type SpaceTemplateId = "where-was-i" | "data-story" | "hill-climber" | "ab-tester" | "blank";
+export type SpaceTemplateId =
+  "where-was-i" | "data-story" | "hill-climber" | "bug-burndown" | "ab-tester" | "blank";
 
 export interface SpaceTemplate {
   id: SpaceTemplateId;
@@ -61,6 +63,17 @@ const messages = {
   climbSuggestScan: "Find targets in my sessions from the last 2 weeks",
   climbSuggestOwn: "Climb the wall time of our test suite",
   climbSuggestLocal: "Keep experiments local: nothing in staging or production",
+  bugName: "Bug burndown",
+  bugDescription:
+    "Reproduce issues from a chosen query, fix them with regression tests, and bring each PR to merge-ready.",
+  bugShowsQueries: "Issue queries suggested from recent sessions or named by you",
+  bugShowsCheck: "A read-only check of tracker access, repository, test command and sample issue",
+  bugShowsPlan: "A plan for priorities, parallel work, daily checks and behavior changes",
+  bugShowsWork:
+    "Issue progress and decisions waiting on you, including behavior changes and merges",
+  bugSuggestFind: "Find bug queues from my recent sessions",
+  bugSuggestQuery: "Work on bugs with a label in my repository",
+  bugSuggestDaily: "Check for new issues daily",
   abTesterName: "A/B tester",
   abTesterDescription:
     "Runs an A/B test behind a feature flag, checks daily metrics and guardrails, and asks before each ramp.",
@@ -123,6 +136,19 @@ export const SPACE_TEMPLATES: readonly SpaceTemplate[] = [
     ],
     suggestions: [messages.climbSuggestScan, messages.climbSuggestOwn, messages.climbSuggestLocal],
     revision: HILL_CLIMBER_REVISION,
+  },
+  {
+    id: "bug-burndown",
+    name: messages.bugName,
+    description: messages.bugDescription,
+    shows: [
+      messages.bugShowsQueries,
+      messages.bugShowsCheck,
+      messages.bugShowsPlan,
+      messages.bugShowsWork,
+    ],
+    suggestions: [messages.bugSuggestFind, messages.bugSuggestQuery, messages.bugSuggestDaily],
+    revision: BUG_BURNDOWN_REVISION,
   },
   {
     id: "ab-tester",

@@ -905,7 +905,7 @@ function remarkHtmlAsText() {
  * When `literalHtml` is set, raw HTML shows as written instead of rendering,
  * so markup or comments in a tool's text can't hide part of it.
  *
- * When `linkPullRequestRefs` is set, `#1234` and `owner/repo#12` link to the
+ * When `linkPullRequestRefs` is set, `#1234`, `PR 1234` and `owner/repo#12` link to the
  * PR in the session's repo. Opt-in because tool output often contains non-PR `#N`.
  *
  * `leadingCommand` tints that token where it opens the text, without changing
