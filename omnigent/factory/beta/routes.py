@@ -28,7 +28,12 @@ from omnigent.factory.beta.memory import (
     MemoryWrite,
     ProjectMemory,
 )
-from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
+from omnigent.factory.beta.store import (
+    BetaCapError,
+    BetaRateLimitError,
+    BetaRevisionConflictError,
+    BetaStoreError,
+)
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -129,6 +134,8 @@ class BetaRoute(APIRoute):
         async def handle(request: Request) -> Response:
             try:
                 return await handler(request)
+            except BetaRevisionConflictError as exc:
+                return _refusal(409, ErrorCode.CONFLICT, str(exc))
             except BetaCapError as exc:
                 what = (
                     "documents of all kinds" if exc.limit == "total" else f"{exc.limit} documents"
@@ -213,12 +220,14 @@ ROUTES: list[Callable[[APIRouter, BetaGate], None]] = [memory_routes]
 def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
     """Mount every beta feature's routes on *app*. Runs no query."""
     from omnigent.factory.beta.cost import add_routes as add_cost_routes
+    from omnigent.factory.beta.kpis import add_routes as add_kpi_routes
     from omnigent.factory.beta.mandates import add_routes as add_mandate_routes
 
     router = APIRouter(route_class=BetaRoute, include_in_schema=False)
     gate = BetaGate(auth_provider)
     add_mandate_routes(router, gate)
     add_cost_routes(router, gate)
+    add_kpi_routes(router, gate)
     for add_routes in ROUTES:
         add_routes(router, gate)
     app.include_router(router)

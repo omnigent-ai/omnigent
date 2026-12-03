@@ -180,6 +180,10 @@ class BetaStoreError(ValueError):
     """A beta read or write the store refuses."""
 
 
+class BetaRevisionConflictError(BetaStoreError):
+    """A revision changed since the caller read it."""
+
+
 class BetaUnreadableCounterError(BetaStoreError):
     """A counter cannot be read, so its owner's write must roll back."""
 
@@ -682,6 +686,86 @@ class SqlAlchemyBetaFactoryStore:
             _logger.warning("Refused a beta document over its cap: %s", exc)
             raise
         return True
+
+    def append_kpi_revision(
+        self,
+        project_id: str,
+        head_key: str,
+        payload: dict[str, Any],
+        *,
+        base_revision: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Append a KPI revision and advance its head in one transaction.
+
+        Lock the head before choosing the revision. A race to create the first head
+        retries the transaction, including the optional base revision check. Caps,
+        malformed heads and failed writes leave both documents unchanged.
+        """
+        project = _project(project_id)
+        head_spec = _doc_kind("kpi_head", project)
+        head_raw = _key(head_spec, head_key)
+        kind = "kpi_rev" if head_key == "project" else "role_kpi_rev"
+        spec = _doc_kind(kind, project)
+        _require_version(payload)
+        if base_revision is not None and (type(base_revision) is not int or base_revision < 0):
+            raise BetaStoreError("base_revision must be a non-negative integer")
+        if not self._gate(project):
+            return None
+        workspace, now = current_workspace_id(), int(self._clock())
+        for name, item in ((kind, spec), ("kpi_head", head_spec)):
+            if not self._limits.take(
+                ("doc", workspace, project, item.code), item.writes_per_second, item.burst, 1
+            ):
+                raise BetaRateLimitError(
+                    f"too many {name} writes for this project or scope",
+                    retry_after_seconds=_retry_after(item.writes_per_second),
+                )
+
+        def write(session: Session) -> dict[str, Any]:
+            row = session.execute(
+                select(*_DOC_COLUMNS)
+                .where(*_doc_pk(workspace, project, head_spec.code, head_raw))
+                .with_for_update()
+            ).first()
+            revision = 0
+            if row is not None:
+                doc = self._doc(project, "kpi_head", row)
+                if (
+                    doc is None
+                    or doc.payload.get("v") != 1
+                    or type(doc.payload.get("revision")) is not int
+                    or not 1 <= doc.payload["revision"] < 10**18
+                ):
+                    raise BetaStoreError("The KPI head cannot be read safely")
+                revision = doc.payload["revision"]
+            if base_revision is not None and base_revision != revision:
+                raise BetaRevisionConflictError("The KPIs changed; read them before saving again")
+            revision += 1
+            key = str(revision) if kind == "kpi_rev" else f"{head_key}:{revision}"
+            raw = _key(spec, key)
+            if (
+                session.execute(
+                    select(SqlBetaFactoryDoc.updated_at).where(
+                        *_doc_pk(workspace, project, spec.code, raw)
+                    )
+                ).first()
+                is not None
+            ):
+                raise BetaStoreError("The next KPI revision already exists")
+            saved = {**payload, "revision": revision, "created_at": now}
+            self._upsert(session, workspace, project, spec, raw, now, saved)
+            self._upsert(
+                session,
+                workspace,
+                project,
+                head_spec,
+                head_raw,
+                now,
+                {"v": 1, "revision": revision},
+            )
+            return saved
+
+        return self._write("append_kpi_revision", write)
 
     def get_doc(self, project_id: str, kind: str, key: str) -> Doc | None:
         """The document, or ``None`` when missing, permanently damaged or gated off.

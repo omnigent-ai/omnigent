@@ -1,0 +1,240 @@
+"""Versioned KPI definitions and stage moves rebuilt from bounded event pages."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from omnigent.db.db_models import workspace_scope
+from omnigent.factory.beta import cleanup, kinds, kpis
+from omnigent.factory.beta.kpi_models import SetProjectKpis
+from omnigent.factory.beta.store import (
+    BetaCapError,
+    BetaRateLimitError,
+    BetaRevisionConflictError,
+    BetaStoreError,
+    SqlAlchemyBetaFactoryStore,
+)
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.ticket_store import EventActor
+from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
+
+OWNER = "owner@example.com"
+DEFINITION = {
+    "name": "Weekly deliveries",
+    "metric": "tickets_shipped",
+    "why": "Ship useful work.",
+    "target": 3,
+    "direction": "at_least",
+}
+
+
+@pytest.fixture
+def runtime(
+    db_uri: str, project: str, store: SqlAlchemyBetaFactoryStore
+) -> Iterator[FactoryRuntime]:
+    SqlAlchemyProjectStore(db_uri).create(project, "KPI board", OWNER)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=OWNER, changes={"enabled": True}
+    )
+    factory = FactoryRuntime(
+        db_uri, enabled_for=lambda _: True, access_provider=DefaultProjectAccessProvider()
+    )
+    factory._stores["beta"] = store
+    yield factory
+    factory.close()
+
+
+def _body(base: int | None = None) -> SetProjectKpis:
+    return SetProjectKpis.model_validate({"kpis": [DEFINITION], "base_revision": base})
+
+
+def test_revisions_are_numeric_and_heads_and_roles_are_independent(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("kpi_head", "kpi_rev"):
+        monkeypatch.setitem(kinds.DOC_KINDS, name, replace(kinds.DOC_KINDS[name], burst=100))
+    assert kpis.current(runtime, project) == {"revision": 0, "kpis": []}
+    for revision in range(1, 13):
+        saved = kpis.save(runtime, project, _body(revision - 1), user_id=OWNER)
+        assert saved["revision"] == revision
+        assert saved["created_by_user_id"] == OWNER
+    assert kpis.current(runtime, project)["revision"] == 12
+    page = kpis.revisions(runtime, project, limit=5)
+    assert [row["revision"] for row in page["items"]] == [12, 11, 10, 9, 8]
+    page = kpis.revisions(runtime, project, before=page["next_before"], limit=100)
+    assert [row["revision"] for row in page["items"]] == list(range(7, 0, -1))
+    assert page["next_before"] is None
+    assert kpis.revisions(runtime, project, before=1)["items"] == []
+    for name in ("Builder", "Reviewer"):
+        role = runtime.identities.create_identity(project, actor_user_id=OWNER, name=name)
+        assert kpis.current(runtime, project, identity_id=role.id)["revision"] == 0
+        for revision in (1, 2):
+            assert (
+                kpis.save(runtime, project, _body(revision - 1), identity_id=role.id)["revision"]
+                == revision
+            )
+        assert [
+            row["revision"]
+            for row in kpis.revisions(runtime, project, identity_id=role.id)["items"]
+        ] == [2, 1]
+    assert runtime.beta.get_doc(project, "kpi_head", "project").payload["revision"] == 12
+    with pytest.raises(BetaRevisionConflictError):
+        kpis.save(runtime, project, _body(1))
+    assert kpis.current(runtime, project)["revision"] == 12
+
+
+def test_concurrent_saves_preserve_every_revision_and_reject_stale_bases(
+    runtime: FactoryRuntime, project: str
+) -> None:
+    def save(base: int | None) -> int | str:
+        with workspace_scope(0):
+            try:
+                return kpis.save(runtime, project, _body(base))["revision"]
+            except BetaRevisionConflictError:
+                return "conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(save, (None, None))) == [1, 2]
+        results = list(pool.map(save, (2, 2)))
+    assert set(results) == {3, "conflict"}
+    assert kpis.current(runtime, project)["revision"] == 3
+    assert [row["revision"] for row in kpis.revisions(runtime, project)["items"]] == [3, 2, 1]
+
+
+@pytest.mark.parametrize("kind", ["kpi_rev", "role_kpi_rev", "kpi_head"])
+def test_caps_roll_back_both_revision_and_head(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setitem(kinds.DOC_KINDS, kind, replace(kinds.DOC_KINDS[kind], cap=1))
+    role = runtime.identities.create_identity(project, actor_user_id=OWNER, name="Builder")
+    identity_id = role.id if kind == "role_kpi_rev" else None
+    kpis.save(runtime, project, _body(), identity_id=identity_id)
+    with pytest.raises(BetaCapError, match=kind):
+        kpis.save(
+            runtime, project, _body(), identity_id=role.id if kind == "kpi_head" else identity_id
+        )
+    assert kpis.current(runtime, project, identity_id=identity_id)["revision"] == 1
+    if kind == "kpi_head":
+        assert runtime.beta.list_docs(project, "role_kpi_rev").items == []
+    else:
+        assert len(runtime.beta.list_docs(project, kind).items) == 1
+
+
+def test_total_cap_and_rate_refusals_leave_no_partial_revision(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.beta import store as beta_store
+
+    monkeypatch.setitem(kinds.DOC_KINDS, "kpi_head", replace(kinds.DOC_KINDS["kpi_head"], burst=1))
+    monkeypatch.setattr(beta_store, "PROJECT_DOC_CAP", 1)
+    with pytest.raises(BetaCapError, match="all kinds"):
+        kpis.save(runtime, project, _body())
+    assert runtime.beta.list_docs(project, "kpi_rev").items == []
+    assert kpis.current(runtime, project)["revision"] == 0
+    monkeypatch.setattr(beta_store, "PROJECT_DOC_CAP", 50_000)
+    # The failed transaction still consumed its rate token, so it cannot flood retries.
+    with pytest.raises(BetaRateLimitError):
+        kpis.save(runtime, project, _body())
+    assert runtime.beta.list_docs(project, "kpi_rev").items == []
+
+
+def test_bad_head_and_existing_next_revision_are_never_overwritten(
+    runtime: FactoryRuntime, project: str
+) -> None:
+    runtime.beta.put_doc(project, "kpi_head", "project", {"v": 2, "revision": 1})
+    with pytest.raises(BetaStoreError, match="head"):
+        kpis.save(runtime, project, _body())
+    runtime.beta.delete_doc(project, "kpi_head", "project")
+    runtime.beta.put_doc(project, "kpi_rev", "1", {"v": 1, "kpis": []})
+    with pytest.raises(BetaStoreError, match="already exists"):
+        kpis.save(runtime, project, _body())
+    assert kpis.current(runtime, project)["revision"] == 0
+
+
+def test_rebuild_pages_stage_events_and_replays_without_writes(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        kinds.DOC_KINDS, "stage_moves", replace(kinds.DOC_KINDS["stage_moves"], burst=200)
+    )
+    stage = {"id": "open", "name": "Open", "is_complete": False}
+    events = [
+        ("comment", {"text": "Working"})
+        if i % 2
+        else ("updated", {"stage": {**stage, "id": f"stage-{i}"}, "previous_stage": stage})
+        for i in range(65)
+    ]
+    ticket = runtime.tickets.create_ticket(
+        project,
+        title="Ship a feature",
+        description="",
+        stage_id="open",
+        actor=EventActor(user_id=OWNER),
+        payload={"stage": stage},
+        events=events,
+    )
+    cursor, written, pages = None, 0, 0
+    while True:
+        page = kpis.rebuild_stage_moves(runtime, project, ticket.id, after=cursor)
+        written += page["written"]
+        pages += 1
+        assert kpis.rebuild_stage_moves(runtime, project, ticket.id, after=cursor)["written"] == 0
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert pages == 4 and written == 34
+    cached = runtime.beta.list_docs(project, "stage_moves", limit=100).items
+    assert len(cached) == written
+    assert {row.key for row in cached} == {
+        f"{ticket.id}:0",
+        *(f"{ticket.id}:{i + 1}" for i in range(0, 65, 2)),
+    }
+    assert (
+        runtime.beta.get_doc(project, "stage_moves", f"{ticket.id}:1").payload["previous_stage"]
+        == stage
+    )
+    kpis.save(runtime, project, _body())
+    assert cleanup.delete_project(runtime.beta, project, max_batches=5)
+    for kind in ("stage_moves", "kpi_rev", "kpi_head"):
+        assert runtime.beta.list_docs(project, kind).items == []
+
+
+def test_closed_gate_runs_no_beta_statements_or_rebuild_event_reads(
+    runtime: FactoryRuntime, project: str, closed: set[str]
+) -> None:
+    closed.add(project)
+    with recorded_statements(engines=[runtime.beta._engine]) as statements:
+        assert runtime.beta.append_kpi_revision(project, "project", {"v": 1}) is None
+        assert runtime.beta.get_doc(project, "kpi_head", "project") is None
+    assert statements == []
+    runtime._enabled_for = lambda _: False
+    assert kpis.rebuild_stage_moves(runtime, project, uuid.uuid4().hex)["written"] == 0
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"kpis": [DEFINITION] * 7},
+        {"kpis": [DEFINITION, DEFINITION]},
+        {"kpis": [{**DEFINITION, "name": " "}]},
+        {"kpis": [{**DEFINITION, "target": -1}]},
+        {"kpis": [{**DEFINITION, "target": float("inf")}]},
+        {"kpis": [{**DEFINITION, "direction": None}]},
+        {"kpis": [{**DEFINITION, "metric": "unknown"}]},
+        {"kpis": [{**DEFINITION, "metric": "none"}]},
+        {"kpis": [], "base_revision": -1},
+    ],
+)
+def test_invalid_definitions_are_refused(change: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        SetProjectKpis.model_validate(change)
