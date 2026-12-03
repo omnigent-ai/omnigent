@@ -37,7 +37,8 @@ class _Scenario:
         self.mode = "ready"
         self.payload = {"requests": []}
         self.session = subject._Session("session-under-test", Path("unused-bridge"), {})
-        self.session.tmux = Mock(return_value="")
+        self.session.tmux = Mock(side_effect=self.tmux)
+        self.typed = ""
         self.model = Mock(spec=httpx.Client)
         self.model.get.side_effect = self.get
         self.model.post.return_value = httpx.Response(
@@ -65,6 +66,12 @@ class _Scenario:
             yield self.session
 
         monkeypatch.setattr(subject, "_session", session)
+
+    def tmux(self, *args: str) -> str:
+        # The pane echoes whatever was typed, so the case can see its prompt before Enter.
+        if args[:2] == ("send-keys", "-l"):
+            self.typed = args[2]
+        return self.typed if args[0] == "capture-pane" else ""
 
     def monotonic(self) -> float:
         return self.ticks / 10
@@ -385,12 +392,12 @@ def test_real_owning_case_keeps_input_order_cleanup_and_observer_gate(scenario: 
     info = _capture(scenario.owning_case)
     assert "input acceptance unknown" in str(info.value)
     calls = scenario.session.tmux.call_args_list
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert calls[0].args[:2] == ("send-keys", "-l")
     assert calls[0].args[2].startswith("Reply with FRESH_QUIET_")
-    assert calls[1].args == ("send-keys", "Enter")
-    assert scenario.events[0] == ("sleep", 0.5)
-    assert scenario.events[1:3] == ["bridge", "get"]
+    assert calls[1].args == ("capture-pane", "-p")
+    assert calls[2].args == ("send-keys", "Enter")
+    assert scenario.events[0:2] == ["bridge", "get"]
     assert scenario.model.get.call_count == scenario.read.call_count == 200
     assert [call.args[0] for call in scenario.model.post.call_args_list] == [
         "/mock/reset",

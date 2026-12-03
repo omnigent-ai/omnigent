@@ -2645,7 +2645,14 @@ class TestForwardLoopPostFailures:
         monkeypatch.setattr(fwd, "_post_external_session_status", _fake_status)
 
         rows = [_prompt_row(), _turn_ended_row("failed", error_message="boom")]
-        await _drive_loop_until(tmp_path, rows, lambda: bool(posted), quiescence_s=0.2)
+        # The pane dies only once the edge is dropped, so the fallback runs after the drop.
+        # A quiescence timer would race the edge's retries on a slow event loop.
+        await _drive_loop_until(
+            tmp_path,
+            rows,
+            lambda: bool(posted),
+            pane_alive=lambda: edge_attempts < fwd._POISON_MAX_ATTEMPTS,
+        )
         assert edge_attempts == 4
         assert posted == [("failed", "boom")]
 
