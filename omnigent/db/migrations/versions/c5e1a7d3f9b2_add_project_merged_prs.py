@@ -11,6 +11,10 @@ here and ticket payloads are only decoded by the running server.
 
 Rollback: older binaries ignore both tables and compute "PRs merged" from
 sessions and tickets as before. Downgrade drops both; the rows are derived.
+
+MySQL refuses a literal default on a TEXT column, so there ``claimed_by`` has no
+server default. The server always writes it, and the model defaults it to "".
+SQLite and Postgres keep the "" default they've always had.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
+    claimed_by_default = None if op.get_context().dialect.name == "mysql" else ""
     op.create_table(
         "project_merged_prs",
         sa.Column("workspace_id", sa.BigInteger(), nullable=False),
@@ -36,7 +41,7 @@ def upgrade() -> None:
         sa.Column("pr_key", sa.String(512), nullable=False),
         sa.Column("merged_at", sa.BigInteger(), nullable=True),
         sa.Column("member_key", sa.String(256), nullable=True),
-        sa.Column("claimed_by", sa.Text(), nullable=False, server_default=""),
+        sa.Column("claimed_by", sa.Text(), nullable=False, server_default=claimed_by_default),
         sa.Column("updated_at", sa.BigInteger(), nullable=False),
         sa.PrimaryKeyConstraint("workspace_id", "project_id", "pr_key"),
     )
