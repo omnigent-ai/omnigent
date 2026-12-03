@@ -10760,6 +10760,13 @@ async def _post_session_event_inner(
                 response = await client.post(url, json=payload)
             else:
                 response = await client.post(url, json=payload, timeout=timeout)
+        except DatabricksAuthError as exc:
+            if max_attempts is not None:
+                raise
+            # Keep the durable item's exact source id while credential lookup recovers.
+            _log_unbounded_post_retry(event_type, session_id, attempt, exc=exc)
+            await _sleep(_post_retry_delay(attempt))
+            continue
         except httpx.HTTPError as exc:
             # Legacy conversation items without a source id are not
             # idempotent, so an ambiguous response-loss failure must not be
@@ -10871,7 +10878,7 @@ def _log_unbounded_post_retry(
     session_id: str,
     attempt: int,
     *,
-    exc: httpx.HTTPError | None = None,
+    exc: httpx.HTTPError | DatabricksAuthError | None = None,
     response: httpx.Response | None = None,
 ) -> None:
     """Log sparse progress for a durable event retrying until recovery."""
