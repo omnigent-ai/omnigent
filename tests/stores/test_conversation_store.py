@@ -9836,7 +9836,7 @@ def test_get_conversation_costs_one_checkout(
 def test_get_conversation_keeps_distinct_query_names(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """Sharing one checkout must not collapse the three reads' semantic names."""
+    """Sharing one checkout must not collapse the reads' semantic names."""
     from omnigent.db import current_query_name
 
     created = conversation_store.create_conversation(title="named")
@@ -9862,11 +9862,51 @@ def test_get_conversation_keeps_distinct_query_names(
     finally:
         event.remove(engine, "before_cursor_execute", _capture)
 
+    # In single-DB mode the row and its metadata are one joined read.
     assert names == [
         "omnigent.conversation_store.select_conversation_by_id",
-        "omnigent.conversation_store.select_conversation_metadata_by_id",
         "omnigent.conversation_store.select_conversation_labels",
     ], names
+
+
+def test_get_conversation_reads_the_row_and_its_metadata_together(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """In single-DB mode one query brings the row and its metadata, and one its labels."""
+    from sqlalchemy import delete
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+
+    created = conversation_store.create_conversation(title="joined", runner_id="runner-a")
+    conversation_store.set_labels(created.id, {"tag": "value"})
+    selects: list[str] = []
+
+    def _capture(_conn, _cursor, statement, _params, _ctx, _many) -> None:  # type: ignore[no-untyped-def]
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects.append(statement)
+
+    engine = conversation_store._conv_engine
+    event.listen(engine, "before_cursor_execute", _capture)
+    try:
+        loaded = conversation_store.get_conversation(created.id)
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    assert loaded is not None
+    assert (loaded.runner_id, loaded.labels.get("tag")) == ("runner-a", "value")
+    assert len(selects) == 2, selects
+
+    # A conversation without a metadata row still loads, with the defaults.
+    with conversation_store._session_immediate("test_drop_metadata") as session:
+        session.execute(
+            delete(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == created.id,
+            )
+        )
+    bare = conversation_store.get_conversation(created.id)
+    assert bare is not None
+    assert (bare.id, bare.runner_id, bare.kind) == (created.id, None, "default")
 
 
 @pytest.mark.parametrize("operation", ["clear", "replace"])

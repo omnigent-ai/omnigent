@@ -1503,13 +1503,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Fetch a conversation by its unique ID.
 
-        Issues three queries: the conversation row (which carries the agent
-        binding + per-session override blob), the Omnigent-DB metadata row, and
-        a label fetch on ``conversation_labels``. They run inside a
-        :func:`shared_read_scope` so the whole read costs one pool checkout per
-        engine — one in single-DB mode, where the metadata table would otherwise
-        force a second checkout (and, with ``pool_pre_ping``, a second network
-        round trip) for every session read in the product.
+        Reads the conversation row (which carries the agent binding + per-session
+        override blob), the Omnigent-DB metadata row, and its labels from
+        ``conversation_labels``. In single-DB mode the row and its metadata come
+        back from one joined query, so the read is two queries; in split-DB mode
+        they live on different engines and are read separately. The reads share
+        one pool checkout per engine.
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
@@ -1517,10 +1516,30 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``None``.
         """
         with shared_read_scope(), self._conv_session("select_conversation_by_id") as session:
-            row = session.get(SqlConversation, (current_workspace_id(), conversation_id))
-            if row is None:
-                return None
-            meta = self._get_meta(conversation_id)
+            key = (current_workspace_id(), conversation_id)
+            if self._conv_engine is self._engine:
+                found = session.execute(
+                    select(SqlConversation, SqlConversationMetadata)
+                    .outerjoin(
+                        SqlConversationMetadata,
+                        and_(
+                            SqlConversationMetadata.workspace_id == SqlConversation.workspace_id,
+                            SqlConversationMetadata.id == SqlConversation.id,
+                        ),
+                    )
+                    .where(
+                        SqlConversation.workspace_id == key[0],
+                        SqlConversation.id == conversation_id,
+                    )
+                ).first()
+                if found is None:
+                    return None
+                row, meta = found.tuple()
+            else:
+                row = session.get(SqlConversation, key)
+                if row is None:
+                    return None
+                meta = self._get_meta(conversation_id)
             return _to_conversation(row, meta, _fetch_labels(session, conversation_id))
 
     def find_conversation_by_external_session_id(
