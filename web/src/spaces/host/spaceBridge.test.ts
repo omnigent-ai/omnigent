@@ -412,6 +412,43 @@ describe("startSpaceBridge", () => {
     expect(port.responseFor("r1")).not.toHaveProperty("error.mayHaveApplied");
   });
 
+  it("says a change that ran past its deadline may have been applied, and a read need not", async () => {
+    vi.useFakeTimers();
+    try {
+      const callRpc = vi.fn<CallRpc>(
+        (_method, _params, signal) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener("abort", () =>
+              reject(new DOMException("aborted", "AbortError")),
+            );
+          }),
+      );
+      const { port } = start({ callRpc });
+
+      port.fromFrame(
+        request("r1", "data.v1.create", {
+          collection: "cards",
+          value: { title: "x" },
+          operationId: "add-1",
+        }),
+      );
+      port.fromFrame(request("r2", "data.v1.get", { collection: "cards", id: "c1" }));
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED", mayHaveApplied: true },
+      });
+      expect(port.responseFor("r2")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED" },
+      });
+      expect(port.responseFor("r2")).not.toHaveProperty("error.mayHaveApplied");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("refuses a call to start a session, which no host supports", async () => {
     const callRpc = vi.fn<CallRpc>();
     const { port } = start({ callRpc });
