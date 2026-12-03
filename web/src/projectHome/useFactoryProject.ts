@@ -1,23 +1,28 @@
 import { useQuery } from "@tanstack/react-query";
 import { useProjects } from "@/hooks/useConversations";
-import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { factoryKeys, getFactorySettings, listSharedFactoryProjects } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
 
-/** No Factory request is enabled before the server advertises the feature. */
+/** Probe shared projects only when the server can serve an enabled Factory owner. */
 export function useFactoryFeature(): boolean {
-  return isFeatureEnabled(useServerInfo(), "factory");
+  const info = useServerInfo();
+  if (info === "loading") return false;
+  return info.factory_available === true;
 }
 
 async function findSharedProject(
   projectName: string,
   after: string | null = null,
+  cursors = new Set<string>(),
 ): Promise<string | null> {
   const page = await listSharedFactoryProjects(after);
   const project = page.data.find((candidate) => candidate.name === projectName);
   if (project) return project.id;
-  return page.next_cursor === null ? null : findSharedProject(projectName, page.next_cursor);
+  if (page.next_cursor === null) return null;
+  if (cursors.has(page.next_cursor)) throw new Error("Shared project paging did not advance");
+  cursors.add(page.next_cursor);
+  return findSharedProject(projectName, page.next_cursor, cursors);
 }
 
 /** Resolve the name-based project route, then let the server decide its Factory opt-in. */
@@ -64,8 +69,8 @@ export function useFactoryProject(projectName: string): {
         (!unavailable && (settings.data === undefined || denied) ? settings.error : null))
       : null,
     retry: () => {
-      if (projects.isError) void projects.refetch();
-      else if (lookShared && shared.isError) void shared.refetch();
+      if (projects.data === undefined && projects.isError) void projects.refetch();
+      else if (lookShared && shared.data === undefined && shared.isError) void shared.refetch();
       else void settings.refetch();
     },
   };

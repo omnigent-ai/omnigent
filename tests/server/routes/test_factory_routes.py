@@ -113,6 +113,7 @@ def _counted(statements: list[str]) -> list[str]:
 @pytest.mark.asyncio
 async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db_uri: str) -> None:
     client, provider, app = await server("")
+    assert (await client.get("/v1/info", headers=AS_ALICE)).json()["factory_available"] is False
     project_id = await _project(client, db_uri)
     routes = _factory_routes(app)
     assert OPT_IN in routes and len(routes) >= 5
@@ -510,6 +511,7 @@ async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
         return user_id != BOB
 
     monkeypatch.setattr(app.state.factory, "_enabled_for", enabled_for)
+    assert (await client.get("/v1/info", headers=AS_BOB)).json()["factory_available"] is True
     url = f"/v1/projects/{project_id}/factory/shares"
     response = await client.put(f"{url}/{BOB}", json={"level": "editor"}, headers=AS_ALICE)
     assert response.status_code == 200, response.text

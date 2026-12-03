@@ -53,10 +53,14 @@ export function FactoryProjectGate({
   projectName,
   searchQuery,
   sessionsBoard,
+  composer,
+  overlayClearance,
 }: {
   projectName: string;
   searchQuery: string;
   sessionsBoard: ReactNode;
+  composer?: ReactNode;
+  overlayClearance?: string;
 }) {
   const { projectId, pending, error, retry } = useFactoryProject(projectName);
   if (pending) {
@@ -83,6 +87,8 @@ export function FactoryProjectGate({
       projectId={projectId}
       projectName={projectName}
       searchQuery={searchQuery}
+      composer={composer}
+      overlayClearance={overlayClearance}
     />
   );
 }
@@ -91,14 +97,20 @@ function FactoryProjectHome({
   projectId,
   projectName,
   searchQuery,
+  composer,
+  overlayClearance,
 }: {
   projectId: string;
   projectName: string;
   searchQuery: string;
+  composer?: ReactNode;
+  overlayClearance?: string;
 }) {
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId),
     queryFn: () => getFactorySettings(projectId),
+    retry: false,
+    staleTime: 30_000,
   });
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
@@ -145,14 +157,18 @@ function FactoryProjectHome({
   const level = settings.data.permission_level;
   return (
     <div className="flex min-h-0 min-w-0 flex-1">
-      <FactoryTicketBoard
-        projectId={projectId}
-        projectName={projectName}
-        stages={stages}
-        canEdit={canEditBoard(level)}
-        searchQuery={searchQuery}
-        selectedTicketId={ticketId}
-      />
+      <div className="relative flex min-h-0 min-w-0 flex-1">
+        <FactoryTicketBoard
+          projectId={projectId}
+          projectName={projectName}
+          stages={stages}
+          canEdit={canEditBoard(level)}
+          searchQuery={searchQuery}
+          selectedTicketId={ticketId}
+          overlayClearance={overlayClearance}
+        />
+        {composer}
+      </div>
       {ticketId !== null && (
         <aside
           aria-label="Ticket"
@@ -180,6 +196,7 @@ function FactoryTicketBoard({
   canEdit,
   searchQuery,
   selectedTicketId,
+  overlayClearance,
 }: {
   projectId: string;
   projectName: string;
@@ -187,6 +204,7 @@ function FactoryTicketBoard({
   canEdit: boolean;
   searchQuery: string;
   selectedTicketId: string | null;
+  overlayClearance?: string;
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
   const summary = useQuery({
@@ -201,6 +219,9 @@ function FactoryTicketBoard({
     enabled: searchTerm !== "",
   });
   const results = search.data?.pages.flatMap((page) => page.data) ?? [];
+  let searchStatus = `${results.length}${search.hasNextPage ? "+" : ""} matching tickets`;
+  if (search.isPending) searchStatus = "Searching…";
+  else if (search.isError) searchStatus = "Couldn’t search tickets.";
   const counts = new Map((summary.data?.stages ?? []).map((stage) => [stage.id, stage]));
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -208,12 +229,13 @@ function FactoryTicketBoard({
         <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
           {searchTerm !== "" && (
             <p className="text-sm text-muted-foreground" aria-live="polite">
-              {search.isPending
-                ? "Searching…"
-                : search.isError
-                  ? "Couldn’t search tickets."
-                  : `${results.length}${search.hasNextPage ? "+" : ""} matching tickets`}
+              {searchStatus}
             </p>
+          )}
+          {searchTerm !== "" && search.isError && (
+            <Button variant="outline" size="xs" onClick={() => void search.refetch()}>
+              Try again
+            </Button>
           )}
           {canEdit && <NewTicketButton projectId={projectId} />}
         </div>
@@ -234,21 +256,38 @@ function FactoryTicketBoard({
               stage={stage}
               countLabel={label}
               selectedTicketId={selectedTicketId}
+              overlayClearance={overlayClearance}
             />
           ) : (
-            <LaneShell key={stage.id} stage={stage} countLabel={undefined}>
-              <TicketCards
-                tickets={results.filter((ticket) => ticket.stage_id === stage.id)}
-                unread={[]}
-                selectedTicketId={selectedTicketId}
-                emptyLabel="No matching tickets"
-              />
+            <LaneShell
+              key={stage.id}
+              stage={stage}
+              countLabel={undefined}
+              overlayClearance={overlayClearance}
+            >
+              {search.data !== undefined && (
+                <TicketCards
+                  tickets={results.filter((ticket) => ticket.stage_id === stage.id)}
+                  unread={[]}
+                  selectedTicketId={selectedTicketId}
+                  emptyLabel="No matching tickets"
+                />
+              )}
+              {search.isPending && (
+                <Spinner
+                  className="m-2 size-4 text-muted-foreground"
+                  aria-label={`Searching ${stage.name}`}
+                />
+              )}
             </LaneShell>
           );
         })}
       </div>
       {searchTerm !== "" && search.hasNextPage && (
-        <div className="flex shrink-0 justify-center pb-4">
+        <div
+          className="flex shrink-0 justify-center pb-4"
+          style={{ paddingBottom: overlayClearance }}
+        >
           <Button
             variant="outline"
             size="sm"
@@ -268,11 +307,13 @@ function TicketLane({
   stage,
   countLabel,
   selectedTicketId,
+  overlayClearance,
 }: {
   projectId: string;
   stage: FactoryStage;
   countLabel: string | undefined;
   selectedTicketId: string | null;
+  overlayClearance?: string;
 }) {
   const lane = useInfiniteQuery({
     queryKey: [...factoryKeys.board(projectId), "lane", stage.id],
@@ -292,28 +333,31 @@ function TicketLane({
     getNextPageParam: (page) => page.next_cursor,
   });
   const pages = lane.data?.pages ?? [];
+  let content: ReactNode = (
+    <TicketCards
+      tickets={pages.flatMap((page) => page.tickets)}
+      unread={pages.flatMap((page) => page.unread)}
+      selectedTicketId={selectedTicketId}
+      emptyLabel="No tickets"
+    />
+  );
+  if (lane.isPending) {
+    content = (
+      <Spinner className="m-2 size-4 text-muted-foreground" aria-label={`Loading ${stage.name}`} />
+    );
+  } else if (lane.isError && lane.data === undefined) {
+    content = (
+      <div role="alert" className="flex flex-col items-start gap-2 px-1.5 text-sm">
+        <span className="text-muted-foreground">Couldn’t load these tickets.</span>
+        <Button variant="outline" size="xs" onClick={() => void lane.refetch()}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
   return (
-    <LaneShell stage={stage} countLabel={countLabel}>
-      {lane.isPending ? (
-        <Spinner
-          className="m-2 size-4 text-muted-foreground"
-          aria-label={`Loading ${stage.name}`}
-        />
-      ) : lane.isError && lane.data === undefined ? (
-        <div role="alert" className="flex flex-col items-start gap-2 px-1.5 text-sm">
-          <span className="text-muted-foreground">Couldn’t load these tickets.</span>
-          <Button variant="outline" size="xs" onClick={() => void lane.refetch()}>
-            Try again
-          </Button>
-        </div>
-      ) : (
-        <TicketCards
-          tickets={pages.flatMap((page) => page.tickets)}
-          unread={pages.flatMap((page) => page.unread)}
-          selectedTicketId={selectedTicketId}
-          emptyLabel="No tickets"
-        />
-      )}
+    <LaneShell stage={stage} countLabel={countLabel} overlayClearance={overlayClearance}>
+      {content}
       {lane.isError && lane.data !== undefined && (
         <div role="alert" className="px-1.5 text-sm text-muted-foreground">
           Couldn’t refresh these tickets.
@@ -341,10 +385,12 @@ function LaneShell({
   stage,
   countLabel,
   children,
+  overlayClearance,
 }: {
   stage: FactoryStage;
   countLabel: string | undefined;
   children: ReactNode;
+  overlayClearance?: string;
 }) {
   return (
     <section
@@ -356,7 +402,10 @@ function LaneShell({
         <Badge className="border-transparent bg-muted text-foreground">{stage.name}</Badge>
         {countLabel !== undefined && <span className="tabular-nums">{countLabel}</span>}
       </h2>
-      <div className="-mx-2 flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-2">
+      <div
+        className="-mx-2 flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-2"
+        style={{ paddingBottom: overlayClearance }}
+      >
         {children}
       </div>
     </section>
@@ -447,20 +496,25 @@ function NewTicketButton({ projectId }: { projectId: string }) {
   const replaceSearchParams = useReplaceSearchParams();
   const file = useMutation({
     mutationFn: () => createTicket(projectId, { title: title.trim(), description }),
-    onSuccess: (ticket) => {
+    onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: factoryKeys.board(projectId) });
-      setOpen(false);
-      setTitle("");
-      setDescription("");
-      const next = new URLSearchParams(searchParams);
-      next.set(PROJECT_PANEL_TICKET_PARAM, ticket.id);
-      replaceSearchParams(next);
     },
   });
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (title.trim()) file.mutate();
+    if (!title.trim()) return;
+    file.mutate(undefined, {
+      onSuccess: (ticket) => {
+        setOpen(false);
+        setTitle("");
+        setDescription("");
+        const next = new URLSearchParams(searchParams);
+        next.set(PROJECT_PANEL_TICKET_PARAM, ticket.id);
+        replaceSearchParams(next);
+      },
+    });
   }
+
   return (
     <>
       <Button size="sm" className="ml-auto" onClick={() => setOpen(true)}>

@@ -210,8 +210,9 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
 
 /** A Factory project's board search finds its tickets. */
 function FactoryBoardSearch({ projectName }: { projectName: string }) {
-  const ticketBoard = useFactoryProject(projectName).projectId !== null;
-  return <ProjectBoardSearch label={ticketBoard ? "Search tickets" : "Filter sessions"} />;
+  const { projectId, pending, error } = useFactoryProject(projectName);
+  if (pending || error) return <ProjectBoardSearch label="Search project" />;
+  return <ProjectBoardSearch label={projectId !== null ? "Search tickets" : "Filter sessions"} />;
 }
 
 /** Filters the board to matching cards. Desktop only; the phone header has no room. */

@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -8,7 +8,7 @@ import { factoryKeys } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import { eventSummary } from "./FactoryTicketPanel";
-import { useProjectBoardSearchStore } from "./ProjectHomeHeader";
+import { useProjectBoardSearchStore, useProjectComposerStore } from "./ProjectHomeHeader";
 
 vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: vi.fn() }));
 vi.mock("@/shell/NewChatDialog", () => ({ NewChatLandingScreen: () => null }));
@@ -87,7 +87,12 @@ function serve({
   owned: boolean;
   optedIn?: boolean;
   level: number;
-  override?: (method: string, path: string, body: unknown, url: URL) => Reply | undefined;
+  override?: (
+    method: string,
+    path: string,
+    body: unknown,
+    url: URL,
+  ) => Reply | undefined | Promise<Reply | undefined>;
 }): Recorded[] {
   const recorded: Recorded[] = [];
   const settings = {
@@ -104,9 +109,9 @@ function serve({
     permission_level: level,
   };
   const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
-  function answer(method: string, url: URL, body: unknown): Reply {
+  async function answer(method: string, url: URL, body: unknown): Promise<Reply> {
     const path = url.pathname;
-    const fromOverride = override?.(method, path, body, url);
+    const fromOverride = await override?.(method, path, body, url);
     if (fromOverride) return fromOverride;
     const project = `/v1/projects/${PROJECT_ID}`;
     const stage = url.searchParams.get("stage_id");
@@ -174,7 +179,7 @@ function serve({
       const method = init?.method ?? "GET";
       const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
       recorded.push({ method, path: `${url.pathname}${url.search}`, body });
-      const [status, reply] = answer(method, url, body);
+      const [status, reply] = await answer(method, url, body);
       return new Response(JSON.stringify(reply), {
         status,
         headers: { "Content-Type": "application/json" },
@@ -186,17 +191,37 @@ function serve({
 
 function LocationProbe() {
   const location = useLocation();
-  return <output data-testid="location">{`${location.pathname}${location.search}`}</output>;
+  return (
+    <>
+      <output data-testid="location">{`${location.pathname}${location.search}`}</output>
+      <Link to="/elsewhere">Leave project</Link>
+    </>
+  );
 }
 
-function renderHome(factory: boolean, entry = "/projects/Payments") {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderHome(
+  factory: boolean,
+  entry = "/projects/Payments",
+  options: {
+    client?: QueryClient;
+    factoryAvailable?: boolean;
+  } = {},
+) {
+  const client =
+    options.client ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features: { factory } }}>
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          features: { factory },
+          factory_available: "factoryAvailable" in options ? options.factoryAvailable : factory,
+        }}
+      >
         <MemoryRouter initialEntries={[entry]}>
           <Routes>
             <Route path="/projects/:projectName" element={<ProjectHomePage />} />
+            <Route path="/elsewhere" element={<p>Elsewhere</p>} />
           </Routes>
           <LocationProbe />
         </MemoryRouter>
@@ -235,6 +260,30 @@ describe("Factory project home gate", () => {
     });
     expect(factoryRequests(recorded)).toEqual([]);
     expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
+  });
+
+  it("lets a shared grantee enter when only the owner has the personal Factory flag", async () => {
+    serve({ owned: false, level: LEVEL_READ });
+    renderHome(false, undefined, { factoryAvailable: true });
+    expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
+  });
+
+  it("honors an unavailable runtime even if an old feature value was on", async () => {
+    const recorded = serve({ owned: true, level: LEVEL_MANAGE });
+    renderHome(true, undefined, { factoryAvailable: false });
+    expect(screen.getByTestId("sessions-board")).toBeInTheDocument();
+    expect(factoryRequests(recorded)).toEqual([]);
+  });
+
+  it("keeps sessions on an older Factory server without ticket-service availability", async () => {
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) => (path.includes("/tickets") ? [404, {}] : undefined),
+    });
+    renderHome(true, undefined, { factoryAvailable: undefined });
+    expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
+    expect(recorded.some(({ path }) => path.includes("/tickets"))).toBe(false);
   });
 
   it("keeps the sessions board when the project hasn't turned Factory on", async () => {
@@ -327,12 +376,39 @@ describe("Factory ticket board levels", () => {
     expect(within(panel).queryByRole("alert")).toBeNull();
   });
 
+  it("does not navigate after a closed creation dialog succeeds on another page", async () => {
+    let complete!: (reply: Reply) => void;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        method === "POST" && path.endsWith("/tickets")
+          ? new Promise<Reply>((resolve) => {
+              complete = resolve;
+            })
+          : undefined,
+    });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Slow creation" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "File ticket" }));
+    await screen.findByRole("button", { name: "Filing…" });
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    await act(async () => {
+      complete([200, ticket({ id: NEW_TICKET_ID })]);
+    });
+    expect(screen.getByTestId("location")).toHaveTextContent(/^\/elsewhere$/);
+  });
+
   it("shows a write the server refuses as an inline error", async () => {
     serve({
       owned: false,
       level: LEVEL_EDIT,
       override: (method, path) =>
-        method === "POST" && path.endsWith("/comments")
+        method === "POST" && (path.endsWith("/comments") || path.endsWith("/tickets"))
           ? [
               403,
               { error: { code: "forbidden", message: "This needs Editor access to the project" } },
@@ -350,6 +426,20 @@ describe("Factory ticket board levels", () => {
             : undefined,
     });
     renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Refused ticket" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+      target: { value: "Keep this creation draft" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "File ticket" }));
+    await screen.findByRole("alert");
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Refused ticket");
+    expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(
+      "Keep this creation draft",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
     const panel = await openTicketCard();
     fireEvent.change(await within(panel).findByRole("textbox", { name: "Comment" }), {
       target: { value: "Can I still comment?" },
@@ -357,6 +447,19 @@ describe("Factory ticket board levels", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Comment" }));
     expect(await within(panel).findByRole("alert")).toHaveTextContent(
       "You can't do this: This needs Editor access to the project",
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
+      target: { value: "Keep my edit" },
+    });
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Description" }), {
+      target: { value: "Keep my description" },
+    });
+    fireEvent.click(within(panel).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(within(panel).getByRole("button", { name: "Save" })).toBeEnabled());
+    expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue("Keep my edit");
+    expect(within(panel).getByRole("textbox", { name: "Description" })).toHaveValue(
+      "Keep my description",
     );
     // The draft survives the refusal.
     expect(within(panel).getByRole("textbox", { name: "Comment" })).toHaveValue(
@@ -417,6 +520,74 @@ describe("Factory board cursor and draft handling", () => {
     expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
   });
 
+  it("retries the displayed settings failure despite a failed projects background refresh", async () => {
+    let settingsUnavailable = true;
+    let projectsUnavailable = false;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) => {
+        if (
+          (path.endsWith("/factory") && settingsUnavailable) ||
+          (path === "/v1/sessions/projects" && projectsUnavailable)
+        )
+          return [500, {}];
+        return undefined;
+      },
+    });
+    const client = renderHome(true);
+    await screen.findByRole("alert");
+    projectsUnavailable = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["projects"] });
+    });
+    settingsUnavailable = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
+  });
+
+  it("stops shared project paging when a cursor repeats", async () => {
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      override: (_method, path) =>
+        path === "/v1/factory/shared-projects"
+          ? [200, { data: [], next_cursor: "repeat" }]
+          : undefined,
+    });
+    renderHome(true);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load");
+    expect(
+      recorded.filter(({ path }) => path.startsWith("/v1/factory/shared-projects")),
+    ).toHaveLength(2);
+  });
+
+  it("preserves text typed while a previous comment is posting", async () => {
+    let complete!: (reply: Reply) => void;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        method === "POST" && path.endsWith("/comments")
+          ? new Promise<Reply>((resolve) => {
+              complete = resolve;
+            })
+          : undefined,
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    const draft = await within(panel).findByRole("textbox", { name: "Comment" });
+    fireEvent.change(draft, { target: { value: "First comment" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Comment" }));
+    await screen.findByRole("button", { name: "Posting…" });
+    fireEvent.change(draft, { target: { value: "Next unsent comment" } });
+    await act(async () => {
+      complete([200, {}]);
+    });
+    await screen.findByRole("button", { name: "Comment" });
+    expect(draft).toHaveValue("Next unsent comment");
+  });
+
   it("keeps a title draft through a stage change and saves it", async () => {
     let current = ticket();
     const recorded = serve({
@@ -453,11 +624,14 @@ describe("Factory board cursor and draft handling", () => {
   });
 
   it("pages linked sessions without dropping the earlier links", async () => {
+    let unavailable = true;
+    let moreUnavailable = true;
     const recorded = serve({
       owned: false,
       level: LEVEL_READ,
       override: (_method, path, _body, url) => {
         if (!path.endsWith("/sessions")) return;
+        if (unavailable || (url.searchParams.has("after") && moreUnavailable)) return [500, {}];
         return [
           200,
           url.searchParams.has("after")
@@ -474,11 +648,22 @@ describe("Factory board cursor and draft handling", () => {
     });
     renderHome(true);
     const panel = await openTicketCard();
+    expect(await within(panel).findByRole("alert")).toHaveTextContent(
+      "Couldn’t load linked sessions",
+    );
+    unavailable = false;
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
     expect(await within(panel).findByRole("link", { name: "First session" })).toHaveAttribute(
       "href",
       "/c/first-session",
     );
     fireEvent.click(within(panel).getByRole("button", { name: "Load more linked sessions" }));
+    expect(await within(panel).findByRole("alert")).toHaveTextContent(
+      "Couldn’t load more linked sessions",
+    );
+    expect(within(panel).getByRole("link", { name: "First session" })).toBeInTheDocument();
+    moreUnavailable = false;
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
     expect(await within(panel).findByRole("link", { name: "Second session" })).toHaveAttribute(
       "href",
       "/c/second-session",
@@ -490,11 +675,17 @@ describe("Factory board cursor and draft handling", () => {
   });
 
   it("searches tickets and follows the server search cursor", async () => {
+    let failed = true;
+    let complete!: (reply: Reply) => void;
     const recorded = serve({
       owned: true,
       level: LEVEL_READ,
       override: (_method, path, _body, url) => {
         if (!path.endsWith("/tickets/search")) return;
+        if (failed)
+          return new Promise<Reply>((resolve) => {
+            complete = resolve;
+          });
         return [
           200,
           url.searchParams.has("after")
@@ -509,6 +700,18 @@ describe("Factory board cursor and draft handling", () => {
     renderHome(true);
     await screen.findByTestId("factory-ticket-board");
     act(() => useProjectBoardSearchStore.getState().setQuery("login redirect"));
+    await screen.findByText("Searching…");
+    expect(screen.queryByText("No matching tickets")).toBeNull();
+    await act(async () => {
+      complete([500, {}]);
+    });
+    await screen.findByText("Couldn’t search tickets.");
+    expect(screen.queryByText("No matching tickets")).toBeNull();
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    const more = await screen.findByRole("button", { name: "Search more tickets" });
+    act(() => useProjectComposerStore.getState().setOpen(true));
+    expect(more.parentElement).toHaveStyle({ paddingBottom: "10rem" });
     fireEvent.click(await screen.findByRole("button", { name: "Search more tickets" }));
     expect(await screen.findByRole("link", { name: /Other login redirect/ })).toBeInTheDocument();
     expect(recorded.map((request) => request.path)).toContain(
@@ -572,7 +775,7 @@ describe("Factory board background refresh", () => {
           ? [status, { error: { message: "No access" } }]
           : undefined,
     });
-    const client = renderHome(true);
+    const client = renderHome(true, undefined, { client: new QueryClient() });
     await openTicketCard();
     denied = true;
     await act(async () => {
@@ -608,6 +811,46 @@ describe("Factory board retained state", () => {
     expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toBeInTheDocument();
   });
 
+  it("pages lane tickets and markers with their shared cursor and retains both pages", async () => {
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_method, path, _body, url) => {
+        if (url.searchParams.get("stage_id") !== "open") return undefined;
+        const more = url.searchParams.has("after");
+        const id = more ? NEW_TICKET_ID : TICKET_ID;
+        if (path.endsWith("/tickets"))
+          return [
+            200,
+            {
+              data: [ticket({ id, title: more ? "Second card" : "First card" })],
+              next_cursor: more ? null : "lane-next",
+            },
+          ];
+        if (path.endsWith("/read-state"))
+          return [
+            200,
+            { data: [{ ticket_id: id, unread: more }], next_cursor: more ? null : "lane-next" },
+          ];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const first = await within(lane).findByRole("link", { name: /First card/ });
+    expect(first).not.toHaveTextContent("Unread");
+    fireEvent.click(within(lane).getByRole("button", { name: "Load more" }));
+    expect(await within(lane).findByRole("link", { name: /Second card/ })).toHaveTextContent(
+      "Unread",
+    );
+    expect(within(lane).getByRole("link", { name: /First card/ })).toBe(first);
+    expect(within(lane).queryByRole("button", { name: "Load more" })).toBeNull();
+    for (const resource of ["tickets", "read-state"])
+      expect(recorded.map(({ path }) => path)).toContain(
+        `/v1/projects/${PROJECT_ID}/${resource}?stage_id=open&after=lane-next&limit=50`,
+      );
+  });
+
   it("keeps loaded cards on a failed lane refresh", async () => {
     let unavailable = false;
     serve({
@@ -623,6 +866,23 @@ describe("Factory board retained state", () => {
       await client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
     });
     expect(screen.getByRole("link", { name: /Fix the login redirect/ })).toBe(card);
+  });
+
+  it("ignores stale session-panel state on the Factory board and contains the composer in its board", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true, `/projects/Payments?session=old-session&ticket=${TICKET_ID}`);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    act(() => useProjectComposerStore.getState().setOpen(true));
+    const composer = screen.getByTestId("project-floating-composer");
+    expect(composer.parentElement?.parentElement).toContainElement(
+      screen.getByTestId("factory-ticket-board"),
+    );
+    expect(composer.parentElement?.parentElement).not.toContainElement(panel);
+    const lane = screen.getByTestId("factory-lane-open");
+    expect(lane.lastElementChild).toHaveStyle({ paddingBottom: "10rem" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByTestId("location")).toHaveTextContent("?session=old-session");
+    expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
   });
 
   it("keeps Escape inside a comment draft, and closes the panel when pressed outside text entry", async () => {

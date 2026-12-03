@@ -270,9 +270,20 @@ function LinkedSessions({ projectId, ticketId }: { projectId: string; ticketId: 
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
   });
+  function retrySessions() {
+    if (sessions.isFetchNextPageError) void sessions.fetchNextPage();
+    else void sessions.refetch();
+  }
   const links = sessions.data?.pages.flatMap((page) => page.data) ?? [];
   if (sessions.isError && links.length === 0) {
-    return <p className="text-sm text-muted-foreground">Couldn’t load linked sessions.</p>;
+    return (
+      <div role="alert" className="text-sm text-muted-foreground">
+        Couldn’t load linked sessions.
+        <Button variant="ghost" size="xs" onClick={retrySessions}>
+          Try again
+        </Button>
+      </div>
+    );
   }
   if (links.length === 0) return null;
   return (
@@ -281,13 +292,23 @@ function LinkedSessions({ projectId, ticketId }: { projectId: string; ticketId: 
       <ul className="flex flex-col gap-1 text-sm">
         {links.map((link) => (
           <li key={link.session_id}>
-            <Link to={`/c/${link.session_id}`} className="underline-offset-2 hover:underline">
+            <Link
+              to={`/c/${encodeURIComponent(link.session_id)}`}
+              className="underline-offset-2 hover:underline"
+            >
               {link.involvement || "Open session"}
             </Link>
           </li>
         ))}
       </ul>
-      {sessions.isError && <p role="alert">Couldn’t load more linked sessions.</p>}
+      {sessions.isError && (
+        <div role="alert">
+          Couldn’t load more linked sessions.
+          <Button variant="ghost" size="xs" onClick={retrySessions}>
+            Try again
+          </Button>
+        </div>
+      )}
       {sessions.hasNextPage && (
         <Button
           variant="ghost"
@@ -352,7 +373,7 @@ function TicketActivity({
     projectId,
     ticketId,
     (body: string) => commentOnTicket(projectId, ticketId, body),
-    () => setText(""),
+    (posted) => setText((current) => (current.trim() === posted ? "" : current)),
   );
   function post(event: FormEvent) {
     event.preventDefault();
