@@ -618,3 +618,34 @@ async def test_ticket_cleanup_and_delete_work_without_decrypting(
     assert cleared.status_code == 200, cleared.text
     assert cleared.json()["remaining"] == 0
     assert (await client.delete(f"/v1/projects/{project_id}")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_project_delete_rechecks_tickets_before_removing_other_data(
+    client_for: Any, db_uri: str, beta_doc_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client = client_for("factory")
+    project_id = await _create_project(client)
+    _seed(db_uri, project_id, namespace="on")
+    assert (await client.post(f"/v1/projects/{project_id}/tickets:delete-all")).status_code == 200
+    before = _factory_rows(db_uri, project_id)
+    count = app.state.factory.tickets.count_project_tickets
+
+    def insert_after_count(target: str) -> int:
+        remaining = count(target)
+        app.state.factory.tickets.create_ticket(
+            target, title="Concurrent ticket", description="", stage_id="open", actor=EventActor()
+        )
+        return remaining
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app.state.factory.tickets, "count_project_tickets", insert_after_count)
+        refused = await client.delete(f"/v1/projects/{project_id}")
+    assert refused.status_code == 409
+    after = _factory_rows(db_uri, project_id)
+    assert after["project_tickets"] == 1
+    assert after["project_identities"] == before["project_identities"]
+    assert after["project_shares"] == before["project_shares"]
+    assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
+    assert (await client.post(f"/v1/projects/{project_id}/tickets:delete-all")).status_code == 200
+    assert (await client.delete(f"/v1/projects/{project_id}")).status_code == 200
