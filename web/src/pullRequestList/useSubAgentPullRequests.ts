@@ -11,6 +11,10 @@ import {
   sessionDescendantsQueryKey,
   useSessionDescendants,
 } from "@/hooks/useSessionDescendants";
+import {
+  type LinkingSessionOf,
+  linkingSessionOfSources,
+} from "@/newPullRequestPage/hooks/pullRequestReadSession";
 import type { PullRequestAssociation } from "@/newPullRequestPage/hooks/usePullRequests";
 import {
   fetchSessionPullRequests,
@@ -99,6 +103,25 @@ export function cachedSubAgentPullRequests(
     ];
   });
   return mergeSubAgentPullRequests(own, members);
+}
+
+/**
+ * The sub-agent each PR of the session's list reads through, from what the cache holds: the
+ * session's stored links and its sub-agents' lists. A PR the session links itself reads as the
+ * session, and one no sub-agent of its tree lists has no sub-agent to read through.
+ *
+ * @param queryClient - The app's query client holding the cached tree and lists.
+ * @param conversationId - The viewed session, e.g. `"conv_root"`.
+ */
+export function cachedLinkingSessionOf(
+  queryClient: QueryClient,
+  conversationId: string,
+): LinkingSessionOf {
+  const own =
+    queryClient.getQueryData<StoredPullRequests>(sessionPullRequestsKey(conversationId))?.prs ?? [];
+  return linkingSessionOfSources(
+    cachedSubAgentPullRequests(queryClient, conversationId, own).sources,
+  );
 }
 
 /** Who asked: the visible list, a PR opened in its own place without the tree known, or the composer's chip. */

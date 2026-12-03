@@ -168,6 +168,54 @@ def unlinked_pull_request_session(built_spa: None, tmp_path: Path) -> Iterator[P
         yield session
 
 
+@dataclass
+class SubAgentPullRequestSession:
+    parent: PullRequestSession
+    sub_agent_id: str
+
+
+@pytest.fixture
+def sub_agent_pull_request_session(
+    built_spa: None, tmp_path: Path
+) -> Iterator[SubAgentPullRequestSession]:
+    """A session in a folder with no PR, whose sub-agent works in the PR's checkout and
+    links it."""
+    with (
+        _pull_request_stack(tmp_path, linked=False) as session,
+        httpx.Client(base_url=session.base_url, timeout=60.0, trust_env=False) as client,
+    ):
+        checkout = client.get(f"/v1/sessions/{session.session_id}")
+        checkout.raise_for_status()
+        agent_id, host_id = checkout.json()["agent_id"], checkout.json()["host_id"]
+        folder = tmp_path / "notes"
+        folder.mkdir()
+        parent = client.post(
+            "/v1/sessions",
+            json={"agent_id": agent_id, "host_id": host_id, "workspace": str(folder)},
+        )
+        parent.raise_for_status()
+        parent_id = parent.json()["id"]
+        sub_agent = client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent_id,
+                "host_id": host_id,
+                "workspace": str(tmp_path / "workspace"),
+                "parent_session_id": parent_id,
+            },
+        )
+        sub_agent.raise_for_status()
+        sub_agent_id = sub_agent.json()["id"]
+        client.post(
+            f"/v1/sessions/{sub_agent_id}/resources/github/prs",
+            json={"url": _PR_URL, "action": "attach"},
+        ).raise_for_status()
+        yield SubAgentPullRequestSession(
+            PullRequestSession(session.base_url, parent_id, session.gh_binary, session.agent_name),
+            sub_agent_id,
+        )
+
+
 def _open_pull_requests_app(page: Page) -> Locator:
     """Open the Pull Requests app in a new tab of the session's sidebar; return the sidebar."""
     open_right_rail(page)
@@ -385,6 +433,38 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     expect(sidebar.get_by_text("Updating to the latest push…")).to_have_count(0)
     page.screenshot(path=str(tmp_path / "changes-latest-push.png"), animations="disabled")
     _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_a_sub_agents_pr_opens_from_the_list_through_that_sub_agent(
+    page: Page, sub_agent_pull_request_session: SubAgentPullRequestSession
+) -> None:
+    """A sub-agent's PR in its parent's list opens to its overview, every read of it going
+    through the sub-agent that links it and none through the parent, which doesn't."""
+    session = sub_agent_pull_request_session
+    reads: list[str] = []
+
+    def record(request: Any) -> None:
+        # The list's stats batch reads every row through the viewed session; it isn't the PR's.
+        listed = request.url.endswith("/GetPullRequestListStats")
+        if "/workspace/" in request.url and not listed:
+            if _PR_URL.encode() in (request.post_data_buffer or b""):
+                method = request.url.rsplit("/", 1)[-1]
+                reads.append(f"{method} via {request.url.split('/v1/sessions/')[1].split('/')[0]}")
+
+    page.on("request", record)
+    sidebar = _open_pull_request_list(page, session.parent)
+    row = _row_in_group(sidebar, "Open")
+    expect(row).to_be_visible(timeout=60_000)
+    row.get_by_text(_TITLE, exact=True).click()
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^Overview"))).to_be_visible(timeout=60_000)
+    expect(sidebar.get_by_text("Strips input before splitting it into words.")).to_be_visible(
+        timeout=60_000
+    )
+    not_linked = sidebar.get_by_text("This pull request is not associated with the session")
+    expect(not_linked).to_have_count(0)
+    assert {"GetPullRequest", "ListPullRequestFiles"} <= {read.split()[0] for read in reads}, reads
+    elsewhere = [read for read in reads if not read.endswith(f"via {session.sub_agent_id}")]
+    assert elsewhere == [], elsewhere
 
 
 def test_the_classic_page_shows_with_pull_requests_v2_off(

@@ -40,7 +40,11 @@ import type { TimedThreadsPage } from "@/lib/reviewThreadsReadAt";
 import { withWrittenThread } from "@/lib/reviewThreadsHistory";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
-import { pullRequestReadSessionOf, usePullRequestReadSession } from "./pullRequestReadSession";
+import {
+  type LinkingSessionOf,
+  pullRequestReadSessionOf,
+  usePullRequestReadSession,
+} from "./pullRequestReadSession";
 import type { AuthorProfile } from "@/lib/authorProfile";
 import type { CommentReaction, ReactionContent } from "@/lib/pullRequestCommentReactions";
 import { PULL_REQUEST_LIST_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
@@ -1079,6 +1083,8 @@ export function usePullRequestInfo(
     prUrl?: string;
     /** Find the session branch's PR on this Mac when it can; the Pulls panel does. */
     findBranch?: boolean;
+    /** The sub-agent that links `prUrl`, which reads it as the session's list does. */
+    linkingSession?: string;
   },
 ) {
   const context = usePullRequestQueryContext(rawConversationId);
@@ -1095,8 +1101,17 @@ export function usePullRequestInfo(
   );
   const infoOptions = pullRequestInfoQueryOptions(context, { ...options, checksPacing });
   const query = useQuery(infoOptions);
+  // A sub-agent's PR reads through that sub-agent, so the session's own facts need its own read.
+  const readsThroughSubAgent =
+    !!options?.prUrl &&
+    !!options.linkingSession &&
+    options.linkingSession !== context.conversationId;
+  const sessionOptions = pullRequestInfoQueryOptions(context);
   // The session's own info as another view cached it; a PR's read doesn't read it again.
-  const session = useQuery({ ...pullRequestInfoQueryOptions(context), enabled: false });
+  const session = useQuery({
+    ...sessionOptions,
+    enabled: readsThroughSubAgent && sessionOptions.enabled,
+  });
   // The workspace's branch from the session's own info; a PR's read names that PR's head instead.
   const workspaceBranch = (options?.prUrl ? session.data : query.data)?.branch;
   const branch = useBranchPullRequest(
@@ -1111,11 +1126,35 @@ export function usePullRequestInfo(
   // itself: a new object every render would re-run every effect that watches it.
   const keepSelection = !!options?.prUrl;
   const data = useMemo(() => {
-    const merged = query.data;
-    if (!branch || !merged) return merged;
-    return withBranchDiscovery(merged, branch, { keepSelection });
-  }, [query.data, branch, keepSelection]);
-  return branch ? ({ ...query, data } as typeof query) : query;
+    const read =
+      readsThroughSubAgent && query.data
+        ? withViewedSessionFacts(query.data, session.data)
+        : query.data;
+    if (!branch || !read) return read;
+    return withBranchDiscovery(read, branch, { keepSelection });
+  }, [query.data, session.data, readsThroughSubAgent, branch, keepSelection]);
+  return branch || readsThroughSubAgent ? ({ ...query, data } as typeof query) : query;
+}
+
+/**
+ * A PR read through the sub-agent that links it, with what the viewed session itself knows in
+ * place of the sub-agent's: its own PR list, whether it tracks them, and its checkout's branch.
+ */
+export function withViewedSessionFacts(
+  pullRequestRead: PullRequestInfo,
+  sessionRead: PullRequestInfo | undefined,
+): PullRequestInfo {
+  return {
+    ...pullRequestRead,
+    prs: sessionRead?.prs,
+    tracking_available: sessionRead?.tracking_available,
+    host_lists_all: sessionRead?.host_lists_all,
+    branch: sessionRead?.branch,
+    workspace_repo: sessionRead?.workspace_repo,
+    branch_discovery: sessionRead?.branch_discovery,
+    branch_looked_up: sessionRead?.branch_looked_up,
+    discovery_warnings: sessionRead?.discovery_warnings,
+  };
 }
 
 /** What a list reads of each PR's query: enough to render its row and nothing that churns. */
@@ -1313,8 +1352,7 @@ const NO_UNOBSERVED: readonly {
   staleTime: unknown;
 }[] = [];
 
-/** The session that links a row's PR when the viewed one doesn't; undefined for its own. */
-export type LinkingSessionOf = (prUrl: string) => string | undefined;
+export type { LinkingSessionOf };
 
 /** Where each list row's overview reads and is cached: its query key. */
 export function usePullRequestRowReads(

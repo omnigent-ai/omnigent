@@ -11,6 +11,7 @@ import { pullRequestIdentity } from "@/lib/pullRequestStateHolds";
 import { draftOwner, useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { readPullRequestRpc } from "@/lib/pullRequestRpc";
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
+import { usePullRequestLinkingSession } from "@/newPullRequestPage/hooks/pullRequestReadSession";
 
 import type { ReviewThreadsPage } from "@/lib/pullRequestReviewThreads";
 
@@ -113,7 +114,11 @@ export function usePendingReview(
   const owner = useWorkspaceDraftOwner();
   // Read for its re-render once the session's route is decided.
   const hostServes = usePullRequestMethodServed(conversationId, HOST_PENDING_METHODS.read);
-  const hostRoute = hostServes && prUrl ? hostPendingRoute(conversationId, prUrl) : null;
+  // A sub-agent's PR reads through that sub-agent, and the session can't review it as itself.
+  const subAgentLinks =
+    usePullRequestLinkingSession(conversationId, prUrl ?? undefined) !== undefined;
+  const hostRoute =
+    hostServes && prUrl && !subAgentLinks ? hostPendingRoute(conversationId, prUrl) : null;
   const available = !!hostRoute;
   const priority = useSecondaryReadPriority();
   const query = useQuery({

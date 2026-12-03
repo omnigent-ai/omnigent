@@ -8,7 +8,7 @@ import type { PullRequestAssociation } from "@/newPullRequestPage/hooks/usePullR
 import { sessionPullRequestsKey } from "@/newPullRequestPage/hooks/useSessionPullRequests";
 import { authenticatedFetch } from "@/lib/identity";
 
-import { useSubAgentPullRequests } from "./useSubAgentPullRequests";
+import { cachedLinkingSessionOf, useSubAgentPullRequests } from "./useSubAgentPullRequests";
 
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
 
@@ -192,6 +192,54 @@ describe("useSubAgentPullRequests freshness", () => {
     });
     expect(result.current).toBeUndefined();
     expect(vi.mocked(authenticatedFetch)).not.toHaveBeenCalled();
+  });
+});
+
+describe("cachedLinkingSessionOf", () => {
+  const url = (number: number) => `https://github.com/acme/app/pull/${number}`;
+
+  it("reads a sub-agent's PR through that sub-agent and the session's own PRs as the session", async () => {
+    server.descendants = [
+      { id: "child-a", parent_session_id: PARENT, depth: 1, title: "x:a" },
+      { id: "child-b", parent_session_id: PARENT, depth: 1, title: "x:b" },
+    ];
+    server.lists.set("child-a", [pr(2)]);
+    server.lists.set("child-b", [pr(3)]);
+    const { client, result } = renderJoined([pr(1), pr(2)]);
+    client.setQueryData(sessionPullRequestsKey(PARENT), { prs: [pr(1), pr(2)], synced: true });
+    await waitFor(() => expect(urls(result.current)).toEqual([1, 2, 3]));
+
+    const linkingSessionOf = cachedLinkingSessionOf(client, PARENT);
+    expect(linkingSessionOf(url(1))).toBeUndefined();
+    // The session links it too, so it reads as the session though a sub-agent links it.
+    expect(linkingSessionOf(url(2))).toBeUndefined();
+    expect(linkingSessionOf(url(3))).toBe("child-b");
+    // A trailing slash or another case of the host names the same PR.
+    expect(linkingSessionOf("https://GitHub.com/acme/app/pull/3/")).toBe("child-b");
+  });
+
+  it("never names a session that doesn't list the PR, nor one whose latest read failed", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    server.descendants = [
+      { id: "child-a", parent_session_id: PARENT, depth: 1, title: "x:a" },
+      { id: "child-b", parent_session_id: PARENT, depth: 1, title: "x:b" },
+    ];
+    server.lists.set("child-a", [pr(4)]);
+    server.lists.set("child-b", [pr(5)]);
+    const { client, result } = renderJoined([]);
+    await waitFor(() => expect(urls(result.current)).toEqual([4, 5]));
+    server.failing.set("child-b", 403);
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: sessionPullRequestsKey("child-b") });
+    });
+    await waitFor(() => expect(urls(result.current)).toEqual([4]));
+
+    const linkingSessionOf = cachedLinkingSessionOf(client, PARENT);
+    expect(linkingSessionOf(url(4))).toBe("child-a");
+    // Its sub-agent's read failed, and no other session lists it.
+    expect(linkingSessionOf(url(5))).toBeUndefined();
+    // Linked by nobody in the tree: the session's own read, which the server checks.
+    expect(linkingSessionOf(url(9))).toBeUndefined();
   });
 });
 

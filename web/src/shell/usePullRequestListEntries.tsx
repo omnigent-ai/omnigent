@@ -55,6 +55,10 @@ import { PULL_REQUEST_LIST_POLL_MS } from "@/lib/pullRequestPolling";
 import { PULL_REQUEST_ROW_BACKSTOP_60_FLAG } from "@/lib/pullRequestRowSnapshots";
 import { useDesktopFeatureFlag } from "@/hooks/useDesktopFeatureFlag";
 import {
+  linkingSessionOfSources,
+  usePullRequestLinkingSessions,
+} from "@/newPullRequestPage/hooks/pullRequestReadSession";
+import {
   REQUEST_REVIEW_ICON,
   REQUEST_REVIEW_KEYWORDS,
   REQUEST_REVIEW_LABEL,
@@ -349,10 +353,13 @@ export function usePullRequestListEntries(
   const queryClient = useQueryClient();
   // A sub-agent's row reads through the session that links it, as the server's tree names it:
   // the server only reads a PR for a session that links it.
-  const linkingSessionOf = useCallback(
-    (url: string) => sessionSources?.get(url)?.session?.id,
+  // Inside a session's panel, the panel's choice, so the row and the PR's details read alike.
+  const viewLinkingSessionOf = usePullRequestLinkingSessions(conversationId);
+  const sourcesLinkingSessionOf = useMemo(
+    () => linkingSessionOfSources(sessionSources),
     [sessionSources],
   );
+  const linkingSessionOf = viewLinkingSessionOf ?? sourcesLinkingSessionOf;
   // A windowed list reads only its read targets; the other rows show what's cached.
   const readWindow = options.readWindow;
   const automaticReads = useAutomaticReadsAllowed(githubReaderCooldownKey("github.com", null));

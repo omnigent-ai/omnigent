@@ -289,6 +289,7 @@ import {
   type PullRequestListFocus,
 } from "@/pullRequestList/PullRequestListPage";
 import {
+  cachedLinkingSessionOf,
   cachedSubAgentPullRequests,
   useSubAgentPullRequests,
 } from "@/pullRequestList/useSubAgentPullRequests";
@@ -393,7 +394,11 @@ import { PullRequestReferenceScope } from "@/shell/pullRequestReferences/PullReq
 import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
 import { GITHUB_MARKDOWN_REHYPE_PLUGINS } from "@/lib/githubMarkdownPlugins";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
-import { usePullRequestReadSession } from "@/newPullRequestPage/hooks/pullRequestReadSession";
+import {
+  PullRequestLinkingSessionsContext,
+  usePullRequestLinkingSession,
+  usePullRequestReadSession,
+} from "@/newPullRequestPage/hooks/pullRequestReadSession";
 import { headerAccountFor } from "@/pullRequestPage/PullRequestAccountTrigger";
 import { SessionFreePullRequestState } from "./SessionFreePullRequestState";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
@@ -1838,10 +1843,19 @@ export function PullRequestPanel({
       updateView({ subtab: shown, commit: undefined }, { replace: true }),
     [updateView],
   );
+  const storesPrs = storesSessionPullRequests(useServerInfo());
+  // The page lists sub-agents' PRs beside the session's own, while the device's choice includes them.
+  const includeSubAgents = useIncludeSubAgentPullRequests();
+  // A sub-agent's PR reads through that sub-agent, its list row and its details alike.
+  const linkingSessionOf =
+    pageV2 && includeSubAgents && storesPrs
+      ? cachedLinkingSessionOf(queryClient, conversationId)
+      : undefined;
   const info = usePullRequestInfo(conversationId, {
     poll: active ? (selected && !showingDetails ? "list" : true) : false,
     prUrl: selected,
     findBranch: true,
+    linkingSession: selected ? linkingSessionOf?.(selected) : undefined,
   });
   // Back to the list puts focus on the pull request it left, once the list's rows are there.
   const listFocus = useRef<PullRequestListFocus>(null);
@@ -1896,7 +1910,6 @@ export function PullRequestPanel({
   // Servers that store PRs decide which PRs the session links, so the controls
   // survive a selection switch and the runner and host being offline. Live info
   // then only supplies the selected PR's details.
-  const storesPrs = storesSessionPullRequests(useServerInfo());
   const stored = useSessionPullRequests(conversationId, info.data);
   const hostOffline = useSessionHostOffline(conversationId, info);
   const sandboxAsleep = useWorkspaceAsleep(conversationId);
@@ -1941,8 +1954,6 @@ export function PullRequestPanel({
       : undefined;
   // The branch PR the host's lookup found shows first, in place of one the session info inferred.
   const linked = storedList && withBranchOnStoredList(storedList, live);
-  // The page lists sub-agents' PRs beside the session's own, while the device's choice includes them.
-  const includeSubAgents = useIncludeSubAgentPullRequests();
   // Sub-agent reads run while the list is on screen. A PR opened in a tab whose own links don't
   // include it reads the sub-agent tree once, so it can tell a sub-agent's PR from an unlinked one.
   const listSurfaceShown = tabsKind === "overview" || (tabsKind === undefined && !showingDetails);
@@ -2274,6 +2285,10 @@ export function PullRequestPanel({
     !selectedPr && info.data?.pr && info.data.pr.url === selected ? info.data.pr : undefined;
   const shownUrl = showingDetails ? (selectedPr?.url ?? viewedPr?.url ?? null) : null;
   const refreshOwner = useMemo(() => ({ id: Symbol("pull request panel") }), []);
+  const linkingSessions = useMemo(
+    () => (linkingSessionOf ? { conversationId, linkingSessionOf } : null),
+    [conversationId, linkingSessionOf],
+  );
   // What these details show, so a refresh can tell a reader the user left from one being replaced.
   useEffect(() => {
     setPullRequestRefreshSurface(refreshOwner, {
@@ -2730,9 +2745,11 @@ export function PullRequestPanel({
       <PullRequestRowDestinationContext.Provider value={rowDestination ?? destinationValue.id}>
         {/* This panel's refreshes reach its own parts, never another view's of the same PR. */}
         <PullRequestRefreshOwnerContext.Provider value={refreshOwner}>
-          <PullRequestStackScope selectedUrl={selected ?? associations?.selected_pr_url ?? null}>
-            {panel}
-          </PullRequestStackScope>
+          <PullRequestLinkingSessionsContext.Provider value={linkingSessions}>
+            <PullRequestStackScope selectedUrl={selected ?? associations?.selected_pr_url ?? null}>
+              {panel}
+            </PullRequestStackScope>
+          </PullRequestLinkingSessionsContext.Provider>
         </PullRequestRefreshOwnerContext.Provider>
       </PullRequestRowDestinationContext.Provider>
     </PullRequestDestinationContext.Provider>
@@ -2954,6 +2971,8 @@ export function PullRequestPanelDetails({
   const sessionFree = useSessionFreePullRequestScope(conversationId);
   // A session-free view reads the PR's files through the session that links it.
   const fileReadSession = usePullRequestReadSession(conversationId, prUrl).readSession;
+  // A sub-agent's PR reads its stack, commits and review threads through that sub-agent too.
+  const detailReadSession = usePullRequestLinkingSession(conversationId, prUrl) ?? conversationId;
   const changes = usePullRequestChangedFiles(conversationId, hasPr, prUrl, revision);
   // Only the new page shows stacks; the classic panel keeps its description as it is.
   const {
@@ -2967,7 +2986,7 @@ export function PullRequestPanelDetails({
     // When its details were read: a comment or other change patched in since keeps this time.
     detailsReadAt: info.data?.dispatched_at ?? 0,
     listed: preview?.stack,
-    conversationId,
+    conversationId: detailReadSession,
   });
   // The header and Overview show the stack another member's read or the list gave until this
   // PR's own answers; merging, comparing and editing wait for that.
@@ -3101,7 +3120,7 @@ export function PullRequestPanelDetails({
           number: prLocation.number,
           headSha,
           baseSha,
-          host: { conversationId, prUrl: hostCommitsUrl },
+          host: { conversationId: detailReadSession, prUrl: hostCommitsUrl },
         }
       : fastTrack.status === "ready" && prLocation
         ? {
@@ -3150,7 +3169,7 @@ export function PullRequestPanelDetails({
     hasPr,
   });
   const reviews = usePullRequestReviewThreads(
-    conversationId,
+    detailReadSession,
     prUrl,
     info.data?.auth?.selected_account ?? info.data?.selected_account,
     revision,
