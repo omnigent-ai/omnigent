@@ -981,7 +981,7 @@ class SqlAlchemyProjectTicketStore:
             SqlProjectTicketEvent.position.desc(), SqlProjectTicketEvent.id.desc()
         ).limit(limit + 1)
         with self._session("list_ticket_events_of_kind") as session:
-            rows = list(session.execute(stmt).scalars())
+            rows = select_envelope_rows(session, stmt, SqlProjectTicketEvent)
         page = rows[:limit]
         next_cursor = f"{page[-1].position}:{page[-1].id}" if len(rows) > limit and page else None
         return Page([_event(row, self._session_ids) for row in page], next_cursor)

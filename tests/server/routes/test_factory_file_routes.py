@@ -194,6 +194,8 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
     tickets_url = f"/v1/projects/{project_id}/tickets"
     ticket = _ok(await client.post(tickets_url, json={"title": "Fix the login"}, headers=AS_ALICE))
     other = _ok(await client.post(tickets_url, json={"title": "Slow page"}, headers=AS_ALICE))
+    changes: list[runtime_module.TicketActivityChange] = []
+    app.state.factory.on_ticket_events(changes.append)
     attachments = f"{tickets_url}/{ticket['id']}/attachments"
     first = _created(await _upload(client, attachments, "trace.txt", b"trace", "text/plain"))
     second = _created(
@@ -205,6 +207,11 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
     events = _ok(await client.get(f"{tickets_url}/{ticket['id']}/events", headers=AS_ALICE))
     outputs = [event for event in events["data"] if event["kind"] == "output"]
     assert [event["payload"]["file_id"] for event in outputs] == [first["id"], second["id"]]
+    assert [
+        (change.project_id, change.position)
+        for change in changes
+        if change.ticket_id == ticket["id"]
+    ] == [(project_id, event["position"]) for event in outputs]
     assert outputs[1]["payload"] == {
         "type": "file",
         "file_id": second["id"],
@@ -338,10 +345,22 @@ async def test_project_delete_removes_its_files_in_batches(
     monkeypatch.setattr(files, "FILE_DELETE_BATCH", 1)
     monkeypatch.setattr(runtime_module, "PROJECT_DELETE_MAX_BATCHES", 2)
     file_store = SqlAlchemyFileStore(db_uri)
+    before = app.state.factory.project(project_id).config
+    with recorded_statements(db_uri) as blocked_statements:
+        blocked = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
+    assert blocked.status_code == 409 and "tickets first" in blocked.text
+    assert app.state.factory.tickets.get_ticket(project_id, ticket["id"]) is not None
+    assert app.state.factory.project(project_id).config == before
+    assert all(file_store.get(item["id"]) and _blobs(app).exists(item["id"]) for item in saved)
+    assert not any("FROM files" in statement for statement in blocked_statements)
+    cleared = _ok(
+        await client.post(f"/v1/projects/{project_id}/tickets:delete-all", headers=AS_ALICE)
+    )
+    assert cleared["remaining"] == 0
     with recorded_statements(db_uri) as statements:
         retry = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
     assert retry.status_code == 409, retry.text
-    assert app.state.factory.tickets.get_ticket(project_id, ticket["id"]) is not None
+    assert app.state.factory.project(project_id) is not None
     remaining = [item for item in saved if file_store.get(item["id"]) is not None]
     assert len(remaining) == 1 and not _blobs(app).exists(saved[0]["id"])
     # Each of the two batches reads the scope through its index, oldest first.

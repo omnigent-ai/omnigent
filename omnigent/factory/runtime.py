@@ -55,7 +55,7 @@ from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
-from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket
+from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.conversation_store import (
@@ -532,10 +532,13 @@ class FactoryRuntime:
 
         return remove
 
-    def ticket_events_written(self, ticket: Ticket) -> None:
+    def ticket_events_written(self, ticket: Ticket | TicketEvent) -> None:
         """Tell the listeners a ticket write recorded activity. Runs no query."""
         change = TicketActivityChange(
-            current_workspace_id(), ticket.project_id, ticket.id, ticket.next_event_position - 1
+            current_workspace_id(),
+            ticket.project_id,
+            ticket.ticket_id if isinstance(ticket, TicketEvent) else ticket.id,
+            ticket.position if isinstance(ticket, TicketEvent) else ticket.next_event_position - 1,
         )
         with self._lock:
             listeners = tuple(self._ticket_listeners)
@@ -1167,6 +1170,16 @@ class FactoryRuntime:
 
         if self._stop_beta_hooks is None:
             self._stop_beta_hooks = hooks.register(self)
+
+    def prepare_project_deletion(self, project: Project) -> bool:
+        """Drain files while the project still exists so incomplete cleanup can retry."""
+        if FACTORY_CONFIG_KEY not in project.config:
+            return True
+        if self.tickets.count_project_tickets(project.id, limit=1):
+            return False
+        if not self._delete_project_files(project.id):
+            return False
+        return True
 
     def delete_project_data(
         self, project: Project, *, user_ids: Sequence[str] | None = None

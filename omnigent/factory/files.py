@@ -221,6 +221,7 @@ def _record_output(
         raise _invalid(str(exc)) from exc
     if event is None:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
+    factory.ticket_events_written(event)
     return event
 
 

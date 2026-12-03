@@ -684,12 +684,20 @@ async def test_project_delete_rechecks_tickets_before_removing_other_data(
     assert (await client.post(f"/v1/projects/{project_id}/tickets:delete-all")).status_code == 200
     before = _factory_rows(db_uri, project_id)
     count = app.state.factory.tickets.count_project_tickets
+    inserted = False
 
     def insert_after_count(target: str, *, limit: int = 5_000) -> int:
+        nonlocal inserted
         remaining = count(target, limit=limit)
-        app.state.factory.tickets.create_ticket(
-            target, title="Concurrent ticket", description="", stage_id="open", actor=EventActor()
-        )
+        if not inserted:
+            inserted = True
+            app.state.factory.tickets.create_ticket(
+                target,
+                title="Concurrent ticket",
+                description="",
+                stage_id="open",
+                actor=EventActor(),
+            )
         return remaining
 
     with monkeypatch.context() as patch:
