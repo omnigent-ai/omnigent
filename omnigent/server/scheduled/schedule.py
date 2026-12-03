@@ -231,12 +231,31 @@ def continued_sandbox_host_id(task_id: str, workspace_id: int) -> str:
     return uuid.uuid5(_task_id_namespace(task_id), f"{workspace_id}:continue").hex
 
 
+def joins_session_sandbox(task: ScheduledTask) -> bool:
+    """Whether *task* is a reminder for a session that already runs in a sandbox.
+
+    The reminder records that sandbox as its host and wakes it, never starting one.
+    """
+    return (
+        task.kind == "reminder"
+        and task.execution_target == "managed_sandbox"
+        and task.host_id is not None
+    )
+
+
+def continued_task_sandbox_host_id(task: ScheduledTask) -> str:
+    """The sandbox host every run of a sandbox *task* that continues a session goes to."""
+    if task.host_id is not None and joins_session_sandbox(task):
+        return task.host_id
+    return continued_sandbox_host_id(task.id, task.workspace_id)
+
+
 def occurrence_host_id(task: ScheduledTask, trigger_key: str) -> str | None:
     """Pin a host, or derive the occurrence's sandbox identity from tenant and task."""
     if task.execution_target != "managed_sandbox":
         return task.host_id
     if task.session_mode == "continue":
-        return continued_sandbox_host_id(task.id, task.workspace_id)
+        return continued_task_sandbox_host_id(task)
     return sandbox_host_id(task.id, task.workspace_id, trigger_key)
 
 
@@ -246,7 +265,7 @@ def host_ownership_key(workspace_id: int, host_id: str | None) -> str:
 
 
 # The services trigger templates watch, as their prompts name them.
-TRIGGER_SERVICE_NAMES = ("Jira", "Slack", "GitHub", "Linear", "PagerDuty")
+TRIGGER_SERVICE_NAMES = ("Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar")
 # A task doesn't record its template, so, like the web form (``isTriggerPrompt`` in
 # web/src/components/scheduled/triggerTemplates.ts), recognize the opening sentence.
 _TRIGGER_PROMPT_OPENINGS = tuple(

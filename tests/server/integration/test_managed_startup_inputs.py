@@ -1831,6 +1831,7 @@ async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(
 async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch, failed_reads: bool
 ) -> None:
+    from dataclasses import replace
     from types import SimpleNamespace
 
     from omnigent.server import startup_inputs
@@ -1844,19 +1845,24 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
     tunnels.get.return_value = object()
     monkeypatch.setattr(env.app.state, "tunnel_registry", tunnels)
     delays: list[float] = []
+    first_page = [replace(conversation, id=f"{index:032x}") for index in range(1, 33)]
+    completed_scans = 0
 
-    def read_page(*_: Any, **__: Any) -> list[Any]:
-        if len(delays) < 8:
-            if failed_reads:
-                raise RuntimeError("temporarily unavailable")
-            return []
-        if len(delays) == 8:
-            return [conversation] * 32
-        return [conversation] if len(delays) == 9 else []
+    def read_page(*_: Any, after: str | None, limit: int) -> list[Any]:
+        nonlocal completed_scans
+        assert limit == 32
+        if failed_reads and completed_scans < 8:
+            completed_scans += 1
+            raise RuntimeError("temporarily unavailable")
+        if after is None:
+            return first_page
+        assert after == first_page[-1].id
+        completed_scans += 1
+        return [conversation]
 
     async def sleep(delay: float) -> None:
         delays.append(delay)
-        if len(delays) == 11:
+        if completed_scans == 10:
             tunnels.get.return_value = None
         await asyncio.sleep(0)
 
@@ -1866,7 +1872,11 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
     monkeypatch.setattr(startup, "drains_here", Mock(return_value=True))
     monkeypatch.setattr(startup_inputs, "restore_pending_inputs", AsyncMock())
     monkeypatch.setattr(
-        startup, "has_undelivered", AsyncMock(side_effect=lambda _: len(delays) == 9)
+        startup,
+        "has_undelivered",
+        AsyncMock(
+            side_effect=lambda session_id: completed_scans == 8 and session_id == first_page[0].id
+        ),
     )
     monkeypatch.setattr(startup, "deliver_pending", deliver)
     monkeypatch.setattr(
@@ -1876,11 +1886,13 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
     [(_, worker)] = startup._runner_workers.values()
     await asyncio.wait_for(worker, timeout=5)
 
-    assert delays == [0.5, 1, 2, 4, 8, 16, 30, 30, 0.25, 0.25, 0.5]
+    idle_delays = [0.5, 1, 2, 4, 8, 16, 30, 30]
+    expected_idle = (
+        idle_delays if failed_reads else [delay for idle in idle_delays for delay in (0.25, idle)]
+    )
+    assert delays == [*expected_idle, 0.25, 0.25, 0.25, 0.5]
     assert reads.call_count == len(delays)
-    assert reads.call_args_list[9].kwargs["after"] == conversation.id
-    assert reads.call_args_list[10].kwargs["after"] is None
-    deliver.assert_awaited_once_with(env.app, conversation.id, conversation)
+    deliver.assert_awaited_once_with(env.app, first_page[0].id, first_page[0])
     assert not startup._runner_workers
 
 

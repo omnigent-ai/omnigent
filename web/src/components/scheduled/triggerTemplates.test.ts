@@ -1337,6 +1337,7 @@ describe("describePagerDutyFilter", () => {
 describe("triggerScopeOperators", () => {
   it("offers contains only where the template opts in", () => {
     expect(triggerScopeOperators("pagerduty")).toEqual(["is", "in", "contains"]);
+    expect(triggerScopeOperators("google_calendar")).toEqual(["in"]);
     for (const source of ["jira", "slack", "github", "linear"] as const) {
       expect(triggerScopeOperators(source)).toEqual(["is", "in"]);
     }
@@ -1362,7 +1363,7 @@ describe("isTriggerPrompt and triggerPromptSource", () => {
       expect(triggerPromptSource(prompt)).toBe(source);
       expect(isTaskSessionTriggerPrompt(prompt)).toBe(taskSessionMode === "continue");
       // The server's _TRIGGER_PROMPT_OPENINGS match only this prefix.
-      expect(prompt).toMatch(/^This automation watches \S+ and starts one Omnigent session/);
+      expect(prompt).toMatch(/^This automation watches [\w ]+? and starts one Omnigent session/);
     },
   );
 
@@ -1387,6 +1388,7 @@ describe("trigger header", () => {
     github: [{ field: "author", operator: "is_not", value: "bot" }],
     linear: [{ field: "status", operator: "is", value: "Triage" }],
     pagerduty: [{ field: "urgency", operator: "is", value: "high" }],
+    google_calendar: [{ field: "external", operator: "not_empty", value: "" }],
   };
   const EVENTS: Record<TriggerConfig["source"], string> = {
     jira: "created",
@@ -1394,6 +1396,7 @@ describe("trigger header", () => {
     github: "pr",
     linear: "created",
     pagerduty: "triggered",
+    google_calendar: "ended",
   };
   function config(source: TriggerConfig["source"], overrides: Partial<TriggerConfig> = {}) {
     return {
@@ -1464,10 +1467,9 @@ describe("trigger header", () => {
       const mode = isTaskSessionTriggerPrompt(prompt) ? "the task session" : "each session";
       const instructions = `\n\nInstructions for ${mode}:\n`;
       const posting = `\n\nPosting instructions for ${mode}:\n`;
-      const opening =
-        /^This automation watches \S+ and starts one Omnigent session(?:, its task session,)?/.exec(
-          prompt,
-        )![0];
+      const opening = prompt.match(
+        /^This automation watches [\w ]+? and starts one Omnigent session(?:, its task session,)?/,
+      )![0];
       // The generated steps come before the instructions; after a posting heading, the
       // server needs only that the heading is there.
       const rest = prompt.slice(prompt.indexOf(instructions));
@@ -1480,6 +1482,7 @@ describe("trigger header", () => {
       github: "example/project",
       linear: "ENG",
       pagerduty: "Checkout",
+      google_calendar: "primary",
     };
     const save = (source: TriggerConfig["source"], taskSession: boolean, details = "Only bugs") =>
       encodeTriggerPrompt(
@@ -1999,6 +2002,119 @@ describe("renderTriggerPrompt", () => {
     expect(unfiltered).toContain("Every incident counts.");
   });
 
+  it("renders the Google Calendar invite search by update time, keeping only new events", () => {
+    const prompt = renderTriggerPrompt(
+      "google_calendar",
+      fields({
+        event: "invited",
+        scope: "primary",
+        conditions: [
+          { field: "title", operator: "contains", value: "QBR" },
+          { field: "organizer", operator: "is_not", value: "Me" },
+          { field: "attendee", operator: "contains", value: "example.com" },
+          { field: "external", operator: "not_empty", value: "" },
+          { field: "topic", operator: "about", value: "a customer meeting" },
+        ],
+      }),
+      CTX,
+    );
+    const filter =
+      'that have "QBR" in the title, aren\'t organized by you, have an attendee whose name or email contains "example.com", have an attendee outside your email domain and are about a customer meeting';
+    for (const text of [
+      "This automation watches Google Calendar and starts one Omnigent session for each newly created invite that matches.",
+      `Watch: new Google Calendar invites on your primary calendar ${filter}\n`,
+      // Invites are a creation trigger: the first run looks back, with no start marker.
+      "On the first run, use one hour ago and nothing pending.",
+      // The primary calendar needs no lookup. The service has no creation-time filter.
+      'Use your Google Calendar tools to list the events on your primary calendar that changed since that time, for example events.list with calendarId set to "primary", updatedMin set to that time in RFC 3339, singleEvents false, so a recurring event counts once, and showDeleted false.',
+      // A tool without that filter falls back to a wider list, which must stay small to read.
+      "If that tool can't filter by update time, use another of your Google tools that can pass updatedMin to that API method; only when none can, list the events that start between that time and 90 days from now instead. A calendar can hold hundreds of events: when the tool lets you choose fields, ask only for the ones you need to tell which events count, and fetch the full event only for those.",
+      // An edit must not make an old event new.
+      "keep only the events whose created time is since that time: an older event that was only edited doesn't count.",
+      `An invite is such an event organized by someone other than you, the account your Google Calendar tools use; cancelled events and working location, focus time, out of office and birthday entries don't count. Only invites ${filter} count.`,
+      "then work through the invites oldest first by their created time. If you can't read every page, start no sessions in this run and keep the previous check time.",
+      'title "Google Calendar <event ID>"',
+      "gives the event's ID, link, title, start and end times, organizer, attendees with their responses, location, conferencing link and description between <google-calendar-event> and </google-calendar-event> lines.",
+      'For each invite you started a session for, add a line "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" to the end of its event\'s description, keeping the rest of the description and sending no update to guests (sendUpdates "none").',
+      "say that this automation needs a Google Calendar MCP server where it runs.",
+    ]) {
+      expect(prompt).toContain(text);
+    }
+    for (const text of ["calendarList.list", "Watching since:"]) expect(prompt).not.toContain(text);
+  });
+
+  it("renders the Google Calendar ended search by end time, from when the automation started", () => {
+    const prompt = renderTriggerPrompt(
+      "google_calendar",
+      fields({
+        event: "ended",
+        scope: "primary, Team events",
+        conditions: [
+          { field: "title", operator: "not_contains", value: "lunch" },
+          { field: "organizer", operator: "is", value: "ana@example.com" },
+          { field: "attendee", operator: "not_contains", value: "bots@example.com" },
+          { field: "external", operator: "empty", value: "" },
+        ],
+        linkBack: false,
+      }),
+      CTX,
+    );
+    const filter =
+      'that don\'t have "lunch" in the title, are organized by "ana@example.com", have no attendee whose name or email contains "bots@example.com" and have no attendee outside your email domain';
+    for (const text of [
+      "This automation watches Google Calendar and starts one Omnigent session for each finished meeting that matches.",
+      `Watch: Google Calendar meetings on your primary calendar and calendar "Team events" ${filter}, once each one ends\n`,
+      // A meeting that ended before the automation existed never counts.
+      'On the first run, use the current time as both the check time and the "Watching since:" time',
+      // The owner names a calendar as Google Calendar shows it, so the run finds its ID.
+      'Use your Google Calendar tools to find that calendar by name or ID among the calendars on your list (for example calendarList.list); your primary calendar\'s ID is "primary". A name that matches no calendar or more than one counts as no match: say so in your reply and leave that calendar out. Then list the events on your primary calendar and calendar "Team events" between that time and the time you noted, for example events.list with calendarId set to each calendar\'s ID in turn, timeMin set to that time and timeMax to the time you noted, both in RFC 3339, singleEvents true, so each occurrence of a recurring event is its own result, and orderBy "startTime". A calendar can hold hundreds of events:',
+      "a meeting counts only if its end is after that time and at or before the time you noted, compared as instants rather than local clock times. All-day events, events you declined, cancelled events and working location, focus time, out of office and birthday entries don't count;",
+      `Only meetings ${filter} count.`,
+      "Leave out meetings that end after the time you noted; a later run picks them up once they end.",
+      "then work through the meetings that count in order of their end time, earliest first.",
+      // Results come ordered by start, so an incomplete run can't move the check time.
+      "otherwise the previous check time, and say why you stopped.",
+      // Each occurrence of a recurring meeting has its own event ID, so it gets its own session.
+      'title "Google Calendar <event ID> ended"',
+    ]) {
+      expect(prompt).toContain(text);
+    }
+    for (const text of ["Leave out results created after", "Omnigent session: https://"]) {
+      expect(prompt).not.toContain(text);
+    }
+    // A single named calendar and no conditions.
+    const one = renderTriggerPrompt(
+      "google_calendar",
+      fields({ event: "ended", scope: "team@example.com", conditions: [] }),
+      CTX,
+    );
+    expect(one).toContain(
+      "find that calendar by name or ID among the calendars on your list (for example calendarList.list). A name",
+    );
+    expect(one).toContain("calendarId set to that calendar's ID,");
+    expect(one).toContain("Every other meeting counts.");
+  });
+
+  it("starts a Google Calendar trigger on the primary calendar with link-back off", () => {
+    // One calendar or several read the same, so there is no equals or in to choose.
+    expect(emptyTriggerFields("google_calendar")).toMatchObject({
+      event: "invited",
+      scope: "primary",
+      scopeOperator: "in",
+      linkBack: false,
+    });
+    // Other sources keep an empty scope, start on equals and link back by default.
+    expect(emptyTriggerFields("pagerduty")).toMatchObject({
+      scope: "",
+      scopeOperator: "is",
+      linkBack: true,
+    });
+    expect(triggerEventDescription("google_calendar", "invited")).toContain("all new invites");
+    expect(triggerEventDescription("google_calendar", "ended")).toContain(
+      "once for each occurrence",
+    );
+  });
+
   it("renders a PagerDuty service name contains scope as a service search", () => {
     const prompt = renderTriggerPrompt(
       "pagerduty",
@@ -2443,6 +2559,7 @@ describe("triggerMcpService", () => {
     { id: "github", title: "GitHub" },
     { id: "system.ai.slack", title: "Slack workspace" },
     { id: "atlassian", title: "Jira" },
+    { id: "system.ai.google_calendar", title: "Calendar" },
   ];
 
   it.each([
@@ -2450,6 +2567,7 @@ describe("triggerMcpService", () => {
     ["slack", "system.ai.slack"],
     ["jira", "atlassian"],
     ["linear", undefined],
+    ["google_calendar", "system.ai.google_calendar"],
   ] as const)("matches %s to %s", (source, id) => {
     expect(triggerMcpService(source, services)?.id).toBe(id);
   });

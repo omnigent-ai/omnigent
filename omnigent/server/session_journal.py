@@ -99,6 +99,12 @@ _stores: dict[str, SessionJournalStore] = {}
 _stores_lock = threading.Lock()
 
 
+def clear_store_cache(database_uri: str) -> None:
+    """Forget the cached store for a database being closed."""
+    with _stores_lock:
+        _stores.pop(database_uri, None)
+
+
 class WorkflowNotFoundError(OmnigentError):
     """No saved workflow with this ID that the caller owns or that is shared with them.
 

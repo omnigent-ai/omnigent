@@ -127,6 +127,40 @@ describe("QuickPickCommandPalette session matching", () => {
     expect(sessionNames()[1]).toContain("Kestrel plan");
   });
 
+  it("shows where a session's messages matched under a loose name match, the query marked", async () => {
+    listLoaded([{ id: "c1", title: "Refactor the payment retry worker", agent_name: null }]);
+    useSessionSearch.mockImplementation((query: unknown, scope: unknown) =>
+      scope === "content" && query === "rotate"
+        ? {
+            isFetching: false,
+            data: {
+              pages: [
+                {
+                  data: [
+                    {
+                      id: "c1",
+                      title: "Refactor the payment retry worker",
+                      agent_name: null,
+                      search_snippet: "We should rotate the staging keys soon.",
+                    },
+                  ],
+                },
+              ],
+            },
+          }
+        : { isFetching: false },
+    );
+    const { input } = renderPalette();
+    fireEvent.change(input, { target: { value: "rotate" } });
+    const row = await screen.findByRole("option", { name: /rotate the staging keys/ });
+    // One row, under the name it matched by, with the excerpt as its second line.
+    expect(sessionNames()).toHaveLength(1);
+    expect(row).toHaveTextContent("Refactor the payment retry worker");
+    expect(screen.queryByRole("group", { name: "In messages" })).toBeNull();
+    const marked = [...row.querySelectorAll("mark")].map((mark) => mark.textContent);
+    expect(marked).toContain("rotate");
+  });
+
   it("keeps a loaded session archived since it loaded, marked archived", () => {
     listLoaded([{ id: "c1", title: "Kestrel notes", agent_name: null, archived: true }]);
     const { input } = renderPalette();

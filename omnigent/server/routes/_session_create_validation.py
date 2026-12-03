@@ -141,6 +141,7 @@ async def resolve_project_session_create(
             explicit=fields_set,
             source_session_id=source_session_id,
             from_agent=from_agent,
+            managed=managed,
         )
         identity_id, identity_updates = start.identity_id, start.fields
         identity_active = start.active_session_id

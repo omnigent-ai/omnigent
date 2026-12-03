@@ -13,6 +13,7 @@ import type { Session } from "@/lib/types";
 
 import { CHECKING_ACCESS_REASON, CommandContextProvider } from "../../shell/commandContext";
 import { LINK_PULL_REQUEST_NEEDS_EDIT } from "../../shell/linkPullRequestAvailability";
+import { LINK_PULL_REQUEST_INPUT_LABEL } from "../../shell/pullRequestLinks/LinkPullRequestInline";
 import { MobilePanelDrawer } from "../../shell/MobilePanelDrawer";
 import type * as ChangesReviewModule from "../../shell/PullRequestChangesReview";
 import type * as SharedDiffWorkersModule from "@/components/diff-review/sharedDiffWorkers";
@@ -3163,6 +3164,31 @@ describe("PullRequestPanel", () => {
 
 describe("on the new pull request page", () => {
   beforeEach(() => pageV2.set(true));
+
+  it("opens the Link a PR field in the empty state's place, not the picker", async () => {
+    const user = userEvent.setup();
+    state.access = 2;
+    state.info!.data!.pr = null;
+    state.info!.data!.prs = [];
+    state.info!.data!.tracking_available = true;
+    renderPanel();
+    const description = screen.getByText(/Pull requests created in this session appear here/);
+    await user.click(screen.getByRole("button", { name: "Link a PR" }));
+    const input = screen.getByRole("textbox", { name: LINK_PULL_REQUEST_INPUT_LABEL });
+    expect(input).toHaveFocus();
+    expect(description.parentElement).toContainElement(input);
+    expect(queryLinkPicker()).toBeNull();
+    await user.type(input, "#7");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("textbox", { name: LINK_PULL_REQUEST_INPUT_LABEL })).toBeNull();
+    // Closing gives the keyboard back to the button the field replaced.
+    expect(screen.getByRole("button", { name: "Link a PR" })).toHaveFocus();
+    // Closing without linking keeps the draft for next time.
+    await user.click(screen.getByRole("button", { name: "Link a PR" }));
+    expect(screen.getByRole("textbox", { name: LINK_PULL_REQUEST_INPUT_LABEL })).toHaveValue("#7");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("button", { name: "Link a PR" })).toHaveFocus();
+  });
 
   it("keeps loaded details when a read behind them fails, and says so above them", async () => {
     const read = state.info!;

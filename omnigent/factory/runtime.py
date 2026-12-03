@@ -40,7 +40,7 @@ from omnigent.factory.project_settings import (
     factory_turned_on,
 )
 from omnigent.factory.role_launch import role_requires_approval
-from omnigent.factory.session_overlay import identity_create_fields
+from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
@@ -135,7 +135,7 @@ class SessionTurnEnd:
 
 
 class FactoryToolProvider(Protocol):
-    """Factory tools, served to Factory sessions as the ``omnigent_factory`` MCP service."""
+    """Factory tools, served to Factory sessions as the ``_omnigent_factory`` MCP service."""
 
     def tools(self) -> list[dict[str, Any]]:
         """Its tools in MCP ``tools/list`` shape (``name``, ``description``, ``inputSchema``)."""
@@ -305,9 +305,9 @@ class FactoryRuntime:
         """Call *callback*, off the request path, when a turn in a Factory session ends.
 
         Registers nothing unless *enabled*, Factory's deployment-wide flag, is on; it's
-        read without a user scope, as beta retention's is, since each turn end reads the
-        session and its owner before the gate. Turn ends can repeat, so callbacks must
-        be idempotent.
+        read without a user scope, as beta retention's is. Each turn end rechecks the
+        global gate before loading the session and its owner. Turn ends can repeat,
+        so callbacks must be idempotent.
         """
         return self._add_hook(self._turn_callbacks, callback, enabled)
 
@@ -343,7 +343,12 @@ class FactoryRuntime:
 
     def turn_end(self, session_id: str, status: str) -> None:
         """:class:`~omnigent.server.session_hooks.SessionHooks`: runs on the hook worker."""
-        if not self._turn_callbacks or self._sessions is None or self._session_owner is None:
+        if (
+            not self._turn_callbacks
+            or self._sessions is None
+            or self._session_owner is None
+            or not self.may_be_enabled()
+        ):
             return
         conversation = self._sessions.get_conversation(session_id)
         if conversation is None:
@@ -548,6 +553,7 @@ class FactoryRuntime:
         explicit: Collection[str],
         source_session_id: str | None = None,
         from_agent: bool = False,
+        managed: bool = False,
     ) -> IdentityStart:
         """The identity to start a session as in *project*, and the create fields it sets.
 
@@ -561,6 +567,8 @@ class FactoryRuntime:
         :param source_session_id: The verified agent session the start route passes
             for the agent that called it.
         :param from_agent: Whether a runner sent the request, verified or not.
+        :param managed: Whether the session gets a new managed host rather than a
+            connected one, so it takes none of the project's placement.
         :raises OmnigentError: ``INVALID_INPUT`` when the project hasn't turned Factory
             on, the identity is retired, the overrides can't apply, or the agent opts
             into skipping approval or can't be read; ``FORBIDDEN`` for a start the
@@ -584,7 +592,10 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
             )
-        fields = identity_create_fields(identity.session_overrides, explicit=explicit)
+        fields = identity_create_fields(
+            with_project_defaults(identity.session_overrides, project.config, managed=managed),
+            explicit=explicit,
+        )
         agent_id = fields.get("agent_id")
         if agent_id is None and "agent_id" not in explicit:
             agent_id = project.config.get("agent_id")

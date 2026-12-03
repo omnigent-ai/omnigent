@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Protocol
 
+from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.ticket_store import parse_id
@@ -19,6 +20,20 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.spec import AgentSpec
 from omnigent.stores import AgentStore
+
+# SDK modes must preserve their harness's permission or server-policy approval path.
+_DEFAULT_SDK_ROLE_MODES: frozenset[str | None] = frozenset({None, "default"})
+_ACP_ROLE_MODES: frozenset[str | None] = frozenset({None, "auto", "default", "ask"})
+_SDK_ROLE_PERMISSION_MODES: dict[str, frozenset[str | None]] = {
+    "claude-sdk": frozenset({"default", "acceptEdits", "plan"}),
+    "cursor": frozenset({"ask"}),
+    "acp": _ACP_ROLE_MODES,
+    **dict.fromkeys(ACP_CLI_HARNESSES, _ACP_ROLE_MODES),
+    **dict.fromkeys(
+        ("copilot", "goose", "qwen", "pi", "hermes", "openai-agents"),
+        _DEFAULT_SDK_ROLE_MODES,
+    ),
+}
 
 
 class AgentSource(Protocol):
@@ -53,9 +68,13 @@ def spec_skips_approval(spec: AgentSpec, *, harness_override: str | None = None)
     from omnigent.server.scheduled.fire import launch_args_skip_approval
 
     harness = canonicalize_harness(harness_override) or _spec_harness(spec)
-    # Cursor SDK defaults to auto; only its explicit prompting mode is role-safe.
-    if harness == "cursor" and spec.executor.config.get("permission_mode") != "ask":
+    mode = spec.executor.config.get("permission_mode")
+    if mode is not None and not isinstance(mode, str):
         return True
+    if not harness.endswith("-native"):
+        mode = mode or None
+        if mode not in _SDK_ROLE_PERMISSION_MODES.get(harness, frozenset()):
+            return True
     try:
         launch_args = _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
     except ValueError:

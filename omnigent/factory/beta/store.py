@@ -105,10 +105,11 @@ SWEEP_PAGE_MAX = 100
 _HINT = "/*+ MAX_EXECUTION_TIME(1000) */"
 _TOTAL_KEY = b"total"
 _DAY_SECONDS = 86_400
-#: What reading a damaged row raises: ValueError for a bad envelope, JSON or UTF-8,
-#: ZstdError for a corrupt compression frame, the missing-cipher error for encrypted
+# Workers leave rows untouched on EnvelopeCipherUnavailableError so a later run can retry.
+#: What reading an unreadable row raises: ValueError for a bad envelope, JSON or UTF-8,
+#: ZstdError for a corrupt compression frame, EnvelopeCipherUnavailableError for encrypted
 #: data, and RecursionError for JSON nested too deeply to parse.
-_UNREADABLE = (ValueError, zstandard.ZstdError, EnvelopeCipherUnavailableError, RecursionError)
+_UNREADABLE = (ValueError, zstandard.ZstdError, RecursionError, EnvelopeCipherUnavailableError)
 
 _DEAD_LETTERS = DocKind(
     code=DEAD_LETTER_KIND_CODE, cap=DEAD_LETTER_CAP, ttl_days=DEAD_LETTER_TTL_DAYS
@@ -340,6 +341,17 @@ def _log_skipped(error: Exception, project: str, row: str) -> None:
     # Log only the error's type, since its message can quote bytes of the payload.
     _logger.warning(
         "Skipped an unreadable beta row in workspace %d, project %s: %s (%s)",
+        current_workspace_id(),
+        project,
+        row,
+        type(error).__name__,
+    )
+
+
+def _log_cipher_unavailable(error: Exception, project: str, row: str) -> None:
+    _logger.warning(
+        "Left a beta row in place while the cipher is unavailable in workspace %d, "
+        "project %s: %s (%s)",
         current_workspace_id(),
         project,
         row,
@@ -698,8 +710,9 @@ class SqlAlchemyBetaFactoryStore:
 
         A claim extends an item's ``due_at`` to the end of its lease, so it comes back
         if it isn't acked or retried in time. Claims run per workspace, through the due
-        index. Items for projects whose gate is closed, or whose payload can't be
-        read, are dropped; items past their attempts become dead letters.
+        index. Items for projects whose gate is closed, or whose payload is corrupt,
+        are dropped; items past their attempts become dead letters. If the cipher is
+        unavailable, the item stays unchanged and the claim stops there.
         """
         spec, workspace, now = _queue(queue), current_workspace_id(), int(self._clock())
         table, until = SqlBetaFactoryQueue, now + spec.lease_seconds
@@ -723,6 +736,9 @@ class SqlAlchemyBetaFactoryStore:
             for row in list(session.execute(due)):
                 try:
                     payload = _payload(row[3])
+                except EnvelopeCipherUnavailableError as error:
+                    _log_cipher_unavailable(error, row.project_id, f"{queue} queue item {row.id}")
+                    break
                 except _UNREADABLE as error:
                     _log_skipped(error, row.project_id, f"{queue} queue item {row.id}")
                     session.execute(delete(table).where(*scope, table.id == row.id))
@@ -1209,8 +1225,8 @@ class SqlAlchemyBetaFactoryStore:
     ) -> None:
         """Replace an item that ran out of attempts with a dead-letter document.
 
-        The item is dropped instead when its counter cannot be read, its project's dead
-        letters are full, or it won't fit."""
+        A cipher outage leaves the item and its lease in place for another try. The item
+        is dropped when a counter is unreadable, dead letters are full, or it won't fit."""
         generation = item.attempts if generation is None else generation
         workspace, now = current_workspace_id(), int(self._clock())
         letter = {"v": 1, "queue": item.queue, "attempts": item.attempts, "item": item.payload}
@@ -1232,6 +1248,13 @@ class SqlAlchemyBetaFactoryStore:
         try:
             self._write("dead_letter_work", write)
         except (BetaUnreadableCounterError, BetaCapError, BetaValueTooLargeError) as exc:
+            if isinstance(exc, BetaUnreadableCounterError) and isinstance(
+                exc.__cause__, EnvelopeCipherUnavailableError
+            ):
+                _log_cipher_unavailable(
+                    exc.__cause__, item.project_id, f"{item.queue} queue item {item.id}"
+                )
+                return
             _logger.warning(
                 "Dropped beta work item %s of queue %s without a dead letter (%s)",
                 item.id,

@@ -376,6 +376,12 @@ const PAGE_SCRIPT = `
   const OPEN = ["pending", "queued", "running", "needs_input"];
   const NEEDS = ["needs_approval", "needs_input", "blocked"];
   const COLLS = ["climbs", "suggestions", "hypotheses", "tasks", "series"];
+  // The space bridge allows 240 requests per rolling minute. In steady state, first-page polls
+  // and the once-a-minute walks (staggered so they tend not to line up) stay near 100 per
+  // minute; the climb itself keeps the fastest poll. A budget test pins these numbers.
+  const POLL_INTERVAL_MS = { climbs: 3000, hypotheses: 5000, tasks: 5000, series: 15000, suggestions: 15000 };
+  const WALK_EVERY_MS = 60000;
+  const WALK_STAGGER_MS = 3000;
   // The host limits serialized action params to 8 KiB; leave 128 bytes of headroom.
   const ACTION_PARAMS_BUDGET = 8192 - 128;
   const ACTION_TEXT_FIELDS = { scan_sessions: ["hint", 500], evaluate_climb: ["context", 4000], revise_plan: ["feedback", 4000], start_climb: ["note", 4000], respond_to_task: ["text", 4000] };
@@ -631,7 +637,7 @@ const PAGE_SCRIPT = `
     pagination.watchEveryPage(collection, (items, complete) => {
       applySnapshot(name, items, complete);
       if (!loaded.__first && COLLS.every((n) => loaded[n])) { loaded.__first = true; scheduleRender(); }
-    }, { intervalMs: 3000, limit: 100, walkEveryMs: 12000, walkDelayMs: index * 300 });
+    }, { intervalMs: POLL_INTERVAL_MS[name], limit: 100, walkEveryMs: WALK_EVERY_MS, walkDelayMs: index * WALK_STAGGER_MS });
   });
 
   const { act, openAction, lastTracked, reconcileUnresolved } = createActionTools({

@@ -14,12 +14,14 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 
+from omnigent.db import envelope
 from omnigent.db.beta_factory_models import (
     SqlBetaFactoryDoc,
     SqlBetaFactoryEvent,
     SqlBetaFactoryQueue,
 )
 from omnigent.db.db_models import SqlProject, workspace_scope
+from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta import store as beta_store
@@ -31,6 +33,7 @@ from omnigent.factory.beta.store import (
     day_of,
 )
 from omnigent.factory.beta.workers import Pacing, run_purge, run_sweep
+from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import FakeClock, _docs, _statements
 
 pytestmark = pytest.mark.usefixtures("_beta_registry")
@@ -38,6 +41,22 @@ pytestmark = pytest.mark.usefixtures("_beta_registry")
 
 def _no_sleep(_seconds: float) -> None:
     pass
+
+
+def _raw_rows(store: SqlAlchemyBetaFactoryStore, model: Any, project: str) -> list[Any]:
+    table = model.__table__
+    columns = [
+        sa.type_coerce(column, sa.LargeBinary) if column.name == "payload" else column
+        for column in table.columns
+    ]
+    with store._engine.connect() as connection:
+        return list(
+            connection.execute(
+                sa.select(*columns)
+                .where(table.c.project_id == project)
+                .order_by(*table.primary_key.columns)
+            )
+        )
 
 
 def _in_parallel(work: Any, count: int = 2) -> list[Any]:
@@ -336,6 +355,112 @@ def test_claims_delete_unreadable_items_and_return_healthy_neighbors(
         assert letters[f"901:{damaged}".encode()][0]["item"]["secret"] == "private payload"
     else:
         assert letters == {}
+
+
+@pytest.mark.parametrize("readable_count", [0, 1])
+def test_claims_keep_items_while_the_cipher_is_unavailable(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    readable_count: int,
+) -> None:
+    cipher = _XorCipher()
+    monkeypatch.setattr(envelope, "_cipher", cipher)
+    queued = []
+    for n in range(3):
+        queued.append(store.enqueue("jobs", project, {"v": 1, "n": n, "secret": "private"}))
+        clock.now += 1
+    before = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
+    decrypt = cipher.decrypt
+    calls = 0
+
+    def unavailable(metadata: dict[str, str], ciphertext: bytes) -> bytes:
+        nonlocal calls
+        calls += 1
+        if calls > readable_count:
+            raise EnvelopeCipherUnavailableError("private payload and key-service details")
+        return decrypt(metadata, ciphertext)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cipher, "decrypt", unavailable)
+        claimed = store.claim("jobs")
+    assert [item.id for item in claimed] == queued[:readable_count]
+    assert calls == readable_count + 1
+    after = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
+    assert after.keys() == before.keys()
+    for item_id in queued[readable_count:]:
+        assert after[item_id] == before[item_id]
+    assert [record.getMessage() for record in caplog.records] == [
+        "Left a beta row in place while the cipher is unavailable "
+        f"in workspace 0, project {project}: "
+        f"jobs queue item {queued[readable_count]} (EnvelopeCipherUnavailableError)"
+    ]
+    assert all(record.exc_info is None for record in caplog.records)
+
+    recovered = store.claim("jobs")
+    assert [item.id for item in recovered] == queued[readable_count:]
+    assert [item.attempts for item in recovered] == [1] * len(recovered)
+    assert [item.payload["n"] for item in recovered] == list(range(readable_count, 3))
+    assert all(store.ack(item) for item in claimed + recovered)
+    assert _raw_rows(store, SqlBetaFactoryQueue, project) == []
+
+
+@pytest.mark.parametrize("readable_count", [1, 2])
+def test_dead_letters_retry_after_a_counter_cipher_outage(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    readable_count: int,
+) -> None:
+    cipher = _XorCipher()
+    monkeypatch.setattr(envelope, "_cipher", cipher)
+    # Seed both counters so dead-letter creation must decrypt them.
+    seeded = store.enqueue("jobs", project, {"v": 1})
+    for _ in range(3):
+        [item] = store.claim("jobs")
+        clock.now += 61
+    store.retry(item)
+    before = _raw_rows(store, SqlBetaFactoryDoc, project)
+    queued = store.enqueue("jobs", project, {"v": 1, "secret": "private"})
+    for _ in range(3):
+        [item] = store.claim("jobs")
+        clock.now += 61
+    decrypt = cipher.decrypt
+    calls = 0
+
+    def unavailable(metadata: dict[str, str], ciphertext: bytes) -> bytes:
+        nonlocal calls
+        calls += 1
+        if calls > readable_count:
+            raise EnvelopeCipherUnavailableError("private payload and key-service details")
+        return decrypt(metadata, ciphertext)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cipher, "decrypt", unavailable)
+        assert store.claim("jobs") == []
+    [remaining] = _raw_rows(store, SqlBetaFactoryQueue, project)
+    assert remaining.id == queued and remaining.attempts == 3
+    assert remaining.lease_until == remaining.due_at == clock.now + 60
+    assert _raw_rows(store, SqlBetaFactoryDoc, project) == before
+    assert store.claim("jobs") == []
+    assert _raw_rows(store, SqlBetaFactoryQueue, project) == [remaining]
+    assert "private" not in caplog.text
+    clock.now += 61
+    assert store.claim("jobs") == []
+    assert _raw_rows(store, SqlBetaFactoryQueue, project) == []
+    letters = _docs(db_uri, project, DEAD_LETTER_KIND_CODE)
+    assert set(letters) == {f"901:{seeded}".encode(), f"901:{queued}".encode()}
+    assert letters[f"901:{queued}".encode()][0] == {
+        "v": 1,
+        "queue": "jobs",
+        "attempts": 3,
+        "item": {"v": 1, "secret": "private"},
+    }
 
 
 @pytest.mark.parametrize("attempt", [1, 3], ids=["retry", "dead-letter"])

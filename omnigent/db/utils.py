@@ -742,6 +742,10 @@ def _get_current_db_revision(engine: Engine) -> str | tuple[str, ...] | None:
             return heads[0] if len(heads) == 1 else heads
 
 
+_migration_heads: dict[tuple[str, tuple[str, ...], bool, bool], str] = {}
+_migration_heads_lock = threading.Lock()
+
+
 def _get_head_db_revision(db_uri: str) -> str:
     """
     Return the head Alembic revision for our migrations directory.
@@ -756,16 +760,34 @@ def _get_head_db_revision(db_uri: str) -> str:
     :returns: The head revision hash, e.g. ``"c9d3a1f2e4b5"``.
     :raises RuntimeError: If no head revision is defined.
     """
+    from alembic import util
     from alembic.script import ScriptDirectory
 
     config = _build_alembic_config(db_uri)
     script = ScriptDirectory.from_config(config)
-    head = script.get_current_head()
-    if head is None:
-        raise RuntimeError(
-            "No Alembic head revision found — the migrations directory appears to be empty."
-        )
-    return head
+    location = Path(script.dir).resolve()
+    version_locations = tuple(
+        str(Path(util.coerce_resource_to_filename(path)).resolve())
+        for path in (script.version_locations or (str(location / "versions"),))
+    )
+    key = (
+        str(location),
+        version_locations,
+        script.sourceless,
+        getattr(script, "recursive_version_locations", False),
+    )
+    # Building the revision map reloads every migration module, which costs
+    # time and, under coverage, memory.
+    with _migration_heads_lock:
+        if key not in _migration_heads:
+            head = script.get_current_head()
+            if head is None:
+                raise RuntimeError(
+                    "No Alembic head revision found — "
+                    "the migrations directory appears to be empty."
+                )
+            _migration_heads[key] = head
+        return _migration_heads[key]
 
 
 def _verify_db_revision_is_supported(

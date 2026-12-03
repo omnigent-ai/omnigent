@@ -275,13 +275,17 @@ def test_a_factory_project_needs_the_flag_and_the_opt_in(db_uri: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("residual_shares", [0, 200, 201])
+@pytest.mark.parametrize(
+    ("residual_shares", "external_provider"),
+    [(0, False), (200, False), (201, False), (200, True), (201, True)],
+)
 async def test_a_large_board_is_removed_over_retries_before_its_project(
     client_for: Any,
     db_uri: str,
     beta_doc_kind: str,
     monkeypatch: pytest.MonkeyPatch,
     residual_shares: int,
+    external_provider: bool,
 ) -> None:
     monkeypatch.setattr(runtime_module, "PROJECT_DELETE_MAX_BATCHES", 1)
     app, client = client_for("factory")
@@ -302,6 +306,7 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
                     for index in range(residual_shares - 1)
                 ],
             )
+    if external_provider:
         # A supported provider change leaves grants from the former SQL provider.
         monkeypatch.setattr(app.state.factory, "_access_provider", DefaultProjectAccessProvider())
     tickets = SqlAlchemyProjectTicketStore(db_uri)
@@ -445,7 +450,8 @@ async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["clear", "rewind", "native"])
 @pytest.mark.parametrize(
-    "identity_state", ["live", "deleted_identity", "deleted_project", "stale", "pending"]
+    "identity_state",
+    ["live", "deleted_identity", "deleted_project", "globally_disabled", "stale", "pending"],
 )
 async def test_role_continuations_detach_only_deleted_identities(
     client_for: Any,
@@ -474,7 +480,12 @@ async def test_role_continuations_detach_only_deleted_identities(
     identities = app.state.factory.identities
     identity = identities.create_identity(project_id, actor_user_id=None, name="Reviewer")
     store = SqlAlchemyConversationStore(db_uri)
-    source_id = await create_placed_session(client, store, host=False)
+    source_id = await create_placed_session(
+        client,
+        store,
+        host=False,
+        executor={"config": {"harness": "claude-sdk", "permission_mode": "default"}},
+    )
     store.set_conversation_project(source_id, project_id)
     store.update_conversation(
         source_id,
@@ -489,6 +500,8 @@ async def test_role_continuations_detach_only_deleted_identities(
     elif identity_state == "deleted_project":
         deleted = await client.delete(f"/v1/projects/{project_id}")
         assert deleted.status_code == 200, deleted.text
+    elif identity_state == "globally_disabled":
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     elif identity_state == "stale":
         assert identities.set_active_session(project_id, identity.id, winner, expected=source_id)
     elif identity_state == "pending":
@@ -496,20 +509,23 @@ async def test_role_continuations_detach_only_deleted_identities(
     source = store.get_conversation(source_id)
     assert source is not None
 
-    async with install_live_runner(app, monkeypatch):
-        if command == "native":
-            token = f"runner-{uuid.uuid4().hex}"
-            store.replace_runner_id(source_id, token_bound_runner_id(token))
-            response = await client.post(
-                "/v1/sessions",
-                json={
-                    "agent_id": source.agent_id,
-                    "labels": {ROLE_CONTINUATION_SOURCE_LABEL_KEY: source_id, **source.labels},
-                },
-                headers={RUNNER_TUNNEL_TOKEN_HEADER: token},
-            )
-        else:
-            response = await continue_session(client, store, source_id, command)
+    with recorded_statements(db_uri) as statements:
+        async with install_live_runner(app, monkeypatch):
+            if command == "native":
+                token = f"runner-{uuid.uuid4().hex}"
+                store.replace_runner_id(source_id, token_bound_runner_id(token))
+                response = await client.post(
+                    "/v1/sessions",
+                    json={
+                        "agent_id": source.agent_id,
+                        "labels": {ROLE_CONTINUATION_SOURCE_LABEL_KEY: source_id, **source.labels},
+                    },
+                    headers={RUNNER_TUNNEL_TOKEN_HEADER: token},
+                )
+            else:
+                response = await continue_session(client, store, source_id, command)
+    if identity_state == "globally_disabled":
+        assert not any("project_identities" in statement for statement in statements)
     active = identities.get_identity(project_id, identity.id)
     if identity_state in ("stale", "pending"):
         expected = 400 if command == "native" and identity_state == "pending" else 409
@@ -529,7 +545,10 @@ async def test_role_continuations_detach_only_deleted_identities(
         assert active is not None and active.active_session_id == successor.id
         assert successor.labels[PROJECT_IDENTITY_LABEL_KEY] == identity.id
     else:
-        assert active is None
+        if identity_state == "globally_disabled":
+            assert active is not None and active.active_session_id == source_id
+        else:
+            assert active is None
         assert PROJECT_IDENTITY_LABEL_KEY not in successor.labels
         assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in successor.labels
     if command != "native":
