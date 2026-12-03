@@ -30,6 +30,7 @@ import { useFileContent } from "@/hooks/useFileContent";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useStickyScroll } from "@/lib/fileViewPreferences";
+import { isVideoFile } from "@/lib/video";
 import { fileContentText } from "@/lib/workspaceSidebarSource";
 import { isFileComment } from "@/lib/localReviewComments";
 import { isOwnerLevel } from "@/lib/permissionsApi";
@@ -91,6 +92,7 @@ export function showsInFileViewer(path: string, contentType: string | null | und
     isImageFile(path, contentType) ||
     isPdfFile(path, contentType) ||
     isModelFile(path, contentType) ||
+    isVideoFile(path, contentType) ||
     isBinaryPath(path)
   );
 }
