@@ -53,6 +53,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 
 _SEARCHER = "searcher@example.com"
 
@@ -9660,36 +9661,33 @@ def test_get_items_reads_the_persisted_items_in_one_query(
     """``get_items`` returns only this conversation's items, from one SELECT."""
     conv = conversation_store.create_conversation()
     other = conversation_store.create_conversation()
-    present, foreign, missing = "ab" * 16, "ef" * 16, "01" * 16
-    for conversation_id, stable_id in ((conv.id, present), (other.id, foreign)):
+    first, second, foreign, missing = "ab" * 16, "cd" * 16, "ef" * 16, "01" * 16
+    for conversation_id, stable_id in ((conv.id, first), (conv.id, second), (other.id, foreign)):
         conversation_store.append(
             conversation_id,
             [
                 NewConversationItem(
                     type="message",
                     response_id=f"resp_{stable_id}",
-                    data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": stable_id}]
+                    ),
                     stable_id=stable_id,
                 )
             ],
         )
-    selects = []
 
-    def capture(_conn, _cursor, statement, _params, _context, _executemany):
-        if statement.lstrip().upper().startswith("SELECT"):
-            selects.append(statement)
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        found = conversation_store.get_items(conv.id, [first, foreign, missing, second, first])
+    assert len([sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]) == 1
+    assert set(found) == {first, second}
+    for stable_id, item in found.items():
+        assert isinstance(item.data, MessageData)
+        assert item.data.content == [{"type": "input_text", "text": stable_id}]
 
-    event.listen(conversation_store._conv_engine, "after_cursor_execute", capture)
-    try:
-        found = conversation_store.get_items(conv.id, [present, foreign, missing, present])
-    finally:
-        event.remove(conversation_store._conv_engine, "after_cursor_execute", capture)
-
-    assert list(found) == [present]
-    assert isinstance(found[present].data, MessageData)
-    assert found[present].data.content == [{"type": "input_text", "text": "hi"}]
-    assert len(selects) == 1
-    assert conversation_store.get_items(conv.id, []) == {}
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        assert conversation_store.get_items(conv.id, []) == {}
+    assert not [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
 
 
 def test_append_without_stable_id_still_duplicates(
