@@ -391,18 +391,20 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.get(ticket_path + "/pull-requests/status")
     async def pull_request_statuses(
-        request: Request, ticket_id: TicketId, caller: reader
+        request: Request, ticket_id: TicketId, caller: person
     ) -> dict[str, Any]:
-        """Live GitHub state and CI of the ticket's linked pull requests, read-only.
+        """Live GitHub state and CI of the ticket's linked pull requests, read-only, for a
+        person: agents don't read GitHub through it with their user's account.
 
         Read as the caller's connected GitHub account, else without credentials, and
-        cached a minute per account. A PR GitHub won't show is left out; its link stays.
+        cached per account. A PR GitHub won't show is left out; its link stays.
         """
         linked = await run(request, caller, tickets.pull_requests, ticket_id)
+        urls = [pr["url"] for pr in linked["data"]]
+        if not any(github_pr_status.is_github_pull_request(url) for url in urls):
+            return {"object": "list", "data": []}
         scope, token = await github_pr_status.viewer_credential(request.app.state, caller.user_id)
-        statuses = await github_pr_status.pull_request_statuses(
-            [pr["url"] for pr in linked["data"]], scope=scope, token=token
-        )
+        statuses = await github_pr_status.pull_request_statuses(urls, scope=scope, token=token)
         return {"object": "list", "data": statuses}
 
     @router.get(ticket_path + "/sessions")

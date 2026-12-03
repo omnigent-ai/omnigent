@@ -675,3 +675,8 @@ async def test_pull_request_status_reads_as_the_viewer_and_holds_the_board_level
     ).status_code == 403
     unknown = f"{board}/{uuid.uuid4().hex}/pull-requests"
     assert (await client.get(unknown, headers=AS_ALICE)).status_code == 404
+    # Agents list the links but don't read GitHub through the server as their user.
+    agent = _from_agent(db_uri, ALICE)
+    assert (await client.get(f"{ticket}/pull-requests", headers=agent)).status_code == 200
+    assert (await client.get(status_path, headers=agent)).status_code == 403
+    assert len(asked) == 2

@@ -31,10 +31,13 @@ function statePill(status: TicketPullRequestStatus): Pill {
   return { label, className: key === "merged" ? className : NEUTRAL, Icon: null };
 }
 
-/** CI for an open PR: failing beats running beats passing; none when it ran no checks. */
+/**
+ * CI for an open PR: failing beats running beats passing; none when it ran no checks.
+ * Passing needs every check read: an unread one may be failing.
+ */
 function checksPill(status: TicketPullRequestStatus): Pill | null {
   if (status.state !== "OPEN" || status.checks_supported === false) return null;
-  const { failing, pending, total } = status.checks;
+  const { failing, pending, total, partial } = status.checks;
   if (failing > 0)
     return {
       label: `${failing} ${failing === 1 ? "check" : "checks"} failing`,
@@ -42,7 +45,8 @@ function checksPill(status: TicketPullRequestStatus): Pill | null {
       Icon: CircleXIcon,
     };
   if (pending > 0) return { label: "Checks running", className: AMBER, Icon: CircleDotIcon };
-  if (total > 0) return { label: "Checks passing", className: GREEN, Icon: CircleCheckIcon };
+  if (total > 0 && !partial)
+    return { label: "Checks passing", className: GREEN, Icon: CircleCheckIcon };
   return null;
 }
 

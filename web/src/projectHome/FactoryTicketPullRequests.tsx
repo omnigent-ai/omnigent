@@ -1,7 +1,7 @@
 // A ticket's linked pull requests: each stays a link, and shows its live GitHub state
 // and CI once the server reads them.
 
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { ExternalLinkIcon, GitPullRequestIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -39,11 +39,18 @@ export function FactoryTicketPullRequests({
         throw error;
       }),
   });
-  const pullRequests = linked.data?.data ?? [];
+  // Only HTTP links render; the server stores no other kind.
+  const pullRequests = (linked.data?.data ?? []).flatMap(({ url }) => {
+    const parsed = parseHttpUrl(url);
+    return parsed ? [{ url, parsed }] : [];
+  });
   const statuses = useQuery({
-    queryKey: [...listKey, "status"],
+    // A newly linked pull request reads its status at once, not when the last read goes stale.
+    queryKey: [...listKey, "status", pullRequests.map(({ url }) => url)],
     queryFn: () => getTicketPullRequestStatuses(projectId, ticketId),
     enabled: pullRequests.length > 0,
+    // Earlier statuses stay while it reads; the new link shows plain until its own arrives.
+    placeholderData: keepPreviousData,
     staleTime: PULL_REQUEST_STATUS_STALE_MS,
     retry: false,
   });
@@ -63,9 +70,9 @@ export function FactoryTicketPullRequests({
     <section aria-label="Pull requests" className="flex flex-col gap-1.5">
       <h3 className="text-sm font-medium text-muted-foreground">Pull requests</h3>
       <ul className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/60">
-        {pullRequests.map(({ url }) => (
+        {pullRequests.map(({ url, parsed }) => (
           <li key={url}>
-            <PullRequestLink url={url} status={byUrl.get(url)} />
+            <PullRequestLink url={url} parsed={parsed} status={byUrl.get(url)} />
           </li>
         ))}
       </ul>
@@ -78,9 +85,15 @@ export function FactoryTicketPullRequests({
   );
 }
 
-function PullRequestLink({ url, status }: { url: string; status?: TicketPullRequestStatus }) {
-  const parsed = parseHttpUrl(url);
-  if (!parsed) return null;
+function PullRequestLink({
+  url,
+  parsed,
+  status,
+}: {
+  url: string;
+  parsed: URL;
+  status?: TicketPullRequestStatus;
+}) {
   const path = PULL_REQUEST_PATH.exec(parsed.pathname);
   const label = path ? `${path[1]} #${path[2]}` : `${parsed.host}${parsed.pathname}`;
   return (

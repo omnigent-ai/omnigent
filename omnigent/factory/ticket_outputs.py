@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.git_providers import resolve_pr_url
 
 OUTPUT_EVENT = "output"
 PULL_REQUEST_OUTPUT = "pull_request"
@@ -19,7 +20,10 @@ OUTPUT_TYPES = (PULL_REQUEST_OUTPUT,)
 #: Most outputs one comment or edit adds.
 OUTPUTS_MAX = 10
 OUTPUT_URL_MAX_CHARS = 2_048
-_PULL_REQUEST_PATH = re.compile(r"(.+/(?:pull|pull-requests|merge_requests)/[1-9][0-9]*)(?:/.*)?$")
+# Another code host's pull request, up to its number.
+_PULL_REQUEST_PATH = re.compile(
+    r"(.+?/(?:pull|pull-requests|merge_requests)/[1-9][0-9]*)(?:/.*)?$"
+)
 
 
 def _invalid(message: str) -> OmnigentError:
@@ -27,8 +31,8 @@ def _invalid(message: str) -> OmnigentError:
 
 
 def pull_request_url(url: str) -> str:
-    """*url* as one pull request's canonical link: its host in lower case, without
-    credentials, query, fragment or a page under the pull request.
+    """*url* as one pull request's canonical link: a known provider's own canonical URL,
+    else with its host in lower case and no query, fragment or page under the pull request.
 
     :raises OmnigentError: ``INVALID_INPUT`` when *url* isn't a pull request link.
     """
@@ -44,6 +48,9 @@ def pull_request_url(url: str) -> str:
         raise _invalid(f"A pull request link has at most {OUTPUT_URL_MAX_CHARS} characters")
     if parts.username is not None or parts.password is not None or re.search(r"\s", text):
         raise _invalid("A pull request link can't hold credentials or spaces")
+    known = resolve_pr_url(text)
+    if known is not None:
+        return known.url
     path = _PULL_REQUEST_PATH.match(parts.path)
     if path is None:
         raise _invalid(

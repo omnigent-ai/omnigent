@@ -1,8 +1,9 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { factoryKeys } from "@/lib/factoryApi";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { FactoryTicketPullRequests } from "./FactoryTicketPullRequests";
 
@@ -41,10 +42,13 @@ function renderWithClient(node: ReactNode) {
       <MemoryRouter>{node}</MemoryRouter>
     </QueryClientProvider>,
   );
+  return client;
 }
 
 function renderSection() {
-  renderWithClient(<FactoryTicketPullRequests projectId={PROJECT_ID} ticketId={TICKET_ID} />);
+  return renderWithClient(
+    <FactoryTicketPullRequests projectId={PROJECT_ID} ticketId={TICKET_ID} />,
+  );
 }
 
 const linked = (urls: string[], hasMore = false): Reply => [
@@ -120,6 +124,47 @@ describe("FactoryTicketPullRequests", () => {
     // GitHub shows no status for another code host's link, which stays plain.
     expect(shownElsewhere).toHaveTextContent("Pull request on gitlab.example.com");
     expect(within(shownElsewhere).queryByTestId("pr-status-pills")).not.toBeInTheDocument();
+  });
+
+  it("reads status again for a newly linked pull request, keeping the shown ones", async () => {
+    let urls = [OPEN];
+    let answer: (reply: Reply) => void = () => undefined;
+    let reads = 0;
+    const requested = serve({
+      [`${TICKET}/pull-requests`]: () => linked(urls),
+      [`${TICKET}/pull-requests/status`]: () => {
+        reads += 1;
+        if (reads === 1) return [200, { object: "list", data: [prStatus(OPEN)] }];
+        return new Promise<Reply>((resolve) => {
+          answer = resolve;
+        });
+      },
+    });
+    const client = renderSection();
+    const [open] = await rows();
+    expect(await within(open).findByTestId("pr-status-pills")).toHaveTextContent(/^Open$/);
+
+    // Only the listing refreshes, as after a write; the status follows its new links.
+    urls = [OPEN, MERGED];
+    act(() => {
+      void client.invalidateQueries({
+        queryKey: [...factoryKeys.ticket(PROJECT_ID, TICKET_ID), "pull-requests"],
+        exact: true,
+      });
+    });
+    await waitFor(() => expect(reads).toBe(2));
+    const [stillOpen, added] = await rows();
+    expect(within(stillOpen).getByTestId("pr-status-pills")).toHaveTextContent(/^Open$/);
+    expect(added).toHaveTextContent("Pull request on github.com");
+    await act(async () => {
+      answer([
+        200,
+        { object: "list", data: [prStatus(OPEN), prStatus(MERGED, { state: "MERGED" })] },
+      ]);
+    });
+    const [, merged] = await rows();
+    expect(await within(merged).findByTestId("pr-status-pills")).toHaveTextContent(/^Merged$/);
+    expect(requested.filter((path) => path.endsWith("/status"))).toHaveLength(2);
   });
 
   it("keeps plain links when GitHub can't be read", async () => {

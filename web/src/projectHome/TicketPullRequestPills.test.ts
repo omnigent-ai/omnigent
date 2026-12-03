@@ -35,6 +35,21 @@ describe("ticketPullRequestPills", () => {
       ["Draft", "Checks running"],
     ],
     [
+      "partly read passing",
+      { checks: { failing: 0, pending: 0, total: 3, partial: true } },
+      ["Open"],
+    ],
+    [
+      "partly read failing",
+      { checks: { failing: 1, pending: 0, total: 3, partial: true } },
+      ["Open", "1 check failing"],
+    ],
+    [
+      "partly read running",
+      { checks: { failing: 0, pending: 2, total: 3, partial: true } },
+      ["Open", "Checks running"],
+    ],
+    [
       "conflicts",
       { merge_state_status: "dirty", checks: { failing: 0, pending: 0, total: 2 } },
       ["Open", "Merge conflicts", "Checks passing"],

@@ -175,9 +175,10 @@ handoff, not a reason to park a ticket.
 A new or replacement Lead session has none of the previous one's memory, so rebuild your
 state from the open tickets before you act. Read every page of
 `omnigent_factory__ticket_list`, and read each unfinished ticket with
-`omnigent_factory__ticket_get`. Its comments hold the findings and decisions so far and
-the links to its pull requests, `omnigent_factory__ticket_sessions` shows who has worked
-on it, and its open ask shows what is waiting on a person. If the project is linked to
+`omnigent_factory__ticket_get`. Its comments hold the findings and decisions so far, the
+`output` events in `omnigent_factory__ticket_events` link its pull requests,
+`omnigent_factory__ticket_sessions` shows who has worked on it, and its open ask shows
+what is waiting on a person. If the project is linked to
 Slack, its duplicate check keeps a thread from getting the same reply twice, so catching
 up on threads is safe.
 

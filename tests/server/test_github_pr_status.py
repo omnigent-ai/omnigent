@@ -100,9 +100,17 @@ async def test_unreachable_github_gives_no_status_and_is_cached() -> None:
     assert await _one(fetch=fetch, now=lambda: clock[0]) is None
     assert await _one(fetch=fetch, now=lambda: clock[0]) is None
     assert calls == [PR_PATH]
+    # An account's reads go stale sooner than the shared ones made without credentials.
     clock[0] += github_pr_status.CACHE_TTL_S + 1
     await _one(fetch=fetch, now=lambda: clock[0])
-    assert calls == [PR_PATH, PR_PATH]
+    assert calls == [PR_PATH]
+    await _one(scope="user:alice", fetch=fetch, now=lambda: clock[0])
+    clock[0] += github_pr_status.CACHE_TTL_S + 1
+    await _one(scope="user:alice", fetch=fetch, now=lambda: clock[0])
+    assert calls == [PR_PATH, PR_PATH, PR_PATH]
+    clock[0] += github_pr_status.PUBLIC_CACHE_TTL_S
+    await _one(fetch=fetch, now=lambda: clock[0])
+    assert calls == [PR_PATH, PR_PATH, PR_PATH, PR_PATH]
 
 
 async def test_only_github_pr_urls_are_read() -> None:
@@ -121,7 +129,7 @@ async def test_expired_entries_are_pruned_on_write() -> None:
     _, fetch = _reader({})
     clock = [0.0]
     await _one(fetch=fetch, now=lambda: clock[0])
-    clock[0] += github_pr_status.CACHE_TTL_S + 1
+    clock[0] += github_pr_status.PUBLIC_CACHE_TTL_S + 1
     await _one("https://github.com/example/repo/pull/8", fetch=fetch, now=lambda: clock[0])
     assert github_pr_status._cache.keys() == [(PUBLIC, "https://github.com/example/repo/pull/8")]
 
@@ -136,34 +144,98 @@ async def test_each_account_reads_and_caches_its_own_statuses() -> None:
     assert public_calls == [PR_PATH, PR_PATH] and alice_calls == [PR_PATH]
 
 
-async def test_reads_go_as_the_viewer_then_without_credentials() -> None:
+async def test_unknown_conclusions_fail_and_draft_conflicts_show() -> None:
+    _, fetch = _reader(
+        {
+            PR_PATH: _pr(draft=True, mergeable=False, mergeable_state="draft"),
+            RUNS_PATH: {
+                "total_count": 4,
+                "check_runs": [
+                    {"status": "completed", "conclusion": "success"},
+                    {"status": "completed", "conclusion": "skipped"},
+                    {"status": "completed", "conclusion": "neutral"},
+                    {"status": "completed", "conclusion": "startup_failure"},
+                ],
+            },
+            STATUS_PATH: {"statuses": []},
+        }
+    )
+    status = await _one(fetch=fetch)
+    assert status is not None and status["merge_state_status"] == "DIRTY"
+    assert status["checks"] == {"failing": 1, "pending": 0, "total": 4, "partial": False}
+
+
+def _github(handler: Any) -> httpx.MockTransport:
+    return httpx.MockTransport(handler)
+
+
+async def test_reads_go_as_the_viewer_then_publicly_only_when_the_token_cant_see() -> None:
     seen: list[tuple[str, str | None]] = []
+    answers = {"Bearer hidden": 404, "Bearer broken": 502}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen.append((request.url.path, request.headers.get("Authorization")))
-        if request.url.path == f"/{PR_PATH}" and request.headers.get("Authorization"):
-            return httpx.Response(404)
-        if request.url.path == f"/{PR_PATH}":
-            return httpx.Response(200, json=_pr(state="closed"))
-        return httpx.Response(500)
+        auth = request.headers.get("Authorization")
+        seen.append((request.url.path, auth))
+        if request.url.path != f"/{PR_PATH}":
+            return httpx.Response(500)
+        if auth is not None:
+            return httpx.Response(answers[auth])
+        return httpx.Response(200, json=_pr(state="closed"))
 
-    status = await _one(scope="user:alice", token="t0ken", transport=httpx.MockTransport(handler))
-    assert status is not None and status["state"] == "CLOSED"
-    assert seen == [(f"/{PR_PATH}", "Bearer t0ken"), (f"/{PR_PATH}", None)]
+    hidden = await _one(scope="user:a", token="hidden", transport=_github(handler))
+    assert hidden is not None and hidden["state"] == "CLOSED"
+    assert seen == [(f"/{PR_PATH}", "Bearer hidden"), (f"/{PR_PATH}", None)]
+    # A GitHub error isn't retried without credentials, which would spend the shared allowance.
+    seen.clear()
+    assert await _one(scope="user:b", token="broken", transport=_github(handler)) is None
+    assert seen == [(f"/{PR_PATH}", "Bearer broken")]
 
 
-async def test_viewer_credential_uses_only_the_viewers_own_connection() -> None:
-    class Connections:
-        def get(self, user_id: str, with_tokens: bool = False) -> Any:
-            if user_id != "alice@example.com":
-                return None
-            return SimpleNamespace(access_token="t0ken", token_expires_at=None)
+async def test_a_spent_public_allowance_pauses_public_reads_until_it_resets() -> None:
+    seen: list[str] = []
 
-    off = SimpleNamespace(github_store=None, github_client=None)
-    assert await github_pr_status.viewer_credential(off, "alice@example.com") == (PUBLIC, None)
-    on = SimpleNamespace(github_store=Connections(), github_client=object())
-    assert await github_pr_status.viewer_credential(on, "alice@example.com") == (
-        "user:alice@example.com",
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        headers = {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "4102444800"}
+        return httpx.Response(403, headers=headers)
+
+    assert await _one(transport=_github(handler)) is None
+    other = "https://github.com/example/repo/pull/8"
+    assert await _one(other, transport=_github(handler)) is None
+    assert seen == [f"/{PR_PATH}"]
+
+
+class _Connections:
+    """Stored GitHub connections; a refresh would need a client, which none of these get."""
+
+    def __init__(self, **connections: Any) -> None:
+        self.connections = connections
+
+    def get(self, user_id: str, with_tokens: bool = False) -> Any:
+        return self.connections.get(user_id)
+
+
+def _connection(token: str, github_user_id: int, expires_at: int | None = None) -> Any:
+    return SimpleNamespace(
+        access_token=token, token_expires_at=expires_at, github_user_id=github_user_id
+    )
+
+
+async def test_viewer_credential_uses_the_viewers_own_unexpired_token_unrefreshed() -> None:
+    store = _Connections(
+        alice=_connection("t0ken", 11),
+        local=_connection("l0cal", 12),
+        bob=_connection("expired", 13, expires_at=1),
+    )
+    off = SimpleNamespace(github_store=None)
+    assert await github_pr_status.viewer_credential(off, "alice") == (PUBLIC, None)
+    on = SimpleNamespace(github_store=store)
+    assert await github_pr_status.viewer_credential(on, "alice") == (
+        "user:alice:github:11",
         "t0ken",
     )
-    assert await github_pr_status.viewer_credential(on, "bob@example.com") == (PUBLIC, None)
+    # A single-user server's caller reads as its local connection.
+    assert await github_pr_status.viewer_credential(on, None) == ("user:local:github:12", "l0cal")
+    # An expired token reads publicly rather than being refreshed here.
+    assert await github_pr_status.viewer_credential(on, "bob") == (PUBLIC, None)
+    assert await github_pr_status.viewer_credential(on, "carol") == (PUBLIC, None)
