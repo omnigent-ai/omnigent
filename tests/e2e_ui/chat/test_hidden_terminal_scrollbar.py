@@ -215,6 +215,8 @@ def test_hidden_terminal_scrollbar_never_paints_over_foreground(
             "data-state", "connected", timeout=20_000
         )
         assert len(sockets) == 1
+        # xterm hides an idle scrollbar 500 ms after output unless the terminal is hovered.
+        surface.locator(".xterm-screen").hover()
         _emit_output(page, surface, sockets[0])
         slider = surface.locator(_SLIDER)
         assert slider.evaluate(_PAINT)["opacity"] > 0.99
