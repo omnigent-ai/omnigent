@@ -444,6 +444,18 @@ describe("omnigent SDK runtime", () => {
         message:
           "Omnigent could not reach the server. The change may still have been applied; retry with the same idempotency key.",
       });
+
+      // Retrying with the failed call's key sends that key, and the original result comes back.
+      const retry = client.data
+        .collection("cards")
+        .create({ title: "x" }, { idempotencyKey: "add-1" });
+      expect(lastFrameMessage(hostPort)).toMatchObject({ params: { operationId: "add-1" } });
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: true,
+        result: { id: "c1", value: { title: "x" }, version: "v1" },
+      });
+      await expect(retry).resolves.toMatchObject({ id: "c1" });
     });
 
     it("does not add that note to a refused change", async () => {
