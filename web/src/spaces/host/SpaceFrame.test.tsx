@@ -740,12 +740,14 @@ describe("SpaceFrame", () => {
     interface Counts {
       local: Record<string, number>;
       server: Record<string, number>;
+      /** When the server's rows last changed; a change reloads their snapshots. */
+      serverUpdatedAt?: number;
     }
-    const sidebarFor = ({ local, server }: Counts) =>
+    const sidebarFor = ({ local, server, serverUpdatedAt = 1_700_000_000 }: Counts) =>
       ({
         inboxRows: Object.entries(local).map(([id, count]) => row(id, count)),
         serverInboxRows: Object.entries(server).map(([id, count], index) =>
-          row(id, count, 1_700_000_000 + index),
+          row(id, count, serverUpdatedAt + index),
         ),
       }) as never;
 
@@ -900,6 +902,173 @@ describe("SpaceFrame", () => {
         });
       });
       await showsThePrompt("s1", "child");
+    });
+
+    it("reports a child session whose prompt only its parent's row mirrors, and answers the child", async () => {
+      // Only the parent is a sidebar row; its snapshot carries the child's prompt.
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } },
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      const { allow, show, responseFor, eventsOf, setCounts } = connectWithPendingInput({
+        local: { parent: 1 },
+        server: { parent: 1 },
+      });
+      await allow("p1");
+      await waitFor(() =>
+        expect(responseFor("p1")).toMatchObject({
+          result: {
+            items: expect.arrayContaining([
+              expect.objectContaining({ sessionId: "parent", kind: "permission" }),
+              expect.objectContaining({ sessionId: "child", kind: "permission", count: 1 }),
+            ]),
+          },
+        }),
+      );
+      const token = await show("s1", "child");
+      expect(responseFor("s1")).toMatchObject({ ok: true });
+      const popover = await screen.findByTestId("space-pending-input-popover");
+      await waitFor(() => expect(popover).toHaveTextContent("Deploy to staging?"));
+      await waitFor(() =>
+        expect(within(popover).getByTestId("space-pending-input-cards")).toHaveAttribute(
+          "data-armed",
+        ),
+      );
+      fireEvent.click(
+        await within(popover).findByRole("button", { name: /^(Accept|Approve|Allow)/ }),
+      );
+      // The answer goes to the session that owns the prompt, not the row that mirrors it.
+      await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalled());
+      expect(vi.mocked(sessionsApi.approve).mock.calls[0][0]).toBe("child");
+      // Once the parent no longer mirrors it, the child counts as answered.
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 0 }, server: { parent: 0 } });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: true }),
+        ]),
+      );
+    });
+
+    it("keeps a mirrored child's card while its answer is in flight, and back after it fails", async () => {
+      let rejectAnswer: (error: Error) => void = () => undefined;
+      vi.mocked(sessionsApi.approve).mockReturnValue(
+        new Promise((_resolve, reject) => {
+          rejectAnswer = reject;
+        }),
+      );
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } },
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      const { allow, show, responseFor, eventsOf, setCounts } = connectWithPendingInput({
+        local: { parent: 1 },
+        server: { parent: 1 },
+      });
+      await allow("p1");
+      await waitFor(() =>
+        expect(responseFor("p1")).toMatchObject({
+          result: {
+            items: expect.arrayContaining([expect.objectContaining({ sessionId: "child" })]),
+          },
+        }),
+      );
+      await show("s1", "child");
+      const popover = await screen.findByTestId("space-pending-input-popover");
+      await waitFor(() =>
+        expect(within(popover).getByTestId("space-pending-input-cards")).toHaveAttribute(
+          "data-armed",
+        ),
+      );
+      fireEvent.click(
+        await within(popover).findByRole("button", { name: /^(Accept|Approve|Allow)/ }),
+      );
+      await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalled());
+      // The answer in flight drops the parent's local count; the server still counts it.
+      setCounts({ local: { parent: 0 }, server: { parent: 1 } });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+
+      await act(async () => {
+        rejectAnswer(new Error("offline"));
+        await Promise.resolve();
+      });
+      setCounts({ local: { parent: 1 }, server: { parent: 1 } });
+      await waitFor(() =>
+        expect(
+          within(screen.getByTestId("space-pending-input-popover")).getByRole("button", {
+            name: /^(Accept|Approve|Allow)/,
+          }),
+        ).toBeEnabled(),
+      );
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+    });
+
+    it("keeps a mirrored child's card open while its parent's snapshot reloads or fails", async () => {
+      const mirrored = { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } };
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [mirrored],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      const { allow, show, eventsOf, responseFor, setCounts } = connectWithPendingInput({
+        local: { parent: 1 },
+        server: { parent: 1 },
+      });
+      await allow("p1");
+      await waitFor(() =>
+        expect(responseFor("p1")).toMatchObject({
+          result: {
+            items: expect.arrayContaining([expect.objectContaining({ sessionId: "child" })]),
+          },
+        }),
+      );
+      await show("s1", "child");
+      await screen.findByTestId("space-pending-input-popover");
+      const settle = () =>
+        act(async () => {
+          await new Promise((resolve) => {
+            setTimeout(resolve, 50);
+          });
+        });
+
+      // The parent changed while it still waits: its snapshot reloads, and hasn't answered yet.
+      vi.mocked(sessionsApi.getSession).mockReturnValue(new Promise(() => {}));
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_500 });
+      await settle();
+      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      // No report to the frame has dropped the child.
+      const reports = () =>
+        (eventsOf("sessions.pendingInput") as unknown as { items: { sessionId: string }[] }[]).map(
+          (event) => event.items.map((item) => item.sessionId),
+        );
+      expect(reports().every((ids) => ids.includes("child"))).toBe(true);
+
+      // Nor does a reload that fails.
+      vi.mocked(sessionsApi.getSession).mockRejectedValue(new Error("offline"));
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_900 });
+      await settle();
+      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(reports().every((ids) => ids.includes("child"))).toBe(true);
+
+      // A loaded snapshot without the child's prompt answers it, and the report drops it.
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [PROMPT],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_001_300 });
+      await waitFor(() => expect(reports().at(-1)).toEqual(["parent"]));
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ answered: true }),
+        ]),
+      );
     });
 
     it("keeps the card open until the server confirms, and brings it back when the answer fails", async () => {

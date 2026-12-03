@@ -9,7 +9,7 @@ import {
   SPACE_CHART_HELPERS,
   SPACE_INTERACTION_HELPERS,
   SPACE_KIT_HELPERS,
-  SPACE_QUESTION_HELPERS,
+  SPACE_BINDING_HELPERS,
   SPACE_TASK_HELPERS,
   waitingOnPersonGuide,
   workingInParallelGuide,
@@ -180,19 +180,6 @@ export const HILL_CLIMBER_TASK_SCHEMA = {
       "skipped",
     ),
     ask: text(4000),
-    options: list(text(200), 8),
-    asked_at: time,
-    response: {
-      type: "object",
-      required: ["decision"],
-      properties: {
-        decision: oneOf("approve", "reject", "answer"),
-        text: text(4000),
-        answer_id: id(100),
-        at: time,
-        by: text(200),
-      },
-    },
     session_id: text(100),
     result: text(4000),
     order: number,
@@ -384,7 +371,7 @@ const PAGE_SCRIPT = `
   const WALK_STAGGER_MS = 3000;
   // The host limits serialized action params to 8 KiB; leave 128 bytes of headroom.
   const ACTION_PARAMS_BUDGET = 8192 - 128;
-  const ACTION_TEXT_FIELDS = { scan_sessions: ["hint", 500], evaluate_climb: ["context", 4000], revise_plan: ["feedback", 4000], start_climb: ["note", 4000], respond_to_task: ["text", 4000] };
+  const ACTION_TEXT_FIELDS = { scan_sessions: ["hint", 500], evaluate_climb: ["context", 4000], revise_plan: ["feedback", 4000], start_climb: ["note", 4000] };
   const ui = { demo: false, preview: false, confirm: null, open: {} };
   const pagination = (() => {
     ${SPACE_KIT_HELPERS}
@@ -392,7 +379,7 @@ const PAGE_SCRIPT = `
   })();
 
   ${SPACE_INTERACTION_HELPERS}
-  ${SPACE_QUESTION_HELPERS}
+  ${SPACE_BINDING_HELPERS}
   ${SPACE_TASK_HELPERS}
   const chartHelpers = (() => { ${SPACE_CHART_HELPERS} return { niceTicks, metricChartBounds, metricChartReferences }; })();
 
@@ -537,8 +524,8 @@ const PAGE_SCRIPT = `
     ].map(([id, title, status, rationale, expected, result, delta, source], i) => ({ id, value: Object.assign({ climb_id: "x", title, status, rationale, expected, source: source || "agent", order: i + 1, updated_at: demoAt(3 + i) }, result ? { result } : {}, isNum(delta) ? { delta } : {}) })),
     tasks: [
       ["t5", "Deploy the best build (549 ms) to staging", "deploy", "needs_approval", null, { ask: "Deploy branch " + TICK + "hc/listjobs-best" + TICK + " of **jobs-service** to staging and route 5% of staging traffic to it for 30 minutes?", detail: "Confirms the local gains with staging data before opening a PR. The deploy is rolled back afterwards." }],
-      ["t6", "Pick the default page size for server-side pagination", "analysis", "needs_input", "h6", { ask: "Server-side pagination changes what API clients get back by default. Which default page size should the experiment use?", options: ["50", "100", "Keep unpaginated, test with an opt-in flag"] }],
-      ["t7", "Implement server-side pagination", "code_change", "blocked", "h6", { detail: "Waiting on the page size decision.", ask: "How should the pagination experiment proceed while the default page size is undecided?", options: ["Use 50 for now", "Use 100 for now", "Skip pagination"] }],
+      ["t6", "Pick the default page size for server-side pagination", "analysis", "needs_input", "h6", { ask: "Server-side pagination changes what API clients get back by default. Which default page size should the experiment use?" }],
+      ["t7", "Implement server-side pagination", "code_change", "blocked", "h6", { detail: "Waiting on the page size decision.", ask: "How should the pagination experiment proceed while the default page size is undecided?" }],
       ["t4", "Stream the response body", "experiment", "running", "h5", { detail: "Third benchmark run in progress." }],
       ["t1", "Measure the baseline (3 runs)", "measure", "done", null, { result: "Median p95 842 ms." }],
       ["t2", "Batch the per-job run lookups", "experiment", "done", "h1", { result: "Kept: −187 ms." }],
@@ -583,11 +570,9 @@ const PAGE_SCRIPT = `
   const unresolved = new Map();
   const unresolvedTargets = new Map();
   const unresolvedRequests = new Map();
-  const unresolvedAnswers = new Map();
   const errs = new Map();
   const drafts = {};
   const pendingCreates = {};
-  const sentAnswers = new Map(); // task id -> { question, response }
   const actions = new Map();
   const tracked = [];
   const recent = [];
@@ -605,18 +590,6 @@ const PAGE_SCRIPT = `
   function applySnapshot(name, items, complete) {
     const map = mergeSnapshot(pagination.mergeKnown, live[name], items, complete, fresh, name, Date.now());
     if (name === "climbs") { for (const id of map.keys()) retireObservedTarget(id); invalidatePreStartRetries(map); }
-    if (name === "tasks") {
-      for (const [id, sent] of sentAnswers) {
-        const d = map.get(id);
-        if (!d || d.value.response || !NEEDS.includes(d.value.status)) sentAnswers.delete(id);
-        else if (taskQuestion(d.value) !== sent.question) questionChanged(id, sent.question);
-      }
-      for (const [key, pending] of unresolvedAnswers) {
-        const d = map.get(pending.taskId);
-        if (!d || d.value.response || !NEEDS.includes(d.value.status)) { unresolvedAnswers.delete(key); errs.delete(key); }
-        else if (taskQuestion(d.value) !== pending.question) questionChanged(pending.taskId, pending.question);
-      }
-    }
     const sig = [...map.values()].map((d) => d.id + ":" + d.version).join("|");
     loaded[name] = true;
     if (sig === sigs[name]) return;
@@ -641,15 +614,15 @@ const PAGE_SCRIPT = `
   });
 
   const { act, openAction, lastTracked, reconcileUnresolved } = createActionTools({
-    client, actions, tracked, recent, busy, unresolved, unresolvedByKey: unresolvedAnswers, unresolvedTargets, unresolvedRequests, errs, scheduleRender,
+    client, actions, tracked, recent, busy, unresolved, unresolvedTargets, unresolvedRequests, errs, scheduleRender,
     isDisabled: () => ui.demo || ui.preview, hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "reset", openStatuses: OPEN,
-    isKeyProtected: (key, name) => name === "respond_to_task", retryBlockedReason: preStartRetryBlock,
-    retryUnknownMessage: "Retry to check its outcome before discarding the target.", retryKeyUnknownMessage: "Retry to check its outcome before answering this task again.",
+    retryBlockedReason: preStartRetryBlock,
+    retryUnknownMessage: "Retry to check its outcome before discarding the target.",
     recoveredMessage: "The earlier request finished. Review the current plan before continuing.", bindingChangedMessage: "The target or plan changed. Review it before continuing.",
     currentTarget: theClimb, bindingFor: preStartBinding, sameBinding: samePreStartBinding,
     sameTarget: (binding) => { const c = theClimb(); return !!c && c.id === binding.targetId && (c.createdAt || null) === binding.createdAt; },
     invalidateRetries: () => invalidatePreStartRetries(live.climbs),
-    taskQuestion, getTask: (id) => live.tasks.get(id), questionChanged, answerLock, randomId,
+    randomId,
     textFields: ACTION_TEXT_FIELDS, paramsBudget: ACTION_PARAMS_BUDGET,
   });
 
@@ -681,17 +654,13 @@ const PAGE_SCRIPT = `
     if ([...actions.values()].some((a) => OPEN.includes(a.status) && Object.values(names).includes(a.action) && !(unresolved.has(key) && a.action === names[key]))) return "Another pre-start action is still running.";
     return "";
   }
-  async function run(key, fn, prefix, lock, question) {
+  async function run(key, fn, prefix, lock) {
     lock = lock || key;
     if (ui.demo || ui.preview || busy.has(lock)) return false;
     busy.add(lock); errs.delete(key); scheduleRender();
     try { await fn(); return true; }
     catch (error) {
-      if (question && key.startsWith("resp:")) {
-        const id = key.slice(5), current = live.tasks.get(id);
-        if (current && taskQuestion(current.value) !== question) { questionChanged(id, question); return false; }
-      }
-      errs.set(key, { question, message: (prefix || "") + msg(error), retry: error && error.code === "QUESTION_CHANGED" ? null : () => run(key, fn, prefix, lock, question) });
+      errs.set(key, { message: (prefix || "") + msg(error), retry: () => run(key, fn, prefix, lock) });
       return false;
     }
     finally { busy.delete(lock); scheduleRender(); }
@@ -809,28 +778,13 @@ const PAGE_SCRIPT = `
   function theClimb() { return newestClimb(store.climbs); }
   const mine = (coll, c) => [...store[coll].values()].filter((d) => c && d.value.climb_id === c.id);
   const primaryOf = (c) => { const all = mine("series", c); return all.find((s) => s.value.role === "primary") || all[0] || null; };
-  function answerOf(t) { const sent = sentAnswers.get(t.id); return sent && sent.question === taskQuestion(t.value) ? sent.response : null; }
-  function questionChanged(id, question, doc) {
-    const sent = sentAnswers.get(id);
-    if (sent && sent.question === question) sentAnswers.delete(id);
-    const actionKey = "resp:" + id + ":a";
-    const pending = unresolvedAnswers.get(actionKey);
-    if (pending && pending.question === question) unresolvedAnswers.delete(actionKey);
-    for (const key of ["resp:" + id, actionKey]) {
-      const error = errs.get(key);
-      if (error && error.question === question) errs.delete(key);
-    }
-    const key = "resp:" + id;
-    if (!errs.has(key)) errs.set(key, { message: "The question changed. Review it before answering." });
-    if (doc) setLocal("tasks", doc); else scheduleRender();
-  }
-  const waiting = (t) => NEEDS.includes(t.value.status) && !t.value.response && !answerOf(t);
+  // A waiting task's session asks the person; Answer shows that session's own question there.
+  const pendingInput = createPendingInput(client, errs, scheduleRender, msg);
+  const waiting = (t) => NEEDS.includes(t.value.status);
   const waitingTasks = (c) => mine("tasks", c).filter(waiting).sort((a, b) => NEEDS.indexOf(a.value.status) - NEEDS.indexOf(b.value.status));
-  const { needsPanel, tasksCard } = createTaskCards({ h, ui, busy, drafts, field, respondTask,
-    refAttrs: (task, title) => refAttrs("tasks", task, title), badge, TASK, NEEDS, md, errLine,
+  const { needsPanel, tasksCard } = createTaskCards({ h, ui, refAttrs: (task, title) => refAttrs("tasks", task, title), badge, TASK, NEEDS, md, errLine,
     getTasks: (c) => mine("tasks", c), getRelated: (t) => t.value.hypothesis_id && store.hypotheses.get(t.value.hypothesis_id),
-    sentAnswers, waiting, rel, openSessionBtn, detailsBox, questionOf: (task) => taskQuestion(task.value), lockFor: answerLock, answerOf,
-    isAnswerLocked: (key, question) => { const pending = unresolvedAnswers.get(key); return !!(pending && pending.question === question); },
+    waiting, rel, openSessionBtn, detailsBox, pending: pendingInput,
   });
   function workingAction() {
     const e = openAction("evaluate_climb"); if (e) return [e, "Checking the metric and where it can be measured, then drafting a plan…"];
@@ -986,7 +940,7 @@ const PAGE_SCRIPT = `
         if ((drafts["own-desc"] || "").trim() === (value.description || "")) drafts["own-desc"] = "";
       }
       // Request right away: the host accepts an action only shortly after the click.
-      if (canAct() && !(await act("eval", "evaluate_climb", { climb_id: doc.id }, undefined, undefined, false, undefined, preStartBinding("eval", doc)))) {
+      if (canAct() && !(await act("eval", "evaluate_climb", { climb_id: doc.id }, undefined, undefined, false, preStartBinding("eval", doc)))) {
         const e = errs.get("eval");
         if (e && e.gate) errs.set("eval", { message: "Click “Evaluate feasibility” to start." });
       }
@@ -1122,7 +1076,6 @@ const PAGE_SCRIPT = `
   }
   // The action already carries the full answer; fit its saved copy within the guard budget.
   function fitFeedback(value, entry) { fitTextList(value, "feedback", entry, 50, RECORD_BUDGET, "The climb has no room for this note."); }
-  function fitResponse(value) { fitTextToBytes(value, value.response, "text", RECORD_BUDGET, "The task has no room to save this answer."); }
   // Runs after the action request went out, so a failure here retries the note only.
   async function addFeedback(c, text, kind, draftId) {
     return saveTextEntry({ text, draftId, drafts, canWrite: client.can("write"), run, key: "fb",
@@ -1170,13 +1123,12 @@ const PAGE_SCRIPT = `
     else if (v.stage === "evaluating") out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is evaluating this target…"));
     else if (last && last.status !== "done") out.push(h("div", { class: "card" }, actionStatus(last)));
     out.push(errLine("eval"), errLine("rev"), errLine("go"));
-    out.push(mine("tasks", c).filter((t) => !waiting(t)).map((t) => [errLine("resp:" + t.id), errLine("resp:" + t.id + ":a")]));
     const needs = waitingTasks(c);
     if (needs.length) out.push(needsPanel(needs));
 
     if (v.stage === "new" && !working) {
       const ctxId = "ctx-eval";
-      const go = () => act("eval", "evaluate_climb", (drafts[ctxId] || "").trim() ? { climb_id: c.id, context: drafts[ctxId].trim() } : { climb_id: c.id }, undefined, undefined, false, undefined, preStartBinding("eval", c));
+      const go = () => act("eval", "evaluate_climb", (drafts[ctxId] || "").trim() ? { climb_id: c.id, context: drafts[ctxId].trim() } : { climb_id: c.id }, undefined, undefined, false, preStartBinding("eval", c));
       out.push(h("div", { class: "card stack attn-soft" },
         h("h3", {}, "Next: check whether this can be climbed"),
         h("p", { class: "sub small-text" }, "The agent checks for a clear metric with a direction, then where a change can be measured: locally, in a dev or staging environment, or only in prod. Then it drafts a plan, or explains why it can't."),
@@ -1196,14 +1148,14 @@ const PAGE_SCRIPT = `
         if (!text) { errs.set("rev", { message: "Write some feedback first, or press Go." }); scheduleRender(); return; }
         const params = { feedback: text, climb_id: c.id };
         if (v.plan && isNum(v.plan.revision)) params.plan_revision = v.plan.revision;
-        await act("rev", "revise_plan", params, undefined, () => addFeedback(c, text, "feedback", fbId), false, undefined, preStartBinding("rev", c));
+        await act("rev", "revise_plan", params, undefined, () => addFeedback(c, text, "feedback", fbId), false, preStartBinding("rev", c));
       };
       const go = async () => {
         const text = (drafts[fbId] || "").trim();
         const params = { climb_id: c.id };
         if (v.plan && isNum(v.plan.revision)) params.plan_revision = v.plan.revision;
         if (text) params.note = text;
-        await act("go", "start_climb", params, undefined, () => addFeedback(c, text || "Go", "go", fbId), false, undefined, preStartBinding("go", c));
+        await act("go", "start_climb", params, undefined, () => addFeedback(c, text || "Go", "go", fbId), false, preStartBinding("go", c));
       };
       out.push(h("div", { class: "card" + (working ? "" : " attn-soft attn-target") },
         h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : "")), working || unresolved.size ? null : badge("Waiting for your go", "warn")),
@@ -1222,7 +1174,7 @@ const PAGE_SCRIPT = `
       const ctxId = "ctx-reeval";
       const reeval = async () => {
         const text = (drafts[ctxId] || "").trim();
-        await act("eval", "evaluate_climb", text ? { climb_id: c.id, context: text } : { climb_id: c.id }, undefined, () => text ? addFeedback(c, text, "context", ctxId) : null, false, undefined, preStartBinding("eval", c));
+        await act("eval", "evaluate_climb", text ? { climb_id: c.id, context: text } : { climb_id: c.id }, undefined, () => text ? addFeedback(c, text, "context", ctxId) : null, false, preStartBinding("eval", c));
       };
       out.push(h("div", { class: "card stack", style: "margin-top:14px" },
         h("h3", {}, "Think it can be done?"),
@@ -1257,7 +1209,6 @@ const PAGE_SCRIPT = `
       v.status_note ? h("span", { class: "sub small-text" }, v.status_note) : null));
     out.push(errLine("ctl"), errLine("fb"), errLine("eval"), errLine("rev"), errLine("go"));
     if (copied) out.push(h("div", { class: "notice" }, "Copied from another space. Resume continues the climb here."));
-    out.push(mine("tasks", c).filter((t) => !waiting(t)).map((t) => errLine("resp:" + t.id + ":a")));
     if (v.stage === "done") out.push(h("div", { class: "notice" }, "This climb is finished. “Climb further” continues it with new hypotheses; for a different target, create another Hill climber from the template."));
 
     const needs = waitingTasks(c);
@@ -1275,43 +1226,6 @@ const PAGE_SCRIPT = `
       detailsBox("plan", "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : ""), [planBody(v)]),
       feasibilityCard(v, true), evidenceCard(v)));
     return out;
-  }
-  function adoptAnswer(t, question, response, doc) {
-    if (!doc.value.response && NEEDS.includes(doc.value.status)) return false;
-    const sent = sentAnswers.get(t.id);
-    if (sent && sent.question === question) sentAnswers.delete(t.id);
-    setLocal("tasks", doc);
-    if (doc.value.response && !sameAnswer(doc.value.response, response)) {
-      errs.set("resp:" + t.id, { question, message: "Someone already answered this." });
-      scheduleRender();
-    }
-    return true;
-  }
-  async function respondTask(t, decision, text) {
-    const key = "resp:" + t.id;
-    const question = taskQuestion(t.value);
-    const response = { decision, text: text || "", answer_id: randomId("answer"), at: nowIso() };
-    const by = viewerName(); if (by) response.by = by;
-    // Request first (the host accepts an action only right after the click), then record the answer.
-    await act(key + ":a", "respond_to_task", { task_id: t.id, decision, text: text || "", asked_at: t.value.asked_at || "", answer_id: response.answer_id, question: questionDigest(question) }, undefined, async () => {
-      const current = live.tasks.get(t.id);
-      if (current && adoptAnswer(t, question, response, current)) return;
-      if (!current || taskQuestion(current.value) !== question) { questionChanged(t.id, question); return; }
-      sentAnswers.set(t.id, { question, response });
-      const draftKey = answerLock("resp-" + t.id, question);
-      if ((drafts[draftKey] || "") === (text || "")) drafts[draftKey] = "";
-      if (client.can("write")) await run(key, async () => {
-        let shortened = false;
-        await mutate("tasks", t.id, (v, doc) => {
-          return applyFirstAnswer(v, doc, question, response, {
-            adopt: (current) => adoptAnswer(t, question, response, current), questionOf: taskQuestion,
-            questionChanged: (current) => questionChanged(t.id, question, current), now: nowIso,
-            fit: (value) => { fitResponse(value); shortened = value.response.text !== response.text; },
-          });
-        });
-        if (shortened) { errs.set(key, { question, message: "The full answer was sent, but its saved copy was shortened to fit." }); scheduleRender(); }
-      }, "Sent to the agent, but saving your answer here failed: ", answerLock(key + ":save", question), question);
-    }, false, question);
   }
   function tiles(st, c) {
     const hy = mine("hypotheses", c);
@@ -1535,11 +1449,9 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "## Single-owner climb",
   "",
-  "Before Go, while stage is `new`, `evaluating`, `planned` or `not_feasible` and no owner is recorded, the receiving space session handles answers without an owner or loop. `start_climb` conditionally sets `climbing`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session can control the climb or answer its tasks. Check `sys_session_get_info` and ownership; if missing or different, or the loop belongs to another session, refuse without starting a loop, doing its work or cancelling timers. Only the owner may replace its own ended loop.",
+  "Before Go, while stage is `new`, `evaluating`, `planned` or `not_feasible` and no owner is recorded, the receiving space session handles the climb's actions without an owner or loop. `start_climb` conditionally sets `climbing`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session can control the climb. Check `sys_session_get_info` and ownership; if missing or different, or the loop belongs to another session, refuse without starting a loop, doing its work or cancelling timers. Only the owner may replace its own ended loop.",
   "",
-  "This is agent-side guidance, not server-enforced: another editor's page records their answer briefly, and a page write after cleanup can remain. On refusal, remove a response only if its nonempty `response.answer_id` equals `params.answer_id`; use sys_space_records with `if_version`, re-read on conflict, and leave other responses alone. Report `done` that only the person who started the climb can answer from their own space session. Without a matching ID, do not clear a response.",
-  "",
-  "If `owner_space_id` is set and differs from this space's ID, this climb was copied. Before handling an action, adopt it: never message the source's loop; clear `stall_timer_id` without calling sys_timer_cancel (it belongs to the source). First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note. A `ship` task waiting on a pull request or rollout becomes `blocked` with `ask` and options: Drive it from this space, or Leave it to the original climb (skip here). For a new question, clear the old response and set a new `asked_at`. Then set `owner_session_id` to this session and `owner_space_id` to this space using `if_version`, clear the timer ID, and if it was `climbing`, set `paused` with agent `feedback` and `status_note` that it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Missing `owner_space_id` alone is not proof of a copy. Re-read the task after adoption. Resume starts this space's loop and timer; Pause or Stop need no source loop. For an answer without a local loop, the owner starts a paused loop and relays the answer; it must not resume work until asked. A `done` copy can be resumed too.",
+  "If `owner_space_id` is set and differs from this space's ID, this climb was copied. Before handling an action, adopt it: never message the source's loop; clear `stall_timer_id` without calling sys_timer_cancel (it belongs to the source). First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note. A `ship` task waiting on a pull request or rollout becomes `blocked`, with `ask` saying this space's session asks whether to drive it from this space or leave it to the original climb (skip here). Ask every waiting task's question again in this space's session and point its `session_id` there. Then set `owner_session_id` to this session and `owner_space_id` to this space using `if_version`, clear the timer ID, and if it was `climbing`, set `paused` with agent `feedback` and `status_note` that it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Missing `owner_space_id` alone is not proof of a copy. Re-read the task after adoption. Resume starts this space's loop and timer; Pause or Stop need no source loop. A `done` copy can be resumed too.",
   "",
   "## Flow",
   "",
@@ -1568,24 +1480,22 @@ export const HILL_CLIMBER_GUIDE = [
   "- `climbs`: at most one record (rule `one_climb`); this is the climb. `metric`, `feasibility` and `plan` as above; `feedback` (the conversation: kinds feedback, go and context from the person, agent from you; keep at most 50 and drop oldest entries or shorten the newest as needed to fit the entire serialized UTF-8 record within 26,624 bytes, leaving room in the 30,720-byte rule guard for operation metadata), `evidence` (sessions that motivated it), `status_note` (a one-line live status shown next to the controls), `owner_session_id` and `owner_space_id` (the owning session and its space), `stall_timer_id` (the stall check's timer; see Checking for stalls).",
   "- `suggestions`: candidate targets from `scan_sessions` (title, description, evidence, draft metric). Set `status` explicitly: `open`, `picked`, `dismissed`, `not_feasible` (picked then discarded as not climbable), or `saved` (not counted as open). Keep each record within 26,624 UTF-8 bytes for the guard. At most 30 open and 100 total; before scanning, delete the oldest dismissed records as needed, retaining the rest for deduplication.",
   "- `hypotheses`: ideas to try. Status proposed, queued, testing, then won, lost, inconclusive or dropped. `delta` is the change in the primary metric's units caused by the change (negative is good when lower is better). Source `user` means the person added it on the page: try those early unless clearly worse, and say why if you drop one.",
-  "- `tasks`: concrete work items. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Keep each task at most 20,480 UTF-8 bytes before its response and 26,624 bytes after, leaving room for the rule guard; shorten old details or result text as needed. A `blocked` task with no response asks the person how to unblock it (see Waiting on the person). Link one to its hypothesis with `hypothesis_id` where it applies, and set `session_id` to the session doing the work so the person can open it. A task of kind `ship` carries one kept change from its pull request to a measured rollout (see Shipping a win).",
+  "- `tasks`: concrete work items. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Keep each task within 26,624 UTF-8 bytes, leaving room for the rule guard; shorten old details or result text as needed. A `blocked` task's session asks the person how to unblock it (see Waiting on the person). Link one to its hypothesis with `hypothesis_id` where it applies, and set `session_id` to the session doing the work so the person can open it. A task of kind `ship` carries one kept change from its pull request to a measured rollout (see Shipping a win).",
   "- `series`: metric time series: exactly one with `role` `primary` (the climbed metric) and optional `guardrail` ones (metrics that must not regress). `points` are the runs in order: `{at, value, label, hypothesis_id, env, note}`, where `label` says what was tried and `env` where it ran (local, staging, prod). The page draws the primary series as a best-so-far line and guardrails as plain lines.",
   "",
   "In `hypotheses`, `tasks` and `series`, `climb_id` is always the ID of the one `climbs` record.",
   "",
   ...waitingOnPersonGuide({
     additionalWaitingClause: '; a `planned` climb shows "Plan waiting for your go"',
-    afterQuestionCheck: "After Go, the loop and worker repeat this check before acting. ",
-    legacyAnswerQualifier: "after Go when",
     preStartAnswer:
-      "For a pre-start answer, require the matching `answer_id`, apply it directly to evaluation or the plan (bump the plan revision if changed), and move the task on without a loop. Re-read the climb before acting; if Go set an owner, follow the owner and loop rules. ",
+      "Before Go, the space session asks pre-start questions itself and applies the answer to evaluation or the plan (bump the plan revision if changed). ",
   }),
   "## Running the climb",
   "",
   "1. Create the primary `series` if it is missing (metric name, unit, direction, baseline, target) and any guardrails the plan names.",
   "2. Measure the baseline first (a task of kind `measure`), repeating as the plan says, and append the points.",
   "3. Repeat: pick the top hypothesis, or several independent ones (see Working in parallel); set each `queued`, then `testing`, create its tasks, make the change on a branch, measure, append a point labeled with what was tried and its `hypothesis_id`, then mark the hypothesis won, lost or inconclusive with `result` and `delta`. Keep wins and build on them, and ship them (see Shipping a win); revert losses. Treat gains within the noise as inconclusive.",
-  "4. Before any step that needs approval (see `start_climb`), create a `needs_approval` task and wait. Meanwhile keep working on hypotheses that don't depend on it; mark dependent tasks `blocked`.",
+  "4. Before any step that needs approval (see `start_climb`), set its task to `needs_approval` and ask for approval in the session doing it (see Waiting on the person). Meanwhile keep working on hypotheses that don't depend on it; mark dependent tasks `blocked`.",
   "5. Keep `status_note`, task statuses and `updated_at` current, so the page shows what is happening now.",
   "6. At the plan's stopping rule or budget, or when the target is reached, finish shipping and measuring the kept changes first. Then set stage `done` with a `status_note` that gives the best result against the baseline, measured where the metric lives, and the winning changes.",
   "",
@@ -1594,13 +1504,13 @@ export const HILL_CLIMBER_GUIDE = [
   "A kept change is not finished when its pull request opens, or when it merges. Drive each one to production and measure it there, with one task of kind `ship` per change:",
   "",
   "1. Ask to push and open the pull request (a `needs_approval` task), then open it, and put its link and current state in the ship task's `detail`.",
-  "2. Watch its checks and reviews. Fix failures, address review comments, push, and ask for another review, until it is approved. Ask the person with a `needs_input` task when a review raises a question that is theirs to decide, or a reviewer needs a nudge from them.",
+  "2. Watch its checks and reviews. Fix failures, address review comments, push, and ask for another review, until it is approved. Ask the person in your session, with the task `needs_input`, when a review raises a question that is theirs to decide, or a reviewer needs a nudge from them.",
   "3. Ask to merge, unless the plan says the person merges, then merge or get it merged.",
   "4. Follow it through the release: build, deploy, rollout stages, flags or ramps. Ask before each step that needs approval.",
   "5. Measure where the metric lives, over the window the plan names (logs, dashboards, queries): append points with `env` `staging` or `prod`, check the guardrails, and update the hypothesis's `result` and `delta` from this measurement. A local result is only an estimate until then. If a guardrail regresses, ask the person before rolling back, unless the plan already allows it.",
   "6. Only then set the ship task `done`.",
   "",
-  "While a ship task waits on checks, reviewers or a rollout, keep it `running`, or `blocked` when it waits on someone outside the climb, with `detail` saying what it waits for and since when. For a `blocked` ship task, fill `ask` and `options` with ways the person can unblock it, such as nudging the reviewer, proceeding another approved way, waiting, or skipping. Never mark it `done` or `skipped` just to end a turn. The hourly stall check wakes this work up; each time it fires, check every waiting pull request and rollout and move it on. Keep the climb `climbing` until its kept changes are shipped and measured, or the person stops it.",
+  "While a ship task waits on checks, reviewers or a rollout, keep it `running`, or `blocked` when it waits on someone outside the climb, with `detail` saying what it waits for and since when. For a `blocked` ship task, fill `ask` and ask the person in your session how to unblock it, offering ways such as nudging the reviewer, proceeding another approved way, waiting, or skipping. Never mark it `done` or `skipped` just to end a turn. The hourly stall check wakes this work up; each time it fires, check every waiting pull request and rollout and move it on. Keep the climb `climbing` until its kept changes are shipped and measured, or the person stops it.",
   "",
   ...workingInParallelGuide({
     coordinator: "loop",
@@ -1636,7 +1546,7 @@ export const HILL_CLIMBER_GUIDE = [
 export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
   html: HILL_CLIMBER_HTML,
   sdk_version: 1,
-  capabilities: ["data.read", "data.write"],
+  capabilities: ["data.read", "data.write", "sessions.read"],
   collections: {
     [HILL_CLIMBER_CLIMBS_COLLECTION]: HILL_CLIMBER_CLIMB_SCHEMA,
     [HILL_CLIMBER_SUGGESTIONS_COLLECTION]: HILL_CLIMBER_SUGGESTION_SCHEMA,
@@ -1799,7 +1709,7 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
         '"Running the climb" section describes the loop. The person approved the plan, not every step: ' +
         "anything the plan lists as needing approval, and anything that deploys, touches shared, staging or " +
         "production environments, pushes or merges code, or spends significant compute, needs a " +
-        "`needs_approval` task and respond_to_task. A kept change is done only once it " +
+        "`needs_approval` task and an explicit approval question before it runs. A kept change is done only once it " +
         "is reviewed, merged, rolled out and measured where the metric lives, as the guide's \"Shipping a " +
         'win" section says; the loop drives it there and asks the person when it needs them. Run independent hypotheses in ' +
         "parallel through subagents or child sessions whenever you can, as the guide's \"Working in " +
@@ -1812,43 +1722,6 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
           request_id: id(100),
           climb_id: id(100),
           plan_revision: { type: "number", minimum: 1 },
-        },
-      },
-    },
-    {
-      name: "respond_to_task",
-      description:
-        "If `owner_space_id` is set and differs from this space, adopt as the guide says. Before Go, if stage is " +
-        "`new`, `evaluating`, `planned` or `not_feasible` and no `owner_session_id`, the receiving space " +
-        "session handles this answer itself; no owner or loop is required. Otherwise compare this session ID " +
-        "to owner_session_id and follow the guide's owner and child-loop checks. If refused, do not act or " +
-        "cancel timers; if nonempty response.answer_id equals params.answer_id, remove only " +
-        "that response using `if_version`; re-read on conflict and leave other responses alone. Then report `done` that " +
-        "only the person who started the climb can answer. Otherwise reject if params has asked_at but the task does not, " +
-        "or the task has asked_at but params does not; also reject if both asked_at values differ or a supplied " +
-        "question digest differs. When both timestamps are absent, require params.question to match the question " +
-        "digest in the guide. Leave the task waiting, add nothing to it and report `done`. For pre-start if " +
-        "params.answer_id is missing, do not act. Before forwarding or acting, if the task waits without a response, " +
-        "write decision, text and answer_id via sys_space_records with `if_version` (SDK `ifVersion`); re-read on " +
-        "conflict. Act only if nonempty response.answer_id equals params.answer_id, or after Go a legacy response " +
-        "has no answer_id and its decision and text match. Otherwise report `done`: 'That question was already answered.' " +
-        "Re-read the climb; if Go set an owner, apply the owner checks and route through the loop. For pre-start " +
-        "apply the answer to evaluation or the plan, bump its revision if changed, then move the task on; do not " +
-        "start climbing. After Go send the task ID and answer to the loop session with sys_session_send, including " +
-        "asked_at, question and answer_id; the loop relays it to the worker; both recheck. Do not " +
-        "send directly to the task's session. If sending says it is not this session's child, apply the same ID-only " +
-        "cleanup and report. See guide for blocked task.",
-      params: {
-        type: "object",
-        additionalProperties: false,
-        required: ["task_id", "decision"],
-        properties: {
-          task_id: id(100),
-          asked_at: time,
-          question: text(64),
-          answer_id: id(100),
-          decision: oneOf("approve", "reject", "answer"),
-          text: text(4000),
         },
       },
     },

@@ -8,7 +8,7 @@ import {
   SPACE_CHART_HELPERS,
   SPACE_INTERACTION_HELPERS,
   SPACE_KIT_HELPERS,
-  SPACE_QUESTION_HELPERS,
+  SPACE_BINDING_HELPERS,
   SPACE_TASK_HELPERS,
   waitingOnPersonGuide,
   workingInParallelGuide,
@@ -357,11 +357,6 @@ function actionHarness(
     scheduleRender?: () => void;
     isProtected?: (key: string) => boolean;
     isKeyProtected?: (key: string, name: string) => boolean;
-    isQuestionBound?: (key: string, name: string) => boolean;
-    taskQuestion?: (value: QuestionValue) => string;
-    getTask?: (id: string) => { value: QuestionValue } | undefined;
-    answerLock?: (key: string, question: string) => string;
-    questionChanged?: (id: string, question: string) => void;
   } = {},
 ) {
   const actions = new Map<string, ActionRow>();
@@ -369,10 +364,7 @@ function actionHarness(
   const recent: string[] = [];
   const busy = new Set<string>();
   const unresolved = new Map<string, string | null>();
-  const unresolvedByKey = new Map<
-    string,
-    string | null | { taskId: string; question: string; operationId: string | null }
-  >();
+  const unresolvedByKey = new Map<string, string | null>();
   const errs = new Map<string, ActionFailure>();
   const watches: { actionIds?: string[]; intervalMs: number }[] = [];
   const tools = interactionKit.createActionTools({
@@ -392,11 +384,6 @@ function actionHarness(
     unresolved,
     unresolvedByKey,
     isKeyProtected: config.isKeyProtected ?? ((_key: string, name: string) => name === "answer"),
-    isQuestionBound: config.isQuestionBound,
-    taskQuestion: config.taskQuestion,
-    getTask: config.getTask,
-    answerLock: config.answerLock,
-    questionChanged: config.questionChanged,
     retryUnknownMessage: "Retry before discarding the target.",
     retryKeyUnknownMessage: "Retry before answering this task again.",
     errs,
@@ -438,7 +425,7 @@ describe("interaction helpers", () => {
     for (const source of [
       SPACE_INTERACTION_HELPERS,
       SPACE_TASK_HELPERS,
-      SPACE_QUESTION_HELPERS,
+      SPACE_BINDING_HELPERS,
       SPACE_CHART_HELPERS,
     ]) {
       expect(source).not.toContain("`");
@@ -648,66 +635,6 @@ describe("interaction helpers", () => {
   it("uses a 26 KiB record budget beneath the 30 KiB rules guard", () => {
     expect(interactionKit.RECORD_BUDGET).toBe(26624);
     expect(interactionKit.RECORD_BUDGET).toBeLessThan(30720);
-  });
-
-  it("keeps an answer ID and its question binding across an uncertain retry", async () => {
-    const value = { status: "needs_input", title: "Question", asked_at: "2026-01-01" };
-    const question = questionKit.taskQuestion(value);
-    const params = {
-      task_id: "task",
-      answer_id: "answer-id",
-      text: "yes",
-      question: questionKit.questionDigest(question),
-    };
-    const request = vi
-      .fn()
-      .mockRejectedValueOnce({ code: "UNAVAILABLE", operationId: "op" })
-      .mockResolvedValueOnce({ actionId: "accepted" });
-    const onAccepted = vi.fn().mockResolvedValue(undefined);
-    const {
-      tools,
-      errs,
-      unresolvedByKey: pending,
-    } = actionHarness(request, {
-      isProtected: () => false,
-      isKeyProtected: (_key, name) => name === "answer",
-      isQuestionBound: () => true,
-      taskQuestion: questionKit.taskQuestion,
-      getTask: () => ({ value }),
-      answerLock: questionKit.answerLock,
-      questionChanged: () => {},
-    });
-    await tools.act("resp:task:a", "answer", params, undefined, onAccepted, false, question);
-    expect(pending.get("resp:task:a")).toMatchObject({ question, operationId: "op" });
-    await errs.get("resp:task:a")!.retry!();
-    expect(request.mock.calls[1]).toEqual(["answer", params, { idempotencyKey: "op" }]);
-    expect(onAccepted).toHaveBeenCalledOnce();
-    expect(pending.size).toBe(0);
-  });
-
-  it("does not apply task question checks to other per-key actions", async () => {
-    const request = vi
-      .fn()
-      .mockRejectedValueOnce({ code: "UNAVAILABLE", operationId: "op" })
-      .mockResolvedValueOnce({ actionId: "accepted" });
-    const getTask = vi.fn();
-    const {
-      tools,
-      errs,
-      unresolvedByKey: pending,
-    } = actionHarness(request, {
-      isProtected: () => false,
-      isKeyProtected: () => true,
-      taskQuestion: questionKit.taskQuestion,
-      getTask,
-      answerLock: questionKit.answerLock,
-    });
-    await tools.act("scan", "scan_metrics", {});
-    expect(getTask).not.toHaveBeenCalled();
-    expect(pending.get("scan")).toBe("op");
-    await errs.get("scan")!.retry!();
-    expect(request.mock.calls[1]).toEqual(["scan_metrics", {}, { idempotencyKey: "op" }]);
-    expect(pending.size).toBe(0);
   });
 
   it.each(["receipt", "rejection"])(
@@ -1005,19 +932,30 @@ interface TaskRecord {
   value: {
     title: string;
     status: string;
-    options?: string[];
     ask?: string;
     detail?: string;
-    response?: { decision: string; text?: string };
+    session_id?: string;
   };
 }
+interface PendingInput {
+  readonly status: string;
+  waits: (sessionId: string) => boolean;
+  start: () => void;
+  answer: (taskId: string, sessionId: string, button: Element) => Promise<void>;
+}
 const taskKit = new Function(
-  `${SPACE_TASK_HELPERS}\nreturn { createTaskCards, conversationCard, saveTextEntry };`,
+  `${SPACE_INTERACTION_HELPERS}\n${SPACE_TASK_HELPERS}\nreturn { createTaskCards, createPendingInput, conversationCard, saveTextEntry };`,
 )() as {
   createTaskCards: (options: unknown) => {
     needsPanel: (items: TaskRecord[]) => HTMLElement;
     tasksCard: (context: unknown) => HTMLElement;
   };
+  createPendingInput: (
+    client: unknown,
+    errs: Map<string, { message: string }>,
+    scheduleRender: () => void,
+    msg: (error: unknown) => string,
+  ) => PendingInput;
   conversationCard: (
     h: typeof node,
     open: Record<string, boolean>,
@@ -1030,42 +968,49 @@ const taskKit = new Function(
   saveTextEntry: (options: unknown) => Promise<boolean>;
 };
 
+/** A stand-in for Omnigent's sessions API: its report, and each Answer it was asked for. */
+function fakeSessions({ canList = true }: { canList?: boolean } = {}) {
+  const fake = {
+    starts: 0,
+    stopped: 0,
+    listener: null as ((items: { sessionId: string }[]) => void) | null,
+    onError: null as ((error: Error) => void) | null,
+    shown: [] as { sessionId: string; anchor: Element }[],
+    show: (): Promise<{ answered: boolean }> => Promise.resolve({ answered: true }),
+    client: {} as unknown,
+  };
+  fake.client = {
+    sessions: {
+      canList,
+      onPendingInputChange: (
+        listener: (items: { sessionId: string }[]) => void,
+        onError: (error: Error) => void,
+      ) => {
+        fake.starts += 1;
+        fake.listener = listener;
+        fake.onError = onError;
+        return () => {
+          fake.stopped += 1;
+        };
+      },
+      showPendingInput: (sessionId: string, options: { anchor: Element }) => {
+        fake.shown.push({ sessionId, anchor: options.anchor });
+        return fake.show();
+      },
+    },
+  };
+  return fake;
+}
+
 function taskCardsFor(
   tasks: TaskRecord[],
-  sentAnswers = new Map<
-    string,
-    { question: string; response: { decision: string; text?: string } }
-  >(),
-  config: {
-    field?: (id: string, attrs: Record<string, unknown>) => HTMLElement;
-    respondTask?: (task: TaskRecord, decision: string, text: string) => void;
-    questionOf?: (task: TaskRecord) => string;
-    lockFor?: (key: string, question: string) => string;
-    isAnswerLocked?: (key: string, question: string) => boolean;
-    answerOf?: (task: TaskRecord) => { decision: string; text?: string } | null;
-  } = {},
+  pending: PendingInput,
+  ui: Record<string, unknown> = {},
 ) {
   const needs = ["needs_approval", "needs_input", "blocked"];
-  const question =
-    config.questionOf ?? ((task: TaskRecord) => questionKit.taskQuestion(task.value));
-  const answerOf =
-    config.answerOf ??
-    ((task: TaskRecord) => {
-      const sent = sentAnswers.get(task.id);
-      return sent && sent.question === question(task) ? sent.response : null;
-    });
   return taskKit.createTaskCards({
     h: node,
-    ui: {},
-    busy: new Set(),
-    drafts: {},
-    field:
-      config.field ??
-      ((id: string, attrs: Record<string, unknown>) => node("textarea", { ...attrs, id })),
-    respondTask: config.respondTask ?? (() => {}),
-    questionOf: question,
-    lockFor: config.lockFor,
-    isAnswerLocked: config.isAnswerLocked,
+    ui,
     refAttrs: () => ({}),
     badge: (text: string) => node("span", {}, text),
     TASK: {
@@ -1079,13 +1024,12 @@ function taskCardsFor(
     errLine: () => null,
     getTasks: () => [...tasks],
     getRelated: () => null,
-    sentAnswers,
-    answerOf,
-    waiting: (task: TaskRecord) =>
-      needs.includes(task.value.status) && !task.value.response && !answerOf(task),
+    waiting: (task: TaskRecord) => needs.includes(task.value.status),
     rel: () => "now",
-    openSessionBtn: () => null,
+    openSessionBtn: (sessionId: string) =>
+      sessionId ? node("button", { type: "button" }, "Open session") : null,
     detailsBox: () => null,
+    pending,
   });
 }
 
@@ -1148,101 +1092,6 @@ describe("task and conversation helpers", () => {
 
   it.each([
     {
-      status: "needs_approval",
-      options: undefined,
-      button: "Review and approve",
-      target: "approve-t1",
-    },
-    { status: "needs_input", options: ["A", "B"], button: "Answer", target: "opt-t1-0" },
-  ])(
-    "scrolls and focuses waiting task options for $status",
-    ({ status, options, button, target }) => {
-      const task: TaskRecord = { id: "t1", value: { title: "Choose", status, options } };
-      const scroll = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
-      const cards = taskCardsFor([task]);
-      document.body.append(cards.needsPanel([task]), cards.tasksCard(null));
-      const controls = [...document.querySelectorAll("button")];
-      for (const label of [
-        status === "needs_approval" ? "Needs approval ↑" : "Needs input ↑",
-        button,
-      ]) {
-        (controls.find((control) => control.textContent === label) as HTMLButtonElement).click();
-        expect(document.activeElement?.id).toBe(target);
-        expect(document.getElementById("needs-t1")?.classList.contains("flash")).toBe(true);
-      }
-      expect(scroll).toHaveBeenCalledTimes(2);
-    },
-  );
-
-  it.each([
-    { status: "needs_approval", options: undefined },
-    { status: "needs_input", options: ["First", "Second"] },
-    { status: "blocked", options: ["First", "Second"] },
-  ])("disables answer controls for a locked $status task only", ({ status, options }) => {
-    const tasks: TaskRecord[] = [
-      { id: "t1", value: { title: "First task", status, options } },
-      { id: "t2", value: { title: "Second task", status, options } },
-    ];
-    const respond = vi.fn();
-    const cards = taskCardsFor(tasks, new Map(), {
-      respondTask: respond,
-      isAnswerLocked: (key) => key === "resp:t1:a",
-    });
-    document.body.append(cards.needsPanel(tasks));
-    const controls = (id: string) => [
-      ...document.querySelectorAll<HTMLButtonElement | HTMLTextAreaElement>(
-        `#needs-${id} [data-omnigent-requires="action"]`,
-      ),
-    ];
-    expect(controls("t1").length).toBeGreaterThan(2);
-    expect(controls("t1").every((control) => control.disabled)).toBe(true);
-    expect(controls("t2").every((control) => !control.disabled)).toBe(true);
-    const button = controls("t1").find(
-      (control) => control.tagName === "BUTTON",
-    ) as HTMLButtonElement;
-    button.click();
-    expect(respond).not.toHaveBeenCalled();
-  });
-
-  it("scopes task controls and drafts to the displayed question", () => {
-    const task: TaskRecord = {
-      id: "t1",
-      value: { title: "Changed", status: "needs_input", options: ["Yes"] },
-    };
-    const seen: string[] = [];
-    const oldQuestion = "older";
-    const cards = taskCardsFor([task], new Map(), {
-      field: (id, attrs) => {
-        seen.push(String(attrs.draftKey));
-        return node("textarea", { ...attrs, id });
-      },
-      questionOf: (current) => current.value.title,
-      lockFor: (key, question) => key + ":" + question,
-      isAnswerLocked: (_key, question) => question === oldQuestion,
-      answerOf: () => null,
-    });
-    document.body.append(cards.needsPanel([task]));
-    expect(seen).toEqual(["resp-t1:Changed"]);
-    expect((document.getElementById("opt-t1-0") as HTMLButtonElement).disabled).toBe(false);
-  });
-
-  it.each(["needs_input", "blocked"])("caps options at eight for %s", (status) => {
-    const task: TaskRecord = {
-      id: "t1",
-      value: {
-        title: "Choose",
-        status,
-        options: Array.from({ length: 10 }, (_, n) => "Choice " + n),
-      },
-    };
-    document.body.append(taskCardsFor([task]).needsPanel([task]));
-    expect(document.querySelectorAll('[id^="opt-t1-"]')).toHaveLength(8);
-    expect(document.getElementById("opt-t1-7")?.textContent).toBe("Choice 7");
-    expect(document.getElementById("opt-t1-8")).toBeNull();
-  });
-
-  it.each([
-    {
       status: "blocked",
       ask: undefined,
       detail: "Waiting on a review",
@@ -1274,56 +1123,116 @@ describe("task and conversation helpers", () => {
     "shows ask or detail appropriately for $status",
     ({ status, ask, detail, disclosure, question }) => {
       const task: TaskRecord = { id: "t1", value: { title: "Choose", status, ask, detail } };
-      const panel = taskCardsFor([task]).needsPanel([task]);
+      const panel = taskCardsFor(
+        [task],
+        taskKit.createPendingInput(null, new Map(), () => {}, String),
+      ).needsPanel([task]);
       document.body.append(panel);
       expect(panel.textContent).toContain(question);
       expect(Boolean(panel.querySelector("details"))).toBe(disclosure);
-      if (status === "blocked")
-        expect(panel.querySelector("textarea")?.placeholder).toBe(
-          "Tell the agent how to unblock this",
-        );
       if (!disclosure) expect(panel.textContent?.match(/Waiting on a review/g)).toHaveLength(1);
     },
   );
 
-  it.each([
-    { options: ["Wait", "Skip"], target: "opt-t1-0" },
-    { options: undefined, target: "resp-t1" },
-  ])("jumps from Unblock to the blocked task's first answer control", ({ options, target }) => {
-    const task: TaskRecord = { id: "t1", value: { title: "Blocked", status: "blocked", options } };
-    const cards = taskCardsFor([task]);
+  it("offers Answer only for a task whose session Omnigent reports waiting", async () => {
+    const sessions = fakeSessions();
+    const render = vi.fn();
+    const errs = new Map<string, { message: string }>();
+    const pending = taskKit.createPendingInput(sessions.client, errs, render, String);
+    const tasks: TaskRecord[] = [
+      { id: "t1", value: { title: "Deploy", status: "needs_approval", session_id: "w1" } },
+      { id: "t2", value: { title: "Choose", status: "needs_input", session_id: "w2" } },
+    ];
+    const draw = () => {
+      document.body.replaceChildren(taskCardsFor(tasks, pending).needsPanel(tasks));
+    };
+    draw();
+    // Nothing is watched, and nothing asked of the viewer, until they click.
+    expect(pending.status).toBe("off");
+    expect(sessions.starts).toBe(0);
+    expect(document.querySelectorAll('[id^="answer-"]')).toHaveLength(0);
+    (document.getElementById("show-answers") as HTMLButtonElement).click();
+    expect(pending.status).toBe("watching");
+    sessions.listener!([{ sessionId: "w1" }]);
+    draw();
+    expect(document.getElementById("answer-t1")).not.toBeNull();
+    expect(document.getElementById("needs-t1")?.textContent).toContain("Awaiting response");
+    expect(document.getElementById("answer-t2")).toBeNull();
+    expect(document.getElementById("needs-t2")?.textContent).toContain(
+      "Blocked · open its session to answer",
+    );
+    expect(document.getElementById("show-answers")).toBeNull();
+
+    const answer = document.getElementById("answer-t1") as HTMLButtonElement;
+    answer.click();
+    expect(sessions.shown).toEqual([{ sessionId: "w1", anchor: answer }]);
+    await vi.waitFor(() => expect(render).toHaveBeenCalled());
+    expect(errs.size).toBe(0);
+  });
+
+  it("says why Answer failed, and offers the click again after the viewer refuses", async () => {
+    const sessions = fakeSessions();
+    sessions.show = () => Promise.reject(new Error("That session isn't waiting for an answer."));
+    const errs = new Map<string, { message: string }>();
+    const pending = taskKit.createPendingInput(
+      sessions.client,
+      errs,
+      () => {},
+      (error) => (error as Error).message,
+    );
+    pending.start();
+    sessions.listener!([{ sessionId: "w1" }]);
+    await pending.answer("t1", "w1", document.body);
+    expect(errs.get("answer:t1")?.message).toBe(
+      "Could not show what it asks: That session isn't waiting for an answer.",
+    );
+    sessions.onError!(new Error("not allowed"));
+    expect(pending.status).toBe("denied");
+    expect(sessions.stopped).toBe(1);
+    expect(pending.waits("w1")).toBe(false);
+    const task: TaskRecord = { id: "t1", value: { title: "Deploy", status: "needs_approval" } };
+    document.body.replaceChildren(taskCardsFor([task], pending).needsPanel([task]));
+    expect(document.body.textContent).toContain("This space can't see your sessions");
+    (document.getElementById("show-answers") as HTMLButtonElement).click();
+    expect(sessions.starts).toBe(2);
+  });
+
+  it("points to each session where the host can't say which ones wait", () => {
+    const pending = taskKit.createPendingInput(
+      fakeSessions({ canList: false }).client,
+      new Map(),
+      () => {},
+      String,
+    );
+    expect(pending.status).toBe("unsupported");
+    const task: TaskRecord = {
+      id: "t1",
+      value: { title: "Deploy", status: "needs_approval", session_id: "w1" },
+    };
+    document.body.replaceChildren(taskCardsFor([task], pending).needsPanel([task]));
+    expect(document.getElementById("show-answers")).toBeNull();
+    expect(document.body.textContent).toContain("Blocked · open its session to answer");
+    expect(document.querySelector("button")?.textContent).toBe("Open session");
+  });
+
+  it("jumps from a waiting task in the list to its Answer", () => {
+    const sessions = fakeSessions();
+    const pending = taskKit.createPendingInput(sessions.client, new Map(), () => {}, String);
+    pending.start();
+    sessions.listener!([{ sessionId: "w1" }]);
+    const task: TaskRecord = {
+      id: "t1",
+      value: { title: "Blocked", status: "blocked", session_id: "w1" },
+    };
+    const cards = taskCardsFor([task], pending);
     const scroll = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
     document.body.append(cards.needsPanel([task]), cards.tasksCard(null));
     const unblock = [...document.querySelectorAll("button")].find(
       (button) => button.textContent === "Unblock",
     );
-    expect(unblock).toBeDefined();
     unblock!.click();
     expect(scroll).toHaveBeenCalledOnce();
-    expect(document.activeElement?.id).toBe(target);
-  });
-
-  it("counts recorded and sent responses as answered rather than blocked", () => {
-    const tasks: TaskRecord[] = [
-      {
-        id: "t1",
-        value: { title: "Recorded", status: "blocked", response: { decision: "answer" } },
-      },
-      { id: "t2", value: { title: "Sent", status: "blocked" } },
-      { id: "t3", value: { title: "Waiting", status: "blocked" } },
-      { id: "t4", value: { title: "Running", status: "running" } },
-    ];
-    const sent = new Map([
-      [
-        "t2",
-        {
-          question: questionKit.taskQuestion(tasks[1].value),
-          response: { decision: "answer" },
-        },
-      ],
-    ]);
-    const card = taskCardsFor(tasks, sent).tasksCard(null);
-    expect(card.querySelector("p")?.textContent).toBe("2 answered · 1 blocked · 1 running");
+    expect(document.activeElement?.id).toBe("answer-t1");
   });
 
   it("shows the latest three entries and keeps expansion across re-renders", () => {
@@ -1349,7 +1258,7 @@ describe("task and conversation helpers", () => {
 describe("task guide sections", () => {
   it("preserves the full Hill climber guide byte-for-byte", () => {
     expect(createHash("sha256").update(HILL_CLIMBER_GUIDE).digest("hex")).toBe(
-      "e8a5e0daaa24d36bf887ec73bc7505bf4712b19806bb23e266bf0a938b9091d5",
+      "ff2a34d0d1dc998a67f1a500100e916dde6a6d28cf556a4b7241f874b2f2ec7f",
     );
   });
 
@@ -1380,7 +1289,7 @@ describe("task guide sections", () => {
       "stall_timer_id",
       "durable",
       "sys_session_send",
-      "respond_to_task",
+      "AskUserQuestion",
       "needs_approval",
       "needs_input",
       "blocked",
@@ -1394,6 +1303,17 @@ describe("task guide sections", () => {
     expect(guide).toContain("sys_session_send only reaches direct children");
     expect(guide).toContain("cancel the timer and clear `stall_timer_id`");
     expect(guide).toContain("Check the PR's review status.");
+  });
+
+  it("keeps an explicit approval question apart from a tool's permission prompt", () => {
+    const waiting = waitingOnPersonGuide().join("\n");
+    expect(waiting).toContain(
+      "ask an explicit approve-or-reject question before running it, whatever the session's permission mode",
+    );
+    expect(waiting).toContain("a tool's own permission prompt is not the approval");
+    expect(waiting).toContain(
+      "re-read the task and the records it depends on before acting: if the task was skipped or withdrawn, or what it acts on finished meanwhile, do not act on the answer",
+    );
   });
 
   it("leaves optional slots empty and never rewrites supplied prose or code spans", () => {
@@ -1411,7 +1331,9 @@ describe("task guide sections", () => {
       startCondition: "starts",
       stopCondition: "is done",
     }).join("\n");
-    expect(waiting).toContain('"Waiting on you". Fill');
+    expect(waiting).toContain(
+      '`session_id` to the asking session. The task then shows in "Waiting on you"',
+    );
     expect(parallel).toContain(
       "- Workers update their own tasks; one session, the reviewer, writes `records`.",
     );
@@ -1421,19 +1343,8 @@ describe("task guide sections", () => {
   });
 });
 
-interface QuestionValue {
-  status: string;
-  title?: string;
-  kind?: string;
-  ask?: string;
-  detail?: string;
-  options?: string[];
-  asked_at?: string;
-  response?: { answer_id?: string; decision: string; text: string };
-  updated_at?: string;
-}
-const questionKit = new Function(
-  `${SPACE_QUESTION_HELPERS}; return { taskQuestion, questionDigest, answerLock, randomId, sameAnswer, applyFirstAnswer, recordBinding, sameRecordBinding };`,
+const bindingKit = new Function(
+  `${SPACE_BINDING_HELPERS}; return { recordBinding, sameRecordBinding, randomId };`,
 )() as {
   recordBinding: (
     doc: { id: string; createdAt?: string } | null,
@@ -1444,99 +1355,19 @@ const questionKit = new Function(
     doc: { id: string; createdAt?: string } | null,
     revision: number | null,
   ) => boolean;
-  taskQuestion: (value: Omit<QuestionValue, "response">) => string;
-  questionDigest: (value: string) => string;
-  answerLock: (key: string, question: string) => string;
   randomId: (prefix: string) => string;
-  sameAnswer: (
-    existing: { answer_id?: string; decision: string; text: string },
-    response: { answer_id?: string; decision: string; text: string },
-  ) => boolean;
-  applyFirstAnswer: (
-    value: QuestionValue,
-    doc: unknown,
-    question: string,
-    response: { answer_id: string; decision: string; text: string },
-    options: {
-      adopt: (doc: unknown) => boolean;
-      questionOf: (value: QuestionValue) => string;
-      questionChanged: (doc: unknown) => void;
-      now: () => string;
-      fit: (value: QuestionValue) => void;
-    },
-  ) => QuestionValue | null;
 };
 
-describe("question-bound answers", () => {
-  it("fingerprints question content and asked_at with synchronous UTF-8 SHA-256", () => {
-    const task = {
-      status: "needs_input",
-      title: "Choose 🙂",
-      ask: "Pick one",
-      options: ["α", "β"],
-    };
-    const question = questionKit.taskQuestion(task);
-    expect(questionKit.questionDigest(question)).toBe(
-      createHash("sha256").update(question, "utf8").digest("hex"),
-    );
-    expect(questionKit.taskQuestion({ ...task, asked_at: "2026-01-01T00:00:00Z" })).not.toBe(
-      question,
-    );
-    expect(questionKit.taskQuestion({ ...task, ask: "Another question" })).not.toBe(question);
-    expect(questionKit.answerLock("resp:1", question)).not.toBe(
-      questionKit.answerLock(
-        "resp:1",
-        questionKit.taskQuestion({ ...task, ask: "Another question" }),
-      ),
-    );
-  });
-
+describe("record bindings", () => {
   it("binds requests to record identity, creation time and plan revision", () => {
     const doc = { id: "target", createdAt: "2026-01-01" };
-    const binding = questionKit.recordBinding(doc, 1);
-    expect(questionKit.sameRecordBinding(binding, doc, 1)).toBe(true);
-    expect(questionKit.sameRecordBinding(binding, { ...doc, id: "other" }, 1)).toBe(false);
-    expect(questionKit.sameRecordBinding(binding, { ...doc, createdAt: "2026-01-02" }, 1)).toBe(
+    const binding = bindingKit.recordBinding(doc, 1);
+    expect(bindingKit.sameRecordBinding(binding, doc, 1)).toBe(true);
+    expect(bindingKit.sameRecordBinding(binding, { ...doc, id: "other" }, 1)).toBe(false);
+    expect(bindingKit.sameRecordBinding(binding, { ...doc, createdAt: "2026-01-02" }, 1)).toBe(
       false,
     );
-    expect(questionKit.sameRecordBinding(binding, doc, 2)).toBe(false);
-  });
-
-  it("uses answer IDs to preserve the first conditional response", () => {
-    const original: QuestionValue = {
-      status: "needs_input",
-      ask: "Choose",
-      asked_at: "2026-01-01",
-    };
-    const question = questionKit.taskQuestion(original);
-    const response = { answer_id: questionKit.randomId("answer"), decision: "answer", text: "yes" };
-    const doc = { version: "v1", value: original };
-    const options = {
-      adopt: (current: unknown) => !!(current as typeof doc).value.response,
-      questionOf: questionKit.taskQuestion,
-      questionChanged: vi.fn(),
-      now: () => "now",
-      fit: () => {},
-    };
-    const value = questionKit.applyFirstAnswer({ ...original }, doc, question, response, options);
-    expect(value?.response).toEqual(response);
-    const winner = {
-      ...doc,
-      value: { ...original, response: { answer_id: "other", decision: "answer", text: "no" } },
-    };
-    expect(
-      questionKit.applyFirstAnswer({ ...winner.value }, winner, question, response, options),
-    ).toBeNull();
-    expect(questionKit.sameAnswer(winner.value.response, response)).toBe(false);
-    expect(() =>
-      questionKit.applyFirstAnswer(
-        { ...original, ask: "Different" },
-        doc,
-        question,
-        response,
-        options,
-      ),
-    ).toThrow("question changed");
+    expect(bindingKit.sameRecordBinding(binding, doc, 2)).toBe(false);
   });
 });
 

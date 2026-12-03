@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import { waitFor } from "@testing-library/react";
@@ -49,8 +48,7 @@ const task = {
   kind: "reproduce",
   status: "blocked",
   ask: "How can we reproduce it?",
-  options: ["more detail: ...", "skip", "close as not reproducible"],
-  asked_at: "2026-01-01T00:00:00Z",
+  session_id: "w1",
 };
 
 function startPage({
@@ -85,12 +83,30 @@ function startPage({
   }[] = [];
   const requests: { action: string; params: Record<string, unknown>; writesBefore: number }[] = [];
   const requestOptions: ({ idempotencyKey?: string } | undefined)[] = [];
+  /** Omnigent's report of the sessions waiting for the viewer, and each Answer it was asked for. */
+  const pendingInput = {
+    listener: null as ((items: { sessionId: string }[]) => void) | null,
+    shown: [] as { sessionId: string; anchor: Element }[],
+    report: (sessionIds: string[]) =>
+      pendingInput.listener?.(sessionIds.map((sessionId) => ({ sessionId }))),
+  };
   const client = {
     context: { app: { id: "app1" }, viewer: { displayName: "Example viewer" }, preview },
     ui: { colorScheme: "light" },
     can: () => can,
     data: { collection },
     navigation: { openSession: () => Promise.resolve() },
+    sessions: {
+      canList: true,
+      onPendingInputChange: (listener: (items: { sessionId: string }[]) => void) => {
+        pendingInput.listener = listener;
+        return () => undefined;
+      },
+      showPendingInput: (sessionId: string, options: { anchor: Element }) => {
+        pendingInput.shown.push({ sessionId, anchor: options.anchor });
+        return Promise.resolve({ answered: true });
+      },
+    },
     agent: {
       request: (
         action: string,
@@ -120,6 +136,7 @@ function startPage({
   };
   bootTemplatePage(BUG_BURNDOWN_HTML, client);
   return {
+    pendingInput,
     requests,
     requestOptions,
     pages,
@@ -531,72 +548,16 @@ describe("bug burndown page", () => {
       "Tracker unavailable",
     );
   });
-  it("reports a changed question and permits an answer to the new question", async () => {
-    let attempt = 0;
-    const page = startPage({
-      request: () =>
-        ++attempt === 1
-          ? Promise.reject(
-              Object.assign(new Error("timed out"), { operationId: "answer-operation" }),
-            )
-          : Promise.resolve({ actionId: "a2" }),
-    });
-    await waitFor(() => expect(page.ready()).toBe(true));
-    await page.load({ queues: { q1: running }, issues: { i1: issue }, tasks: { t1: task } });
-    await waitFor(() => expect(button("more detail: ...")).toBeDefined());
-    button("more detail: ...")?.click();
-    await waitFor(() => expect(button("Retry")).toBeDefined());
-    const updated = await page.collection("tasks").replace("t1", {
-      ...task,
-      ask: "Which platform?",
-      options: ["Example platform"],
-      asked_at: "2026-01-02T00:00:00Z",
-    });
-    page.listeners.tasks({ status: "live", items: [updated] });
-    await waitFor(() =>
-      expect(document.body.textContent).toContain(
-        "The question changed. Review it before answering.",
-      ),
-    );
-    expect(button("Retry")).toBeUndefined();
-    expect(button("Example platform")?.disabled).toBe(false);
-    button("Example platform")?.click();
-    const question = JSON.stringify([
-      task.status,
-      task.title,
-      task.kind,
-      "Which platform?",
-      "",
-      ["Example platform"],
-      "2026-01-02T00:00:00Z",
-    ]);
-    expect(page.requests).toHaveLength(2);
-    expect(page.requests[1]).toMatchObject({
-      action: "respond_to_task",
-      params: {
-        task_id: "t1",
-        decision: "answer",
-        text: "Example platform",
-        asked_at: "2026-01-02T00:00:00Z",
-        question: createHash("sha256").update(question).digest("hex"),
-        answer_id: expect.any(String),
-      },
-    });
-    expect(page.requests[1].params.answer_id).not.toBe(page.requests[0].params.answer_id);
-    await waitFor(() =>
-      expect(page.writes.at(-1)?.value).toMatchObject({
-        response: { text: "Example platform", answer_id: page.requests[1].params.answer_id },
-      }),
-    );
-  });
   it.each(["done", "skipped", "missing"])(
     "hides an issue-linked question when the issue is %s",
     async (stage) => {
       const page = startPage();
       await waitFor(() => expect(page.ready()).toBe(true));
       await page.load({ queues: { q1: running }, issues: { i1: issue }, tasks: { t1: task } });
-      await waitFor(() => expect(button("more detail: ...")).toBeDefined());
-      const staleAnswer = button("more detail: ...")!;
+      await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+      button("Show what to answer")?.click();
+      page.pendingInput.report(["w1"]);
+      await waitFor(() => expect(document.getElementById("answer-t1")).not.toBeNull());
       const ended =
         stage === "missing"
           ? null
@@ -605,70 +566,23 @@ describe("bug burndown page", () => {
       await waitFor(() =>
         expect(document.querySelector('[aria-label="Waiting on you"]')).toBeNull(),
       );
-      staleAnswer.click();
+      expect(document.getElementById("answer-t1")).toBeNull();
       expect(page.requests).toHaveLength(0);
-      await waitFor(() =>
-        expect(document.body.textContent).toContain("This issue is finished or unavailable"),
-      );
     },
   );
-  it("does not retry an uncertain answer after its linked issue finishes", async () => {
-    const page = startPage({
-      request: () =>
-        Promise.reject(Object.assign(new Error("timed out"), { operationId: "answer-operation" })),
-    });
-    await waitFor(() => expect(page.ready()).toBe(true));
-    await page.load({ queues: { q1: running }, issues: { i1: issue }, tasks: { t1: task } });
-    await waitFor(() => expect(button("more detail: ...")).toBeDefined());
-    button("more detail: ...")?.click();
-    await waitFor(() => expect(button("Retry")).toBeDefined());
-    const staleRetry = button("Retry")!;
-    const ended = await page
-      .collection("issues")
-      .replace("i1", { ...issue, stage: "done", open: false });
-    page.listeners.issues({ status: "live", items: [ended] });
-    await waitFor(() => expect(document.querySelector('[aria-label="Waiting on you"]')).toBeNull());
-    staleRetry.click();
-    await new Promise((resolve) => {
-      setTimeout(resolve, 30);
-    });
-    expect(page.requests).toHaveLength(1);
-  });
-  it("does not save an accepted answer after its issue finishes", async () => {
-    let resolve!: (receipt: { actionId: string }) => void;
-    const page = startPage({
-      request: () =>
-        new Promise((done) => {
-          resolve = done;
-        }),
-    });
-    await waitFor(() => expect(page.ready()).toBe(true));
-    await page.load({ queues: { q1: running }, issues: { i1: issue }, tasks: { t1: task } });
-    await waitFor(() => expect(button("more detail: ...")).toBeDefined());
-    button("more detail: ...")?.click();
-    const ended = await page
-      .collection("issues")
-      .replace("i1", { ...issue, stage: "done", open: false });
-    page.writes.splice(0);
-    page.listeners.issues({ status: "live", items: [ended] });
-    await waitFor(() => expect(document.querySelector('[aria-label="Waiting on you"]')).toBeNull());
-    resolve({ actionId: "a1" });
-    await waitFor(() =>
-      expect(document.body.textContent).toContain("This issue is finished or unavailable"),
-    );
-    expect(page.requests).toHaveLength(1);
-    expect(page.writes).toHaveLength(0);
-  });
-  it("still permits questions that belong to the queue itself", async () => {
+  it("still offers questions that belong to the queue itself", async () => {
     const page = startPage();
     await waitFor(() => expect(page.ready()).toBe(true));
     const queueTask = { ...task };
     delete (queueTask as { issue_id?: string }).issue_id;
     await page.load({ queues: { q1: running }, tasks: { t1: queueTask } });
-    await waitFor(() => expect(button("more detail: ...")).toBeDefined());
-    button("more detail: ...")?.click();
-    expect(page.requests).toHaveLength(1);
-    expect(page.requests[0].action).toBe("respond_to_task");
+    await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    button("Show what to answer")?.click();
+    page.pendingInput.report(["w1"]);
+    await waitFor(() => expect(document.getElementById("answer-t1")).not.toBeNull());
+    document.getElementById("answer-t1")?.click();
+    expect(page.pendingInput.shown.map((shown) => shown.sessionId)).toEqual(["w1"]);
+    expect(page.requests).toHaveLength(0);
   });
   it("disables editable fields for read-only viewers", async () => {
     const page = startPage({ can: false });
@@ -695,7 +609,6 @@ describe("bug burndown page", () => {
     page.listeners.tasks({ status: "live", items: [waitingTask] });
     await waitFor(() => expect(button("Pause")).toBeDefined());
     expect(button("Pause")?.disabled).toBe(true);
-    expect(button("more detail: ...")?.disabled).toBe(true);
     expect(page.requests).toHaveLength(0);
   });
   it("retains focus, draft and caret during an unchanged snapshot", async () => {
@@ -714,23 +627,6 @@ describe("bug burndown page", () => {
     expect(document.activeElement).toBe(fresh);
     expect(fresh.value).toBe("Keep the caret");
     expect([fresh.selectionStart, fresh.selectionEnd]).toEqual([4, 7]);
-  });
-  it("does not move focus or draft to a changed task question", async () => {
-    const page = startPage();
-    await waitFor(() => expect(page.ready()).toBe(true));
-    await page.load({ queues: { q1: running }, issues: { i1: issue }, tasks: { t1: task } });
-    await waitFor(() => expect(document.getElementById("resp-t1")).not.toBeNull());
-    const field = document.getElementById("resp-t1") as HTMLTextAreaElement;
-    field.focus();
-    type("resp-t1", "A draft");
-    const updated = await page
-      .collection("tasks")
-      .replace("t1", { ...task, ask: "A new question?", asked_at: "2026-01-02T00:00:00Z" });
-    page.listeners.tasks({ status: "live", items: [updated] });
-    await waitFor(() => expect(document.body.textContent).toContain("A new question?"));
-    const fresh = document.getElementById("resp-t1") as HTMLTextAreaElement;
-    expect(fresh.value).toBe("");
-    expect(document.activeElement).not.toBe(fresh);
   });
   it("rejects an oversized new queue before writing", async () => {
     const page = startPage();
@@ -985,36 +881,22 @@ describe("bug burndown page", () => {
     });
     await waitFor(() => expect(page.writes).toHaveLength(1));
   });
-  it("renders issue details and a blocked task, then sends its bound answer before saving", async () => {
+  it("renders issue details and a blocked task, and Answer shows its session's question", async () => {
     const page = startPage();
     await waitFor(() => expect(page.ready()).toBe(true));
     await page.load({ queues: { q1: running }, issues: { i1: issue }, tasks: { t1: task } });
     await waitFor(() => expect(document.body.textContent).toContain("Waiting on you"));
     expect(document.body.textContent).toContain("example/widgets#42");
-    expect(document.body.textContent).toContain("Needs more detail");
-    button("more detail: ...")?.click();
-    const q = JSON.stringify([
-      task.status,
-      task.title,
-      task.kind,
-      task.ask,
-      "",
-      task.options,
-      task.asked_at,
-    ]);
-    expect(page.requests[0]).toMatchObject({
-      action: "respond_to_task",
-      params: {
-        task_id: "t1",
-        decision: "answer",
-        text: "more detail: ...",
-        asked_at: task.asked_at,
-        answer_id: expect.any(String),
-        question: createHash("sha256").update(q).digest("hex"),
-      },
-      writesBefore: 0,
-    });
-    await waitFor(() => expect(page.writes).toHaveLength(1));
+    expect(document.body.textContent).toContain("How can we reproduce it?");
+    button("Show what to answer")?.click();
+    page.pendingInput.report(["w1"]);
+    await waitFor(() => expect(document.getElementById("answer-t1")).not.toBeNull());
+    expect(document.getElementById("needs-t1")?.textContent).toContain("Awaiting response");
+    const answer = document.getElementById("answer-t1") as HTMLButtonElement;
+    answer.click();
+    expect(page.pendingInput.shown).toEqual([{ sessionId: "w1", anchor: answer }]);
+    expect(page.requests).toHaveLength(0);
+    expect(page.writes).toHaveLength(0);
   });
   it("shows made-up data with controls disabled in preview", async () => {
     const page = startPage({ preview: true });
@@ -1022,7 +904,11 @@ describe("bug burndown page", () => {
     await page.load();
     await waitFor(() => expect(document.body.textContent).toContain("Example issue queue"));
     expect(document.body.textContent).toContain("Example: save button stays disabled");
-    expect(button("Approve")?.disabled).toBe(true);
+    expect(document.querySelector('[aria-label="Waiting on you"]')?.textContent).toContain(
+      "Awaiting response",
+    );
+    // No Answer: an example has no session to show.
+    expect(document.querySelectorAll('[id^="answer-"]')).toHaveLength(0);
     expect(button("Pause")?.disabled).toBe(true);
     expect(page.requests).toHaveLength(0);
     expect(page.writes).toHaveLength(0);
@@ -1206,16 +1092,19 @@ describe("bug burndown revision", () => {
       "require its stage to be new, evaluating, planned or not_feasible",
     );
   });
-  it("refuses answers to tasks whose linked issue has finished", () => {
-    const action = BUG_BURNDOWN_REVISION.actions?.find((item) => item.name === "respond_to_task");
+  it("leaves answers to the sessions that ask, refusing those for finished issues", () => {
+    expect(BUG_BURNDOWN_REVISION.actions?.map((item) => item.name)).not.toContain(
+      "respond_to_task",
+    );
+    expect(BUG_BURNDOWN_REVISION.capabilities).toContain("sessions.read");
     for (const text of [
-      "re-read that issue before accepting or relaying an answer",
-      "if it is missing or its stage is done or skipped, refuse without doing any work",
-      "Queue-level tasks without issue_id remain answerable",
-    ]) {
-      expect(action?.description).toContain(text);
+      "re-read that issue before acting on it",
+      "if it is missing or its stage is done or skipped, do no work",
+      "Queue-level tasks without issue_id stay answerable",
+      "asks them in that same session, never through the page",
+    ])
       expect(BUG_BURNDOWN_GUIDE).toContain(text);
-    }
+    expect(BUG_BURNDOWN_GUIDE).not.toMatch(/answer_id|asked_at|respond_to_task/);
   });
   it("keeps linked tasks restrictive during issue retention", () => {
     expect(BUG_BURNDOWN_REVISION.constraints).toContainEqual(
@@ -1263,7 +1152,7 @@ describe("bug burndown revision", () => {
       "86400 seconds",
       "below 120 seconds",
       "without messaging the source loop or cancelling its timers",
-      "which rechecks identity and the first answer and relays only to its direct worker",
+      "doesn't relay answers",
       "sys_session_send only reaches direct children",
     ])
       expect(BUG_BURNDOWN_GUIDE).toContain(phrase);

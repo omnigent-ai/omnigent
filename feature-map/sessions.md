@@ -445,8 +445,13 @@ the header menu), and each place is a separate entry point.
   changes, traffic) can be read, and proposes a watch plan. The person can revise
   the plan or approve it with **Go**, then follow the readings, the detected
   changes and their candidate causes, and answer triage, approval or blocked tasks
-  in **Waiting on you**; **Measure now** runs one pass early. Task-list badges and **Review and approve**, **Answer**,
-  and **Unblock** take the person to the matching controls. A separate
+  in **Waiting on you**; **Measure now** runs one pass early. In these templates and
+  Bug burndown, the session doing the work asks its own question or permission
+  prompt: **Show what to answer** lets the space see which sessions wait (Omnigent
+  asks first), a waiting task then shows **Awaiting response** and **Answer**, which
+  opens that session's own question or approval next to it, and a task whose session
+  isn't waiting points to **Open session**. Task-list badges and **Review and
+  approve**, **Answer**, and **Unblock** take the person to that task. A separate
   **Conversation** card shows the latest three notes or all notes. **See an example climb** shows a read-only example;
   **Suggest more** and the hypothesis **Add** box propose further ideas. **Pause**
   stops after the current step; **Resume** continues, **Stop** wraps up with the
@@ -534,7 +539,9 @@ the header menu), and each place is a separate entry point.
   still for a moment; answering there updates the session and the Inbox at once, and the
   popover closes once the server records it, or when it's answered in the session or Inbox.
   Its **Close** button, Escape, a click outside it, or going back into the space also close it,
-  leaving the prompt waiting.
+  leaving the prompt waiting. Browser coverage:
+  `tests/e2e_ui/spaces/test_space_pending_input.py` answers a question and an approval from
+  the space and checks the Inbox and the waiting hook, then the reverse from the Inbox.
 - For ⌘K session actions, open a session you own and press Cmd/Ctrl+K, then
   type an action such as "rename session" and press Enter. With
   `quick_pick_palette` on, type "go to session" and press Enter to switch
@@ -1812,8 +1819,8 @@ its discoverability.
   work** (before a story exists) and **Refresh data**; `web/src/spaces/templates/*.test.ts`
   drive them. Hill climber's preview shows an example with controls off; **Use
   template** creates a space where a person picks a target, reviews the plan,
-  starts the climb with **Go**, and responds to approvals, questions or blocked
-  tasks with a suggested option or free text. Before starting, **Pick a different
+  starts the climb with **Go**, and answers approvals, questions or blocked tasks
+  through **Answer**, which shows the asking session's own prompt. Before starting, **Pick a different
   target** → **Discard** removes the target and its plan; a not-climbable target
   can take more context via **Re-evaluate**. When a previously picked suggestion
   is left without a target, **Offer again** makes it available. **See an example climb** opens sample
@@ -1827,7 +1834,7 @@ its discoverability.
   (its **Open investigation** link returns to the worker session) while
   **Ignore** and **Dismiss** triage it; **Dismiss** confirms that it withdraws
   the change's open questions, and a triaged change's tasks leave **Waiting on
-  you** and cannot be answered. The chart's **Table**/**Chart** switch flips
+  you** and offer no **Answer**. The chart's **Table**/**Chart** switch flips
   between the plot and the pass list. **See an example watch** opens made-up
   data in the picker, and **Back to picking a KPI** returns from it. Before
   starting, **Pick a different KPI** → **Discard** removes the KPI and its plan
