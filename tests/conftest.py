@@ -472,6 +472,22 @@ def _reset_databricks_auth_memory() -> None:
 
 
 @pytest.fixture(autouse=True)
+def _forget_live_claude_discovery() -> Generator[None, None, None]:
+    """
+    Forget remembered live Claude model discoveries after every test.
+
+    They are process-global and keyed by profile and workspace URL, which tests
+    share, so one test's stubbed discovery would answer another test's resolve.
+
+    :returns: None.
+    """
+    yield
+    module = sys.modules.get("omnigent.harnesses.claude_native.main")
+    if module is not None:
+        module._live_claude_discovery.clear()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_claude_native_state(
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
