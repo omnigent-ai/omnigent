@@ -435,7 +435,7 @@ describe("NewChatLandingScreen project prefill", () => {
     expect("workspace" in body).toBe(false);
   });
 
-  it("keeps the draft's picked agent on a same-project remount", async () => {
+  it("keeps the draft's prompt, attachment and picked agent on a same-project remount", async () => {
     // Same project back and forth: the draft is the user's in-progress
     // composition for THIS project, so an explicit agent pick must survive
     // the unmount/remount — only a project switch discards it.
@@ -445,9 +445,18 @@ describe("NewChatLandingScreen project prefill", () => {
       expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("alpha"),
     );
     selectAgent("ag_other");
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "Unsent project draft" },
+    });
+    fireEvent.change(screen.getByTestId("new-chat-landing-file-input"), {
+      target: { files: [new File(["data"], "diagram.png", { type: "image/png" })] },
+    });
+    expect(screen.getByAltText("diagram.png")).toBeInTheDocument();
     unmount();
 
     renderLanding();
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Unsent project draft");
+    expect(screen.getByAltText("diagram.png")).toBeInTheDocument();
     const body = await submitAndReadBody();
     // The explicit pick differs from the config agent, so it rides
     // explicitly; the untouched config workspace is omitted (default-fill).

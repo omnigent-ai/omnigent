@@ -262,7 +262,179 @@ async function openTicketCard() {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+describe("Expanded Factory ticket", () => {
+  it("keeps a failed description save visible when changing the stage", async () => {
+    let refuseStage = true;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, _path, body) => {
+        if (method !== "PATCH") return undefined;
+        if ("description" in (body as object)) {
+          return [409, { error: { code: "conflict", message: "Description save refused" } }];
+        }
+        return refuseStage
+          ? [409, { error: { code: "conflict", message: "Stage update refused" } }]
+          : undefined;
+      },
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Edit" }));
+    const description = within(panel).getByRole("textbox", { name: "Description" });
+    fireEvent.change(description, { target: { value: "Keep unsaved edit" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Save" }));
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("Description save refused");
+    const stage = within(panel).getByRole("combobox", { name: "Stage" });
+    fireEvent.keyDown(stage, { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: "Done" }));
+    await within(panel).findByText(/Stage update refused/);
+    expect(within(panel).getAllByRole("alert")).toHaveLength(2);
+
+    refuseStage = false;
+    fireEvent.keyDown(stage, { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: "Done" }));
+    await waitFor(() => expect(within(panel).queryByText(/Stage update refused/)).toBeNull());
+    expect(within(panel).getByRole("alert")).toHaveTextContent("Description save refused");
+    expect(within(panel).getByRole("textbox", { name: "Description" })).toBe(description);
+    expect(description).toHaveValue("Keep unsaved edit");
+  });
+
+  it("restores the ticket when opening the composer without losing mounted drafts", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    const panel = await openTicketCard();
+    const comment = await within(panel).findByRole("textbox", { name: "Comment" });
+    fireEvent.change(comment, { target: { value: "Keep ticket draft" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+    const board = screen.getByTestId("factory-ticket-board");
+    expect(board.parentElement?.parentElement).toHaveAttribute("hidden");
+
+    act(() => useProjectComposerStore.getState().setOpen(true));
+    const composer = screen.getByTestId("project-floating-composer");
+    expect(board.parentElement?.parentElement).not.toHaveAttribute("hidden");
+    expect(within(panel).getByRole("button", { name: "Expand ticket" })).toBeInTheDocument();
+    expect(board.parentElement?.parentElement).toContainElement(composer);
+
+    fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+    expect(board.parentElement?.parentElement).toHaveAttribute("hidden");
+    expect(screen.queryByTestId("project-floating-composer")).toBeNull();
+    expect(useProjectComposerStore.getState().open).toBe(false);
+    act(() => useProjectComposerStore.getState().setOpen(true));
+    expect(board.parentElement?.parentElement).not.toHaveAttribute("hidden");
+    expect(within(panel).getByRole("textbox", { name: "Comment" })).toBe(comment);
+    expect(comment).toHaveValue("Keep ticket draft");
+  });
+
+  it("preserves description and comment drafts and keeps property errors in the main column", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(900);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method) =>
+        method === "PATCH"
+          ? [409, { error: { code: "conflict", message: "Stage update refused" } }]
+          : undefined,
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Edit" }));
+    const title = within(panel).getByRole("textbox", { name: "Title" });
+    const description = within(panel).getByRole("textbox", { name: "Description" });
+    expect(title.closest("header")).not.toBeNull();
+    expect((title as HTMLInputElement).form).toBe(description.closest("form"));
+    fireEvent.change(title, { target: { value: "Unsaved title" } });
+    const comment = within(panel).getByRole("textbox", { name: "Comment" });
+    fireEvent.change(description, { target: { value: "Unsaved description" } });
+    fireEvent.change(comment, { target: { value: "Unsaved comment" } });
+    const board = screen.getByTestId("factory-ticket-board");
+    fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+    const properties = within(panel).getByRole("complementary", { name: "Ticket properties" });
+    expect(within(properties).getByText("Requested by")).toBeInTheDocument();
+    expect(within(properties).queryByText("Owner")).toBeNull();
+    expect(within(properties).queryByText("Cost")).toBeNull();
+    fireEvent.keyDown(within(properties).getByRole("combobox", { name: "Stage" }), {
+      key: "ArrowDown",
+    });
+    fireEvent.click(await screen.findByRole("option", { name: "Done" }));
+    expect(
+      await within(screen.getByTestId("factory-ticket-main")).findByRole("alert"),
+    ).toHaveTextContent("Stage update refused");
+    expect(within(properties).queryByRole("alert")).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Restore ticket panel" }));
+    expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+    expect(within(panel).getByRole("textbox", { name: "Description" })).toBe(description);
+    expect(description).toHaveValue("Unsaved description");
+    expect(within(panel).getByRole("textbox", { name: "Title" })).toBe(title);
+    expect(title).toHaveValue("Unsaved title");
+    expect(title.closest("header")).not.toBeNull();
+    expect(within(panel).getByRole("textbox", { name: "Comment" })).toBe(comment);
+    expect(comment).toHaveValue("Unsaved comment");
+    expect(within(panel).getByRole("alert")).toHaveTextContent("Stage update refused");
+  });
+
+  it("restores before closing on Escape, and the Board link preserves other query parameters", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true, `/projects/Payments?filter=open&ticket=${TICKET_ID}`);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    fireEvent.click(await within(panel).findByRole("button", { name: "Expand ticket" }));
+    expect(within(panel).getByRole("link", { name: "Board" })).toHaveAttribute(
+      "href",
+      "/projects/Payments?filter=open",
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(within(panel).getByRole("button", { name: "Expand ticket" })).toBeInTheDocument();
+    fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+    fireEvent.click(within(panel).getByRole("link", { name: "Board" }));
+    await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
+    expect(screen.getByTestId("location")).toHaveTextContent("/projects/Payments?filter=open");
+    fireEvent.click(screen.getByRole("link", { name: /Fix the login redirect/ }));
+    const reopened = await screen.findByTestId("factory-ticket-panel");
+    expect(
+      await within(reopened).findByRole("button", { name: "Expand ticket" }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
+  });
+
+  it.each([
+    { level: LEVEL_EDIT, canEdit: true },
+    { level: LEVEL_READ, canEdit: false },
+  ])("keeps Stage and Reopen together at level $level", async ({ level, canEdit }) => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(900);
+    const recorded = serve({
+      owned: false,
+      level,
+      override: (method, path) =>
+        path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}` && method === "GET"
+          ? [200, ticket({ stage_id: "done" })]
+          : undefined,
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Expand ticket" }));
+    const row = within(panel).getByTestId("factory-ticket-stage");
+    expect(row).not.toHaveClass("flex-wrap");
+    if (canEdit) {
+      expect(within(row).getByRole("combobox", { name: "Stage" })).toHaveClass("min-w-0");
+      fireEvent.click(within(row).getByRole("button", { name: /Reopen/ }));
+      await waitFor(() =>
+        expect(recorded).toContainEqual({
+          method: "PATCH",
+          path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+          body: { stage_id: "open" },
+        }),
+      );
+    } else {
+      expect(within(row).getByText("Done")).toBeInTheDocument();
+      expect(within(row).queryByRole("button", { name: /Reopen/ })).toBeNull();
+      expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
+    }
+  });
 });
 
 describe("Factory project home gate", () => {
