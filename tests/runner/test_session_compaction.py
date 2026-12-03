@@ -1,0 +1,188 @@
+"""Deferred self-compaction waits for turn settlement and owns its task lifecycle."""
+
+from __future__ import annotations
+
+import asyncio
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from fastapi.responses import Response
+
+from omnigent.runner.session_compaction import (
+    SessionCompactionBusy,
+    SessionCompactionQueue,
+)
+from tests._helpers.polling import poll_until_async
+
+pytestmark = pytest.mark.asyncio
+
+_SUPPORTED_HARNESSES = ("claude-sdk", "codex-native")
+
+
+@pytest.mark.parametrize("harness", _SUPPORTED_HARNESSES)
+async def test_waits_for_turn_end_and_coalesces_requests(harness: str) -> None:
+    busy = True
+    checked = asyncio.Event()
+
+    def is_busy(_session_id: str) -> bool:
+        checked.set()
+        return busy
+
+    compact = AsyncMock(return_value=Response(status_code=200))
+    on_error = Mock()
+    queue = SessionCompactionQueue(
+        compact=compact,
+        busy=is_busy,
+        harness=lambda _session_id: harness,
+        supported_harnesses=_SUPPORTED_HARNESSES,
+        on_error=on_error,
+        poll_interval_s=0.001,
+    )
+    try:
+        result = queue.request("session-one")
+        assert result["status"] == "queued"
+        assert result["already_queued"] is False
+        assert queue.request("session-one")["already_queued"] is True
+        assert queue.has_pending
+        await asyncio.wait_for(checked.wait(), timeout=1)
+        compact.assert_not_awaited()
+
+        busy = False
+        await poll_until_async(lambda: not queue.has_pending, timeout_s=1, interval_s=0.001)
+        compact.assert_awaited_once_with("session-one")
+        on_error.assert_not_called()
+    finally:
+        await queue.cancel_all()
+
+
+@pytest.mark.parametrize("harness", [None, "openai-agents", "copilot", "unknown-native"])
+async def test_rejects_unsupported_harness_without_queueing(harness: str | None) -> None:
+    compact = AsyncMock()
+    queue = SessionCompactionQueue(
+        compact=compact,
+        busy=lambda _session_id: False,
+        harness=lambda _session_id: harness,
+        supported_harnesses=_SUPPORTED_HARNESSES,
+        on_error=Mock(),
+    )
+    assert "error" in queue.request("session-one")
+    assert not queue.has_pending
+    compact.assert_not_awaited()
+
+
+async def test_rechecks_harness_when_the_turn_ends() -> None:
+    harness = "claude-sdk"
+    busy = True
+    compact = AsyncMock()
+    on_error = Mock()
+    queue = SessionCompactionQueue(
+        compact=compact,
+        busy=lambda _session_id: busy,
+        harness=lambda _session_id: harness,
+        supported_harnesses=_SUPPORTED_HARNESSES,
+        on_error=on_error,
+        poll_interval_s=0.001,
+    )
+    try:
+        queue.request("session-one")
+        harness = "openai-agents"
+        busy = False
+        await poll_until_async(lambda: not queue.has_pending, timeout_s=1, interval_s=0.001)
+        compact.assert_not_awaited()
+        session_id, error = on_error.call_args.args
+        assert session_id == "session-one"
+        assert isinstance(error, RuntimeError)
+    finally:
+        await queue.cancel_all()
+
+
+async def test_retries_if_a_new_turn_wins_the_ingest_gate() -> None:
+    busy = False
+    attempted = asyncio.Event()
+    calls = 0
+
+    async def compact(_session_id: str) -> Response:
+        nonlocal busy, calls
+        calls += 1
+        if calls == 1:
+            busy = True
+            attempted.set()
+            raise SessionCompactionBusy
+        return Response(status_code=200)
+
+    on_error = Mock()
+    queue = SessionCompactionQueue(
+        compact=compact,
+        busy=lambda _session_id: busy,
+        harness=lambda _session_id: "codex-native",
+        supported_harnesses=_SUPPORTED_HARNESSES,
+        on_error=on_error,
+        poll_interval_s=0.001,
+    )
+    try:
+        queue.request("session-one")
+        await asyncio.wait_for(attempted.wait(), timeout=1)
+        assert queue.has_pending
+        assert calls == 1
+        busy = False
+        await poll_until_async(lambda: not queue.has_pending, timeout_s=1, interval_s=0.001)
+        assert calls == 2
+        on_error.assert_not_called()
+    finally:
+        await queue.cancel_all()
+
+
+@pytest.mark.parametrize(
+    "failure", [Response(status_code=204), Response(status_code=503), OSError("failed")]
+)
+async def test_reports_control_failure_without_retrying(failure: Response | Exception) -> None:
+    compact = AsyncMock(
+        **(
+            {"side_effect": failure}
+            if isinstance(failure, Exception)
+            else {"return_value": failure}
+        )
+    )
+    on_error = Mock()
+    queue = SessionCompactionQueue(
+        compact=compact,
+        busy=lambda _session_id: False,
+        harness=lambda _session_id: "codex-native",
+        supported_harnesses=_SUPPORTED_HARNESSES,
+        on_error=on_error,
+    )
+    queue.request("session-one")
+    await poll_until_async(lambda: not queue.has_pending, timeout_s=1, interval_s=0.001)
+    compact.assert_awaited_once_with("session-one")
+    on_error.assert_called_once_with("session-one", failure)
+
+
+async def test_cancellation_waits_for_dispatch_and_keeps_other_sessions() -> None:
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def compact(_session_id: str) -> Response:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+        return Response(status_code=200)
+
+    on_error = Mock()
+    queue = SessionCompactionQueue(
+        compact=compact,
+        busy=lambda session_id: session_id == "session-two",
+        harness=lambda _session_id: "claude-sdk",
+        supported_harnesses=_SUPPORTED_HARNESSES,
+        on_error=on_error,
+    )
+    queue.request("session-one")
+    queue.request("session-two")
+    await asyncio.wait_for(started.wait(), timeout=1)
+    await queue.cancel("session-one")
+    assert stopped.is_set()
+    assert queue.has_pending
+    await queue.cancel_all()
+    assert not queue.has_pending
+    on_error.assert_not_called()

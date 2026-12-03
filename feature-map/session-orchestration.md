@@ -10,6 +10,9 @@ MCP independent creation.
 
 ## Sub-features
 
+- `self-compact`: an agent requests compaction of its own session with
+  `sys_session_compact()`. It queues until the current turn ends, combines
+  duplicate pending requests, and refuses unsupported harnesses.
 - `message`: sender without edit-level sharing, same owner and workspace; shared destinations are
   allowed and their readers see the message. Normal queue/steering applies.
 - `sender-attribution`: a delivered message starts with `[Message from session <id>]`.
@@ -205,6 +208,11 @@ MCP independent creation.
 
 ## How to get to it (user POV)
 
+- Ask an agent in Chat or its native terminal to save its working state, call
+  `sys_session_compact` directly, and finish its turn. The tool takes no arguments
+  and cannot target another session. The existing compaction indicator appears
+  when the harness starts compacting; a queued tool result is only acceptance.
+
 - As an admin on desktop or mobile web, open Settings → Sharing → Agent
   messaging, or `/settings/sharing`, and toggle **Message other sessions**.
 - In an SDK session's Chat, ask the agent to send a task using
@@ -305,6 +313,12 @@ Own both sessions. Same-host creation requires a connected
 owned host/workspace. Managed creation requires a launch-capable provider in the
 server's sandbox configuration (for example, Modal or Daytona). Other deployments
 can supply their own provider through the existing launcher interface.
+
+- `self-compact` component coverage: `uv run --no-sync pytest
+  tests/runner/test_session_compact_dispatch.py tests/runner/test_session_compaction.py
+  tests/runner/test_app_sessions_native_events_options.py -k 'compact' --reruns 0`.
+  These non-browser checks cover self-only dispatch, native turn settlement,
+  SDK continuation, duplicate requests, unsupported harnesses, and teardown.
 
 For `created-by`, extend the creation journey below: open the worker and verify
 its header has no "Created by" label, and that its sidebar card names the manager

@@ -133,6 +133,11 @@ class Harness:
         self.inboxes: dict[str, Any] = {}
         self.async_tasks: dict[str, Any] = {}
         self.agent_ids: dict[str, str] = {SESSION: "ag_1"}
+        self.compaction_requests: list[str] = []
+
+        def _request_compaction(session_id: str) -> dict[str, object]:
+            self.compaction_requests.append(session_id)
+            return {"queued": True}
 
         async def _recover(session_id: str) -> None:
             self.recovered.append(session_id)
@@ -178,6 +183,7 @@ class Harness:
             spec_resolver=spec_resolver,  # type: ignore[arg-type]
             terminal_registry=None,
             wake_on_async_result=None,
+            request_compaction=_request_compaction,
         )
 
     @asynccontextmanager
@@ -364,6 +370,15 @@ async def test_elicitation_reply_resumes_the_tool_with_the_user_input() -> None:
 
 
 # ── tools/call: built-in tools dispatched through execute_tool ─────────────
+
+
+async def test_builtin_self_compaction_uses_the_route_session() -> None:
+    h = Harness()
+    status, body = await h.execute(_call("sys_session_compact"))
+
+    assert status == 200
+    assert json.loads(body["result"]["output"]) == {"queued": True}
+    assert h.compaction_requests == [SESSION]
 
 
 async def test_builtin_tool_dispatch_passes_session_context(

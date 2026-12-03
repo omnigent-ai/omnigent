@@ -2022,6 +2022,8 @@ def create_app(
 
         :returns: None.
         """
+        app.state.shutting_down.set()
+        await app.state.session_compaction.cancel_all()
         _launch_reaper = getattr(app.state, "subagent_launch_reaper", None)
         if _launch_reaper is not None:
             _launch_reaper.cancel()

@@ -105,6 +105,7 @@ def register_mcp_routes(
     spec_resolver: SpecResolver | None,
     terminal_registry: TerminalRegistry | None,
     wake_on_async_result: AsyncResultWake | None,
+    request_compaction: Callable[[str], _JsonObject] | None = None,
 ) -> None:
     """Register ``/mcp/execute``, ``/v1/summarize``, and ``/v1/elicitations`` on *app*.
 
@@ -357,6 +358,7 @@ def register_mcp_routes(
                         filesystem_registry=filesystem_registry,
                         effective_harness=_session_harness_name(session_id),
                         wake_on_async_result=wake_on_async_result,
+                        request_compaction=request_compaction,
                         session_workspace=await _session_explicit_workspace(session_id),
                     )
                 except Exception as exc:

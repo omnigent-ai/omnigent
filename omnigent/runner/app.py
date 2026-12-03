@@ -22,7 +22,7 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -1980,6 +1980,8 @@ def create_runner_app(
         return held
 
     def _has_active_work(*, include_pane_activity: bool = True) -> bool:
+        if _session_compaction.has_pending:
+            return True
         if _active_turns:
             return True
         if _undelivered_input_reports:
@@ -4247,6 +4249,7 @@ def create_runner_app(
 
     @app.delete("/v1/sessions/{session_id}")
     async def delete_session(session_id: str) -> JSONResponse:
+        await _session_compaction.cancel(session_id)
         resource_registry.note_terminal_control_request(session_id, "delete_session")
         _cancel_claude_prompt_waiter(session_id)
         _session_message_buffers.pop(session_id, None)
@@ -4285,6 +4288,8 @@ def create_runner_app(
             with contextlib.suppress(asyncio.CancelledError):
                 await turn_task
         await mcp_execution_registry.cancel_session(session_id)
+        # A tool finishing during teardown may have queued another request.
+        await _session_compaction.cancel(session_id)
         await cancel_session_questions(session_id)
         _session_message_buffers.pop(session_id, None)
         _live_response_id.pop(session_id, None)
@@ -7848,6 +7853,7 @@ def create_runner_app(
                                                     filesystem_registry=filesystem_registry,
                                                     effective_harness=harness_name,
                                                     wake_on_async_result=_wake_on_async_result,
+                                                    request_compaction=_request_session_compaction,
                                                     caller_user_id=(
                                                         _caller_user_id
                                                         if isinstance(_caller_user_id, str)
@@ -8569,6 +8575,7 @@ def create_runner_app(
                     _cond.notify_all()
 
         if body_type == "interrupt":
+            await _session_compaction.cancel(conversation_id)
             # Stop fences even recovery initialization that has not arrived yet.
             _recovery_blocked_sessions.add(conversation_id)
             _cancel_claude_prompt_waiter(conversation_id)
@@ -8969,27 +8976,10 @@ def create_runner_app(
             return codex_goal_response
 
         if body_type == "compact":
-            if _session_harness_name(conversation_id) == "claude-native":
-                return await _handle_claude_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "codex-native":
-                return await _handle_codex_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "opencode-native":
-                return await _handle_opencode_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "cursor-native":
-                return await _handle_cursor_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "pi-native":
-                return await _handle_pi_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "hermes-native":
-                return await _handle_hermes_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "qwen-native":
-                return await _handle_qwen_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "devin-native":
-                return await _handle_devin_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "claude-sdk":
-                return await _handle_claude_sdk_compact(conversation_id)
-            return Response(status_code=204)
+            return await _compact_session(conversation_id)
 
         if body_type == "clear":
+            await _session_compaction.cancel(conversation_id)
             if _session_harness_name(conversation_id) == "claude-native":
                 return await _handle_claude_native_clear(conversation_id)
             if _session_harness_name(conversation_id) == "codex-native":
@@ -9401,6 +9391,93 @@ def create_runner_app(
     _opencode_native_model_options = _native_controls.opencode_native_model_options
     _teardown_session_terminals = _native_controls.teardown_session_terminals
 
+    from omnigent.runner.session_compaction import SessionCompactionBusy, SessionCompactionQueue
+
+    _compact_handlers: dict[str, Callable[[str], Coroutine[Any, Any, Response]]] = {
+        "claude-native": _handle_claude_native_compact,
+        "codex-native": _handle_codex_native_compact,
+        "opencode-native": _handle_opencode_native_compact,
+        "cursor-native": _handle_cursor_native_compact,
+        "pi-native": _handle_pi_native_compact,
+        "hermes-native": _handle_hermes_native_compact,
+        "qwen-native": _handle_qwen_native_compact,
+        "devin-native": _handle_devin_native_compact,
+        "claude-sdk": _handle_claude_sdk_compact,
+    }
+
+    async def _compact_session(session_id: str) -> Response:
+        handler = _compact_handlers.get(_session_harness_name(session_id) or "")
+        return await handler(session_id) if handler is not None else Response(status_code=204)
+
+    def _compaction_is_busy(session_id: str) -> bool:
+        if session_id in _active_turns or _session_message_buffers.get(session_id):
+            return True
+        if is_native_harness(_session_harness_name(session_id)):
+            return (
+                _native_pane_status.get(session_id) not in {"idle", "failed"}
+                or resource_registry.session_turn_is_active(session_id)
+                or resource_registry.session_has_background_agents(session_id)
+            )
+        return False
+
+    async def _compact_settled_session(session_id: str) -> Response:
+        if _session_harness_name(session_id) == "claude-sdk":
+            # The SDK handler already owns the ingest gate and buffers busy turns.
+            return await _compact_session(session_id)
+        cond = _ingest_cond.setdefault(session_id, asyncio.Condition())
+        async with cond:
+            while _ingest_next_seq.get(session_id, 0) != _ingest_now_serving.get(session_id, 0):
+                await cond.wait()
+            seq = _ingest_next_seq.get(session_id, 0)
+            _ingest_next_seq[session_id] = seq + 1
+        try:
+            harness = _session_harness_name(session_id)
+            if _compaction_is_busy(session_id) or harness == "claude-sdk":
+                raise SessionCompactionBusy
+            handler = _compact_handlers.get(harness or "")
+            if handler is None:
+                return Response(status_code=204)
+            dispatch = asyncio.create_task(handler(session_id))
+            try:
+                return await asyncio.shield(dispatch)
+            except asyncio.CancelledError:
+                # Native handlers may still be typing from a worker thread.
+                with contextlib.suppress(Exception):
+                    await dispatch
+                raise
+        finally:
+            async with cond:
+                _ingest_now_serving[session_id] = seq + 1
+                cond.notify_all()
+
+    def _compaction_request_failed(session_id: str, failure: Response | Exception) -> None:
+        _logger.warning(
+            "Queued compaction failed for session=%s: %s",
+            session_id,
+            failure.status_code if isinstance(failure, Response) else type(failure).__name__,
+            extra={"session_id": session_id},
+        )
+        _publish_event(session_id, {"type": "response.compaction.failed"})
+
+    _session_compaction = SessionCompactionQueue(
+        supported_harnesses=_compact_handlers,
+        compact=_compact_settled_session,
+        busy=_compaction_is_busy,
+        harness=_session_harness_name,
+        on_error=_compaction_request_failed,
+    )
+    app.state.session_compaction = _session_compaction
+
+    def _request_session_compaction(session_id: str) -> _JsonObject:
+        if _shutting_down.is_set():
+            return {"session_id": session_id, "error": "Runner is shutting down."}
+        result = _session_compaction.request(session_id)
+        if "error" not in result and is_native_harness(_session_harness_name(session_id)):
+            # A calling tool proves the turn is active even if its start edge is delayed.
+            _record_native_pane_status(session_id, "running")
+            resource_registry.note_external_session_status(session_id, "running")
+        return result
+
     register_live_mcp_routes(app, process_manager=process_manager)
     register_model_option_routes(
         app,
@@ -9685,6 +9762,7 @@ def create_runner_app(
         spec_resolver=spec_resolver,
         terminal_registry=terminal_registry,
         wake_on_async_result=_wake_on_async_result,
+        request_compaction=_request_session_compaction,
     )
 
     async def _catch_up_scan() -> None:
