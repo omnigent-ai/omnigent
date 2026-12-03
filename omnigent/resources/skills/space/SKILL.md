@@ -261,8 +261,10 @@ interface Collection {
     Promise<Doc>; // the whole value, not a merge
   delete(id: string, options: { ifVersion: string; idempotencyKey?: string }):
     Promise<{ id: string; version: string; deleted: true }>;
-  // Polls the first page; calls listener with each snapshot, starting with "loading" or,
-  // when an earlier load read this page, a "live" one with cached: true.
+  // Re-reads the first page when its collection changes (checked every few seconds), and at
+  // least every 60 s. intervalMs is the polling cadence on hosts without change checks.
+  // Calls listener with each snapshot, starting with "loading" or, when an earlier load read
+  // this page, a "live" one with cached: true.
   watch(listener: (snapshot: {
     status: "loading" | "live" | "reconnecting" | "stale";
     items: Doc[]; nextCursor: string | null; updatedAt: string | null;

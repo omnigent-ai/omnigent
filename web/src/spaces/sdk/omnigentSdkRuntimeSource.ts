@@ -459,6 +459,12 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   }
 
   // Re-reads the watches that are waiting for their first read, and those whose collection moved.
+  function rearmWatches() {
+    feedWatchers.forEach(function (record) {
+      record.rearm();
+    });
+  }
+
   function releaseWatches(changed, resync) {
     feedWatchers.forEach(function (record) {
       if (record.deferred || resync || (changed && changed.indexOf(record.collection) !== -1)) {
@@ -501,11 +507,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           // Unsupported, or refused for good: stop checking, and watches use their own intervals.
           changeFeed.state = 'unsupported';
           releaseWatches(null, false);
+          rearmWatches();
           return;
         }
         changeFeed.failures += 1;
         changeFeed.state = 'failing';
         releaseWatches(null, false);
+        rearmWatches();
         scheduleChangeCheck(Math.min(CHANGE_CHECK_MS * Math.pow(2, changeFeed.failures), LIMITS.maxWatchBackoffMs));
       }
     );
@@ -729,6 +737,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             }
             clearTimeout(timer);
             poll();
+          },
+          // Back on the watch's own interval once the feed stops answering. A read in flight
+          // picks the interval when it settles.
+          rearm: function () {
+            if (stopped || !active || inFlight) {
+              return;
+            }
+            schedule(intervalMs);
           },
         };
         var handle = {

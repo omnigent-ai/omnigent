@@ -199,7 +199,6 @@ function requestsWithMethod(hostPort: FakePort, method: string): Record<string, 
   );
 }
 
-/** Answers the change check a watch's first read waits for; "unsupported" plays a host without the feed. */
 /** The refusals a host or server gives for a change check it does not support. */
 function refusalOf(refusal: "unsupported" | "invalid-argument") {
   return refusal === "unsupported"
@@ -207,6 +206,7 @@ function refusalOf(refusal: "unsupported" | "invalid-argument") {
     : { code: "INVALID_ARGUMENT", message: "Unknown method." };
 }
 
+/** Answers the change check a watch's first read waits for; "unsupported" plays a host without the feed. */
 async function answerChangeCheck(
   hostPort: FakePort,
   answer: ChangeAnswer | "unsupported" | "invalid-argument" = RESYNC_ANSWER,
@@ -977,6 +977,20 @@ describe("omnigent SDK runtime", () => {
         expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.list")).toHaveLength(1);
         await vi.advanceTimersByTimeAsync(1_000);
         expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.list")).toHaveLength(2);
+      });
+
+      it("returns a watch to its own interval when a working feed stops answering", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        // Its next read is now the 60 s safety read; the feed then stops answering.
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, "unsupported");
+        const reads = requestsWithMethod(hostPort, "data.v1.list").length;
+
+        await vi.advanceTimersByTimeAsync(1_000);
+
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(reads + 1);
       });
 
       it("stops a watch refused for good while a change for it is pending, even after a resync", async () => {

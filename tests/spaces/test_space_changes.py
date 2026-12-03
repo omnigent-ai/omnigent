@@ -244,6 +244,20 @@ def test_a_cursor_from_another_space_is_answered_with_resync(spaces: Fixture) ->
     assert changes(owner, app, "not-a-cursor")["resync"] is True
 
 
+def test_a_cursor_ahead_of_the_sequence_end_is_answered_with_resync(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = publish(owner)  # progress is viewer-scoped, so both sequences are read
+    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+
+    for cursor in (f"c1.{app['id']}.999999.0", f"c1.{app['id']}.0.999999"):
+        answer = changes(owner, app, cursor)
+        assert answer["resync"] is True
+        # The resync cursor is the current end, and writes after it are reported again.
+        assert advance(owner, app, answer["cursor"])["changed"] == []
+    call(owner, app, "create", "catalog", id="c2", value={"title": "B"}, operation_id="o2")
+    assert advance(owner, app, answer["cursor"])["changed"] == ["catalog"]
+
+
 def test_a_second_replica_over_the_same_store_sees_the_write(spaces: Fixture) -> None:
     writer = spaces.service(1)
     app = publish(writer, scopes={}, collections=CATALOG_PROGRESS)
@@ -302,8 +316,9 @@ def test_a_reader_that_consumes_a_note_before_its_commit_misses_the_change(
     assert seen_mid_write["answer"]["changed"] == ["catalog"]
     # Advanced past the note: the feed does not report the write again.
     assert advance(owner, app, seen_mid_write["cursor"])["changed"] == []
-    # The record is there, so a full list (the safety read) recovers it.
-    assert call(owner, app, "get", "catalog", id="c1") is not None
+    # The safety read is a full list, and it returns the committed record.
+    listed = call(owner, app, "list", "catalog", limit=10)["items"]
+    assert [item["id"] for item in listed] == ["c1"]
 
 
 def test_notes_are_numbered_in_order_and_the_end_is_found(tmp_path) -> None:

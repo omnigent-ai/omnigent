@@ -129,6 +129,9 @@ class ChangeLog:
         polls.
         """
         if not self._present(after + 1):
+            # Entries are never removed, so a position whose entry is missing lies past the end.
+            if after > 0 and not self._present(after):
+                return ChangeBatch(frozenset(), self.end(), more=False, resync=True)
             return ChangeBatch(frozenset(), after, more=False, resync=False)
         if self._present(after + CHANGE_RETENTION):
             return ChangeBatch(
