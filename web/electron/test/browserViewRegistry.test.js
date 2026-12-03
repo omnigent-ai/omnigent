@@ -1819,62 +1819,100 @@ describe("browserViewRegistry — local files", () => {
     assert.equal(asked, 1, "the next request asks again, so the replaced answer granted nothing");
   });
 
-  it("lets a retry for the file being asked about join the open prompt", async () => {
+  it("lets a retry for the file being asked about join the open prompt", async (t) => {
     const { registry, localFiles } = localRegistry();
-    let answer;
-    let asking;
-    const asked = new Promise((resolve) => {
-      asking = resolve;
-    });
-    let prompts = 0;
-    let current = true;
-    const first = registry.openLocalFile(
-      "conv",
-      fileUrl("index.html"),
-      () => {
-        prompts += 1;
-        asking();
-        return new Promise((resolve) => {
-          answer = resolve;
-        });
-      },
-      { isCurrent: () => current },
-    );
-    await asked;
-    // The agent's retry arrives while the dialog is open and supersedes the first request.
-    current = false;
-    // The user answers only once the retry has checked the file, so the retry is at the prompt.
-    let checked;
-    const inspected = new Promise((resolve) => {
-      checked = resolve;
-    });
+    // A file outside the site's folder grant, so its requests reach the prompt.
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "registry-local-elsewhere-"));
+    t.after(() => fs.rmSync(elsewhere, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(elsewhere, "page.html"), "<p>elsewhere</p>");
+    const elsewhereUrl = pathToFileURL(path.join(elsewhere, "page.html")).href;
+    // Lets a test wait until a retry has checked its file, so the retry is at the prompt.
+    const checked = [];
     const inspect = localFiles.inspect;
     localFiles.inspect = async (url) => {
       const result = await inspect(url);
-      checked();
+      checked.splice(0).forEach((resolve) => resolve());
       return result;
     };
-    const retry = registry.openLocalFile("conv", fileUrl("index.html"), async () => {
-      assert.fail("the retry must wait for the open prompt, not ask again");
-    });
-    await inspected;
-    await new Promise((resolve) => {
-      setImmediate(resolve);
-    });
-    answer(true);
-    assert.equal((await first).cancelled, true);
-    assert.deepEqual(await retry, { ok: true, url: "omnigent-local://grant1/index.html" });
-    assert.equal(prompts, 1);
-    assert.equal(
-      (
-        await registry.openLocalFile("conv", fileUrl("index.html"), async () =>
-          assert.fail("asked"),
-        )
-      ).ok,
-      true,
-    );
-  });
+    const retryChecked = () =>
+      new Promise((resolve) => {
+        checked.push(resolve);
+      });
+    const settle = () =>
+      new Promise((resolve) => {
+        setImmediate(resolve);
+      });
+    // A request that shows the prompt, answered by the test.
+    const prompted = (url, isCurrent) => {
+      let answer;
+      let asking;
+      const asked = new Promise((resolve) => {
+        asking = resolve;
+      });
+      let prompts = 0;
+      const request = registry.openLocalFile(
+        "conv",
+        url,
+        () => {
+          prompts += 1;
+          asking();
+          return new Promise((resolve) => {
+            answer = resolve;
+          });
+        },
+        { isCurrent },
+      );
+      return { request, asked, answer: (approved) => answer(approved), prompts: () => prompts };
+    };
+    const noPrompt = async () => assert.fail("a retry for the open prompt must not ask again");
 
+    // A retry supersedes the request during the answer; the approval is kept for the retry.
+    let firstCurrent = true;
+    const first = prompted(fileUrl("index.html"), () => firstCurrent);
+    await first.asked;
+    firstCurrent = false;
+    let retryCurrent = true;
+    const reached = retryChecked();
+    const retry = registry.openLocalFile("conv", fileUrl("index.html"), noPrompt, {
+      isCurrent: () => retryCurrent,
+    });
+    await reached;
+    await settle();
+    first.answer(true);
+    assert.equal((await first.request).cancelled, true);
+    assert.deepEqual(await retry, { ok: true, url: "omnigent-local://grant1/index.html" });
+    assert.equal(first.prompts(), 1);
+
+    // The retry is itself replaced before the answer: nothing is granted, so both requests
+    // cancel and the next request asks again.
+    let staleCurrent = true;
+    const stale = prompted(elsewhereUrl, () => staleCurrent);
+    await stale.asked;
+    staleCurrent = false;
+    let staleRetryCurrent = true;
+    const staleReached = retryChecked();
+    const staleRetry = registry.openLocalFile("conv", elsewhereUrl, noPrompt, {
+      isCurrent: () => staleRetryCurrent,
+    });
+    await staleReached;
+    await settle();
+    staleRetryCurrent = false;
+    stale.answer(true);
+    assert.equal((await stale.request).cancelled, true);
+    assert.equal((await staleRetry).cancelled, true);
+    const next = prompted(elsewhereUrl, () => true);
+    // Settles on the prompt, or on the request itself if a grant wrongly let it through.
+    const first_outcome = await Promise.race([next.asked.then(() => "asks again"), next.request]);
+    assert.equal(
+      first_outcome,
+      "asks again",
+      "nothing was granted, so the next request asks again",
+    );
+    next.answer(true);
+    assert.deepEqual(await next.request, { ok: true, url: "omnigent-local://grant2/page.html" });
+    assert.equal(next.prompts(), 1);
+    assert.equal((await registry.openLocalFile("conv", fileUrl("index.html"), noPrompt)).ok, true);
+  });
   it("doesn't ask when the request is superseded before the prompt", async () => {
     const { registry } = localRegistry();
     let asked = 0;

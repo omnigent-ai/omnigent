@@ -223,9 +223,12 @@ it(
         );
         await pause(2_500);
         if (NATIVE_DIALOGS) {
-          const pressed = spawnSync(PYTHON, [XTEST_KEYS, open ? "Return" : "Escape"], {
-            encoding: "utf8",
-          });
+          // Cancel is the default button, so Open is reached by moving focus to it first.
+          const pressed = spawnSync(
+            PYTHON,
+            [XTEST_KEYS, ...(open ? ["Tab", "Return"] : ["Escape"])],
+            { encoding: "utf8" },
+          );
           assert.equal(pressed.status, 0, pressed.stderr);
         } else {
           await electronApp.evaluate(

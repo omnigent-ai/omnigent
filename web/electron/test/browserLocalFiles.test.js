@@ -244,6 +244,17 @@ describe("browserLocalFiles — serving a grant", () => {
       ok: false,
       status: 400,
     });
+    // An encoded separator names another path once decoded, so it is a bad request even in scope.
+    const encoded = ["css%2Fstyle.css", "css%5Cstyle.css"];
+    const encodedResults = await Promise.all(
+      encoded.map((name) => local.resolveRequest("p1", at(name))),
+    );
+    encodedResults.forEach((result, index) =>
+      assert.deepEqual(result, { ok: false, status: 400 }, encoded[index]),
+    );
+    // Ordinary escapes still name the file they encode.
+    write("site/50% off.html", "<p>percent</p>");
+    assert.equal((await local.resolveRequest("p1", at("50%25%20off.html"))).ok, true);
     assert.equal((await local.resolveRequest("p2", at("index.html"))).ok, false);
     assert.equal(
       (await local.resolveRequest("p1", "omnigent-local://unknown/index.html")).ok,

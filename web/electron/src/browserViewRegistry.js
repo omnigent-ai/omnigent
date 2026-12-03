@@ -168,13 +168,13 @@ function createBrowserViewRegistry({
   });
 
   // One confirmation per window (this registry), so a page or agent can't stack prompts.
-  // { partition, filePath, answer, retried } while the user is being asked. `retried` is set
-  // when a retry for the same file joins, since that retry has superseded the request.
+  // { partition, filePath, answer, waiters } while the user is being asked. `waiters` holds
+  // the `isCurrent` check of each request for the file that waits on the answer.
   let pendingLocalFile = null;
 
   // Holds the window's one prompt until it answers; a failed prompt counts as a refusal.
   function askLocalFile(partition, inspected, confirm) {
-    const prompt = { partition, filePath: inspected.filePath, answer: null, retried: false };
+    const prompt = { partition, filePath: inspected.filePath, answer: null, waiters: [] };
     pendingLocalFile = prompt;
     prompt.answer = (async () => {
       try {
@@ -196,8 +196,8 @@ function createBrowserViewRegistry({
    * @param {string} fileUrl
    * @param {(grant: { filePath: string, root: string, scope: string }) => Promise<boolean>} confirm
    * @param {{ isCurrent?: () => boolean }} [opts] whether the request still wants the file
-   *   once the user answers. An answer to a request replaced by another navigation grants
-   *   nothing; one replaced by a retry for this file is kept, so the retry opens without asking.
+   *   once the user answers. An approval is recorded only while a request for the file still
+   *   wants it, so an answer that every waiting request has replaced grants nothing.
    * @returns {Promise<{ ok: true, url: string } | { ok: false, error: string, cancelled?: true }>}
    */
   async function openLocalFile(conversationId, fileUrl, confirm, { isCurrent = () => true } = {}) {
@@ -214,10 +214,10 @@ function createBrowserViewRegistry({
       // A retry for the file being asked about joins that prompt rather than asking again.
       if (!pending && !isCurrent()) return LOCAL_FILE_CANCELLED;
       const prompt = pending ?? askLocalFile(partition, inspected, confirm);
-      if (sameFile) prompt.retried = true;
+      prompt.waiters.push(isCurrent);
       if (!(await prompt.answer)) return LOCAL_FILE_CANCELLED;
-      // Only the answer a same-file retry is waiting on outlives the request it replaced.
-      if (!isCurrent() && !prompt.retried) return LOCAL_FILE_CANCELLED;
+      // The agent's deadline doesn't count here, so an approval that arrives late is kept.
+      if (!prompt.waiters.some((wants) => wants())) return LOCAL_FILE_CANCELLED;
       grant =
         localFiles.find(partition, inspected.filePath) ?? localFiles.add(partition, inspected);
     }

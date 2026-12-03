@@ -226,11 +226,14 @@ function createLocalFileGrants({
   function requestedPath(grant, url) {
     let relative;
     try {
-      relative = decodeURIComponent(new URL(url).pathname).replace(/^\/+/, "");
+      const { pathname } = new URL(url);
+      // An encoded separator names a different path once decoded, so it is refused before that.
+      if (/%(2f|5c)/i.test(pathname)) return null;
+      relative = decodeURIComponent(pathname).replace(/^\/+/, "");
     } catch {
       return null;
     }
-    // Encoded separators or NUL could name a different path than the URL shows.
+    // NUL could name a different path than the URL shows.
     if (relative.includes("\0") || (path.sep === "\\" && relative.includes("\\"))) return null;
     return path.join(grant.root, relative);
   }
