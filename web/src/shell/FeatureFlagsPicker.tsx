@@ -18,6 +18,7 @@ import { currentChoiceLabel, type PaletteSetting } from "@/store/paletteSettings
 import type { PaletteTarget } from "./paletteTarget";
 import { settingFailedStatus } from "./settingChoiceStatus";
 import { choiceItemId, pageStatusSummary, settingChoiceItems } from "./settingChoicesPage";
+import { uiFeatureNote } from "./uiFeatureNotes";
 
 type PickerValue =
   { kind: "flag"; settingId: string } | { kind: "clear-overrides" } | PaletteTarget;
@@ -27,6 +28,12 @@ type FeatureFlagSetting = PaletteSetting & { id: FeatureKey };
 function featureChoice(override: boolean | undefined): string {
   if (override === undefined) return "automatic";
   return override ? "on" : "off";
+}
+
+/** The current value with the setting's note, the way the ⌘K settings pages show one. */
+function withNote(current: string | undefined, note: string | undefined): string | undefined {
+  if (!note) return current;
+  return current ? `${current} · ${note}` : note;
 }
 
 export function FeatureFlagsPicker() {
@@ -62,6 +69,7 @@ export function FeatureFlagsPicker() {
         icon: FlagIcon,
         keywords: ["feature flag", entry.feature],
         current: featureChoice(override),
+        note: uiFeatureNote(info, entry.feature),
         choices: [
           { value: "automatic", label: `Automatic (${automatic})`, description: entry.description },
           { value: "on", label: "On" },
@@ -91,7 +99,7 @@ export function FeatureFlagsPicker() {
       id: entry.id,
       label: entry.label,
       description: entry.id,
-      detail: currentChoiceLabel(entry),
+      detail: withNote(currentChoiceLabel(entry), entry.note),
       keywords: entry.keywords,
       icon: <FlagIcon aria-hidden className="size-4 text-muted-foreground" />,
       opensPage: true,
@@ -140,7 +148,11 @@ export function FeatureFlagsPicker() {
       label={onChoices ? "Choose a value" : "UI feature flags"}
       placeholder={onChoices ? "Choose a value…" : "Find a feature…"}
       backLabel="Back to features"
-      heading={setting ? { label: setting.label } : undefined}
+      heading={
+        setting
+          ? { label: setting.note ? `${setting.label} · ${setting.note}` : setting.label }
+          : undefined
+      }
       segments={[
         { sourceId: "flags", ranking: "client", items },
         {

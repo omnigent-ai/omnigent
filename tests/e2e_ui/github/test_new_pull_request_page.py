@@ -7,7 +7,8 @@ marks it ready through the host, and the list's Link a PR button and ⌘K open t
 which links a pasted PR through the host. A PR link in the chat opens a menu that shows the PR
 in a sidebar tab. A push while Changes is open keeps the previous push's changes, marked
 Outdated, until the new ones load. With ``pull_requests_v2`` off, the same host's session shows
-the classic page in the tabs sidebar.
+the classic page in the tabs sidebar. On a server with sidebar v2 and Pull Requests v2 off,
+⌘K's UI flag overrides turn each on, with floating panes, and Automatic turns them off again.
 """
 
 from __future__ import annotations
@@ -77,14 +78,18 @@ _REVISIONS = {
 }
 
 
+_FEATURES = "workspace_api_server_access,workspace_sidebar_v2,pull_requests_v2"
+
+
 @contextmanager
 def _pull_request_stack(
-    tmp_path: Path, *, draft: bool = False, linked: bool = True
+    tmp_path: Path, *, draft: bool = False, linked: bool = True, features: str = _FEATURES
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
     :param draft: Whether the PR starts as a draft.
     :param linked: Whether the PR starts linked to the session.
+    :param features: The server's ``OMNIGENT_FEATURES``.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -111,7 +116,7 @@ def _pull_request_stack(
     )
     write_fake_gh(binary, {**config, "revisions": _REVISIONS})
     server_env = {
-        "OMNIGENT_FEATURES": "workspace_api_server_access,workspace_sidebar_v2,pull_requests_v2",
+        "OMNIGENT_FEATURES": features,
         "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
     }
     with (
@@ -404,6 +409,79 @@ def test_the_classic_page_shows_with_pull_requests_v2_off(
     expect(sidebar.get_by_role("row", name=name, exact=True)).to_have_count(0)
     expect(sidebar.locator(".pr-page-header[data-sections]")).to_have_count(0)
     _assert_no_gh_call_failed(pull_request_session.gh_binary)
+
+
+def _override_ui_flag(page: Page, label: str, choice: str) -> None:
+    """Choose ``choice`` for ``label`` in ⌘K's UI flag picker, and wait for the page to reload."""
+    # After a reload, ⌘K answers once the session has rendered.
+    expect(page.get_by_test_id("composer-pr-link")).to_be_visible(timeout=60_000)
+    page.keyboard.press("ControlOrMeta+k")
+    palette = page.get_by_test_id("command-palette-input")
+    expect(palette).to_be_focused(timeout=10_000)
+    palette.fill("Override UI feature flag")
+    page.get_by_role("option", name=re.compile(r"^Override UI feature flag")).click()
+    flags = page.get_by_role("combobox", name="UI feature flags")
+    expect(flags).to_be_visible(timeout=10_000)
+    flags.fill(label)
+    page.get_by_role("option", name=re.compile(rf"^{re.escape(label)}")).click()
+    expect(page.get_by_role("combobox", name="Choose a value")).to_be_visible()
+    with page.expect_navigation(timeout=30_000):
+        page.get_by_role("option", name=re.compile(rf"^{re.escape(choice)}\b")).click()
+
+
+def _open_pull_requests_app(page: Page) -> Locator:
+    """In a session on screen, open the Pull Requests app in a new sidebar tab."""
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    sidebar.get_by_role("button", name="New tab", exact=True).click()
+    picker = sidebar.get_by_role("combobox", name="Open an app in this tab")
+    expect(picker).to_be_focused(timeout=10_000)
+    sidebar.get_by_role("option", name=re.compile(r"^Pull Requests Review")).click()
+    return sidebar
+
+
+def test_ui_flag_overrides_turn_on_the_tabs_sidebar_and_the_new_pull_request_page(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """On a server with both off, ⌘K's overrides turn each on, survive a reload, and go back."""
+    features = "workspace_api_server_access,quick_pick_palette"
+    name = f"{_REPO} #{_NUMBER} — {_TITLE}"
+    # The tabs sidebar's Back and Forward; the classic rail has no history.
+    tabs = page.get_by_role("group", name="Workspace history")
+    floating = page.locator("[data-floating-panes]")
+    with _pull_request_stack(tmp_path, features=features) as session:
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.goto(f"{session.base_url}/c/{session.session_id}")
+        expect(page.get_by_test_id("composer-pr-link")).to_be_visible(timeout=60_000)
+        open_right_rail(page)
+        expect(tabs).to_have_count(0)
+        expect(floating).to_have_count(0)
+
+        # Workspace sidebar v2 brings its floating panes; Pull Requests v2 is still off.
+        _override_ui_flag(page, "Workspace sidebar v2", "On")
+        sidebar = _open_pull_requests_app(page)
+        expect(tabs).to_be_visible()
+        expect(floating).to_have_count(1)
+        classic_list = sidebar.get_by_role("list", name="Pull requests")
+        expect(classic_list.get_by_role("button", name=name, exact=True)).to_be_visible(
+            timeout=60_000
+        )
+
+        _override_ui_flag(page, "Pull Requests v2", "On")
+        sidebar = _open_pull_requests_app(page)
+        expect(sidebar.get_by_role("row", name=name, exact=True).first).to_be_visible(
+            timeout=60_000
+        )
+
+        # Automatic follows the server again, with both off.
+        _override_ui_flag(page, "Pull Requests v2", "Automatic")
+        _override_ui_flag(page, "Workspace sidebar v2", "Automatic")
+        expect(page.get_by_test_id("composer-pr-link")).to_be_visible(timeout=60_000)
+        open_right_rail(page)
+        expect(tabs).to_have_count(0)
+        expect(floating).to_have_count(0)
+        _assert_no_gh_call_failed(session.gh_binary)
 
 
 def test_an_empty_list_links_a_pasted_pr_in_place(

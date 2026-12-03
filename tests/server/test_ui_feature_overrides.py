@@ -8,7 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from omnigent.server.feature_flags import FEATURE_DEFINITIONS, Feature
+from omnigent.server.feature_flags import (
+    FEATURE_DEFINITIONS,
+    FEATURES_ENV_VAR,
+    Feature,
+    resolve_feature_flags,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _OVERRIDES_SOURCE = _REPO_ROOT / "web" / "src" / "lib" / "uiFeatureOverrides.ts"
@@ -35,6 +40,27 @@ def _features_from_source(source: str) -> list[str]:
 
 def _overridable_features() -> list[str]:
     return _features_from_source(_OVERRIDES_SOURCE.read_text(encoding="utf-8"))
+
+
+def _follows_from_source(source: str) -> dict[str, str]:
+    table = re.search(r"\bUI_FEATURE_FOLLOWS\b[^=]*=\s*\{(.*?)\}\s*;", source, re.DOTALL)
+    assert table is not None, "UI feature follows table not found"
+    pairs = re.findall(r'\b([a-z0-9_]+)\s*:\s*"([a-z0-9_]+)"\s*,?', table.group(1))
+    entries = re.findall(r":", table.group(1))
+    assert len(pairs) == len(entries), "Every follows entry must name static features"
+    return dict(pairs)
+
+
+def _client_follows() -> dict[str, str]:
+    return _follows_from_source(_OVERRIDES_SOURCE.read_text(encoding="utf-8"))
+
+
+def _server_followers(name: str) -> list[str]:
+    return [
+        definition.feature.value
+        for definition in FEATURE_DEFINITIONS
+        if definition.follows == Feature(name)
+    ]
 
 
 def test_feature_extraction_handles_compact_entries() -> None:
@@ -71,14 +97,54 @@ def test_each_listed_feature_is_visible_to_the_frontend(name: str) -> None:
     assert definition.frontend_visible, f"{name} isn't sent to the page"
 
 
+def test_follows_extraction_reads_entries_and_rejects_dynamic_ones() -> None:
+    source = 'const UI_FEATURE_FOLLOWS = { floating_panes: "workspace_sidebar_v2" };'
+    assert _follows_from_source(source) == {"floating_panes": "workspace_sidebar_v2"}
+    with pytest.raises(AssertionError, match="static features"):
+        _follows_from_source("const UI_FEATURE_FOLLOWS = { floating_panes: leader };")
+
+
 @pytest.mark.parametrize("name", _overridable_features())
-def test_no_server_features_follow_a_listed_feature(name: str) -> None:
-    followers = [
-        definition.feature.value
-        for definition in FEATURE_DEFINITIONS
-        if definition.follows == Feature(name)
-    ]
-    assert not followers, f"{followers} follow {name} on the server, so it can't be overridden"
+def test_server_followers_of_a_listed_feature_follow_its_override(name: str) -> None:
+    """A follower takes the listed feature's override on the page, as it does on the server."""
+    for follower in _server_followers(name):
+        definition = _definition(follower)
+        assert definition.owner == "web", f"{follower} follows {name} but isn't web-only"
+        assert definition.frontend_visible, f"{follower} isn't sent to the page"
+        assert follower not in _overridable_features(), f"{follower} has its own override"
+        assert _client_follows().get(follower) == name, (
+            f"{follower} follows {name} on the server; add it to UI_FEATURE_FOLLOWS"
+        )
+        assert _server_readers_of(follower) == [], f"server code reads {follower}"
+
+
+@pytest.mark.parametrize(("follower", "leader"), sorted(_client_follows().items()))
+def test_client_follows_match_the_server(follower: str, leader: str) -> None:
+    assert _definition(follower).follows == Feature(leader)
+    assert leader in _overridable_features(), f"{leader} has no override for {follower} to take"
+
+
+def _page_features(features: str) -> dict[str, bool]:
+    return resolve_feature_flags({FEATURES_ENV_VAR: features}).frontend_dict()
+
+
+@pytest.mark.parametrize("sidebar", ["workspace_sidebar_v2", "-workspace_sidebar_v2"])
+def test_a_following_floating_panes_reaches_the_page_equal_to_the_sidebar(sidebar: str) -> None:
+    """Equal values are what lets the page follow: an override of the sidebar then drives it."""
+    page = _page_features(sidebar)
+    assert page["floating_panes"] == page["workspace_sidebar_v2"]
+
+
+@pytest.mark.parametrize(
+    "features",
+    ["workspace_sidebar_v2,-floating_panes", "-workspace_sidebar_v2,floating_panes"],
+)
+def test_an_explicit_floating_panes_that_differs_reaches_the_page_as_a_difference(
+    features: str,
+) -> None:
+    """A difference proves the server set it, so the page keeps the server's value."""
+    page = _page_features(features)
+    assert page["floating_panes"] != page["workspace_sidebar_v2"]
 
 
 @pytest.mark.parametrize("name", _overridable_features())
@@ -115,6 +181,11 @@ def _scan_server_readers(
 @cache
 def _server_readers() -> dict[str, list[str]]:
     return _scan_server_readers(_SERVER_SOURCE, _overridable_features(), _NOT_GATES)
+
+
+@cache
+def _server_readers_of(name: str) -> list[str]:
+    return _scan_server_readers(_SERVER_SOURCE, [name], _NOT_GATES)[name]
 
 
 def test_server_reader_scan_detects_references_and_only_exempts_the_route(tmp_path: Path) -> None:

@@ -78,6 +78,10 @@ the header menu), and each place is a separate entry point.
   removes all choices for this server and reloads. In the old palette, search
   **Enable feature preview: new QuickPick command palette** to opt in.
   An amber header flag shows active overrides and opens the picker.
+  **Workspace sidebar v2** also turns floating panes on or off unless the server
+  set `floating_panes` itself (**Pane corners** still turns them off on a device);
+  **Pull Requests v2** says why its page won't show without sidebar v2, with
+  Spaces on, or with the server's workspace API off.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
