@@ -538,6 +538,8 @@ the header menu), and each place is a separate entry point.
   into one **Finished** strip that opens them together, cards in a cancelled
   stage are muted, and Editors change stages, end stages and their Done or
   Cancelled outcomes from the project menu's **Edit stages**.
+  Managers, the owner included, choose **Share** beside **Team** in the board
+  header to see who has access and grant, change or remove it.
   On desktop personal project boards, dismiss the
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the

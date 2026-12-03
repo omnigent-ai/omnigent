@@ -2,7 +2,12 @@
 // included, may see or change it; the server enforces every level and sharing mode.
 
 import { type FormEvent, useId, useState, useSyncExternalStore } from "react";
-import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useIsMutating,
+  useMutation,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { InfoIcon, ShareIcon, Trash2Icon } from "lucide-react";
 import { AddUserField } from "@/components/PermissionsModal";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -35,6 +40,7 @@ import {
 } from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { ApiError } from "@/lib/sessionsApi";
+import { FACTORY_SHARED_PROJECT_KEY } from "./useFactoryProject";
 
 const LEVEL_LABELS: Record<FactoryShareLevel, string> = {
   viewer: "Viewer",
@@ -48,6 +54,13 @@ interface ShareChange {
   level: FactoryShareLevel | null;
   /** Typed into the add form, which clears once it's saved. */
   fromForm: boolean;
+  /** A listed person's current level. */
+  current?: FactoryShareLevel;
+}
+
+/** A route this server lacks answers without an error code; Factory refusals carry one. */
+function sharingUnsupported(cause: unknown): boolean {
+  return cause instanceof ApiError && [404, 405].includes(cause.status) && cause.code === null;
 }
 
 /** Opens the project's sharing; shown only to a Manager, as the share routes refuse others. */
@@ -99,9 +112,29 @@ export function FactoryShareDialog({
   const queryClient = useQueryClient();
   const userFieldId = useId();
   const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId, () => null);
+  // The caller's own level decides the whole board, so re-read it after losing access.
+  const refreshAccess = () => {
+    void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+    void queryClient.invalidateQueries({ queryKey: FACTORY_SHARED_PROJECT_KEY });
+  };
+  const recheckAccess = (cause: unknown) => {
+    if (
+      cause instanceof ApiError &&
+      [403, 404].includes(cause.status) &&
+      !sharingUnsupported(cause)
+    )
+      refreshAccess();
+  };
   const shares = useInfiniteQuery({
     queryKey: factorySharesKey(projectId),
-    queryFn: ({ pageParam }) => listFactoryShares(projectId, pageParam),
+    queryFn: async ({ pageParam }) => {
+      try {
+        return await listFactoryShares(projectId, pageParam);
+      } catch (cause) {
+        recheckAccess(cause);
+        throw cause;
+      }
+    },
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
     retry: false,
@@ -110,78 +143,80 @@ export function FactoryShareDialog({
   const [newUserId, setNewUserId] = useState("");
   const [newLevel, setNewLevel] = useState<FactoryShareLevel>("viewer");
   const [error, setError] = useState<string | null>(null);
-  // A change that would end the caller's own Manager access waits for them to confirm it.
+  // A change that may end the caller's own Manager access waits for them to confirm it.
   const [selfChange, setSelfChange] = useState<ShareChange | null>(null);
-  // Listed and returned ids are canonical, so they name the caller exactly. Some sign-ins
-  // keep case, so a typed id that differs only in case just asks first.
+  // Listed and returned ids are canonical, so they name the caller exactly.
   const isSelf = (userId: string) => !owner && viewerId !== null && userId === viewerId;
-  const maybeSelf = (typed: string) =>
-    !owner && viewerId !== null && typed.toLowerCase() === viewerId.toLowerCase();
+  // Some sign-ins keep case, so a typed id that differs only in case may be the caller;
+  // while the caller's id is unknown, any change may be theirs.
+  const mayBeCaller = ({ userId, fromForm, current }: ShareChange) => {
+    if (owner) return false;
+    // The caller manages this project, so a listed Viewer or Editor isn't them.
+    if (current !== undefined && current !== "manager") return false;
+    if (viewerId === null) return true;
+    return fromForm ? userId.toLowerCase() === viewerId.toLowerCase() : userId === viewerId;
+  };
   const refreshShares = () =>
     void queryClient.invalidateQueries({ queryKey: factorySharesKey(projectId) });
-  // The caller's own level decides the whole board, so re-read it after losing access.
-  const refreshAccess = () => {
-    void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
-    void queryClient.invalidateQueries({ queryKey: ["factory-shared-project"] });
-  };
-  const recheckAccess = (cause: unknown) => {
-    if (cause instanceof ApiError && [403, 404].includes(cause.status)) refreshAccess();
-  };
-  // Access refreshes run from the mutations, so they still run if the dialog closes first.
+  // Writes share one project-wide key, so a write that outlives a closed dialog still
+  // holds back the next one, and its refreshes still run.
+  const writeKey = [...factorySharesKey(projectId), "write"];
+  const writeFilter = { mutationKey: writeKey, exact: true };
+  const busy = useIsMutating(writeFilter) > 0;
   const grant = useMutation({
-    mutationFn: (change: { userId: string; level: FactoryShareLevel }) =>
+    mutationKey: writeKey,
+    mutationFn: (change: { userId: string; level: FactoryShareLevel; mayBeCaller: boolean }) =>
       shareFactoryProject(projectId, change.userId, change.level),
-    onSuccess: (granted) => {
-      if (isSelf(granted.user_id) && granted.level !== "manager") refreshAccess();
+    onSuccess: (granted, change) => {
+      if (change.mayBeCaller && granted.level !== "manager") refreshAccess();
     },
     onError: recheckAccess,
     onSettled: refreshShares,
   });
   const revoke = useMutation({
-    mutationFn: (userId: string) => revokeFactoryShare(projectId, userId),
-    onSuccess: (_result, userId) => {
-      if (isSelf(userId)) refreshAccess();
+    mutationKey: writeKey,
+    mutationFn: (change: { userId: string; mayBeCaller: boolean }) =>
+      revokeFactoryShare(projectId, change.userId),
+    onSuccess: (_result, change) => {
+      if (change.mayBeCaller) refreshAccess();
     },
     onError: recheckAccess,
     onSettled: refreshShares,
   });
-  // One write at a time, so two changes to the same person can't land out of order.
-  const busy = grant.isPending || revoke.isPending;
 
   const failed = (cause: unknown) => {
     setSelfChange(null);
     setError(writeErrorMessage(cause));
   };
-  const leave = () => {
+  // Leaving closes the dialog; when the caller's id is unknown, re-reading their level does.
+  const done = (userId: string) => {
     setSelfChange(null);
-    onClose();
+    if (isSelf(userId)) onClose();
   };
 
   function apply(change: ShareChange, confirmed = false) {
     const { userId, level, fromForm } = change;
-    if (busy) return;
+    if (queryClient.isMutating(writeFilter) > 0) return;
     setError(null);
-    if (!confirmed && level !== "manager" && (fromForm ? maybeSelf(userId) : isSelf(userId))) {
+    const caller = level !== "manager" && mayBeCaller(change);
+    if (caller && !confirmed) {
       setSelfChange(change);
       return;
     }
     if (level === null) {
-      revoke.mutate(userId, {
-        onSuccess: () => {
-          if (isSelf(userId)) leave();
-          else setSelfChange(null);
-        },
-        onError: failed,
-      });
+      revoke.mutate(
+        { userId, mayBeCaller: caller },
+        { onSuccess: () => done(userId), onError: failed },
+      );
       return;
     }
     grant.mutate(
-      { userId, level },
+      { userId, level, mayBeCaller: caller },
       {
         onSuccess: (granted) => {
           if (fromForm) setNewUserId((current) => (current.trim() === userId ? "" : current));
-          if (isSelf(granted.user_id) && granted.level !== "manager") leave();
-          else setSelfChange(null);
+          if (granted.level === "manager") setSelfChange(null);
+          else done(granted.user_id);
         },
         onError: failed,
       },
@@ -194,19 +229,36 @@ export function FactoryShareDialog({
     if (userId) apply({ userId, level: newLevel, fromForm: true });
   }
 
+  const header = (
+    <DialogHeader>
+      <DialogTitle>Share {projectName}</DialogTitle>
+      <DialogDescription>
+        Viewers can read the board. Editors can also file, edit, comment on and move tickets.
+        Managers can also manage the team and who has access. Some settings stay with the owner.
+      </DialogDescription>
+    </DialogHeader>
+  );
+  if (shares.data === undefined && sharingUnsupported(shares.error)) {
+    return (
+      <Dialog open onOpenChange={(next) => !next && onClose()}>
+        <DialogContent className="sm:max-w-lg" data-testid="factory-share-dialog">
+          {header}
+          <p role="status" className="text-sm text-muted-foreground">
+            This server can’t share Factory projects yet. Update Omnigent to manage who has access
+            here.
+          </p>
+        </DialogContent>
+      </Dialog>
+    );
+  }
+
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
       <DialogContent
         className="flex max-h-[85dvh] flex-col sm:max-w-lg"
         data-testid="factory-share-dialog"
       >
-        <DialogHeader>
-          <DialogTitle>Share {projectName}</DialogTitle>
-          <DialogDescription>
-            Viewers can read the board. Editors can also file, edit, comment on and move tickets.
-            Managers can also manage the team and who has access. Some settings stay with the owner.
-          </DialogDescription>
-        </DialogHeader>
+        {header}
         <form onSubmit={submit} className="flex items-end gap-2">
           <div className="min-w-0 flex-1">
             <label htmlFor={userFieldId} className="text-sm font-medium text-muted-foreground">
@@ -240,32 +292,13 @@ export function FactoryShareDialog({
         </form>
         {/* Shown above the scrolling list, so they stay in view whichever row asked. */}
         {selfChange && (
-          <Alert role="alertdialog" aria-label="Change your own access" className="bg-muted/50">
-            <InfoIcon />
-            <AlertTitle>
-              {selfChange.level === null ? "Remove your own access?" : "Give up Manager?"}
-            </AlertTitle>
-            <AlertDescription>
-              <p>
-                {selfChange.level === null
-                  ? "You won’t be able to open this project again unless someone shares it with you."
-                  : "You won’t be able to manage its team or who has access unless someone makes you a Manager again."}
-              </p>
-              <div className="mt-2 flex gap-2">
-                <Button
-                  size="sm"
-                  variant="destructive"
-                  loading={busy}
-                  onClick={() => apply(selfChange, true)}
-                >
-                  {selfChange.level === null ? "Remove my access" : "Give up Manager"}
-                </Button>
-                <Button size="sm" variant="outline" onClick={() => setSelfChange(null)}>
-                  Cancel
-                </Button>
-              </div>
-            </AlertDescription>
-          </Alert>
+          <SelfChangeAlert
+            change={selfChange}
+            identityKnown={viewerId !== null}
+            busy={busy}
+            onConfirm={() => apply(selfChange, true)}
+            onCancel={() => setSelfChange(null)}
+          />
         )}
         {error && (
           <p role="alert" className="text-sm text-destructive">
@@ -300,6 +333,7 @@ export function FactoryShareDialog({
                       userId: share.user_id,
                       level: next as FactoryShareLevel,
                       fromForm: false,
+                      current: share.level,
                     })
                   }
                   disabled={busy}
@@ -319,7 +353,14 @@ export function FactoryShareDialog({
                   size="icon-sm"
                   aria-label={`Stop sharing with ${share.user_id}`}
                   disabled={busy}
-                  onClick={() => apply({ userId: share.user_id, level: null, fromForm: false })}
+                  onClick={() =>
+                    apply({
+                      userId: share.user_id,
+                      level: null,
+                      fromForm: false,
+                      current: share.level,
+                    })
+                  }
                 >
                   <Trash2Icon />
                 </Button>
@@ -334,18 +375,13 @@ export function FactoryShareDialog({
           )}
           {shares.isError && (
             <div role="alert" className="flex items-center gap-2 text-sm text-muted-foreground">
-              {shares.data === undefined
-                ? `Couldn’t load who has access. ${writeErrorMessage(shares.error)}`
-                : shares.isFetchNextPageError
-                  ? "Couldn’t load more people."
-                  : "Couldn’t refresh who has access."}
+              {listErrorMessage(shares)}
               <Button
                 variant="outline"
                 size="xs"
-                onClick={() => {
-                  refreshAccess();
-                  void (shares.isFetchNextPageError ? shares.fetchNextPage() : shares.refetch());
-                }}
+                onClick={() =>
+                  void (shares.isFetchNextPageError ? shares.fetchNextPage() : shares.refetch())
+                }
               >
                 Try again
               </Button>
@@ -365,6 +401,63 @@ export function FactoryShareDialog({
         </div>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function listErrorMessage(shares: {
+  data: unknown;
+  error: unknown;
+  isFetchNextPageError: boolean;
+}): string {
+  const reason = writeErrorMessage(shares.error);
+  if (shares.data === undefined) return `Couldn’t load who has access. ${reason}`;
+  if (shares.isFetchNextPageError) return `Couldn’t load more people. ${reason}`;
+  return `Couldn’t refresh who has access. ${reason}`;
+}
+
+/** Asks before a change that may end the caller's own Manager access. */
+function SelfChangeAlert({
+  change,
+  identityKnown,
+  busy,
+  onConfirm,
+  onCancel,
+}: {
+  change: ShareChange;
+  /** Whether the caller's id is known, so the change is known to be theirs. */
+  identityKnown: boolean;
+  busy: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const removing = change.level === null;
+  let title = removing ? "Remove your own access?" : "Give up Manager?";
+  let detail = removing
+    ? "You won’t be able to open this project again unless someone shares it with you."
+    : "You won’t be able to manage its team or who has access unless someone makes you a Manager again.";
+  let confirm = removing ? "Remove my access" : "Give up Manager";
+  if (!identityKnown) {
+    title = "Is this your own access?";
+    detail =
+      "Omnigent couldn’t confirm who you’re signed in as. If this is your own access, you’ll stop managing this project’s team and who has access.";
+    confirm = removing ? "Remove access" : "Change access";
+  }
+  return (
+    <Alert role="alertdialog" aria-label="Change your own access" className="bg-muted/50">
+      <InfoIcon />
+      <AlertTitle>{title}</AlertTitle>
+      <AlertDescription>
+        <p>{detail}</p>
+        <div className="mt-2 flex gap-2">
+          <Button size="sm" variant="destructive" loading={busy} onClick={onConfirm}>
+            {confirm}
+          </Button>
+          <Button size="sm" variant="outline" onClick={onCancel}>
+            Cancel
+          </Button>
+        </div>
+      </AlertDescription>
+    </Alert>
   );
 }
 

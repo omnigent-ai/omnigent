@@ -295,6 +295,85 @@ describe("Factory project sharing", () => {
     expect(invalidate).not.toHaveBeenCalledWith({ queryKey: factoryKeys.settings(PROJECT_ID) });
   });
 
+  it("keeps a person whose removal the server refuses, and rechecks access", async () => {
+    const recorded = serve([share(CAROL, "viewer")], {
+      override: (method) =>
+        method === "DELETE"
+          ? [
+              403,
+              {
+                error: {
+                  code: "forbidden",
+                  message: "Only the project owner or a manager can share it",
+                },
+              },
+            ]
+          : undefined,
+    });
+    const invalidate = renderShare();
+    const dialog = await openShare();
+    fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${CAROL}` }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "You can't do this: Only the project owner or a manager can share it",
+    );
+    expect(within(dialog).getByText(CAROL)).toBeInTheDocument();
+    expect(writes(recorded)).toHaveLength(1);
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: factoryKeys.settings(PROJECT_ID) });
+  });
+
+  it("holds a new write until one from a closed dialog lands", async () => {
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const recorded = serve([share(CAROL, "viewer")], {
+      override: async (method) => {
+        if (method === "PUT") await held;
+        return undefined;
+      },
+    });
+    renderShare();
+    let dialog = await openShare();
+    await pickOption(dialog, `Level for ${CAROL}`, "Manager");
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("factory-share-dialog")).toBeNull());
+    dialog = await openShare();
+    const remove = within(dialog).getByRole("button", { name: `Stop sharing with ${CAROL}` });
+    // A removal sent now could reach the server first and be undone by the grant.
+    expect(remove).toBeDisabled();
+    fireEvent.click(remove);
+    expect(writes(recorded)).toHaveLength(1);
+    release();
+    await waitFor(() => expect(remove).toBeEnabled());
+    fireEvent.click(remove);
+    expect(await within(dialog).findByText("Not shared with anyone yet.")).toBeInTheDocument();
+    expect(writes(recorded).map((call) => call.method)).toEqual(["PUT", "DELETE"]);
+  });
+
+  it("asks before any Manager's removal while the caller's id is unknown", async () => {
+    const recorded = serve([share(BOB, "manager"), share(CAROL, "viewer")]);
+    const invalidate = renderShare({ owner: false });
+    const dialog = await openShare();
+    // A Viewer can't be the caller, who manages the project.
+    fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${CAROL}` }));
+    await waitFor(() => expect(within(dialog).queryByText(CAROL)).toBeNull());
+    expect(within(dialog).queryByRole("alertdialog")).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${BOB}` }));
+    expect(await within(dialog).findByRole("alertdialog")).toHaveTextContent(
+      "Is this your own access?",
+    );
+    expect(writes(recorded)).toHaveLength(1);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove access" }));
+    await waitFor(() =>
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["factory-shared-project"] }),
+    );
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    expect(writes(recorded).map((call) => call.path)).toEqual([
+      `${SHARES}/carol%40example.com`,
+      `${SHARES}/bob%40example.com`,
+    ]);
+  });
+
   it.each([
     ["removing", `Stop sharing with ${BOB}`, "Remove my access", "DELETE", undefined],
     ["lowering", null, "Give up Manager", "PUT", { level: "viewer" }],
@@ -357,22 +436,40 @@ describe("Factory project sharing", () => {
     },
   );
 
-  it("doesn't retry a list read the server refuses", async () => {
-    const recorded = serve([], {
-      override: (method) =>
-        method === "GET"
-          ? [
-              403,
-              { error: { code: "forbidden", message: "This needs Manager access to the project" } },
-            ]
-          : undefined,
+  it.each([
+    [403, "forbidden", "This needs Manager access to the project"],
+    [404, "not_found", "Project not found"],
+  ])(
+    "rechecks the caller's access once when the server refuses the list (%s)",
+    async (status, code, message) => {
+      const recorded = serve([], {
+        override: (method) =>
+          method === "GET" ? [status, { error: { code, message } }] : undefined,
+      });
+      const invalidate = renderShare({ queryDefaults: true });
+      const dialog = await openShare();
+      expect(within(dialog).getByRole("alert")).toHaveTextContent(message);
+      expect(recorded.filter((call) => call.method === "GET")).toHaveLength(1);
+      // The caller may have lost Manager, so their level is read again without a click.
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: factoryKeys.settings(PROJECT_ID) });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["factory-shared-project"] });
+    },
+  );
+
+  it("says sharing isn't available on a server without the share routes", async () => {
+    // A route the server doesn't have answers FastAPI's plain 404.
+    serve([], {
+      override: (_method, path) =>
+        path.startsWith(SHARES) ? [404, { detail: "Not Found" }] : undefined,
     });
-    renderShare({ queryDefaults: true });
+    const invalidate = renderShare();
     const dialog = await openShare();
-    expect(within(dialog).getByRole("alert")).toHaveTextContent(
-      "You can't do this: This needs Manager access to the project",
+    expect(within(dialog).getByRole("status")).toHaveTextContent(
+      "This server can’t share Factory projects yet.",
     );
-    expect(recorded.filter((call) => call.method === "GET")).toHaveLength(1);
+    expect(within(dialog).queryByLabelText("User ID")).toBeNull();
+    expect(within(dialog).queryByRole("list", { name: "People with access" })).toBeNull();
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: factoryKeys.settings(PROJECT_ID) });
   });
 
   it("treats only the caller's exact id as their own", async () => {
@@ -414,9 +511,40 @@ describe("Factory project sharing", () => {
       "Couldn’t load who has access. Database unavailable",
     );
     fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
-    // A list it can't read may mean the caller lost Manager, so their level is read again.
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: factoryKeys.settings(PROJECT_ID) });
     expect(await within(dialog).findByText(BOB)).toBeInTheDocument();
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    // A server fault isn't an access change, so the caller's level isn't re-read.
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: factoryKeys.settings(PROJECT_ID) });
+  });
+
+  it("keeps loaded people when a later page fails, then loads it on retry", async () => {
+    let failNext = true;
+    serve([share(BOB, "editor"), share(CAROL, "viewer")], { pageSize: 1 });
+    // Fail only the second page, once.
+    const pageFetch = window.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (failNext && String(input).includes("after=")) {
+          failNext = false;
+          return new Response(
+            JSON.stringify({ error: { code: "internal", message: "Database unavailable" } }),
+            { status: 500, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return pageFetch(input, init);
+      }),
+    );
+    renderShare();
+    const dialog = await openShare();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Show more" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "Couldn’t load more people. Database unavailable",
+    );
+    expect(within(dialog).getByText(BOB)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
+    expect(await within(dialog).findByText(CAROL)).toBeInTheDocument();
+    expect(within(dialog).getByText(BOB)).toBeInTheDocument();
     expect(within(dialog).queryByRole("alert")).toBeNull();
   });
 });
