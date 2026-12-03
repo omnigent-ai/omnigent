@@ -11,9 +11,10 @@
 // Both should instead open the FileViewer, exactly as an inline-code path does.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FileViewerContext } from "@/shell/FileViewerContext";
+import { mentionPillMarkdown } from "@/lib/mentionPills";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
@@ -123,16 +124,35 @@ describe("markdown links to workspace files", () => {
     expect(
       await screen.findByRole("button", { name: "Play video: Screen recording" }),
     ).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Screen recording" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Screen recording" })[0]);
     expect(openFile).toHaveBeenCalledWith("demo.webm");
   });
 
-  it("renders a workspace recording inline and keeps its file-viewer link", () => {
-    renderMarkdown("[Screen recording](demo.webm)", ["demo.webm"], FILE_VIEWER_WITH_SESSION);
-    expect(screen.getByRole("button", { name: "Play video: Screen recording" })).toBeVisible();
-    expect(screen.getAllByText("Screen recording")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Screen recording" }));
-    expect(openFile).toHaveBeenCalledWith("demo.webm");
+  it("keeps recording links in the text and plays them in one row after it", () => {
+    renderMarkdown(
+      "See the [before clip](before.webm) and the [after clip](after.webm) for details.",
+      ["before.webm", "after.webm"],
+      FILE_VIEWER_WITH_SESSION,
+    );
+
+    // The sentence reads unbroken: both links stay where they were written.
+    const paragraph = screen.getByText(/^See the/);
+    expect(paragraph).toHaveTextContent("See the before clip and the after clip for details.", {
+      normalizeWhitespace: true,
+    });
+    const link = within(paragraph).getByRole("button", { name: "before clip" });
+    expect(link).toHaveAttribute("title", "before.webm");
+    fireEvent.click(link);
+    expect(openFile).toHaveBeenCalledWith("before.webm");
+
+    const before = screen.getByRole("button", { name: "Play video: before clip" });
+    const after = screen.getByRole("button", { name: "Play video: after clip" });
+    const row = screen.getByTestId("message-videos");
+    expect(row).toContainElement(before);
+    expect(row).toContainElement(after);
+    expect(paragraph).not.toContainElement(before);
+    expect(paragraph.compareDocumentPosition(row)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(before.compareDocumentPosition(after)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   });
 
   it("renders direct remote video links but leaves ordinary links alone", () => {
@@ -141,6 +161,9 @@ describe("markdown links to workspace files", () => {
       "[Demo](https://example.com/demo.mp4?signature=abc) and [docs](https://example.com/page)",
     );
     expect(document.querySelectorAll("video")).toHaveLength(0);
+    const demo = screen.getByRole("link", { name: "Demo" });
+    expect(demo).toHaveAttribute("href", "https://example.com/demo.mp4?signature=abc");
+    expect(demo).toHaveAttribute("title", "https://example.com/demo.mp4?signature=abc");
     const docs = screen.getByRole("link", { name: "docs" });
     expect(docs).toHaveAttribute("href", "https://example.com/page");
     expect(docs).toHaveAttribute("target", "_blank");
@@ -637,6 +660,22 @@ describe("dead file links give feedback instead of a silent no-op", () => {
   });
 });
 
+describe("mention pills from tagged files", () => {
+  it("opens the tagged file, without its line span, when the pill is clicked", () => {
+    renderMarkdown(
+      `see ${mentionPillMarkdown({ kind: "file", path: "src/a.ts" })} and ` +
+        mentionPillMarkdown({ kind: "file", path: "src/b.ts:3-9" }),
+      ["src/a.ts", "src/b.ts"],
+    );
+    const [whole, span] = screen.getAllByTestId("mention-pill");
+    expect([whole.textContent, span.textContent]).toEqual(["@src/a.ts", "@src/b.ts:3-9"]);
+    fireEvent.click(whole);
+    expect(openFile).toHaveBeenLastCalledWith("src/a.ts");
+    fireEvent.click(span);
+    expect(openFile).toHaveBeenLastCalledWith("src/b.ts");
+  });
+});
+
 describe("links to folders", () => {
   const openFolder = vi.fn();
   const FOLDER_VIEWER = { ...FILE_VIEWER_WITH_SESSION, openFolder };
@@ -677,6 +716,22 @@ describe("links to folders", () => {
     fireEvent.click(await screen.findByRole("button", { name: "targets" }));
     expect(openFolder).toHaveBeenCalledWith(FOLDER);
     expect(toastMock).not.toHaveBeenCalled();
+  });
+
+  it("opens a tagged folder's pill in the Files tree", async () => {
+    fetchMock.mockResolvedValue(folderListing());
+    renderMarkdown(
+      mentionPillMarkdown({ kind: "file", path: "experimental/data/mobile-touch-targets/" }),
+      [],
+      FOLDER_VIEWER,
+    );
+    const pill = screen.getByTestId("mention-pill");
+    expect(pill.textContent).toBe("@experimental/data/mobile-touch-targets/");
+    // The pill is enabled once the existence check confirms it is a folder.
+    await waitFor(() => expect(pill).not.toHaveAttribute("aria-disabled"));
+    fireEvent.click(pill);
+    expect(openFolder).toHaveBeenCalledWith(FOLDER);
+    expect(openFile).not.toHaveBeenCalled();
   });
 
   it("leaves a folder as plain text where no Files tree can show it", async () => {
