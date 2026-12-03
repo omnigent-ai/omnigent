@@ -98,6 +98,35 @@ describe("CommentsPanel close control", () => {
     renderPanel([], []);
     expect(screen.queryByRole("button", { name: "Close comments" })).toBeNull();
   });
+
+  it.each([
+    [1180, true],
+    [1181, false],
+  ])("at %ipx wide shows the close control only below md: %s", (innerWidth, shown) => {
+    const original = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: innerWidth });
+    try {
+      render(
+        <CommentsPanel
+          comments={[]}
+          addressedComments={[]}
+          activeSelection={null}
+          onAddComment={vi.fn()}
+          onAddressAll={vi.fn()}
+          onEditComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+          onClickComment={vi.fn()}
+          canAddress={false}
+          addressPending={false}
+          onClose={vi.fn()}
+        />,
+      );
+      const close = screen.queryByRole("button", { name: "Close comments" });
+      expect(close !== null).toBe(shown);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: original });
+    }
+  });
 });
 
 describe("CommentsPanel copy-comment-link", () => {

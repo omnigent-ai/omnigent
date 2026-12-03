@@ -1,10 +1,6 @@
-"""E2E: comments beside a space keep the space usable on phones and portrait tablets.
+"""E2E: space comments stack below a usable frame across small-screen profiles.
 
-Below the ``md`` breakpoint (1181px) the space and its Comments panel stack: the space keeps
-the page's width and the panel sits below it. Before this, the panel took the whole row and
-the space was left 0px wide. The panel also has its own close control there, which hands
-focus back to the Comments button. Runs at a phone and a portrait tablet profile, with
-desktop Chromium standing in for the mobile browser; no LLM runs.
+Closing comments restores frame height and toolbar focus.
 """
 
 from __future__ import annotations
