@@ -190,11 +190,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   session whose settings picker has a model section, type `/model ` to filter
   the picker's rows in place, or submit bare `/model` to open the list in the
   editor. Enter applies a highlighted choice — Enter with nothing typed on the
-  current choice just clears the command draft and closes the list, while
-  typing its exact id applies it as `/model <id>` would — and Tab fills a
-  catalog ID without applying, except the `default`/`off`/`reset` ids the
-  built-in handler reads as resets. Escape closes the list until the draft
-  changes.
+  current choice just clears the command draft and closes the list, while a
+  nonempty exact match applies the highlighted row's resolved picker value (a
+  reset-capable catalog default resolves to a reset, Fusion to its default
+  combo) — and Tab fills a catalog ID without applying, except the
+  `default`/`off`/`reset` ids the built-in handler reads as resets. Escape
+  closes the list until the draft changes.
   A failed catalog load offers Retry. Without the flag (or on the textarea
   that mobile widths use), the existing bare `/model` settings modal stays.
 - `command-and-shell-tint`: in the main chat, side chats, Canvas grid cells
@@ -875,8 +876,9 @@ composer with its prompt`).
   session whose picker has a model section: type `/model ` and see the picker's
   rows filter in place, or submit bare `/model` and see the list open in the
   editor; Enter applies a highlighted choice (Enter with nothing typed on the
-  current choice just clears the command draft; typing its exact id applies
-  it) and Tab fills a catalog ID without applying. Submitting `/model <name>`
+  current choice just clears the command draft; a nonempty exact match applies
+  the row's resolved picker value) and Tab fills a catalog ID without
+  applying. Submitting `/model <name>`
   while a change is still applying — from either engine — shows "A session
   change is still applying. Try again in a moment." and keeps the draft.
 - **`model-picker`, row hover (both composers):** no browser-level coverage;

@@ -16,6 +16,7 @@ import {
 } from "@/components/composer/composerHighlight";
 import { SHIFT_KEY } from "@/components/KeyboardShortcut";
 import type { SkillSummary, SkillsStatus } from "@/lib/types";
+import { MODEL_CHANGE_PENDING_NOTICE } from "@/lib/modelPickerRows";
 
 import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import type * as ComposerSectionSettingsModule from "@/components/composer/composerSectionSettings";
@@ -3280,9 +3281,7 @@ describe("Composer slash-command submit routing", () => {
     fireEvent.keyDown(ta, { key: "Enter" });
     expect(setModel).toHaveBeenCalledOnce();
     expect(onSend).not.toHaveBeenCalled();
-    expect(
-      screen.getByText("A session change is still applying. Try again in a moment."),
-    ).toBeVisible();
+    expect(screen.getByText(MODEL_CHANGE_PENDING_NOTICE)).toBeVisible();
     expect(ta.value).toBe("/model opus");
     await act(async () => flight.resolve());
   });
@@ -11577,9 +11576,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       submitComposerForm(editor);
       expect(setModel).toHaveBeenCalledOnce();
       expect(props.onSend).not.toHaveBeenCalled();
-      expect(
-        screen.getByText("A session change is still applying. Try again in a moment."),
-      ).toBeVisible();
+      expect(screen.getByText(MODEL_CHANGE_PENDING_NOTICE)).toBeVisible();
       expect(targetOf(editor).value).toBe("/model tw");
       await settle();
     });
@@ -11602,9 +11599,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       // rather than racing the change with the builtin handler.
       expect(setModel).toHaveBeenCalledOnce();
       expect(props.onSend).not.toHaveBeenCalled();
-      expect(
-        screen.getByText("A session change is still applying. Try again in a moment."),
-      ).toBeVisible();
+      expect(screen.getByText(MODEL_CHANGE_PENDING_NOTICE)).toBeVisible();
       await settle();
     });
     it("keeps each session's flight independent until its own end", async () => {
@@ -11623,14 +11618,6 @@ describe("Composer with the CodeMirror release flag on", () => {
       // enabled and its "/model <name>" send is not held by A's change.
       act(() => useChatStore.setState({ conversationId: "another-session" }));
       type(editor, "/model tw");
-      console.log("B_ROW", screen.queryByTestId("slash-argument-option-two")?.outerHTML);
-      console.log(
-        "B_ROWS_PROP",
-        JSON.stringify(
-          screen.queryByTestId("slash-argument-menu")?.querySelectorAll("[role=option]").length,
-        ),
-      );
-      console.log("B_PMC", useChatStore.getState().pendingModelChange);
       expect(
         within(screen.getByTestId("slash-argument-menu")).getByTestId("slash-argument-option-two"),
       ).not.toHaveAttribute("aria-disabled", "true");
@@ -11653,11 +11640,9 @@ describe("Composer with the CodeMirror release flag on", () => {
       act(() => useChatStore.setState({ conversationId: "another-session" }));
       type(editor, "/model tw");
       fireEvent.keyDown(editor, { key: "Enter" });
-      expect(
-        screen.getByText("A session change is still applying. Try again in a moment."),
-      ).toBeVisible();
+      expect(screen.getByText(MODEL_CHANGE_PENDING_NOTICE)).toBeVisible();
       expect(setModel).toHaveBeenCalledTimes(3);
-      // The second session's own pick settles and unlocks.
+      // The second flight settles and unlocks.
       await act(async () => flights[2].resolve());
       await waitFor(() =>
         expect(

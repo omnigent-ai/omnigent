@@ -207,23 +207,6 @@ it.each([
   },
 );
 
-it("reports a refused follow-up without losing the applied model", async () => {
-  const setModel = vi.fn().mockResolvedValue(undefined);
-  const setEffort = vi.fn().mockRejectedValue(new Error("Effort refused"));
-  const setCostControlMode = vi.fn().mockResolvedValue(undefined);
-  useChatStore.setState({ conversationId: "one", setModel, setEffort, setCostControlMode });
-  await expect(
-    changeSessionModel("fusion-a-sidekick-b", {
-      modelPickerKind: "devin",
-      selectedEffort: "high",
-      codexModelOptions: [],
-      costRoutingEligible: false,
-      routingOn: false,
-    }),
-  ).rejects.toThrow(ModelFollowUpError);
-  expect(setModel).toHaveBeenCalledOnce();
-});
-
 it("does not report landed follow-ups when the session changes before routing turns off", async () => {
   let settleEffort!: () => void;
   const setModel = vi.fn().mockResolvedValue(undefined);

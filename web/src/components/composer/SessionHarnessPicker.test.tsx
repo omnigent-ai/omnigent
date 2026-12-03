@@ -155,7 +155,9 @@ it("toasts a refused follow-up after the model applied", async () => {
     expect(setModel).toHaveBeenCalledWith("sonnet", { expectConfirmation: true }),
   );
   await waitFor(() => expect(setCostControlMode).toHaveBeenCalledWith("off"));
-  expect(toastError).toHaveBeenCalledWith("The model applied, but turning routing off failed.");
+  await waitFor(() =>
+    expect(toastError).toHaveBeenCalledWith("The model applied, but turning routing off failed."),
+  );
 });
 
 it("shows and changes the given session, not the active conversation", async () => {

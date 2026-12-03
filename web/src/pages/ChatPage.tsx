@@ -267,6 +267,7 @@ import { useSlashArgumentStage } from "@/hooks/useSlashArgumentStage";
 import { SlashArgumentMenu, slashArgumentOptionId } from "@/components/SlashArgumentMenu";
 import { pickListInputProps } from "@/lib/listNavigationKeys";
 import {
+  MODEL_CHANGE_PENDING_NOTICE,
   MODEL_RESET_KEYWORDS,
   MODEL_RESET_REFUSAL,
   modelPickerRows,
@@ -2959,30 +2960,14 @@ function ComposerImpl(
       setConfigFlightsVersion((version) => version + 1);
     };
   };
-  // The picker's single-flight apply toggles this flag twice per change (its
-  // busyRef write and its setBusy call), so the first begin is stored and its
-  // end released exactly once.
-  const configPickerEndRef = useRef<(() => void) | null>(null);
-  const setConfigBusy = (busy: boolean) => {
-    if (busy) {
-      if (configPickerEndRef.current === null)
-        configPickerEndRef.current = beginConfigChange(useChatStore.getState().conversationId);
-      return;
-    }
-    const end = configPickerEndRef.current;
-    configPickerEndRef.current = null;
-    end?.();
-  };
   const configBusy = (configFlightCountsRef.current.get(conversationId) ?? 0) > 0;
+  // Read-only for the picker's single-flight guard; flights begin and end
+  // through their own closures.
   const configBusyRef = useMemo(
     () => ({
       get current() {
         const session = useChatStore.getState().conversationId;
         return (configFlightCountsRef.current.get(session) ?? 0) > 0;
-      },
-      // The picker writes the flag directly; route it through the same flights.
-      set current(busy: boolean) {
-        setConfigBusy(busy);
       },
     }),
     [],
@@ -4323,14 +4308,14 @@ function ComposerImpl(
       if (configBusyRef.current || useChatStore.getState().pendingModelChange !== null) return;
       setCommandError(null);
       // Confirming the current choice with nothing typed completes like a sent
-      // command; a typed exact id re-applies it, as /model <id> would.
+      // command; a nonempty exact match applies the row's resolved value.
       if (row.checked && argumentFilter === "") {
         dirtyRef.current = true;
         clearComposerAfterSend(false);
         return;
       }
-      const endConfigChange = beginConfigChange(conversationId);
-      const sourceSessionId = conversationId;
+      const sourceSessionId = useChatStore.getState().conversationId;
+      const endConfigChange = beginConfigChange(sourceSessionId);
       const sourceText = fullText;
       // The choice applies like a sent command: the draft empties now, so a
       // second Enter or Send has nothing to submit while the change is in flight.
@@ -4358,7 +4343,7 @@ function ComposerImpl(
           // carries only the draft and returning does not repeat the error.
           const switched = useChatStore.getState().conversationId !== sourceSessionId;
           if (sourceSessionId !== null && (!switched || !followUp)) {
-            const feedback: { hint?: string; restoreDraft?: string } = {};
+            const feedback: LoopCommandFeedback = {};
             if (!switched) feedback.hint = message;
             if (!followUp) feedback.restoreDraft = sourceText;
             setLoopCommandFeedback(sourceSessionId, feedback);
@@ -4662,7 +4647,7 @@ function ComposerImpl(
       (skill === null || skill.command === parts[0]) &&
       (configBusyRef.current || useChatStore.getState().pendingModelChange !== null)
     ) {
-      setCommandError("A session change is still applying. Try again in a moment.");
+      setCommandError(MODEL_CHANGE_PENDING_NOTICE);
       return;
     }
 

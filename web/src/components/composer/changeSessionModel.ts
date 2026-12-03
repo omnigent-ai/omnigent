@@ -68,17 +68,8 @@ export async function changeSessionModel(
     // Routing still turns off; the report says both failed when it does too.
     effortFailure = cause;
   }
-  if (costRoutingEligible && routingOn) {
-    if (currentConversationId() !== sourceSessionId) {
-      // The recorded effort refusal still reports, even though routing is
-      // moot after the session moved on.
-      if (effortFailure !== undefined)
-        throw new ModelFollowUpError(
-          "The model applied, but clearing the effort failed.",
-          effortFailure,
-        );
-      return;
-    }
+  const sessionMoved = currentConversationId() !== sourceSessionId;
+  if (!sessionMoved && costRoutingEligible && routingOn) {
     try {
       await store.setCostControlMode("off", ...target);
     } catch (cause) {
