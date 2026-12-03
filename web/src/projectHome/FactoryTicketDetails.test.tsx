@@ -115,8 +115,7 @@ function serve(
   return recorded;
 }
 
-function renderPanel(canEdit: boolean) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderPanel(canEdit: boolean, client = newClient()) {
   render(
     <QueryClientProvider client={client}>
       <TooltipProvider>
@@ -142,7 +141,11 @@ function renderPanel(canEdit: boolean) {
       </TooltipProvider>
     </QueryClientProvider>,
   );
-  return screen.findByRole("heading", { name: "Fix the login redirect" });
+  return screen.findByRole("heading", { name: "Fix the login redirect" }).then(() => client);
+}
+
+function newClient() {
+  return new QueryClient({ defaultOptions: { queries: { retry: false } } });
 }
 
 function writes(recorded: Recorded[], method: string, path: string): unknown[] {
@@ -225,6 +228,22 @@ describe("Factory ticket details", () => {
     );
   });
 
+  it("clears a ticket assigned to the default role itself", async () => {
+    const recorded = serve({
+      labels: [{ key: "assignee", value: "Lead", identity_id: "00000000000000000000000000000001" }],
+    });
+    await renderPanel(true);
+    const picker = await screen.findByRole("combobox", { name: "Assignee" });
+    // Assigned explicitly, it reads as the role, not as the default.
+    await waitFor(() => expect(picker).toHaveTextContent("Lead"));
+    expect(picker).not.toHaveTextContent("(default)");
+    fireEvent.click(picker);
+    fireEvent.click(await screen.findByRole("option", { name: "Lead (default)" }));
+    await waitFor(() =>
+      expect(writes(recorded, "PATCH", TICKET)).toEqual([{ remove_labels: ["assignee"] }]),
+    );
+  });
+
   it("assigns a role other than the default one", async () => {
     const recorded = serve({});
     await renderPanel(true);
@@ -255,12 +274,13 @@ describe("Factory ticket details", () => {
   });
 
   it.each([
-    ["a Lead session the viewer can read", 200, true],
-    ["a Lead session the viewer can't read", 403, false],
-    ["a Lead session that's gone", 404, false],
+    ["a Lead session the viewer can read", 200, false, true],
+    ["a Lead session the viewer can't read", 403, false, false],
+    ["a Lead session that's gone", 404, false, false],
+    ["a cached Lead session the viewer can no longer read", 403, true, false],
   ])(
     "binds description file paths to %s only once a read succeeds",
-    async (_name, status, bound) => {
+    async (_name, status, cached, bound) => {
       const recorded = serve({}, (_method, path) => {
         if (path === "/v1/sessions/lead-1") {
           return status === 200
@@ -269,18 +289,28 @@ describe("Factory ticket details", () => {
         }
         return undefined;
       });
-      await renderPanel(false);
+      const client = newClient();
+      // A row another view cached a moment ago doesn't count as a read made now.
+      if (cached) {
+        client.setQueryData(
+          ["conversation-backfill", "lead-1"],
+          { id: "lead-1", title: "Lead", status: "idle", labels: {} },
+          { updatedAt: Date.now() - 60_000 },
+        );
+      }
+      await renderPanel(false, client);
       const roles = await screen.findByRole("region", { name: "Roles and sessions" });
-      // The Lead's card settles once its read has answered.
       await waitFor(() =>
         expect(within(roles).getAllByTestId("factory-role-status")[0]).toHaveTextContent(
           bound ? "Idle" : "Unavailable",
         ),
       );
-      const workspace = () =>
-        recorded.some((request) => request.path.startsWith("/v1/sessions/lead-1/resources/"));
-      if (bound) await waitFor(() => expect(workspace()).toBe(true));
-      else expect(workspace()).toBe(false);
+      // Every read has settled, so a bound workspace would have been asked for by now.
+      await waitFor(() => expect(client.isFetching()).toBe(0));
+      const workspace = recorded.some((request) =>
+        request.path.startsWith("/v1/sessions/lead-1/resources/"),
+      );
+      expect(workspace).toBe(bound);
     },
   );
 
@@ -374,6 +404,34 @@ describe("Factory ticket details", () => {
     expect(readOnly).toHaveTextContent("Answering needs Editor access to this project.");
     expect(readOnly).toHaveTextContent("A. Factory only");
     expect(within(readOnly).queryByRole("button")).toBeNull();
+  });
+
+  it("shows a refused answer and lets the person answer again", async () => {
+    let refuse = true;
+    const ask = {
+      reason: "question",
+      question: "Which?\nA. Keep\nB. Drop",
+      responders: ["ann.lee@example.com"],
+      position: 3,
+      raised_by_user_id: null,
+      raised_by_session_id: "eng-1",
+    };
+    const recorded = serve({ labels: [{ key: "needs-human", value: "" }], ask }, (method, path) =>
+      refuse && method === "POST" && path === `${TICKET}/comments`
+        ? [500, { error: { message: "Try later" } }]
+        : undefined,
+    );
+    await renderPanel(true);
+    const box = await screen.findByRole("region", { name: "Question for you" });
+    fireEvent.click(within(box).getByRole("button", { name: /A\. Keep/ }));
+    expect(await within(box).findByRole("alert")).toHaveTextContent("Try later");
+    refuse = false;
+    // A failed answer doesn't count as posted, so its buttons work again.
+    const retry = within(box).getByRole("button", { name: /A\. Keep/ });
+    expect(retry).toBeEnabled();
+    fireEvent.click(retry);
+    await waitFor(() => expect(writes(recorded, "POST", `${TICKET}/comments`)).toHaveLength(2));
+    expect(await within(box).findByRole("status")).toHaveTextContent("Answer posted.");
   });
 
   it("offers no one-click answers for a sign-off ask, which only its label settles", async () => {

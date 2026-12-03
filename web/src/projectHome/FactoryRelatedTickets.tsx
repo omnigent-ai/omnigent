@@ -9,27 +9,27 @@ import { Link, useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
 import { PROJECT_PANEL_TICKET_PARAM, projectTicketPanelSearch } from "./projectHomeNavigation";
 
-/** The tickets this one lists as related, each opening in the panel. */
 export function FactoryRelatedTickets({
   projectId,
   ticketId,
-  relatedCount,
+  relatedIds,
   stages,
 }: {
   projectId: string;
   ticketId: string;
-  /** How many related ids the ticket lists; some may since have been deleted. */
-  relatedCount: number;
+  /** The ids the ticket lists as related; some may since have been deleted. */
+  relatedIds: readonly string[];
   stages: readonly FactoryStage[];
 }) {
   const related = useInfiniteQuery({
-    queryKey: [...factoryKeys.ticket(projectId, ticketId), "related"],
+    // Keyed by the ids, so linking or unlinking one reads the list again.
+    queryKey: [...factoryKeys.ticket(projectId, ticketId), "related", ...relatedIds],
     queryFn: ({ pageParam }) => listRelatedTickets(projectId, ticketId, pageParam),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
-    enabled: relatedCount > 0,
+    enabled: relatedIds.length > 0,
   });
-  if (relatedCount === 0) return null;
+  if (relatedIds.length === 0) return null;
   const tickets = related.data?.pages.flatMap((page) => page.data) ?? [];
   if (related.isSuccess && tickets.length === 0 && !related.hasNextPage) return null;
   const stageName = (stageId: string) =>

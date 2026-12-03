@@ -1671,6 +1671,7 @@ describe("Factory board retained state", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
     expect(panel).toBeVisible();
     expect(screen.getByTestId("location")).toHaveTextContent(`?ticket=${TICKET_ID}`);
+    expect(screen.getByTestId("location")).not.toHaveTextContent("chat=");
     await waitFor(() =>
       expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
     );
@@ -1685,6 +1686,14 @@ describe("Factory board retained state", () => {
       expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${NEW_TICKET_ID}`),
     );
     expect(screen.getByTestId("location")).not.toHaveTextContent("chat=");
+  });
+
+  it("focuses the ticket when the closed chat has no card to return to", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&chat=unlinked-1`);
+    expect(await screen.findByTestId("project-session-panel")).toHaveTextContent("unlinked-1");
+    fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
+    await waitFor(() => expect(screen.getByTestId("factory-ticket-panel")).toHaveFocus());
   });
 
   it("doesn't read or mark a ticket's activity while a chat covers it", async () => {

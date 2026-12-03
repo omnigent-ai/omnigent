@@ -38,12 +38,9 @@ export function defaultAssigneeRoleId(routerIdentityId: string | null | undefine
   return routerIdentityId ?? LEAD_IDENTITY_ID;
 }
 
-/**
- * The write that assigns *roleId*; null, or the role that already takes unassigned
- * tickets, clears the assignee instead.
- */
-export function assigneeEdit(roleId: string | null, defaultRoleId: string): TicketEdit {
-  return roleId === null || roleId === defaultRoleId
+/** The write that assigns *roleId*, or with null clears the assignee. */
+export function assigneeEdit(roleId: string | null): TicketEdit {
+  return roleId === null
     ? { remove_labels: [ASSIGNEE_LABEL] }
     : { add_labels: [{ key: ASSIGNEE_LABEL, value: roleId }] };
 }

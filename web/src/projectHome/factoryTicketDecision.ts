@@ -25,17 +25,22 @@ export function waitingOnText(audience: AskAudience): string {
 }
 
 function plain(markdown: string): string {
+  // Only Markdown's own syntax goes; "C#", "feature_flag" or "a > b" keep every character.
   return markdown
     .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
     .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/[*_`#>]/g, "")
+    .replace(/(\*\*|__)(.+?)\1/g, "$2")
+    .replace(/(^|[\s(])\*([A-Za-z0-9](?:[^*\n]*?[A-Za-z0-9])?)\*(?=$|[\s).,!?:;])/g, "$1$2")
+    .replace(/(^|[\s(])_([A-Za-z0-9](?:[^\n]*?[A-Za-z0-9])?)_(?=$|[\s).,!?:;])/g, "$1$2")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/^\s*(?:#{1,6}\s+|>\s*)/, "")
     .replace(/\s+/g, " ")
     .trim();
 }
 
 /**
  * A one-click answer: its label (the marker and first phrase), the rest of its text as
- * detail, and its whole text, which the answer posts.
+ * detail, and its whole text as written, which the answer posts.
  */
 export interface DecisionOption {
   label: string;
@@ -54,16 +59,16 @@ function splitOption(marker: string, text: string): DecisionOption {
   return {
     label: `${marker} ${head.replace(/\.$/, "")}`,
     detail: rest.length ? detail : "",
-    text: `${marker} ${full}`,
+    text: `${marker} ${text.trim()}`,
   };
 }
 
 // "A. …", "B) …", "**C.** …": a lettered choice.
-const LETTERED = /^\s*(?:[-*]\s+)?(?:\*\*)?([A-H])(?:\*\*)?[.):](?:\*\*)?\s+(.+)$/gm;
+const LETTERED = /^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?([A-H])(?:\*\*)?[.):](?:\*\*)?[ \t]+(.+)$/gm;
 // "Option 1: …", "**Option B** — …": a named choice.
 const NAMED =
-  /^\s*(?:[-*]\s+)?(?:\*\*)?Option\s+([A-H]|\d{1,2})(?:\*\*)?\s*[.):—-]?(?:\*\*)?\s+(.+)$/gim;
-const NUMBERED = /^\s*(\d+)[.)]\s+(.+)$/gm;
+  /^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?Option[ \t]+([A-H]|\d{1,2})(?:\*\*)?[ \t]*[.):—-]?(?:\*\*)?[ \t]+(.+)$/gim;
+const NUMBERED = /^[ \t]*(\d+)[.)][ \t]+(.+)$/gm;
 // Numbered items are choices only when a line says to answer with one, e.g. "Reply with
 // 1 or 2"; "Should we choose 2 reviewers?" doesn't. The same line is hidden with the buttons.
 const REPLY_WITH_NUMBER =
@@ -76,7 +81,8 @@ const YES_OR_NO = /\byes\s*(?:or|\/)\s*no\b/i;
 
 /** The buttons a question offers, and the lines of the ask they were read from. */
 function decisionChoices(question: string): { options: DecisionOption[]; lines: string[] } {
-  const asks = question.includes("?") || REPLY_WITH_NUMBER.test(question);
+  const asks =
+    question.includes("?") || REPLY_WITH_NUMBER.test(question) || REPLY_WITH_LETTER.test(question);
   const pick = (pattern: RegExp, marker: (key: string) => string) => {
     const seen = new Set<string>();
     const options: DecisionOption[] = [];
@@ -99,7 +105,7 @@ function decisionChoices(question: string): { options: DecisionOption[]; lines: 
       if (choices && choices.options.length >= 2) return choices;
     }
   }
-  if (YES_OR_NO.test(question)) {
+  if (asks && YES_OR_NO.test(question)) {
     return {
       options: [
         { label: "Yes", detail: "", text: "Yes" },

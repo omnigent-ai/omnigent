@@ -45,18 +45,23 @@ import {
 const LABEL_KEY_MAX_CHARS = 64;
 const LABEL_VALUE_MAX_CHARS = 256;
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
+/** The picker's value for a ticket with no assignee, which the default role takes. */
+const UNASSIGNED = "__unassigned__";
 
 /** A ticket edit the panel runs, which refreshes the ticket and the board when it lands. */
 export type TicketEditWrite = UseMutationResult<unknown, Error, TicketEdit>;
 
 /** Who the open ask waits on, as the `needs-human` chip says it. */
-function needsChipText(ask: TicketAsk | null | undefined, viewerId: string | null): string {
-  if (!ask) return "Needs a person";
+function needsChip(
+  ask: TicketAsk | null | undefined,
+  viewerId: string | null,
+): { text: string; mine: boolean } {
+  if (!ask) return { text: "Needs a person", mine: false };
   const audience = askAudience(ask, viewerId);
-  if (audience.kind === "you") return "Needs you";
-  if (audience.kind === "none") return "Needs a person";
+  if (audience.kind === "you") return { text: "Needs you", mine: true };
+  if (audience.kind === "none") return { text: "Needs a person", mine: false };
   const [first, ...rest] = audience.names;
-  return rest.length ? `Needs ${first} +${rest.length}` : `Needs ${first}`;
+  return { text: rest.length ? `Needs ${first} +${rest.length}` : `Needs ${first}`, mine: false };
 }
 
 function LabelChip({
@@ -69,15 +74,13 @@ function LabelChip({
   viewerId: string | null;
 }) {
   if (label.key === NEEDS_HUMAN_LABEL) {
-    const text = needsChipText(ask, viewerId);
+    const { text, mine } = needsChip(ask, viewerId);
     return (
       <Badge
         variant="outline"
         data-testid="factory-label-needs"
         title={label.value || undefined}
-        className={cn(
-          text === "Needs you" && "border-brand-accent/50 bg-brand-accent/10 text-brand-accent",
-        )}
+        className={cn(mine && "border-brand-accent/50 bg-brand-accent/10 text-brand-accent")}
       >
         {text}
       </Badge>
@@ -248,9 +251,9 @@ export function TicketLabelEditor({
 }
 
 /**
- * Picks the role a ticket is assigned to, shown with its avatar. The role that takes
- * unassigned tickets is the default: choosing it clears the assignee. Retired roles
- * take no new tickets, so they aren't offered; a person or a removed role still shows.
+ * Picks the role a ticket is assigned to, shown with its avatar. "(default)" leaves it
+ * unassigned, for the role that takes unassigned tickets; picking a role assigns it, the
+ * default one included. Retired roles aren't offered; a person or removed role still shows.
  */
 export function TicketAssigneePicker({
   labels,
@@ -273,9 +276,8 @@ export function TicketAssigneePicker({
       (left, right) => Number(right.id === LEAD_IDENTITY_ID) - Number(left.id === LEAD_IDENTITY_ID),
     );
   const defaultRoleId = defaultAssigneeRoleId(identities?.router_identity_id);
-  const chosen = assignee
-    ? roles.find((role) => assigneeIsRole(assignee, role))
-    : roles.find((role) => role.id === defaultRoleId);
+  const defaultRole = roles.find((role) => role.id === defaultRoleId);
+  const chosen = assignee ? roles.find((role) => assigneeIsRole(assignee, role)) : undefined;
   if (!canEdit || roles.length === 0) {
     return assignee ? (
       <TicketLabelChips labels={[assignee]} ask={null} viewerId={null} />
@@ -283,15 +285,20 @@ export function TicketAssigneePicker({
       <span className="text-muted-foreground">Unassigned</span>
     );
   }
-  const roleName = (id: string, name: string) =>
-    id === defaultRoleId ? `${name} (default)` : name;
+  // Unassigned is its own choice, so a ticket assigned to the default role can be cleared.
+  let value = "";
+  if (!assignee) value = defaultRole ? UNASSIGNED : "";
+  else if (chosen) value = chosen.id;
+  let placeholder = "Unassigned";
+  if (assignee) placeholder = `${assignee.value}${assignee.retired ? " (retired)" : ""}`;
+  const shown = value === UNASSIGNED ? defaultRole : chosen;
   return (
     <span className="flex min-w-0 flex-col gap-1">
       <Select
-        value={chosen?.id ?? ""}
+        value={value}
         disabled={write.isPending}
-        onValueChange={(roleId) => {
-          if (roleId !== chosen?.id) write.mutate(assigneeEdit(roleId, defaultRoleId));
+        onValueChange={(next) => {
+          if (next !== value) write.mutate(assigneeEdit(next === UNASSIGNED ? null : next));
         }}
       >
         <SelectTrigger
@@ -301,25 +308,35 @@ export function TicketAssigneePicker({
           className="min-w-0"
         >
           {/* Without a matching role, the select shows its placeholder: who has it instead. */}
-          <SelectValue
-            placeholder={
-              assignee ? `${assignee.value}${assignee.retired ? " (retired)" : ""}` : "Unassigned"
-            }
-          >
-            {chosen && (
+          <SelectValue placeholder={placeholder}>
+            {shown && (
               <span className="flex min-w-0 items-center gap-1.5">
-                <FactoryAvatar name={chosen.name} colorKey={chosen.id} className="size-4" />
-                <span className="truncate">{roleName(chosen.id, chosen.name)}</span>
+                <FactoryAvatar name={shown.name} colorKey={shown.id} className="size-4" />
+                <span className="truncate">
+                  {value === UNASSIGNED ? `${shown.name} (default)` : shown.name}
+                </span>
               </span>
             )}
           </SelectValue>
         </SelectTrigger>
         <SelectContent position="popper" side="bottom" align="start">
+          {defaultRole && (
+            <SelectItem value={UNASSIGNED}>
+              <span className="flex items-center gap-1.5">
+                <FactoryAvatar
+                  name={defaultRole.name}
+                  colorKey={defaultRole.id}
+                  className="size-4"
+                />
+                {defaultRole.name} (default)
+              </span>
+            </SelectItem>
+          )}
           {roles.map((role) => (
             <SelectItem key={role.id} value={role.id}>
               <span className="flex items-center gap-1.5">
                 <FactoryAvatar name={role.name} colorKey={role.id} className="size-4" />
-                {roleName(role.id, role.name)}
+                {role.name}
               </span>
             </SelectItem>
           ))}

@@ -2,7 +2,6 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { userColor, userInitials } from "@/lib/userBadge";
 import { cn } from "@/lib/utils";
 
-/** A role or person drawn as a name-colored circle with its initials; the name sits beside it. */
 export function FactoryAvatar({
   name,
   colorKey,

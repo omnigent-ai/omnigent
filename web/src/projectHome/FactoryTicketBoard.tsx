@@ -176,6 +176,19 @@ function FactoryProjectHome({
   }
   if (chatReturn !== null && chatReturn.ticketId !== ticketId) setChatReturn(null);
   const clearChatReturn = useCallback(() => setChatReturn(null), []);
+  // A closed chat with no card on show (unlinked, or not loaded) returns focus nowhere, so
+  // the target goes once the ticket has rendered rather than waiting for a later card.
+  useEffect(() => {
+    if (chatReturn === null) return;
+    const timer = window.setTimeout(() => {
+      // No card took focus back (none matched), so the ticket itself does.
+      if (document.activeElement === document.body || document.activeElement === null) {
+        document.querySelector<HTMLElement>('[data-testid="factory-ticket-panel"]')?.focus();
+      }
+      clearChatReturn();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [chatReturn, clearChatReturn]);
   const closeChat = useCallback(() => {
     if (ticketId !== null && chatSessionId !== null)
       setChatReturn({ ticketId, sessionId: chatSessionId });

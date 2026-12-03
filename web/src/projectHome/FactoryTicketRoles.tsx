@@ -57,7 +57,7 @@ export function rolesBySession(page: IdentityPage | undefined): Map<string, Proj
  */
 export function useTicketSessionRow(sessionId: string | null) {
   const queryClient = useQueryClient();
-  return useQuery({
+  const query = useQuery({
     queryKey: ["conversation-backfill", sessionId],
     queryFn: () => fetchConversationById(sessionId!, queryClient),
     initialData: () => (sessionId ? findCachedListRow(queryClient, sessionId) : undefined),
@@ -67,6 +67,29 @@ export function useTicketSessionRow(sessionId: string | null) {
     retry: false,
     enabled: sessionId !== null,
   });
+  return { query, denied: sessionDenied(query.data, query.error) };
+}
+
+/** A refusal or a deletion; a transient failure isn't one. */
+function sessionDenied(row: unknown, error: unknown): boolean {
+  return row === null || (error instanceof Error && /^40[13]\b/.test(error.message));
+}
+
+/**
+ * Whether the viewer can open *sessionId* now, from reads of its own: other views'
+ * writes to the session's cached row don't count as one.
+ */
+export function useSessionReadable(sessionId: string | null): boolean {
+  const queryClient = useQueryClient();
+  const query = useQuery({
+    queryKey: ["factory", "session-readable", sessionId],
+    queryFn: async () => (await fetchConversationById(sessionId!, queryClient)) !== null,
+    staleTime: SESSION_STATUS_REFRESH_MS,
+    refetchInterval: SESSION_STATUS_REFRESH_MS,
+    retry: false,
+    enabled: sessionId !== null,
+  });
+  return query.data === true && !sessionDenied(undefined, query.error);
 }
 
 /** One card on a ticket: a session, the role it works as, and what it did here. */
@@ -190,14 +213,13 @@ function SessionCard({
     onFocusReturned?.();
   }, [returnFocus, onFocusReturned]);
   const chatHref = useChatHref(ticketId);
-  const query = useTicketSessionRow(card.sessionId);
+  const { query, denied } = useTicketSessionRow(card.sessionId);
   const session = query.data;
   const badgeRows = useMemo(() => (session ? [session] : []), [session]);
   const [state] = useSessionBadgeStates(badgeRows);
   // A refusal, or no read yet that succeeded, is unavailable; a failed refresh keeps its row.
-  const denied = query.error instanceof Error && /^40[13]\b/.test(query.error.message);
-  const unavailable = session === null || denied || (query.isError && query.dataUpdatedAt === 0);
-  const live = !unavailable && session !== undefined && !session.archived;
+  const unavailable = denied || (query.isError && query.dataUpdatedAt === 0);
+  const live = !unavailable && Boolean(session) && !session?.archived;
   const respond = live && (raisedAsk || state?.kind === "awaiting");
   const name = card.role?.name ?? (session ? conversationDisplayLabel(session) : "Linked session");
   const status = statusText(unavailable, session ?? undefined, state?.kind);

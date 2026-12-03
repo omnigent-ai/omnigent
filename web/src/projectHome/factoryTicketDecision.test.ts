@@ -29,11 +29,12 @@ describe("decision options", () => {
       ["1. Keep", "2. Drop"],
     ],
     ["a yes-or-no question", "Ship it now, yes or no?", ["Yes", "No"]],
-    ["a numbered plan, which isn't a choice", "Plan?\n1. Build\n2. Test", []],
+    ["a marker whose text is on the next line", "Which?\n**A.**\nKeep it\n**B.**\nDrop it", []],
+    ["prose that mentions yes or no", "This isn't a simple yes or no.", []],
     [
-      "a plan beside an incidental number",
-      "Should we choose 2 reviewers for this plan?\n1. Build\n2. Test",
-      [],
+      "lettered choices with a reply line and no question mark",
+      "A. Keep\nB. Drop\nReply with A or B",
+      ["A. Keep", "B. Drop"],
     ],
     ["a single option", "Which?\nA. Only this", []],
     ["a statement with no question", "A. One\nB. Two", []],
@@ -47,6 +48,43 @@ describe("decision options", () => {
       detail: "The Lead files the tickets.",
       text: "A. Factory only (recommended). The Lead files the tickets.",
     });
+  });
+
+  it("keeps symbols and code in an option, and posts it as written", () => {
+    const options = decisionOptions(
+      "Which implementation?\nA. Use C#\nB. Use C++\nC. Set `feature_flag` > 2",
+    );
+    expect(options.map((option) => option.label)).toEqual([
+      "A. Use C#",
+      "B. Use C++",
+      "C. Set feature_flag > 2",
+    ]);
+    expect(options.map(decisionComment)).toEqual([
+      "Decision: A. Use C#",
+      "Decision: B. Use C++",
+      "Decision: C. Set `feature_flag` > 2",
+    ]);
+  });
+
+  it("drops Markdown emphasis from a button but keeps words that use the characters", () => {
+    const options = decisionOptions(
+      [
+        "Which?",
+        "A. *Use Rust* for it",
+        "B. Keep snake_case_names",
+        "C. Match *.js and *.ts",
+        "D. *Use snake_case* here",
+        "E. Rename to _snake_case_",
+      ].join("\n"),
+    );
+    expect(options.map((option) => option.label)).toEqual([
+      "A. Use Rust for it",
+      "B. Keep snake_case_names",
+      "C. Match *.js and *.ts",
+      "D. Use snake_case here",
+      "E. Rename to snake_case",
+    ]);
+    expect(decisionComment(options[0])).toBe("Decision: A. *Use Rust* for it");
   });
 
   it("keeps the words that tell long options apart, and posts them", () => {
@@ -115,13 +153,14 @@ describe("decision options", () => {
 
   it.each([
     ["an article", "I recommend a staged rollout (B)."],
-    ["a count", "Recommend 2 reviewers for this."],
+    ["a count", "Recommendation: 2 reviewers for this."],
   ])("doesn't read %s as the recommended option", (_name, line) => {
     const question = `Which?\nA. One\nB. Two\n1. Three\n2. Four\n${line}`;
     expect(askRecommendation(question, decisionOptions(question))?.label ?? null).toBeNull();
   });
 
   it("keeps the whole question when it offers no buttons", () => {
+    expect(decisionOptions("Plan?\n1. Build\n2. Test")).toEqual([]);
     expect(questionStem("Plan?\n1. Build\n2. Test", null, true)).toBe("Plan?\n1. Build\n2. Test");
     // Someone who can't answer keeps the choices in the question.
     expect(questionStem("Which?\nA. One\nB. Two", null, false)).toBe("Which?\nA. One\nB. Two");

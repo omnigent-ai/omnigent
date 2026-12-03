@@ -40,13 +40,11 @@ import { FactoryTicketDecision } from "./FactoryTicketDecision";
 import { TicketAssigneePicker, TicketLabelChips, TicketLabelEditor } from "./FactoryTicketLabels";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
-import {
-  FactoryTicketRoles,
-  useFactoryIdentities,
-  useTicketSessionRow,
-} from "./FactoryTicketRoles";
+import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
 
 export { eventSummary } from "./FactoryTicketActivity";
+
+const NO_RELATED: string[] = [];
 
 interface TicketPanelLayoutProps {
   boardHref: string;
@@ -101,14 +99,10 @@ export function FactoryTicketPanel({
   const answer = useTicketWrite(projectId, ticketId, (text: string) =>
     commentOnTicket(projectId, ticketId, text),
   );
-  // File paths in the description open in the Lead's workspace, once a read shows the
-  // viewer can open its session; otherwise they stay plain text.
-  const leadRow = useTicketSessionRow(
-    identities.data?.data.find((role) => role.is_lead)?.active_session_id ?? null,
-  );
-  // Only a read that just succeeded counts: not the cached list row, nor a row a later read refused.
-  const leadSessionId =
-    leadRow.data && leadRow.dataUpdatedAt > 0 && !leadRow.isError ? leadRow.data.id : null;
+  // Description file paths open in the Lead's workspace once a read of its session
+  // succeeds; a refusal or deletion unbinds them, a transient failure doesn't.
+  const leadId = identities.data?.data.find((role) => role.is_lead)?.active_session_id ?? null;
+  const leadSessionId = useSessionReadable(leadId) ? leadId : null;
   const {
     formId,
     editing,
@@ -288,7 +282,7 @@ export function FactoryTicketPanel({
       <FactoryRelatedTickets
         projectId={projectId}
         ticketId={ticketId}
-        relatedCount={ticket.related_ids?.length ?? 0}
+        relatedIds={ticket.related_ids ?? NO_RELATED}
         stages={stages}
       />
     </div>

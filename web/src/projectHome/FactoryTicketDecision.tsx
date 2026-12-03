@@ -49,8 +49,10 @@ export function FactoryTicketDecision({
   answer: UseMutationResult<unknown, Error, string>;
 }) {
   // The ask a one-click answer went to; its buttons stay off until the ticket shows the next one.
-  const [answeredAsk, setAnsweredAsk] = useState<number | null | undefined>(undefined);
-  const answered = answeredAsk !== undefined && answeredAsk === (ask.position ?? null);
+  // An ask is known by where it was raised, when and what it asks; any of them may be absent.
+  const askKey = `${ask.position ?? ""}|${ask.raised_at ?? ""}|${ask.question ?? ""}`;
+  const [answeredAsk, setAnsweredAsk] = useState<string | null>(null);
+  const answered = answeredAsk === askKey;
   const audience = askAudience(ask, viewerId);
   const question = (ask.question ?? "").trim();
   const isQuestion = ask.reason === QUESTION_REASON;
@@ -133,7 +135,7 @@ export function FactoryTicketDecision({
                 disabled={answer.isPending || answered}
                 onClick={() =>
                   answer.mutate(decisionComment(option), {
-                    onSuccess: () => setAnsweredAsk(ask.position ?? null),
+                    onSuccess: () => setAnsweredAsk(askKey),
                   })
                 }
               >
