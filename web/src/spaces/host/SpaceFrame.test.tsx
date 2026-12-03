@@ -985,6 +985,12 @@ describe("SpaceFrame", () => {
       await settle();
       expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      // No report to the frame has dropped the child.
+      const reports = () =>
+        (eventsOf("sessions.pendingInput") as unknown as { items: { sessionId: string }[] }[]).map(
+          (event) => event.items.map((item) => item.sessionId),
+        );
+      expect(reports().every((ids) => ids.includes("child"))).toBe(true);
 
       // Nor does a reload that fails.
       vi.mocked(sessionsApi.getSession).mockRejectedValue(new Error("offline"));
@@ -992,6 +998,19 @@ describe("SpaceFrame", () => {
       await settle();
       expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(reports().every((ids) => ids.includes("child"))).toBe(true);
+
+      // A loaded snapshot without the child's prompt answers it, and the report drops it.
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [PROMPT],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_001_300 });
+      await waitFor(() => expect(reports().at(-1)).toEqual(["parent"]));
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ answered: true }),
+        ]),
+      );
     });
 
     it("keeps the card open until the server confirms, and brings it back when the answer fails", async () => {

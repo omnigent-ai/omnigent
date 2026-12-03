@@ -54,6 +54,7 @@ import {
 import { createPreviewRpc } from "./previewRpc";
 import {
   pendingInputTargets,
+  retainedItemsBySession,
   spacePendingInputItems,
   type PendingInputTarget,
 } from "./spacePendingInput";
@@ -518,7 +519,15 @@ export function SpaceFrame({
   const [pendingApprovals, setPendingApprovals] =
     useState<PendingApprovalsState>(NO_PENDING_APPROVALS);
   const pendingRows = sidebar?.inboxRows ?? NO_ROWS;
-  const pendingInputItems = spacePendingInputItems(pendingRows, pendingApprovals.bySession);
+  // A row's prompts stay while its snapshot reloads or fails, so its children stay listed.
+  const retainedItemsRef = useRef<Record<string, readonly InboxItem[]>>({});
+  const retainedItems = retainedItemsBySession(
+    pendingRows,
+    pendingApprovals.bySession,
+    retainedItemsRef.current,
+  );
+  retainedItemsRef.current = retainedItems;
+  const pendingInputItems = spacePendingInputItems(pendingRows, retainedItems);
   const pendingInputKey = JSON.stringify(pendingInputItems);
   const pendingKindsLoading = !pendingApprovals.reported || pendingApprovals.loading;
   const snapshotVersionKey = pendingApprovals.versionKey;
@@ -529,7 +538,8 @@ export function SpaceFrame({
     rows: pendingRows,
     serverRows: serverPendingRows,
     sidebar,
-    bySession: pendingApprovals.bySession,
+    bySession: retainedItems,
+    loadedBySession: pendingApprovals.bySession,
     failed: pendingApprovals.failed,
     kindsReady: pendingInputActive && !pendingKindsLoading,
   };
@@ -569,7 +579,8 @@ export function SpaceFrame({
         parentId === undefined ? undefined : rows.find((candidate) => candidate.id === parentId);
       if (!parent || parentId === undefined) return "unknown";
       if ((parent.pending_elicitations_count ?? 0) <= 0) return "answered";
-      const loaded = Object.hasOwn(latest.bySession, parentId) && !latest.failed.includes(parentId);
+      const loaded =
+        Object.hasOwn(latest.loadedBySession, parentId) && !latest.failed.includes(parentId);
       return loaded ? "answered" : "waiting";
     },
     [],
@@ -663,22 +674,10 @@ export function SpaceFrame({
     if (shownPendingInput !== null && !shownSessionWaits) closePendingInput();
   }, [closePendingInput, shownPendingInput, shownSessionWaits]);
 
-  // The shown session's prompts, kept while its row's snapshot reloads so the card stays put.
-  const currentTarget =
+  const shownTarget =
     shownPendingInput === null
       ? undefined
-      : pendingInputTargets(pendingRows, pendingApprovals.bySession).get(
-          shownPendingInput.sessionId,
-        );
-  const lastTargetRef = useRef<{ sessionId: string; target: PendingInputTarget } | null>(null);
-  if (shownPendingInput && currentTarget) {
-    lastTargetRef.current = { sessionId: shownPendingInput.sessionId, target: currentTarget };
-  }
-  const shownTarget =
-    currentTarget ??
-    (lastTargetRef.current?.sessionId === shownPendingInput?.sessionId
-      ? lastTargetRef.current?.target
-      : undefined);
+      : pendingInputTargets(pendingRows, retainedItems).get(shownPendingInput.sessionId);
 
   const settleSessionsAccess = useCallback((allowed: boolean) => {
     setSessionsAccess((pending) => {

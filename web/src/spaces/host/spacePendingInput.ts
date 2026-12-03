@@ -14,6 +14,25 @@ export function pendingInputKind(elicitation: ElicitationRequest): SpacePendingI
   return "permission";
 }
 
+/**
+ * Each waiting row's prompts, keeping a row's last loaded prompts while its replacement snapshot
+ * loads or fails, so the children it mirrors stay listed. A row that stops waiting, is archived
+ * or leaves `rows` is dropped; a loaded snapshot replaces what was kept.
+ */
+export function retainedItemsBySession(
+  rows: readonly Conversation[],
+  loaded: Readonly<Record<string, readonly InboxItem[]>>,
+  previous: Readonly<Record<string, readonly InboxItem[]>>,
+): Record<string, readonly InboxItem[]> {
+  const retained: Record<string, readonly InboxItem[]> = {};
+  for (const row of rows) {
+    if (row.archived || (row.pending_elicitations_count ?? 0) <= 0) continue;
+    const items = Object.hasOwn(loaded, row.id) ? loaded[row.id] : previous[row.id];
+    if (items) retained[row.id] = items;
+  }
+  return retained;
+}
+
 /** Where a session's waiting prompts are shown: its own row, or the parent row mirroring them. */
 export interface PendingInputTarget {
   /** The sidebar row whose snapshot carries the prompts. */

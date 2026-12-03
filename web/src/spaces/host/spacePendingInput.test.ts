@@ -3,7 +3,11 @@ import { describe, expect, it } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import { collectInboxItems, type InboxSource } from "@/lib/inbox";
 
-import { pendingInputTargets, spacePendingInputItems } from "./spacePendingInput";
+import {
+  pendingInputTargets,
+  retainedItemsBySession,
+  spacePendingInputItems,
+} from "./spacePendingInput";
 
 const row = (id: string, count: number, updatedAt: number, extra: Partial<Conversation> = {}) =>
   ({ id, pending_elicitations_count: count, updated_at: updatedAt, ...extra }) as Conversation;
@@ -103,5 +107,28 @@ describe("spacePendingInputItems", () => {
       { sessionId: "child", kind: "permission", count: 2, since: 40 },
       { sessionId: "own_child", kind: "permission", count: 1, since: 10 },
     ]);
+  });
+
+  it("keeps a waiting row's last prompts while its snapshot reloads, and drops rows that stop waiting", () => {
+    const items = bySession([
+      {
+        row: row("a", 1, 1),
+        pendingElicitations: [{ elicitation_id: "e1", params: { mode: "form" } }],
+      },
+      {
+        row: row("b", 1, 1),
+        pendingElicitations: [{ elicitation_id: "e2", params: { mode: "form" } }],
+      },
+    ]);
+    const kept = retainedItemsBySession(
+      [row("a", 1, 2), row("b", 0, 2), row("c", 1, 2)],
+      {},
+      items,
+    );
+    expect(Object.keys(kept)).toEqual(["a"]);
+    expect(kept.a).toBe(items.a);
+    const replaced = retainedItemsBySession([row("a", 1, 3)], { a: [] }, kept);
+    expect(replaced).toEqual({ a: [] });
+    expect(retainedItemsBySession([row("a", 1, 3, { archived: true })], {}, kept)).toEqual({});
   });
 });
