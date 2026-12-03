@@ -132,8 +132,10 @@ COPY sdks/ui/pyproject.toml ./sdks/ui/pyproject.toml
 # dependency bytes baked in by the install step.
 COPY LICENSE NOTICE ./
 # Validate without the package-index override so a mirror cannot influence
-# lock freshness checks.
-RUN uv lock --check --python /usr/local/bin/python
+# lock freshness checks. integrations/ is bind-mounted so every integration's
+# manifest is visible to the check, not only the ones copied above.
+RUN --mount=type=bind,source=integrations,target=/build/integrations \
+    uv lock --check --python /usr/local/bin/python
 
 # Standalone venv copied out as one directory. VIRTUAL_ENV keeps uv out of the
 # slim image's system Python.
