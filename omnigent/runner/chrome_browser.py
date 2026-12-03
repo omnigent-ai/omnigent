@@ -49,6 +49,7 @@ from omnigent.runner.chrome_browser_profile import (
 )
 from omnigent.runner.chrome_browser_state import (
     CHROME_BROWSER_STATE_FILE_ENV,
+    SETUP_RUNNING,
     ChromeBrowserState,
     read_state,
     update_state,
@@ -62,6 +63,8 @@ CHROME_BROWSER_CDP_URL_ENV: Final[str] = "OMNIGENT_CHROME_BROWSER_CDP_URL"
 WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED: Final[int] = 4404
 WS_CLOSE_CHROME_BROWSER_PAGE_GONE: Final[int] = 4405
 WS_CLOSE_CHROME_BROWSER_UNREACHABLE: Final[int] = 4502
+# The host is signing its Chrome profile in; the pane retries until setup ends.
+WS_CLOSE_CHROME_BROWSER_SETTING_UP: Final[int] = 4409
 
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
 _DISCOVERY_TIMEOUT_S: Final[float] = 5.0
@@ -970,6 +973,19 @@ async def bridge_chrome_browser_to_websocket(
                 "no Chrome browser is configured on this host",
                 close_code=WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED,
             )
+        profile_setup = configured_profile_setup()
+        if state_path is not None:
+            state = await asyncio.to_thread(read_state, state_path)
+            if state.setup.state == SETUP_RUNNING:
+                # Setup holds Chrome, and reopens and records each session's tabs
+                # before it ends; attaching earlier would claim them.
+                await websocket.send_text(
+                    json.dumps(profile_status("", profile_setup, state).to_message())
+                )
+                raise ChromeBrowserError(
+                    "Chrome browser setup is running",
+                    close_code=WS_CLOSE_CHROME_BROWSER_SETTING_UP,
+                )
         websocket_url = await resolve_browser_websocket_url(validate_cdp_url(endpoint))
         cdp = await _connect_cdp(websocket_url)
         await ChromeBrowserSession(
@@ -977,7 +993,7 @@ async def bridge_chrome_browser_to_websocket(
             cdp,
             read_only=read_only,
             ownership=ownership,
-            profile_setup=configured_profile_setup(),
+            profile_setup=profile_setup,
             profile_state=ProfileStateReader(state_path),
         ).run()
     except ChromeBrowserError as exc:

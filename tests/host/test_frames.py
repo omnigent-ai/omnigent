@@ -3258,3 +3258,31 @@ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
     assert decode_host_frame(encode_host_frame(frame)) == frame
     with pytest.raises(ValueError, match="profile_setup"):
         decode_host_frame(json.dumps({"kind": "host.chrome_profile_setup_settings"}))
+
+
+@pytest.mark.parametrize(
+    "frame_factory",
+    [
+        lambda frames: frames.HostChromeProfileSetupFrame(
+            request_id="r1", setup_id="s1", session_id="conv_abc123"
+        ),
+        lambda frames: frames.HostChromeProfileSetupResultFrame(
+            request_id="r1", status="already_running", setup_id="s0"
+        ),
+        lambda frames: frames.HostChromeProfileSetupCancelFrame(request_id="r1", setup_id="s1"),
+        lambda frames: frames.HostChromeProfileSetupCancelResultFrame(
+            request_id="r1", status="not_found", error="no such setup"
+        ),
+        lambda frames: frames.HostChromeProfileSetupCompletedFrame(
+            setup_id="s1", success=False, reason="abandoned", message="Browser setup stopped."
+        ),
+        lambda frames: frames.HostChromeProfileResetFrame(request_id="r1", session_id="conv_1"),
+        lambda frames: frames.HostChromeProfileResetResultFrame(request_id="r1", status="ok"),
+    ],
+)
+def test_chrome_profile_setup_frames_round_trip(frame_factory: Callable[..., object]) -> None:
+    from omnigent.host import frames
+
+    frame = frame_factory(frames)
+
+    assert frames.decode_host_frame(frames.encode_host_frame(frame)) == frame  # type: ignore[arg-type]

@@ -5,6 +5,19 @@ Like Chrome it refuses a profile another process has locked, holds
 ``SingletonLock`` while running, and serves ``/json/version``,
 ``/json/close/<id>`` and a browser-level DevTools WebSocket that answers the
 Target and Page commands the runner bridge sends.
+
+With ``--remote-debugging-pipe`` it is the visible setup window instead: DevTools
+on fds 3 and 4, one tab on the start URL, and once the host enables target
+discovery it plays the user's part named by ``--fake-setup=``:
+
+- ``switch_profile``: a work-account sign-in. The first tab closes, a tab in
+  ``Profile 1`` opens, then lands on :data:`DONE_URL`.
+- ``sign_in_then_close``: signs ``Default`` in, then the window closes.
+- ``close_window``: the window closes with no account.
+- ``die``: Chrome crashes.
+- ``idle`` (default): nothing happens.
+
+It writes ``Local State`` as it exits, as Chrome does, naming the signed-in profile.
 """
 
 from __future__ import annotations
@@ -22,10 +35,16 @@ from typing import Any
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.http11 import Request, Response
 
+DONE_URL = "https://done.example.com/home"
+SWITCH_DELAY_S = 0.3
 
-def _flag(name: str) -> str:
+
+def _flag(name: str, default: str | None = None) -> str:
     prefix = f"--{name}="
-    return next(arg[len(prefix) :] for arg in sys.argv[1:] if arg.startswith(prefix))
+    found = next((arg[len(prefix) :] for arg in sys.argv[1:] if arg.startswith(prefix)), default)
+    if found is None:
+        raise SystemExit(f"missing --{name}")
+    return found
 
 
 class _Browser:
@@ -83,8 +102,106 @@ class _Browser:
         return {}
 
 
+class _SetupWindow:
+    """The visible setup Chrome, driven over the DevTools pipe."""
+
+    def __init__(self, profile: Path, start_url: str, script: str, stop: asyncio.Event) -> None:
+        self.profile = profile
+        self.script = script
+        self.stop = stop
+        self.targets: dict[str, dict[str, Any]] = {}
+        self.signed_in: str | None = None
+        self._discovering = False
+        self._played = False
+        self._next = 0
+        self.create(start_url, "Default")
+
+    def create(self, url: str, profile_name: str) -> str:
+        self._next += 1
+        target_id = f"P{os.getpid()}-{self._next}"
+        self.targets[target_id] = {
+            "targetId": target_id,
+            "type": "page",
+            "title": "",
+            "url": url,
+            "browserContextId": profile_name,
+        }
+        return target_id
+
+    def send(self, message: dict[str, Any]) -> None:
+        os.write(4, json.dumps(message).encode() + b"\0")
+
+    def event(self, method: str, params: dict[str, Any]) -> None:
+        if self._discovering:
+            self.send({"method": method, "params": params})
+
+    def close_tab(self, target_id: str) -> None:
+        self.targets.pop(target_id, None)
+        self.event("Target.targetDestroyed", {"targetId": target_id})
+
+    def open_tab(self, url: str, profile_name: str) -> str:
+        target_id = self.create(url, profile_name)
+        self.event("Target.targetCreated", {"targetInfo": self.targets[target_id]})
+        return target_id
+
+    def navigate(self, target_id: str, url: str) -> None:
+        self.targets[target_id]["url"] = url
+        self.event("Target.targetInfoChanged", {"targetInfo": self.targets[target_id]})
+
+    async def play(self) -> None:
+        await asyncio.sleep(SWITCH_DELAY_S)
+        first = next(iter(self.targets))
+        if self.script == "switch_profile":
+            self.signed_in = "Profile 1"
+            self.close_tab(first)
+            await asyncio.sleep(SWITCH_DELAY_S)
+            second = self.open_tab("https://sso.example.com/consent", "Profile 1")
+            await asyncio.sleep(SWITCH_DELAY_S)
+            self.navigate(second, DONE_URL)
+        elif self.script == "sign_in_then_close":
+            self.signed_in = "Default"
+            self.close_tab(first)
+        elif self.script == "close_window":
+            self.close_tab(first)
+        elif self.script == "die":
+            os._exit(1)
+
+    def handle(self, command: dict[str, Any]) -> None:
+        method = command["method"]
+        result: dict[str, Any] = {}
+        if method == "Target.setDiscoverTargets":
+            self._discovering = True
+        elif method == "Target.getTargets":
+            result = {"targetInfos": list(self.targets.values())}
+        elif method == "Browser.close":
+            self.stop.set()
+        self.send({"id": command["id"], "result": result})
+        if self._discovering and not self._played:
+            self._played = True
+            asyncio.get_running_loop().create_task(self.play())
+
+    def write_local_state(self) -> None:
+        info_cache: dict[str, dict[str, str]] = {"Default": {}}
+        if self.signed_in is not None:
+            info_cache[self.signed_in] = {"user_name": "user@example.com"}
+        local_state = {"profile": {"info_cache": info_cache, "last_used": self.signed_in}}
+        (self.profile / "Local State").write_text(json.dumps(local_state), encoding="utf-8")
+
+
+async def _serve_pipe(window: _SetupWindow) -> None:
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader()
+    await loop.connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(3, "rb", 0)
+    )
+    try:
+        while True:
+            window.handle(json.loads((await reader.readuntil(b"\0"))[:-1]))
+    except asyncio.IncompleteReadError:
+        window.stop.set()
+
+
 async def _main() -> None:
-    port = int(_flag("remote-debugging-port"))
     profile = Path(_flag("user-data-dir"))
     lock = profile / "SingletonLock"
     if lock.is_symlink():
@@ -93,11 +210,19 @@ async def _main() -> None:
         print("profile is locked", file=sys.stderr)
         sys.exit(21)
     os.symlink(f"{socket.gethostname()}-{os.getpid()}", lock)
-    browser = _Browser(port)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     loop.add_signal_handler(signal.SIGTERM, stop.set)
     try:
+        if "--remote-debugging-pipe" in sys.argv:
+            window = _SetupWindow(profile, sys.argv[-1], _flag("fake-setup", "idle"), stop)
+            pipe = loop.create_task(_serve_pipe(window))
+            await stop.wait()
+            pipe.cancel()
+            window.write_local_state()
+            return
+        port = int(_flag("remote-debugging-port"))
+        browser = _Browser(port)
         async with serve(browser.devtools, "127.0.0.1", port, process_request=browser.http):
             await stop.wait()
     finally:

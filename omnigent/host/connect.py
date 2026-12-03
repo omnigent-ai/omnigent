@@ -76,6 +76,13 @@ from omnigent.host.frames import (
     RUNNER_LOG_TAIL_HEADING,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeProfileResetFrame,
+    HostChromeProfileResetResultFrame,
+    HostChromeProfileSetupCancelFrame,
+    HostChromeProfileSetupCancelResultFrame,
+    HostChromeProfileSetupCompletedFrame,
+    HostChromeProfileSetupFrame,
+    HostChromeProfileSetupResultFrame,
     HostChromeProfileSetupSettingsFrame,
     HostCloneRepositoryFrame,
     HostConnectionErrorFrame,
@@ -205,7 +212,12 @@ from omnigent.process_logging import (
     should_log_to_stderr,
 )
 from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
-from omnigent.runner.chrome_browser_profile import CHROME_BROWSER_PROFILE_SETUP_ENV
+from omnigent.runner.chrome_browser_profile import (
+    CHROME_BROWSER_PROFILE_SETUP_ENV,
+    ChromeBrowserProfileSetup,
+    configured_profile_setup,
+    parse_profile_setup,
+)
 from omnigent.runner.identity import (
     RUNNER_AUTH_REJECTED_EXIT_CODE,
     RUNNER_CONNECT_MARKER_ENV_VAR,
@@ -256,6 +268,7 @@ from omnigent.version import VERSION
 
 if TYPE_CHECKING:
     from omnigent.host.chrome_browser_host import ChromeBrowserHost
+    from omnigent.host.chrome_profile_setup import ChromeProfileSetup, SetupOutcome
     from omnigent.host.workspace_service import WorkspaceSocket
     from omnigent.workspace_fs import WorkspaceReader
 
@@ -1356,6 +1369,15 @@ class HostProcess:
             tab, or ``None`` when host-owned Chrome is off.
         """
         self._chrome_browser = chrome_browser
+        self._chrome_profile_setup: ChromeProfileSetup | None = None
+        if chrome_browser is not None:
+            from omnigent.host.chrome_profile_setup import ChromeProfileSetup
+
+            self._chrome_profile_setup = ChromeProfileSetup(
+                chrome_browser,
+                setting=self._current_chrome_profile_setup,
+                on_completed=self._report_chrome_profile_setup,
+            )
         self._identity = identity
         self._server_url = server_url.rstrip("/")
         self._server_still_ours = server_still_ours
@@ -3856,6 +3878,75 @@ class HostProcess:
             harness_accounts=accounts,
         )
 
+    def _current_chrome_profile_setup(self) -> ChromeBrowserProfileSetup | None:
+        """The server's profile setup setting, else the host's own environment's."""
+        if self._chrome_profile_setup_json is not None:
+            return parse_profile_setup(self._chrome_profile_setup_json)
+        return configured_profile_setup()
+
+    async def _report_chrome_profile_setup(self, outcome: SetupOutcome) -> None:
+        """Tell the connected server how a Chrome browser setup ended."""
+        ws = self._ws
+        if ws is None:
+            return
+        await self._send_text(
+            ws,
+            self._encode_frame(
+                HostChromeProfileSetupCompletedFrame(
+                    setup_id=outcome.setup_id,
+                    success=outcome.success,
+                    reason=outcome.reason,
+                    message=outcome.message,
+                )
+            ),
+        )
+
+    async def _handle_chrome_profile_frame(
+        self,
+        frame: HostChromeProfileSetupFrame
+        | HostChromeProfileSetupCancelFrame
+        | HostChromeProfileResetFrame,
+    ) -> (
+        HostChromeProfileSetupResultFrame
+        | HostChromeProfileSetupCancelResultFrame
+        | HostChromeProfileResetResultFrame
+    ):
+        """Start, cancel or reset the host-owned Chrome's profile setup."""
+        setup = self._chrome_profile_setup
+        unavailable = (
+            "This host doesn't own its Chrome, so it can't set the browser up. Turn "
+            "host-owned Chrome on with `omnigent host --chrome-browser`, or sign your own "
+            "Chrome in by hand."
+        )
+        if isinstance(frame, HostChromeProfileSetupFrame):
+            if setup is None:
+                return HostChromeProfileSetupResultFrame(
+                    request_id=frame.request_id, status="unavailable", error=unavailable
+                )
+            started = await setup.start(frame.setup_id, frame.session_id)
+            return HostChromeProfileSetupResultFrame(
+                request_id=frame.request_id,
+                status=started.status,
+                setup_id=started.setup_id,
+                error=started.error,
+            )
+        if isinstance(frame, HostChromeProfileSetupCancelFrame):
+            if setup is None or not await setup.cancel(frame.setup_id):
+                return HostChromeProfileSetupCancelResultFrame(
+                    request_id=frame.request_id, status="not_found", error="no such setup"
+                )
+            return HostChromeProfileSetupCancelResultFrame(
+                request_id=frame.request_id, status="ok"
+            )
+        if setup is None:
+            return HostChromeProfileResetResultFrame(
+                request_id=frame.request_id, status="unavailable", error=unavailable
+            )
+        status, error = await setup.reset()
+        return HostChromeProfileResetResultFrame(
+            request_id=frame.request_id, status=status, error=error
+        )
+
     async def _cancel_all_harness_logins(self) -> None:
         """Terminate device-login processes when their owning tunnel ends."""
         active_logins = list(self._active_harness_logins.values())
@@ -5284,6 +5375,8 @@ class HostProcess:
             watch_for_resume(self._on_resume_from_suspend), name="host-suspend-watch"
         )
         self._workspace_socket = await self._start_workspace_socket()
+        if self._chrome_profile_setup is not None:
+            await asyncio.to_thread(self._chrome_profile_setup.recover_interrupted)
         if self._chrome_browser is not None:
             await self._chrome_browser.start()
         # Warm the runner zygote now: start() blocks on its one-time import
@@ -5522,6 +5615,9 @@ class HostProcess:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await watcher
             self._cleanup_runners()
+            if self._chrome_profile_setup is not None:
+                with contextlib.suppress(Exception):
+                    await self._chrome_profile_setup.close()
             if self._chrome_browser is not None:
                 with contextlib.suppress(Exception):
                     await self._chrome_browser.stop()
@@ -6339,6 +6435,15 @@ class HostProcess:
             )
         elif isinstance(frame, HostChromeProfileSetupSettingsFrame):
             self._chrome_profile_setup_json = json.dumps(frame.profile_setup)
+        elif isinstance(
+            frame,
+            HostChromeProfileSetupFrame
+            | HostChromeProfileSetupCancelFrame
+            | HostChromeProfileResetFrame,
+        ):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_chrome_profile_frame(frame))
+            )
         elif isinstance(frame, HostRefreshHarnessesFrame):
             refresh_result = await self._handle_refresh_harnesses(frame)
             if refresh_result.status == "ok":
