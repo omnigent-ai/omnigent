@@ -198,7 +198,8 @@ implements them separately, so a fix for one harness does not reach the others.
   idle reap. Unlike a native `/clear`, the terminal does not move to the new session.
 - `idle-reap`: a finished native pane left alone past the idle window closes
   with its forwarder, helper server and tool relay; the next message brings it
-  back with the conversation. Kimi is exempt; live work and open prompts stay.
+  back with the conversation. Kimi and Muse are exempt because their wrappers do
+  not record a resumable chat id; live work and open prompts stay.
 - `subagent-discovery`: Claude children appear under the agent that spawned
   them, including forked slash commands and delayed spawns; an unresolved
   spawn does not keep an idle runner re-reading unchanged conversations.

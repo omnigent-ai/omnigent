@@ -735,8 +735,8 @@ def register_resource_routes(
         ``ensure_native_terminal`` path. Healing restores a live pane, not the
         CLI's in-context history: a harness that records a resumable chat id may
         relaunch with its own ``--resume``, but continuity is best-effort, and a
-        harness without one (kimi — exempt from the reaper, so this only fires
-        for a crashed pane) always restarts a fresh TUI. Either way the prior
+        harness without one (kimi and muse — exempt from the reaper, so this only
+        fires for a crashed pane) always restarts a fresh TUI. Either way the prior
         turns are guaranteed only in the server transcript.
 
         Detect missing or dead panes and owned Codex panes whose app-server
