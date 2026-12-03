@@ -31,7 +31,7 @@ from omnigent_a2ui.protocol import (
     SurfaceState,
     apply_batch,
     build_component_index,
-    message_surface_id,
+    message_target,
     surface_state_from_json,
     surface_state_to_json,
     surface_title,
@@ -417,6 +417,9 @@ def test_the_title_comes_from_the_omnigent_title_extension():
 
     assert surface_title(messages, "s1") == "Booking"
     assert surface_title([_create(metadata={"extensions": {}})], "s1") == "s1"
+    # One line, as the transcript and the MCP placeholder show it.
+    multiline = [_create(metadata={"extensions": {"omnigent_title": "  Daily\n forecast "}})]
+    assert surface_title(multiline, "s1") == "Daily forecast"
 
 
 @pytest.mark.parametrize(
@@ -719,11 +722,11 @@ def test_a_list_template_may_draw_at_most_200_rows(relative):
     assert err.value.code == "LIMIT_EXCEEDED" and "201 rows" in err.value.message
 
 
-def test_message_surface_id_reads_a_valid_message_and_rejects_a_malformed_one():
-    assert message_surface_id(_components("booking", FORM)) == "booking"
+def test_message_target_reads_a_valid_message_and_rejects_a_malformed_one():
+    assert message_target(_components("booking", FORM)) == ("updateComponents", "booking")
 
     with pytest.raises(A2uiValidationError):
-        message_surface_id({"version": "1.0", "updateComponents": {"surfaceId": "bad id"}})
+        message_target({"version": "1.0", "updateComponents": {"surfaceId": "bad id"}})
 
 
 def _nested_calls(function, depth, leaf):
