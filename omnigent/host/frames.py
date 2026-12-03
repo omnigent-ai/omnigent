@@ -108,9 +108,11 @@ CAP_LONG_SESSION_MESSAGES = "long_session_messages"
 # list it; an older runner cannot load its content:
 CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
 # The host accepts ``host.chrome_profile_setup_settings`` and passes the setting
-# to its runners' Chrome browser tab, and runs ``host.chrome_profile_setup*`` and
-# ``host.chrome_profile_reset`` for its host-owned Chrome:
+# to its runners' Chrome browser tab:
 CAP_CHROME_PROFILE_SETUP = "chrome_profile_setup"
+# The host runs ``host.chrome_profile_setup*`` and ``host.chrome_profile_reset``
+# for its host-owned Chrome:
+CAP_CHROME_PROFILE_SETUP_FLOW = "chrome_profile_setup_flow"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -136,6 +138,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_LONG_SESSION_MESSAGES,
     CAP_MEMORY_IMPORT_SKILL,
     CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_FLOW,
 ]
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import TypeVar
 
+import pytest
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -13,6 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
     CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_FLOW,
     HostChromeProfileResetFrame,
     HostChromeProfileResetResultFrame,
     HostChromeProfileSetupCancelFrame,
@@ -81,7 +83,9 @@ async def _reply(host: ApplicationCommunicator, frame: HostFrame) -> None:
 
 async def test_owner_starts_cancels_and_resets_setup_on_the_sessions_host(db_uri: str) -> None:
     app, registry, session_id = _app(db_uri)
-    host = await _connect_host(app, registry, capabilities=[CAP_CHROME_PROFILE_SETUP])
+    host = await _connect_host(
+        app, registry, capabilities=[CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_FLOW]
+    )
     base = f"/v1/sessions/{session_id}/resources/chrome_browser"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         refused = await client.post(f"{base}/setup", headers=_VIEWER)
@@ -152,9 +156,14 @@ async def test_owner_starts_cancels_and_resets_setup_on_the_sessions_host(db_uri
         assert busy.json()["status"] == "busy"
 
 
-async def test_a_host_without_the_capability_gets_not_supported(db_uri: str) -> None:
+@pytest.mark.parametrize(
+    "capabilities", [[], [CAP_CHROME_PROFILE_SETUP]], ids=["old-host", "settings-only-host"]
+)
+async def test_a_host_without_the_setup_flow_gets_not_supported(
+    db_uri: str, capabilities: list[str]
+) -> None:
     app, registry, session_id = _app(db_uri)
-    _host = await _connect_host(app, registry, capabilities=[])
+    _host = await _connect_host(app, registry, capabilities=capabilities)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(
             f"/v1/sessions/{session_id}/resources/chrome_browser/setup", headers=_OWNER
