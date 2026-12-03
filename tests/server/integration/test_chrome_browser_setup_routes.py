@@ -19,9 +19,10 @@ from omnigent.host.frames import (
     HostChromeProfileResetResultFrame,
     HostChromeProfileSetupCancelFrame,
     HostChromeProfileSetupCancelResultFrame,
-    HostChromeProfileSetupCompletedFrame,
     HostChromeProfileSetupFrame,
     HostChromeProfileSetupResultFrame,
+    HostChromeProfileSetupStatusFrame,
+    HostChromeProfileSetupStatusResultFrame,
     HostFrame,
     decode_host_frame,
     encode_host_frame,
@@ -81,6 +82,21 @@ async def _reply(host: ApplicationCommunicator, frame: HostFrame) -> None:
     await host.send_input({"type": "websocket.receive", "text": encode_host_frame(frame)})
 
 
+async def _reconnect(
+    app: FastAPI, registry: HostRegistry, host: ApplicationCommunicator
+) -> ApplicationCommunicator:
+    """Drop the host's tunnel and connect it again, as after a network blip."""
+    old = registry.get(_HOST_ID)
+    await host.send_input({"type": "websocket.disconnect", "code": 1006})
+    for _ in range(200):
+        if registry.get(_HOST_ID) is not old:
+            break
+        await asyncio.sleep(0.01)
+    return await _connect_host(
+        app, registry, capabilities=[CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_FLOW]
+    )
+
+
 async def test_owner_starts_cancels_and_resets_setup_on_the_sessions_host(db_uri: str) -> None:
     app, registry, session_id = _app(db_uri)
     host = await _connect_host(
@@ -103,12 +119,29 @@ async def test_owner_starts_cancels_and_resets_setup_on_the_sessions_host(db_uri
         started = await start
         assert started.status_code == 200
         assert started.json() == {"status": "started", "setup_id": sent.setup_id}
-        status = await client.get(f"{base}/setup", headers=_OWNER)
-        assert status.json()["status"] == "running"
+        # The host's state is the record, so status and cancel work after a reconnect.
+        host = await _reconnect(app, registry, host)
+        status_request = asyncio.create_task(client.get(f"{base}/setup", headers=_OWNER))
+        asked = await _next_frame(host, HostChromeProfileSetupStatusFrame)
+        await _reply(
+            host,
+            HostChromeProfileSetupStatusResultFrame(
+                request_id=asked.request_id,
+                status="ok",
+                setup_id=sent.setup_id,
+                state="setting_up",
+                started_by_session=session_id,
+            ),
+        )
+        assert (await status_request).json() == {
+            "status": "running",
+            "setup_id": sent.setup_id,
+            "started_by_session": session_id,
+        }
 
         cancel = asyncio.create_task(client.post(f"{base}/setup/cancel", headers=_OWNER))
         cancel_sent = await _next_frame(host, HostChromeProfileSetupCancelFrame)
-        assert cancel_sent.setup_id == sent.setup_id
+        assert cancel_sent.setup_id is None
         await _reply(
             host,
             HostChromeProfileSetupCancelResultFrame(
@@ -117,28 +150,22 @@ async def test_owner_starts_cancels_and_resets_setup_on_the_sessions_host(db_uri
         )
         assert (await cancel).json() == {"status": "ok"}
 
+        status_request = asyncio.create_task(client.get(f"{base}/setup", headers=_OWNER))
+        asked = await _next_frame(host, HostChromeProfileSetupStatusFrame)
         await _reply(
             host,
-            HostChromeProfileSetupCompletedFrame(
-                setup_id=sent.setup_id,
-                success=False,
-                reason="cancelled",
-                message="Browser setup was cancelled.",
+            HostChromeProfileSetupStatusResultFrame(
+                request_id=asked.request_id,
+                status="ok",
+                state="setup_failed",
+                started_by_session=session_id,
+                message="Browser setup stopped: Chrome quit before sign-in finished.",
             ),
         )
-        conn = registry.get(_HOST_ID)
-        assert conn is not None
-        for _ in range(100):
-            if conn.chrome_profile_setup and conn.chrome_profile_setup.status != "running":
-                break
-            await asyncio.sleep(0.01)
-        status = await client.get(f"{base}/setup", headers=_OWNER)
-        assert status.json() == {
+        assert (await status_request).json() == {
             "status": "failed",
-            "setup_id": sent.setup_id,
             "started_by_session": session_id,
-            "reason": "cancelled",
-            "error": "Browser setup was cancelled.",
+            "error": "Browser setup stopped: Chrome quit before sign-in finished.",
         }
 
         reset = asyncio.create_task(client.post(f"{base}/reset", headers=_OWNER))

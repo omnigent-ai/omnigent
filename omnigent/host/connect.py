@@ -89,6 +89,8 @@ from omnigent.host.frames import (
     HostChromeProfileSetupFrame,
     HostChromeProfileSetupResultFrame,
     HostChromeProfileSetupSettingsFrame,
+    HostChromeProfileSetupStatusFrame,
+    HostChromeProfileSetupStatusResultFrame,
     HostCloneRepositoryFrame,
     HostConnectionErrorFrame,
     HostCreateDirFrame,
@@ -3990,13 +3992,15 @@ class HostProcess:
         self,
         frame: HostChromeProfileSetupFrame
         | HostChromeProfileSetupCancelFrame
+        | HostChromeProfileSetupStatusFrame
         | HostChromeProfileResetFrame,
     ) -> (
         HostChromeProfileSetupResultFrame
         | HostChromeProfileSetupCancelResultFrame
+        | HostChromeProfileSetupStatusResultFrame
         | HostChromeProfileResetResultFrame
     ):
-        """Start, cancel or reset the host-owned Chrome's profile setup."""
+        """Start, cancel, report or reset the host-owned Chrome's profile setup."""
         setup = self._chrome_profile_setup
         unavailable = (
             "This host doesn't own its Chrome, so it can't set the browser up. Turn "
@@ -4015,10 +4019,27 @@ class HostProcess:
                 setup_id=started.setup_id,
                 error=started.error,
             )
+        if isinstance(frame, HostChromeProfileSetupStatusFrame):
+            if setup is None:
+                return HostChromeProfileSetupStatusResultFrame(
+                    request_id=frame.request_id, status="unavailable", error=unavailable
+                )
+            running_id, state = await asyncio.to_thread(setup.status)
+            return HostChromeProfileSetupStatusResultFrame(
+                request_id=frame.request_id,
+                status="ok",
+                setup_id=running_id,
+                state=state.setup.state,
+                started_by_session=state.setup.started_by_session,
+                message=state.setup.message,
+                setup_completed_at=state.setup_completed_at,
+            )
         if isinstance(frame, HostChromeProfileSetupCancelFrame):
             if setup is None or not await setup.cancel(frame.setup_id):
                 return HostChromeProfileSetupCancelResultFrame(
-                    request_id=frame.request_id, status="not_found", error="no such setup"
+                    request_id=frame.request_id,
+                    status="not_found",
+                    error="No browser setup is running.",
                 )
             return HostChromeProfileSetupCancelResultFrame(
                 request_id=frame.request_id, status="ok"
@@ -4027,7 +4048,7 @@ class HostProcess:
             return HostChromeProfileResetResultFrame(
                 request_id=frame.request_id, status="unavailable", error=unavailable
             )
-        status, error = await setup.reset()
+        status, error = await setup.reset(frame.session_id)
         return HostChromeProfileResetResultFrame(
             request_id=frame.request_id, status=status, error=error
         )
@@ -6737,6 +6758,7 @@ class HostProcess:
             frame,
             HostChromeProfileSetupFrame
             | HostChromeProfileSetupCancelFrame
+            | HostChromeProfileSetupStatusFrame
             | HostChromeProfileResetFrame,
         ):
             await self._send_text(

@@ -53,6 +53,7 @@ from omnigent.host.frames import (
     HostChromeProfileResetFrame,
     HostChromeProfileSetupFrame,
     HostChromeProfileSetupSettingsFrame,
+    HostChromeProfileSetupStatusFrame,
     HostCloneRepositoryFrame,
     HostCloneRepositoryResultFrame,
     HostConnectionErrorFrame,
@@ -1287,7 +1288,11 @@ async def test_chrome_profile_frames_are_unavailable_without_host_owned_chrome(
     reset = await host._handle_chrome_profile_frame(
         HostChromeProfileResetFrame(request_id="r2", session_id="conv_1")
     )
+    status = await host._handle_chrome_profile_frame(
+        HostChromeProfileSetupStatusFrame(request_id="r3")
+    )
 
+    assert (status.request_id, status.status) == ("r3", "unavailable")
     assert (started.request_id, started.status) == ("r1", "unavailable")
     assert (reset.request_id, reset.status) == ("r2", "unavailable")
     assert started.error and "--chrome-browser" in started.error

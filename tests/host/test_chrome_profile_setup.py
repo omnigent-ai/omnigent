@@ -25,8 +25,10 @@ from omnigent.host.chrome_profile_setup import (
     REASON_ABANDONED,
     REASON_CANCELLED,
     REASON_CHROME_EXITED,
+    REASON_FAILED,
     REASON_INTERRUPTED,
     REASON_LAUNCH_FAILED,
+    REASON_NOT_SIGNED_IN,
     REASON_WINDOW_CLOSED,
     ChromeProfileSetup,
     SetupOutcome,
@@ -93,12 +95,12 @@ def _setup(
 
     kwargs.setdefault("command_builder", _fake_window(script))
     kwargs.setdefault("can_show_window", lambda: True)
+    kwargs.setdefault("last_tab_grace_s", 1.0)
     return ChromeProfileSetup(
         host,
         setting=lambda: setting,
         on_completed=record,
         binary="chrome",
-        last_tab_grace_s=1.0,
         relaunch_timeout_s=15,
         **kwargs,
     )
@@ -197,6 +199,9 @@ async def test_setup_signs_in_relaunches_on_the_same_port_and_reopens_session_ta
     [
         ("close_window", _NO_DONE_PAGE, REASON_WINDOW_CLOSED, None),
         ("close_window", _SETTING, REASON_WINDOW_CLOSED, None),
+        # The done page in the unmanaged first profile isn't done.
+        ("done_in_default", _SETTING, REASON_WINDOW_CLOSED, None),
+        ("switch_without_account", _SETTING, REASON_NOT_SIGNED_IN, None),
         ("sign_in_then_close", _NO_DONE_PAGE, None, "Default"),
         ("die", _SETTING, REASON_CHROME_EXITED, None),
     ],
@@ -390,3 +395,53 @@ def test_signed_in_profile_reads_local_state_and_preferences(tmp_path: Path) -> 
         json.dumps({"account_info": [{"email": "user@example.com"}]}), encoding="utf-8"
     )
     assert signed_in_profile(tmp_path) == "Profile 1"
+
+
+async def _failing_stop() -> None:
+    raise OSError("could not remove chrome.pid")
+
+
+async def test_a_hold_that_fails_part_way_is_still_released(
+    host: ChromeBrowserHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes, "idle")
+    monkeypatch.setattr(host, "_stop_process", _failing_stop)
+
+    await setup.start("setup-1", "session-a")
+
+    assert (await _finished(outcomes)).reason == REASON_FAILED
+    assert host.mode is ChromeBrowserMode.RUNNING
+    assert await setup.reset() == ("unavailable", "The host couldn't reset its Chrome profile.")
+    assert host.mode is ChromeBrowserMode.RUNNING
+    monkeypatch.undo()
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
+
+
+async def test_cancel_while_waiting_for_a_new_profile_window_is_a_cancel(
+    host: ChromeBrowserHost,
+) -> None:
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes, "close_window", last_tab_grace_s=30)
+    await setup.start("setup-1", "session-a")
+    await poll_until_async(lambda: (host.profile_dir / "fake-window-closed").exists())
+
+    assert await setup.cancel()
+
+    assert outcomes == [SetupOutcome("setup-1", success=False, reason=REASON_CANCELLED)]
+    assert read_state(host.state_file).setup.state == SETUP_IDLE
+
+
+async def test_host_shutdown_during_setup_does_not_relaunch_chrome(
+    host: ChromeBrowserHost,
+) -> None:
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes, "idle")
+    await setup.start("setup-1", "session-a")
+    await poll_until_async(lambda: host.mode is ChromeBrowserMode.HELD_FOR_SETUP)
+
+    await setup.close()
+
+    assert outcomes == [SetupOutcome("setup-1", success=False, reason=REASON_CANCELLED)]
+    assert host.mode is ChromeBrowserMode.HELD_FOR_SETUP
+    assert host.pid is None
