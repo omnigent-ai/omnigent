@@ -4,17 +4,21 @@ Run as ``python fake_chrome.py --remote-debugging-port=N --user-data-dir=DIR ...
 Like Chrome it refuses a profile another process has locked, holds
 ``SingletonLock`` while running, and serves ``/json/version``,
 ``/json/close/<id>`` and a browser-level DevTools WebSocket that answers the
-Target and Page commands the runner bridge sends.
+Target and Page commands the runner bridge sends. It opens one ``about:blank``
+tab at startup, as Chrome does.
 
 With ``--remote-debugging-pipe`` it is the visible setup window instead: DevTools
 on fds 3 and 4, one tab on the start URL, and once the host enables target
-discovery it plays the user's part named by ``--fake-setup=``:
+discovery it plays the user's part named by ``--fake-setup=``. The first tab is
+in the ``--profile-directory`` profile, ``Default`` without one.
 
 - ``switch_profile``: a work-account sign-in. The first tab closes, a tab in
   ``Profile 1`` opens, then lands on :data:`DONE_URL`.
 - ``switch_without_account``: as ``switch_profile``, but no account is signed in.
-- ``done_in_default``: the first tab lands on :data:`DONE_URL` in the unmanaged
-  ``Default`` profile, then the window closes; no account.
+- ``done_in_first_profile``: the first tab lands on :data:`DONE_URL` in its
+  profile, then the window closes; no account.
+- ``sign_in_in_place``: an expired sign-in redone in the first tab's profile,
+  which lands on :data:`DONE_URL` there and stays signed in.
 - ``sign_in_then_close``: signs ``Default`` in, then the window closes.
 - ``close_window``: the window closes with no account, then writes
   :data:`WINDOW_CLOSED_MARKER` in the profile folder.
@@ -98,6 +102,8 @@ class _Browser:
             return {"targetInfos": list(self.targets.values())}
         if method == "Target.createTarget":
             return {"targetId": self.create(str(params.get("url", "about:blank")))}
+        if method == "Target.closeTarget":
+            return {"success": self.targets.pop(str(params.get("targetId")), None) is not None}
         if method == "Target.attachToTarget":
             return {"sessionId": f"S-{params['targetId']}"}
         if method == "Page.getFrameTree":
@@ -110,8 +116,11 @@ class _Browser:
 class _SetupWindow:
     """The visible setup Chrome, driven over the DevTools pipe."""
 
-    def __init__(self, profile: Path, start_url: str, script: str, stop: asyncio.Event) -> None:
+    def __init__(
+        self, profile: Path, start_url: str, script: str, stop: asyncio.Event, first_profile: str
+    ) -> None:
         self.profile = profile
+        self.first_profile = first_profile
         self.script = script
         self.stop = stop
         self.targets: dict[str, dict[str, Any]] = {}
@@ -119,7 +128,7 @@ class _SetupWindow:
         self._discovering = False
         self._played = False
         self._next = 0
-        self.create(start_url, "Default")
+        self.create(start_url, first_profile)
 
     def create(self, url: str, profile_name: str) -> str:
         self._next += 1
@@ -164,7 +173,10 @@ class _SetupWindow:
             second = self.open_tab("https://sso.example.com/consent", "Profile 1")
             await asyncio.sleep(SWITCH_DELAY_S)
             self.navigate(second, DONE_URL)
-        elif self.script == "done_in_default":
+        elif self.script == "sign_in_in_place":
+            self.signed_in = self.first_profile
+            self.navigate(first, DONE_URL)
+        elif self.script == "done_in_first_profile":
             self.navigate(first, DONE_URL)
             await asyncio.sleep(SWITCH_DELAY_S)
             self.close_tab(first)
@@ -226,7 +238,13 @@ async def _main() -> None:
     loop.add_signal_handler(signal.SIGTERM, stop.set)
     try:
         if "--remote-debugging-pipe" in sys.argv:
-            window = _SetupWindow(profile, sys.argv[-1], _flag("fake-setup", "idle"), stop)
+            window = _SetupWindow(
+                profile,
+                sys.argv[-1],
+                _flag("fake-setup", "idle"),
+                stop,
+                _flag("profile-directory", "Default"),
+            )
             pipe = loop.create_task(_serve_pipe(window))
             await stop.wait()
             pipe.cancel()
