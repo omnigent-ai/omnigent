@@ -349,7 +349,7 @@ export function SpaceListPage() {
       contentClassName="px-4 md:px-8"
     >
       <div className="mb-6 flex items-start justify-between gap-4">
-        <h1 className="text-2xl font-medium">Space</h1>
+        <h1 className="text-2xl font-medium">Spaces</h1>
         <Button
           ref={newButtonRef}
           data-testid="new-space-button"
