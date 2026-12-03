@@ -1445,8 +1445,8 @@ describe("ticket update activity summaries", () => {
 });
 
 describe("Factory end stages", () => {
-  // Merged and Cancelled end stages, with the ticket in Cancelled.
-  function serveEndStages() {
+  // Merged and Cancelled end stages; the opened ticket is in Cancelled unless *opened* says otherwise.
+  function serveEndStages(opened: Record<string, unknown> = { stage_id: "cancelled" }) {
     const project = `/v1/projects/${PROJECT_ID}`;
     const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
     return serve({
@@ -1475,7 +1475,7 @@ describe("Factory end stages", () => {
         if (path === `${project}/read-state`) return [200, list([])];
         if (path === `${project}/tickets/search`) return [200, list([])];
         if (path === `${project}/tickets/${TICKET_ID}` && method === "GET") {
-          return [200, ticket({ stage_id: "cancelled" })];
+          return [200, ticket(opened)];
         }
         return undefined;
       },
@@ -1518,6 +1518,34 @@ describe("Factory end stages", () => {
     expect(screen.getByRole("region", { name: "Cancelled" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^Finished:/ })).toBeNull();
   });
+
+  // The row follows completed_at, not the stage: an end-stage ticket can have no finish.
+  it.each([
+    { finish: "a recorded finish", hoursAgo: 3, shown: "3h" },
+    {
+      finish: "a null finish, as when filed straight into an end stage",
+      hoursAgo: null,
+      shown: null,
+    },
+    { finish: "no field, as from an older server", hoursAgo: undefined, shown: null },
+  ])(
+    "shows a cancelled ticket's Finished row only for a recorded finish: $finish",
+    async ({ hoursAgo, shown }) => {
+      const completed_at =
+        typeof hoursAgo === "number" ? Math.floor(Date.now() / 1000) - hoursAgo * 3600 : hoursAgo;
+      serveEndStages({ stage_id: "cancelled", completed_at });
+      renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      await within(panel).findByRole("combobox", { name: "Stage" });
+      const finished = within(panel).queryByTestId("factory-ticket-finished");
+      if (shown === null) {
+        expect(finished).toBeNull();
+      } else {
+        expect(finished).toHaveTextContent(shown);
+        expect(finished?.previousElementSibling).toHaveTextContent("Finished");
+      }
+    },
+  );
 
   it("lists end stages under Finish as and reopens a cancelled ticket", async () => {
     const recorded = serveEndStages();

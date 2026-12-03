@@ -65,6 +65,8 @@ export interface Ticket {
   updated_at: number;
   /** Present on single-ticket reads and writes. */
   ask?: TicketAsk | null;
+  /** Single-ticket reads and writes: when it entered its end stages, or null if unrecorded. */
+  completed_at?: number | null;
 }
 
 export interface TicketEvent {
