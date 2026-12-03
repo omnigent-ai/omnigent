@@ -3,10 +3,10 @@
 Anyone who can read the board lists identities. A Manager creates them and edits
 their names, project-specific instructions and the run and placement overrides.
 Only the owner changes the overrides that choose what runs with their credentials.
-The owner in person edits the protected identities (the Lead, and the chosen router
-and Reviewer), and deletes, retires and restores identities and chooses the one that
-receives routed events. An agent acts at its user's level, may edit only identities
-an agent created, and never sets owner-only overrides.
+A Manager in person edits protected identities (the Lead, and the chosen router
+and Reviewer), deletes, retires and restores identities, and chooses the router.
+An agent acts at its user's level, may edit only unprotected identities an agent
+created, and never sets owner-only overrides.
 
 Each function takes a caller that has passed the Factory gate, and re-checks the
 level it needs, so routes and tools share one set of rules.
@@ -24,7 +24,6 @@ from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, not_found
 from omnigent.factory.agent_rules import require_identity_agent
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
-    LEAD_IDENTITY_UUID,
     REVIEWER_SETTING,
     ROUTER_SETTING,
     UNCHANGED_AGENT,
@@ -44,12 +43,20 @@ def _identity_not_found() -> OmnigentError:
     return OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
 
 
-def _require_level(caller: FactoryCaller, level: int, action: str) -> None:
+def _require_level(
+    caller: FactoryCaller, level: int, action: str, *, human_only: bool = False
+) -> None:
     if caller.level < level:
         raise OmnigentError(
             f"{action} needs {LEVEL_NAMES[level]} access to the project",
             code=ErrorCode.FORBIDDEN,
         )
+
+    if human_only and (
+        caller.source_session_id is not None
+        or (caller.user_id is None and caller.project.user_id is not None)
+    ):
+        raise OmnigentError(f"{action} needs a Manager acting in person", code=ErrorCode.FORBIDDEN)
 
 
 def _owner_in_person(caller: FactoryCaller) -> bool:
@@ -179,7 +186,7 @@ def update_identity(
     agent_id: object = UNCHANGED_AGENT,
 ) -> dict[str, Any]:
     """Rename an identity or change its instructions or overrides (Manager or more;
-    the owner in person for a protected one).
+    a person for protected identities, the owner for credential-bearing overrides).
 
     A rename keeps the identity's id, so whatever refers to it by id follows.
     """
@@ -208,9 +215,8 @@ def update_identity(
 def delete_identity(
     factory: FactoryRuntime, caller: FactoryCaller, identity_id: str
 ) -> dict[str, Any]:
-    """Delete a non-Lead identity (the owner, in person); its sessions stay
-    in the project."""
-    _require_owner_in_person(caller, "delete an identity")
+    """Delete a non-Lead identity (a Manager in person); its sessions stay in the project."""
+    _require_level(caller, LEVEL_MANAGE, "Deleting an identity", human_only=True)
     key = identity_key(identity_id)
     if key is None or not factory.identities.delete_identity(
         caller.project.id,
@@ -226,7 +232,7 @@ def retire_identity(
     factory: FactoryRuntime, caller: FactoryCaller, identity_id: str, *, reason: str
 ) -> dict[str, Any]:
     """Retire an identity: it keeps its row and name but starts no sessions."""
-    _require_owner_in_person(caller, "retire an identity")
+    _require_level(caller, LEVEL_MANAGE, "Retiring an identity", human_only=True)
     identity = factory.identities.get_identity(caller.project.id, identity_id)
     if identity is None:
         raise _identity_not_found()
@@ -235,6 +241,7 @@ def retire_identity(
         identity.id,
         actor_user_id=caller.user_id,
         retirement={"retired_at": now_epoch(), "reason": reason.strip()},
+        actor_level=caller.level,
     )
     if project is None:
         raise not_found()
@@ -245,16 +252,19 @@ def restore_identity(
     factory: FactoryRuntime, caller: FactoryCaller, identity_id: str
 ) -> dict[str, Any]:
     """Bring back a retired identity."""
-    _require_owner_in_person(caller, "restore an identity")
+    _require_level(caller, LEVEL_MANAGE, "Restoring an identity", human_only=True)
     project = caller.project
-    if identity_key(identity_id) == LEAD_IDENTITY_UUID:
-        lead = factory.identities.get_lead(project.id, actor_user_id=caller.user_id)
-        return _view(factory, project, lead)
     identity = factory.identities.get_identity(project.id, identity_id)
     if identity is None:
         raise _identity_not_found()
+    if identity.is_lead:
+        return _view(factory, project, identity)
     restored = factory.settings.set_retired(
-        project.id, identity.id, actor_user_id=caller.user_id, retirement=None
+        project.id,
+        identity.id,
+        actor_user_id=caller.user_id,
+        retirement=None,
+        actor_level=caller.level,
     )
     if restored is None:
         raise not_found()
@@ -266,12 +276,17 @@ def set_router(
 ) -> dict[str, Any]:
     """Choose the identity that receives routed events; ``None`` returns to the
     default: the Lead, else the oldest identity that isn't retired."""
-    _require_owner_in_person(caller, "choose who receives the project's routed events")
+    _require_level(
+        caller, LEVEL_MANAGE, "Choosing who receives the project's routed events", human_only=True
+    )
     key = identity_key(identity_id) if identity_id is not None else None
     if identity_id is not None and key is None:
         raise _identity_not_found()
     project = factory.settings.update(
-        caller.project.id, actor_user_id=caller.user_id, changes={ROUTER_SETTING: key}
+        caller.project.id,
+        actor_user_id=caller.user_id,
+        changes={ROUTER_SETTING: key},
+        actor_level=caller.level,
     )
     if project is None:
         raise not_found()

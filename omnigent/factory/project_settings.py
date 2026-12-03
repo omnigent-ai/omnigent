@@ -87,7 +87,12 @@ from omnigent.stores.project_store.sqlalchemy_store import (
 #: nor are settings that act as the owner (``landing``) or steer other projects' Leads
 #: (``board_readers``).
 NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
-    {STAGES_SETTING: LEVEL_EDIT, "mandate": LEVEL_MANAGE}
+    {
+        STAGES_SETTING: LEVEL_EDIT,
+        "mandate": LEVEL_MANAGE,
+        ROUTER_SETTING: LEVEL_MANAGE,
+        RETIRED_SETTING: LEVEL_MANAGE,
+    }
 )
 #: The settings a write may name. Keys a newer server stored are kept, but only that
 #: server writes them; ``stages`` changes through
@@ -439,14 +444,15 @@ class SqlAlchemyFactorySettingsStore:
         *,
         actor_user_id: str | None,
         retirement: Mapping[str, Any] | None,
+        actor_level: int | None = None,
     ) -> Project | None:
         """Retire one identity with *retirement* (``retired_at`` and ``reason``), or
-        restore it with ``None``. Only the owner may; the one that receives routed
+        restore it with ``None``. Requires Manager access; the one that receives routed
         events stays until another is chosen. A retired identity keeps its row, name
         and settings, counts toward the identity cap, and starts no sessions.
 
         :returns: The updated project, or ``None`` when it doesn't exist.
-        :raises OmnigentError: ``FORBIDDEN`` for anyone but the owner; ``NOT_FOUND``
+        :raises OmnigentError: ``FORBIDDEN`` below Manager access; ``NOT_FOUND``
             without the identity; ``INVALID_INPUT`` for the Lead, a bad value or a
             config with no room left; ``CONFLICT`` for the router or the reviewer.
         """
@@ -465,7 +471,7 @@ class SqlAlchemyFactorySettingsStore:
             )
             if row is None:
                 return None
-            _require_allowed(row, [RETIRED_SETTING], actor_user_id, None)
+            _require_allowed(row, [RETIRED_SETTING], actor_user_id, actor_level)
             config = decode_config(row.config)
             settings = factory_settings(config)
             retired = retired_identities(settings)

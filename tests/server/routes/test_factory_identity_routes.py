@@ -113,19 +113,27 @@ async def test_each_identity_action_takes_its_level_and_owner_rules_take_the_own
     for method, suffix, payload in (
         ("PATCH", f"/{pm}", {"agent_id": uuid.uuid4().hex, "session_overrides": {"model": "m2"}}),
         ("PATCH", f"/{pm}", {"session_overrides": {"permission_mode": "plan"}}),
-        ("PATCH", f"/{LEAD}", {"instructions": "Run the board."}),
-        ("DELETE", f"/{pm}", None),
-        ("POST", f"/{pm}/retire", {"reason": "Done"}),
-        ("POST", f"/{pm}/restore", None),
     ):
         refused = await client.request(
             method, _url(project_id, suffix), json=payload, headers=AS_BOB
         )
         assert refused.status_code == 403, (method, suffix, refused.text)
+    for method, suffix, payload in (
+        ("PATCH", f"/{LEAD}", {"instructions": "Run the board."}),
+        ("POST", f"/{pm}/retire", {"reason": "Done"}),
+        ("POST", f"/{pm}/restore", None),
+        ("POST", f"/{LEAD}/restore", None),
+    ):
+        response = await client.request(
+            method, _url(project_id, suffix), json=payload, headers=AS_BOB
+        )
+        assert response.status_code == (200 if manager else 403), (method, suffix, response.text)
     routed = await client.put(_router_url(project_id), json={"identity_id": pm}, headers=AS_BOB)
-    assert routed.status_code == 403
+    assert routed.status_code == (200 if manager else 403), routed.text
     viewed = (await client.get(_url(project_id, f"/{pm}"), headers=AS_BOB)).json()
-    assert viewed["retired"] is None and not viewed["router"]
+    assert viewed["retired"] is None and viewed["router"] == manager
+    deleted = await client.delete(_url(project_id, f"/{pm}"), headers=AS_BOB)
+    assert deleted.status_code == (200 if manager else 403), deleted.text
 
 
 def _server_agent(db_uri: str, tmp_path: Path) -> str:
@@ -221,7 +229,7 @@ async def test_agents_edit_only_what_an_agent_made_and_never_act_for_the_owner_i
         refused = await client.post(_url(project_id), json=picked, headers=headers)
         assert refused.status_code == 403, refused.text
 
-    # Retiring, restoring and the router take the owner in person, not any agent.
+    # Retiring, restoring and the router require a person, never an agent.
     for headers in (agent, token_only):
         for method, url, payload in (
             ("POST", _url(project_id, f"/{helper['id']}/retire"), {"reason": "Done"}),
@@ -262,7 +270,7 @@ def _launch_edits() -> list[dict[str, Any]]:
     return [{"session_overrides": {key: value}} for key, (value, _) in LAUNCH_OVERRIDES.items()]
 
 
-async def test_only_the_owner_in_person_edits_the_lead_router_and_reviewer(
+async def test_managers_in_person_edit_the_lead_router_and_reviewer(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, _, project_id = board
@@ -282,15 +290,23 @@ async def test_only_the_owner_in_person_edits_the_lead_router_and_reviewer(
     _choose_reviewer(db_uri, project_id, reviewer, monkeypatch)
 
     for identity_id in (LEAD, router, reviewer):
-        for edit in [*_edits(f"Renamed {identity_id[:8]}"), *_launch_edits()]:
+        for edit in _edits(f"Renamed {identity_id[:8]}"):
+            refused = await client.patch(
+                _url(project_id, f"/{identity_id}"), json=edit, headers=agent
+            )
+            assert refused.status_code == 403, (identity_id, edit, refused.text)
+            assert "in person" in refused.text
+            managed = await client.patch(
+                _url(project_id, f"/{identity_id}"), json=edit, headers=AS_BOB
+            )
+            expected = 400 if identity_id == LEAD and "name" in edit else 200
+            assert managed.status_code == expected, (identity_id, edit, managed.text)
+        for edit in _launch_edits():
             for headers in (AS_BOB, agent):
                 refused = await client.patch(
                     _url(project_id, f"/{identity_id}"), json=edit, headers=headers
                 )
                 assert refused.status_code == 403, (identity_id, edit, refused.text)
-                assert "in person" in refused.text
-            if identity_id == LEAD and "name" in edit:
-                continue  # The Lead keeps its name.
             owned = await client.patch(
                 _url(project_id, f"/{identity_id}"), json=edit, headers=AS_ALICE
             )
@@ -308,13 +324,13 @@ async def test_only_the_owner_in_person_edits_the_lead_router_and_reviewer(
         )
         assert refused.status_code == 403, refused.text
 
-    # Protection follows the settings: once no longer chosen, a Manager edits them again.
+    # Agent protection follows the settings: once no longer chosen, agents edit them again.
     unset = await client.put(_router_url(project_id), json={"identity_id": None}, headers=AS_ALICE)
     assert unset.status_code == 200, unset.text
     _choose_reviewer(db_uri, project_id, None, monkeypatch)
     for identity_id in (router, reviewer):
         edited = await client.patch(
-            _url(project_id, f"/{identity_id}"), json={"instructions": "Again."}, headers=AS_BOB
+            _url(project_id, f"/{identity_id}"), json={"instructions": "Again."}, headers=agent
         )
         assert edited.status_code == 200, edited.text
 
@@ -324,11 +340,10 @@ async def test_only_the_owner_in_person_edits_the_lead_router_and_reviewer(
     assert listing.status_code == 200, listing.text
     assert listing.json()["router_identity_id"] == LEAD
 
-    # Deleting takes the owner in person.
-    for headers in (AS_BOB, agent):
-        refused = await client.delete(_url(project_id, f"/{plain}"), headers=headers)
-        assert refused.status_code == 403, refused.text
-    deleted = await client.delete(_url(project_id, f"/{plain}"), headers=AS_ALICE)
+    # A Manager deletes, but an agent cannot.
+    refused = await client.delete(_url(project_id, f"/{plain}"), headers=agent)
+    assert refused.status_code == 403, refused.text
+    deleted = await client.delete(_url(project_id, f"/{plain}"), headers=AS_BOB)
     assert deleted.status_code == 200, deleted.text
 
 
@@ -412,11 +427,16 @@ async def test_only_the_owner_in_person_chooses_the_reviewer(board: Any, db_uri:
     assert retired.status_code == 200
     to_retired = await client.put(url, json={"identity_id": other}, headers=AS_ALICE)
     assert to_retired.status_code == 400
-    # A Manager can't rename it; deleting it, or choosing none, clears the choice.
+    # A Manager in person may rename it, but an agent may not. Deleting it, or
+    # choosing none, clears the choice.
     renamed = await client.patch(
         _url(project_id, f"/{checker}"), json={"name": "Approver"}, headers=AS_BOB
     )
-    assert renamed.status_code == 403
+    assert renamed.status_code == 200, renamed.text
+    by_agent = await client.patch(
+        _url(project_id, f"/{checker}"), json={"name": "Taken"}, headers=_from_agent(db_uri, BOB)
+    )
+    assert by_agent.status_code == 403, by_agent.text
     assert (
         await client.delete(_url(project_id, f"/{checker}"), headers=AS_ALICE)
     ).status_code == 200
@@ -441,7 +461,8 @@ async def test_the_service_rechecks_levels_for_callers_that_skip_the_routes(
     for caller, call in (
         (FactoryCaller("bob@example.com", project, LEVEL_EDIT), identities.create_identity),
         (FactoryCaller(None, project, LEVEL_MANAGE), identities.create_identity),
-        (FactoryCaller("bob@example.com", project, LEVEL_MANAGE), identities.delete_identity),
+        (FactoryCaller(BOB, project, LEVEL_EDIT), identities.delete_identity),
+        (FactoryCaller(None, project, LEVEL_MANAGE), identities.restore_identity),
         (agent_of_owner, identities.restore_identity),
         (agent_of_owner, identities.set_router),
     ):
@@ -452,10 +473,10 @@ async def test_the_service_rechecks_levels_for_callers_that_skip_the_routes(
         assert caught.value.code == ErrorCode.FORBIDDEN, (caller, call)
 
 
-async def test_a_manager_is_refused_each_owner_only_identity_action_the_owner_takes(
+async def test_a_manager_in_person_takes_identity_lifecycle_actions(
     board: Any, db_uri: str
 ) -> None:
-    """Owner-only actions check projects.user_id, so MANAGE alone never passes them."""
+    """Managers can manage lifecycle and routing, without changing the Lead witness."""
     from omnigent.factory import identities
 
     _client, app, project_id = board
@@ -473,10 +494,7 @@ async def test_a_manager_is_refused_each_owner_only_identity_action_the_owner_ta
         (identities.set_router, {}),
         (identities.delete_identity, {}),
     ):
-        with pytest.raises(OmnigentError) as caught:
-            call(factory, manager, qa, **kwargs)
-        assert caught.value.code == ErrorCode.FORBIDDEN, call
-        call(factory, owner, qa, **kwargs)
+        call(factory, manager, qa, **kwargs)
     assert identities.get_identity(factory, owner, LEAD)["is_lead"]
 
 

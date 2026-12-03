@@ -58,6 +58,7 @@ from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
@@ -604,25 +605,45 @@ class FactoryRuntime:
         )
 
     def require_coordination(self, source_session_id: str | None, action: str) -> None:
-        """Keep role side chats and their descendants limited to reads and comments."""
+        """Keep role side chats and their descendants limited to reads and comments.
+
+        Unreadable creator provenance denies coordination, including after deletion.
+        """
         if source_session_id is None:
             return
         if self._sessions is None:
             raise OmnigentError("Session ancestry is unavailable", code=ErrorCode.FORBIDDEN)
-        current = self._sessions.get_conversation(source_session_id)
-        seen: set[str] = set()
-        while current is not None:
-            if current.id in seen or len(seen) >= _ROLE_LINEAGE_MAX:
-                raise OmnigentError(
-                    f"{action} isn't open to a session this far down its chain",
-                    code=ErrorCode.FORBIDDEN,
-                )
-            seen.add(current.id)
-            source_id = current.side_chat_parent_id or current.labels.get(
-                SIDE_CHAT_SOURCE_LABEL_KEY
+        sessions: dict[str, Conversation | None] = {}
+        visiting: set[str] = set()
+        checked: set[str] = set()
+
+        def unavailable() -> OmnigentError:
+            return OmnigentError(
+                f"{action} isn't open while its session ancestry cannot be checked",
+                code=ErrorCode.FORBIDDEN,
             )
-            if source_id:
-                source = self._sessions.get_conversation(source_id)
+
+        def load(session_id: str) -> Conversation | None:
+            if session_id not in sessions:
+                if len(sessions) >= _ROLE_LINEAGE_MAX:
+                    raise unavailable()
+                assert self._sessions is not None
+                sessions[session_id] = self._sessions.get_conversation(session_id)
+            return sessions[session_id]
+
+        def visit(current: Conversation) -> None:
+            if current.id in visiting:
+                raise unavailable()
+            if current.id in checked:
+                return
+            visiting.add(current.id)
+            side_sources = dict.fromkeys(
+                (current.side_chat_parent_id, current.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY))
+            )
+            for source_id in side_sources:
+                if not source_id:
+                    continue
+                source = load(source_id)
                 if role_requires_approval(current.labels) or (
                     source is not None and role_requires_approval(source.labels)
                 ):
@@ -631,8 +652,29 @@ class FactoryRuntime:
                         "a side chat of it can read and comment. Ask that session instead",
                         code=ErrorCode.FORBIDDEN,
                     )
-            next_id = source_id or current.parent_conversation_id
-            current = self._sessions.get_conversation(next_id) if next_id else None
+                if source is not None:
+                    visit(source)
+            creator_id = current.labels.get(CREATED_BY_SESSION_LABEL_KEY)
+            if creator_id:
+                creator = load(creator_id)
+                if (
+                    creator is None
+                    or self._session_owner is None
+                    or self._session_owner(creator) != self._session_owner(current)
+                ):
+                    raise unavailable()
+                # Provenance only restricts coordination; it never grants project access.
+                visit(creator)
+            if current.parent_conversation_id:
+                parent = load(current.parent_conversation_id)
+                if parent is not None:
+                    visit(parent)
+            visiting.remove(current.id)
+            checked.add(current.id)
+
+        source = load(source_session_id)
+        if source is not None:
+            visit(source)
 
     def check_identity_start(
         self,

@@ -238,8 +238,7 @@ def _require_attributable(project: SqlProject, actor_user_id: str | None) -> Non
 
 
 def protected_identities(settings: Mapping[str, Any]) -> dict[str, str]:
-    """The identities only the owner, in person, edits, by stored id, each with what
-    it is: the Lead, and the router and Reviewer the owner chose in *settings*."""
+    """Identities agents cannot edit: the Lead, router and Reviewer, by stored id."""
     protected = {LEAD_IDENTITY_UUID: "the Lead"}
     for key, role in (
         (ROUTER_SETTING, "the identity that receives the project's routed events"),
@@ -595,10 +594,9 @@ class SqlAlchemyProjectIdentityStore:
     ) -> ProjectIdentity | None:
         """Change the given fields; *session_overrides* replaces the whole overlay.
 
-        Only the owner, in person, edits a protected identity: the Lead, or the router
-        or Reviewer the project's settings name, read under the project's lock. An
-        agent (*by_agent*) may edit only identities an agent created, and never their
-        owner-only overrides. The Lead keeps its name.
+        Managers in person edit protected identities: the Lead, router and Reviewer.
+        An agent (*by_agent*) may edit only unprotected identities an agent created,
+        and never their owner-only overrides. The Lead keeps its name.
 
         :returns: The identity, or ``None`` when it doesn't exist.
         """
@@ -623,24 +621,13 @@ class SqlAlchemyProjectIdentityStore:
                 protected.setdefault(
                     router, "the identity that receives the project's routed events"
                 )
-            if (role := protected.get(row.id)) is not None:
-                _require_owner_in_person(project, actor_user_id, by_agent, [role], "edit")
+            if by_agent and (role := protected.get(row.id)) is not None:
+                raise OmnigentError(
+                    f"Only a Manager in person can edit {role}", code=ErrorCode.FORBIDDEN
+                )
             if by_agent and row.created_by_session_id is None:
                 raise OmnigentError(
                     "Agents can't edit an identity a person created", code=ErrorCode.FORBIDDEN
-                )
-            settings = decode_config(project.config).get(FACTORY_CONFIG_KEY)
-            if row.id == reviewer_identity(settings if isinstance(settings, dict) else {}):
-                changed = [
-                    field
-                    for field, value, current in (
-                        ("name", stored_name, row.name),
-                        ("instructions", stored_instructions, row.instructions),
-                    )
-                    if value is not None and value != current
-                ]
-                _require_owner_in_person(
-                    project, actor_user_id, by_agent, changed, "change the Reviewer's"
                 )
             if stored_name is not None and stored_name != row.name:
                 if row.id == LEAD_IDENTITY_UUID:
@@ -717,8 +704,8 @@ class SqlAlchemyProjectIdentityStore:
         by_agent: bool = False,
     ) -> bool:
         """Delete a non-Lead identity and the settings that name it.
-        Only the owner may, in person: never an agent (*by_agent*), even for one an
-        agent created.
+        The caller checks Manager access. Never an agent (*by_agent*), even for one
+        an agent created.
 
         :returns: ``False`` when it was already gone.
         """
@@ -729,9 +716,10 @@ class SqlAlchemyProjectIdentityStore:
         def write(session: Session) -> bool:
             require_active_account(session, actor_user_id)
             project = _locked_project(session, key[1])
-            if by_agent or project.user_id != actor_user_id:
+            _require_attributable(project, actor_user_id)
+            if by_agent:
                 raise OmnigentError(
-                    "Only the project owner, in person, can delete an identity",
+                    "Only a Manager in person can delete an identity",
                     code=ErrorCode.FORBIDDEN,
                 )
             row = session.get(SqlProjectIdentity, key)

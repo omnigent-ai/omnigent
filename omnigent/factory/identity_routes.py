@@ -115,8 +115,9 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     router = APIRouter(include_in_schema=False)
     reader = Annotated[FactoryCaller, Depends(gate(access))]
     manager = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_MANAGE))]
-    # Each action checks the project's owner itself, by id rather than by level.
-    owner_in_person = Annotated[FactoryCaller, Depends(gate(access, human_only=True))]
+    manager_in_person = Annotated[
+        FactoryCaller, Depends(gate(access, min_level=LEVEL_MANAGE, human_only=True))
+    ]
     identities_path = "/projects/{project_id}/identities"
     identity_path = identities_path + "/{identity_id}"
 
@@ -160,8 +161,8 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Rename an identity, or change its project-specific instructions or overrides.
 
-        Manager or more. Agent references and owner-only overrides need the owner
-        in person, as do edits to the Lead, router and Reviewer.
+        Manager or more. Agent references and owner-only overrides need the owner in
+        person, and edits to the Lead, router and Reviewer need a Manager in person.
         """
         return await run(
             request,
@@ -177,37 +178,37 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
 
     @router.delete(identity_path)
     async def delete_identity(
-        request: Request, identity_id: IdentityId, caller: owner_in_person
+        request: Request, identity_id: IdentityId, caller: manager_in_person
     ) -> dict[str, Any]:
-        """Delete a non-Lead identity; the owner only, in person."""
+        """Delete a non-Lead identity; a Manager in person."""
         return await run(request, caller, identities.delete_identity, identity_id)
 
     @router.post(identity_path + "/retire")
     async def retire_identity(
-        request: Request, identity_id: IdentityId, body: Retirement, caller: owner_in_person
+        request: Request, identity_id: IdentityId, body: Retirement, caller: manager_in_person
     ) -> dict[str, Any]:
-        """Retire an identity so it starts no sessions; the owner only, in person."""
+        """Retire an identity so it starts no sessions; a Manager in person."""
         return await run(
             request, caller, identities.retire_identity, identity_id, reason=body.reason
         )
 
     @router.post(identity_path + "/restore")
     async def restore_identity(
-        request: Request, identity_id: IdentityId, caller: owner_in_person
+        request: Request, identity_id: IdentityId, caller: manager_in_person
     ) -> dict[str, Any]:
-        """Restore a retired identity; the owner only, in person."""
+        """Restore a retired identity; a Manager in person."""
         return await run(request, caller, identities.restore_identity, identity_id)
 
     @router.put("/projects/{project_id}/factory/router")
     async def set_router(
-        request: Request, body: RouterChoice, caller: owner_in_person
+        request: Request, body: RouterChoice, caller: manager_in_person
     ) -> dict[str, Any]:
-        """Choose the identity that receives routed events; the owner only, in person."""
+        """Choose the identity that receives routed events; a Manager in person."""
         return await run(request, caller, identities.set_router, body.identity_id)
 
     @router.put("/projects/{project_id}/factory/reviewer")
     async def set_reviewer(
-        request: Request, body: ReviewerChoice, caller: owner_in_person
+        request: Request, body: ReviewerChoice, caller: manager_in_person
     ) -> dict[str, Any]:
         """Choose the identity whose sessions may approve changes; the owner only, in person."""
         return await run(request, caller, identities.set_reviewer, body.identity_id)

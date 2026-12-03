@@ -5495,6 +5495,7 @@ def register_core_routes(
         keep_sandbox_labels: bool = False,
         copy_history: bool = True,
         continue_source: bool = False,
+        continuation_identity_id: str | None = None,
         fork_id: str | None = None,
         validate_only: bool = False,
         copied_files: dict[str, str] | None = None,
@@ -5513,6 +5514,8 @@ def register_core_routes(
             it gets no creation-default sharing nor owner grant (the caller sets
             its grants), is not announced here, and the response carries no
             items or permission.
+        :param continuation_identity_id: Validated live identity to transfer to a continuation.
+            Deleted identities leave the continuation detached, with approval provenance kept.
         :param fork_id: Id to create the fork under, e.g. so a caller can
             remove it by id even if this call fails part-way.
         :param validate_only: Run every check that could refuse the fork, then
@@ -5915,10 +5918,8 @@ def register_core_routes(
                     override_launch_args = role_permission_args(harness, mode)
             launch_args_set = True
             extra_labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
-            if continue_source and PROJECT_IDENTITY_LABEL_KEY in source.labels:
-                extra_labels[PROJECT_IDENTITY_LABEL_KEY] = source.labels[
-                    PROJECT_IDENTITY_LABEL_KEY
-                ]
+            if continue_source and continuation_identity_id is not None:
+                extra_labels[PROJECT_IDENTITY_LABEL_KEY] = continuation_identity_id
                 extra_labels[PROJECT_IDENTITY_PENDING_LABEL_KEY] = "1"
 
         # Side chats use the source for shared-runner routing and stay hidden
@@ -6661,13 +6662,15 @@ def register_core_routes(
                 else None
             )
             if (
-                identity is None
-                or identity.active_session_id != source.id
+                (identity is not None and identity.active_session_id != source.id)
+                or (factory is None and source.project_id is not None)
                 or PROJECT_IDENTITY_PENDING_LABEL_KEY in source.labels
             ):
                 raise OmnigentError(
                     "Role continuation source is no longer active", code=ErrorCode.CONFLICT
                 )
+            if identity is None:
+                identity_id = None
         if source.kind == "sub_agent":
             raise OmnigentError(
                 f"{command} is only available in a top-level session.",
@@ -6740,6 +6743,7 @@ def register_core_routes(
                     "keep_sandbox_labels": True,
                     "copy_history": copy_history,
                     "continue_source": True,
+                    "continuation_identity_id": identity_id,
                 }
                 if prepare is not None:
                     # Refuse before the source's live client is freed, so a clear

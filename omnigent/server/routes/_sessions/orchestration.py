@@ -13356,12 +13356,20 @@ async def _create_session_from_existing_agent(
             raise OmnigentError(
                 "Only native role sessions can continue this way", code=ErrorCode.INVALID_INPUT
             )
+        source_project = (
+            await asyncio.to_thread(project_store.get, continuation.project_id, user_id=user_id)
+            if project_store is not None and continuation.project_id is not None
+            else None
+        )
         body = body.model_copy(
             update={
                 "sub_agent_name": continuation.sub_agent_name,
                 "harness_override": continuation.harness_override,
+                "project_id": source_project.id if source_project is not None else None,
             }
         )
+        # Continuations retain live filing, without applying new-project launch defaults.
+        body.model_fields_set.discard("project_id")
     factory = getattr(request.app.state, "factory", None)
     project_resolution = await resolve_project_session_create(
         body=body,
@@ -13384,7 +13392,9 @@ async def _create_session_from_existing_agent(
             identity = await asyncio.to_thread(
                 factory.identities.get_identity, project_id, project_identity_id
             )
-            if identity is None or identity.active_session_id != continuation.id:
+            if identity is None:
+                project_identity_id = None
+            elif identity.active_session_id != continuation.id:
                 raise OmnigentError(
                     "Role continuation source is no longer active", code=ErrorCode.CONFLICT
                 )

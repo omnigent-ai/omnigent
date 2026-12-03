@@ -29,7 +29,7 @@ from omnigent.stores.permission_store import PermissionStore
 class McpPolicyContext:
     conversation: Conversation
     config: MCPServerConfig
-    #: ``None`` for the server-run Factory service.
+    #: Registry service for remote execution; ``None`` for server-run Factory tools.
     service: McpService | None
     credential_user: str
     policy_actor: dict[str, str] | None

@@ -42,7 +42,7 @@ from typing import Any, Generic, TypeVar
 
 import zstandard
 from sqlalchemy import LargeBinary, case, delete, or_, select, tuple_, type_coerce, update
-from sqlalchemy.exc import IntegrityError, OperationalError, StatementError
+from sqlalchemy.exc import IntegrityError, OperationalError, StatementError, TimeoutError
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
@@ -1143,7 +1143,7 @@ class SqlAlchemyBetaFactoryStore:
                     self._dead_letter(spec, item)
                 else:
                     items.append(item)
-            except OperationalError as exc:
+            except (OperationalError, TimeoutError) as exc:
                 _logger.warning(
                     "Deferred cleanup for beta work item %s of queue %s (%s)",
                     item.id,
@@ -1153,7 +1153,7 @@ class SqlAlchemyBetaFactoryStore:
         if dropped:
             try:
                 self._drop(spec.code, dropped)
-            except OperationalError as exc:
+            except (OperationalError, TimeoutError) as exc:
                 # Their leases run out, so a later claim drops them again.
                 _logger.warning(
                     "Deferred cleanup for beta work items %s of queue %s (%s)",

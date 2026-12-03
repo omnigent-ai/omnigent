@@ -109,22 +109,25 @@ def test_the_lead_is_one_reserved_row_that_inherits_every_default(
         project, lead.id, actor_user_id=OWNER, instructions="Ship the beta."
     )
     assert charter is not None and charter.instructions == "Ship the beta."
-    # The Lead runs as the owner and remains the project's opt-in witness.
-    for actor, by_agent in ((MANAGER, False), (OWNER, True)):
-        _refused(
-            ErrorCode.FORBIDDEN,
-            store.update_identity,
-            project,
-            lead.id,
-            actor_user_id=actor,
-            by_agent=by_agent,
-            instructions="Take over.",
-        )
-    _refused(ErrorCode.FORBIDDEN, store.delete_identity, project, lead.id, actor_user_id=MANAGER)
+    managed = store.update_identity(
+        project, lead.id, actor_user_id=MANAGER, instructions="Ship weekly."
+    )
+    assert managed is not None and managed.instructions == "Ship weekly."
+    # Agents cannot edit the Lead, which remains the owner's opt-in witness.
+    _refused(
+        ErrorCode.FORBIDDEN,
+        store.update_identity,
+        project,
+        lead.id,
+        actor_user_id=OWNER,
+        by_agent=True,
+        instructions="Take over.",
+    )
+    _refused(ErrorCode.CONFLICT, store.delete_identity, project, lead.id, actor_user_id=MANAGER)
     _refused(ErrorCode.CONFLICT, store.delete_identity, project, lead.id, actor_user_id=OWNER)
-    assert store.get_identity(project, lead.id) == charter
+    assert store.get_identity(project, lead.id) == managed
     _refused(ErrorCode.FORBIDDEN, store.get_lead, project, actor_user_id=MANAGER)
-    assert store.get_lead(project, actor_user_id=OWNER).instructions == "Ship the beta."
+    assert store.get_lead(project, actor_user_id=OWNER).instructions == "Ship weekly."
     _refused(ErrorCode.NOT_FOUND, store.get_lead, uuid.uuid4().hex, actor_user_id=OWNER)
 
 
@@ -421,7 +424,7 @@ def test_agents_edit_only_identities_an_agent_created(
         by_agent=True,
         instructions="x",
     )
-    # Only the owner deletes, in person: never an agent, even one an agent made.
+    # A person deletes, never an agent, even an identity an agent made.
     for identity_id in (made_by_owner.id, made_by_agent.id):
         _refused(
             ErrorCode.FORBIDDEN,
@@ -436,9 +439,9 @@ def test_agents_edit_only_identities_an_agent_created(
         store.delete_identity,
         project,
         made_by_agent.id,
-        actor_user_id=MANAGER,
+        actor_user_id=None,
     )
-    assert store.delete_identity(project, made_by_agent.id, actor_user_id=OWNER)
+    assert store.delete_identity(project, made_by_agent.id, actor_user_id=MANAGER)
     assert not store.delete_identity(project, made_by_agent.id, actor_user_id=OWNER)
     _refused(
         ErrorCode.INVALID_INPUT,
