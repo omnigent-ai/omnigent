@@ -580,6 +580,8 @@ class SqlAlchemyProjectTicketStore:
         latest: TicketEvent | EnvelopeDecodeError | None = None
         if ask_rows and isinstance(opened[-1], EnvelopeDecodeError):
             latest = opened[-1]
+        elif ask_rows and not isinstance(opened[-1], dict):
+            latest = EnvelopeDecodeError("ask payload must be an object")
         elif ask_rows:
             event = ask_rows[0][0]
             set_committed_value(event, "payload", opened[-1])

@@ -27,7 +27,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
+from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopeDecodeError, get_envelope_cipher
+from omnigent.db.envelope_rows import record_unreadable_row
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import redaction
@@ -1091,6 +1093,9 @@ def _view_roles(
     decoded: dict[str, str] = {}
     for identity_id, name in names.items():
         if isinstance(name, EnvelopeDecodeError):
+            record_unreadable_row(
+                SqlProjectIdentity, (current_workspace_id(), project.id, identity_id)
+            )
             raise name
         decoded[identity_id] = name
     return Roles(decoded, frozenset(retired_identities(factory_settings(project.config))))

@@ -26,6 +26,15 @@ _logger = logging.getLogger(__name__)
 UNREADABLE_ROWS: Counter[str] = Counter()
 
 
+def record_unreadable_row(model: type[Any], identity: tuple[Any, ...] | None) -> None:
+    """Record a blocking row decode failure without exposing stored content."""
+    mapper = inspect(model)
+    assert mapper is not None
+    table = mapper.local_table.name
+    UNREADABLE_ROWS[table] += 1
+    _logger.error("Unreadable stored content in %s at %s", table, identity)
+
+
 def _columns(model: type[Any]) -> list[Any]:
     return [
         prop
@@ -73,11 +82,7 @@ def open_envelope_rows_with_values(
     decoded = open_envelope_values(workspace, [*values, *extra_values])
     for (row, name), value in zip(targets, decoded[: len(values)], strict=True):
         if isinstance(value, EnvelopeDecodeError):
-            mapper = inspect(model)
-            assert mapper is not None
-            table = mapper.local_table.name
-            UNREADABLE_ROWS[table] += 1
-            _logger.error("Unreadable stored content in %s at %s", table, inspect(row).identity)
+            record_unreadable_row(model, inspect(row).identity)
             raise value
         set_committed_value(row, name, value)
     return rows, decoded[len(values) :]

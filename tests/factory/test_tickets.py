@@ -1357,16 +1357,21 @@ def test_ticket_views_batch_fields_role_names_and_latest_ask(
 
 
 @pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("malformed_json", [False, True])
 def test_damaged_ask_only_blocks_a_ticket_with_an_open_ask(
     factory: FactoryRuntime,
     project: Project,
     monkeypatch: pytest.MonkeyPatch,
     resolved: bool,
+    malformed_json: bool,
 ) -> None:
     from sqlalchemy import LargeBinary, literal, update
 
     from omnigent.db import envelope
-    from omnigent.db.db_models import SqlProjectTicketEvent
+    from omnigent.db.db_models import (
+        PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+        SqlProjectTicketEvent,
+    )
     from tests.db.test_envelope import _BatchCipher
 
     monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
@@ -1376,6 +1381,16 @@ def test_damaged_ask_only_blocks_a_ticket_with_an_open_ask(
     )
     if resolved:
         tickets.update_ticket(factory, caller, filed["id"], remove_labels=["needs-human"])
+    stored = (
+        envelope.seal_envelopes(
+            0,
+            ["not an object"],
+            max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+            domain="factory",
+        )[0]
+        if malformed_json
+        else b"invalid-envelope"
+    )
     with factory.tickets._session("damage_ask_payload") as session:
         result = session.execute(
             update(SqlProjectTicketEvent)
@@ -1383,7 +1398,7 @@ def test_damaged_ask_only_blocks_a_ticket_with_an_open_ask(
                 SqlProjectTicketEvent.ticket_id == filed["id"],
                 SqlProjectTicketEvent.kind == ticket_store.EVENT_KINDS["ask"],
             )
-            .values(payload=literal(b"invalid-envelope", type_=LargeBinary))
+            .values(payload=literal(stored, type_=LargeBinary))
         )
         assert result.rowcount == 1
     if resolved:
@@ -1396,12 +1411,17 @@ def test_damaged_ask_only_blocks_a_ticket_with_an_open_ask(
 
 @pytest.mark.parametrize("assigned", [False, True])
 def test_damaged_role_name_only_blocks_views_that_need_roles(
-    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch, assigned: bool
+    factory: FactoryRuntime,
+    project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+    assigned: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from sqlalchemy import LargeBinary, literal, update
 
     from omnigent.db import envelope
     from omnigent.db.db_models import SqlProjectIdentity
+    from omnigent.db.envelope_rows import UNREADABLE_ROWS
     from tests.db.test_envelope import _BatchCipher
 
     monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
@@ -1422,6 +1442,8 @@ def test_damaged_role_name_only_blocks_views_that_need_roles(
             )
             .values(name=literal(b"invalid-envelope", type_=LargeBinary))
         )
+    before = UNREADABLE_ROWS[SqlProjectIdentity.__tablename__]
+    caplog.clear()
     for read in (
         lambda: tickets.get_ticket(factory, caller, filed["id"]),
         lambda: tickets.list_tickets(factory, caller),
@@ -1433,3 +1455,7 @@ def test_damaged_role_name_only_blocks_views_that_need_roles(
             result = read()
             view = result["data"][0] if "data" in result else result
             assert view["title"] == "Readable ticket"
+
+    assert UNREADABLE_ROWS[SqlProjectIdentity.__tablename__] == before + (2 if assigned else 0)
+    assert ("Unreadable stored content in project_identities" in caplog.text) is assigned
+    assert role.name not in caplog.text
