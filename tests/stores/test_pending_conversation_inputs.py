@@ -45,10 +45,25 @@ def test_restart_and_concurrent_submission_claims(db_uri):
     assert second.list_pending_inputs(session.id)[0].status == "incomplete"
 
 
-def test_native_receipt_replaces_pending_row_once_and_keeps_order(db_uri):
+def test_native_receipt_replaces_pending_row_once_where_the_agent_received_it(db_uri):
     store = SqlAlchemyConversationStore(db_uri)
     session = store.create_conversation()
     first, second = store.append(session.id, [_input("first"), _input("second")])
+    # The agent was busy: it wrote a reply to something else while "first" waited.
+    [reply] = store.append(
+        session.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="earlier-turn",
+                data=MessageData(
+                    role="assistant",
+                    agent="test-agent",
+                    content=[{"type": "output_text", "text": "busy"}],
+                ),
+            )
+        ],
+    )
     native = NewConversationItem(
         type="message",
         response_id="native-turn",
@@ -63,11 +78,12 @@ def test_native_receipt_replaces_pending_row_once_and_keeps_order(db_uri):
     # A mirror retry must neither delete the next input nor append another item.
     assert store.append(session.id, [native])[0].deduplicated
     assert store.list_pending_inputs(session.id) == [second]
-    assert store.list_items(session.id).data == [committed]
+    # Filed after the reply, as the agent received it, with the time it was sent.
+    assert store.list_items(session.id).data == [reply, committed]
     with store._conv_session("test_input_positions") as db:
         assert list(
             db.scalars(select(SqlConversationItem.id).order_by(SqlConversationItem.position))
-        ) == [committed.id, second.id]
+        ) == [second.id, reply.id, committed.id]
 
 
 def test_sdk_activation_keeps_stable_id_and_becomes_history(db_uri):
