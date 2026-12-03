@@ -118,8 +118,7 @@ function brandStyleElement(): HTMLStyleElement | null {
 
 /**
  * Registers the operator palette and injects its CSS, or removes both for null.
- * The light rule also targets the embed's `.omnigent-app` scope root, which the
- * build-time scoping of the generated stylesheet does not reach.
+ * The light rule also targets the embed's `.omnigent-app` root.
  */
 export function registerBrandTheme(theme: BrandTheme | null): void {
   if (!theme) {

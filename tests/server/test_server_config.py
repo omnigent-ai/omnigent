@@ -9,6 +9,7 @@ for ``admins`` / ``allowed_domains``.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
@@ -816,6 +817,13 @@ def test_branding_theme_is_validated_and_published(
     assert theme["id"] == "acme-blue"
     assert theme["default"] is True
     assert theme["light"]["primary"] == "#112233"
+
+
+def test_theme_required_tokens_match_web_palette() -> None:
+    source = (Path(__file__).parents[2] / "web/src/lib/themePalette.ts").read_text()
+    block = source.split("REQUIRED_PALETTE_TOKENS = [", 1)[1].split("]", 1)[0]
+
+    assert set(re.findall(r'"(\w+)"', block)) == server_config_module._THEME_REQUIRED_TOKENS
 
 
 @pytest.mark.parametrize(
