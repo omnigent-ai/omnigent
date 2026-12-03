@@ -283,6 +283,7 @@ async def test_idempotent_conversation_item_retries_ambiguous_failure_until_deli
         [
             httpx.ReadTimeout("response lost", request=request),
             httpx.Response(503, request=request),
+            httpx.ConnectError("connection refused", request=request),
             *[httpx.ReadTimeout("response lost", request=request) for _ in range(4)],
             httpx.Response(202, request=request),
         ]
@@ -306,8 +307,8 @@ async def test_idempotent_conversation_item_retries_ambiguous_failure_until_deli
     assert result.response.status_code == 202
     assert [call[1] for call in client.calls] == [
         {"type": "external_conversation_item", "data": data},
-    ] * 7
-    assert [call[2] for call in client.calls] == [5.0, 10.0, 10.0, 20.0, 40.0, 60.0, 60.0]
+    ] * 8
+    assert [call[2] for call in client.calls] == [5.0, 10.0, 10.0, 10.0, 20.0, 40.0, 60.0, 60.0]
 
 
 class _SlowServerPostClient:
