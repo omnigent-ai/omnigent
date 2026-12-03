@@ -798,23 +798,26 @@ def _worker_db_uri() -> Generator[str, None, None]:
 
     root_engine = _sa.create_engine(base_uri, isolation_level="AUTOCOMMIT")
     dialect = root_engine.dialect.name
-    with root_engine.connect() as conn:
-        if dialect == "mysql":
-            conn.execute(
-                _sa.text(
-                    f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
-                    "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-                )
-            )
-        elif dialect == "cockroachdb":
-            conn.execute(_sa.text(f'DROP DATABASE IF EXISTS "{db_name}" CASCADE'))
-            conn.execute(_sa.text(f'CREATE DATABASE "{db_name}"'))
-        else:
-            conn.execute(_sa.text(f'DROP DATABASE IF EXISTS "{db_name}"'))
-            conn.execute(_sa.text(f'CREATE DATABASE "{db_name}"'))
-    root_engine.dispose()
+    from tests._helpers.schema_ddl import schema_ddl_lock
 
-    engine = get_or_create_engine(uri)
+    with schema_ddl_lock(dialect):
+        with root_engine.connect() as conn:
+            if dialect == "mysql":
+                conn.execute(
+                    _sa.text(
+                        f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
+                        "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                    )
+                )
+            elif dialect == "cockroachdb":
+                conn.execute(_sa.text(f'DROP DATABASE IF EXISTS "{db_name}" CASCADE'))
+                conn.execute(_sa.text(f'CREATE DATABASE "{db_name}"'))
+            else:
+                conn.execute(_sa.text(f'DROP DATABASE IF EXISTS "{db_name}"'))
+                conn.execute(_sa.text(f'CREATE DATABASE "{db_name}"'))
+        root_engine.dispose()
+
+        engine = get_or_create_engine(uri)
     yield uri
 
     _clear_cached_database_stores(uri)
@@ -822,15 +825,16 @@ def _worker_db_uri() -> Generator[str, None, None]:
         _engine_cache.pop(uri, None)
     engine.dispose()
 
-    root_engine2 = _sa.create_engine(base_uri, isolation_level="AUTOCOMMIT")
-    with root_engine2.connect() as conn:
-        if dialect == "mysql":
-            conn.execute(_sa.text(f"DROP DATABASE IF EXISTS `{db_name}`"))
-        elif dialect == "cockroachdb":
-            conn.execute(_sa.text(f'DROP DATABASE IF EXISTS "{db_name}" CASCADE'))
-        else:
-            conn.execute(_sa.text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)'))
-    root_engine2.dispose()
+    with schema_ddl_lock(dialect):
+        root_engine2 = _sa.create_engine(base_uri, isolation_level="AUTOCOMMIT")
+        with root_engine2.connect() as conn:
+            if dialect == "mysql":
+                conn.execute(_sa.text(f"DROP DATABASE IF EXISTS `{db_name}`"))
+            elif dialect == "cockroachdb":
+                conn.execute(_sa.text(f'DROP DATABASE IF EXISTS "{db_name}" CASCADE'))
+            else:
+                conn.execute(_sa.text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)'))
+        root_engine2.dispose()
 
 
 @pytest.fixture(scope="session")

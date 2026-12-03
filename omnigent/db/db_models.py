@@ -323,9 +323,7 @@ class SqlFile(OmnigentBase):
     source_metadata: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
-        # Files are only ever listed per session (WHERE session_id = ?),
-        # so a session-scoped composite is the only index needed. There is
-        # no session-less "all files" listing.
+        # Session listings use deterministic creation-time pages.
         Index(
             "ix_files_session_id_created_at",
             "workspace_id",
@@ -333,6 +331,7 @@ class SqlFile(OmnigentBase):
             "created_at",
             "id",
         ),
+        Index("ix_files_workspace_blob_key_id", "workspace_id", "blob_key", "id"),
     )
 
 

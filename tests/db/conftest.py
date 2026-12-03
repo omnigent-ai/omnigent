@@ -18,16 +18,13 @@ the test, and teardown once the lock is acquired.
 from __future__ import annotations
 
 import os
-import tempfile
 from collections.abc import Callable, Iterator
-from pathlib import Path
 from typing import Any
 
 import pytest
 from sqlalchemy import Engine
 
-# One lock file per runner; all workers on the host contend on it.
-_CRDB_SCHEMA_LOCK = Path(tempfile.gettempdir()) / "omnigent-crdb-schema-ddl.lock"
+from tests._helpers.schema_ddl import schema_ddl_lock
 
 
 def _runs_schema_ddl(node: pytest.Item) -> bool:
@@ -53,9 +50,7 @@ def pytest_runtest_protocol(item: pytest.Item) -> Iterator[None]:
     ):
         yield
         return
-    from filelock import FileLock
-
-    with FileLock(str(_CRDB_SCHEMA_LOCK)):
+    with schema_ddl_lock("cockroachdb"):
         yield
 
 

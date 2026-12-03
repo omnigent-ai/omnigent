@@ -27,6 +27,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from alembic import op
+from sqlalchemy import inspect, text
 
 from omnigent.db.db_models import Uuid16
 
@@ -44,5 +45,13 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Compatibility rollbacks retain this index until its column is removed.
+    index = "ix_files_workspace_blob_key_id"
+    if inspect(op.get_bind()).has_index("files", index):
+        op.drop_index(index, table_name="files")
+        bind = op.get_bind()
+        if bind.dialect.name == "cockroachdb":
+            bind.commit()
+            bind.execute(text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
     with op.batch_alter_table("files") as batch_op:
         batch_op.drop_column("blob_key")

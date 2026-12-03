@@ -2,14 +2,66 @@
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from filelock import FileLock, Timeout
 
+from tests import conftest as root_fixtures
+from tests._helpers import schema_ddl
 from tests.db import conftest as schema_fixtures
 
 pytest_plugins = ["pytester"]
+
+
+@pytest.mark.parametrize("migration_first", [False, True])
+def test_worker_bootstrap_and_teardown_share_schema_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, migration_first: bool
+) -> None:
+    import sqlalchemy
+
+    monkeypatch.setenv("OMNIGENT_TEST_DB_URI", "cockroachdb://localhost/database")
+    lock_path = tmp_path / "schema.lock"
+    monkeypatch.setattr(schema_ddl, "_CRDB_SCHEMA_LOCK", FileLock(lock_path, timeout=1))
+    phases: list[str] = []
+
+    def check_locked(phase: str) -> None:
+        with pytest.raises(Timeout), FileLock(lock_path, timeout=0):
+            pass
+        phases.append(phase)
+
+    engine = MagicMock()
+    engine.dialect.name = "cockroachdb"
+    engine.connect.return_value.__enter__.return_value.execute.side_effect = lambda statement: (
+        check_locked(str(statement).split()[0])
+    )
+    monkeypatch.setattr(sqlalchemy, "create_engine", lambda *_args, **_kwargs: engine)
+
+    def bootstrap(_uri: str) -> MagicMock:
+        check_locked("bootstrap")
+        return engine
+
+    monkeypatch.setattr(root_fixtures, "get_or_create_engine", bootstrap)
+    monkeypatch.setattr(root_fixtures, "_clear_cached_database_stores", lambda _uri: None)
+    item = Mock(path=Path("test_migration_example.py"), fixturenames=["db_uri"], callspec=None)
+    protocol = schema_fixtures.pytest_runtest_protocol(item)
+    if migration_first:
+        next(protocol)
+    worker = root_fixtures._worker_db_uri.__wrapped__()
+    try:
+        assert next(worker).startswith("cockroachdb://")
+    finally:
+        if migration_first:
+            with pytest.raises(StopIteration):
+                next(protocol)
+    # Normal store DML proceeds without serializing the whole worker session.
+    with FileLock(lock_path, timeout=0):
+        pass
+    with pytest.raises(StopIteration):
+        next(worker)
+    assert phases == ["DROP", "CREATE", "bootstrap", "DROP"]
+    with FileLock(lock_path, timeout=0):
+        pass
 
 
 @pytest.mark.parametrize(
@@ -42,7 +94,7 @@ def test_schema_lock_is_released_after_protocol(
 ) -> None:
     monkeypatch.setenv("OMNIGENT_TEST_DB_URI", "cockroachdb://localhost/database")
     lock_path = tmp_path / "schema.lock"
-    monkeypatch.setattr(schema_fixtures, "_CRDB_SCHEMA_LOCK", lock_path)
+    monkeypatch.setattr(schema_ddl, "_CRDB_SCHEMA_LOCK", FileLock(lock_path))
     item = Mock(path=Path("test_migration_example.py"), fixturenames=["db_uri"], callspec=None)
     protocol = schema_fixtures.pytest_runtest_protocol(item)
     next(protocol)
@@ -71,13 +123,14 @@ from pathlib import Path
 import pytest
 from filelock import FileLock, Timeout
 
+from tests._helpers import schema_ddl
 from tests.db import conftest as schema_fixtures
 
 pytest_plugins = ["tests.db.conftest"]
-schema_fixtures._CRDB_SCHEMA_LOCK = Path(__file__).with_suffix(".lock")
+schema_ddl._CRDB_SCHEMA_LOCK = FileLock(Path(__file__).with_suffix(".lock"))
 
 def assert_schema_locked():
-    with pytest.raises(Timeout), FileLock(schema_fixtures._CRDB_SCHEMA_LOCK, timeout=0):
+    with pytest.raises(Timeout), FileLock(schema_ddl._CRDB_SCHEMA_LOCK.lock_file, timeout=0):
         pass
 
 @pytest.hookimpl(tryfirst=True)
@@ -94,7 +147,7 @@ def db_uri():
     return "sqlite://"
 
 def pytest_sessionfinish():
-    with FileLock(schema_fixtures._CRDB_SCHEMA_LOCK, timeout=0):
+    with FileLock(schema_ddl._CRDB_SCHEMA_LOCK.lock_file, timeout=0):
         pass
 """)
     pytester.makepyfile(
