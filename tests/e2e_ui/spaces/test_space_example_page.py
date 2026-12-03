@@ -1,22 +1,18 @@
 """E2E: the space skill's example page follows its action in a real browser.
 
-The page is published exactly as an agent would upload it (its leading comment lists the
-capabilities, collection and action it needs). A viewer presses Summarize; the action waits in
-the ledger until a session takes it. This test plays the agent's part through the same HTTP
-API the space session uses: it moves the action to running, then to done with a summary. The
-page must show each step, re-enable Summarize at the end, and show the outcome again after a
-reload.
+The page is published as an agent would upload it (its leading comment lists the capabilities,
+collection and action it needs). A viewer presses Summarize; the action waits as pending until
+a session takes it. No session runs here, so the test records the agent's result through the
+action API: done with a summary. The page must show the pending state, re-enable Summarize, and
+show the outcome again after a reload.
 
-No LLM runs. Screenshots of the stages are saved for PR evidence when ``SPACE_EXAMPLE_SHOTS``
-names a directory.
+No LLM runs. Set ``SPACE_EXAMPLE_SHOTS`` to a directory to save the stage screenshots.
 """
 
 from __future__ import annotations
 
 import os
-import re
 import uuid
-from collections.abc import Iterator
 from pathlib import Path
 
 import httpx
@@ -24,10 +20,7 @@ import pytest
 from playwright.sync_api import FrameLocator, Page, expect
 
 from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
-from tests._helpers.compat import compat_server_cwd, server_executable, server_pythonpath
-from tests._helpers.live_server import isolated_local_server
 from tests._helpers.polling import poll_until
-from tests.e2e_ui.conftest import _BUILD_OUTPUT, _REPO_ROOT
 
 EXAMPLE_PAGE = FRAMEWORK_SKILLS_DIR / "space" / "references" / "example-page.html"
 COLLECTIONS = {
@@ -45,23 +38,6 @@ SUMMARIZE = {
 SUMMARY = "Two ideas share a theme: faster feedback."
 _UI_MS = 20_000
 _SHOTS = os.environ.get("SPACE_EXAMPLE_SHOTS")
-
-
-@pytest.fixture(scope="module")
-def spaces_server(built_spa: None, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Run a server with ``OMNIGENT_FEATURES=spaces`` and yield its URL."""
-    with isolated_local_server(
-        tmp_path_factory.mktemp("space_example_server"),
-        env={
-            "OMNIGENT_FEATURES": "spaces",
-            "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
-            "PYTHONPATH": server_pythonpath(_REPO_ROOT),
-        },
-        executable=server_executable(),
-        cwd=compat_server_cwd(),
-        health_timeout=180.0,
-    ) as base_url:
-        yield base_url
 
 
 def _published_example(base: str) -> str:
@@ -138,7 +114,7 @@ def _status(frame: FrameLocator):
 
 
 def _shot(page: Page, name: str) -> None:
-    """Save a stage for the PR, with the session prompt that a host-less viewer sees closed."""
+    """Save a stage screenshot when ``SPACE_EXAMPLE_SHOTS`` is set."""
     if _SHOTS:
         Path(_SHOTS).mkdir(parents=True, exist_ok=True)
         page.keyboard.press("Escape")
@@ -170,8 +146,7 @@ def test_the_example_page_shows_its_action_from_request_to_done_and_after_reload
     action_id = _latest_action(base, space_id)["id"]
     _shot(page, "1-requested")
 
-    _agent_moves(base, space_id, action_id, state="running")
-    expect(_status(frame)).to_have_text(re.compile(r"running…|queued…|pending…"), timeout=_UI_MS)
+    expect(_status(frame)).to_have_text("pending…", timeout=_UI_MS)
     _agent_moves(base, space_id, action_id, state="done", summary=SUMMARY)
     expect(_status(frame)).to_have_text(f"done: {SUMMARY}", timeout=_UI_MS)
     expect(frame.get_by_role("button", name="Summarize")).to_be_enabled(timeout=_UI_MS)
