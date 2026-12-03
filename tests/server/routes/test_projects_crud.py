@@ -792,6 +792,45 @@ async def test_the_polled_team_listing_reads_each_role_in_a_batch(
     assert len(data) == 7
 
 
+async def test_a_role_session_read_takes_its_role_from_one_team_read(
+    project_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A role's session snapshot reads the team once and picks its own role from it."""
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    identities = f"/v1/projects/{created['id']}/identities"
+    pm = (
+        await project_client.post(identities, json={"name": "PM", "instructions": "Plan."})
+    ).json()
+    await project_client.post(identities, json={"name": "QA", "instructions": "Test."})
+    team_reads: list[str] = []
+    list_identities = SqlAlchemyProjectStore.list_identities
+
+    def counted_team_read(self, project_id, *, user_id):  # type: ignore[no-untyped-def]
+        team_reads.append(project_id)
+        return list_identities(self, project_id, user_id=user_id)
+
+    def separate_role_read(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("the session read looked its role up separately")
+
+    monkeypatch.setattr(SqlAlchemyProjectStore, "list_identities", counted_team_read)
+    monkeypatch.setattr(SqlAlchemyProjectStore, "get_identity", separate_role_read)
+
+    role = await project_client.get(
+        f"/v1/sessions/{pm['active_session_id']}", params={"include_project_mandate": "true"}
+    )
+    assert role.status_code == 200, role.text
+    body = role.json()
+    assert body["project_identity"] == {"id": pm["id"], "name": "PM", "instructions": "Plan."}
+    assert (body["project_main_session"], body["project_router"]) == (False, False)
+    assert team_reads == [created["id"]]
+
+    team_reads.clear()
+    lead = (await project_client.get(f"/v1/sessions/{created['main_session_id']}")).json()
+    assert (lead["project_main_session"], lead["project_router"]) == (True, True)
+    assert lead["project_identity"] is None
+    assert team_reads == [created["id"]]
+
+
 async def test_a_deleted_orchestrator_comes_back_but_an_archived_one_waits(
     project_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

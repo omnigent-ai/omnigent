@@ -58,7 +58,7 @@ from omnigent.entities import (
 from omnigent.entities.conversation import MessageData
 from omnigent.entities.pagination import PagedList
 from omnigent.entities.permission import SessionPermission
-from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY, Project
+from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY, Project, ProjectIdentity
 from omnigent.errors import (
     ErrorCategory,
     ErrorCode,
@@ -2804,7 +2804,34 @@ def register_core_routes(
         )
         snapshot.side_chat_allowed = side_chat_ok
         if conv.project_id is not None and project_store is not None:
-            project = await asyncio.to_thread(project_store.get, conv.project_id, user_id=user_id)
+            project_id = conv.project_id
+            identity_id = (conv.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
+
+            # One read burst over one pool checkout: the project and, for the Lead or a
+            # role, the team, which holds the session's role and decides the router.
+            def _read_project_context() -> tuple[
+                Project | None, ProjectIdentity | None, list[ProjectIdentity] | None
+            ]:
+                with shared_read_scope():
+                    project = project_store.get(project_id, user_id=user_id)
+                    if project is None:
+                        return None, None, None
+                    is_main = project.main_session_id == conv.id and not conv.archived
+                    may_hold_role = bool(identity_id) and not conv.archived
+                    team = (
+                        project_store.list_identities(project.id, user_id=project.user_id)
+                        if is_main or may_hold_role
+                        else None
+                    )
+                    identity = (
+                        next((row for row in team or () if row.id == identity_id), None)
+                        if may_hold_role
+                        else None
+                    )
+                    holds_role = identity is not None and identity.active_session_id == conv.id
+                    return project, identity, team if is_main or holds_role else None
+
+            project, identity, identities = await asyncio.to_thread(_read_project_context)
             snapshot.project_main_session = (
                 project is not None and project.main_session_id == conv.id and not conv.archived
             )
@@ -2813,11 +2840,7 @@ def register_core_routes(
                 snapshot.project_mandate = project.mandate
                 if snapshot.project_main_session:
                     snapshot.project_lead_charter = project.lead_charter
-            identity_id = (conv.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
             if project is not None and identity_id and not conv.archived:
-                identity = await asyncio.to_thread(
-                    project_store.get_identity, project.id, identity_id, user_id=project.user_id
-                )
                 if identity is not None and identity.active_session_id == conv.id:
                     snapshot.project_identity = {"id": identity.id, "name": identity.name}
                     if include_project_mandate:
@@ -2847,14 +2870,9 @@ def register_core_routes(
                             normalize_uuid(project.main_session_id) or project.main_session_id
                         )
                 snapshot.project_side_chat_role = side_role
-            if project is not None and (
-                snapshot.project_main_session or snapshot.project_identity
-            ):
+            if project is not None and identities is not None:
                 from omnigent.server.project_router import choose_router
 
-                identities = await asyncio.to_thread(
-                    project_store.list_identities, project.id, user_id=project.user_id
-                )
                 router = choose_router(project, identities)
                 snapshot.project_router = (
                     snapshot.project_main_session
