@@ -198,6 +198,14 @@ export function FactoryTicketPanel({
         <dd>
           <SessionUpdatedLabel updatedAt={ticket.updated_at} />
         </dd>
+        {typeof ticket.completed_at === "number" && (
+          <>
+            <dt className="text-muted-foreground">Finished</dt>
+            <dd data-testid="factory-ticket-finished">
+              <SessionUpdatedLabel updatedAt={ticket.completed_at} />
+            </dd>
+          </>
+        )}
         {ticket.labels.length > 0 && (
           <>
             <dt className="self-start text-muted-foreground">Labels</dt>
