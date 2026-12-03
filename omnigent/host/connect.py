@@ -5572,6 +5572,12 @@ class HostProcess:
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
         finally:
+            # Stop the warm-up first so it cannot start a prewarm during teardown.
+            if self._deferred_warmup_task is not None:
+                self._deferred_warmup_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._deferred_warmup_task
+                self._deferred_warmup_task = None
             model_options_prewarm_task = self._model_options_prewarm_task
             if model_options_prewarm_task is not None:
                 model_options_prewarm_task.cancel()
@@ -5603,12 +5609,11 @@ class HostProcess:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await self._suspend_task
                 self._suspend_task = None
-            for startup_task in (self._deferred_warmup_task, self._workspace_socket_task):
-                if startup_task is not None:
-                    startup_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await startup_task
-            self._deferred_warmup_task = self._workspace_socket_task = None
+            if self._workspace_socket_task is not None:
+                self._workspace_socket_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._workspace_socket_task
+                self._workspace_socket_task = None
             if self._workspace_socket is not None:
                 await self._workspace_socket.stop()
                 self._workspace_socket = None
