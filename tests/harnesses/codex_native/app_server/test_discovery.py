@@ -634,12 +634,15 @@ async def test_discovery_spawn_failure_releases_owner_lock(
 
 
 @pytest.mark.posix_only
-@pytest.mark.parametrize("cancel_cleanup", [False, True], ids=["exited-leader", "cancel-cleanup"])
+@pytest.mark.parametrize(
+    "cleanup_phase",
+    ["exited-leader", "cancel-cleanup", "cancel-client-close", "cancel-client-close-repeated"],
+)
 async def test_discovery_cleanup_reaps_a_child_that_keeps_stderr_open(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    cancel_cleanup: bool,
+    cleanup_phase: str,
 ) -> None:
     """A failed launch cannot leave its child alive or block cleanup on inherited stderr."""
     from omnigent.harnesses.codex_native import app_server, process_registry
@@ -672,7 +675,9 @@ async def test_discovery_cleanup_reaps_a_child_that_keeps_stderr_open(
         env={
             "PROBE_MARKER": str(marker),
             "PROBE_TERMINATED": str(terminated),
-            "PROBE_CANCEL": str(int(cancel_cleanup)),
+            "PROBE_CANCEL": str(
+                int(cleanup_phase in {"cancel-cleanup", "cancel-client-close-repeated"})
+            ),
         },
         cwd=tmp_path,
     )
@@ -688,13 +693,49 @@ async def test_discovery_cleanup_reaps_a_child_that_keeps_stderr_open(
         await poll_until_async(lambda: not _proc.process_alive(leader_pid), timeout_s=5)
         assert _proc.process_alive(child_pid)
 
-        cleanup = asyncio.create_task(app_server._stop_codex_model_discovery_process(discovery))
-        if cancel_cleanup:
+        if cleanup_phase.startswith("cancel-client-close"):
+            closing = asyncio.Event()
+            client = AsyncMock(spec=CodexAppServerClient)
+
+            async def close_client() -> None:
+                closing.set()
+                await asyncio.Future()
+
+            client.close.side_effect = close_client
+            monkeypatch.setattr(
+                app_server,
+                "_start_codex_model_discovery_process",
+                AsyncMock(return_value=discovery),
+            )
+            monkeypatch.setattr(app_server, "_wait_for_discovery_listener", AsyncMock())
+            monkeypatch.setattr(app_server, "CodexAppServerClient", lambda **_: client)
+
+            async def use_discovery_context() -> None:
+                async with app_server._discovery_app_server_client(
+                    codex_path=str(peer), env={}, cwd=tmp_path, client_name="test-discovery"
+                ) as connected:
+                    assert connected is client
+
+            cleanup = asyncio.create_task(use_discovery_context())
+            await asyncio.wait_for(closing.wait(), timeout=2)
+            cleanup.cancel()
+            if cleanup_phase.endswith("repeated"):
+                await poll_until_async(terminated.exists, timeout_s=2, interval_s=0.01)
+                cleanup.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(cleanup), timeout=8)
+        elif cleanup_phase == "cancel-cleanup":
+            cleanup = asyncio.create_task(
+                app_server._stop_codex_model_discovery_process(discovery)
+            )
             await poll_until_async(terminated.exists, timeout_s=2, interval_s=0.01)
             cleanup.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(asyncio.shield(cleanup), timeout=8)
         else:
+            cleanup = asyncio.create_task(
+                app_server._stop_codex_model_discovery_process(discovery)
+            )
             await asyncio.wait_for(asyncio.shield(cleanup), timeout=2)
 
         assert not _proc.process_alive(child_pid)

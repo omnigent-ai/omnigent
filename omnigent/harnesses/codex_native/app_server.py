@@ -1774,10 +1774,12 @@ async def _discovery_app_server_client(
         await client.connect()
         yield client
     finally:
-        if client is not None:
-            with contextlib.suppress(Exception):
-                await client.close()
-        await _stop_codex_model_discovery_process(discovery)
+        try:
+            if client is not None:
+                with contextlib.suppress(Exception):
+                    await client.close()
+        finally:
+            await _stop_codex_model_discovery_process(discovery)
 
 
 async def _start_codex_model_discovery_process(
