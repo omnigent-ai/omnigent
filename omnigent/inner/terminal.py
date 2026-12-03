@@ -1921,7 +1921,37 @@ class TerminalInstance:
                     with contextlib.suppress(BaseException):
                         await await_cleanup_task(broker_task)
                     raise
-            cli_path = shutil.which(self.command) or self.command
+        selected_cli_path: str | None = None
+        namespace_pending = (
+            sandbox_for_launcher is not None
+            and sandbox_for_launcher.active
+            and sandbox_for_launcher.copy_on_write_namespace is not None
+        )
+        if self.name == "claude" and not IS_WINDOWS and not namespace_pending:
+            # This is the first point with the pane environment after its filters.
+            from omnigent.host.harness_startup import claude_terminal_launch_check
+
+            launch_check = await asyncio.to_thread(
+                claude_terminal_launch_check,
+                self.command,
+                self.args,
+                environ=env,
+                cwd=Path(effective_cwd),
+                probe_version=not (
+                    sandbox_for_launcher is not None and sandbox_for_launcher.active
+                ),
+            )
+            if launch_check.status == "missing":
+                launch_problem = launch_check.reason or "configured launch command was not found"
+                raise OmnigentError(
+                    f"Configured Claude launch is unavailable: {launch_problem}",
+                    code=ErrorCode.HARNESS_NOT_CONFIGURED,
+                )
+            selected_cli_path = launch_check.resolved_path
+            if launch_check.status == "deferred":
+                logger.debug("Claude terminal launch check deferred to shell resolution")
+        if sandbox_for_launcher is not None and sandbox_for_launcher.active:
+            cli_path = selected_cli_path or shutil.which(self.command) or self.command
             if sandbox_for_launcher.copy_on_write_namespace:
                 host_cwd = "/"
             launcher_path = await self._create_exec_launcher(

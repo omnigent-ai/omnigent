@@ -10445,14 +10445,18 @@ async def _auto_create_claude_terminal(
     # appends below, so the ``--`` stays first). Identity by default. This is
     # the same resolver the local-CLI native launch uses (see cli_native.py), so
     # both terminal-creation paths honour one config surface.
-    from omnigent.config import load_effective_config  # noqa: FlagLocalImports
     from omnigent.harness_startup_config import (  # noqa: FlagLocalImports
         resolve_harness_args,
-        resolve_harness_command,
+        resolve_harness_startup,
     )
 
-    _harness_cfg = load_effective_config(workspace=workspace)
-    launch_command = resolve_harness_command("claude-native", default="claude", cfg=_harness_cfg)
+    _harness_cfg, launch_command, base_launch_args = resolve_harness_startup(
+        "claude-native",
+        default="claude",
+        workspace=workspace,
+        cli_args=tuple(base_claude_args),
+        environ=os.environ,
+    )
     claude_terminal_env_unset = _claude_terminal_env_unset(claude_config)
 
     def claude_terminal_spec(
@@ -10490,7 +10494,7 @@ async def _auto_create_claude_terminal(
     offer_claim: tuple[Path, dict[str, str]] | None = None
     if _CLAUDE_AUTO_MEMORY_OFF_ENV in claude_auto_memory_env and not launch_metadata.has_parent:
         offer_spec = claude_terminal_spec(
-            resolve_harness_args("claude-native", tuple(base_claude_args), cfg=_harness_cfg),
+            base_launch_args,
             dict(claude_auto_memory_env),
         )
         offer_env = _claude_terminal_launch_env(offer_spec)

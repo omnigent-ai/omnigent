@@ -33,16 +33,36 @@ _GLOBAL_CONFIG_PATH = Path.home() / ".omnigent" / "config.yaml"
 _LOCAL_CONFIG_RELPATH = Path(".omnigent") / "config.yaml"
 
 
-def global_config_path(default_path: Path | None = None) -> Path:
-    """Return the effective user-level config path."""
-    if config_home := os.environ.get(_CONFIG_HOME_ENV_VAR):
+def global_config_path(
+    default_path: Path | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Return the effective user-level config path.
+
+    :param default_path: Fallback path when no config home is set.
+    :param environ: Environment to resolve selectors from, or ``None`` to use
+        the current process environment and its import-time home default.
+    """
+    env = os.environ if environ is None else environ
+    if config_home := env.get(_CONFIG_HOME_ENV_VAR):
         return Path(config_home) / "config.yaml"
+    if environ is not None and (home := env.get("HOME")):
+        return Path(home) / ".omnigent" / "config.yaml"
     return default_path or _GLOBAL_CONFIG_PATH
 
 
-def load_global_config(path: Path | None = None) -> _Config:
-    """Load the user-level config, returning an empty mapping when absent."""
-    resolved_path = path or global_config_path()
+def load_global_config(
+    path: Path | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> _Config:
+    """Load the user-level config, returning an empty mapping when absent.
+
+    :param path: Explicit file path, or ``None`` to resolve it from *environ*.
+    :param environ: Environment used for config-home and home-directory selectors.
+    """
+    resolved_path = path or global_config_path(environ=environ)
     if not resolved_path.exists():
         return {}
     with resolved_path.open() as config_file:
@@ -218,16 +238,18 @@ def load_effective_config(
     workspace: str | Path | None = None,
     preference_context: PreferenceContext | None = None,
     preference_layers: Sequence[PreferenceLayer] = (),
+    environ: Mapping[str, str] | None = None,
 ) -> _Config:
     """Merge global and project config, preserving user-owned launch settings.
 
     Project values take precedence except for server selection and harness
     executables and arguments. When supplied, *workspace* selects the project
-    config directory instead of the process cwd.
+    config directory instead of the process cwd. *environ* supplies user-level
+    config path selectors without changing process-global state.
     """
     local_path = Path(workspace) / _LOCAL_CONFIG_RELPATH if workspace is not None else None
     return resolve_effective_config(
-        load_global_config(),
+        load_global_config() if environ is None else load_global_config(environ=environ),
         load_local_config(local_path),
         preference_context=preference_context,
         preference_layers=preference_layers,

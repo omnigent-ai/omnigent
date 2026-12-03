@@ -517,6 +517,154 @@ def test_auth_aware_native_harness_launch_gate_stays_binary_only(
     assert harness_is_configured("opencode-native") is True
 
 
+@pytest.fixture
+def _claude_launch_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, dict]:
+    """Isolate PATH and the launch config so only executables written here resolve.
+
+    :returns: The PATH directory and the config dict ``describe_harness_startup`` reads.
+    """
+    from omnigent import _platform
+
+    bin_dir = tmp_path / "launch-bin"
+    # The picker map also requires a usable tmux for native harnesses.
+    _write_fake_executable(bin_dir, "tmux", "tmux 3.6a")
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.delenv("OMNIGENT_CLAUDE_PATH", raising=False)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: ())
+    config: dict = {"harness": {}}
+    # This matrix isolates binary selection; credential precedence has separate coverage.
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_readiness._family_provider_configured", lambda _h: True
+    )
+    return bin_dir, config
+
+
+_CUSTOM_LAUNCH = {"command": "custom-launcher", "args": ["--"]}
+_ENV_WRAPPED_CUSTOM = {"command": "env", "args": ["WRAPPER_MODE=custom", "custom-launcher", "--"]}
+
+
+@pytest.mark.parametrize(
+    ("entry", "executables", "claude_path", "picker_state", "missing_command"),
+    [
+        pytest.param(_CUSTOM_LAUNCH, {"custom-launcher": None}, None, True, None, id="launcher"),
+        pytest.param(
+            _ENV_WRAPPED_CUSTOM,
+            {"env": None, "custom-launcher": None},
+            None,
+            True,
+            None,
+            id="env-wrapped-launcher",
+        ),
+        pytest.param(
+            _CUSTOM_LAUNCH, {}, None, True, "custom-launcher", id="launcher-resolution-deferred"
+        ),
+        pytest.param(
+            {"command": "/missing-directory/env", "args": ["custom-launcher"]},
+            {"custom-launcher": None},
+            None,
+            HARNESS_BINARY_MISSING,
+            "/missing-directory/env",
+            id="launcher-wrapper-path-missing",
+        ),
+        pytest.param(
+            {"command": "env", "args": ["CLAUDE_CONFIG_DIR=/srv/claude", "claude"]},
+            {"env": None},
+            None,
+            True,
+            "claude",
+            id="env-wrapped-claude-deferred",
+        ),
+        pytest.param(
+            {"command": "env", "args": ["-C", "/tmp", "claude"]},
+            {"env": None},
+            None,
+            True,
+            "claude",
+            id="chdir-wrapped-claude-deferred",
+        ),
+        pytest.param(
+            {"command": "env", "args": ["-S", "CLAUDE_CONFIG_DIR=/srv/claude claude"]},
+            {"env": None},
+            None,
+            True,
+            "claude",
+            id="split-string-wrapped-claude-deferred",
+        ),
+        pytest.param(
+            {"command": "env", "args": ["env", "claude"]},
+            {"env": None},
+            None,
+            True,
+            "claude",
+            id="nested-env-wrapped-claude-deferred",
+        ),
+        pytest.param(
+            {"command": "env", "args": ["-C", "/tmp", "claude"]},
+            {"env": None, "claude": "1.0.0 (Claude Code)"},
+            None,
+            True,
+            "claude",
+            id="chdir-wrapped-version-checked-in-pane",
+        ),
+        pytest.param(
+            None,
+            {"custom-launcher": None},
+            None,
+            HARNESS_BINARY_MISSING,
+            "claude",
+            id="no-override",
+        ),
+        pytest.param(
+            _CUSTOM_LAUNCH,
+            {"custom-launcher": None},
+            "/missing/claude",
+            HARNESS_BINARY_MISSING,
+            "claude",
+            id="claude-path-wins",
+        ),
+    ],
+)
+def test_native_claude_gate_checks_the_configured_launch_command(
+    _claude_launch_config: tuple[Path, dict],
+    monkeypatch: pytest.MonkeyPatch,
+    entry: dict | None,
+    executables: dict[str, str | None],
+    claude_path: str | None,
+    picker_state: bool | str,
+    missing_command: str | None,
+) -> None:
+    """A configured launcher, not ``claude``, gates a native Claude launch.
+
+    A user config can launch native Claude through its own launcher,
+    which installs the Claude Code it runs, so a host without ``claude`` on
+    PATH can still start the session. Session-dependent wrappers remain
+    selectable but unverified here; the actual pane checks a resolved Claude's
+    version. The conservative dispatch check still names its required binary,
+    while missing outer wrappers and the bare default remain unavailable.
+    """
+    bin_dir, config = _claude_launch_config
+    for name, output in executables.items():
+        _write_fake_executable(bin_dir, name, output)
+    if entry is not None:
+        config["harness"]["claude-native"] = entry
+    if claude_path is not None:
+        monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", claude_path)
+    (Path(os.environ["OMNIGENT_CONFIG_HOME"]) / "config.yaml").write_text(yaml.safe_dump(config))
+
+    for harness in ("claude-native", "native-claude"):
+        assert harness_is_configured(harness) is (picker_state is True)
+    # Launch frames and sub-agent dispatch name the canonical spelling.
+    missing_cli = hi.missing_harness_cli("claude-native")
+    assert (missing_cli.binary if missing_cli is not None else None) == missing_command
+    picker = configured_harness_map()
+    assert picker["claude-native"] == picker_state
+    hint = hi.harness_setup_hint("claude-native")
+    names_launcher = missing_command not in (None, "claude")
+    assert (
+        f"`{missing_command}`, the command harness.claude-native.command runs" in hint
+    ) is names_launcher
+
+
 def test_configured_harness_map_covers_all_spellings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
