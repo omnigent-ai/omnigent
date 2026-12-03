@@ -1708,3 +1708,56 @@ def test_usage_callback_does_not_register_for_a_per_user_flag(
         assert app.state.factory._turn_callbacks == []
     finally:
         app.state.factory.close()
+
+
+@pytest.mark.asyncio
+async def test_kpi_values_and_attribution_are_viewer_reads(make: Any, db_uri: str) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    paths = [
+        f"/v1/projects/{project}/kpis/values",
+        f"/v1/projects/{project}/factory/beta/spend/attribution",
+    ]
+    assert (
+        await client.put(
+            f"/v1/projects/{project}/kpis",
+            json={
+                "kpis": [
+                    {
+                        "name": "Spend",
+                        "metric": "spend_usd",
+                        "why": "Stay within budget.",
+                        "target": 10,
+                        "direction": "at_most",
+                    }
+                ]
+            },
+        )
+    ).status_code == 200
+    for path in paths:
+        assert (await client.get(path)).status_code == 200
+        for days in (0, 401):
+            assert (await client.get(path, params={"days": days})).status_code == 422
+        assert (await client.get(path, headers={"X-Forwarded-Email": BOB})).status_code in {
+            403,
+            404,
+        }
+    runtime = app.state.factory
+    entity = runtime.project(project)
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
+    for path in paths:
+        response = await client.get(path, headers={"X-Forwarded-Email": BOB})
+        assert response.status_code == 200, response.text
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversation = conversations.create_conversation(project_id=project)
+    provider = BetaToolProvider(runtime)
+    reply = await provider.call(conversation, "kpi_values_get", {"days": 7}, {"run_as": BOB})
+    assert not reply["isError"], reply
+    assert json.loads(reply["result"]["output"])["kpis"][0]["value"] == 0
+    spend = await provider.call(conversation, "spend_attribution_get", {}, {"run_as": BOB})
+    assert not spend["isError"], spend
+    assert json.loads(spend["result"]["output"])["total_micros"] == 0
+    assert (await provider.call(conversation, "kpi_values_get", {"days": True}, {"run_as": BOB}))[
+        "isError"
+    ]
+    SqlProjectShareProvider(db_uri).revoke(entity, BOB, actor=ALICE)
+    assert (await provider.call(conversation, "kpi_values_get", {}, {"run_as": BOB}))["isError"]
