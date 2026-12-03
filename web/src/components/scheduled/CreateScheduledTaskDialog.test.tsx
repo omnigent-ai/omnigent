@@ -50,6 +50,7 @@ import {
   renderTriggerPrompt,
   splitTriggerPrompt,
   stripTriggerHeader,
+  TRIGGER_SOURCES,
   triggerPromptSource,
   updateTriggerWorkerSettings,
   type TriggerSource,
@@ -3932,6 +3933,7 @@ describe("automation trigger type", () => {
     ["GitHub", "github", "acme/app"],
     ["Linear", "linear", "ENG"],
     ["PagerDuty", "pagerduty", "Checkout API"],
+    ["Google Calendar", "google_calendar", "team@example.com"],
   ])(
     "defaults to Schedule and creates a %s trigger from the selector",
     async (label, source, scope) => {
@@ -4155,7 +4157,7 @@ describe("automation trigger type", () => {
       );
       fireEvent.keyDown(screen.getByLabelText("Trigger type"), { key: "Enter" });
       await screen.findByRole("listbox");
-      for (const label of ["Jira", "Slack", "GitHub", "Linear", "PagerDuty"]) {
+      for (const label of ["Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar"]) {
         expect(screen.getByRole("option", { name: label })).toHaveAttribute(
           "aria-disabled",
           "true",
@@ -4174,7 +4176,7 @@ describe("automation trigger type", () => {
     expect(trigger.querySelector("svg.lucide-clock")).not.toBeNull();
     fireEvent.keyDown(trigger, { key: "Enter" });
     await screen.findByRole("listbox");
-    for (const option of ["schedule", "jira", "slack", "github", "linear", "pagerduty"]) {
+    for (const option of ["schedule", ...TRIGGER_SOURCES]) {
       expect(screen.getByTestId(`task-trigger-type-${option}`).querySelector("svg")).not.toBeNull();
     }
     fireEvent.click(screen.getByRole("option", { name: "PagerDuty" }));
@@ -4214,7 +4216,7 @@ describe("automation trigger type", () => {
       fireEvent.keyDown(screen.getByLabelText("Trigger type"), { key: "Enter" });
       await screen.findByRole("listbox");
       expect(screen.queryByRole("option", { name: "Schedule" })).not.toBeInTheDocument();
-      for (const label of ["Jira", "Slack", "GitHub", "Linear", "PagerDuty"]) {
+      for (const label of ["Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar"]) {
         expect(screen.getByRole("option", { name: label })).toBeInTheDocument();
       }
     });
@@ -5276,6 +5278,51 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     );
     expect(prompt).toContain(
       'Add a note "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" to each incident',
+    );
+  });
+
+  it("builds a Google Calendar trigger on the primary calendar, with link-back off", async () => {
+    renderTrigger("google_calendar");
+    expect(screen.getByTestId("task-name-input")).toHaveValue("Google Calendar events");
+    // The calendar is part of the event, so it has no operator and conditions open with "where".
+    expect(screen.getByTestId("task-trigger-builder")).toHaveTextContent(
+      "Invite receivedon calendar",
+    );
+    expect(screen.queryByTestId("task-trigger-scope-operator")).not.toBeInTheDocument();
+    // Most owners watch their own calendar, and a description is shared with guests.
+    expect(screen.getByTestId("task-trigger-scope")).toHaveValue("primary");
+    expect(screen.getByTestId("task-trigger-link-back")).not.toBeChecked();
+    expectWarningMessage(
+      "task-trigger-untrusted-note",
+      "Anyone who can invite you to an event on this calendar may direct the agent",
+    );
+    expectWarningMessage(
+      "task-trigger-tools-note",
+      "This only works if the agent has a Google Calendar MCP server where this task runs.",
+    );
+    fireEvent.click(screen.getByTestId("task-trigger-add-condition"));
+    fireEvent.click(screen.getByTestId("task-trigger-add-condition"));
+    expect(screen.getByTestId("task-trigger-condition-0")).toHaveTextContent(/^whereTitlecontains/);
+    expect(screen.getByTestId("task-trigger-condition-1")).toHaveTextContent(/^andTitlecontains/);
+    fireEvent.click(screen.getByTestId("task-trigger-condition-1-remove"));
+    pick("task-trigger-condition-0-field", "task-trigger-condition-0-field-external");
+    expect(screen.queryByTestId("task-trigger-condition-0-value")).not.toBeInTheDocument();
+    // Switching to the other event keeps the calendar and the condition.
+    pick("task-trigger-event", "task-trigger-event-ended");
+    expectWarningMessage(
+      "task-trigger-untrusted-note",
+      "Anyone who can add an event to this calendar may direct the agent",
+    );
+    fireEvent.click(screen.getByTestId("task-trigger-link-back"));
+    type("task-trigger-instructions", "Draft a follow-up email.");
+
+    const prompt = await submittedPrompt();
+    expect(mutateAsync.mock.calls[0][0].templateId).toBe("google_calendar");
+    expect(prompt).toContain(
+      "Watch: Google Calendar meetings on your primary calendar that have an attendee outside your email domain, once each one ends",
+    );
+    expect(prompt).toContain(
+      'add a line "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" to the end of its event\'s description',
     );
   });
 
