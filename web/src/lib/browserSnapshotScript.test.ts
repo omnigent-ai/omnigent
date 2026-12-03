@@ -4,10 +4,11 @@ import { buildBrowserActionScript } from "../../electron/src/browserActionScript
 
 beforeAll(() => {
   // jsdom lays nothing out: every element gets a box, as rendered ones have, except a
-  // display: contents one, which has none of its own (a 0x0 rect, as in a browser). A
+  // display: contents or zero-width one, which has none (a 0x0 rect, as in a browser). A
   // test places one with data-x / data-y (viewport coordinates).
   Element.prototype.getBoundingClientRect = function box(this: Element) {
-    const size = getComputedStyle(this).display === "contents" ? 0 : 10;
+    const style = getComputedStyle(this);
+    const size = style.display === "contents" || style.width === "0px" ? 0 : 10;
     const x = Number(this.getAttribute("data-x") ?? 0);
     const y = Number(this.getAttribute("data-y") ?? 0);
     return {
@@ -68,7 +69,8 @@ describe("the page snapshot", () => {
       '<div role="switch" aria-label="Dark" aria-checked="true"></div>' +
       '<input aria-label="Name" value="Ada">' +
       '<textarea aria-label="Note">Hi</textarea>' +
-      '<input type="password" aria-label="Secret" value="hunter2">';
+      '<input type="password" aria-label="Secret" value="hunter2">' +
+      '<select aria-label="Account"><option>dev</option><option selected>staging</option></select>';
     const tree = snapshot();
     expect(tree).toContain('- checkbox "Agree" [checked] [ref=1]');
     expect(tree).toContain('- radio "Small" [unchecked] [ref=2]');
@@ -77,6 +79,71 @@ describe("the page snapshot", () => {
     expect(tree).toContain('- textbox "Note" [value="Hi"] [ref=5]');
     expect(tree).toContain('- textbox "Secret" [ref=6]');
     expect(tree).not.toContain("hunter2");
+    expect(tree).toContain('- combobox "Account" [value="staging"] [ref=7]');
+  });
+
+  it("gives a ref to a custom menu's shown choice when only a hidden copy has option roles", () => {
+    // A virtual antd Select's open menu: its option roles are on a 0x0 copy for screen readers.
+    document.body.innerHTML =
+      '<div class="ant-select-dropdown">' +
+      '<div role="listbox" id="region_list" style="height: 0; width: 0; overflow: hidden">' +
+      '<div aria-label="us-east-1" role="option" id="region_list_0" aria-selected="false">us-east-1</div>' +
+      '<div aria-label="us-west-2" role="option" id="region_list_1" aria-selected="false">us-west-2</div>' +
+      "</div>" +
+      ["us-east-1", "us-west-2", "eu-west-1"]
+        .map(
+          (region) =>
+            `<div class="ant-select-item ant-select-item-option" title="${region}">` +
+            `<div class="ant-select-item-option-content">${region}</div></div>`,
+        )
+        .join("") +
+      "</div>";
+    const tree = snapshot();
+    expect(tree).toMatch(/"us-west-2".*\[ref=\d+\]/);
+    const ref = tree.match(/"us-west-2".*\[ref=(\d+)\]/)?.[1];
+    const refs = (window as unknown as { __omni_refs__: Map<number, WeakRef<Element>> })
+      .__omni_refs__;
+    expect(refs.get(Number(ref))?.deref()?.closest('[title="us-west-2"]')).not.toBeNull();
+  });
+
+  it("walks into a box with no size that lets what it holds show, as a popup's portal does", () => {
+    // antd mounts its menu, absolutely placed, in a div of no height under body.
+    const row = (region: string) =>
+      `<div class="ant-select-item ant-select-item-option" title="${region}">` +
+      `<div class="ant-select-item-option-content">${region}</div></div>`;
+    document.body.innerHTML =
+      '<div style="width: 0"><div class="ant-select-dropdown"><div>' +
+      '<div role="listbox" style="height: 0; width: 0; overflow: hidden">' +
+      '<div aria-label="us-east-1" role="option"></div><div aria-label="us-west-2" role="option"></div></div>' +
+      `<div class="ant-select-dropdown-list">${row("us-east-1")}${row("us-west-2")}</div>` +
+      "</div></div></div>" +
+      '<div style="width: 0; overflow: hidden"><button>Clipped</button></div>';
+    expect(snapshot()).toBe(
+      ['- option "us-east-1" [ref=1]', '- option "us-west-2" [ref=2]'].join("\n"),
+    );
+  });
+
+  it("doesn't list a menu's choices twice when its shown rows have option roles too", () => {
+    document.body.innerHTML =
+      '<div><div role="listbox" style="width: 0; overflow: hidden"><div role="option" aria-label="Red"></div></div>' +
+      '<div role="option" title="Red">Red</div><div role="option" title="Blue">Blue</div></div>';
+    expect(snapshot()).toBe(['- option "Red" [ref=1]', '- option "Blue" [ref=2]'].join("\n"));
+  });
+
+  it("names a select by its label, not its options, and says each option it has chosen", () => {
+    document.body.innerHTML =
+      '<label for="account">Account</label>' +
+      '<select id="account"><option>dev</option><option selected>staging</option></select>' +
+      "<label>Zones <select multiple><option selected>a</option><option>b</option>" +
+      '<option selected value="c">Zone C</option></select></label>';
+    expect(snapshot()).toBe(
+      [
+        '- label "Account" [ref=1]',
+        '- combobox "Account" [value="staging"] [ref=2]',
+        '- label "Zones" [ref=3]',
+        '  - combobox "Zones" [value="a, Zone C"] [ref=4]',
+      ].join("\n"),
+    );
   });
 
   it("never gives the value of a field the page masks as a secret", () => {

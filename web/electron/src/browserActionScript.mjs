@@ -195,6 +195,8 @@ const SNAPSHOT_JS = `(() => {
       if (ttl) return ttl;
     }
     const tag = el.tagName && el.tagName.toLowerCase();
+    // A select is named by its labels, not its options' text: what it's set to is its state.
+    if (tag === 'select') return depth === 0 && el.labels ? [...el.labels].map((label) => getName(label, 1, budget)).join(' ').trim().replace(/\\s+/g, ' ').slice(0, 80) : '';
     // A button-like input is named by its value; a field's value is its state (below).
     if (tag === 'input' && el.value && /^(submit|button|reset)$/i.test(el.type)) return String(el.value).slice(0, 80);
     let text = '';
@@ -224,7 +226,8 @@ const SNAPSHOT_JS = `(() => {
   }
 
   // What a control is set to, so the agent can check what it changed: checked state for
-  // checkboxes, radios and switches, and a filled field's value (never a password's).
+  // checkboxes, radios and switches, a filled field's value (never a password's), and the
+  // options a select has chosen.
   function getState(el, role) {
     const tag = el.tagName && el.tagName.toLowerCase();
     if (role === 'checkbox' || role === 'radio' || role === 'switch' || role === 'menuitemcheckbox' || role === 'menuitemradio') {
@@ -239,11 +242,9 @@ const SNAPSHOT_JS = `(() => {
     const field = tag === 'textarea' || (tag === 'input' && !/^(submit|button|reset|checkbox|radio|range|file|image|hidden|password)$/i.test(el.type || 'text'));
     // Whole, unlike a name: the agent compares it with what it typed. A very long one (a
     // pasted document) is cut, and says so. Never a secret's: one masked on screen.
-    if (field && el.value && !masked(el)) {
-      const value = String(el.value);
-      return ' [value=' + JSON.stringify(value.length > 2000 ? value.slice(0, 2000) + '…' : value) + ']';
-    }
-    return '';
+    const value = tag === 'select' ? [...el.selectedOptions].map((option) => option.label || option.value).join(', ')
+      : field && el.value && !masked(el) ? String(el.value) : '';
+    return value ? ' [value=' + JSON.stringify(value.length > 2000 ? value.slice(0, 2000) + '…' : value) + ']' : '';
   }
 
   // A field whose text the page hides as a password's: masked characters (text-security),
@@ -286,16 +287,47 @@ const SNAPSHOT_JS = `(() => {
     return '';
   }
 
+  // A virtual list (antd's Select) keeps its options' roles on a copy clipped to no size, for
+  // screen readers, and shows its choices as rows with no role: those rows are its options.
+  function shownRows(el) {
+    if (getRole(el) !== 'listbox' || !el.parentElement) return [];
+    const names = new Set([...el.querySelectorAll('[role="option"]')].map((option) => getName(option)).filter(Boolean));
+    const match = names.size > 0 && [...el.parentElement.querySelectorAll('[title]')].find((node) => !el.contains(node) && names.has(node.getAttribute('title')));
+    if (!match || !match.parentElement) return [];
+    return [...match.parentElement.children].filter((row) => {
+      const role = getRole(row);
+      return !row.contains(el) && (role === null || UNLISTED.has(role)) && isVisible(row, window.getComputedStyle(row));
+    });
+  }
+
   // Every element with a line, in page order, with the index of the nearest one above it
   // (-1 for none). Lines and refs are given once it's known which fit (see below).
   const entries = [];
+  function addEntry(el, role, name, depth, parent, contents) {
+    let line = '  '.repeat(depth) + '- ' + role;
+    if (name) line += ' ' + JSON.stringify(name);
+    line += getState(el, role);
+    const side = sideOf(el, contents);
+    if (side) line += ' [' + side + ']';
+    entries.push({ el, line, parent, side });
+  }
   function walk(el, depth, parent, namedAbove) {
     if (!(el instanceof Element)) return;
     const style = window.getComputedStyle(el);
     // A display: contents box has no box of its own (a 0x0 rect); its children still show,
     // and it keeps its role (a link styled so is still a link).
     const contents = style.display === 'contents';
-    if (!contents && !isVisible(el, style)) return;
+    if (!contents && !isVisible(el, style)) {
+      if (!el.getBoundingClientRect || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return;
+      // A box with no size still shows what overflows it (a portal around an absolutely
+      // placed popup), unless it clips it.
+      if (!/hidden|clip|scroll|auto/.test(style.overflow || '')) {
+        for (const child of el.children) walk(child, depth, parent, namedAbove);
+        return;
+      }
+      for (const row of shownRows(el)) addEntry(row, 'option', nameOf(row, 'option'), depth, parent, false);
+      return;
+    }
     const role = getRole(el);
     const listed = role !== null && !UNLISTED.has(role);
     const name = listed ? nameOf(el, role) : '';
@@ -306,12 +338,7 @@ const SNAPSHOT_JS = `(() => {
     let index = parent;
     if (picked) {
       index = entries.length;
-      let line = '  '.repeat(depth) + '- ' + role;
-      if (name) line += ' ' + JSON.stringify(name);
-      line += getState(el, role);
-      const side = sideOf(el, contents);
-      if (side) line += ' [' + side + ']';
-      entries.push({ el, line, parent, side });
+      addEntry(el, role, name, depth, parent, contents);
     }
     const childDepth = picked ? depth + 1 : depth;
     const childNamed = picked ? !!name : namedAbove;
