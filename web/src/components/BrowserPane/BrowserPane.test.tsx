@@ -689,6 +689,28 @@ describe("BrowserPane toolbar navigation + URL bar", () => {
     },
   );
 
+  it("shows no error when the user declines the shell's confirmation for a typed file", async () => {
+    const bridge = installBridge({
+      browserOpenOrNavigate: vi.fn().mockResolvedValue({
+        ok: false,
+        cancelled: true,
+        error: "Opening the local file was cancelled.",
+      }),
+    });
+    render(<BrowserPane conversationId="browser-tab:conv_cancel:one" agentBrowser={false} />);
+    const bar = screen.getByRole("textbox", { name: "Address bar" });
+    fireEvent.change(bar, { target: { value: "/work/site/index.html" } });
+    fireEvent.keyDown(bar, { key: "Enter" });
+    await waitFor(() => expect(bridge.browserOpenOrNavigate).toHaveBeenCalledTimes(1));
+    // Let the submission's promise chain settle before looking for a banner.
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.queryByText("Opening the local file was cancelled.")).not.toBeInTheDocument();
+  });
+
   it("reloads the page for desktop Reload from its toolbar, and passes it on elsewhere", async () => {
     desktop.enabled = true;
     const appReload = vi.fn();

@@ -52,6 +52,8 @@ export interface BrowserNavigationResult {
   retryWithFreshHost?: boolean;
   navigationRetryToken?: string;
   error?: string;
+  // The user declined a confirmation the shell showed, such as opening a local file.
+  cancelled?: boolean;
 }
 
 export function navigationHostOptions(hostId: string | null): BrowserHostOptions {
