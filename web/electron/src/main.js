@@ -27,6 +27,7 @@ const {
   nativeTheme,
   net,
   powerMonitor,
+  protocol,
   screen,
   session,
   shell,
@@ -80,6 +81,7 @@ const { registerServerAwayWatch, AWAY_BANNER_DELAY_MS } = require("./away_banner
 const { createReturnBanner } = require("./return_banner");
 const { createReconnectOverlay } = require("./reconnect_overlay");
 const { createBrowserViewRegistry } = require("./browserViewRegistry");
+const { LOCAL_FILE_SCHEME, LOCAL_FILE_SCHEME_PRIVILEGES } = require("./browserLocalFiles");
 const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
 const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
@@ -4698,6 +4700,37 @@ function guardAgentPartitionRequests(partition, registry) {
   );
 }
 
+// Privileged schemes must be registered before the app is ready.
+protocol.registerSchemesAsPrivileged([
+  { scheme: LOCAL_FILE_SCHEME, privileges: LOCAL_FILE_SCHEME_PRIVILEGES },
+]);
+
+const localFileSessions = new WeakSet();
+
+/** Serve the local files the user approved for this partition, and nothing else. */
+function serveApprovedLocalFiles(partition, registry) {
+  const ses = session.fromPartition(partition);
+  if (localFileSessions.has(ses)) return;
+  localFileSessions.add(ses);
+  ses.protocol.handle(LOCAL_FILE_SCHEME, async (request) => {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response(null, { status: 405 });
+    }
+    const resolved = await registry.resolveLocalFileRequest(partition, request.url);
+    if (!resolved.ok) return new Response("Not found", { status: resolved.status });
+    const response = await net.fetch(pathToFileURL(resolved.filePath).href, {
+      bypassCustomProtocolHandlers: true,
+    });
+    const headers = new Headers(response.headers);
+    // Edits on disk show on reload.
+    headers.set("Cache-Control", "no-store");
+    return new Response(request.method === "HEAD" ? null : response.body, {
+      status: response.status,
+      headers,
+    });
+  });
+}
+
 /**
  * Main-owned recovery scope for a loopback preview request, excluding the
  * renderer-supplied host match that decides whether this session may ask.
@@ -4810,6 +4843,7 @@ function createBrowserRegistryForWindow(win) {
         });
       }
       guardAgentPartitionRequests(opts.webPreferences.partition, registry);
+      serveApprovedLocalFiles(opts.webPreferences.partition, registry);
       return view;
     },
     // Resolve and look up proxies through the view's own Chromium session, so

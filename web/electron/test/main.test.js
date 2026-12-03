@@ -360,6 +360,7 @@ function loadNavigationHarness({
   }
 
   const electron = {
+    protocol: { registerSchemesAsPrivileged: () => {} },
     app: {
       isPackaged,
       getPath: () => userData,
@@ -2627,6 +2628,7 @@ describe("browser permission wiring", () => {
             const ses = {
               setPermissionRequestHandler: (handler) => (ses.request = handler),
               setPermissionCheckHandler: (handler) => (ses.check = handler),
+              protocol: { handle() {} },
               webRequest: {
                 onBeforeRequest() {},
                 onBeforeSendHeaders() {},
@@ -2706,6 +2708,7 @@ describe("browser permission wiring", () => {
       h.electron.session.fromPartition = () => ({
         setPermissionRequestHandler() {},
         setPermissionCheckHandler() {},
+        protocol: { handle() {} },
         webRequest: { onBeforeRequest() {}, onBeforeSendHeaders() {}, onHeadersReceived() {} },
       });
       const preloads = [];
@@ -2740,6 +2743,7 @@ describe("browser permission wiring", () => {
             dns: { ...dns },
             setPermissionRequestHandler() {},
             setPermissionCheckHandler() {},
+            protocol: { handle() {} },
             webRequest: {
               onBeforeRequest: (filter, fn) => ses.installs.push(["request", filter, fn]),
               onBeforeSendHeaders: (filter, fn) => ses.installs.push(["sendHeaders", filter, fn]),
@@ -3674,6 +3678,7 @@ describe("browser view detach on main-frame navigation (src/main.js)", () => {
         h.electron.session.fromPartition = () => ({
           setPermissionRequestHandler() {},
           setPermissionCheckHandler() {},
+          protocol: { handle() {} },
           webRequest: { onBeforeRequest() {}, onBeforeSendHeaders() {}, onHeadersReceived() {} },
         });
         h.electron.createWebContentsView = () => {

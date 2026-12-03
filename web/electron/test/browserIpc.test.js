@@ -598,6 +598,7 @@ function setup({
   chromeCookieStore,
   platform = "darwin",
   confirmCookieImport = async () => true,
+  confirmLocalFile,
   getWindowForEvent = () => null,
   getAgentContextForEvent,
   showsServerForEvent,
@@ -614,6 +615,7 @@ function setup({
     chromeCookieStore,
     platform,
     confirmCookieImport,
+    confirmLocalFile,
     getWindowForEvent,
     getAgentContextForEvent,
     showsServerForEvent,
@@ -666,6 +668,98 @@ for (const initialUrl of ["", "about:blank"]) {
     });
   }
 }
+
+describe("browser IPC local files", () => {
+  const PAGE = "omnigent-local://grant1/index.html";
+  const FILE = "file:///work/site/index.html";
+
+  function localSetup({ openLocalFile, confirmLocalFile = async () => true } = {}) {
+    const window = { id: "window-1" };
+    const ctx = setup({
+      conversationId: null,
+      confirmLocalFile,
+      getWindowForEvent: () => window,
+    });
+    const navigated = [];
+    const checked = [];
+    Object.assign(ctx.registry, {
+      openLocalFile,
+      displayUrl: (_id, url) => (url.startsWith("omnigent-local://grant1/") ? FILE : url),
+      checkAgentNavigation: async (_id, url) => {
+        checked.push(url);
+        return { ok: true };
+      },
+    });
+    const open = ctx.registry.openOrNavigate;
+    ctx.registry.openOrNavigate = (id, url, ...rest) => {
+      navigated.push(url);
+      return open(id, url, ...rest);
+    };
+    const navigate = (url) =>
+      ctx.ipcMain.invoke("omnigent:browser-open-or-navigate", ctx.event, {
+        conversationId: "conv_1",
+        url,
+      });
+    return { ...ctx, window, navigated, checked, navigate };
+  }
+
+  it("asks main's confirmation, then loads the local page and reports its file URL", async () => {
+    const prompts = [];
+    const ctx = localSetup({
+      openLocalFile: async (id, url, confirm) => {
+        assert.deepEqual([id, url], ["conv_1", FILE]);
+        const approved = await confirm({ filePath: "/work/site/index.html", scope: "folder" });
+        return approved ? { ok: true, url: PAGE } : { ok: false, error: "cancelled" };
+      },
+      confirmLocalFile: async (request) => {
+        prompts.push(request);
+        return true;
+      },
+    });
+    const result = await ctx.navigate(FILE);
+    assert.equal(result.ok, true);
+    assert.deepEqual(prompts, [
+      { filePath: "/work/site/index.html", scope: "folder", parentWindow: ctx.window },
+    ]);
+    assert.deepEqual(ctx.checked, [PAGE], "the policy still judges the local page URL");
+    assert.deepEqual(ctx.navigated, [PAGE]);
+
+    const page = ctx.registry.get("conv_1").view.webContents;
+    page.emit("did-navigate", PAGE);
+    const changed = ctx.sent.filter((s) => s.channel === "browser-url-changed").at(-1);
+    assert.equal(changed.payload.url, FILE, "the URL bar shows the file address");
+    page.getURL = () => PAGE;
+    const restored = ctx.ipcMain.invoke("omnigent:browser-has-view", ctx.event, {
+      conversationId: "conv_1",
+    });
+    assert.equal(restored.url, FILE);
+  });
+
+  it("opens nothing when the user cancels or the file is refused", async () => {
+    const ctx = localSetup({
+      openLocalFile: async (_id, _url, confirm) =>
+        (await confirm({}))
+          ? { ok: true, url: PAGE }
+          : { ok: false, error: "Opening was cancelled." },
+      confirmLocalFile: async () => false,
+    });
+    assert.deepEqual(await ctx.navigate(FILE), {
+      ok: false,
+      created: false,
+      error: "Opening was cancelled.",
+    });
+    assert.deepEqual(ctx.navigated, []);
+    assert.deepEqual(ctx.checked, []);
+  });
+
+  it("leaves web URLs to the URL policy without asking about files", async () => {
+    const ctx = localSetup({
+      openLocalFile: async () => assert.fail("a web URL is not a local file"),
+    });
+    assert.equal((await ctx.navigate("https://example.com/")).ok, true);
+    assert.deepEqual(ctx.navigated, ["https://example.com/"]);
+  });
+});
 
 it("does not mistake subframe loading for an initial main-frame navigation", () => {
   const webContents = makeWebContents({ url: "about:blank" });

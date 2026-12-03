@@ -592,8 +592,9 @@ function makeEventCapturingRegistry(extra = {}) {
     externalOpens,
     menus,
     copyCalls: () => copyCalls,
-    fire: (event, targetUrl) => {
+    fire: (event, targetUrl, details = {}) => {
       const ev = {
+        ...details,
         url: targetUrl,
         prevented: false,
         preventDefault() {
@@ -1690,5 +1691,145 @@ describe("browserViewRegistry — overlay suppression (#3980)", () => {
     assert.deepEqual(ctx.registry.setSuppressed(true), { ok: true });
     assert.equal(ctx.registry.isSuppressed(), true);
     assert.equal(ctx.visibility.length, 0, "nothing to toggle with no active view");
+  });
+});
+
+describe("browserViewRegistry — local files", () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { pathToFileURL } = require("node:url");
+  const { createLocalFileGrants } = require("../src/browserLocalFiles");
+
+  let site;
+  beforeEach(() => {
+    site = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "registry-local-")));
+    fs.writeFileSync(path.join(site, "index.html"), "<p>home</p>");
+    fs.writeFileSync(path.join(site, "about.html"), "<p>about</p>");
+  });
+
+  function localRegistry() {
+    let next = 0;
+    const localFiles = createLocalFileGrants({ randomId: () => `grant${++next}` });
+    return makeEventCapturingRegistry({ localFiles });
+  }
+  const fileUrl = (name) => pathToFileURL(path.join(site, name)).href;
+
+  it("opens a local file only after the confirmation approves it", async () => {
+    const { registry } = localRegistry();
+    const asked = [];
+    const refused = await registry.openLocalFile("conv", fileUrl("index.html"), async (grant) => {
+      asked.push(grant);
+      return false;
+    });
+    assert.deepEqual(refused, {
+      ok: false,
+      cancelled: true,
+      error: "Opening the local file was cancelled.",
+    });
+    assert.deepEqual(asked, [
+      { ok: true, filePath: path.join(site, "index.html"), root: site, scope: "folder" },
+    ]);
+    const opened = await registry.openLocalFile("conv", fileUrl("index.html"), async () => true);
+    assert.deepEqual(opened, { ok: true, url: "omnigent-local://grant1/index.html" });
+    assert.equal(registry.displayUrl("conv", opened.url), fileUrl("index.html"));
+  });
+
+  it("reuses a grant for files it covers within the session, and asks again elsewhere", async () => {
+    const { registry } = localRegistry();
+    await registry.openLocalFile("conv", fileUrl("index.html"), async () => true);
+    const noPrompt = async () => assert.fail("a covered file must not ask again");
+    assert.deepEqual(await registry.openLocalFile("conv", fileUrl("about.html"), noPrompt), {
+      ok: true,
+      url: "omnigent-local://grant1/about.html",
+    });
+    // A session's tabs share its partition, and so its grants.
+    assert.equal(
+      (await registry.openLocalFile("browser-tab:conv:t1", fileUrl("about.html"), noPrompt)).url,
+      "omnigent-local://grant1/about.html",
+    );
+    let asked = 0;
+    await registry.openLocalFile("other", fileUrl("index.html"), async () => ++asked > 0);
+    assert.equal(asked, 1, "another session has its own grants");
+  });
+
+  it("shows one confirmation at a time and treats a failed prompt as cancel", async () => {
+    const { registry } = localRegistry();
+    let answer;
+    const first = registry.openLocalFile(
+      "conv",
+      fileUrl("index.html"),
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    await new Promise(setImmediate);
+    assert.deepEqual(
+      await registry.openLocalFile("conv", fileUrl("about.html"), async () => true),
+      {
+        ok: false,
+        error: "Another local file is waiting for your answer.",
+      },
+    );
+    answer(true);
+    assert.equal((await first).ok, true);
+    const failed = await registry.openLocalFile("other", fileUrl("index.html"), async () => {
+      throw new Error("dialog failed");
+    });
+    assert.equal(failed.cancelled, true);
+  });
+
+  it("returns the file check's error without asking", async () => {
+    const { registry } = localRegistry();
+    const result = await registry.openLocalFile(
+      "conv",
+      pathToFileURL(path.join(site, "missing.html")).href,
+      async () => assert.fail("must not ask"),
+    );
+    assert.match(result.error, /File not found/);
+  });
+
+  it("loads granted local pages and blocks ungranted ones on every hop", async () => {
+    const { registry, fire, windowOpen, loaded, sent } = localRegistry();
+    const { url } = await registry.openLocalFile("conv", fileUrl("index.html"), async () => true);
+    assert.equal(registry.openOrNavigate("conv", url, undefined, { agent: true }).ok, true);
+    assert.deepEqual(await registry.checkAgentNavigation("conv", url), { ok: true });
+    assert.equal(fire("will-navigate", "omnigent-local://grant1/about.html").prevented, false);
+    loaded.length = 0;
+    assert.deepEqual(windowOpen("omnigent-local://grant1/about.html"), { action: "deny" });
+    assert.deepEqual(loaded, ["omnigent-local://grant1/about.html"], "opens in place");
+
+    const forged = "omnigent-local://guessed/index.html";
+    assert.equal(fire("will-navigate", forged).prevented, true);
+    assert.equal(fire("will-frame-navigate", forged, { isMainFrame: false }).prevented, true);
+    assert.match(sent.at(-1).payload.error, /was not opened in this session's browser tabs/);
+    assert.equal((await registry.checkAgentNavigation("conv", forged)).ok, false);
+    assert.equal(registry.openOrNavigate("conv", forged, undefined, { agent: true }).ok, false);
+    assert.equal(
+      (await registry.checkAgentNavigation("other", url)).ok,
+      false,
+      "another session cannot open this session's grant",
+    );
+  });
+
+  it("guards local pages even in a view without the agent URL policy", () => {
+    const { registry, fire } = localRegistry();
+    registry.openOrNavigate("conv", "https://intranet.example.com/", undefined, { force: true });
+    assert.equal(fire("will-navigate", "http://10.1.2.3/").prevented, false);
+    assert.equal(fire("will-navigate", "omnigent-local://guessed/index.html").prevented, true);
+  });
+
+  it("lets Chromium's PDF viewer load its subframes under the URL policy", () => {
+    const { registry, fire } = localRegistry();
+    registry.openOrNavigate("conv", "https://example.com/guide.pdf", undefined, { agent: true });
+    const viewer = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html";
+    assert.equal(fire("will-frame-navigate", viewer, { isMainFrame: false }).prevented, false);
+    assert.equal(fire("will-frame-navigate", viewer, { isMainFrame: true }).prevented, true);
+    assert.equal(
+      fire("will-frame-navigate", "chrome-extension://other/index.html", { isMainFrame: false })
+        .prevented,
+      true,
+    );
   });
 });

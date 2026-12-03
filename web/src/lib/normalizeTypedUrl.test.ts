@@ -27,4 +27,19 @@ describe("normalizeTypedUrl", () => {
   it("trims surrounding whitespace", () => {
     expect(normalizeTypedUrl("  example.com  ")).toBe("https://example.com");
   });
+
+  it("keeps file URLs and turns absolute paths into file URLs", () => {
+    expect(normalizeTypedUrl("file:///Users/me/site/index.html")).toBe(
+      "file:///Users/me/site/index.html",
+    );
+    expect(normalizeTypedUrl(" /Users/me/My Site/index.html ")).toBe(
+      "file:///Users/me/My%20Site/index.html",
+    );
+    expect(normalizeTypedUrl("C:\\Users\\me\\guide.pdf")).toBe("file:///C:/Users/me/guide.pdf");
+    expect(normalizeTypedUrl("d:/docs/guide.pdf")).toBe("file:///d:/docs/guide.pdf");
+  });
+
+  it("does not treat a protocol-relative address as a file path", () => {
+    expect(normalizeTypedUrl("//example.com/x")).not.toMatch(/^file:/);
+  });
 });

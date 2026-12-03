@@ -1,0 +1,220 @@
+// Local HTML and PDF files in the embedded browser pane. A file opens only after
+// the user approves it in main; the grant serves that file (and, for HTML, its
+// folder) on a private scheme per browser partition so relative assets load.
+
+"use strict";
+
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { randomBytes } = require("node:crypto");
+const { fileURLToPath, pathToFileURL } = require("node:url");
+
+const LOCAL_FILE_SCHEME = "omnigent-local";
+
+// Standard + secure gives each grant its own origin with fetch, modules and storage.
+const LOCAL_FILE_SCHEME_PRIVILEGES = {
+  standard: true,
+  secure: true,
+  supportFetchAPI: true,
+  stream: true,
+};
+
+const HTML_EXTENSIONS = new Set([".html", ".htm", ".xhtml"]);
+const OPENABLE_EXTENSIONS = new Set([...HTML_EXTENSIONS, ".pdf"]);
+
+/** True for a `file:` URL the user may ask the pane to open. */
+function isFileUrl(url) {
+  return typeof url === "string" && /^file:/i.test(url.trim());
+}
+
+/** True for a URL on the pane's private local-file scheme. */
+function isLocalPageUrl(url) {
+  return typeof url === "string" && url.startsWith(`${LOCAL_FILE_SCHEME}://`);
+}
+
+function grantIdOf(url) {
+  if (!isLocalPageUrl(url) || !URL.canParse(url)) return null;
+  return new URL(url).hostname || null;
+}
+
+/** True if `child` is `parent` or inside it. */
+function isWithin(parent, child) {
+  const relative = path.relative(parent, child);
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/** True if any path segment below `root` is hidden, like `.git` or `.env`. */
+function hasHiddenSegment(root, filePath) {
+  return path
+    .relative(root, filePath)
+    .split(path.sep)
+    .some((segment) => segment.startsWith("."));
+}
+
+/**
+ * The confirmation shown before a local file opens. Pure, so its wording is testable.
+ *
+ * @param {{ filePath: string, root: string, scope: "folder" | "file" }} grant
+ * @returns {{ message: string, detail: string }}
+ */
+function buildLocalFilePrompt({ filePath, root, scope }) {
+  const name = path.basename(filePath);
+  const reach =
+    scope === "folder"
+      ? `Omnigent will show files from this folder and its subfolders, so the page's styles, scripts and images load:\n${root}`
+      : "Omnigent will show only this file.";
+  return {
+    message: `Open "${name}" in the Browser pane?`,
+    detail:
+      `${filePath}\n\n${reach}\n\n` +
+      "This session's browser tabs, and the agent working in them, can read what they show " +
+      "until you quit Omnigent. Hidden files and folders are never shown.",
+  };
+}
+
+/**
+ * Per-partition grants for local files the user approved.
+ *
+ * @param {{ randomId?: () => string, realpath?: (p: string) => Promise<string>,
+ *           stat?: (p: string) => Promise<import('node:fs').Stats>, homeDir?: () => string }} [deps]
+ */
+function createLocalFileGrants({
+  randomId = () => randomBytes(16).toString("hex"),
+  realpath = (filePath) => fs.promises.realpath(filePath),
+  stat = (filePath) => fs.promises.stat(filePath),
+  homeDir = () => os.homedir(),
+} = {}) {
+  const byPartition = new Map(); // partition -> Map<grantId, { id, root, file, scope }>
+
+  function grantsFor(partition) {
+    let grants = byPartition.get(partition);
+    if (!grants) {
+      grants = new Map();
+      byPartition.set(partition, grants);
+    }
+    return grants;
+  }
+
+  function covers(grant, filePath) {
+    if (grant.scope === "file") return grant.file === filePath;
+    return isWithin(grant.root, filePath) && !hasHiddenSegment(grant.root, filePath);
+  }
+
+  function pageUrl(grant, filePath) {
+    const segments = path.relative(grant.root, filePath).split(path.sep);
+    return `${LOCAL_FILE_SCHEME}://${grant.id}/${segments.map(encodeURIComponent).join("/")}`;
+  }
+
+  /**
+   * Check a typed `file:` URL: it must name an HTML or PDF file on this computer.
+   *
+   * @returns {Promise<{ ok: true, filePath: string, root: string, scope: "folder" | "file" }
+   *   | { ok: false, error: string }>}
+   */
+  async function inspect(fileUrl) {
+    let requested;
+    try {
+      const parsed = new URL(fileUrl.trim());
+      if (parsed.hostname && parsed.hostname !== "localhost") {
+        return { ok: false, error: "Only files on this computer can open in the Browser pane." };
+      }
+      parsed.hostname = "";
+      requested = fileURLToPath(parsed);
+    } catch {
+      return { ok: false, error: `Not a valid file address: ${fileUrl}` };
+    }
+    if (!OPENABLE_EXTENSIONS.has(path.extname(requested).toLowerCase())) {
+      return { ok: false, error: "Only HTML and PDF files open in the Browser pane." };
+    }
+    let filePath;
+    try {
+      filePath = await realpath(requested);
+      if (!(await stat(filePath)).isFile()) throw new Error("not a file");
+    } catch {
+      return { ok: false, error: `File not found: ${requested}` };
+    }
+    const folder = path.dirname(filePath);
+    // A page directly in the home folder or a drive root would expose all of it.
+    const broad = folder === path.parse(folder).root || folder === path.resolve(homeDir());
+    const html = HTML_EXTENSIONS.has(path.extname(filePath).toLowerCase());
+    return { ok: true, filePath, root: folder, scope: html && !broad ? "folder" : "file" };
+  }
+
+  /** The grant in `partition` that already covers `filePath`, or null. */
+  function find(partition, filePath) {
+    for (const grant of byPartition.get(partition)?.values() ?? []) {
+      if (covers(grant, filePath)) return grant;
+    }
+    return null;
+  }
+
+  /** Record an approved file and return its grant. */
+  function add(partition, { filePath, root, scope }) {
+    const grant = { id: randomId(), root, file: filePath, scope };
+    grantsFor(partition).set(grant.id, grant);
+    return grant;
+  }
+
+  /** True if `url` belongs to a grant in `partition`. */
+  function allows(partition, url) {
+    const id = grantIdOf(url);
+    return !!id && !!byPartition.get(partition)?.has(id);
+  }
+
+  /** The `file:` URL a local page shows the user, or null for any other URL. */
+  function displayUrl(partition, url) {
+    const id = grantIdOf(url);
+    const grant = id ? byPartition.get(partition)?.get(id) : null;
+    if (!grant) return null;
+    const { pathname, search, hash } = new URL(url);
+    const relative = decodeURIComponent(pathname).replace(/^\/+/, "");
+    return pathToFileURL(path.join(grant.root, relative)).href + search + hash;
+  }
+
+  /**
+   * The file a request on the local scheme reads, after symlinks, or a 404.
+   *
+   * @returns {Promise<{ ok: true, filePath: string } | { ok: false, status: number }>}
+   */
+  async function resolveRequest(partition, url) {
+    const id = grantIdOf(url);
+    const grant = id ? byPartition.get(partition)?.get(id) : null;
+    if (!grant) return { ok: false, status: 404 };
+    let relative;
+    try {
+      relative = decodeURIComponent(new URL(url).pathname).replace(/^\/+/, "");
+    } catch {
+      return { ok: false, status: 400 };
+    }
+    // Encoded separators or NUL could name a different path than the URL shows.
+    if (relative.includes("\0") || (path.sep === "\\" && relative.includes("\\"))) {
+      return { ok: false, status: 400 };
+    }
+    let target = path.join(grant.root, relative);
+    if (!isWithin(grant.root, target) || hasHiddenSegment(grant.root, target)) {
+      return { ok: false, status: 404 };
+    }
+    try {
+      if ((await stat(target)).isDirectory()) target = path.join(target, "index.html");
+      const filePath = await realpath(target);
+      if (!covers(grant, filePath) || !(await stat(filePath)).isFile()) {
+        return { ok: false, status: 404 };
+      }
+      return { ok: true, filePath };
+    } catch {
+      return { ok: false, status: 404 };
+    }
+  }
+
+  return { inspect, find, add, allows, displayUrl, pageUrl, resolveRequest };
+}
+
+module.exports = {
+  LOCAL_FILE_SCHEME,
+  LOCAL_FILE_SCHEME_PRIVILEGES,
+  buildLocalFilePrompt,
+  createLocalFileGrants,
+  isFileUrl,
+  isLocalPageUrl,
+};

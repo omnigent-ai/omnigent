@@ -24,6 +24,7 @@ const {
 const { routedGate, viewElsewhere } = require("./browserTabs");
 const { buildDesignModeScript } = require("./designModeScript");
 const { isBrowserViewFocused, registerDesignToolsIpc } = require("./designTools");
+const { buildLocalFilePrompt, isFileUrl } = require("./browserLocalFiles");
 
 const {
   SESSION_HOST_PROTOCOL,
@@ -121,6 +122,31 @@ async function askToImportChromeCookies({ host, scope, profileName, cookieCount,
   // desktop.
   let parent = null;
   if (parentWindow && !parentWindow.isDestroyed?.()) parent = parentWindow;
+  const { response } = parent
+    ? await dialog.showMessageBox(parent, options)
+    : await dialog.showMessageBox(options);
+  return response === 1;
+}
+
+/**
+ * Ask, in a native dialog the page can't draw over, before a local file opens in a pane.
+ *
+ * @param {{ filePath: string, root: string, scope: "folder" | "file",
+ *           parentWindow?: object | null }} request
+ * @returns {Promise<boolean>}
+ */
+async function askToOpenLocalFile({ parentWindow, ...grant }) {
+  const { dialog } = require("electron");
+  if (!dialog || typeof dialog.showMessageBox !== "function") return false;
+  const options = {
+    type: "question",
+    buttons: ["Cancel", "Open"],
+    defaultId: 1,
+    cancelId: 0,
+    noLink: true,
+    ...buildLocalFilePrompt(grant),
+  };
+  const parent = parentWindow && !parentWindow.isDestroyed?.() ? parentWindow : null;
   const { response } = parent
     ? await dialog.showMessageBox(parent, options)
     : await dialog.showMessageBox(options);
@@ -232,9 +258,9 @@ function goForward(wc) {
  * @param {Electron.WebContents} params.webContents
  * @param {(channel: string, payload: unknown) => void} params.send  window-scoped sender
  */
-function attachNavListeners({ conversationId, webContents, send }) {
+function attachNavListeners({ conversationId, webContents, send, displayUrl = (url) => url }) {
   const emitPageMetadata = (url, title = webContents.getTitle()) => {
-    send("browser-url-changed", { conversationId, url, title });
+    send("browser-url-changed", { conversationId, url: displayUrl(url), title });
   };
   const emitUrl = (url) => {
     emitPageMetadata(url);
@@ -421,6 +447,7 @@ function registerBrowserIpc({
   platform = process.platform,
   // Injected so the native confirmation is testable without Electron dialogs.
   confirmCookieImport = askToImportChromeCookies,
+  confirmLocalFile = askToOpenLocalFile,
 }) {
   /**
    * Resolve the sender's registry after the privileged-origin gate. Returns
@@ -493,7 +520,8 @@ function registerBrowserIpc({
     const purpose = args?.opts?.agent === true ? "agent" : "user";
     const g = viewGate(event, args?.conversationId, purpose);
     if (g.error) return { ok: false, error: g.error, ...(g.elsewhere ? { elsewhere: true } : {}) };
-    const { conversationId, url, bounds, opts } = args ?? {};
+    const { conversationId, bounds, opts } = args ?? {};
+    let url = args?.url;
     if (typeof conversationId !== "string" || !conversationId) {
       return { ok: false, error: "conversationId is required" };
     }
@@ -517,6 +545,15 @@ function registerBrowserIpc({
     const isCurrent = () =>
       isCurrentNavigation() && isPinnedOriginSender(event) && !pastAgentDeadline(opts);
     if (!isCurrent()) return cancelled;
+    if (isFileUrl(url)) {
+      // Main asks the user; a renderer's request alone never opens a file.
+      const local = await g.registry.openLocalFile(conversationId, url, (grant) =>
+        confirmLocalFile({ ...grant, parentWindow: getWindowForEvent(event) }),
+      );
+      if (!isCurrent()) return cancelled;
+      if (!local.ok) return { ok: false, created: false, error: local.error };
+      url = local.url;
+    }
     const navigate = async (registry) => {
       // Main validates the renderer-supplied host; opts only route.
       const agentContext = getAgentContextForEvent(event, opts);
@@ -608,10 +645,12 @@ function registerBrowserIpc({
     // On first creation, wire nav listeners here (not in the registry factory,
     // which stays Electron-free) so the URL bar can live-track the real url.
     if (r.ok && r.created && r.entry) {
+      const registry = g.registry;
       attachNavListeners({
         conversationId,
         webContents: r.entry.view.webContents,
         send: g.send,
+        displayUrl: (pageUrl) => registry.displayUrl?.(conversationId, pageUrl) ?? pageUrl,
       });
     }
     // Strip the non-serializable `entry` before it crosses the IPC boundary.
@@ -793,12 +832,13 @@ function registerBrowserIpc({
     const entry = typeof conversationId === "string" ? g.registry.get(conversationId) : null;
     if (!entry) return viewElsewhere(viewGate(event, conversationId, "close"), conversationId);
     const webContents = entry.view.webContents;
-    const url = webContents.getURL();
+    const shown = (pageUrl) => g.registry.displayUrl?.(conversationId, pageUrl) ?? pageUrl;
+    const url = shown(webContents.getURL());
     // A new view has no committed URL while its first navigation is loading.
     const pendingUrl =
       (url === "" || url === "about:blank") &&
       (webContents.isLoadingMainFrame?.() ?? webContents.isLoading?.() ?? false)
-        ? entry.lastRequestedUrl
+        ? shown(entry.lastRequestedUrl)
         : undefined;
     return {
       exists: true,
@@ -1137,6 +1177,7 @@ module.exports = {
   // Exported for unit tests (prompt wording + dialog parenting without Electron).
   buildCookieImportPrompt,
   askToImportChromeCookies,
+  askToOpenLocalFile,
   // Exported for unit tests (drive nav-state / listener logic without Electron).
   attachNavListeners,
   readNavState,

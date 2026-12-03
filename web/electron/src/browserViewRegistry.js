@@ -28,6 +28,7 @@ const {
   lookupHostAddresses,
 } = require("./browserUrlPolicy");
 const { isDesktopOpenRequest } = require("./desktopOpenServer");
+const { createLocalFileGrants, isLocalPageUrl } = require("./browserLocalFiles");
 const { createAgentNavigation } = require("./agentNavigation");
 const { hasHostLocalAccess } = require("./hostIdentity");
 const { agentInputInFlight } = require("./browserInput");
@@ -39,6 +40,12 @@ const {
 
 // Each view is a separate renderer process; the cap bounds memory per window.
 const DEFAULT_CAP = 20;
+
+// Chromium's built-in PDF viewer renders a PDF in subframes of this extension.
+const PDF_VIEWER_ORIGIN = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai";
+
+const LOCAL_FILE_NOT_OPEN_ERROR =
+  "navigation blocked: this local file was not opened in this session's browser tabs";
 
 // Map WebSocket handshakes onto the HTTP URL rules.
 function httpUrlForWebSocket(url) {
@@ -113,6 +120,8 @@ function createBrowserViewRegistry({
   // Partition namespace for this registry's views — see agentPartition.
   // Injectable so tests can pin it; defaults to a per-instance unique value.
   partitionScope = `w${++registrySeq}`,
+  // Local files the user approved, per partition (browserLocalFiles.js).
+  localFiles = createLocalFileGrants(),
 } = {}) {
   function detachFromHost(view) {
     // A native surface can outlive removal from the host tree.
@@ -138,6 +147,61 @@ function createBrowserViewRegistry({
     });
   }
   const allowsLocalhost = (context) => !context?.revoked && contextAllowsLocalhost(context);
+  const partitionOf = (conversationId) => agentPartition(partitionScope, conversationId);
+
+  // The URL rules, plus local pages: those open only under a grant in the view's partition.
+  function navigationVerdict(conversationId, url, { allowLocalhost }) {
+    if (isLocalPageUrl(url)) {
+      return localFiles.allows(partitionOf(conversationId), url)
+        ? { ok: true }
+        : { ok: false, error: LOCAL_FILE_NOT_OPEN_ERROR };
+    }
+    return isAgentNavigationAllowed(url, { allowLocalhost });
+  }
+
+  // One confirmation at a time, so a page or agent can't stack prompts.
+  let localFilePromptOpen = false;
+
+  /**
+   * Turn a typed `file:` URL into the view's local page URL. A file no grant covers
+   * opens only if `confirm` (a main-owned prompt) approves it.
+   *
+   * @param {string} conversationId
+   * @param {string} fileUrl
+   * @param {(grant: { filePath: string, root: string, scope: string }) => Promise<boolean>} confirm
+   * @returns {Promise<{ ok: true, url: string } | { ok: false, error: string, cancelled?: true }>}
+   */
+  async function openLocalFile(conversationId, fileUrl, confirm) {
+    const inspected = await localFiles.inspect(fileUrl);
+    if (!inspected.ok) return inspected;
+    const partition = partitionOf(conversationId);
+    let grant = localFiles.find(partition, inspected.filePath);
+    if (!grant) {
+      if (localFilePromptOpen) {
+        return { ok: false, error: "Another local file is waiting for your answer." };
+      }
+      localFilePromptOpen = true;
+      let approved = false;
+      try {
+        approved = (await confirm(inspected)) === true;
+      } catch {
+        approved = false;
+      } finally {
+        localFilePromptOpen = false;
+      }
+      if (!approved) {
+        return { ok: false, cancelled: true, error: "Opening the local file was cancelled." };
+      }
+      grant =
+        localFiles.find(partition, inspected.filePath) ?? localFiles.add(partition, inspected);
+    }
+    return { ok: true, url: localFiles.pageUrl(grant, inspected.filePath) };
+  }
+
+  /** The address the user sees for a view's URL: a local page's `file:` URL, else unchanged. */
+  function displayUrl(conversationId, url) {
+    return localFiles.displayUrl(partitionOf(conversationId), url) ?? url;
+  }
 
   function needsAgentViewRevocation(entry, nextContext) {
     const context = entry?.agentContext;
@@ -276,11 +340,12 @@ function createBrowserViewRegistry({
       } catch {
         return { action: "deny" }; // unparseable URL — nothing safe to open
       }
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      const localPage = isLocalPageUrl(url);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:" && !localPage) {
         return { action: "deny" };
       }
-      if (entry.navigationPolicyEnforced) {
-        const verdict = isAgentNavigationAllowed(url, {
+      if (entry.navigationPolicyEnforced || localPage) {
+        const verdict = navigationVerdict(entry.conversationId, url, {
           allowLocalhost: allowsLocalhost(entry.agentContext),
         });
         if (!verdict.ok) {
@@ -344,8 +409,17 @@ function createBrowserViewRegistry({
     const wc = entry.view && entry.view.webContents;
     if (!wc || typeof wc.on !== "function") return;
     const guard = (event, targetUrl) => {
-      if (!entry.navigationPolicyEnforced) return;
-      const verdict = isAgentNavigationAllowed(targetUrl, {
+      const localPage = isLocalPageUrl(targetUrl);
+      if (!entry.navigationPolicyEnforced && !localPage) return;
+      // The PDF viewer renders in its own extension subframes; Chromium limits who can load them.
+      if (
+        event?.isMainFrame === false &&
+        typeof targetUrl === "string" &&
+        targetUrl.startsWith(`${PDF_VIEWER_ORIGIN}/`)
+      ) {
+        return;
+      }
+      const verdict = navigationVerdict(conversationId, targetUrl, {
         allowLocalhost: allowsLocalhost(entry.agentContext),
       });
       if (!verdict.ok) {
@@ -504,7 +578,10 @@ function createBrowserViewRegistry({
   }
 
   // The IPC first hop uses the same partition resolver as network preflight.
-  function checkAgentNavigationFor(conversationId, url, agentContext) {
+  async function checkAgentNavigationFor(conversationId, url, agentContext) {
+    if (isLocalPageUrl(url)) {
+      return navigationVerdict(conversationId, url, { allowLocalhost: false });
+    }
     return checkAgentNavigationWithPolicy(url, {
       allowLocalhost: allowsLocalhost(agentContext),
       partition: agentPartition(partitionScope, conversationId),
@@ -518,6 +595,7 @@ function createBrowserViewRegistry({
     checkAgentNavigationFor,
     historyLoadTimeoutMs,
     beginAgentNavigation,
+    displayUrl,
   });
 
   function entryForWebContents(webContentsId) {
@@ -676,7 +754,7 @@ function createBrowserViewRegistry({
     }
     // Validate before creating a view.
     if (opts && opts.agent && url) {
-      const verdict = isAgentNavigationAllowed(url, {
+      const verdict = navigationVerdict(conversationId, url, {
         allowLocalhost: allowsLocalhost(opts.agentContext),
       });
       if (!verdict.ok) {
@@ -852,6 +930,9 @@ function createBrowserViewRegistry({
     needsAgentViewRevocation,
     revokeAgentView,
     checkAgentNavigation: checkAgentNavigationFor,
+    openLocalFile,
+    displayUrl,
+    resolveLocalFileRequest: (partition, url) => localFiles.resolveRequest(partition, url),
     ...agentNavigation,
     shouldCancelAgentRequest,
     agentRequestHeaders,
