@@ -1167,7 +1167,10 @@ feature overrides cannot enable unavailable ticket routes.
   clear the fault, and choose **Try again** in the failed view.
 
 - **`pin`:**
-  `tests/e2e_ui/sessions/test_sidebar_pin_unpin.py::test_unpin_moves_session_back_to_recent`
+  `tests/e2e_ui/sessions/test_sidebar_pin_unpin.py::test_unpin_moves_session_back_to_recent`.
+  `tests/e2e_ui/sessions/test_sidebar_fetch_cleanup.py::test_pinned_section_never_lists_part_of_the_pins`
+  holds or fails the pinned request, then clicks Retry in Pinned. Retry while
+  Pinned is collapsed has web unit coverage only.
 - **`pin-undo`, sidebar row:**
   `tests/e2e_ui/sessions/test_sidebar_pin_unpin.py::test_undo_unpin_restores_pinned_slot`.
   The row menu (mobile) and header menu Unpin have web unit coverage only:

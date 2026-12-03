@@ -79,6 +79,7 @@ const {
   pinnedIdsRef,
   pinnedQueryStateRef,
   refetchPinsSpy,
+  togglePinSpy,
   projectSessionsMock,
   projectSessionsLoadingRef,
   projectSessionsNextPage,
@@ -111,6 +112,7 @@ const {
   pinnedIdsRef: { current: [] as string[] },
   pinnedQueryStateRef: { current: "loaded" as "loaded" | "loading" | "failed" },
   refetchPinsSpy: vi.fn(),
+  togglePinSpy: vi.fn(),
   // Per-project override: when a test sets projectSessionsMock[name], the folder
   // serves exactly those rows instead of deriving from the global list — used to
   // prove a folder fetches its members independently of the global window.
@@ -165,14 +167,19 @@ vi.mock("@/hooks/useConversations", async () => {
         isSuccess: true,
       };
     },
-    useTogglePinnedConversation: () => ({
-      mutate: ({ id, pinned }: { id: string; pinned: boolean }) => {
+    useTogglePinnedConversation: () => {
+      const mutate = ({ id, pinned }: { id: string; pinned: boolean }) => {
+        togglePinSpy({ id, pinned });
         const ids = pinnedIdsRef.current;
         pinnedIdsRef.current = pinned
           ? [id, ...ids.filter((x) => x !== id)]
           : ids.filter((x) => x !== id);
-      },
-    }),
+      };
+      return {
+        mutate,
+        mutateAsync: (vars: { id: string; pinned: boolean }) => Promise.resolve(mutate(vars)),
+      };
+    },
     useProjects: () => ({
       data:
         projectRowsRef.current ?? projectsMock.map((name: string) => ({ id: `p_${name}`, name })),
@@ -406,6 +413,7 @@ beforeEach(() => {
   pinnedIdsRef.current = [];
   pinnedQueryStateRef.current = "loaded";
   refetchPinsSpy.mockReset();
+  togglePinSpy.mockReset();
   // Default to a multi-user server so the tab-based tests see the tabs.
   isServerLocalMock.mockReturnValue(false);
   // The bound session's startup signal (send in flight / PTY pending) feeds
@@ -3299,6 +3307,22 @@ describe("Sidebar project sections", () => {
       expect(within(pinned).getByText("New nested agent")).toBeInTheDocument();
     },
   );
+
+  it("unpins a session pinned while the pinned list is loading", () => {
+    // Pinning before the list loads labels the row without adding it to the pinned ids.
+    mockConversations([
+      conv("conv_new_pin", "Claude Code", { labels: { [PINNED_LABEL_KEY]: "1" } }),
+    ]);
+    pinnedQueryStateRef.current = "loading";
+    renderSidebar();
+
+    const sessions = screen.getByText("Sessions").closest("section")!;
+    fireEvent.click(within(sessions).getByRole("button", { name: "Unpin conversation" }));
+
+    expect(togglePinSpy).toHaveBeenCalledTimes(1);
+    expect(togglePinSpy).toHaveBeenCalledWith({ id: "conv_new_pin", pinned: false });
+    expect(screen.queryByText("Pinned")).toBeNull();
+  });
 
   it("does not render a project section when useProjects returns nothing", () => {
     // A session with a stale project label but no matching project entry stays

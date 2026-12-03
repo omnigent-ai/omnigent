@@ -1265,16 +1265,15 @@ function SidebarImpl({
   );
   // Stable identity (useStableCallback) so its changing deps don't defeat the row memo.
   const togglePinnedConversation = useStableCallback((conversationId: string) => {
-    if (!pinnedIdSet.has(conversationId)) {
+    const row =
+      pinnedConversations.find((c) => c.id === conversationId) ??
+      sidebarData.loadedRows.find((c) => c.id === conversationId);
+    // Match the row's own pin state, which also counts the label before pins load.
+    if (!pinnedIdSet.has(conversationId) && !(row && isSessionPinned(row, pinnedIdSet))) {
       togglePinnedMutation.mutate({ id: conversationId, pinned: true });
       return;
     }
-    unpinWithUndo(
-      queryClient,
-      togglePinnedMutation.mutateAsync,
-      conversationId,
-      pinnedConversations.find((c) => c.id === conversationId),
-    );
+    unpinWithUndo(queryClient, togglePinnedMutation.mutateAsync, conversationId, row);
   });
 
   // One-time migration: pins used to live only in localStorage. Push any
