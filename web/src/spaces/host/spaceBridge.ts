@@ -609,8 +609,14 @@ function isRevisionChange(error: SpaceApiError): boolean {
   );
 }
 
-/** Maps a failed call to the code and message the frame sees. */
-export function toWireError(error: unknown): SpaceWireError {
+/**
+ * Maps a failed call to the code and message the frame sees. For a change, a failure with no
+ * answer or a server failure leaves its outcome open, so the frame is told it may have applied.
+ */
+export function toWireError(error: unknown, options: { mutating?: boolean } = {}): SpaceWireError {
+  const outcomeUnknown =
+    options.mutating === true &&
+    (error instanceof TypeError || (error instanceof SpaceApiError && error.status >= 500));
   if (error instanceof BridgeError) {
     return { code: error.code, message: error.message };
   }
@@ -636,12 +642,14 @@ export function toWireError(error: unknown): SpaceWireError {
       ...(error.requestId && REQUEST_ID.test(error.requestId)
         ? { requestId: error.requestId }
         : {}),
+      ...(outcomeUnknown ? { mayHaveApplied: true } : {}),
     };
   }
   if (error instanceof TypeError) {
     return {
       code: "UNAVAILABLE",
       message: "Omnigent could not reach the server.",
+      ...(outcomeUnknown ? { mayHaveApplied: true } : {}),
     };
   }
   return { code: "INTERNAL", message: "The request failed." };
@@ -943,13 +951,15 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       if (!stillCurrent()) {
         return;
       }
+      const mutating = SPACE_MUTATING_METHODS.has(message.method);
       const wireError =
         controller.signal.aborted && !(error instanceof BridgeError)
           ? {
               code: "DEADLINE_EXCEEDED" as const,
               message: "The call did not finish in time.",
+              ...(mutating ? { mayHaveApplied: true } : {}),
             }
-          : toWireError(error);
+          : toWireError(error, { mutating });
       fail(message.id, wireError);
       if (wireError.code === "REVISION_CHANGED" && !revisionChanged) {
         revisionChanged = true;

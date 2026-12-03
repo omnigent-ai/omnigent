@@ -420,6 +420,46 @@ describe("omnigent SDK runtime", () => {
       });
     });
 
+    it("says a change whose outcome is unknown may have been applied, and keeps its key for a retry", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+
+      const result = client.data
+        .collection("cards")
+        .create({ title: "x" }, { idempotencyKey: "add-1" });
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: false,
+        error: {
+          code: "UNAVAILABLE",
+          message: "Omnigent could not reach the server.",
+          mayHaveApplied: true,
+        },
+      });
+
+      await expect(result).rejects.toMatchObject({
+        code: "UNAVAILABLE",
+        retryable: false,
+        operationId: "add-1",
+        message:
+          "Omnigent could not reach the server. The change may still have been applied; retry with the same idempotency key.",
+      });
+    });
+
+    it("does not add that note to a refused change", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+
+      const result = client.data.collection("cards").create({ title: "x" });
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: false,
+        error: { code: "PERMISSION_DENIED", message: "Read-only now." },
+      });
+
+      await expect(result).rejects.toMatchObject({ message: "Read-only now." });
+    });
+
     it("cancels and rejects CANCELLED when the caller aborts", async () => {
       const runtime = loadRuntime();
       const { hostPort, client } = await connected(runtime);

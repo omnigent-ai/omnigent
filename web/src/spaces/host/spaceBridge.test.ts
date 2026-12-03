@@ -344,6 +344,64 @@ describe("startSpaceBridge", () => {
     );
   });
 
+  it.each([
+    ["a lost response", new TypeError("Failed to fetch")],
+    [
+      "a gateway timeout",
+      new SpaceApiError({ status: 504, code: "UNAVAILABLE", message: "timed out" }),
+    ],
+    [
+      "a server failure",
+      new SpaceApiError({ status: 500, code: "INTERNAL", message: "storage hiccup" }),
+    ],
+  ])(
+    "says a change whose outcome is unknown may have been applied after %s",
+    async (_, failure) => {
+      const callRpc = vi.fn<CallRpc>().mockRejectedValue(failure);
+      const { port } = start({ callRpc });
+
+      port.fromFrame(
+        request("r1", "data.v1.create", {
+          collection: "cards",
+          value: { title: "x" },
+          operationId: "add-1",
+        }),
+      );
+
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { mayHaveApplied: true },
+        }),
+      );
+    },
+  );
+
+  it.each([
+    [
+      "a refused change",
+      new SpaceApiError({ status: 403, code: "PERMISSION_DENIED", message: "no" }),
+      "data.v1.create",
+    ],
+    ["a failed read", new TypeError("Failed to fetch"), "data.v1.get"],
+  ])("does not say %s may have been applied", async (_, failure, method) => {
+    const callRpc = vi.fn<CallRpc>().mockRejectedValue(failure);
+    const { port } = start({ callRpc });
+
+    port.fromFrame(
+      method === "data.v1.get"
+        ? request("r1", method, { collection: "cards", id: "c1" })
+        : request("r1", method, {
+            collection: "cards",
+            value: { title: "x" },
+            operationId: "add-1",
+          }),
+    );
+
+    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: false }));
+    expect(port.responseFor("r1")).not.toHaveProperty("error.mayHaveApplied");
+  });
+
   it("refuses a call to start a session, which no host supports", async () => {
     const callRpc = vi.fn<CallRpc>();
     const { port } = start({ callRpc });
