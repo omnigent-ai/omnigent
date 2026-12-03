@@ -96,6 +96,10 @@ def test_cached_database_urls_returns_a_snapshot(
     assert database_uri not in module.cached_database_urls()
 
 
+@pytest.mark.parametrize(
+    "database_uri",
+    ["sqlite:///relative.db", "sqlite:///relative.db?timeout=20&check_same_thread=false"],
+)
 @pytest.mark.parametrize("store_only", [False, True])
 @pytest.mark.parametrize("inside", [False, True])
 def test_release_matches_relative_databases_after_changing_directory(
@@ -105,11 +109,9 @@ def test_release_matches_relative_databases_after_changing_directory(
     monkeypatch: pytest.MonkeyPatch,
     store_only: bool,
     inside: bool,
+    database_uri: str,
 ) -> None:
-    database_uri = "sqlite:///relative.db"
     database_dir = tmp_path if inside else tmp_path_factory.mktemp("outside")
-    # A matching filename alone does not prove that the engine uses this file.
-    (tmp_path / "relative.db").touch()
     with monkeypatch.context() as changed_directory:
         changed_directory.chdir(database_dir)
         engine = sa.create_engine(database_uri)
@@ -121,6 +123,8 @@ def test_release_matches_relative_databases_after_changing_directory(
     monkeypatch.setitem(workflows._stores, database_uri, SimpleNamespace(engine=engine))
 
     try:
+        if not inside:
+            monkeypatch.chdir(tmp_path)
         root_conftest._release_test_databases(tmp_path)
 
         assert (database_uri in workflows._stores) is not inside

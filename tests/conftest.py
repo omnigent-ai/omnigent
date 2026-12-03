@@ -847,7 +847,7 @@ def _release_test_databases(test_dir: Path) -> None:
         database = url.database
         if url.get_backend_name() != "sqlite" or not database or database == ":memory:":
             return False
-        path = relative_paths.get(database_uri, Path(database).resolve())
+        path = relative_paths.get(str(url), Path(database).resolve())
         return path.is_relative_to(root)
 
     for database_uri in sorted(filter(in_test_dir, _cached_database_uris())):
