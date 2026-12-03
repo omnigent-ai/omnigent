@@ -11,7 +11,12 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.db_models import SqlProjectShare, current_workspace_id, workspace_scope
+from omnigent.db.db_models import (
+    SqlProjectIdentity,
+    SqlProjectShare,
+    current_workspace_id,
+    workspace_scope,
+)
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identity_store
 from omnigent.factory.identity_store import (
@@ -655,6 +660,14 @@ def test_agent_reference_is_owner_only_and_independent_of_the_overlay(
     )
     role = store.update_identity(project, role.id, actor_user_id=OWNER, agent_id=agent_id)
     assert role is not None and role.agent_id == agent_id and role.session_overrides == {}
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectIdentity)
+            .where(SqlProjectIdentity.project_id == project, SqlProjectIdentity.id == role.id)
+            .values(agent_id=None, session_overrides=json.dumps({"agent_id": agent_id}))
+        )
+    legacy = store.get_identity(project, role.id)
+    assert legacy is not None and legacy.agent_id == agent_id
     actor = OWNER if by_agent else MANAGER
     changed = store.update_identity(
         project,
@@ -697,12 +710,27 @@ def test_agent_reference_is_owner_only_and_independent_of_the_overlay(
             actor_user_id=OWNER,
             agent_id=invalid,
         )
-    for overlay in ({"agent_id": agent_id}, {"agent_id": None}):
+    for reference in (agent_id, None):
         _refused(
-            ErrorCode.INVALID_INPUT,
+            ErrorCode.FORBIDDEN,
             store.update_identity,
             project,
             role.id,
-            actor_user_id=OWNER,
-            session_overrides=overlay,
+            actor_user_id=actor,
+            by_agent=by_agent,
+            session_overrides={"agent_id": reference},
         )
+        legacy = store.update_identity(
+            project, role.id, actor_user_id=OWNER, session_overrides={"agent_id": reference}
+        )
+        assert legacy is not None and legacy.agent_id == reference
+        assert legacy.session_overrides == {}
+        explicit = store.update_identity(
+            project,
+            role.id,
+            actor_user_id=OWNER,
+            agent_id=reference,
+            session_overrides={"agent_id": uuid.uuid4().hex},
+        )
+        assert explicit is not None and explicit.agent_id == reference
+        assert explicit.session_overrides == {}

@@ -125,13 +125,16 @@ def _stored_overrides(stored: str | None) -> dict[str, Any]:
 
 
 def _identity(row: SqlProjectIdentity) -> ProjectIdentity:
+    overrides = _stored_overrides(row.session_overrides)
+    legacy_agent = overrides.get("agent_id")
+    agent_id = row.agent_id or (parse_id(legacy_agent) if isinstance(legacy_agent, str) else None)
     return ProjectIdentity(
         project_id=row.project_id,
         id=row.id,
         name=row.name,
-        agent_id=row.agent_id,
+        agent_id=agent_id,
         instructions=row.instructions,
-        session_overrides=_stored_overrides(row.session_overrides),
+        session_overrides=overrides,
         active_session_id=row.active_session_id,
         created_by_session_id=row.created_by_session_id,
         created_at=row.created_at,
@@ -154,6 +157,19 @@ def _agent_reference(value: object) -> str | None:
     if parsed is None:
         raise _invalid("agent_id must be an agent UUID or null")
     return parsed
+
+
+def identity_agent_input(
+    agent_id: object, overrides: Mapping[str, Any] | None
+) -> tuple[object, Mapping[str, Any] | None]:
+    """Accept the legacy nested agent input; an explicit top-level value takes precedence."""
+    if overrides is None or "agent_id" not in overrides:
+        return agent_id, overrides
+    remaining = dict(overrides)
+    legacy_agent = remaining.pop("agent_id")
+    if agent_id is UNCHANGED_AGENT:
+        agent_id = _agent_reference(legacy_agent)
+    return agent_id, remaining
 
 
 def _name(name: str) -> str:
@@ -457,7 +473,7 @@ class SqlAlchemyProjectIdentityStore:
         instructions: str = "",
         session_overrides: Mapping[str, Any] | None = None,
         created_by_session_id: str | None = None,
-        agent_id: str | None = None,
+        agent_id: object = UNCHANGED_AGENT,
     ) -> ProjectIdentity:
         """Create an identity; *created_by_session_id* marks one an agent made.
 
@@ -471,8 +487,9 @@ class SqlAlchemyProjectIdentityStore:
             raise _project_not_found()
         project_id = parsed
         stored_name, stored_instructions = _name(name), _instructions(instructions)
+        agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
         stored_overrides = _overrides(session_overrides or {})
-        stored_agent = _agent_reference(agent_id)
+        stored_agent = _agent_reference(None if agent_id is UNCHANGED_AGENT else agent_id)
         creator = parse_id(created_by_session_id)
         if created_by_session_id and creator is None:
             raise _invalid("created_by_session_id is not a session id")
@@ -605,6 +622,7 @@ class SqlAlchemyProjectIdentityStore:
             return None
         stored_name = _name(name) if name is not None else None
         stored_instructions = _instructions(instructions) if instructions is not None else None
+        agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
         stored_overrides = _overrides(session_overrides) if session_overrides is not None else None
 
         def write(session: Session) -> ProjectIdentity | None:
@@ -640,6 +658,13 @@ class SqlAlchemyProjectIdentityStore:
                 row.name = stored_name
             if stored_instructions is not None and stored_instructions != row.instructions:
                 row.instructions = stored_instructions
+            # Canonicalize old rows even when this edit only changes ordinary metadata.
+            previous = _identity(row)
+            row.agent_id = previous.agent_id
+            if "agent_id" in previous.session_overrides:
+                remaining = dict(previous.session_overrides)
+                remaining.pop("agent_id")
+                row.session_overrides = _overrides(remaining)
             if agent_id is not UNCHANGED_AGENT:
                 _require_owner_in_person(project, actor_user_id, by_agent, ["agent_id"], "set")
                 row.agent_id = _agent_reference(agent_id)

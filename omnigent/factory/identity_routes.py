@@ -57,7 +57,7 @@ class IdentityCreate(BaseModel):
         ),
     )
     session_overrides: dict[str, Any] | None = Field(
-        default=None, max_length=len(SESSION_OVERRIDE_KEYS), description=_OVERRIDES
+        default=None, max_length=len(SESSION_OVERRIDE_KEYS) + 1, description=_OVERRIDES
     )
 
 
@@ -80,7 +80,7 @@ class IdentityEdit(BaseModel):
         ),
     )
     session_overrides: dict[str, Any] | None = Field(
-        default=None, max_length=len(SESSION_OVERRIDE_KEYS), description=_OVERRIDES
+        default=None, max_length=len(SESSION_OVERRIDE_KEYS) + 1, description=_OVERRIDES
     )
 
 
@@ -146,7 +146,9 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         request: Request, body: IdentityCreate, caller: manager
     ) -> dict[str, Any]:
         """Add an identity with its project-specific instructions (Manager or more)."""
-        return await run(request, caller, identities.create_identity, **body.model_dump())
+        return await run(
+            request, caller, identities.create_identity, **body.model_dump(exclude_unset=True)
+        )
 
     @router.get(identity_path)
     async def get_identity(

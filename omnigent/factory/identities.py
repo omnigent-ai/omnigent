@@ -30,6 +30,7 @@ from omnigent.factory.identity_store import (
     ProjectIdentity,
     api_identity_id,
     effective_router,
+    identity_agent_input,
     identity_key,
     retired_identities,
     reviewer_identity,
@@ -155,11 +156,12 @@ def create_identity(
     name: str,
     instructions: str = "",
     session_overrides: Mapping[str, Any] | None = None,
-    agent_id: str | None = None,
+    agent_id: object = UNCHANGED_AGENT,
 ) -> dict[str, Any]:
     """Add an identity (Manager or more); an agent's is marked as agent-created."""
     _require_level(caller, LEVEL_MANAGE, "Adding an identity")
     factory.require_coordination(caller.source_session_id, "Adding identities")
+    agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
     # Anyone else is refused the key itself by the store.
     if isinstance(agent_id, str) and _owner_in_person(caller):
         require_identity_agent(factory, caller.project, agent_id, name)
@@ -192,6 +194,7 @@ def update_identity(
     """
     _require_level(caller, LEVEL_MANAGE, "Editing an identity")
     factory.require_coordination(caller.source_session_id, "Editing identities")
+    agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
     if isinstance(agent_id, str) and _owner_in_person(caller):
         current = factory.identities.get_identity(caller.project.id, identity_id)
         if current is None:

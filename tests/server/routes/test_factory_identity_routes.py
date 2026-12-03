@@ -703,17 +703,22 @@ async def test_a_renamed_role_keeps_its_tickets_and_its_old_name_stops_resolving
     assert shown in again["labels"]
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 async def test_agent_reference_patch_preserves_omitted_and_clears_explicit_null(
-    board: Any, db_uri: str, tmp_path: Path
+    board: Any, db_uri: str, tmp_path: Path, legacy: bool
 ) -> None:
-    client, _, project_id = board
+    client, app, project_id = board
     agent_id = _server_agent(db_uri, tmp_path)
+    selection = {"session_overrides": {"agent_id": agent_id}} if legacy else {"agent_id": agent_id}
     response = await client.post(
-        _url(project_id), json={"name": "Builder", "agent_id": agent_id}, headers=AS_ALICE
+        _url(project_id), json={"name": "Builder", **selection}, headers=AS_ALICE
     )
     assert response.status_code == 200, response.text
     role = response.json()
     assert role["agent_id"] == agent_id and role["session_overrides"] == {}
+    project = app.state.factory.project(project_id)
+    start = app.state.factory.identity_session_fields(project, role["id"], explicit=set())
+    assert start.fields["agent_id"] == agent_id
     url = _url(project_id, f"/{role['id']}")
     preserved = await client.patch(
         url, json={"instructions": "Build carefully."}, headers=AS_ALICE
@@ -721,12 +726,26 @@ async def test_agent_reference_patch_preserves_omitted_and_clears_explicit_null(
     assert preserved.status_code == 200 and preserved.json()["agent_id"] == agent_id
     _share(db_uri, project_id, LEVEL_MANAGE)
     for headers in (AS_BOB, _from_agent(db_uri, ALICE)):
-        refused = await client.patch(url, json={"agent_id": None}, headers=headers)
-        assert refused.status_code == 403, refused.text
-    retired = await client.patch(
+        for selection in ({"agent_id": None}, {"session_overrides": {"agent_id": None}}):
+            refused = await client.patch(url, json=selection, headers=headers)
+            assert refused.status_code == 403, refused.text
+    legacy_update = await client.patch(
         url, json={"session_overrides": {"agent_id": agent_id}}, headers=AS_ALICE
     )
-    assert retired.status_code == 400, retired.text
+    assert legacy_update.status_code == 200, legacy_update.text
+    assert legacy_update.json()["agent_id"] == agent_id
+    unsafe = await create_test_agent(
+        client,
+        user=ALICE,
+        executor={
+            "type": "omnigent",
+            "config": {"harness": "claude-sdk", "permission_mode": "bypassPermissions"},
+        },
+    )
+    refused = await client.patch(
+        url, json={"session_overrides": {"agent_id": unsafe["id"]}}, headers=AS_ALICE
+    )
+    assert refused.status_code == 400, refused.text
     for method, target, body in (
         ("POST", _url(project_id), {"name": "Retired reference", "agent": agent_id}),
         ("PATCH", url, {"agent": agent_id}),
@@ -737,8 +756,11 @@ async def test_agent_reference_patch_preserves_omitted_and_clears_explicit_null(
             error["loc"] == ["body", "agent"] and error["type"] == "extra_forbidden"
             for error in rejected.json()["detail"]
         )
-    cleared = await client.patch(url, json={"agent_id": None}, headers=AS_ALICE)
+    cleared = await client.patch(
+        url, json={"agent_id": None, "session_overrides": {"agent_id": agent_id}}, headers=AS_ALICE
+    )
     assert cleared.status_code == 200 and cleared.json()["agent_id"] is None
+    assert cleared.json()["session_overrides"] == {}
     assert cleared.json()["instructions"] == "Build carefully."
     stored = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, role["id"])
     assert stored is not None and stored.agent_id is None
