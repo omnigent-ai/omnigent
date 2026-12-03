@@ -418,6 +418,65 @@ def test_claude_strict_reads_linked_worktree_and_main_checkout_settings(
     ]
 
 
+@pytest.mark.parametrize("changed", [None, "cwd", "env", "sources", "args", "policy", "inherit"])
+def test_claude_target_discovery_is_bound_to_launch_inputs(claude_project, monkeypatch, changed):
+    from omnigent import mcp_disabled_servers as disabled
+    from omnigent.mcp_inheritance import McpInheritance
+
+    write_mcp_inheritance({"inherit": False, "allow": ["kept"]})
+    env = {"CLAUDE_CONFIG_DIR": "target-config", "ANTHROPIC_AUTH_TOKEN": "private-value"}
+    scopes, args = ["project"], ["--mcp-config", '{"mcpServers":{}}']
+    observation = disabled.ClaudeMcpDiscovery(
+        McpInheritance(inherit=False, allow=frozenset({"kept"})),
+        disabled.claude_mcp_discovery_context(claude_project, env, scopes, args),
+        ({"serverName": "target-only"},),
+    )
+    monkeypatch.setattr(
+        disabled,
+        "_claude_inherited_denials",
+        lambda *a, **k: pytest.fail("target discovery must never fall back to host reads"),
+    )
+    cwd = claude_project
+    if changed == "cwd":
+        cwd /= "other"
+    elif changed == "env":
+        env["CLAUDE_CONFIG_DIR"] = "different-target-config"
+    elif changed == "sources":
+        scopes = []
+    elif changed == "args":
+        args = ["--mcp-config", '{"mcpServers":{"other":{}}}']
+    elif changed == "policy":
+        write_mcp_inheritance({"inherit": False, "allow": []})
+    elif changed == "inherit":
+        write_mcp_inheritance({"inherit": True})
+    original = {"deniedMcpServers": [{"serverName": "caller"}]}
+
+    def apply():
+        return apply_claude_settings(
+            original,
+            executor="claude-native",
+            active_harnesses=None,
+            cwd=cwd,
+            env=env,
+            setting_sources=scopes,
+            claude_args=args,
+            inherited_discovery=observation,
+        )
+
+    if changed not in (None, "inherit"):
+        with pytest.raises(McpStrictModeError, match="launch context changed"):
+            apply()
+    elif changed == "inherit":
+        assert apply() is original
+    else:
+        env["ANTHROPIC_AUTH_TOKEN"] = "rotated-private-value"
+        assert apply() == {
+            "deniedMcpServers": [{"serverName": "caller"}, {"serverName": "target-only"}],
+            "allowedMcpServers": [{"serverName": "omnigent"}, {"serverName": "kept"}],
+        }
+    assert original == {"deniedMcpServers": [{"serverName": "caller"}]}
+
+
 @pytest.mark.parametrize("executor", ["claude-native", "claude-sdk"])
 @pytest.mark.parametrize("source", ["user", "project", "local", "managed"])
 def test_claude_strict_refuses_inherited_command_entries(claude_project, executor, source):

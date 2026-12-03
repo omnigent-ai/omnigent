@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 
@@ -22,3 +24,28 @@ def _ignore_ambient_claude_config_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     :returns: None.
     """
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+
+
+@pytest.fixture
+def claude_settings_validator(monkeypatch: pytest.MonkeyPatch):
+    """Stub vendor startup in scenarios focused on settings composition or transport."""
+    from unittest.mock import AsyncMock
+
+    from omnigent.harnesses.claude_native import settings_validation
+
+    validator = AsyncMock()
+    monkeypatch.setattr(settings_validation, "validate_caller_settings", validator)
+    return validator
+
+
+@pytest.fixture
+def _trust_tmp_bridge_parent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """
+    Treat each test's temp dir as the Claude bridge root.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Per-test temp directory.
+    :returns: None.
+    """
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path)

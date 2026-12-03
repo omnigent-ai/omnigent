@@ -95,6 +95,7 @@ OpRequest: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 _REPLAY_SAFE_OPS = frozenset({"read", "shell_encoding"})
 _SHELL_METADATA_TIMEOUT_S = 10.0
 _MAX_SHELL_METADATA_BYTES = 64 * 1024
+_MAX_SHELL_INPUT_BYTES = 1024 * 1024
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +110,18 @@ def validate_shell_arguments(command: object, timeout: int | None) -> OpResult |
     if (120 if timeout is None else timeout) < 1:
         return {"error": "timeout must be >= 1"}
     return None
+
+
+def _validate_shell_input(value: object) -> OpResult | None:
+    """Bound framework stdin without placing private values in diagnostics."""
+    if not isinstance(value, str):
+        return {"error": "shell input must be UTF-8 text"}
+    try:
+        if len(value.encode("utf-8")) <= _MAX_SHELL_INPUT_BYTES:
+            return None
+    except UnicodeError:
+        pass
+    return {"error": "shell input exceeds the UTF-8 text limit"}
 
 
 class _PopenKwargs(TypedDict, total=False):
@@ -383,6 +396,18 @@ class OSEnvironment(ABC):
         max_output: int | None = None,
     ) -> OpResult:
         raise NotImplementedError
+
+    async def shell_with_input(
+        self,
+        command: str,
+        input_data: str,
+        *,
+        timeout: int | None = None,
+        max_output: int | None = None,
+    ) -> OpResult:
+        """Pass private UTF-8 data through stdin without requiring a shared pathname."""
+        del command, input_data, timeout, max_output
+        return {"error": "This environment does not support private shell input"}
 
     async def isolated_shell(
         self,
@@ -1469,6 +1494,27 @@ class CallerProcessOSEnvironment(OSEnvironment):
         result = await run_sync_on_thread(self._helper.request, request)
         return cast(OpResult, result)
 
+    async def shell_with_input(
+        self,
+        command: str,
+        input_data: str,
+        *,
+        timeout: int | None = None,
+        max_output: int | None = None,
+    ) -> OpResult:
+        invalid = validate_shell_arguments(command, timeout) or _validate_shell_input(input_data)
+        if invalid is not None:
+            return invalid
+        request: OpRequest = {
+            "op": "shell_with_input",
+            "command": command,
+            "input_data": input_data,
+            "timeout": 120 if timeout is None else timeout,
+        }
+        if max_output is not None:
+            request["max_output"] = max_output
+        return await run_sync_on_thread(self._helper.request, request)
+
     async def isolated_shell(
         self,
         command: str,
@@ -1782,7 +1828,7 @@ def _handle_helper_request(
             return {"error": "recursive must be a boolean", "code": "invalid_path"}
         return _delete_impl(cwd, sandbox, raw_path, recursive=recursive)
 
-    if op == "shell":
+    if op in ("shell", "shell_with_input"):
         command = request.get("command")
         if not isinstance(command, str) or not command.strip():
             return {"error": "command must be a non-empty string"}
@@ -1799,6 +1845,19 @@ def _handle_helper_request(
             max_output_raw if isinstance(max_output_raw, int) else _MAX_TOOL_OUTPUT_CHARS,
             5_000_000,
         )
+        if op == "shell_with_input":
+            input_data = request.get("input_data")
+            invalid = _validate_shell_input(input_data)
+            if invalid is not None:
+                return invalid
+            return _shell_impl(
+                command=command,
+                timeout=timeout,
+                shell_path=shell_path,
+                cwd=cwd,
+                max_output=max_output,
+                input_data=input_data,
+            )
         return _shell_impl(
             command=command,
             timeout=timeout,
@@ -2361,6 +2420,7 @@ def _shell_impl(
     shell_path: str,
     cwd: Path,
     max_output: int = _MAX_TOOL_OUTPUT_CHARS,
+    input_data: str | None = None,
 ) -> OpResult:
     """
     Execute a shell command and return its output.
@@ -2372,6 +2432,7 @@ def _shell_impl(
     :param max_output: Maximum characters to return per output field
         (``stdout`` and ``stderr`` each). Defaults to
         :data:`_MAX_TOOL_OUTPUT_CHARS`.
+    :param input_data: Private UTF-8 stdin; ``None`` preserves the ordinary shell path.
     :returns: An :class:`OpResult` dict with ``stdout``, ``stderr``,
         ``exit_code``, ``timed_out``, ``shell``, and ``cwd`` fields.
         ``stdout`` and ``stderr`` are each truncated to ``max_output``
@@ -2379,14 +2440,22 @@ def _shell_impl(
     """
     argv = _shell_argv(shell_path, command)
     try:
-        completed = run_isolated(
-            argv,
-            cwd=str(cwd),
-            env=_child_shell_env(),
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-        )
+        with contextlib.ExitStack() as resources:
+            options = {}
+            if input_data is not None:
+                source = resources.enter_context(tempfile.TemporaryFile())
+                source.write(input_data.encode("utf-8"))
+                source.seek(0)
+                options["stdin"] = source
+            completed = run_isolated(
+                argv,
+                cwd=str(cwd),
+                env=_child_shell_env(),
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+                **options,
+            )
     except subprocess.TimeoutExpired as exc:
         # ``subprocess.TimeoutExpired.stdout``/``stderr`` are ``str | bytes
         # | None`` from the stdlib; widening the op result at this boundary

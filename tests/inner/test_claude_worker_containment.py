@@ -1510,7 +1510,11 @@ def test_omnigent_run_cli_with_contained_claude(
         stdout, stderr = proc.communicate(timeout=5)
         pytest.fail(f"public CLI timed out: {stdout}\n{stderr}")
     result = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
-    assert result.returncode == 0, (result.stdout, result.stderr)
+    if result.returncode:
+        pytest.fail(
+            f"public CLI exited {result.returncode}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            pytrace=False,
+        )
     assert "CLI_E2E_OK" in result.stdout, (result.stdout, result.stderr)
     assert requests
     assert all(

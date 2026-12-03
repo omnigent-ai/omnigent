@@ -279,3 +279,142 @@ async def test_session_cleanup_leaves_other_session_independent(cow_spec, tmp_pa
     finally:
         await registry.cleanup_session("first")
         await registry.cleanup_session("second")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True], ids=["settings-read", "overlay-only-validator"])
+async def test_claude_settings_prepare_reads_shared_terminal_overlay(
+    cow_spec, tmp_path, monkeypatch, wrapped
+):
+    import json
+    import shlex
+    import tempfile
+    from textwrap import dedent
+    from unittest.mock import AsyncMock
+
+    from omnigent.harnesses.claude_native import bridge, settings_validation
+    from omnigent.inner.terminal import TerminalInstance
+    from omnigent.runner.resource_registry import CLAUDE_NATIVE_TERMINAL_ROLE
+    from tests._helpers.mcp_disabled_servers import write_mcp_inheritance
+
+    monkeypatch.setattr(bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "host-config"))
+    write_mcp_inheritance({"inherit": False})
+    scratch = tmp_path.parent / (tmp_path.name + "-terminal-scratch")
+    scratch.mkdir(mode=0o700)
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    if not wrapped:
+        monkeypatch.setattr(settings_validation, "validate_caller_settings", AsyncMock())
+    cow_spec.sandbox.read_paths.append(str(Path(sys.prefix).resolve()))
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    settings_file = tmp_path / "dependencies/settings.json"
+    settings_file.write_text('{"env":{"SETTINGS_VIEW":"host"}}')
+    mcp_file = tmp_path / "dependencies/claude-config/settings.json"
+    mcp_file.parent.mkdir()
+    host_mcp = '{"allowedMcpServers":[{"serverName":"host-only"}]}'
+    mcp_file.write_text(host_mcp)
+    args = bridge.augment_claude_args(
+        ("--settings", "dependencies/settings.json"),
+        bridge_dir=bridge_dir,
+        defer_inherited_mcp_discovery=True,
+    )
+    prefix = ["PATH=dependencies", "claude"] if wrapped else []
+    args = [*prefix, *args]
+    generation = bridge.record_claude_settings_boundary(
+        bridge_dir, args, claude_args_start=len(prefix)
+    )
+    terminals = TerminalRegistry()
+    resources = SessionResourceRegistry(terminal_registry=terminals, runner_workspace=tmp_path)
+    environment = resources._resolve_primary("settings", None, os_env_spec=cow_spec)
+    assert "error" not in await environment.write(
+        "dependencies/settings.json", '{"env":{"SETTINGS_VIEW":"overlay"}}'
+    )
+    assert "error" not in await environment.write(
+        "dependencies/claude-config/settings.json",
+        '{"allowedMcpServers":[{"serverName":"overlay-only"}]}',
+    )
+    if wrapped:
+        validator = "dependencies/claude"
+        source = f"#!{sys.executable}\n" + dedent(
+            """\
+            import json
+            import sys
+            from pathlib import Path
+
+            if "--help" in sys.argv:
+                print("Usage: claude doctor [options]\\nReads settings files\\n"
+                      "For a full setup checkup that can also fix issues, "
+                      "run /doctor in a session.")
+            else:
+                candidate = Path(sys.argv[sys.argv.index("--settings") + 1])
+                document = json.loads(candidate.read_text())
+                print("Running: inert-overlay-validator\\nCommit: fixture-build\\n"
+                      "Path: overlay-only-claude")
+                if document.get("hooks", {}).get("PreToolUse") == [None]:
+                    print(f"Invalid settings\\n- {candidate} › hooks.PreToolUse.0: invalid")
+                print("For a full setup checkup that can also fix issues, "
+                      "run /doctor in a Claude Code session.")
+            """
+        )
+        assert "error" not in await environment.write(validator, source)
+        await assert_shell(environment, f"chmod 700 {validator}")
+        assert not (tmp_path / validator).exists()
+    prepared = []
+
+    async def prepare(instance):
+        assert instance.os_env.copy_on_write_environment is environment.copy_on_write_environment
+        assert not instance.running
+        await assert_shell(instance.os_env, f"test ! -e {shlex.quote(str(instance.private_dir))}")
+        await bridge.finalize_claude_caller_settings(
+            instance, bridge_dir=bridge_dir, generation=generation
+        )
+        prepared.append(instance)
+
+    async def launch(instance, *, cwd=None):
+        assert prepared == [instance]
+        instance.running = True
+
+    monkeypatch.setattr(TerminalInstance, "launch", launch)
+    monkeypatch.setattr(TerminalInstance, "is_alive", AsyncMock(return_value=True))
+    try:
+        await resources.launch_required_terminal(
+            "settings",
+            "claude",
+            "main",
+            TerminalEnvSpec(
+                command="env" if wrapped else "claude",
+                args=args,
+                os_env="inherit",
+                env={
+                    "CLAUDE_CONFIG_DIR": "dependencies/claude-config",
+                    "CLAUDE_CODE_USE_COWORK_PLUGINS": "",
+                    "CLAUDE_CODE_CUSTOM_OAUTH_URL": "",
+                },
+            ),
+            parent_os_env=cow_spec,
+            resource_role=CLAUDE_NATIVE_TERMINAL_ROLE,
+            prepare_terminal=prepare,
+        )
+        instance = prepared[0]
+        assert instance.os_env is not None
+        settings_index = instance.args.index("--settings") + 1
+        result = await instance.os_env.read(
+            instance.args[settings_index],
+            max_bytes=bridge._CALLER_SETTINGS_MAX_BYTES,
+            regular_only=True,
+        )
+        assert "error" not in result
+        assert not result.get("truncated")
+        assert result.get("encoding") == "utf-8"
+        settings = json.loads(result["content"])
+        assert settings["env"]["SETTINGS_VIEW"] == "overlay"
+        assert settings["deniedMcpServers"] == [{"serverName": "overlay-only"}]
+        assert settings["allowedMcpServers"] == [{"serverName": "omnigent"}]
+        assert json.loads(settings_file.read_text())["env"]["SETTINGS_VIEW"] == "host"
+        assert mcp_file.read_text() == host_mcp
+        if wrapped:
+            assert not (tmp_path / validator).exists()
+    finally:
+        await resources.cleanup_session("settings")

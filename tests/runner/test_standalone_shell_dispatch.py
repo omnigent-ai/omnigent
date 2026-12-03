@@ -113,6 +113,21 @@ async def test_real_standalone_shells_preserve_a_single_file_helper(
             json.loads(await execute("sys_os_read", {"path": "note.txt"}))["content"] == "before\n"
         )
         original = await _helper(registry, spec)
+        assert spec.os_env is not None
+        lease = await registry.lease_tool_environment("standalone-shell", spec.os_env)
+        assert lease is not None
+        try:
+            command = shlex.join(
+                [sys.executable, "-I", "-c", "import sys; sys.stdout.write(sys.stdin.read())"]
+            )
+            for input_data in ("", "framework input α\nsecond line\n"):
+                result = await lease.environment.shell_with_input(
+                    command, input_data, timeout=10, max_output=128
+                )
+                assert result.get("exit_code") == 0, result
+                assert result.get("stdout") == input_data
+        finally:
+            await lease.release(reusable=True)
         assert json.loads(
             await execute("sys_os_write", {"path": "created.txt", "content": "hello\n"})
         )["created"]

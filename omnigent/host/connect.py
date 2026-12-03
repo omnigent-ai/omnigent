@@ -432,16 +432,9 @@ def _install_child_subreaper() -> bool:
         reaping and the PID-1 case still work; only the non-PID-1 orphan
         case degrades.
     """
-    if sys.platform != "linux":
-        return False
-    try:
-        import ctypes
+    from omnigent.inner.process_lifetime import install_child_subreaper
 
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        _PR_SET_CHILD_SUBREAPER = 36
-        return libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
-    except (OSError, AttributeError):
-        return False
+    return install_child_subreaper()
 
 
 def _read_log_tail(path: Path, max_bytes: int = _LOG_TAIL_MAX_BYTES) -> str:

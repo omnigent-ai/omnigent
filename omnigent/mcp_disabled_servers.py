@@ -12,6 +12,7 @@ without the added overrides. Disabled servers may then run, signalled by a warni
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -76,6 +77,50 @@ class McpStrictModeError(RuntimeError):
         _logger.warning(
             "mcp_strict_launch_refused executor=%s path=%s reason=%s", executor, path, reason
         )
+
+
+def claude_mcp_discovery_environment(env: Mapping[str, str] | None) -> dict[str, str]:
+    """Keep only path selectors; custom OAuth contributes only its filename suffix."""
+    selected = os.environ if env is None else env
+    result = {
+        name: selected[name]
+        for name in ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_COWORK_PLUGINS")
+        if name in selected
+    }
+    if "CLAUDE_CODE_CUSTOM_OAUTH_URL" in selected:
+        result["CLAUDE_CODE_CUSTOM_OAUTH_URL"] = (
+            "configured" if selected["CLAUDE_CODE_CUSTOM_OAUTH_URL"] else ""
+        )
+    return result
+
+
+def claude_mcp_discovery_context(
+    cwd: Path,
+    env: Mapping[str, str] | None,
+    setting_sources: Collection[str] | None,
+    claude_args: Sequence[str],
+) -> str:
+    """Bind a target-view result to the exact launch inputs without resolving host paths."""
+    return hashlib.sha256(
+        json.dumps(
+            [
+                str(cwd.absolute()),
+                claude_mcp_discovery_environment(env),
+                sorted(setting_sources) if setting_sources is not None else None,
+                list(claude_args),
+            ],
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ClaudeMcpDiscovery:
+    """Inherited denials observed in one terminal filesystem for one launch."""
+
+    inheritance: McpInheritance
+    context: str
+    denials: tuple[dict[str, object], ...]
 
 
 class DisabledServerWriteError(ValueError):
@@ -474,6 +519,7 @@ def apply_claude_settings(
     discover_inherited: bool = True,
     setting_sources: Collection[str] | None = None,
     claude_args: Sequence[str] = (),
+    inherited_discovery: ClaudeMcpDiscovery | None = None,
 ) -> dict[str, object]: ...
 
 
@@ -488,6 +534,7 @@ def apply_claude_settings(
     discover_inherited: bool = True,
     setting_sources: Collection[str] | None = None,
     claude_args: Sequence[str] = (),
+    inherited_discovery: ClaudeMcpDiscovery | None = None,
 ) -> str | None: ...
 
 
@@ -501,6 +548,7 @@ def apply_claude_settings(
     discover_inherited: bool = True,
     setting_sources: Collection[str] | None = None,
     claude_args: Sequence[str] = (),
+    inherited_discovery: ClaudeMcpDiscovery | None = None,
 ) -> dict[str, object] | str | None:
     """Add Claude deny and strict-mode allow entries without modifying the caller's settings.
 
@@ -513,6 +561,8 @@ def apply_claude_settings(
     ``setting_sources`` narrows ordinary files to the CLI's effective scopes;
     managed policy always applies. ``claude_args`` supplies additional native
     ``--mcp-config`` definitions for remote admission checks.
+    ``inherited_discovery`` supplies a terminal-view result bound to those inputs;
+    a changed launch or policy refuses instead of using a stale or host result.
 
     :raises McpStrictModeError: In strict mode, when the caller's settings or an
         inherited settings file cannot be read as a JSON object.
@@ -541,11 +591,21 @@ def apply_claude_settings(
         wanted: list[dict[str, object]] = [{"serverName": _claude_name(key)} for key in entries]
         if not inheritance.inherit and discover_inherited:
             launch_cwd = Path(cwd) if cwd is not None else Path.cwd()
-            wanted.extend(
-                _claude_inherited_denials(
+            if inherited_discovery is None:
+                inherited = _claude_inherited_denials(
                     launch_cwd.absolute(), inheritance, executor, env, setting_sources, claude_args
                 )
-            )
+            else:
+                if (
+                    inherited_discovery.inheritance != inheritance
+                    or inherited_discovery.context
+                    != claude_mcp_discovery_context(launch_cwd, env, setting_sources, claude_args)
+                ):
+                    raise McpStrictModeError(
+                        executor, Path("--settings"), "launch context changed"
+                    )
+                inherited = inherited_discovery.denials
+            wanted.extend(inherited)
         additions: list[dict[str, object]] = []
         for entry in wanted:
             if entry not in denied and entry not in additions:
