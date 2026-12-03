@@ -540,13 +540,21 @@ export function SpaceFrame({
     if (pendingInputActive) bridgeRef.current?.setPendingInput(pendingLatestRef.current.items);
   }, [pendingInputActive, pendingInputKey]);
 
-  // Whether a session waits: with answers in flight subtracted, or (`confirmed`) by the server.
-  const sessionWaits = useCallback(
-    (waitingSessionId: string, { confirmed = false } = {}) =>
-      (confirmed ? pendingLatestRef.current.serverRows : pendingLatestRef.current.rows).some(
-        (row) => row.id === waitingSessionId && (row.pending_elicitations_count ?? 0) > 0,
-      ),
+  // Whether a session waits, with answers in flight subtracted or (`confirmed`) by the server's
+  // count: `unknown` when the session isn't among the loaded rows (for example, pushed out of the
+  // sidebar's window), which is not an answer.
+  const sessionState = useCallback(
+    (waitingSessionId: string, { confirmed = false } = {}): "waiting" | "answered" | "unknown" => {
+      const rows = confirmed ? pendingLatestRef.current.serverRows : pendingLatestRef.current.rows;
+      const row = rows.find((candidate) => candidate.id === waitingSessionId);
+      if (!row) return "unknown";
+      return (row.pending_elicitations_count ?? 0) > 0 ? "waiting" : "answered";
+    },
     [],
+  );
+  const sessionWaits = useCallback(
+    (waitingSessionId: string) => sessionState(waitingSessionId) === "waiting",
+    [sessionState],
   );
 
   const readPendingInput = useCallback(
@@ -581,12 +589,13 @@ export function SpaceFrame({
     if (!shown) return;
     shownPendingInputRef.current = null;
     setShownPendingInput(null);
-    // Answered only once the server no longer counts the prompt: a failed answer still waits.
+    // Answered only once the server's count says so: a failed answer still waits, and a session
+    // no longer loaded may still wait.
     bridgeRef.current?.pendingInputClosed(
       shown.token,
-      !sessionWaits(shown.sessionId, { confirmed: true }),
+      sessionState(shown.sessionId, { confirmed: true }) === "answered",
     );
-  }, [sessionWaits]);
+  }, [sessionState]);
 
   const showPendingInput = useCallback(
     async (request: SpacePendingInputShowRequest, signal: AbortSignal) => {
@@ -626,7 +635,8 @@ export function SpaceFrame({
   // Answered here or anywhere else, the session stops waiting and its answer UI closes. It waits
   // for the server: until then an answer's card shows it sending, and a failed one comes back.
   const shownSessionWaits =
-    shownPendingInput !== null && sessionWaits(shownPendingInput.sessionId, { confirmed: true });
+    shownPendingInput !== null &&
+    sessionState(shownPendingInput.sessionId, { confirmed: true }) === "waiting";
   useEffect(() => {
     if (shownPendingInput !== null && !shownSessionWaits) closePendingInput();
   }, [closePendingInput, shownPendingInput, shownSessionWaits]);

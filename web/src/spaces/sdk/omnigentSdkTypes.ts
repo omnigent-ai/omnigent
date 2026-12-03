@@ -161,8 +161,9 @@ export interface OmnigentSessions {
   /**
    * Calls `listener` with the sessions waiting for the viewer's answer, now and whenever that
    * changes, including answers given in the session or the Inbox. `onError` hears a failed start
-   * (for example `PERMISSION_DENIED` when the viewer did not let the space see their sessions).
-   * Returns a function that stops the calls.
+   * (for example `PERMISSION_DENIED` when the viewer did not let the space see their sessions, or
+   * `DEADLINE_EXCEEDED` when they took longer to decide); nothing retries it, so call
+   * `onPendingInputChange` again to try again. Returns a function that stops the calls.
    */
   onPendingInputChange: (
     listener: (items: readonly OmnigentPendingInput[]) => void,

@@ -851,6 +851,24 @@ describe("SpaceFrame", () => {
       expect(eventsOf("sessions.pendingInput")).toEqual([expect.objectContaining({ items: [] })]);
     });
 
+    it("doesn't call a session answered when it only left the loaded rows", async () => {
+      const { eventsOf, allow, show, setCounts } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+
+      // Other sessions' activity pushes it out of the sidebar's window while it still waits.
+      setCounts({ local: {}, server: {} });
+
+      await waitFor(() => expect(eventsOf("sessions.pendingInputClosed")).toHaveLength(1));
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+        expect.objectContaining({ token, answered: false }),
+      ]);
+    });
+
     it("shows a prompt mirrored into a parent under either session it is listed for", async () => {
       const { allow, show, responseFor } = connectWithPendingInput({
         local: { parent: 1, child: 1 },

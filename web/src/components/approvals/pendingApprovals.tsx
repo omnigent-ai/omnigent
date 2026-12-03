@@ -59,11 +59,8 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
 }
 
 /**
- * Answering prompts the way the chat store does: an optimistic flip, the resolve POST, and a
- * rollback on error. Success holds the answer in the local overlay, so every derived count (the
- * sidebar badge, the Inbox, a space) drops without waiting for the updates stream.
- * `snapshotVersionKey` changes when the snapshots refetch, which drops verdicts a newer native
- * delivery attempt superseded.
+ * Optimistically resolves prompts, rolling back failures and dropping verdicts a newer native
+ * delivery attempt superseded when `snapshotVersionKey` changes.
  */
 export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: string) {
   const queryClient = useQueryClient();

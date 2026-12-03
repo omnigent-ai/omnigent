@@ -322,7 +322,8 @@ interface Sessions {
   // Inbox lists. Only which session and what kind: never the question, its options or the answer.
   pendingInput(): Promise<{ items: PendingInput[] }>;
   // Calls `listener` now and on every change, including answers given in the session or the
-  // Inbox. `onError` hears a failed start, such as PERMISSION_DENIED. Returns an unsubscribe.
+  // Inbox. `onError` hears a failed start, such as PERMISSION_DENIED; nothing retries it, so
+  // subscribe again to try again. Returns an unsubscribe.
   onPendingInputChange(listener: (items: PendingInput[]) => void,
                        onError?: (error: OmnigentError) => void): () => void;
   // After a click in the space: Omnigent opens the session's own answer UI beside `anchor`, draws

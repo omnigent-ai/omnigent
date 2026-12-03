@@ -138,6 +138,16 @@ describe("SpacePendingInputPopover", () => {
     await waitFor(() => expect(screen.getByTestId("answered")).toHaveTextContent("eli_1"));
   });
 
+  it("holds Enter and Space on its controls until armed", async () => {
+    renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+    const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
+
+    expect(fireEvent.keyDown(approveButton, { key: "Enter" })).toBe(false);
+    expect(fireEvent.keyDown(approveButton, { key: " " })).toBe(false);
+    await waitUntilArmed();
+    expect(fireEvent.keyDown(approveButton, { key: "Enter" })).toBe(true);
+  });
+
   it("holds cards that arrive after it armed, on a phone too, before they take answers", async () => {
     vi.mocked(viewport.useIsMobileViewport).mockReturnValue(true);
     // Opened while the session's prompts are still loading.
