@@ -67,7 +67,7 @@ from omnigent.factory.signoffs import (
     given_sign_offs,
     pending_sign_offs,
 )
-from omnigent.factory.stages import Stage, Stages, project_stages
+from omnigent.factory.stages import CANCELLED, DONE, Stage, Stages, project_stages
 from omnigent.factory.ticket_store import (
     EVENT_PAGE_MAX,
     HANDOFF_PAYLOAD_KEY,
@@ -1197,23 +1197,35 @@ def related_tickets(
 
 def ticket_summary(factory: FactoryRuntime, caller: FactoryCaller) -> dict[str, Any]:
     """How many tickets each of the project's stages holds, counted up to
-    :data:`SUMMARY_STAGE_COUNT_MAX` each."""
+    :data:`SUMMARY_STAGE_COUNT_MAX` each, with each stage's ``is_complete`` and
+    ``outcome``. ``delivered`` totals the done end stages and ``cancelled`` the cancelled
+    ones, so a ticket counts by the stage it's in now: one moved from a done stage to a
+    cancelled one is no longer delivered."""
     require_level(caller, LEVEL_READ)
     stages = _stages(caller.project).stages
     counts = factory.tickets.stage_counts(
         caller.project.id, [stage.id for stage in stages], cap=SUMMARY_STAGE_COUNT_MAX
     )
-    return {
-        "stages": [
-            {
-                "id": stage.id,
-                "name": stage.name,
-                "count": min(counts[stage.id], SUMMARY_STAGE_COUNT_MAX),
-                "more": counts[stage.id] > SUMMARY_STAGE_COUNT_MAX,
-            }
-            for stage in stages
-        ]
-    }
+    rows = [
+        {
+            "id": stage.id,
+            "name": stage.name,
+            "is_complete": stage.is_complete,
+            "outcome": stage.outcome,
+            "count": min(counts[stage.id], SUMMARY_STAGE_COUNT_MAX),
+            "more": counts[stage.id] > SUMMARY_STAGE_COUNT_MAX,
+        }
+        for stage in stages
+    ]
+
+    def total(outcome: str) -> dict[str, Any]:
+        ended = [row for row in rows if row["outcome"] == outcome]
+        return {
+            "count": sum(row["count"] for row in ended),
+            "more": any(row["more"] for row in ended),
+        }
+
+    return {"stages": rows, "delivered": total(DONE), "cancelled": total(CANCELLED)}
 
 
 def search_terms(query: str) -> list[str]:
