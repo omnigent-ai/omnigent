@@ -24,6 +24,7 @@ from starlette.requests import Request
 
 from omnigent.db.db_models import SqlConversation, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import OmnigentError
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.notifications import FactoryNotifications
 from omnigent.factory.ticket_store import (
@@ -35,6 +36,8 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -86,6 +89,13 @@ def _runner_of(agent: dict[str, str]) -> dict[str, str]:
     when it creates a sub-agent or messages one."""
     _session_id, token = _session_of(agent)
     return {**HEADERS, RUNNER_TUNNEL_TOKEN_HEADER: token}
+
+
+def _set_features(client: httpx.AsyncClient, features: str) -> None:
+    """Turn the server's features to *features*, e.g. ``""`` to turn Factory off."""
+    client._transport.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": features}
+    )
 
 
 def _place(
@@ -612,10 +622,12 @@ async def test_with_factory_off_sessions_start_as_before_with_no_factory_query(
     features: str,
     factory_on: bool,
 ) -> None:
-    client = client_for(features)
+    # A capped session is made only while Factory is on, so the flag goes off afterwards.
+    client = client_for("factory")
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=factory_on)
     uncapped = await _created_session(client, db_uri, project_id, None)
     capped = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+    _set_features(client, features)
     with recorded_statements(db_uri) as statements:
         for path in ("child", "fork", "side-chat"):
             created = await _create_from(client, db_uri, uncapped, path, monkeypatch)
@@ -651,4 +663,180 @@ async def test_without_a_capped_session_runners_start_sessions_as_before_with_no
             created = await client.request(method, url, json=body, headers=_runner_of(agent))
             assert created.status_code == 201, (url, created.text)
             assert _cap_label(db_uri, created.json()["id"]) is None
+    assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
+
+
+def _turn_factory(client: httpx.AsyncClient, factory: Any, how: str) -> None:
+    """Turn the server's Factory, *factory*, off *how*: ``"server"`` turns the flag off
+    for everyone, ``"owner"`` for Alice alone, and ``"runtime"`` takes the server's
+    Factory away. ``"on"`` turns it all back on."""
+    app = client._transport.app
+    _set_features(client, "" if how == "server" else "factory")
+    factory._enabled_for = (
+        (lambda owner: owner != ALICE) if how == "owner" else lambda _owner: True
+    )
+    app.state.factory = None if how == "runtime" else factory
+
+
+@pytest.mark.parametrize("off", ["server", "owner", "runtime"])
+async def test_a_capped_session_doesnt_run_while_factory_is_off(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    off: str,
+) -> None:
+    """Factory applies a session's cap, so while Factory is off for the server or the
+    session's owner, a capped session doesn't take a message, get a runner, launch,
+    relaunch or start in a new sandbox, and no capped session is made. It keeps its cap,
+    and once Factory is on again it runs."""
+    from omnigent.server.managed_hosts import (
+        ManagedLaunchTracker,
+        ManagedSandboxConfig,
+        ManagedSandboxDeployment,
+    )
+    from omnigent.server.routes._sessions.helpers import _launch_runner_on_host_impl
+    from omnigent.server.routes._sessions.orchestration import _run_managed_launch
+    from omnigent.server.session_level_cap import FACTORY_OFF_REFUSAL
+    from omnigent.stores.host_store import HostStore
+    from tests.server.helpers import FakeSandboxLauncher
+    from tests.server.routes.test_factory_identity_sessions import _online_host
+
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    capped = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+    capped_id, _token = _session_of(capped)
+    store = SqlAlchemyConversationStore(db_uri)
+    host_id = _online_host(app, monkeypatch)
+    store.set_host_id(capped_id, host_id, workspace="/work/agent")
+    _app, forwarded, runner = _deliveries(client, capped, monkeypatch)
+    factory = app.state.factory
+    enabled_for = factory._enabled_for
+    before = store.get_conversation(capped_id)
+    assert before is not None
+    try:
+        _turn_factory(client, factory, off)
+
+        # A person's message and the agent's own start no turn.
+        for headers in (HEADERS, capped):
+            refused = await client.post(
+                f"/v1/sessions/{capped_id}/events", json=_message("Go on."), headers=headers
+            )
+            assert refused.status_code == 409, refused.text
+            assert FACTORY_OFF_REFUSAL in refused.text
+        # Stopping it still works.
+        stopped = await client.post(
+            f"/v1/sessions/{capped_id}/events",
+            json={"type": "interrupt", "data": {}},
+            headers=HEADERS,
+        )
+        assert stopped.status_code != 409, stopped.text
+        # No runner takes it, and no host launches one for it.
+        for method, url, body in (
+            ("PATCH", f"/v1/sessions/{capped_id}", {"runner_id": "runner_elsewhere"}),
+            ("POST", f"/v1/hosts/{host_id}/runners", {"session_id": capped_id, "workspace": "/w"}),
+        ):
+            refused = await client.request(method, url, json=body, headers=HEADERS)
+            assert refused.status_code == 409, (url, refused.text)
+            assert FACTORY_OFF_REFUSAL in refused.text
+        # A relaunch, on a message or a host's return, is refused before it rotates the
+        # session's runner.
+        attempt = await _launch_runner_on_host_impl(
+            before, store, app.state.host_registry, app.state.host_registry.get(host_id)
+        )
+        assert (attempt.error_code, attempt.error) == ("session_cannot_run", FACTORY_OFF_REFUSAL)
+        # Nor is it handed to a runner, as a runner's reconnect or recovery would.
+        async with httpx.AsyncClient(base_url="http://runner") as runner_client:
+            with pytest.raises(OmnigentError, match=FACTORY_OFF_REFUSAL):
+                await app.state.runner_session_initializer.initialize(
+                    before, runner_client, timeout=1.0
+                )
+        # Nor is a sandbox provisioned for it.
+        launchers: list[FakeSandboxLauncher] = []
+        tracker = ManagedLaunchTracker()
+        tracker.begin(capped_id)
+        await _run_managed_launch(
+            session_id=capped_id,
+            owner=ALICE,
+            sandbox_config=ManagedSandboxDeployment.single(
+                ManagedSandboxConfig(
+                    server_url="https://managed-test.example.com",
+                    launcher_factory=lambda: (
+                        launchers.append(FakeSandboxLauncher()) or launchers[-1]
+                    ),
+                    token_ttl_s=3600,
+                    provider="modal",
+                )
+            ),
+            repos=(),
+            tracker=tracker,
+            conversation_store=store,
+            host_store=HostStore(db_uri),
+            host_registry=app.state.host_registry,
+            tunnel_registry=None,
+        )
+        launch = tracker.get(capped_id)
+        assert launch is not None and launch.error == FACTORY_OFF_REFUSAL
+        assert launchers == []
+        # And no capped session is made.
+        if off != "runtime":
+            with pytest.raises(OmnigentError, match=FACTORY_OFF_REFUSAL):
+                await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+
+        after = store.get_conversation(capped_id)
+        assert after is not None
+        assert (after.runner_id, after.host_id) == (before.runner_id, before.host_id)
+        assert after.labels[_TURN_LEVEL_CAP_LABEL] == str(LEVEL_EDIT)
+        assert store.list_items(capped_id).data == []
+        assert "Go on." not in json.dumps(forwarded)
+
+        # With Factory on again, the same session runs.
+        _turn_factory(client, factory, "on")
+        sent = await client.post(
+            f"/v1/sessions/{capped_id}/events", json=_message("Go on."), headers=HEADERS
+        )
+        assert sent.status_code == 202, sent.text
+        await poll_until_async(lambda: "Go on." in json.dumps(forwarded), timeout_s=5)
+    finally:
+        factory._enabled_for = enabled_for
+        app.state.factory = factory
+        await app.state.session_inputs.shutdown()
+        await runner.aclose()
+
+
+@pytest.mark.parametrize("off", ["server", "runtime"])
+async def test_without_a_cap_sessions_run_as_before_while_factory_is_off(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    off: str,
+) -> None:
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = await _created_session(client, db_uri, project_id, None)
+    session_id, _token = _session_of(agent)
+    _app, forwarded, runner = _deliveries(client, agent, monkeypatch)
+    factory = app.state.factory
+    _turn_factory(client, factory, off)
+    try:
+        with recorded_statements(db_uri) as statements:
+            for headers in (HEADERS, agent):
+                sent = await client.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json=_message(f"From {len(headers)} headers"),
+                    headers=headers,
+                )
+                assert sent.status_code == 202, sent.text
+            await poll_until_async(
+                lambda: all(
+                    f"From {len(headers)} headers" in json.dumps(forwarded)
+                    for headers in (HEADERS, agent)
+                ),
+                timeout_s=5,
+            )
+    finally:
+        app.state.factory = factory
+        await app.state.session_inputs.shutdown()
+        await runner.aclose()
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)

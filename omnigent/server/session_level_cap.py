@@ -19,12 +19,17 @@ A runner also makes requests of its own for its sessions' agents, carrying only 
 token, such as ``sys_scheduled_task_delete``. Such a request doesn't say which of the
 runner's sessions asked, so a runner that hosts a capped session is treated as that
 session: see :func:`refuse_capped_runner`.
+
+Factory applies the cap, so a capped session runs only while Factory is on for its
+owner (see :func:`capped_session_run_refusal`). Turning Factory back on lets it run
+again; its cap is never removed.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from typing import Any
 
 from starlette.requests import HTTPConnection
 
@@ -93,6 +98,54 @@ def continuation_level_cap(source: Conversation, requested: int | None = None) -
             code=ErrorCode.FORBIDDEN,
         ) from exc
     return cap if requested is None else min(cap, requested)
+
+
+#: Why a capped session doesn't launch, resume or take input while Factory is off.
+FACTORY_OFF_REFUSAL = "A session with a level cap can't run while Factory is off"
+
+
+def capped_session_run_refusal(factory: Any, session: Conversation) -> str | None:
+    """Why *session* can't run now, or ``None`` when it can.
+
+    Factory applies a session's level cap, so a capped session runs only while
+    Factory is on: the server-wide flag, and the flag for the session's owner. A
+    session without a cap reads nothing here. For a capped session this may read
+    its owner, so async code calls :func:`capped_run_refusal` or
+    :func:`refuse_running_capped_session` instead.
+
+    :param factory: The server's Factory runtime, or ``None`` when it has none.
+    :param session: The session, loaded with its labels.
+    """
+    if not has_level_cap(session.labels):
+        return None
+    if factory is not None and factory.enabled_for_session_owner(session):
+        return None
+    return FACTORY_OFF_REFUSAL
+
+
+async def capped_run_refusal(
+    refusal: Callable[[Conversation], str | None] | None, session: Conversation
+) -> str | None:
+    """Ask *refusal*, the server's :func:`capped_session_run_refusal`, about *session*.
+
+    Only a capped session can be refused, so any other session is answered here,
+    with no query; a capped one is asked off the event loop.
+    """
+    if refusal is None or not has_level_cap(session.labels):
+        return None
+    return await asyncio.to_thread(refusal, session)
+
+
+async def refuse_running_capped_session(factory: Any, session: Conversation) -> None:
+    """Refuse to launch, resume, continue or start a turn in *session* while it can't run.
+
+    :raises OmnigentError: ``CONFLICT`` for a capped session while Factory is off.
+    """
+    if not has_level_cap(session.labels):
+        return
+    reason = await asyncio.to_thread(capped_session_run_refusal, factory, session)
+    if reason is not None:
+        raise OmnigentError(reason, code=ErrorCode.CONFLICT)
 
 
 def requesting_runner(connection: HTTPConnection) -> str | None:

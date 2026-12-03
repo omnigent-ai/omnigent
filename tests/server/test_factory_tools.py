@@ -13,6 +13,7 @@ import httpx
 import pytest
 from starlette.requests import Request
 
+from omnigent.errors import OmnigentError
 from omnigent.factory.identity_store import REVIEWER_SETTING, SqlAlchemyProjectIdentityStore
 from omnigent.factory.notifications import TurnActor
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
@@ -25,6 +26,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL, _TURN_LEVEL_CAP_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -139,13 +141,24 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
     features: str,
     factory_on: bool,
 ) -> None:
-    client = client_for(features)
+    client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=factory_on)
-    with recorded_statements(db_uri) as statements:
-        # A session created with a level cap changes nothing while the gate is closed,
-        # and creating it reads no Factory table either.
+    flag_off = features != "factory"
+    if flag_off:
+        # Made while Factory was on, since no capped session is made while it's off.
         agent = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+        client._transport.app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": features}
+        )
+    with recorded_statements(db_uri) as statements:
+        if flag_off:
+            with pytest.raises(OmnigentError, match="can't run while Factory is off"):
+                await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+        else:
+            # A session created with a level cap changes nothing while the gate is
+            # closed, and creating it reads no Factory table either.
+            agent = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
         session_id, _token = _session_of(agent)
         contents = await client.get(
             f"/v1/sessions/{session_id}/agent/contents",

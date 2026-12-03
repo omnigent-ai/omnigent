@@ -190,6 +190,7 @@ from omnigent.server.routes._sessions.common import (
     _INTERRUPT_TYPE,
     _MCP_ELICITATION_TYPE,
     _RETRY_SESSION_TYPE,
+    _RUNNER_SESSION_EVENT_TYPES,
     _SLASH_COMMAND_TYPE,
     _SNAPSHOT_RUNNER_TIMEOUT_S,
     _STOP_SESSION_TYPE,
@@ -331,6 +332,7 @@ from omnigent.server.session_level_cap import (
     hosted_by_requesting_runner,
     refuse_capped_runner,
     refuse_capped_source,
+    refuse_running_capped_session,
 )
 from omnigent.server.session_live_state import (
     forget_live_status,
@@ -420,6 +422,11 @@ _METADATA_OBSERVATION_EVENT_TYPES = frozenset(
 
 # Bounds the side-chat source walk; nested side chats rarely go past a few levels.
 _MAX_SIDE_CHAT_SOURCE_DEPTH = 16
+# Inputs that stop a session's work or close a side chat, and start no turn, so a
+# session that can't run still takes them.
+_STOPPING_EVENT_TYPES = frozenset(
+    {_INTERRUPT_TYPE, _STOP_SESSION_TYPE, _EXTERNAL_BTW_DISMISS_TYPE}
+)
 
 
 def _relaunch_connect_timeout_s(*, acknowledged: bool) -> float:
@@ -1611,6 +1618,9 @@ def register_events_routes(
         )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
+        if body.type not in _RUNNER_SESSION_EVENT_TYPES and body.type not in _STOPPING_EVENT_TYPES:
+            # Input would start or continue a turn; a runner's report or a stop wouldn't.
+            await refuse_running_capped_session(getattr(request.app.state, "factory", None), conv)
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)

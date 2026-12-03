@@ -6933,6 +6933,16 @@ async def _launch_runner_on_host_impl(
                 error_code="session_not_found",
                 error="session was deleted while its relaunch was in flight",
             )
+        from omnigent.server.session_level_cap import capped_run_refusal
+
+        # Refused before the binding rotates, so nothing is left to undo.
+        refusal = await capped_run_refusal(getattr(host_registry, "run_refusal", None), fresh)
+        if refusal is not None:
+            return _HostLaunchAttempt(
+                runner_id=fresh.runner_id or "",
+                error_code="session_cannot_run",
+                error=refusal,
+            )
         from omnigent.server.managed_hosts import is_move_claim
 
         if is_move_claim(fresh.runner_id) and not replace_move_claim:

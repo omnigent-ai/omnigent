@@ -215,6 +215,7 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.session_instructions import register_session_instructions_provider
+from omnigent.server.session_level_cap import capped_session_run_refusal
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
 from omnigent.spaces.accounts import DeletedAccountSpaces
@@ -3065,6 +3066,14 @@ def create_app(
         if project_store is not None
         else None
     )
+
+    def session_run_refusal(session: "Conversation") -> str | None:
+        """Why *session* may not run now: a capped session while Factory is off."""
+        return capped_session_run_refusal(app.state.factory, session)
+
+    # Checked before a runner is launched for a session or handed one.
+    host_registry.run_refusal = session_run_refusal
+    runner_session_initializer.run_refusal = session_run_refusal
     # Saved inputs are delivered with the session access projects confer, as requests are.
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():

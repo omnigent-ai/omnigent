@@ -879,15 +879,15 @@ def _all_session_ids(db_uri: str) -> set[str]:
 
 @pytest.mark.parametrize("command", COMMANDS)
 async def test_a_capped_session_continues_with_its_cap_and_is_never_forked(
-    client: httpx.AsyncClient,
+    factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
     db_uri: str,
-    live_runner: LiveRunner,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
 ) -> None:
     """A continuation replaces its session, so it keeps the session's level cap. A fork
     or side chat would be a new session at the user's own level, so both are refused
     with nothing written."""
+    _app, client, live_runner = factory_app
     resolve_harness_as(monkeypatch, "claude-sdk")
     store = SqlAlchemyConversationStore(db_uri)
     source_id = await create_placed_session(client, store)
@@ -916,15 +916,15 @@ async def test_a_capped_session_continues_with_its_cap_and_is_never_forked(
 @pytest.mark.parametrize("cap", ["", "editor", str(LEVEL_OWNER)])
 @pytest.mark.parametrize("command", COMMANDS)
 async def test_a_session_whose_cap_cant_be_read_doesnt_continue(
-    client: httpx.AsyncClient,
+    factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
     db_uri: str,
-    live_runner: LiveRunner,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
     cap: str,
 ) -> None:
     """A damaged cap refuses the continuation, before the runner is told anything, so
     the session never goes on at its user's own level."""
+    _app, client, live_runner = factory_app
     resolve_harness_as(monkeypatch, "claude-sdk")
     store = SqlAlchemyConversationStore(db_uri)
     source_id = await create_placed_session(client, store)
@@ -1036,3 +1036,45 @@ async def test_a_capped_sessions_runner_continues_it_with_its_cap_and_tools_and_
         assert new.runner_id == runner_id
     finally:
         app.state.tunnel_registry.deregister(runner_id)
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+async def test_a_capped_session_doesnt_continue_while_factory_is_off(
+    factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    """Factory applies a session's cap, so while it's off a capped session doesn't
+    continue in a new one, and its runner isn't told anything. With Factory on again it
+    continues, with its cap."""
+    from omnigent.server.session_level_cap import FACTORY_OFF_REFUSAL
+
+    app, client, live_runner = factory_app
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    store = SqlAlchemyConversationStore(db_uri)
+    source_id = await create_placed_session(client, store)
+    # Written as the server's capped create writes it.
+    store.set_labels(source_id, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    before = _all_session_ids(db_uri)
+    posts_before = len(live_runner.posts)
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+
+    refused = await continue_session(client, store, source_id, command)
+
+    assert refused.status_code == 409, refused.text
+    assert FACTORY_OFF_REFUSAL in refused.text
+    assert _all_session_ids(db_uri) == before
+    assert live_runner.superseded == []
+    assert live_runner.posts[posts_before:] == []
+    assert not orchestration._session_is_moving(source_id)
+
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    continued = await continue_session(client, store, source_id, command)
+
+    assert continued.is_success, continued.text
+    new_id = continued.json()["session_id"]
+    assert store.get_labels(new_id, (_TURN_LEVEL_CAP_LABEL,)) == {
+        _TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)
+    }
+    assert live_runner.superseded == [(source_id, new_id, command)]

@@ -435,6 +435,7 @@ from omnigent.server.schemas import (
 from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_level_cap import (
+    FACTORY_OFF_REFUSAL,
     continuation_level_cap,
     refuse_capped_identity_session,
     refuse_capped_source,
@@ -5533,6 +5534,16 @@ async def _run_managed_launch(
 
     saved_conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
     if saved_conversation is not None:
+        from omnigent.server.session_level_cap import capped_run_refusal
+
+        # Before a sandbox is provisioned for a session that couldn't run in it.
+        refusal = await capped_run_refusal(
+            getattr(host_registry, "run_refusal", None), saved_conversation
+        )
+        if refusal is not None:
+            tracker.fail(session_id, refusal)
+            _publish_sandbox_status(session_id, "failed", refusal)
+            return
         sandbox_config = deployment_with_inference_snapshot(
             sandbox_config,
             saved_conversation.inference_snapshot,
@@ -13370,6 +13381,11 @@ async def _create_session_from_existing_agent(
                 "A session can be capped only at Viewer or Editor", code=ErrorCode.INVALID_INPUT
             )
         refuse_capped_identity_session(getattr(body, "project_identity_id", None))
+        # Factory applies the cap, so a capped session isn't made while it's off for
+        # the user the session will belong to.
+        factory = getattr(request.app.state, "factory", None)
+        if factory is None or not (factory.may_be_enabled() and factory.enabled_for(user_id)):
+            raise OmnigentError(FACTORY_OFF_REFUSAL, code=ErrorCode.CONFLICT)
     # A capped session's workers would run at its user's own level.
     refuse_capped_source(created_by, "start other sessions")
     continuation = await authorize_role_continuation(

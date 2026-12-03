@@ -309,6 +309,7 @@ from omnigent.server.session_level_cap import (
     hosted_by_requesting_runner,
     refuse_capped_runner,
     refuse_capped_source,
+    refuse_running_capped_session,
 )
 from omnigent.server.session_orchestration import (
     require_archive_outside_source_lineage,
@@ -4735,6 +4736,10 @@ def register_core_routes(
             else:
                 from omnigent.server.routes import sessions as _sf
 
+                # A runner that binds the session would bring it back.
+                await refuse_running_capped_session(
+                    getattr(request.app.state, "factory", None), conv
+                )
                 if (
                     runner_router is not None
                     and conv.host_id is None
@@ -5645,6 +5650,9 @@ def register_core_routes(
         continuation_cap: int | None = None
         if continue_source:
             continuation_cap = continuation_level_cap(source)
+            await refuse_running_capped_session(
+                getattr(request.app.state, "factory", None), source
+            )
         else:
             refuse_capped_source(
                 source, "start side chats" if body.side_chat else "be forked into a new session"

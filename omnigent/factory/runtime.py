@@ -302,6 +302,16 @@ class FactoryRuntime:
         """Whether an unknown project owner could have Factory enabled. Runs no query."""
         return self._may_be_enabled is None or self._may_be_enabled()
 
+    def enabled_for_session_owner(self, session: Conversation) -> bool:
+        """Whether the ``factory`` flag is on for the user who owns *session*.
+
+        Reads the session's owner only while Factory may be on, and runs no Factory query.
+        """
+        if not self.may_be_enabled():
+            return False
+        owner = self._session_owner(session) if self._session_owner is not None else None
+        return self._enabled_for(owner)
+
     def project_active(self, project: Project) -> bool:
         """Whether Factory is enabled for the owner and project, with a Lead witness."""
         return (
