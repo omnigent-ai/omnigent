@@ -611,7 +611,7 @@ def _unreadable_payloads() -> list[Any]:
     plaintext = bytes((ENVELOPE_FORMAT, 0x00))
     nested = zstandard.ZstdCompressor().compress(b"[" * 100_000 + b"]" * 100_000)
     broken = (
-        b"\x00not an envelope",
+        b"\x00secret: not an envelope",
         plaintext + b"\x00\x01not a zstd frame",
         plaintext + b"\x00\x01" + nested,
     )
