@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.account_authority import account_checks_scope
 from omnigent.db.db_models import SqlProject, workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import identity_store, project_settings, ticket_store
+from omnigent.factory import identity_store, project_settings, redaction, ticket_store
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import (
     MAX_BOARD_READERS,
@@ -881,3 +881,86 @@ def test_get_lead_cannot_enable_settings_left_by_an_older_server(
     assert enabled is not None and enabled.config == {"factory": {"enabled": True}}
     assert settings._identities.get_identity(project_id, LEAD_IDENTITY_UUID) is not None
     assert factory_turned_on(settings.snapshot(enabled))
+
+
+@pytest.mark.parametrize("by_agent", [False, True])
+@pytest.mark.parametrize("scan_fails", [False, True])
+def test_stage_text_and_moved_ticket_activity_use_the_scanned_values(
+    projects: SqlAlchemyProjectStore,
+    settings: SqlAlchemyFactorySettingsStore,
+    tickets: SqlAlchemyProjectTicketStore,
+    by_agent: bool,
+    scan_fails: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    ticket_id = _ticket(tickets, project_id, "review")
+    secret = "gh" + "p_" + "Example0123456789abcdef"
+    caplog.set_level("INFO", logger=redaction.__name__)
+    if scan_fails:
+
+        def broken_scan(_text: str):
+            raise RuntimeError(f"scanner unavailable: {secret}")
+
+        monkeypatch.setattr(redaction, "redact_log_text_with_hits", broken_scan)
+    name, instructions = f"Stage {secret}", f"Use {secret}"
+    document = {"stages": [{"id": "open", "name": name, "instructions": instructions}]}
+    actor = EDITOR if by_agent else OWNER_ACTOR
+    changed = settings.update_stages(
+        project_id,
+        actor=actor,
+        actor_level=LEVEL_EDIT,
+        document=document,
+        moves={"review": "open"},
+    )
+    assert changed is not None
+    expected_name = "[REDACTED]" if scan_fails else "Stage [REDACTED]"
+    expected_instructions = "[REDACTED]" if scan_fails else "Use [REDACTED]"
+    assert (changed.initial.name, changed.initial.instructions) == (
+        (expected_name, expected_instructions) if by_agent else (name, instructions)
+    )
+    project = projects.get(project_id, user_id=OWNER)
+    assert project is not None and project_stages(factory_settings(project.config)) == changed
+    event = tickets.latest_event(project_id, ticket_id, "updated")
+    moved = tickets.get_ticket(project_id, ticket_id)
+    assert event is not None and moved is not None
+    assert event.payload["stage"]["name"] == changed.initial.name
+    assert moved.latest_update == f"Moved to {changed.initial.name} (stage removed)"
+    audits = [
+        record.args[1]
+        for record in caplog.records
+        if record.getMessage().startswith("Stored redacted Factory text")
+    ]
+    rule = "scan_failed" if scan_fails else "github_token"
+    assert audits == (
+        [
+            [
+                {"field": "stage:0.name", "rules": [rule]},
+                {"field": "stage:0.instructions", "rules": [rule]},
+            ]
+        ]
+        if by_agent
+        else []
+    )
+    assert secret not in caplog.text
+    if by_agent:
+        assert secret not in repr((project.config, event.payload, moved))
+        if scan_fails:
+            assert "RuntimeError" in caplog.text
+        else:
+            caplog.clear()
+            for field, value in (("name", "token=x " * 7), ("instructions", "token=x " * 60)):
+                with pytest.raises(OmnigentError) as refused:
+                    settings.update_stages(
+                        project_id,
+                        actor=actor,
+                        actor_level=LEVEL_EDIT,
+                        document={"stages": [{"id": "open", "name": "Open", field: value}]},
+                        moves={},
+                    )
+                assert refused.value.code == ErrorCode.INVALID_INPUT
+            assert projects.get(project_id, user_id=OWNER) == project
+            assert tickets.get_ticket(project_id, ticket_id) == moved
+            assert not any("Stored redacted" in record.getMessage() for record in caplog.records)

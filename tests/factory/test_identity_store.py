@@ -18,7 +18,7 @@ from omnigent.db.db_models import (
     workspace_scope,
 )
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import identity_store
+from omnigent.factory import identity_store, redaction
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     LEAD_NAME,
@@ -757,3 +757,92 @@ def test_agent_reference_is_owner_only_and_independent_of_the_overlay(
         )
         assert explicit is not None and explicit.agent_id == reference
         assert explicit.session_overrides == {}
+
+
+@pytest.mark.parametrize("by_agent", [False, True])
+@pytest.mark.parametrize("scan_fails", [False, True])
+def test_identity_text_is_scanned_only_for_agent_writes(
+    store: SqlAlchemyProjectIdentityStore,
+    project: str,
+    db_uri: str,
+    by_agent: bool,
+    scan_fails: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=OWNER, changes={"enabled": True}
+    )
+    caplog.set_level("INFO", logger=redaction.__name__)
+    secret = "gh" + "p_" + "Example0123456789abcdef"
+    if scan_fails:
+
+        def broken_scan(_text: str):
+            raise RuntimeError(f"scanner unavailable: {secret}")
+
+        monkeypatch.setattr(redaction, "redact_log_text_with_hits", broken_scan)
+    name, instructions = f"Role {secret}", f"Use {secret}"
+    session_id = uuid.uuid4().hex if by_agent else None
+    created = store.create_identity(
+        project,
+        actor_user_id=OWNER,
+        name=name,
+        instructions=instructions,
+        created_by_session_id=session_id,
+    )
+    expected_name = "[REDACTED]" if scan_fails else "Role [REDACTED]"
+    expected_instructions = "[REDACTED]" if scan_fails else "Use [REDACTED]"
+    assert (created.name, created.instructions) == (
+        (expected_name, expected_instructions) if by_agent else (name, instructions)
+    )
+    caplog.clear()
+    updated = store.update_identity(
+        project,
+        created.id,
+        actor_user_id=OWNER,
+        by_agent=by_agent,
+        name=name.replace("Role", "Changed"),
+        instructions=instructions.replace("Use", "Rotate"),
+    )
+    assert updated is not None
+    assert (updated.name, updated.instructions) == (
+        (expected_name.replace("Role", "Changed"), expected_instructions.replace("Use", "Rotate"))
+        if by_agent
+        else (name.replace("Role", "Changed"), instructions.replace("Use", "Rotate"))
+    )
+    assert store.get_identity(project, created.id) == updated
+    audits = [
+        record.args[1]
+        for record in caplog.records
+        if record.getMessage().startswith("Stored redacted Factory text")
+    ]
+    rule = "scan_failed" if scan_fails else "github_token"
+    assert audits == (
+        [
+            [
+                {"field": "identity.name", "rules": [rule]},
+                {"field": "identity.instructions", "rules": [rule]},
+            ]
+        ]
+        if by_agent
+        else []
+    )
+    assert secret not in caplog.text
+    if by_agent:
+        assert secret not in repr(updated)
+        if scan_fails:
+            assert "RuntimeError" in caplog.text
+        else:
+            caplog.clear()
+            for field, value in (("name", "token=x " * 7), ("instructions", "token=x " * 800)):
+                _refused(
+                    ErrorCode.INVALID_INPUT,
+                    store.update_identity,
+                    project,
+                    created.id,
+                    actor_user_id=OWNER,
+                    by_agent=True,
+                    **{field: value},
+                )
+            assert store.get_identity(project, created.id) == updated
+            assert not any("Stored redacted" in record.getMessage() for record in caplog.records)

@@ -955,12 +955,12 @@ def test_a_failed_scan_redacts_all_of_an_agents_text(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level("INFO", logger=tickets.__name__)
-    scan = tickets.redact_log_text_with_hits
+    scan = tickets.redaction.redact_log_text_with_hits
 
     def broken_scan(_text: str) -> tuple[str, tuple[str, ...]]:
         raise RuntimeError(f"scanner unavailable: {SECRET}")
 
-    monkeypatch.setattr(tickets, "redact_log_text_with_hits", broken_scan)
+    monkeypatch.setattr(tickets.redaction, "redact_log_text_with_hits", broken_scan)
     ticket = _file(factory, project)
     posted = tickets.comment_on_ticket(
         factory, writer, ticket, text="Deploy notes", audience="human"
@@ -985,7 +985,7 @@ def test_a_failed_scan_redacts_all_of_an_agents_text(
             raise RuntimeError(f"summary scanner unavailable: {SECRET}")
         return scan(text)
 
-    monkeypatch.setattr(tickets, "redact_log_text_with_hits", broken_summary_scan)
+    monkeypatch.setattr(tickets.redaction, "redact_log_text_with_hits", broken_summary_scan)
     posted = tickets.comment_on_ticket(
         factory, writer, ticket, text=f"Deploy notes {SECRET}", audience="human"
     )
