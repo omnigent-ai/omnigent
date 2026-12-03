@@ -20,7 +20,9 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import project_settings, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import (
+    LEAD_IDENTITY_UUID,
     OWNER_ONLY_OVERRIDE_KEYS,
+    REVIEWER_IDENTITY_MAX,
     REVIEWER_SETTING,
     SESSION_OVERRIDE_KEYS,
     SqlAlchemyProjectIdentityStore,
@@ -48,12 +50,15 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent
 from tests.server.routes.test_factory_routes import (
     ALICE,
     AS_ALICE,
     AS_BOB,
     BOB,
+    GATED_TABLES,
+    _counted,
     _from_agent,
     _project,
     _share,
@@ -436,9 +441,14 @@ async def test_only_the_owner_in_person_chooses_the_reviewer(board: Any, db_uri:
         assert refused.status_code == 403, refused.text
     chosen = await client.put(url, json={"identity_id": checker}, headers=AS_ALICE)
     assert chosen.status_code == 200
-    assert chosen.json() == {"object": "project.reviewer", "identity_id": checker}
+    assert chosen.json() == {
+        "object": "project.reviewer",
+        "identity_id": checker,
+        "identity_ids": [checker],
+    }
     listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
     assert listing["reviewer_identity_id"] == checker
+    assert listing["reviewer_identity_ids"] == [checker]
     assert [entry["reviewer"] for entry in listing["data"] if entry["id"] == checker] == [True]
     # It must be an identity of the project that isn't retired, and it can't be retired.
     unknown = await client.put(url, json={"identity_id": uuid.uuid4().hex}, headers=AS_ALICE)
@@ -470,6 +480,160 @@ async def test_only_the_owner_in_person_chooses_the_reviewer(board: Any, db_uri:
     ] is None
     cleared = await client.put(url, json={"identity_id": None}, headers=AS_ALICE)
     assert cleared.status_code == 200 and cleared.json()["identity_id"] is None
+
+
+def _reviewer_url(project_id: str) -> str:
+    return f"/v1/projects/{project_id}/factory/reviewer"
+
+
+def _stored_reviewers(db_uri: str, project_id: str) -> object:
+    """The reviewer setting as the project's config stores it."""
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    return project_settings.factory_settings(project.config).get(REVIEWER_SETTING)
+
+
+async def test_the_owner_lists_up_to_five_current_identities_as_reviewers(
+    board: Any, db_uri: str
+) -> None:
+    client, _app, project_id = board
+    url = _reviewer_url(project_id)
+    ids = [
+        await _create(client, project_id, f"Reviewer {n}")
+        for n in range(REVIEWER_IDENTITY_MAX + 1)
+    ]
+    first, second = ids[:2]
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    both = {"identity_ids": [first, second]}
+    for headers in (AS_BOB, _from_agent(db_uri, ALICE), _token_only(ALICE)):
+        refused = await client.put(url, json=both, headers=headers)
+        assert refused.status_code == 403, refused.text
+    assert _stored_reviewers(db_uri, project_id) is None
+    chosen = await client.put(url, json=both, headers=AS_ALICE)
+    assert chosen.status_code == 200, chosen.text
+    assert chosen.json() == {
+        "object": "project.reviewer",
+        "identity_id": first,
+        "identity_ids": [first, second],
+    }
+    listing = (await client.get(_url(project_id), headers=AS_BOB)).json()
+    assert listing["reviewer_identity_id"] == first
+    assert listing["reviewer_identity_ids"] == [first, second]
+    assert {entry["id"] for entry in listing["data"] if entry["reviewer"]} == {first, second}
+    shown = await client.get(_url(project_id, f"/{second}"), headers=AS_BOB)
+    assert shown.json()["reviewer"] is True
+    # Each list is checked as a whole, and a refused one leaves the stored list alone.
+    retired = await _create(client, project_id, "Retired")
+    retire = {"reason": "Done"}
+    assert (
+        await client.post(_url(project_id, f"/{retired}/retire"), json=retire, headers=AS_ALICE)
+    ).status_code == 200
+    for body, status, message in (
+        ({"identity_ids": ids}, 400, f"at most {REVIEWER_IDENTITY_MAX} reviewers"),
+        ({"identity_ids": [first, first]}, 400, "the same identity twice"),
+        # The Lead's id in the API and its stored id name the same identity.
+        ({"identity_ids": [LEAD, LEAD_IDENTITY_UUID]}, 400, "the same identity twice"),
+        ({"identity_ids": [first, uuid.uuid4().hex]}, 404, "Identity not found"),
+        ({"identity_ids": [first, "not-an-id"]}, 404, "Identity not found"),
+        ({"identity_ids": [first, retired]}, 400, "A retired identity can't review changes"),
+        ({"identity_ids": [*ids, retired]}, 422, ""),
+        ({"identity_id": first, "identity_ids": [first]}, 422, ""),
+        ({}, 422, ""),
+    ):
+        refused = await client.put(url, json=body, headers=AS_ALICE)
+        assert refused.status_code == status, (body, refused.text)
+        assert message in refused.text, (body, refused.text)
+    assert _stored_reviewers(db_uri, project_id) == [first, second]
+    # A listed reviewer can't be retired until it's off the list.
+    busy = await client.post(_url(project_id, f"/{second}/retire"), json=retire, headers=AS_ALICE)
+    assert busy.status_code == 409, busy.text
+    # The settings store keeps the setting the owner's, whoever calls it.
+    with pytest.raises(OmnigentError) as forbidden:
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id,
+            actor_user_id=BOB,
+            actor_level=LEVEL_MANAGE,
+            changes={REVIEWER_SETTING: [second]},
+        )
+    assert forbidden.value.code == ErrorCode.FORBIDDEN
+    # An empty list leaves approving to the owner alone.
+    cleared = await client.put(url, json={"identity_ids": []}, headers=AS_ALICE)
+    assert cleared.json() == {
+        "object": "project.reviewer",
+        "identity_id": None,
+        "identity_ids": [],
+    }
+    assert _stored_reviewers(db_uri, project_id) is None
+
+
+async def test_a_single_stored_reviewer_reads_as_a_list_of_one(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _app, project_id = board
+    url = _reviewer_url(project_id)
+    checker = await _create(client, project_id, "Checker")
+    other = await _create(client, project_id, "Other")
+    _choose_reviewer(db_uri, project_id, checker, monkeypatch)
+    assert _stored_reviewers(db_uri, project_id) == checker
+    listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
+    assert listing["reviewer_identity_id"] == checker
+    assert listing["reviewer_identity_ids"] == [checker]
+    assert [entry["id"] for entry in listing["data"] if entry["reviewer"]] == [checker]
+    # One reviewer, however it's sent, is stored as a plain id, which servers that
+    # allow only one reviewer still read.
+    for body in ({"identity_id": other}, {"identity_ids": [other]}):
+        chosen = await client.put(url, json=body, headers=AS_ALICE)
+        assert chosen.json() == {
+            "object": "project.reviewer",
+            "identity_id": other,
+            "identity_ids": [other],
+        }
+        assert _stored_reviewers(db_uri, project_id) == other
+    listed = await client.put(url, json={"identity_ids": [other, checker]}, headers=AS_ALICE)
+    assert listed.status_code == 200, listed.text
+    assert _stored_reviewers(db_uri, project_id) == [other, checker]
+    # Deleting reviewers takes them off the list, back to a plain id, then to none.
+    for identity_id, left in ((other, checker), (checker, None)):
+        deleted = await client.delete(_url(project_id, f"/{identity_id}"), headers=AS_ALICE)
+        assert deleted.status_code == 200, deleted.text
+        assert _stored_reviewers(db_uri, project_id) == left
+
+
+async def test_with_factory_off_a_reviewers_list_runs_no_factory_query(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    body = {"identity_ids": [uuid.uuid4().hex, uuid.uuid4().hex]}
+    off, provider = _app(db_uri, tmp_path, "")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=off), base_url="http://test"
+    ) as client:
+        project_id = await _project(client, db_uri)
+        with recorded_statements(db_uri) as statements:
+            refused = await client.put(_reviewer_url(project_id), json=body, headers=AS_ALICE)
+        assert refused.status_code == 404, refused.text
+        assert _counted(statements) == []
+    off.state.factory.close()
+    assert provider.calls == []
+    on, _provider = _app(db_uri, tmp_path, "factory")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=on), base_url="http://test"
+    ) as client:
+        # A project that hasn't turned Factory on reads only its own row.
+        dark = await _project(client, db_uri, opted_in=False)
+        with recorded_statements(db_uri) as statements:
+            refused = await client.put(_reviewer_url(dark), json=body, headers=AS_ALICE)
+        assert refused.status_code == 404, refused.text
+        [read] = _counted(statements)
+        assert "FROM projects" in read
+        assert not any(table in read for table in GATED_TABLES)
+        assert _stored_reviewers(db_uri, dark) is None
+        # Once it's on, the same kind of request names both reviewers.
+        lit = await _project(client, db_uri)
+        ids = [await _create(client, lit, name) for name in ("First", "Second")]
+        chosen = await client.put(_reviewer_url(lit), json={"identity_ids": ids}, headers=AS_ALICE)
+        assert chosen.status_code == 200, chosen.text
+        assert chosen.json()["identity_ids"] == ids
+    on.state.factory.close()
 
 
 async def test_identity_start_inherits_project_launch_defaults(

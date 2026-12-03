@@ -5,8 +5,9 @@ events in pages across workspaces and settles each one:
 
 - A person's comment goes to the roles it ``@``-mentions, or else to one responder
   (:func:`~omnigent.factory.responder.responder_order`), with the project's router last.
-- A move into the project's review stage hands the ticket to its Reviewer. While the
-  ticket is there, an agent's comment passes between the Reviewer and the worker.
+- A move into the project's review stage hands the ticket to its Reviewer, the first
+  one when the project names several. While the ticket is there, an agent's comment
+  passes between that Reviewer and the worker.
 - Anything else waits for the router's digest (``DIGEST``).
 
 Each project's events are read in their workspace and as the project's owner, and only

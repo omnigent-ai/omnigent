@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -57,13 +57,16 @@ LEAD_IDENTITY_UUID = "00000000000000000000000000000001"
 #: The Lead's id in the API, kept from earlier releases so stored links stay valid.
 LEAD_IDENTITY_ID = "orchestrator"
 LEAD_NAME = "Lead"
-#: Factory settings naming identities: the one that receives routed events, the one
-#: that reviews the project's work, and the retired ones
+#: Factory settings naming identities: the one that receives routed events, the ones
+#: that review the project's work, and the retired ones
 #: (``{identity_id: {"retired_at": ..., "reason": ...}}``).
 ROUTER_SETTING = "router_identity"
-#: The identity whose sessions sign off changes for the owner (``approved``), chosen
-#: by the owner in person; its name and instructions are the owner's to change.
+#: The identities whose sessions sign off changes for the owner (``approved``), chosen
+#: by the owner in person; their names and instructions are the owner's to change.
+#: The setting holds one identity id, or a list of them when there are several.
 REVIEWER_SETTING = "reviewer_identity"
+#: Most identities a project may name as its reviewers.
+REVIEWER_IDENTITY_MAX = 5
 RETIRED_SETTING = "retired_roles"
 RETIRE_REASON_MAX_CHARS = 200
 #: Most identities a project may define besides its Lead, retired ones included.
@@ -271,15 +274,13 @@ def _require_attributable(project: SqlProject, actor_user_id: str | None) -> Non
 
 
 def protected_identities(settings: Mapping[str, Any]) -> dict[str, str]:
-    """Identities agents cannot edit: the Lead, router and Reviewer, by stored id."""
+    """Identities agents cannot edit: the Lead, the router and every reviewer, by stored id."""
     protected = {LEAD_IDENTITY_UUID: "the Lead"}
-    for key, role in (
-        (ROUTER_SETTING, "the identity that receives the project's routed events"),
-        (REVIEWER_SETTING, "the project's Reviewer"),
-    ):
-        chosen = settings.get(key)
-        if isinstance(chosen, str):
-            protected.setdefault(chosen, role)
+    router = settings.get(ROUTER_SETTING)
+    if isinstance(router, str):
+        protected.setdefault(router, "the identity that receives the project's routed events")
+    for reviewer in named_reviewers(settings.get(REVIEWER_SETTING)) or ():
+        protected.setdefault(reviewer, "one of the project's reviewers")
     return protected
 
 
@@ -321,12 +322,43 @@ def effective_router(settings: Mapping[str, Any], identity_ids: list[str]) -> st
     return present[0] if present else None
 
 
+def named_reviewers(value: object) -> tuple[str, ...] | None:
+    """The identity ids a stored reviewer setting names, in the owner's order.
+
+    A single id reads as a list of one. Returns ``None`` when *value* is neither an id
+    nor a list of ids, so callers can tell a malformed setting from an empty one.
+    """
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, list) and all(isinstance(entry, str) for entry in value):
+        return tuple(value)
+    return None
+
+
+def reviewer_setting(identity_ids: Sequence[str]) -> str | list[str] | None:
+    """How the reviewer setting stores *identity_ids*.
+
+    One reviewer is stored as a plain id, as servers that allow only one reviewer
+    store it, so they still read it. No reviewers removes the setting.
+    """
+    if not identity_ids:
+        return None
+    return identity_ids[0] if len(identity_ids) == 1 else list(identity_ids)
+
+
+def reviewer_identities(settings: Mapping[str, Any]) -> tuple[str, ...]:
+    """The identities the owner chose to review the project's changes, in the owner's
+    order, without retired ones. Any of them may approve a change."""
+    retired = retired_identities(settings)
+    named = named_reviewers(settings.get(REVIEWER_SETTING)) or ()
+    return tuple(dict.fromkeys(entry for entry in named if entry not in retired))
+
+
 def reviewer_identity(settings: Mapping[str, Any]) -> str | None:
-    """The identity the owner chose to review the project's changes, if any."""
-    chosen = settings.get(REVIEWER_SETTING)
-    return (
-        chosen if isinstance(chosen, str) and chosen not in retired_identities(settings) else None
-    )
+    """The first of the project's reviewers, if any, for work that goes to just one,
+    such as handing over a ticket that moves into review."""
+    reviewers = reviewer_identities(settings)
+    return reviewers[0] if reviewers else None
 
 
 def identity_ids(session: Session, project_id: str) -> list[str]:
@@ -355,10 +387,17 @@ def _forget_identity(project: SqlProject, identity_id: str) -> None:
         settings[RETIRED_SETTING] = retired
     elif named:
         settings.pop(RETIRED_SETTING)
-    for setting in (ROUTER_SETTING, REVIEWER_SETTING):
-        if settings.get(setting) == identity_id:
-            settings.pop(setting)
-            named = True
+    if settings.get(ROUTER_SETTING) == identity_id:
+        settings.pop(ROUTER_SETTING)
+        named = True
+    reviewers = named_reviewers(settings.get(REVIEWER_SETTING))
+    if reviewers is not None and identity_id in reviewers:
+        kept = reviewer_setting([entry for entry in reviewers if entry != identity_id])
+        if kept is None:
+            settings.pop(REVIEWER_SETTING)
+        else:
+            settings[REVIEWER_SETTING] = kept
+        named = True
     if named:
         config[FACTORY_CONFIG_KEY] = settings
         project.config = encode_config(config)
