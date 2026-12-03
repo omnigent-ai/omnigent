@@ -35,6 +35,7 @@ from omnigent.db.db_models import (
     SqlProjectTicket,
     current_workspace_id,
 )
+from omnigent.db.envelope_rows import flush_envelope_rows, get_envelope_row
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -413,8 +414,10 @@ class SqlAlchemyFactorySettingsStore:
             _require_allowed(row, list(checked), actor_user_id, actor_level)
             config = decode_config(row.config)
             settings = factory_settings(config)
-            lead = session.get(
-                SqlProjectIdentity, (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
+            lead = get_envelope_row(
+                session,
+                SqlProjectIdentity,
+                (current_workspace_id(), project_id, LEAD_IDENTITY_UUID),
             )
             if lead is None:
                 if enabled is not True:
@@ -442,7 +445,7 @@ class SqlAlchemyFactorySettingsStore:
                 row.updated_at = now_epoch()
             if enabled:
                 insert_lead_if_missing(session, project_id)
-            session.flush()
+            flush_envelope_rows(session)
             return project_entity(row)
 
         return run_write_transaction(self._session, "update_factory_settings", write)
@@ -625,6 +628,7 @@ class SqlAlchemyFactorySettingsStore:
             if encoded != row.config:
                 row.config = encoded
                 row.updated_at = now_epoch()
+            flush_envelope_rows(session)
             return change.stages
 
         stages = run_write_transaction(self._session, "update_factory_stages", write)

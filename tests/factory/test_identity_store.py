@@ -846,3 +846,58 @@ def test_identity_text_is_scanned_only_for_agent_writes(
                 )
             assert store.get_identity(project, created.id) == updated
             assert not any("Stored redacted" in record.getMessage() for record in caplog.records)
+
+
+def test_identity_pages_batch_their_names_and_instructions(
+    store: SqlAlchemyProjectIdentityStore, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    roles = [
+        store.create_identity(
+            project, name=f"Role {index}", instructions="Instructions", actor_user_id=OWNER
+        )
+        for index in range(3)
+    ]
+    cipher.calls.clear()
+    listed = store.list_identities(project)
+    assert {role.id for role in listed.items} == {role.id for role in roles}
+    assert cipher.calls == [("decrypt", 0, 6)]
+    assert {(role.name, role.instructions) for role in listed.items} == {
+        (f"Role {index}", "Instructions") for index in range(3)
+    }
+    cipher.failure = "encrypt"
+    with pytest.raises(envelope.EnvelopeCipherUnavailableError):
+        store.create_identity(project, name="Not committed", actor_user_id=OWNER)
+    cipher.failure = None
+    assert len(store.list_identities(project).items) == 3
+
+
+@pytest.mark.parametrize("update", [False, True])
+def test_identity_storage_size_failure_is_validation_error(
+    store: SqlAlchemyProjectIdentityStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    update: bool,
+) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    role = store.create_identity(project, name="Before", actor_user_id=OWNER)
+    before = store.list_identities(project).items
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    monkeypatch.setattr(
+        cipher, "encrypt_many", lambda _workspace, values: [({}, b"x" * 20_000) for _ in values]
+    )
+    with pytest.raises(OmnigentError) as caught:
+        if update:
+            store.update_identity(project, role.id, name="After", actor_user_id=OWNER)
+        else:
+            store.create_identity(project, name="After", actor_user_id=OWNER)
+    assert caught.value.http_status == 400
+    assert store.get_identity(project, role.id).name == "Before"
+    assert store.list_identities(project).items == before

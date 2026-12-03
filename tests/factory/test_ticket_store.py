@@ -965,6 +965,11 @@ def test_mysql_event_queries_use_indexes(
 def test_a_reply_settles_one_bounded_page_of_handoffs_in_each_state(
     store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
     monkeypatch.setattr(ticket_store, "EVENT_PAGE_MAX", 2)
     ticket = _create(store, project, "Handoffs")
     worker, other = uuid.uuid4().hex, uuid.uuid4().hex
@@ -995,7 +1000,11 @@ def test_a_reply_settles_one_bounded_page_of_handoffs_in_each_state(
         def edit(*_: Any) -> TicketChange:
             return TicketChange(comment={"text": "Answered."}, settles_handoffs_for=by)
 
-        with _statements(store) as statements:
+        def refuse_single(_value: bytes) -> Any:
+            pytest.fail("reply autoflushed an unbatched envelope")
+
+        with monkeypatch.context() as patch, _statements(store) as statements:
+            patch.setattr(cipher, "encrypt", refuse_single)
             assert store.edit_ticket(project, ticket.id, actor=AGENT, edit=edit) is not None
         return [s for s in _selects(statements) if "notification_state" in s]
 
@@ -1007,6 +1016,32 @@ def test_a_reply_settles_one_bounded_page_of_handoffs_in_each_state(
             for event in page
             if HANDOFF_PAYLOAD_KEY in event.payload
         }
+
+    before_ticket = store.get_ticket(project, ticket.id)
+    before_events = _pages(lambda cursor: store.list_events(project, ticket.id, after=cursor))
+    before_handoffs = handoffs()
+    select_rows = ticket_store.select_envelope_rows
+
+    def fail_handoff_page(session: Any, statement: Any, model: Any) -> Any:
+        if model is ticket_store.SqlProjectTicketEvent:
+            inserted = session.scalar(
+                sa.select(sa.func.count()).select_from(model).where(model.ticket_id == ticket.id)
+            )
+            assert inserted == sum(len(page) for page in before_events) + 1
+            with monkeypatch.context() as patch:
+                patch.setattr(cipher, "failure", "decrypt")
+                return select_rows(session, statement, model)
+        return select_rows(session, statement, model)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ticket_store, "select_envelope_rows", fail_handoff_page)
+        with pytest.raises(envelope.EnvelopeCipherUnavailableError):
+            reply(worker)
+    assert store.get_ticket(project, ticket.id) == before_ticket
+    assert (
+        _pages(lambda cursor: store.list_events(project, ticket.id, after=cursor)) == before_events
+    )
+    assert handoffs() == before_handoffs
 
     awaiting, pending, done = (
         NOTIFICATION_AWAITING_WORKER,
@@ -1047,6 +1082,8 @@ def test_a_reply_settles_one_bounded_page_of_handoffs_in_each_state(
     assert store.awaiting_worker(project, ticket.id, session_id=worker)
     assert len(reply(worker)) == 2
     assert list(handoffs().values()) == [done] * 7
+
+    assert len(reply(worker)) == 2
 
 
 def test_sessions_link_once_and_page_by_session_id(
@@ -1231,3 +1268,63 @@ def test_every_listing_query_is_limited(store: SqlAlchemyProjectTicketStore, pro
 def _default_workspace() -> Iterator[None]:
     with workspace_scope(0):
         yield
+
+
+def test_ticket_pages_and_multi_field_writes_use_one_cipher_batch(
+    store: SqlAlchemyProjectTicketStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    created = [_create(store, project, f"Ticket {index}") for index in range(3)]
+    assert cipher.calls == [("encrypt", 0, 5)] * 3
+    cipher.calls.clear()
+    page = store.list_tickets(project, limit=2)
+    assert len(page.items) == 2 and page.next_cursor is not None
+    assert cipher.calls == [("decrypt", 0, 12)]
+    cipher.calls.clear()
+    ticket = store.get_ticket(project, created[0].id)
+    assert ticket is not None and ticket.title == "Ticket 0"
+    assert cipher.calls == [("decrypt", 0, 4)]
+    cipher.calls.clear()
+    edited = store.update_ticket(
+        project, ticket.id, actor=PERSON, title="Renamed", description="New text"
+    )
+    assert edited is not None and edited.title == "Renamed"
+    assert cipher.calls == [("decrypt", 0, 4), ("encrypt", 0, 3)]
+    persisted = store.get_ticket(project, ticket.id)
+    assert persisted is not None
+    assert (persisted.title, persisted.description) == ("Renamed", "New text")
+    previous_events = store.list_events(project, ticket.id)
+    cipher.failure = "encrypt"
+    with pytest.raises(envelope.EnvelopeCipherUnavailableError):
+        store.update_ticket(
+            project, ticket.id, actor=PERSON, title="Not saved", description="Not saved"
+        )
+    cipher.failure = None
+    assert store.get_ticket(project, ticket.id) == persisted
+    assert store.list_events(project, ticket.id) == previous_events
+    cipher.failure = "encrypt"
+    with pytest.raises(envelope.EnvelopeCipherUnavailableError):
+        _create(store, project, "Not committed")
+    cipher.failure = None
+    assert len(store.list_tickets(project).items) == 3
+    cipher.calls.clear()
+    events = store.list_events(project, ticket.id)
+    assert len(events.items) == 2
+    assert cipher.calls == [("decrypt", 0, 2)]
+    cipher.damage = 0
+    caplog.clear()
+    with pytest.raises(envelope.EnvelopeDecodeError):
+        store.list_tickets(project)
+    assert "Unreadable stored content in project_tickets" in caplog.text
+    assert all(value not in caplog.text for value in ("Renamed", "New text", "damaged item"))
+    cipher.damage = None
+    cipher.failure = "decrypt"
+    with pytest.raises(envelope.EnvelopeCipherUnavailableError):
+        store.list_tickets(project)
