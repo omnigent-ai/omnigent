@@ -130,8 +130,7 @@ export function SlashArgumentMenu({
           {hint}
         </div>
       )}
-      {/* Always shown, so the input's aria-controls names a real popup in every state; when
-          there's nothing to choose, its row says why (or is Retry, which ↵ runs). */}
+      {/* Always render the listbox so aria-controls resolves in every state. */}
       <div
         ref={listRef}
         id={listId}

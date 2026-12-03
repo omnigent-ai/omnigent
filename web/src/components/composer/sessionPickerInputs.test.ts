@@ -12,6 +12,7 @@ const hostProbe = vi.hoisted(() => ({
   options: undefined as NativeModelOption[] | undefined,
   harness: "",
   isError: false,
+  isFetching: false,
   isFetched: false,
   refetch: vi.fn(),
 }));
@@ -22,6 +23,7 @@ vi.mock("@/hooks/useHosts", () => ({
     return {
       data: hostProbe.options,
       isError: hostProbe.isError,
+      isFetching: hostProbe.isFetching,
       isFetched: hostProbe.isFetched,
       refetch: hostProbe.refetch,
     };
@@ -47,8 +49,9 @@ afterEach(() => {
   hostProbe.options = undefined;
   hostProbe.harness = "";
   hostProbe.isError = false;
+  hostProbe.isFetching = false;
   hostProbe.isFetched = false;
-  hostProbe.refetch.mockClear();
+  hostProbe.refetch.mockReset();
 });
 
 it("reads a background session's options and model, not the active conversation's", () => {
@@ -126,7 +129,7 @@ it("prefers the host's probed catalog over the launch preview, unless the sessio
   );
 });
 
-it("exposes the active host catalog's loading, failure, and retry", () => {
+it("exposes the active host catalog's loading, failure, and retry", async () => {
   useChatStore.setState({ conversationId: "active", codexModelOptions: [] });
   const session = {
     id: "active",
@@ -140,13 +143,34 @@ it("exposes the active host catalog's loading, failure, and retry", () => {
   hostProbe.isFetched = true;
   rerender();
   expect(result.current.modelCatalogStatus).toBe("error");
+  // A user-initiated retry reads as loading while it runs, then settles back
+  // into the probe's state; a retry without cached data stays failed.
+  let settleRetry!: () => void;
+  hostProbe.refetch.mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        settleRetry = resolve;
+      }),
+  );
+  hostProbe.isFetching = true;
   act(() => result.current.onRetryModelCatalog?.());
   expect(hostProbe.refetch).toHaveBeenCalledOnce();
-  // A retry without cached data resets TanStack's error flag; the probe stays
-  // failed until data arrives.
+  rerender();
+  expect(result.current.modelCatalogStatus).toBe("loading");
+  hostProbe.isFetching = false;
   hostProbe.isError = false;
+  await act(async () => settleRetry());
   rerender();
   expect(result.current.modelCatalogStatus).toBe("error");
+  hostProbe.isError = true;
+  rerender();
+  expect(result.current.modelCatalogStatus).toBe("error");
+  // A background fetch that fails again never flips the error back to loading.
+  hostProbe.isFetching = true;
+  rerender();
+  expect(result.current.modelCatalogStatus).toBe("error");
+  hostProbe.isFetching = false;
+  hostProbe.isError = false;
   hostProbe.options = [];
   rerender();
   expect(result.current.modelCatalogStatus).toBe("ready");
@@ -157,6 +181,12 @@ it("exposes the active host catalog's loading, failure, and retry", () => {
   hostProbe.options = ACTIVE_OPTIONS;
   rerender();
   expect(result.current.modelCatalogStatus).toBe("ready");
+  // A failing probe never hides a catalog the session already has.
+  hostProbe.isError = true;
+  hostProbe.isFetching = true;
+  rerender();
+  expect(result.current.modelCatalogStatus).toBe("ready");
+  expect(result.current.codexModelOptions).toEqual(ACTIVE_OPTIONS);
 });
 
 it("only exposes retry for an applicable host probe", () => {

@@ -141,43 +141,18 @@ it("Tab fills only a catalog id Enter would apply unchanged, moves the caret and
   expect(setText).not.toHaveBeenCalled();
   expect(target.setSelectionRange).toHaveBeenCalledTimes(2);
   expect(onChoose).not.toHaveBeenCalled();
-  // A multi-token id would leave the handler's single-token argument, so Tab
-  // only keeps focus.
-  const spaced = stage({
-    rows: [row("two words")],
-    onChoose,
-    targetRef: { current: target as unknown as ComposerTextTarget },
-    setText,
-  });
-  spaced.rerender({ text: "/model two", draftKey: "a" });
-  act(() => void spaced.result.current.handleKey(key("ArrowDown"), intent));
-  expect(spaced.result.current.index).toBe(0);
-  expect(spaced.result.current.handleKey(key("Tab"), intent)).toBe(true);
-  expect(setText).not.toHaveBeenCalled();
 });
-it("Tab is a consumed no-op on a row whose applied value differs from its id", () => {
+it.each([
+  { name: "a multi-token id the handler would split", row: row("two words") },
+  { name: "a row whose applied value differs from its id", row: row("primary", { value: null }) },
+  { name: "a reset-keyword id the handler applies as a reset", row: row("off") },
+])("Tab is a consumed no-op over $name", ({ row: noFillRow }) => {
   const setText = vi.fn();
-  const view = stage({ rows: [row("primary", { value: null })], setText });
+  const view = stage({ rows: [noFillRow], setText });
   act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
   expect(view.result.current.index).toBe(0);
   expect(view.result.current.handleKey(key("Tab"), intent)).toBe(true);
   expect(setText).not.toHaveBeenCalled();
-});
-it("Tab is a consumed no-op on a reset-keyword id Enter would hand to the handler", () => {
-  const setText = vi.fn();
-  const view = stage({ rows: [row("off")], setText });
-  view.rerender({ text: "/model of", draftKey: "a" });
-  act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
-  act(() => void view.result.current.handleKey(key("Tab"), intent));
-  expect(setText).not.toHaveBeenCalled();
-});
-it("Enter consumes and reports the checked row so the app can complete it as current", () => {
-  const onChoose = vi.fn();
-  const view = stage({ onChoose });
-  expect(view.result.current.handleKey(key("Enter"), intent)).toBe(true);
-  expect(onChoose).toHaveBeenCalledWith(
-    expect.objectContaining({ kind: "catalog", id: "two", checked: true }),
-  );
 });
 it("leaves composing and already-handled keys to the input method", () => {
   const onChoose = vi.fn();

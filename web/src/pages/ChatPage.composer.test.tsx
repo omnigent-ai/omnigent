@@ -11536,12 +11536,17 @@ describe("Composer with the CodeMirror release flag on", () => {
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(setModel).toHaveBeenCalledOnce();
       // A filter with no exact row falls through to submit, which waits
-      // rather than racing the change with the builtin "/model <name>" path.
+      // rather than racing the change with the builtin "/model <name>" path,
+      // and says so instead of dropping the send silently.
       type(editor, "/model tw");
       fireEvent.keyDown(editor, { key: "Enter" });
       submitComposerForm(editor);
       expect(setModel).toHaveBeenCalledOnce();
       expect(props.onSend).not.toHaveBeenCalled();
+      expect(
+        screen.getByText("A session change is still applying. Try again in a moment."),
+      ).toBeVisible();
+      expect(targetOf(editor).value).toBe("/model tw");
       await settle();
     });
     it("leaves modified arrows to the editor without recalling history while the list is open", async () => {

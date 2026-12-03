@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { agentDisplayLabel } from "@/components/AgentInfo";
 import { isCostRoutingSession } from "@/components/CostRoutingControl";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
@@ -197,9 +197,18 @@ export interface SessionPickerInputs {
 function modelCatalogStatus(
   hasAvailableRows: boolean,
   probeApplies: boolean,
-  probe: { isError: boolean; isFetched: boolean; data: readonly NativeModelOption[] | undefined },
+  probe: {
+    isError: boolean;
+    isFetching: boolean;
+    isFetched: boolean;
+    data: readonly NativeModelOption[] | undefined;
+  },
+  retrying: boolean,
 ): CatalogStatus {
   if (hasAvailableRows || !probeApplies) return "ready";
+  // Only a user-initiated retry reads as loading; background polls never flip
+  // an error or a ready catalog back into it.
+  if (retrying && probe.isFetching) return "loading";
   if (probe.isError) return "error";
   if (probe.data !== undefined) return "ready";
   if (probe.isFetched) return "error";
@@ -254,7 +263,13 @@ export function useSessionPickerInputs(
   );
   const hostProbeOptions = hostProbe.data;
   const retryProbe = hostProbe.refetch;
-  const retryCatalog = useCallback(() => void retryProbe(), [retryProbe]);
+  // Set only by the Retry affordance, so a user-initiated retry reads as
+  // loading while the probe runs; background polls never do.
+  const [retryingCatalog, setRetryingCatalog] = useState(false);
+  const retryCatalog = useCallback(() => {
+    setRetryingCatalog(true);
+    void Promise.resolve(retryProbe()).finally(() => setRetryingCatalog(false));
+  }, [retryProbe]);
   const preLaunchOptions =
     hostProbeOptions != null && hostProbeOptions.length > 0
       ? hostProbeOptions
@@ -302,6 +317,7 @@ export function useSessionPickerInputs(
       codexModelOptions.length > 0,
       probeEnabled && !!session?.hostId,
       hostProbe,
+      retryingCatalog,
     ),
     onRetryModelCatalog: probeEnabled && session?.hostId ? retryCatalog : undefined,
     modelLabelOptions: sessionModelOptions,

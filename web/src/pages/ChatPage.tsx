@@ -4610,15 +4610,17 @@ function ComposerImpl(
       return;
     }
     // An inline model change in flight: "/model <name>" waits rather than
-    // racing it with the builtin handler below. Anything else still sends,
-    // on any engine.
+    // racing it with the builtin handler below, and says so instead of
+    // dropping the send silently. Anything else still sends, on any engine.
     if (
       canOfferModelChoices &&
       cmd === "/model" &&
       (skill === null || skill.command === parts[0]) &&
       (configBusyRef.current || useChatStore.getState().pendingModelChange !== null)
-    )
+    ) {
+      setCommandError("A session change is still applying. Try again in a moment.");
       return;
+    }
 
     // A send is actually happening: report it for both pointer clicks (which
     // reach here via the form submit) and Enter-key sends. Placed after the
