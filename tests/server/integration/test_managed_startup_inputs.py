@@ -35,6 +35,7 @@ from omnigent.server.scheduled.telemetry import scheduled_run_scope
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.session_delivery import deliver_to_session
 from omnigent.server.startup_inputs import (
+    _RECEIPT_HOLD_S,
     _RECEIPT_TIMEOUT_S,
     AUTOMATIC_TTL_ENV,
     EXPIRED_AUTOMATIC_LABEL,
@@ -1516,11 +1517,17 @@ async def test_unconfirmed_native_submission_stops_holding_later_inputs(
     assert conv is not None and woken == [conv.host_id]
 
 
-@pytest.mark.parametrize("elapsed", [30.0, 3600.0], ids=["within-timeout", "past-timeout"])
+@pytest.mark.parametrize(
+    "elapsed", [10.0, 300.0, 3600.0], ids=["within-hold", "past-hold", "past-timeout"]
+)
 async def test_unconfirmed_native_submission_times_out_after_a_server_restart(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch, elapsed: float
 ) -> None:
-    """A restart drops the receipt watch; recovery re-arms it from the recorded send time."""
+    """A restart drops the receipt watch; recovery re-arms it from the recorded send time.
+
+    Within the hold the next input waits; past it the next goes out while the first one's
+    watch runs on to its timeout.
+    """
     env = startup_env
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
     host_id = uuid4().hex
@@ -1563,16 +1570,18 @@ async def test_unconfirmed_native_submission_times_out_after_a_server_restart(
 
     try:
         await restarted._recover_session(env.app, session_id, connection)
-        [watch] = restarted._receipt_watches.values()
+        await asyncio.gather(*restarted._deliveries.values())
+        [watch] = [w for key, w in restarted._receipt_watches.items() if key[2] == first.id]
         if elapsed < _RECEIPT_TIMEOUT_S:
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(asyncio.shield(watch), timeout=0.05)
             assert not watch.done()
+            held = elapsed < _RECEIPT_HOLD_S
             assert [item.status for item in env.conv_store.list_pending_inputs(session_id)] == [
                 "incomplete",
-                "in_progress",
+                "in_progress" if held else "incomplete",
             ]
-            assert sent == [_TEXT]
+            assert sent == ([_TEXT] if held else [_TEXT, "Next"])
             return
         await asyncio.wait_for(watch, timeout=5)
         await restarted._recover_session(env.app, session_id, connection)
@@ -1713,6 +1722,126 @@ async def test_undelivered_input_can_be_sent_again_or_dismissed(
     assert env.conv_store.get_item(session_id, first.id) is None
     assert inputs_failed == [session_id]
     assert (await env.client.delete(base)).json() == {"changed": False}
+
+
+async def _forwarder_echo(env: _Env, session_id: str, text: str, record_uuid: str) -> None:
+    """Post a native transcript's user mirror as the forwarder does, keyed by its record."""
+    response = await env.client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "item_data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                "response_id": f"resp_claude_{record_uuid}",
+                "source_id": f"{record_uuid}:0:message",
+            },
+        },
+    )
+    assert response.status_code == 202, response.text
+
+
+async def test_a_missing_echo_holds_the_next_input_only_briefly_and_order_is_kept(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Inputs behind one whose echo is late go out after the hold, in order; the late echo
+    then settles its own input once."""
+    env = startup_env
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    host_id = uuid4().hex
+    env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
+    connection = _connect_host(env, host_id)
+    startup = env.app.state.startup_inputs
+    [first] = env.conv_store.list_pending_inputs(session_id)
+    for text in ("Second", "Third"):
+        await startup.enqueue(
+            session_id,
+            SessionEventInput.model_validate(
+                {
+                    "type": "message",
+                    "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                }
+            ),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+        )
+    received: list[str] = []
+
+    async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        assert await context.claim(env.conv_store, session_id)
+        received.append(event.data["content"][-1]["text"])
+        pending_id = pending_inputs.record(
+            session_id, event.data["content"], stable_id=context.input_id
+        )
+        return {"queued": True, "pending_id": pending_id}
+
+    async def recover() -> None:
+        await startup._recover_session(env.app, session_id, connection)
+        await asyncio.gather(*startup._deliveries.values(), return_exceptions=True)
+
+    startup.dispatch = dispatch
+    try:
+        await recover()
+        await recover()
+        # Within the hold, the next input still waits for the first one's echo.
+        assert received == [_TEXT]
+        monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 0)
+        for _ in range(3):
+            await recover()
+        assert received == [_TEXT, "Second", "Third"]
+        statuses = {
+            item.id: item.status for item in env.conv_store.list_pending_inputs(session_id)
+        }
+        assert statuses[first.id] == "incomplete"
+
+        # The first one's echo, after the hold, replaces its own row and nothing else.
+        with caplog.at_level(
+            logging.INFO, logger="omnigent.server.routes._sessions.orchestration"
+        ):
+            await _forwarder_echo(env, session_id, _TEXT, uuid4().hex)
+        assert first.id not in {item.id for item in env.conv_store.list_pending_inputs(session_id)}
+        users = [
+            item
+            for item in env.conv_store.list_items(session_id).data
+            if item.type == "message" and getattr(item.data, "role", None) == "user"
+        ]
+        assert [item.data.content[-1]["text"] for item in users] == [_TEXT]
+        assert not [r for r in caplog.records if "not stored again" in r.getMessage()]
+    finally:
+        for watch in startup._receipt_watches.values():
+            watch.cancel()
+
+
+async def test_a_held_input_says_why_once_its_hold_ends(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The receipt watch names a submitted input whose echo outlasted the hold, and wakes the
+    host worker so the next input goes out without waiting for its poll."""
+    env = startup_env
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    entry = _bind(env, session_id)
+    startup = env.app.state.startup_inputs
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 0.05)
+
+    async def dispatch(context: StartupInputContext, session_id: str, _: SessionEventInput):
+        assert await context.claim(env.conv_store, session_id)
+        return {"queued": True, "pending_id": "pending"}
+
+    startup.dispatch = dispatch
+    woken: list[str] = []
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", woken.append)
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.startup_inputs"):
+        await startup._deliver(env.app, session_id, entry)
+        await poll_until_async(lambda: bool(woken), timeout_s=5)
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None and woken == [conv.host_id]
+    assert any(
+        "has had no transcript echo" in record.getMessage() and entry.id in record.getMessage()
+        for record in caplog.records
+    )
+    for watch in startup._receipt_watches.values():
+        watch.cancel()
 
 
 async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(

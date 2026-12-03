@@ -67,6 +67,10 @@ _FAILED_INPUT_NOTE = (
 # recording it (e.g. a slash command Claude Code answers only in its TUI), and then
 # no echo comes. Matches the in-memory pending-input TTL.
 _RECEIPT_TIMEOUT_S = 600.0
+# How long a submitted native input whose echo hasn't come yet holds back the saved
+# inputs behind it. After that they go out in order, and its receipt watch carries on:
+# a late echo still settles it, and a missing one no longer delays everything else.
+_RECEIPT_HOLD_S = 30.0
 # Claude submits a prompt typed during a busy turn only at the next tool boundary
 # or when the turn ends, so the timeout waits out a turn still running, up to this
 # long after the send, then allows the echo a moment to arrive.
@@ -298,6 +302,8 @@ class ManagedStartupInputs:
         self._deliveries: dict[tuple[int, str], asyncio.Task[Any]] = {}
         self._runner_workers: dict[tuple[int, str], tuple[asyncio.Task[None], asyncio.Event]] = {}
         self._receipt_watches: dict[tuple[int, str, str], asyncio.Task[None]] = {}
+        # When each submitted input still awaiting its echo was sent, for the hold.
+        self._sent_at: dict[tuple[int, str, str], float] = {}
 
     async def enqueue(
         self,
@@ -605,17 +611,17 @@ class ManagedStartupInputs:
                         items = await asyncio.to_thread(
                             self.conversations.list_pending_inputs, session_id
                         )
-                        head = next((item for item in items if item.status != "failed"), None)
-                        if head is None:
+                        if all(item.status == "failed" for item in items):
                             await self._finish(session_id)
                             # A writer can wake this task while it is finishing.
                             if wake.is_set():
                                 continue
                             return
-                        if head.status == "in_progress":
-                            await self._deliver(app, session_id, head)
-                        elif head.status == "incomplete":
-                            self._watch_receipt(current, head)
+                        deliver, waiting = self._next_input(current, items)
+                        if deliver is not None:
+                            await self._deliver(app, session_id, deliver)
+                        elif waiting is not None:
+                            self._watch_receipt(current, waiting)
                     except Exception:
                         _logger.exception("Unable to recover saved inputs for %s", session_id)
                     with contextlib.suppress(TimeoutError):
@@ -654,19 +660,19 @@ class ManagedStartupInputs:
         # A refused input waits for an explicit retry without holding back the
         # ones behind it. One submitted to a native harness and awaiting its
         # transcript receipt still does: it may already have run.
-        head = next((item for item in items if item.status != "failed"), None)
-        if head is not None:
+        if any(item.status != "failed" for item in items):
             # Delivered even without the label: a message saved while the label
             # was being cleared still belongs to this session's startup.
             key = (current_workspace_id(), session_id)
-            if head.status == "in_progress" and key not in self._deliveries:
+            deliver, waiting = self._next_input(conv, items)
+            if deliver is not None and key not in self._deliveries:
                 task = asyncio.create_task(
-                    self._deliver(app, session_id, head), name=f"startup-input-{session_id}"
+                    self._deliver(app, session_id, deliver), name=f"startup-input-{session_id}"
                 )
                 self._deliveries[key] = task
-            elif head.status == "incomplete":
-                self._watch_receipt(conv, head)
-            return head.status == "in_progress"
+            elif waiting is not None:
+                self._watch_receipt(conv, waiting)
+            return deliver is not None
         if state == "pending" and conv.runner_id is None:
             # The launch bound this host on a replica without its tunnel, so it
             # could not start the runner; start it here.
@@ -906,6 +912,7 @@ class ManagedStartupInputs:
         existing = self._receipt_watches.get(key)
         if existing is not None and not existing.done():
             existing.cancel()
+        self._sent_at[key] = sent_at
         watch = asyncio.create_task(
             self._expire_unconfirmed(
                 session_id, item_id, pending_id, delay=delay, sent_at=sent_at
@@ -917,8 +924,40 @@ class ManagedStartupInputs:
         def forget(done: asyncio.Task[None]) -> None:
             if self._receipt_watches.get(key) is done:
                 self._receipt_watches.pop(key, None)
+                self._sent_at.pop(key, None)
 
         watch.add_done_callback(forget)
+
+    def _next_input(
+        self, conv: Conversation, items: list[ConversationItem]
+    ) -> tuple[ConversationItem | None, ConversationItem | None]:
+        """The saved input to deliver next, else the submitted one it waits on.
+
+        Failed inputs wait for an explicit retry and hold nothing back. A submitted
+        input awaiting its echo holds back the ones behind it for :data:`_RECEIPT_HOLD_S`;
+        after that they go out in order while its receipt watch carries on.
+        """
+        for item in items:
+            if item.status == "failed":
+                continue
+            if item.status == "incomplete":
+                if self._holds_back(conv, item):
+                    return None, item
+                self._watch_receipt(conv, item)
+                continue
+            return item, None
+        return None, None
+
+    def _holds_back(self, conv: Conversation, item: ConversationItem) -> bool:
+        """Whether a submitted input awaiting its echo is still within its hold."""
+        sent_at = self._sent_at.get((current_workspace_id(), conv.id, item.id))
+        if sent_at is None:
+            # After a restart, only the last input sent has a recorded send time.
+            recorded_id, _, raw_time = (conv.labels.get(SENT_AT_LABEL) or "").partition(":")
+            if recorded_id == item.id:
+                with contextlib.suppress(ValueError):
+                    sent_at = float(raw_time)
+        return sent_at is not None and time.time() - sent_at < _RECEIPT_HOLD_S
 
     def _watch_receipt(self, conv: Conversation, item: ConversationItem) -> None:
         """
@@ -950,6 +989,27 @@ class ManagedStartupInputs:
             sent_at=sent_at,
         )
 
+    async def _end_hold(self, session_id: str, item_id: str, sent_at: float | None) -> None:
+        """Let the inputs behind a submitted one whose echo is late go out, and say why."""
+        current = await asyncio.to_thread(self.conversations.get_item, session_id, item_id)
+        if current is None or current.status != "incomplete":
+            return
+        conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+        if conv is None:
+            return
+        _logger.warning(
+            "Saved input %s for session %s has had no transcript echo %.0fs after it was "
+            "sent; the inputs behind it go out without waiting for it",
+            item_id,
+            session_id,
+            time.time() - sent_at if sent_at is not None else _RECEIPT_HOLD_S,
+            extra={"session_id": session_id},
+        )
+        if conv.host_id is not None:
+            wake_startup_worker(conv.host_id)
+        elif runner_worker := self._runner_workers.get((current_workspace_id(), session_id)):
+            runner_worker[1].set()
+
     async def _wait_out_busy_turn(self, session_id: str, sent_at: float) -> None:
         """Wait while the session is mid-turn, so an input Claude holds for it isn't failed."""
         waited = False
@@ -972,7 +1032,15 @@ class ManagedStartupInputs:
         sent_at: float | None = None,
     ) -> None:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
-        await asyncio.sleep(delay)
+        hold = (
+            delay
+            if sent_at is None
+            else min(delay, max(0.0, sent_at + _RECEIPT_HOLD_S - time.time()))
+        )
+        if hold < delay:
+            await asyncio.sleep(hold)
+            await self._end_hold(session_id, item_id, sent_at)
+        await asyncio.sleep(delay - hold)
         await self._wait_out_busy_turn(session_id, time.time() if sent_at is None else sent_at)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None or conv.labels.get(STARTUP_LABEL) == "cancelled":

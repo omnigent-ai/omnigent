@@ -3578,6 +3578,23 @@ async def _persist_external_conversation_item_serialized(
         )
 
 
+def _log_unstored_user_mirror(
+    session_id: str, source_id: object, existing: ConversationItem, reason: str
+) -> None:
+    """Say that a native user mirror was accepted but not stored as a new item, and why."""
+    _logger.info(
+        "Native user mirror for session=%s not stored again (%s): source_id=%s "
+        "existing_item=%s existing_response=%s existing_status=%s",
+        session_id,
+        reason,
+        source_id,
+        existing.id,
+        existing.response_id,
+        existing.status,
+        extra={"session_id": session_id},
+    )
+
+
 async def _persist_external_conversation_item_unlocked(
     session_id: str,
     conv: Conversation,
@@ -3643,6 +3660,7 @@ async def _persist_external_conversation_item_unlocked(
         # retries are absorbed by the idempotent append below.
         existing = await asyncio.to_thread(conversation_store.get_item, session_id, item.stable_id)
         if existing is not None:
+            _log_unstored_user_mirror(session_id, source_id, existing, "already stored")
             return existing.id
     if drains_pending_inputs and STARTUP_LABEL in conv.labels:
         await restore_pending_inputs(conversation_store, session_id)
@@ -3720,6 +3738,23 @@ async def _persist_external_conversation_item_unlocked(
                 # The mirror's true owner may be any entry still queued, so none
                 # of them can be declared undelivered later.
                 pending_inputs.mark_uncertain(session_id)
+        if drained is None and late_receipt is None and STARTUP_LABEL in conv.labels:
+            # Saved inputs wait for their echo; one that matches none of them can't settle any.
+            _logger.info(
+                "Native user mirror for session=%s matched no queued input; "
+                "stored as typed in the terminal: source_id=%s",
+                session_id,
+                source_id,
+                extra={"session_id": session_id},
+            )
+        elif match_method == "fifo_fallback" and STARTUP_LABEL in conv.labels:
+            _logger.info(
+                "Native user mirror for session=%s matched no queued input by text; "
+                "settled the oldest one instead: source_id=%s",
+                session_id,
+                source_id,
+                extra={"session_id": session_id},
+            )
         if drained is not None:
             cleared_pending_id = drained.pending_id
             item = _merge_pending_file_blocks(item, drained.content)
@@ -3793,6 +3828,8 @@ async def _persist_external_conversation_item_unlocked(
         )
         raise
     persisted = persisted_items[len(skipped_new_items)]
+    if persisted.deduplicated and drains_pending_inputs:
+        _log_unstored_user_mirror(session_id, source_id, persisted, "store deduplicated it")
     if persisted.deduplicated:
         # A re-post of an already-committed item: nothing new to render or
         # title. Every pending entry consumed above belongs to a LATER user
