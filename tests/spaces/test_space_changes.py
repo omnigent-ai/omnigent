@@ -142,8 +142,21 @@ def test_a_refused_write_is_not_a_change_but_the_sequence_still_answers(spaces: 
             operation_id="o3",
         )
 
-    # The refused write may leave a note behind; a reader sees at most one extra re-read.
-    assert advance(owner, app, before)["changed"] in ([], ["catalog"])
+    # A version mismatch is refused before anything is written, so no note is left.
+    assert advance(owner, app, before)["changed"] == []
+
+    current = _version(owner, app)
+    call(
+        owner,
+        app,
+        "replace",
+        "catalog",
+        id="c1",
+        value={"title": "D"},
+        if_version=current,
+        operation_id="o4",
+    )
+    assert advance(owner, app, before)["changed"] == ["catalog"]
 
 
 def test_a_guarded_write_moves_the_collection_it_writes(spaces: Fixture) -> None:
@@ -215,6 +228,7 @@ def test_a_long_backlog_is_read_one_page_at_a_time(spaces: Fixture, monkeypatch)
 
     first = changes(owner, app, start)
     assert first["more"] is True
+    assert first["changed"] == ["catalog", "progress"]
     rest = advance(owner, app, first["cursor"])
     assert rest["more"] is False
     assert rest["changed"] == ["catalog"]

@@ -497,8 +497,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         if (error && (error.code === 'DISPOSED' || error.code === 'CANCELLED')) {
           return;
         }
-        if (error && error.code === 'UNSUPPORTED') {
-          // The host or server predates the change feed: watches keep their own intervals.
+        if (error && TERMINAL_WATCH_CODES.indexOf(error.code) !== -1) {
+          // Unsupported, or refused for good: stop checking, and watches use their own intervals.
           changeFeed.state = 'unsupported';
           releaseWatches(null, false);
           return;
@@ -613,6 +613,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var controller = null;
         var inFlight = false;
         var dirty = false;
+        // Set by a terminal error: the watch stops for good, and no later notice restarts it.
+        var stopped = false;
         var snapshot = { status: 'loading', items: [], nextCursor: null, updatedAt: null, error: null };
         // A page an earlier frame of this app read with the same arguments shows at once, live
         // and marked cached, until this watch's own first read replaces or discards it.
@@ -643,7 +645,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           return changeFeed.state === 'live' ? Math.max(intervalMs, CHANGE_SAFETY_MS) : intervalMs;
         }
         function poll() {
-          if (!active) {
+          if (!active || stopped) {
             return;
           }
           if (inFlight) {
@@ -693,19 +695,31 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
                 error: error instanceof OmnigentError ? error : new OmnigentError('INTERNAL', String(error)),
               };
               emit();
-              if (dirty) {
+              if (terminal) {
+                stopAfterTerminalError();
+              } else if (dirty) {
                 dirty = false;
                 poll();
-              } else if (!terminal) {
+              } else {
                 schedule(Math.min(intervalMs * Math.pow(2, failures), LIMITS.maxWatchBackoffMs));
               }
             }
           );
         }
+        function stopAfterTerminalError() {
+          stopped = true;
+          dirty = false;
+          clearTimeout(timer);
+          feedWatchers.delete(record);
+          stopChangeFeedIfIdle();
+        }
         var record = {
           collection: name,
           deferred: false,
           poll: function () {
+            if (stopped) {
+              return;
+            }
             clearTimeout(timer);
             poll();
           },

@@ -220,6 +220,16 @@ async function answerChangeCheck(
   await vi.advanceTimersByTimeAsync(0);
 }
 
+/** Lets the feed run `count` periodic checks of 3 s each, answering each with no change. */
+async function answerPeriodicChecks(hostPort: FakePort, count: number): Promise<void> {
+  if (count === 0) {
+    return;
+  }
+  await vi.advanceTimersByTimeAsync(3_000);
+  await answerChangeCheck(hostPort, { ...RESYNC_ANSWER, resync: false, changed: [] });
+  return answerPeriodicChecks(hostPort, count - 1);
+}
+
 /** Answers every list read the frame has sent so far with an empty page. */
 async function answerListReads(hostPort: FakePort) {
   for (const request of requestsWithMethod(hostPort, "data.v1.list")) {
@@ -931,10 +941,79 @@ describe("omnigent SDK runtime", () => {
         await answerChangeCheck(hostPort);
         await answerListReads(hostPort);
 
-        await vi.advanceTimersByTimeAsync(59_000);
+        // Answer every periodic check with no change, so the feed stays live through the interval.
+        await answerPeriodicChecks(hostPort, 19);
+        await vi.advanceTimersByTimeAsync(2_000);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
         await vi.advanceTimersByTimeAsync(1_000);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+      });
+
+      it("stops a watch refused for good while a change for it is pending, even after a resync", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        client.data.collection("notes").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+
+        // A change for cards arrives while its first read is still in flight.
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, {
+          ...RESYNC_ANSWER,
+          resync: false,
+          cursor: "c1.app-1.1.0",
+          changed: ["cards"],
+        });
+        // The read is refused for good: it must not be sent again.
+        respond(hostPort, {
+          id: requestsWithMethod(hostPort, "data.v1.list").find(
+            (request) => (request.params as { collection: string }).collection === "cards",
+          )?.id,
+          ok: false,
+          error: { code: "PERMISSION_DENIED", message: "no" },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+
+        // A later resync re-reads the watch that still runs, and not the one refused for good.
+        await answerListReads(hostPort);
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, RESYNC_ANSWER);
+        const lists = requestsWithMethod(hostPort, "data.v1.list");
+        expect(lists).toHaveLength(3);
+        expect(
+          lists.filter(
+            (request) => (request.params as { collection: string }).collection === "cards",
+          ),
+        ).toHaveLength(1);
+      });
+
+      it("stops checking, and reads deferred watches, when the first check is refused for good", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        expect(lastFrameMessage(hostPort)).toMatchObject({ method: "data.v1.changes" });
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: false,
+          error: { code: "PERMISSION_DENIED", message: "no" },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(1);
+      });
+
+      it("reads deferred watches after a transient failure of the first check, and checks again", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: false,
+          error: { code: "UNAVAILABLE", message: "down" },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(6_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(2);
       });
 
       it("keeps each watch on its own interval when the host predates the feed", async () => {

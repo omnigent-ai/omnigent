@@ -11,15 +11,10 @@ No LLM runs; the server is the one the pending-input E2E uses.
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
 
 import httpx
 import pytest
 from playwright.sync_api import Page, expect
-
-from tests._helpers.compat import compat_server_cwd, server_executable, server_pythonpath
-from tests._helpers.live_server import isolated_local_server
-from tests.e2e_ui.conftest import _BUILD_OUTPUT, _REPO_ROOT
 
 _UI_MS = 20_000
 # The change check runs every 3 s; the budget leaves room for a round trip and rendering.
@@ -97,23 +92,6 @@ def _write_note(base: str, space_id: str, revision_id: str, text: str) -> None:
         timeout=10.0,
     )
     assert resp.status_code == 200, resp.text
-
-
-@pytest.fixture(scope="module")
-def spaces_server(built_spa: None, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """A server with ``OMNIGENT_FEATURES=spaces``, as the pending-input E2E runs."""
-    with isolated_local_server(
-        tmp_path_factory.mktemp("change_feed_server"),
-        env={
-            "OMNIGENT_FEATURES": "spaces",
-            "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
-            "PYTHONPATH": server_pythonpath(_REPO_ROOT),
-        },
-        executable=server_executable(),
-        cwd=compat_server_cwd(),
-        health_timeout=180.0,
-    ) as base_url:
-        yield base_url
 
 
 @pytest.mark.timeout(300)
