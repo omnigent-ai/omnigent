@@ -431,7 +431,7 @@ from omnigent.server.schemas import (
     SessionStatusEvent,
     SessionUsageEvent,
 )
-from omnigent.server.session_hooks import notify_turn_end
+from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_mcp_selection import (
     mcp_selection_for,
@@ -442,6 +442,7 @@ from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
     restore_pending_inputs,
+    session_inputs,
     wake_startup_worker,
 )
 from omnigent.server.subagent_activity import (
@@ -2231,18 +2232,18 @@ async def _persist_relay_reported_model(
     resp_obj: dict[str, Any],
     session_id: str,
     conversation_store: ConversationStore,
-) -> None:
+) -> Conversation | None:
     """Persist the concrete model reported by an SDK harness response."""
     usage_obj = resp_obj.get("usage")
     if not isinstance(usage_obj, dict):
-        return
+        return None
     raw_model = usage_obj.get("model")
     model = concrete_reported_model(raw_model)
     if model is None:
-        return
+        return None
     conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
     if conv is None or conv.reported_model == model:
-        return
+        return conv
     await asyncio.to_thread(
         conversation_store.update_conversation,
         session_id,
@@ -2256,6 +2257,8 @@ async def _persist_relay_reported_model(
             model=model,
         ).model_dump(exclude_none=True),
     )
+
+    return conv
 
 
 # Estimates kept per session. 200 × (32-hex id + 6-decimal float) stays near 12 KB of
@@ -10768,6 +10771,7 @@ async def _relay_runner_stream_once(
     """
     text_acc: list[str] = []
     current_response_id: str | None = None
+    turn_last_item_id: str | None = None
     pending_subagent_return_id: str | None = None
     pending_subagent_return_status = "completed"
     # Model/agent label from the turn header, stamped on text segments
@@ -10921,13 +10925,15 @@ async def _relay_runner_stream_once(
                     if evt_type == "session.created":
                         child_id = event.get("child_session_id")
                         if isinstance(child_id, str) and child_id:
-                            await _flush_relay_text(
-                                conversation_store,
-                                session_id,
-                                text_acc,
-                                current_response_id,
-                                current_model,
-                            )
+                            turn_last_item_id = (
+                                await _flush_relay_text(
+                                    conversation_store,
+                                    session_id,
+                                    text_acc,
+                                    current_response_id,
+                                    current_model,
+                                )
+                            ) or turn_last_item_id
                             await record_subagent_activity(
                                 child_id, "delegated", conversation_store, parent_id=session_id
                             )
@@ -11113,6 +11119,8 @@ async def _relay_runner_stream_once(
                         resp_obj = event.get("response", {})
                         _rid = resp_obj.get("id")
                         if isinstance(_rid, str) and _rid:
+                            if current_response_id != _rid:
+                                turn_last_item_id = None
                             current_response_id = _rid
                             # Keep the turn identity across transport retries until final status.
                             _session_active_response_cache[session_id] = _rid
@@ -11180,22 +11188,24 @@ async def _relay_runner_stream_once(
                         # as denied content; consume it the same way the
                         # terminal flush does.
                         _boundary_deny = _llm_response_denied_turns.pop(session_id, None)
-                        await _flush_relay_text(
-                            conversation_store,
-                            session_id,
-                            text_acc,
-                            current_response_id,
-                            current_model,
-                            deny_reason=_boundary_deny,
-                            # Gate each segment as it becomes durable: without
-                            # this a RESPONSE-phase policy is bypassed whenever
-                            # the model emits the offending text before a tool
-                            # call (the segment persists here, ahead of the
-                            # terminal-flush evaluation).
-                            evaluate_response_phase=_boundary_deny is None,
-                            # Progress text precedes more tool calls.
-                            turn_final=False,
-                        )
+                        turn_last_item_id = (
+                            await _flush_relay_text(
+                                conversation_store,
+                                session_id,
+                                text_acc,
+                                current_response_id,
+                                current_model,
+                                deny_reason=_boundary_deny,
+                                # Gate each segment as it becomes durable: without
+                                # this a RESPONSE-phase policy is bypassed whenever
+                                # the model emits the offending text before a tool
+                                # call (the segment persists here, ahead of the
+                                # terminal-flush evaluation).
+                                evaluate_response_phase=_boundary_deny is None,
+                                # Progress text precedes more tool calls.
+                                turn_final=False,
+                            )
+                        ) or turn_last_item_id
                         # A failed append leaves text_acc for retry — re-arm
                         # the marker so the retry persists the sentinel.
                         if _boundary_deny is not None and text_acc:
@@ -11206,11 +11216,13 @@ async def _relay_runner_stream_once(
                         response_id=_persist_rid,
                     )
                     if conv_item is not None:
-                        await _relay_persist(
-                            conversation_store,
-                            session_id,
-                            conv_item,
-                        )
+                        turn_last_item_id = (
+                            await _relay_persist(
+                                conversation_store,
+                                session_id,
+                                conv_item,
+                            )
+                        ) or turn_last_item_id
 
                     # On ANY terminal event (not just completed), persist the
                     # final text segment: narration streamed before a failure /
@@ -11244,18 +11256,20 @@ async def _relay_runner_stream_once(
                         # durable gating is the RESPONSE phase's job — the
                         # boundary flush above evaluates it for every segment.
                         _deny_reason = _llm_response_denied_turns.pop(session_id, None)
-                        await _flush_relay_text(
-                            conversation_store,
-                            session_id,
-                            text_acc,
-                            current_response_id,
-                            _final_model,
-                            deny_reason=_deny_reason,
-                            # Gate any remaining text before persistence.
-                            evaluate_response_phase=_deny_reason is None,
-                            # Only successful completion triggers final-response actions.
-                            turn_final=evt_type == "response.completed",
-                        )
+                        turn_last_item_id = (
+                            await _flush_relay_text(
+                                conversation_store,
+                                session_id,
+                                text_acc,
+                                current_response_id,
+                                _final_model,
+                                deny_reason=_deny_reason,
+                                # Gate any remaining text before persistence.
+                                evaluate_response_phase=_deny_reason is None,
+                                # Only successful completion triggers final-response actions.
+                                turn_final=evt_type == "response.completed",
+                            )
+                        ) or turn_last_item_id
                         # A failed append leaves text_acc intact for a retry
                         # at a later flush — re-arm the marker so the retry
                         # still persists the sentinel, not the denied text.
@@ -11303,11 +11317,13 @@ async def _relay_runner_stream_once(
                         and event.get("persist_resource_event") is not False
                     ):
                         resource_data = resource_item.data
-                        await _relay_persist(
-                            conversation_store,
-                            session_id,
-                            resource_item,
-                        )
+                        turn_last_item_id = (
+                            await _relay_persist(
+                                conversation_store,
+                                session_id,
+                                resource_item,
+                            )
+                        ) or turn_last_item_id
                         # Self-heal the spin-up flag: a created terminal is
                         # authoritative proof the session is no longer
                         # "starting up", so clear it even if the runner's
@@ -11363,10 +11379,11 @@ async def _relay_runner_stream_once(
                     # Accumulate LLM token usage from the harness
                     # response so policy callables can read
                     # event["context"]["usage"]["total_cost_usd"].
+                    terminal_snapshot: Conversation | None = None
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _terminal_response = event.get("response")
                         if isinstance(_terminal_response, dict):
-                            await _persist_relay_reported_model(
+                            terminal_snapshot = await _persist_relay_reported_model(
                                 _terminal_response,
                                 session_id,
                                 conversation_store,
@@ -11381,7 +11398,20 @@ async def _relay_runner_stream_once(
                         )
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _turn_status = evt_type.split(".", 1)[1]  # "completed" etc.
-                        notify_turn_end(session_id, _turn_status)
+                        from omnigent.runtime import get_runner_router
+
+                        router = get_runner_router()
+                        owner_id = router.runner_owner(runner_id) if router and runner_id else None
+                        await notify_stored_turn_end(
+                            session_id,
+                            _turn_status,
+                            conversation_store,
+                            owner_id=owner_id,
+                            last_item_id=turn_last_item_id,
+                            before_position=(
+                                terminal_snapshot.next_position if terminal_snapshot else None
+                            ),
+                        )
                         _latency_ms: float | None = None
                         if _turn_start_s is not None:
                             _latency_ms = (time.monotonic() - _turn_start_s) * 1000
@@ -16152,7 +16182,7 @@ async def _get_session_snapshot(
     response.inference_configured = inference_configured
     response.inference_error = inference_error
     response.usage_included = include_usage
-    startup = getattr(request.app.state, "startup_inputs", None) if request is not None else None
+    startup = session_inputs(request.app) if request is not None else None
     if startup is not None and STARTUP_LABEL in conv.labels:
         queued, response.failed_inputs = await startup.snapshot(session_id)
         known = {item["pending_id"] for item in response.pending_inputs}

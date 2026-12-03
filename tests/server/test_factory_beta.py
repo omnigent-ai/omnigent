@@ -1,0 +1,652 @@
+"""The beta module's shared parts: its router, its one tool provider and its session hooks."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import contextlib
+import itertools
+import logging
+import re
+from collections import Counter
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import pytest_asyncio
+from fastapi import APIRouter, Depends, FastAPI, Request
+
+import omnigent
+from omnigent.db.utils import get_or_create_engine
+from omnigent.factory.beta import hooks, kinds, routes, tools, workers
+from omnigent.factory.beta.kinds import DocKind
+from omnigent.factory.beta.routes import BetaCaller, BetaGate
+from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
+from omnigent.factory.beta.tools import BetaTool, BetaToolCall, BetaToolProvider
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
+from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import session_hooks
+from omnigent.server.app import create_app
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.feature_flags import FeatureFlags, resolve_feature_flags
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
+from tests.factory.conftest import TEST_KEY
+from tests.server.helpers import create_test_session
+from tests.server.test_factory_lifecycle import _PilotOnlyFlags
+from tests.server.test_factory_tools_and_hooks import TOKEN, _rpc, _selection
+
+ALICE, BOB = "alice@example.com", "bob@example.com"
+SAMPLE_KIND = "beta_sample_test"
+
+
+def sample_routes(attempts: list[str]) -> Callable[[APIRouter, BetaGate], None]:
+    """A beta feature's routes: a read for viewers and a capped, rate-limited write for editors."""
+
+    def add(router: APIRouter, gate: BetaGate) -> None:
+        @router.get("/v1/projects/{project_id}/beta-sample")
+        async def read(caller: BetaCaller = Depends(gate.project())) -> dict[str, Any]:
+            return {"level": caller.level, "owner": caller.is_owner}
+
+        @router.put("/v1/projects/{project_id}/beta-sample/{key}")
+        async def write(
+            request: Request,
+            key: str,
+            caller: BetaCaller = Depends(gate.project(min_level=LEVEL_EDIT)),
+        ) -> dict[str, Any]:
+            attempts.append(key)
+            beta = request.app.state.factory.beta
+            written = await asyncio.to_thread(
+                beta.put_doc, caller.project.id, SAMPLE_KIND, key, {"v": 1}
+            )
+            return {"written": written}
+
+    return add
+
+
+@pytest.fixture
+def attempts(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Calls of the sample write; its kind holds one document and refills a write every 5s."""
+    kind = DocKind(code=251, cap=1, key=TEST_KEY, writes_per_second=0.2, burst=2)
+    monkeypatch.setitem(kinds.DOC_KINDS, SAMPLE_KIND, kind)
+    calls: list[str] = []
+    monkeypatch.setattr(routes, "ROUTES", [*routes.ROUTES, sample_routes(calls)])
+    return calls
+
+
+def beta_app(db_uri: str, tmp_path: Path, features: str, *, people: bool = False) -> FastAPI:
+    """A server with Factory's stores; *people* signs callers in by header, with permissions."""
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    accounts: dict[str, Any] = (
+        {
+            "permission_store": SqlAlchemyPermissionStore(db_uri),
+            "auth_provider": UnifiedAuthProvider(source="header"),
+        }
+        if people
+        else {}
+    )
+    return create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifacts,
+        agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+        project_store=SqlAlchemyProjectStore(db_uri),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+        project_access_provider=SqlProjectShareProvider(db_uri),
+        **accounts,
+    )
+
+
+@pytest_asyncio.fixture
+async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator[Any]:
+    """Build a server and a project in it, with a session bound to the test runner
+    (on a server for one person; with *people*, there's no session)."""
+    opened: list[tuple[FastAPI, httpx.AsyncClient]] = []
+
+    async def build(
+        features: str, *, opted_in: bool, people: bool = False
+    ) -> tuple[FastAPI, httpx.AsyncClient, str, str]:
+        app = beta_app(db_uri, tmp_path, features, people=people)
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            headers={"X-Forwarded-Email": ALICE} if people else {},
+        )
+        opened.append((app, client))
+        project = (await client.post("/v1/projects", json={"name": "Board"})).json()["id"]
+        if opted_in:
+            settings = SqlAlchemyFactorySettingsStore(db_uri)
+            owner = ALICE if people else None
+            settings.update(project, actor_user_id=owner, changes={"enabled": True})
+        if people:
+            return app, client, project, ""
+        session_id = (await create_test_session(client))["id"]
+        conversations = SqlAlchemyConversationStore(db_uri)
+        conversations.set_conversation_project(session_id, project)
+        conversations.set_runner_id(session_id, token_bound_runner_id(TOKEN))
+        return app, client, project, session_id
+
+    yield build
+    for app, client in opened:
+        await client.aclose()
+        app.state.factory.close()
+    assert session_hooks._worker is None
+
+
+# ── Router ─────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_store_refusals_map_to_409_and_429_and_are_never_retried(
+    make: Any, attempts: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True)
+    url = f"/v1/projects/{project}/beta-sample"
+    assert (await client.put(f"{url}/k1")).json() == {"written": True}
+    capped = await client.put(f"{url}/k2")
+    assert capped.status_code == 409
+    assert capped.json()["error"] == {
+        "code": "conflict",
+        "message": "at most 1 beta_sample_test documents in one project or scope",
+    }
+    limited = await client.put(f"{url}/k1")
+    assert limited.status_code == 429 and limited.headers["Retry-After"] == "5"
+    assert limited.json()["error"]["code"] == "rate_limited"
+    # Each request reached the store once: nothing retried the refusals.
+    assert attempts == ["k1", "k2", "k1"]
+    # A key holding free text is refused as bad input before any rate or cap.
+    refused = await client.put(f"{url}/Q4 revenue goal")
+    assert refused.status_code == 400 and "Q4" not in refused.text
+    for error, status, message in (
+        (BetaRateLimitError("private details", retry_after_seconds=5), 429, "Try again in 5s"),
+        (BetaStoreError("private details"), 400, "The beta request could not be completed"),
+    ):
+
+        def refuse(*_args: Any, failure: BetaStoreError = error) -> None:
+            raise failure
+
+        monkeypatch.setattr(app.state.factory.beta, "put_doc", refuse)
+        response = await client.put(f"{url}/k1")
+        assert response.status_code == status
+        assert response.json()["error"]["message"] == message
+        assert "private details" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_a_closed_gate_answers_404_before_the_route_runs(
+    make: Any, attempts: list[str]
+) -> None:
+    _, client, project, _ = await make("factory", opted_in=False)
+    for path in (f"/v1/projects/{project}/beta-sample", f"/v1/projects/{'0' * 32}/beta-sample"):
+        response = await client.get(path)
+        assert response.status_code == 404 and response.json()["error"]["code"] == "not_found"
+    assert (await client.put(f"/v1/projects/{project}/beta-sample/k1")).status_code == 404
+    assert attempts == []
+
+
+@pytest.mark.asyncio
+async def test_people_reach_beta_routes_by_their_access_and_agents_never(
+    make: Any, db_uri: str, attempts: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    monkeypatch.setattr(app.state.factory, "_enabled_for", lambda owner: owner == ALICE)
+    assert not app.state.factory.enabled_for(BOB)
+    url = f"/v1/projects/{project}/beta-sample"
+    owner = await client.get(url)
+    assert owner.json() == {"level": LEVEL_MANAGE, "owner": True}
+    bob = {"X-Forwarded-Email": BOB}
+    assert (await client.get(url, headers=bob)).status_code == 404
+    entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    assert entity is not None
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
+    assert (await client.get(url, headers=bob)).json() == {"level": LEVEL_READ, "owner": False}
+    assert (await client.put(f"{url}/k1", headers=bob)).status_code == 403
+    session = SqlAlchemyConversationStore(db_uri).create_conversation(project_id=project)
+    monkeypatch.setitem(tools.TOOLS, "sample_ping", BetaTool("Ping", {}, lambda _call: "pong"))
+    provider = BetaToolProvider(app.state.factory)
+    assert (await provider.call(session, "sample_ping", {}, {"run_as": BOB}))["result"][
+        "output"
+    ] == "pong"
+    SqlProjectShareProvider(db_uri).revoke(entity, BOB, actor=ALICE)
+    assert (await client.get(url, headers=bob)).status_code == 404
+    assert (await provider.call(session, "sample_ping", {}, {"run_as": BOB}))["isError"]
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
+    with monkeypatch.context() as flags:
+        flags.setattr(app.state.factory, "_enabled_for", lambda owner: owner == BOB)
+        assert (await client.get(url, headers=bob)).status_code == 404
+        assert (await provider.call(session, "sample_ping", {}, {"run_as": BOB}))["isError"]
+    # A runner's request for an agent is refused even for the owner; agents use tools.
+    agent = {RUNNER_TUNNEL_TOKEN_HEADER: TOKEN}
+    assert (await client.get(url, headers=agent)).status_code == 403
+    assert attempts == []
+
+
+def test_beta_routes_stay_out_of_the_public_api_reference(
+    runtime_init: None, db_uri: str, tmp_path: Path, attempts: list[str]
+) -> None:
+    app = beta_app(db_uri, tmp_path, "factory")
+    try:
+        mounted = [route for route in app.routes if isinstance(route, routes.BetaRoute)]
+        assert {route.path for route in mounted} >= {
+            "/v1/projects/{project_id}/beta-sample",
+            "/v1/projects/{project_id}/beta-sample/{key}",
+        }
+        assert not any("beta-sample" in path for path in app.openapi()["paths"])
+    finally:
+        app.state.factory.close()
+
+
+# ── Tools ──────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_one_provider_serves_every_beta_tool_and_refusals_come_back_unretried(
+    make: Any, attempts: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs: list[str] = []
+
+    def save(call: BetaToolCall) -> str:
+        runs.append(call.arguments["key"])
+        call.runtime.beta.put_doc(call.project.id, SAMPLE_KIND, call.arguments["key"], {"v": 1})
+        return "saved"
+
+    schema = {"type": "object", "properties": {"key": {"type": "string"}}}
+    monkeypatch.setattr(
+        tools,
+        "TOOLS",
+        {
+            "sample_save": BetaTool("Save", schema, save),
+            "sample_ping": BetaTool("Ping", {}, lambda _call: "pong"),
+        },
+    )
+    app, client, _, session_id = await make("factory", opted_in=True)
+    providers = app.state.factory._tool_providers
+    assert len(providers) == 1 and isinstance(providers[0], BetaToolProvider)
+    listed = (await _rpc(client, session_id, "tools/list")).json()["result"]["tools"]
+    assert [tool["name"] for tool in listed] == ["sample_save", "sample_ping"]
+
+    async def call(key: str) -> dict[str, Any]:
+        params = {"name": "sample_save", "arguments": {"key": key}}
+        return (await _rpc(client, session_id, "tools/call", params)).json()["result"]
+
+    assert (await call("k1"))["content"] == [{"type": "text", "text": "saved"}]
+    capped, limited = await call("k2"), await call("k1")
+    assert capped["isError"] and "at most 1 beta_sample_test documents" in _text(capped)
+    assert limited["isError"] and "Try again in 5s" in _text(limited)
+    assert runs == ["k1", "k2", "k1"]
+
+
+def _text(result: dict[str, Any]) -> str:
+    return " ".join(part["text"] for part in result["content"])
+
+
+@pytest.mark.asyncio
+async def test_without_beta_tools_no_provider_is_registered(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tools, "TOOLS", {})
+    app, _, _, _ = await make("factory", opted_in=True)
+    assert tools.TOOLS == {} and not app.state.factory.has_tool_providers()
+
+
+# ── Session hooks ──────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def turn_ends(monkeypatch: pytest.MonkeyPatch) -> list[SessionTurnEnd]:
+    seen: list[SessionTurnEnd] = []
+    monkeypatch.setattr(hooks, "TURN_END", [lambda _runtime, event: seen.append(event)])
+    monkeypatch.setattr(hooks, "COST_DELTA", [lambda _runtime, event: None])
+    return seen
+
+
+def _registered(runtime: FactoryRuntime) -> tuple[int, int, bool]:
+    joined = runtime in session_hooks._hooks
+    return len(runtime._turn_callbacks), len(runtime._cost_callbacks), joined
+
+
+@pytest.mark.asyncio
+async def test_beta_hooks_join_whatever_the_gates_and_only_once(
+    make: Any, turn_ends: list[SessionTurnEnd]
+) -> None:
+    app, _, _, _ = await make("", opted_in=False)
+    runtime = app.state.factory
+    runtime.start_beta_hooks()
+    runtime.start_beta_hooks()
+    assert _registered(runtime) == (1, 1, True)
+    # Closing stops them, and a restarted server joins them again, once.
+    runtime.close()
+    assert _registered(runtime) == (0, 0, False)
+    runtime.start_beta_hooks()
+    assert _registered(runtime) == (1, 1, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", ["", "factory"])
+async def test_the_server_starts_and_stops_beta_hooks_whatever_the_flag(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    turn_ends: list[SessionTurnEnd],
+    features: str,
+) -> None:
+    app = beta_app(db_uri, tmp_path, features)
+    async with app.router.lifespan_context(app):
+        assert _registered(app.state.factory)[2]
+    assert session_hooks._hooks == [] and session_hooks._worker is None
+
+
+@pytest.mark.asyncio
+async def test_with_no_listed_callbacks_nothing_joins(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hooks, "TURN_END", [])
+    monkeypatch.setattr(hooks, "COST_DELTA", [])
+    app, _, _, _ = await make("factory", opted_in=True)
+    app.state.factory.start_beta_hooks()
+    assert session_hooks._hooks == [] and session_hooks._worker is None
+
+
+@pytest.fixture
+def marks(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Sessions marked by a test callback using a temporary document kind."""
+    from omnigent.factory.beta.kinds import DOC_KINDS, SESSION_ID, DocKind, Scope, key_format
+
+    monkeypatch.setitem(
+        DOC_KINDS,
+        "hook_test",
+        DocKind(code=999, cap=500, key=key_format(SESSION_ID), scope=Scope.USER, ttl_days=30),
+    )
+    marked: list[str] = []
+
+    def mark(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
+        marked.append(event.conversation.id)
+        scope = runtime.beta.ensure_user_scope(event.owner_id)
+        assert scope is not None
+        runtime.beta.put_doc(scope, "hook_test", event.conversation.id, {"v": 1})
+
+    monkeypatch.setattr(hooks, "TURN_END", [mark])
+    monkeypatch.setattr(hooks, "COST_DELTA", [])
+    return marked
+
+
+async def _turn_end(session_id: str, db_uri: str) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversation = conversations.get_conversation(session_id)
+    assert conversation is not None
+    await session_hooks.notify_stored_turn_end(
+        session_id, "completed", conversations, before_position=conversation.next_position
+    )
+    assert session_hooks.flush_session_hooks()
+
+
+@pytest.mark.asyncio
+async def test_hooks_joined_with_factory_off_write_once_it_turns_on(
+    make: Any, marks: list[str], db_uri: str
+) -> None:
+    app, _, _, session_id = await make("", opted_in=True)
+    # Booted with Factory off, so the background gate is closed too.
+    assert app.state.factory_background_gate() is False
+    async with app.router.lifespan_context(app):
+        await _turn_end(session_id, db_uri)
+        assert marks == []
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        await _turn_end(session_id, db_uri)
+        assert marks == [session_id]
+        assert app.state.factory.beta.get_doc(
+            app.state.factory.beta.get_user_scope(None), "hook_test", session_id
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closing", ["kill-switch", "beta-storage-not-ready"])
+async def test_closing_the_scoped_gate_at_runtime_stops_every_beta_path(
+    make: Any, db_uri: str, attempts: list[str], marks: list[str], closing: str
+) -> None:
+    app, client, project, session_id = await make("factory", opted_in=True)
+    async with app.router.lifespan_context(app):
+        await _turn_end(session_id, db_uri)
+        assert marks == [session_id]
+        if closing == "kill-switch":
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+        else:
+            app.state.factory_beta_ready = lambda: False
+        with recorded_statements(
+            engines=[get_or_create_engine(db_uri), app.state.factory.beta._engine]
+        ) as run:
+            await _turn_end(session_id, db_uri)
+            assert (await client.get(f"/v1/projects/{project}/beta-sample")).status_code == 404
+            assert app.state.factory.beta_open(project) is False
+        assert marks == [session_id] and attempts == []
+        assert not any("beta_factory_" in statement for statement in run)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_hook_write_is_logged_counted_and_dropped(
+    make: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, db_uri: str
+) -> None:
+    from omnigent.factory.beta.kinds import DOC_KINDS, SESSION_ID, DocKind, Scope, key_format
+
+    monkeypatch.setitem(
+        DOC_KINDS,
+        "hook_test",
+        DocKind(code=999, cap=500, key=key_format(SESSION_ID), scope=Scope.USER, ttl_days=30),
+    )
+
+    def refuse(_runtime: FactoryRuntime, _event: SessionTurnEnd) -> None:
+        raise BetaCapError("hook_test", 500)
+
+    def mark(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
+        # Idempotent: keyed by the session, so a repeated turn end rewrites one document.
+        scope = runtime.beta.ensure_user_scope(event.owner_id)
+        assert scope is not None
+        runtime.beta.put_doc(scope, "hook_test", event.conversation.id, {"v": 1})
+
+    monkeypatch.setattr(hooks, "TURN_END", [refuse, mark])
+    monkeypatch.setattr(hooks, "REFUSED", Counter())
+    app, _, _, session_id = await make("factory", opted_in=True)
+    app.state.factory.start_beta_hooks()
+    caplog.set_level(logging.WARNING)
+    for _ in range(2):
+        await _turn_end(session_id, db_uri)
+    assert session_hooks.flush_session_hooks()
+    assert dict(hooks.REFUSED) == {"BetaCapError": 2}
+    assert sum("refused and dropped" in record.getMessage() for record in caplog.records) == 2
+    marks = app.state.factory.beta.list_docs(
+        app.state.factory.beta.get_user_scope(None), "hook_test"
+    ).items
+    assert [doc.key for doc in marks] == [session_id]
+
+
+# ── Gate-off matrix ────────────────────────────────────────────────────────
+
+GATED_OFF = pytest.mark.parametrize(
+    ("features", "opted_in"),
+    [("", True), ("factory", False)],
+    ids=["flag-off", "project-not-opted-in"],
+)
+
+
+@pytest.mark.asyncio
+@GATED_OFF
+async def test_gated_off_no_beta_route_tool_or_hook_queries_or_acts(
+    make: Any,
+    db_uri: str,
+    attempts: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    features: str,
+    opted_in: bool,
+) -> None:
+    """Every beta route, tool and hook callback, the samples' and every part's alike."""
+    acted: list[str] = []
+    sample = BetaTool("Ping", {}, lambda _call: acted.append("tool") or "pong")
+    monkeypatch.setattr(tools, "TOOLS", {**tools.TOOLS, "sample_ping": sample})
+    monkeypatch.setattr(hooks, "TURN_END", [*hooks.TURN_END, lambda *_: acted.append("turn")])
+    monkeypatch.setattr(hooks, "COST_DELTA", [*hooks.COST_DELTA, lambda *_: acted.append("cost")])
+    app, client, project, session_id = await make(features, opted_in=opted_in)
+    # Joined, as every server's startup does; each event's own gate holds.
+    app.state.factory.start_beta_hooks()
+    engine = get_or_create_engine(db_uri)
+
+    calls = [
+        (
+            method,
+            re.sub(r"\{(\w+)\}", lambda m: project if m[1] == "project_id" else "k", route.path),
+        )
+        for route in app.routes
+        if isinstance(route, routes.BetaRoute)
+        for method in sorted(route.methods)
+    ]
+    assert calls
+    with recorded_statements(engines=[engine]) as statements:
+        for method, path in calls:
+            response = await client.request(method, path, json=None if method == "GET" else {})
+            assert response.status_code == 404, (method, path)
+    reads = [statement for statement in statements if not statement.startswith("PRAGMA")]
+    # Flag off: not one statement. Not opted in: only the project's primary-key read.
+    expected = [] if not features else ["FROM projects"] * len(calls)
+    assert [("FROM projects" if "FROM projects" in read else read) for read in reads] == expected
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    with recorded_statements(engines=[engine]) as statements:
+        assert await _selection(client, session_id) == {}
+        for method, params in [("tools/list", {})] + [
+            ("tools/call", {"name": name, "arguments": {}}) for name in tools.TOOLS
+        ]:
+            assert (await _rpc(client, session_id, method, params)).status_code == 403
+        conversation = conversations.get_conversation(session_id)
+        assert conversation is not None
+        session_hooks.notify_cost_delta(conversation, None, 0.25)
+        await session_hooks.notify_stored_turn_end(
+            session_id, "completed", conversations, before_position=conversation.next_position
+        )
+        assert session_hooks.flush_session_hooks()
+    assert not any("beta_factory_" in statement for statement in statements)
+    assert acted == [] and attempts == []
+    assert "beta" not in app.state.factory._stores
+
+
+# ── Background gate ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("flags", "open_"),
+    [
+        (resolve_feature_flags({"OMNIGENT_FEATURES": ""}), False),
+        (_PilotOnlyFlags(), False),
+        (resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}), True),
+    ],
+    ids=["flag-off", "per-user-flag", "deployment-wide"],
+)
+def test_the_default_background_gate_follows_the_deployment_wide_flag(
+    runtime_init: None, db_uri: str, tmp_path: Path, flags: FeatureFlags, open_: bool
+) -> None:
+    app = beta_app(db_uri, tmp_path, "")
+    app.state.feature_flags = flags
+    assert app.state.factory_background_gate() is open_
+
+
+@pytest.mark.asyncio
+async def test_a_closed_background_gate_stops_the_purge_and_the_sweep(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    turn_ends: list[SessionTurnEnd],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runs: list[str] = []
+    monkeypatch.setattr(workers, "run_purge", lambda _store, holder: runs.append("purge") or 0)
+    monkeypatch.setattr(workers, "run_sweep", lambda _store, holder: runs.append("sweep") or 0)
+    handed: list[Callable[[], bool]] = []
+    start = FactoryRuntime.start_beta_retention
+
+    def recording_start(runtime: FactoryRuntime, *, enabled: Callable[[], bool]) -> Any:
+        handed.append(enabled)
+        return start(runtime, enabled=enabled)
+
+    monkeypatch.setattr(FactoryRuntime, "start_beta_retention", recording_start)
+
+    # A deployment that closes the gate: retention never starts. Hooks join anyway, since
+    # each of their events passes its own scoped gate.
+    closed = beta_app(db_uri, tmp_path / "closed", "factory")
+    closed.state.factory_background_gate = lambda: False
+    async with closed.router.lifespan_context(closed):
+        assert closed.state.factory_retention_task is None
+        assert _registered(closed.state.factory)[2]
+
+    app = beta_app(db_uri, tmp_path / "open", "factory")
+    async with app.router.lifespan_context(app):
+        assert app.state.factory_retention_task is not None
+        assert _registered(app.state.factory)[2]
+        # The gate is asked before each run: open until one run happens, then closed for
+        # good. Notification delivery asks the same gate when it starts, so the test
+        # counts runs instead of calls.
+        checks, done = itertools.count(), asyncio.Event()
+
+        def gate() -> bool:
+            check = next(checks)
+            if check >= 3 and runs:
+                done.set()
+            return not runs
+
+        app.state.factory_background_gate = gate
+        retention = asyncio.create_task(
+            app.state.factory.run_beta_retention(enabled=handed[-1], interval_seconds=0)
+        )
+        await asyncio.wait_for(done.wait(), 5)
+        retention.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await retention
+        assert runs == ["purge", "sweep"]
+
+        def broken() -> bool:
+            raise RuntimeError("the deployment's gate failed")
+
+        # A gate that fails reads as closed.
+        app.state.factory_background_gate = broken
+        assert handed[-1]() is False
+
+
+#: Names that would mean an unscoped read of the factory flag.
+_FLAG_READS = frozenset({"factory_enabled", "FACTORY", "feature_flags"})
+
+
+def _names(node: ast.AST) -> set[str]:
+    return {
+        part.id if isinstance(part, ast.Name) else part.attr
+        for part in ast.walk(node)
+        if isinstance(part, ast.Name | ast.Attribute)
+    }
+
+
+def test_background_beta_work_reads_only_the_background_gate() -> None:
+    """The purge and the sweep ask only the background gate, and the hooks' registration
+    reads no gate; nothing in Factory reads the factory flag without a scope."""
+    package = Path(omnigent.__file__).parent
+    for path in (package / "factory" / "runtime.py", *(package / "factory" / "beta").glob("*.py")):
+        assert not _FLAG_READS & _names(ast.parse(path.read_text(encoding="utf-8"))), path
+    server = ast.parse((package / "server" / "app.py").read_text(encoding="utf-8"))
+    functions = {node.name: node for node in ast.walk(server) if isinstance(node, ast.FunctionDef)}
+    starts = {
+        node.func.attr: node
+        for node in ast.walk(server)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"start_beta_hooks", "start_beta_retention"}
+    }
+    hooks_start, retention_start = starts["start_beta_hooks"], starts["start_beta_retention"]
+    assert not hooks_start.args and not hooks_start.keywords
+    (gate,) = (keyword.value for keyword in retention_start.keywords if keyword.arg == "enabled")
+    read = _names(functions[gate.id] if isinstance(gate, ast.Name) else gate)
+    assert "factory_background_gate" in read and not _FLAG_READS & read

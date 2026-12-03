@@ -318,6 +318,25 @@ interface Sessions {
              needsInput: boolean; backgroundWork: boolean }[];
     nextCursor: string | null; // pass as `after` for the next page
   }>;
+  // Sessions waiting for the viewer's answer (a question or a permission approval), the ones the
+  // Inbox lists. Only which session and what kind: never the question, its options or the answer.
+  pendingInput(): Promise<{ items: PendingInput[] }>;
+  // Calls `listener` now and on every change, including answers given in the session or the
+  // Inbox. `onError` hears a failed start, such as PERMISSION_DENIED; nothing retries it, so
+  // subscribe again to try again. Returns an unsubscribe.
+  onPendingInputChange(listener: (items: PendingInput[]) => void,
+                       onError?: (error: OmnigentError) => void): () => void;
+  // After a click in the space: Omnigent opens the session's own answer UI beside `anchor`, draws
+  // it and takes the answer itself; the space cannot answer. Resolves when it closes.
+  showPendingInput(sessionId: string, options: { anchor: Element }):
+    Promise<{ answered: boolean }>; // true once the session no longer waits
+}
+
+interface PendingInput {
+  sessionId: string;
+  kind: "question" | "permission" | "other";
+  count: number; // prompts waiting
+  since: number; // when the session last changed, the clock of `list`'s updatedAt
 }
 
 interface Navigation {

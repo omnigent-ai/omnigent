@@ -1,0 +1,305 @@
+"""Factory's board routes: a project's tickets, their activity, linked sessions and search,
+and what each person has read.
+
+The rules live in :mod:`omnigent.factory.tickets`. Each route passes the Factory gate
+at the least level its action needs, and the service checks the rest, such as who
+may give a sign-off or post a final update. Assignees are shown by their role's
+current name.
+"""
+
+# No ``from __future__ import annotations``: FastAPI must see the routes' dependency
+# annotations, which are local to the router factory, as real objects.
+import asyncio
+from collections.abc import Callable
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, Depends, Path, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+
+from omnigent.factory import inbox, tickets
+from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
+from omnigent.factory.module import gate
+from omnigent.factory.ticket_store import EVENT_PAGE_MAX, RELATED_IDS_MAX, TICKET_PAGE_MAX
+from omnigent.server.auth import LEVEL_EDIT
+
+#: Default page of the ticket and activity listings.
+TICKET_PAGE = 50
+_ID_MAX_CHARS = 64
+_CURSOR_MAX_CHARS = 200
+_QUERY_MAX_CHARS = 500
+_AUDIENCE = (
+    "Who it's for. Left out, a person's comment is for the human and an agent's for "
+    "agents; a final update is always for the human."
+)
+_FINAL = (
+    "Post the comment as the ticket's final update, for the human. Only for a ticket "
+    "in its completed stage, or that this edit moves there; needs Editor."
+)
+
+Audience = Literal["human", "agents"]
+Key = Annotated[str, Field(min_length=1, max_length=tickets.LABEL_KEY_MAX_CHARS)]
+Id = Annotated[str, Field(min_length=1, max_length=_ID_MAX_CHARS)]
+
+
+class Label(BaseModel):
+    """A ticket label; an ``assignee`` takes a role's name or id, or a person's email."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    key: Key
+    value: str = Field(default="", max_length=tickets.LABEL_VALUE_MAX_CHARS)
+
+
+class TicketCreate(BaseModel):
+    """A new ticket; it starts in the project's first stage unless another is named."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=tickets.TITLE_MAX_CHARS)
+    description: str = Field(default="", max_length=tickets.DESCRIPTION_MAX_CHARS)
+    stage_id: Id | None = None
+    labels: list[Label] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
+    related_ids: list[Id] = Field(default_factory=list, max_length=RELATED_IDS_MAX)
+
+
+class TicketEdit(BaseModel):
+    """Changes to a ticket, made at once; a field left out is kept."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, min_length=1, max_length=tickets.TITLE_MAX_CHARS)
+    description: str | None = Field(default=None, max_length=tickets.DESCRIPTION_MAX_CHARS)
+    stage_id: Id | None = None
+    add_labels: list[Label] = Field(
+        default_factory=list,
+        max_length=tickets.LABELS_MAX,
+        description="Labels to add, replacing same-key ones, applied to the labels as they are.",
+    )
+    remove_labels: list[Key] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
+    related_ids: list[Id] | None = Field(default=None, max_length=RELATED_IDS_MAX)
+    comment: str | None = Field(default=None, min_length=1, max_length=tickets.COMMENT_MAX_CHARS)
+    audience: Audience | None = Field(default=None, description=_AUDIENCE)
+    final: StrictBool = Field(default=False, description=_FINAL)
+
+
+class CommentCreate(BaseModel):
+    """A comment on a ticket."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(min_length=1, max_length=tickets.COMMENT_MAX_CHARS)
+    audience: Audience | None = Field(default=None, description=_AUDIENCE)
+    final: StrictBool = Field(default=False, description=_FINAL)
+
+
+class SeenMark(BaseModel):
+    """The latest activity position the person has read on a ticket."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    position: int = Field(ge=0, le=2**31 - 1)
+
+
+class SessionLink(BaseModel):
+    """What a linked session did on the ticket."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    involvement: str | None = Field(default=None, max_length=tickets.INVOLVEMENT_MAX_CHARS)
+
+
+TicketId = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
+SessionId = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
+Cursor = Annotated[str | None, Query(max_length=_CURSOR_MAX_CHARS)]
+StageFilter = Annotated[str | None, Query(max_length=_ID_MAX_CHARS)]
+
+
+def _listing(page: dict[str, Any]) -> dict[str, Any]:
+    return {"object": "list", "data": page["data"], "next_cursor": page["next_cursor"]}
+
+
+def create_ticket_router(access: FactoryAccess) -> APIRouter:
+    router = APIRouter(include_in_schema=False)
+    reader = Annotated[FactoryCaller, Depends(gate(access))]
+    person = Annotated[FactoryCaller, Depends(gate(access, human_only=True))]
+    editor = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_EDIT))]
+    tickets_path = "/projects/{project_id}/tickets"
+    ticket_path = tickets_path + "/{ticket_id}"
+
+    async def run(
+        request: Request,
+        caller: FactoryCaller,
+        action: Callable[..., Any],
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        factory = factory_for(request, caller.project.user_id)
+        return await asyncio.to_thread(action, factory, caller, *args, **kwargs)
+
+    @router.get(tickets_path)
+    async def list_tickets(
+        request: Request,
+        caller: reader,
+        stage_id: StageFilter = None,
+        after: Cursor = None,
+        limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """The project's tickets, newest first, optionally in one stage."""
+        page = await run(
+            request, caller, tickets.list_tickets, stage_id=stage_id, after=after, limit=limit
+        )
+        return _listing(page)
+
+    @router.post(tickets_path)
+    async def create_ticket(
+        request: Request, body: TicketCreate, caller: editor
+    ) -> dict[str, Any]:
+        """File a ticket, with any labels, related tickets or later stage (Editor)."""
+        fields = body.model_dump()
+        return await run(request, caller, tickets.create_ticket, **fields)
+
+    # Before the ticket routes, so ``search`` and ``summary`` aren't read as ticket ids.
+    @router.get(tickets_path + "/search")
+    async def search_tickets(
+        request: Request,
+        caller: reader,
+        q: str = Query(min_length=1, max_length=_QUERY_MAX_CHARS),
+        stage_id: StageFilter = None,
+        after: Cursor = None,
+        limit: int = Query(default=tickets.SEARCH_PAGE_DEFAULT, ge=1, le=TICKET_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """Tickets whose title or description holds every word of ``q``, newest first.
+
+        Each call reads a bounded window of tickets; ``next_cursor`` continues the search.
+        """
+        page = await run(
+            request,
+            caller,
+            tickets.search_tickets,
+            q,
+            stage_id=stage_id,
+            after=after,
+            limit=limit,
+        )
+        return _listing(page)
+
+    @router.get(tickets_path + "/summary")
+    async def ticket_summary(request: Request, caller: reader) -> dict[str, Any]:
+        """How many tickets each stage holds, counted up to a bound per stage."""
+        return await run(request, caller, tickets.ticket_summary)
+
+    @router.get(ticket_path)
+    async def get_ticket(request: Request, ticket_id: TicketId, caller: reader) -> dict[str, Any]:
+        """One ticket, with its open ask."""
+        return await run(request, caller, tickets.get_ticket, ticket_id)
+
+    @router.patch(ticket_path)
+    async def update_ticket(
+        request: Request, ticket_id: TicketId, body: TicketEdit, caller: editor
+    ) -> dict[str, Any]:
+        """Edit, move, label and comment on a ticket at once (Editor).
+
+        Sign-offs need their giver: ``product-ok``, ``risk-ok`` and ``push-ok`` a
+        Manager in person, ``owner-ok`` the owner in person, and ``approved`` the owner
+        or its Reviewer.
+        """
+        fields = body.model_dump(exclude_unset=True)
+        return await run(request, caller, tickets.update_ticket, ticket_id, **fields)
+
+    @router.post(ticket_path + "/comments")
+    async def comment_on_ticket(
+        request: Request, ticket_id: TicketId, body: CommentCreate, caller: editor
+    ) -> dict[str, Any]:
+        """Comment on a ticket, or post its final update (Editor)."""
+        return await run(
+            request, caller, tickets.comment_on_ticket, ticket_id, **body.model_dump()
+        )
+
+    @router.get(ticket_path + "/events")
+    async def list_events(
+        request: Request,
+        ticket_id: TicketId,
+        caller: reader,
+        after: Cursor = None,
+        limit: int = Query(default=TICKET_PAGE, ge=1, le=EVENT_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """A ticket's activity, oldest first."""
+        page = await run(request, caller, tickets.list_events, ticket_id, after=after, limit=limit)
+        return _listing(page)
+
+    @router.get(ticket_path + "/sessions")
+    async def list_sessions(
+        request: Request,
+        ticket_id: TicketId,
+        caller: reader,
+        after: Cursor = None,
+        limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """The sessions linked to a ticket."""
+        page = await run(
+            request, caller, tickets.list_sessions, ticket_id, after=after, limit=limit
+        )
+        return _listing(page)
+
+    @router.put(ticket_path + "/sessions/{session_id}")
+    async def link_session(
+        request: Request,
+        ticket_id: TicketId,
+        session_id: SessionId,
+        body: SessionLink,
+        caller: editor,
+    ) -> dict[str, Any]:
+        """Link a session to a ticket, or change what it did there (Editor)."""
+        return await run(
+            request,
+            caller,
+            tickets.link_session,
+            ticket_id,
+            session_id,
+            involvement=body.involvement,
+        )
+
+    @router.delete(ticket_path + "/sessions/{session_id}")
+    async def unlink_session(
+        request: Request, ticket_id: TicketId, session_id: SessionId, caller: editor
+    ) -> dict[str, Any]:
+        """Unlink a session from a ticket (Editor)."""
+        removed = await run(request, caller, tickets.unlink_session, ticket_id, session_id)
+        return {"removed": removed}
+
+    @router.get(ticket_path + "/related")
+    async def related_tickets(
+        request: Request,
+        ticket_id: TicketId,
+        caller: reader,
+        after: Cursor = None,
+        limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """One page of the existing tickets a ticket lists as related."""
+        page = await run(
+            request, caller, tickets.related_tickets, ticket_id, after=after, limit=limit
+        )
+        return _listing(page)
+
+    @router.post(ticket_path + "/seen")
+    async def mark_seen(
+        request: Request, ticket_id: TicketId, body: SeenMark, caller: person
+    ) -> dict[str, Any]:
+        """Record that the caller, in person, has read a ticket up to ``position``."""
+        return await run(request, caller, inbox.mark_seen, ticket_id, body.position)
+
+    @router.get("/projects/{project_id}/read-state")
+    async def read_state(
+        request: Request,
+        caller: reader,
+        stage_id: StageFilter = None,
+        after: Cursor = None,
+        limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """Which of a page of the board's tickets have activity the caller hasn't read."""
+        page = await run(
+            request, caller, inbox.read_state, stage_id=stage_id, after=after, limit=limit
+        )
+        return _listing(page)
+
+    return router

@@ -17,7 +17,7 @@ import pytest_asyncio
 import sqlalchemy as sa
 from fastapi import FastAPI
 
-from omnigent.db.db_models import SqlProjectShare, current_workspace_id
+from omnigent.db.db_models import SqlPreference, SqlProjectShare, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -28,6 +28,7 @@ from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.seen import seen_key
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.runtime.agent_cache import AgentCache
@@ -47,6 +48,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.project_store.access import LEVEL_MANAGE, DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.factory.conftest import TEST_KEY
 
 OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
@@ -88,7 +90,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
 
 @pytest.fixture
 def beta_doc_kind(monkeypatch: pytest.MonkeyPatch) -> str:
-    monkeypatch.setitem(kinds.DOC_KINDS, TEST_KIND, DocKind(code=250, cap=10))
+    monkeypatch.setitem(kinds.DOC_KINDS, TEST_KIND, DocKind(code=250, cap=10, key=TEST_KEY))
     return TEST_KIND
 
 
@@ -187,7 +189,25 @@ async def test_deleting_a_factory_project_removes_its_data_first(
     project_id, other_id = await _create_project(client), await _create_project(client)
     for target in (project_id, other_id):
         _seed(db_uri, target, namespace=namespace)
+    marker = uuid.uuid4().hex
+    for target in (project_id, other_id):
+        app.state.factory.seen.update(
+            "member@example.com", target, lambda state, now: state.mark(marker, 1, now)
+        )
+    project = app.state.factory.project(project_id)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).revoke(
+        project, "member@example.com", actor=cast(str, project.user_id)
+    )
+    former_member_row = sa.select(SqlPreference.key).where(
+        SqlPreference.workspace_id == current_workspace_id(),
+        SqlPreference.user_id == "member@example.com",
+        SqlPreference.key == seen_key(project_id),
+    )
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert connection.execute(former_member_row).first() is None
     before = _factory_rows(db_uri, project_id)
+    assert before.pop("project_shares") == 0
     assert all(before.values())
     if namespace == "release-off":
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
@@ -245,6 +265,9 @@ async def test_deleting_a_factory_project_removes_its_data_first(
     await asyncio.to_thread(app.state.factory._retention_run, "delete-test")
     assert set(_factory_rows(db_uri, project_id).values()) == {0}
     assert all(_factory_rows(db_uri, other_id).values())
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert connection.execute(former_member_row).first() is None
+    assert app.state.factory.seen.get("member@example.com", other_id).read_past(marker, 1)
 
 
 def test_a_factory_project_needs_the_flag_and_the_opt_in(db_uri: str) -> None:
@@ -390,23 +413,35 @@ async def test_retention_asks_the_gate_before_each_run(
     from omnigent.factory.beta import workers
 
     runs: list[str] = []
-    monkeypatch.setattr(workers, "run_purge", lambda store, holder: runs.append("purge") or 0)
-    monkeypatch.setattr(workers, "run_sweep", lambda store, holder: runs.append("sweep") or 0)
+    gate_checked, swept = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
     gate = {"on": False}
+
+    def enabled() -> bool:
+        loop.call_soon_threadsafe(gate_checked.set)
+        return gate["on"]
+
+    def sweep(store: Any, holder: str) -> int:
+        runs.append("sweep")
+        loop.call_soon_threadsafe(swept.set)
+        return 0
+
+    monkeypatch.setattr(workers, "run_purge", lambda store, holder: runs.append("purge") or 0)
+    monkeypatch.setattr(workers, "run_sweep", sweep)
     runtime = FactoryRuntime(
         db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
     )
-    task = asyncio.create_task(
-        runtime.run_beta_retention(enabled=lambda: gate["on"], interval_seconds=0.01)
-    )
-    await asyncio.sleep(0.05)
-    assert runs == [] and runtime._stores == {}
-    gate["on"] = True
-    await asyncio.sleep(0.05)
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
-    runtime.close()
+    task = asyncio.create_task(runtime.run_beta_retention(enabled=enabled, interval_seconds=0.01))
+    try:
+        await asyncio.wait_for(gate_checked.wait(), 2)
+        assert runs == [] and runtime._stores == {}
+        gate["on"] = True
+        await asyncio.wait_for(swept.wait(), 2)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        runtime.close()
     assert runs[:2] == ["purge", "sweep"]
 
 

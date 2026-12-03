@@ -290,7 +290,7 @@ def test_a_manager_is_refused_every_owner_only_write_the_owner_can_make(
     settings = SqlAlchemyFactorySettingsStore(db_uri)
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     runner = identities.create_identity(
-        project.id, actor_user_id=OWNER, name="Runner", session_overrides={"agent_id": "a1"}
+        project.id, actor_user_id=OWNER, name="Runner", agent_id=uuid.uuid4().hex
     )
     retiree = identities.create_identity(project.id, actor_user_id=OWNER, name="Retiree")
     assert identities.update_identity(
@@ -307,10 +307,10 @@ def test_a_manager_is_refused_every_owner_only_write_the_owner_can_make(
             project.id,
             actor_user_id=actor,
             name=f"Runner for {actor}",
-            session_overrides={"agent_id": "a2"},
+            agent_id=uuid.uuid4().hex,
         ),
         lambda actor: identities.update_identity(
-            project.id, runner.id, actor_user_id=actor, session_overrides={"agent_id": actor}
+            project.id, runner.id, actor_user_id=actor, agent_id=uuid.uuid4().hex
         ),
         # Last, since it ends the Manager's grant.
         lambda actor: settings.update(project.id, actor_user_id=actor, changes={"enabled": False}),

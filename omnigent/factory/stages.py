@@ -7,8 +7,7 @@ last is the completed stage; both are derived from the order, so stored copies o
 project without a document uses :func:`default_stages`. A later format must add a
 ``version`` key; a document without one is version 1.
 
-Everything here is pure, so the dogfood converge can check a document before copying
-it. Writes go through
+Pure validation lets callers check a document before storing it. Writes go through
 :meth:`~omnigent.factory.project_settings.SqlAlchemyFactorySettingsStore.update_stages`,
 which also moves the tickets of removed stages.
 """
@@ -39,6 +38,10 @@ STAGES_MAX = 20
 STAGE_EDIT_TICKET_MAX = 500
 #: Largest document as stored, JSON-escaped, so it always fits the project's config.
 STAGES_MAX_STORED = 20_000
+#: The setting in ``projects.config.factory`` that names the stage whose tickets go to
+#: the project's Reviewer, and the stages tried in order when it names none.
+REVIEW_STAGE_SETTING = "review_stage"
+DEFAULT_REVIEW_STAGE_IDS = ("review", "code_review")
 
 StageId = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")]
 StageColor = Literal["gray", "blue", "purple", "pink", "red", "orange", "amber", "green"]
@@ -87,6 +90,10 @@ class Stage(BaseModel):
         if not self.name:
             raise ValueError("a stage name must not be empty")
         return self
+
+    def snapshot(self) -> dict[str, Any]:
+        """The stage as ticket activity records it, without its instructions."""
+        return self.model_dump(mode="json", exclude={"instructions"}, exclude_none=True)
 
 
 class Stages(BaseModel):
@@ -173,6 +180,17 @@ def project_stages(settings: Mapping[str, Any]) -> Stages:
     """
     document = settings.get(STAGES_SETTING)
     return default_stages() if document is None else validate_stages(document)
+
+
+def review_stage(settings: Mapping[str, Any], stages: Stages) -> Stage | None:
+    """The stage whose tickets go to the project's Reviewer: the one *settings* name,
+    else ``review``, else ``code_review``. ``None`` when the project has none of them."""
+    chosen = settings.get(REVIEW_STAGE_SETTING)
+    candidates = (chosen,) if isinstance(chosen, str) else ()
+    for stage_id in (*candidates, *DEFAULT_REVIEW_STAGE_IDS):
+        if (stage := stages.get(stage_id)) is not None:
+            return stage
+    return None
 
 
 def stage_change(before: Stages, document: object, moves: Mapping[str, str]) -> StageChange:

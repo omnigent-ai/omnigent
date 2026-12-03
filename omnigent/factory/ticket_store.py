@@ -13,14 +13,15 @@ import heapq
 import re
 import uuid
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
+    SqlProject,
     SqlProjectTicket,
     SqlProjectTicketEvent,
     SqlProjectTicketSession,
@@ -33,7 +34,10 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
 )
-from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+from omnigent.entities import Project
+from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
+from omnigent.stores.project_store.sqlalchemy_store import project_entity
+from omnigent.util.uuid import parse_uuid as parse_id
 
 #: Stored event kind codes. Codes are stable; add new kinds at the end.
 EVENT_KINDS: dict[str, int] = {
@@ -42,6 +46,7 @@ EVENT_KINDS: dict[str, int] = {
     "comment": 2,
     "execution": 3,
     "output": 4,
+    "ask": 5,
 }
 _EVENT_KIND_NAMES = {code: name for name, code in EVENT_KINDS.items()}
 
@@ -52,6 +57,9 @@ NOTIFICATION_SKIPPED = 2
 NOTIFICATION_DIGEST = 3
 NOTIFICATION_AWAITING_WORKER = 4
 NOTIFICATION_ESCALATED = 5
+# A worker may answer during delivery; keep the handoff retryable until it settles.
+NOTIFICATION_HANDOFF_PENDING = 6
+HANDOFF_PAYLOAD_KEY = "notification_handoff"
 #: Every delivery state. The outbox reads and writes only these, so an outbox read runs
 #: at most one query for each of them.
 NOTIFICATION_STATES = frozenset(
@@ -62,6 +70,7 @@ NOTIFICATION_STATES = frozenset(
         NOTIFICATION_DIGEST,
         NOTIFICATION_AWAITING_WORKER,
         NOTIFICATION_ESCALATED,
+        NOTIFICATION_HANDOFF_PENDING,
     }
 )
 
@@ -162,6 +171,43 @@ class TicketEvent:
 
 
 @dataclass(frozen=True)
+class TicketChange:
+    """What one ticket write does, chosen from the ticket as locked.
+
+    A field left ``None`` keeps its value. When any field changes, an ``updated``
+    event records *payload*; *comment* is a ``comment`` event's payload, appended
+    after it, and *events* are ``(kind, payload)`` pairs appended last.
+    *latest_update* replaces the ticket's summary when any event is recorded.
+    *comment_with_move* marks a comment that belongs to a lone stage move, such as a
+    final update posted with the move into the completed stage, so it may use the
+    events kept for moves too. *settles_handoffs_for* names the session whose reply
+    *comment* is: the earlier comments handed to that session are marked answered in
+    the same write, so the reply and those marks are saved or fail together.
+    """
+
+    title: str | None = None
+    description: str | None = None
+    stage_id: str | None = None
+    labels: list[dict[str, str]] | None = None
+    related_ids: Sequence[str] | None = None
+    latest_update: str | None = None
+    payload: dict[str, Any] = field(default_factory=dict)
+    comment: dict[str, Any] | None = None
+    comment_with_move: bool = False
+    settles_handoffs_for: str | None = None
+    events: Sequence[tuple[str, dict[str, Any]]] = ()
+
+
+#: Picks a new ticket's stage from its project, locked in the create's transaction
+#: (``None`` when it's gone): returns the stage id and what the ``created`` event
+#: records about it, or raises to refuse the create.
+StageChoice = Callable[[Project | None], tuple[str, dict[str, Any]]]
+#: Chooses a :class:`TicketChange` from the project (when locked), the locked ticket and
+#: its latest event of the kind the edit asked for (``None`` when it has none).
+TicketEdit = Callable[[Project | None, Ticket, "TicketEvent | None"], TicketChange]
+
+
+@dataclass(frozen=True)
 class TicketSession:
     project_id: str
     ticket_id: str
@@ -170,22 +216,18 @@ class TicketSession:
     created_at: int
 
 
-def parse_id(value: str | None) -> str | None:
-    """The bare hex form of a uuid in any accepted spelling, or ``None`` if *value* isn't one."""
-    if not value:
-        return None
-    try:
-        decoded = uuid_to_bytes(value)
-        return decoded.hex() if len(decoded) == 16 else None
-    except InvalidUuidError:
-        return None
-
-
 def _require_id(value: str, name: str) -> str:
     parsed = parse_id(value)
     if parsed is None:
         raise TicketStoreError(f"{name} is not an id")
     return parsed
+
+
+def _stored_session(session_ids: SessionIdCodec, value: str, name: str) -> str:
+    stored = session_ids.to_stored(value)
+    if stored is None:
+        raise TicketStoreError(f"{name} is not an id")
+    return stored
 
 
 def _require_state(state: int) -> int:
@@ -241,7 +283,7 @@ def _ticket(row: SqlProjectTicket) -> Ticket:
     )
 
 
-def _event(row: SqlProjectTicketEvent) -> TicketEvent:
+def _event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> TicketEvent:
     return TicketEvent(
         workspace_id=row.workspace_id,
         project_id=row.project_id,
@@ -249,18 +291,22 @@ def _event(row: SqlProjectTicketEvent) -> TicketEvent:
         id=row.id,
         position=row.position,
         kind=_EVENT_KIND_NAMES.get(row.kind, "unknown"),
-        actor=EventActor(user_id=row.user_id, session_id=row.session_id, agent_id=row.agent_id),
+        actor=EventActor(
+            user_id=row.user_id,
+            session_id=public_session_id(session_ids, row.session_id),
+            agent_id=row.agent_id,
+        ),
         payload=dict(row.payload or {}),
         created_at=row.created_at,
         notification_state=row.notification_state,
     )
 
 
-def _ticket_session(row: SqlProjectTicketSession) -> TicketSession:
+def _ticket_session(row: SqlProjectTicketSession, session_ids: SessionIdCodec) -> TicketSession:
     return TicketSession(
         project_id=row.project_id,
         ticket_id=row.ticket_id,
-        session_id=row.session_id,
+        session_id=session_ids.to_public(row.session_id),
         involvement=row.involvement,
         created_at=row.created_at,
     )
@@ -276,6 +322,11 @@ def _sized(write: Callable[[], _T]) -> _T:
         ):
             raise TicketValueTooLargeError(str(exc.orig)) from exc
         raise
+
+
+def ticket_cursor(ticket: Ticket) -> str:
+    """The :meth:`SqlAlchemyProjectTicketStore.list_tickets` cursor that resumes after *ticket*."""
+    return f"{ticket.created_at}:{ticket.id}"
 
 
 def _cursor_int(value: str, *, bits: int = 64) -> int:
@@ -299,9 +350,13 @@ class SqlAlchemyProjectTicketStore:
     """Tickets, their activity and linked sessions, on the shared Omnigent database.
 
     :param storage_location: SQLAlchemy database URI, e.g. ``"sqlite:///omnigent.db"``.
+    :param session_ids: How the deployment's session ids are stored.
     """
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(
+        self, storage_location: str, *, session_ids: SessionIdCodec = UUID_SESSION_IDS
+    ) -> None:
+        self._session_ids = session_ids
         self._engine = get_or_create_engine(storage_location)
         self._session = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.factory.ticket_store"
@@ -322,29 +377,45 @@ class SqlAlchemyProjectTicketStore:
         *,
         title: str,
         description: str,
-        stage_id: str,
         actor: EventActor,
+        stage_id: str | None = None,
+        choose_stage: StageChoice | None = None,
         labels: Iterable[dict[str, str]] = (),
         related_ids: Sequence[str] = (),
         requested_by: str | None = None,
         payload: dict[str, Any] | None = None,
+        events: Sequence[tuple[str, dict[str, Any]]] = (),
     ) -> Ticket:
-        """Create a ticket with its ``created`` event at position 0, in one transaction."""
+        """Create a ticket with its ``created`` event at position 0, in one transaction.
+
+        Give its stage as *stage_id*, or *choose_stage* to pick it with the project row
+        locked first, the order a stage edit locks in, so the stage can't be removed
+        before the ticket commits. *events* are ``(kind, payload)`` pairs recorded
+        after the ``created`` event.
+        """
         project_id = _require_id(project_id, "project")
+        if (stage_id is None) == (choose_stage is None):
+            raise TicketStoreError("give stage_id or choose_stage")
+        _check_kinds(kind for kind, _ in events)
         ticket_id = uuid.uuid4().hex
         checked_labels = _labels(labels)
         packed_related = _pack_related(related_ids)
-        _check_actor(actor)
+        _check_actor(actor, self._session_ids)
 
         # Rows are built per attempt: a retried transaction must add fresh objects.
         def write(session: Session) -> Ticket:
+            stage, recorded = (
+                choose_stage(_lock_project(session, project_id))
+                if choose_stage is not None
+                else (stage_id or "", {})
+            )
             now = now_epoch()
             row = SqlProjectTicket(
                 project_id=project_id,
                 id=ticket_id,
                 title=title,
                 description=description,
-                stage_id=stage_id,
+                stage_id=stage,
                 labels=checked_labels,
                 related_ids=packed_related,
                 latest_update="",
@@ -355,7 +426,10 @@ class SqlAlchemyProjectTicketStore:
                 updated_at=now,
             )
             session.add(row)
-            session.add(_event_row(row, 0, "created", payload or {}, actor, now))
+            created = {**(payload or {}), **recorded}
+            session.add(_event_row(row, 0, "created", created, actor, now, self._session_ids))
+            for kind, event_payload in events:
+                _append(session, row, kind, event_payload, actor, session_ids=self._session_ids)
             session.flush()
             return _ticket(row)
 
@@ -407,11 +481,34 @@ class SqlAlchemyProjectTicketStore:
         )
         with self._session("list_tickets") as session:
             rows = list(session.execute(stmt).scalars())
-        page = rows[:limit]
-        next_cursor = (
-            f"{page[-1].created_at}:{page[-1].id}" if len(rows) > limit and page else None
-        )
-        return Page([_ticket(row) for row in page], next_cursor)
+        tickets = [_ticket(row) for row in rows[:limit]]
+        next_cursor = ticket_cursor(tickets[-1]) if len(rows) > limit and tickets else None
+        return Page(tickets, next_cursor)
+
+    def stage_counts(
+        self, project_id: str, stage_ids: Sequence[str], *, cap: int
+    ) -> dict[str, int]:
+        """How many of a project's tickets are in each of *stage_ids*, counting at most
+        ``cap + 1`` in each, so a count above *cap* means "more than *cap*".
+
+        Each count is one bounded range of ``ix_project_tickets_stage``.
+        """
+        project_id = _require_id(project_id, "project")
+        counts: dict[str, int] = {}
+        with self._session("count_tickets_by_stage") as session:
+            for stage_id in dict.fromkeys(stage_ids):
+                in_stage = (
+                    select(SqlProjectTicket.id)
+                    .where(
+                        SqlProjectTicket.workspace_id == current_workspace_id(),
+                        SqlProjectTicket.project_id == project_id,
+                        SqlProjectTicket.stage_id == stage_id,
+                    )
+                    .limit(cap + 1)
+                    .subquery()
+                )
+                counts[stage_id] = session.scalar(select(func.count()).select_from(in_stage)) or 0
+        return counts
 
     def update_ticket(
         self,
@@ -433,7 +530,7 @@ class SqlAlchemyProjectTicketStore:
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return None
-        _check_actor(actor)
+        _check_actor(actor, self._session_ids)
         changes: dict[str, Any] = {}
         if title is not None:
             changes["title"] = title
@@ -451,15 +548,118 @@ class SqlAlchemyProjectTicketStore:
             if row is None:
                 return None
             moves = set(changes) == {"stage_id"} and stage_id != row.stage_id
-            for field, value in changes.items():
-                setattr(row, field, value)
-            _append(session, row, "updated", payload or {}, actor, stage_move=moves)
+            for name, value in changes.items():
+                setattr(row, name, value)
+            _append(
+                session,
+                row,
+                "updated",
+                payload or {},
+                actor,
+                stage_move=moves,
+                session_ids=self._session_ids,
+            )
             session.flush()
             return _ticket(row)
 
         return _sized(
             lambda: run_write_transaction(self._session_immediate, "update_ticket", write)
         )
+
+    def edit_ticket(
+        self,
+        project_id: str,
+        ticket_id: str,
+        *,
+        actor: EventActor,
+        edit: TicketEdit,
+        lock_project: bool = False,
+        latest_kind: str | None = None,
+    ) -> tuple[Ticket, list[TicketEvent]] | None:
+        """Apply the change *edit* chooses from the locked ticket, with its events, at once.
+
+        With *lock_project*, the project row is locked first and passed to *edit*, the
+        order a stage edit locks in, so what *edit* checks against the project holds
+        until this commits. With *latest_kind*, the ticket's latest event of that kind
+        is read under the ticket's lock and passed too. A stage move on its own, and a
+        comment that belongs to it, may use the events :data:`STAGE_MOVE_RESERVE` keeps.
+        A comment that settles a session's handoffs settles them in this transaction.
+
+        :returns: The ticket and the events recorded, or ``None`` when the ticket (or,
+            with *lock_project*, its project) is missing.
+        :raises TicketEventCapError: When the ticket has no room for the events.
+        """
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None:
+            return None
+        _check_actor(actor, self._session_ids)
+        if latest_kind is not None:
+            _check_kinds([latest_kind])
+
+        def write(session: Session) -> tuple[Ticket, list[TicketEvent]] | None:
+            project = _lock_project(session, key[1]) if lock_project else None
+            if lock_project and project is None:
+                return None
+            row = session.get(SqlProjectTicket, key, with_for_update=True)
+            if row is None:
+                return None
+            latest = (
+                session.execute(_latest_event_query(key, latest_kind)).scalars().first()
+                if latest_kind is not None
+                else None
+            )
+            change = edit(
+                project,
+                _ticket(row),
+                _event(latest, self._session_ids) if latest is not None else None,
+            )
+            _check_kinds(kind for kind, _ in change.events)
+            changed = _changed_fields(row, change)
+            events: list[SqlProjectTicketEvent] = []
+            stage_move = set(changed) == {"stage_id"}
+            if changed:
+                for name, value in changed.items():
+                    setattr(row, name, value)
+                events.append(
+                    _append(
+                        session,
+                        row,
+                        "updated",
+                        change.payload,
+                        actor,
+                        stage_move=stage_move,
+                        session_ids=self._session_ids,
+                    )
+                )
+            if change.comment is not None:
+                with_move = stage_move and change.comment_with_move
+                comment = _append(
+                    session,
+                    row,
+                    "comment",
+                    change.comment,
+                    actor,
+                    stage_move=with_move,
+                    session_ids=self._session_ids,
+                )
+                events.append(comment)
+                if change.settles_handoffs_for is not None:
+                    _settle_handoffs(
+                        session,
+                        key,
+                        session_id=change.settles_handoffs_for,
+                        before=comment.position,
+                    )
+            events += [
+                _append(session, row, kind, payload, actor, session_ids=self._session_ids)
+                for kind, payload in change.events
+            ]
+            if events and change.latest_update is not None:
+                row.latest_update = change.latest_update
+            session.flush()
+            return _ticket(row), [_event(event, self._session_ids) for event in events]
+
+        return _sized(lambda: run_write_transaction(self._session_immediate, "edit_ticket", write))
 
     # ── Events ──────────────────────────────────────────────────────────────
 
@@ -487,7 +687,7 @@ class SqlAlchemyProjectTicketStore:
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return None
-        _check_actor(actor)
+        _check_actor(actor, self._session_ids)
 
         def write(session: Session) -> TicketEvent | None:
             row = session.get(SqlProjectTicket, key, with_for_update=True)
@@ -495,9 +695,17 @@ class SqlAlchemyProjectTicketStore:
                 return None
             if latest_update is not None:
                 row.latest_update = latest_update
-            event = _append(session, row, kind, payload, actor, notification_state)
+            event = _append(
+                session,
+                row,
+                kind,
+                payload,
+                actor,
+                notification_state,
+                session_ids=self._session_ids,
+            )
             session.flush()
-            return _event(event)
+            return _event(event, self._session_ids)
 
         return _sized(
             lambda: run_write_transaction(self._session_immediate, "append_ticket_event", write)
@@ -538,28 +746,50 @@ class SqlAlchemyProjectTicketStore:
             rows = list(session.execute(stmt).scalars())
         page = rows[:limit]
         next_cursor = f"{page[-1].position}:{page[-1].id}" if len(rows) > limit and page else None
-        return Page([_event(row) for row in page], next_cursor)
+        return Page([_event(row, self._session_ids) for row in page], next_cursor)
 
     def latest_event(self, project_id: str, ticket_id: str, kind: str) -> TicketEvent | None:
         """The ticket's latest event of *kind*, served by ``ix_project_ticket_events_kind``."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None or kind not in EVENT_KINDS:
             return None
-        workspace_id, project, ticket = key
-        stmt = (
-            select(SqlProjectTicketEvent)
-            .where(
-                SqlProjectTicketEvent.workspace_id == workspace_id,
-                SqlProjectTicketEvent.project_id == project,
-                SqlProjectTicketEvent.ticket_id == ticket,
-                SqlProjectTicketEvent.kind == EVENT_KINDS[kind],
-            )
-            .order_by(SqlProjectTicketEvent.position.desc(), SqlProjectTicketEvent.id.desc())
-            .limit(1)
-        )
         with self._session("select_latest_ticket_event") as session:
-            row = session.execute(stmt).scalars().first()
-            return _event(row) if row is not None else None
+            row = session.execute(_latest_event_query(key, kind)).scalars().first()
+            return _event(row, self._session_ids) if row is not None else None
+
+    def recent_events(
+        self, project_id: str, ticket_id: str, kind: str, *, before: int, limit: int = 20
+    ) -> list[TicketEvent]:
+        """Up to *limit* of the ticket's latest events of *kind* at positions below
+        *before*, newest first, served by ``ix_project_ticket_events_kind``."""
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None or kind not in EVENT_KINDS:
+            return []
+        stmt = (
+            _latest_event_query(key, kind)
+            .where(SqlProjectTicketEvent.position < before)
+            .limit(_page_limit(limit, EVENT_PAGE_MAX))
+        )
+        with self._session("list_recent_ticket_events") as session:
+            return [_event(row, self._session_ids) for row in session.execute(stmt).scalars()]
+
+    def awaiting_worker(
+        self, project_id: str, ticket_id: str, *, session_id: str | None = None
+    ) -> bool:
+        """Whether a handed-off comment awaits this session (or any worker when omitted).
+
+        Reads the same newest pages a reply settles, so it agrees with what the
+        session's next reply would answer.
+        """
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None:
+            return False
+        with self._session("select_ticket_awaiting_worker") as session:
+            return any(
+                session_id is None
+                or session_id in row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("pending", [])
+                for row in _awaiting_events(session, key)
+            )
 
     def pending_notifications(
         self,
@@ -637,16 +867,17 @@ class SqlAlchemyProjectTicketStore:
             next_cursor = (
                 f"{last.workspace_id}:{last.project_id}:{last.ticket_id}:{last.position}:{last.id}"
             )
-        return Page([_event(row) for row in page], next_cursor)
+        return Page([_event(row, self._session_ids) for row in page], next_cursor)
 
     def set_notification_state(
         self,
         event: TicketEvent,
         state: int,
         *,
-        expected: int | None = None,
+        expected: int | tuple[int, ...] | None = None,
+        worker_session_ids: Sequence[str] | None = None,
     ) -> bool:
-        """Move *event* to *state*, only from *expected* when given; returns whether it moved.
+        """Move *event* to *state* from any *expected* state; return whether it moved.
 
         Addresses the event by its full key, including its workspace, so the
         cross-workspace worker can call it.
@@ -654,8 +885,10 @@ class SqlAlchemyProjectTicketStore:
         :raises TicketStoreError: When *state* or *expected* is not in :data:`NOTIFICATION_STATES`.
         """
         _require_state(state)
-        if expected is not None:
-            _require_state(expected)
+        expected_states = (expected,) if isinstance(expected, int) else expected
+        if expected_states is not None:
+            for expected_state in expected_states:
+                _require_state(expected_state)
 
         def write(session: Session) -> bool:
             row = session.get(
@@ -663,9 +896,29 @@ class SqlAlchemyProjectTicketStore:
                 (event.workspace_id, event.project_id, event.ticket_id, event.id),
                 with_for_update=True,
             )
-            if row is None or (expected is not None and row.notification_state != expected):
+            if row is None or (
+                expected_states is not None and row.notification_state not in expected_states
+            ):
                 return False
-            row.notification_state = state
+            if worker_session_ids is not None:
+                if state != NOTIFICATION_HANDOFF_PENDING:
+                    raise TicketStoreError("worker sessions require a pending handoff")
+                answered = row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("answered", [])
+                # Replies made during delivery survive a retry or a change of responder.
+                row.payload = {
+                    **row.payload,
+                    HANDOFF_PAYLOAD_KEY: {
+                        "pending": [item for item in worker_session_ids if item not in answered],
+                        "answered": answered,
+                    },
+                }
+            handoff = row.payload.get(HANDOFF_PAYLOAD_KEY)
+            if state == NOTIFICATION_AWAITING_WORKER and (
+                handoff is not None and not handoff.get("pending")
+            ):
+                row.notification_state = NOTIFICATION_QUEUED
+            else:
+                row.notification_state = state
             return True
 
         return run_write_transaction(
@@ -686,7 +939,7 @@ class SqlAlchemyProjectTicketStore:
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return None
-        session_id = _require_id(session_id, "session")
+        session_id = _stored_session(self._session_ids, session_id, "session")
 
         def write(session: Session) -> TicketSession | None:
             # The ticket's lock orders this after a delete's final pass, which then wins.
@@ -706,7 +959,7 @@ class SqlAlchemyProjectTicketStore:
             elif involvement is not None:
                 row.involvement = involvement
             session.flush()
-            return _ticket_session(row)
+            return _ticket_session(row, self._session_ids)
 
         return _sized(
             lambda: run_write_transaction(self._session_immediate, "link_ticket_session", write)
@@ -715,7 +968,7 @@ class SqlAlchemyProjectTicketStore:
     def unlink_session(self, project_id: str, ticket_id: str, session_id: str) -> bool:
         """Remove a session link; returns whether one was removed."""
         key = self._ticket_key(project_id, ticket_id)
-        normalized = parse_id(session_id)
+        normalized = self._session_ids.to_stored(session_id)
         if key is None or normalized is None:
             return False
 
@@ -735,8 +988,9 @@ class SqlAlchemyProjectTicketStore:
         *,
         after: str | None = None,
         limit: int = 50,
+        newest_first: bool = False,
     ) -> Page[TicketSession]:
-        """A ticket's linked sessions by session id, a primary-key prefix scan."""
+        """Page links by session id, or newest first through the creation-order index."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return Page([])
@@ -747,14 +1001,68 @@ class SqlAlchemyProjectTicketStore:
             SqlProjectTicketSession.project_id == project,
             SqlProjectTicketSession.ticket_id == ticket,
         )
-        if after is not None:
-            stmt = stmt.where(SqlProjectTicketSession.session_id > _require_id(after, "cursor"))
-        stmt = stmt.order_by(SqlProjectTicketSession.session_id).limit(limit + 1)
+        if newest_first:
+            if after is not None:
+                created_at, session_id = _split_cursor(after, 2)
+                stmt = stmt.where(
+                    keyset_after(
+                        self._dialect,
+                        (SqlProjectTicketSession.created_at, SqlProjectTicketSession.session_id),
+                        (
+                            _cursor_int(created_at),
+                            _stored_session(self._session_ids, session_id, "cursor"),
+                        ),
+                        descending=True,
+                    )
+                )
+            stmt = stmt.order_by(
+                SqlProjectTicketSession.created_at.desc(),
+                SqlProjectTicketSession.session_id.desc(),
+            )
+        else:
+            if after is not None:
+                stmt = stmt.where(
+                    SqlProjectTicketSession.session_id
+                    > _stored_session(self._session_ids, after, "cursor")
+                )
+            stmt = stmt.order_by(SqlProjectTicketSession.session_id)
+        stmt = stmt.limit(limit + 1)
         with self._session("list_ticket_sessions") as session:
             rows = list(session.execute(stmt).scalars())
         page = rows[:limit]
-        next_cursor = page[-1].session_id if len(rows) > limit and page else None
-        return Page([_ticket_session(row) for row in page], next_cursor)
+        next_cursor = (
+            self._session_ids.to_public(page[-1].session_id)
+            if len(rows) > limit and page
+            else None
+        )
+        if next_cursor is not None and newest_first:
+            next_cursor = f"{page[-1].created_at}:{next_cursor}"
+        return Page([_ticket_session(row, self._session_ids) for row in page], next_cursor)
+
+    def linked_ticket_sessions(
+        self, project_id: str, ticket_id: str, session_ids: Sequence[str]
+    ) -> set[str]:
+        """Return the linked IDs from a bounded set of candidates, using complete keys."""
+        if len(session_ids) > SESSION_PAGE_MAX:
+            raise ValueError("Too many candidate sessions")
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None or not session_ids:
+            return set()
+        ids = {_stored_session(self._session_ids, value, "session") for value in session_ids}
+        with self._session("select_linked_ticket_sessions") as session:
+            return set(
+                map(
+                    self._session_ids.to_public,
+                    session.scalars(
+                        select(SqlProjectTicketSession.session_id).where(
+                            SqlProjectTicketSession.workspace_id == key[0],
+                            SqlProjectTicketSession.project_id == key[1],
+                            SqlProjectTicketSession.ticket_id == key[2],
+                            SqlProjectTicketSession.session_id.in_(ids),
+                        )
+                    ),
+                )
+            )
 
     # ── Deletes ─────────────────────────────────────────────────────────────
 
@@ -857,10 +1165,126 @@ def _delete_child_batch(
     return len(ids)
 
 
-def _check_actor(actor: EventActor) -> None:
-    for name, value in (("session", actor.session_id), ("agent", actor.agent_id)):
-        if value is not None:
-            _require_id(value, name)
+def _lock_project(session: Session, project_id: str) -> Project | None:
+    row = session.get(SqlProject, (current_workspace_id(), project_id), with_for_update=True)
+    return project_entity(row) if row is not None else None
+
+
+def _changed_fields(row: SqlProjectTicket, change: TicketChange) -> dict[str, Any]:
+    """The columns *change* sets to a new value, in their stored form."""
+    changed: dict[str, Any] = {}
+    for name in ("title", "description", "stage_id"):
+        value = getattr(change, name)
+        if value is not None and value != getattr(row, name):
+            changed[name] = value
+    if change.labels is not None and (labels := _labels(change.labels)) != row.labels:
+        changed["labels"] = labels
+    if change.related_ids is not None:
+        related = _pack_related(change.related_ids)
+        if related != row.related_ids:
+            changed["related_ids"] = related
+    return changed
+
+
+def _latest_event_query(key: tuple[int, str, str], kind: str) -> Any:
+    workspace_id, project, ticket = key
+    return (
+        select(SqlProjectTicketEvent)
+        .where(
+            SqlProjectTicketEvent.workspace_id == workspace_id,
+            SqlProjectTicketEvent.project_id == project,
+            SqlProjectTicketEvent.ticket_id == ticket,
+            SqlProjectTicketEvent.kind == EVENT_KINDS[kind],
+        )
+        .order_by(SqlProjectTicketEvent.position.desc(), SqlProjectTicketEvent.id.desc())
+        .limit(1)
+    )
+
+
+def _awaiting_events(
+    session: Session, key: tuple[int, str, str], *, before: int | None = None, lock: bool = False
+) -> list[SqlProjectTicketEvent]:
+    """The ticket's newest handed-off comments: one page of at most
+    :data:`EVENT_PAGE_MAX` in each delivery state.
+
+    Each page is one statement on its state's range of
+    ``ix_project_ticket_events_notification``, read newest first, so the work doesn't
+    grow with the ticket's history. Older handoffs past a page wait until newer ones
+    are answered and they come into it.
+    """
+    rows: list[SqlProjectTicketEvent] = []
+    for state in (NOTIFICATION_AWAITING_WORKER, NOTIFICATION_HANDOFF_PENDING):
+        stmt = select(SqlProjectTicketEvent).where(
+            *_awaiting_filter(key),
+            SqlProjectTicketEvent.notification_state == state,
+        )
+        if before is not None:
+            stmt = stmt.where(SqlProjectTicketEvent.position < before)
+        # MySQL must use this state's index range, so a locked read locks only the
+        # rows it returns.
+        stmt = (
+            stmt.with_hint(
+                SqlProjectTicketEvent,
+                "FORCE INDEX (ix_project_ticket_events_notification)",
+                "mysql",
+            )
+            .order_by(SqlProjectTicketEvent.position.desc(), SqlProjectTicketEvent.id.desc())
+            .limit(EVENT_PAGE_MAX)
+        )
+        if lock:
+            stmt = stmt.with_for_update()
+        rows += session.scalars(stmt)
+    return rows
+
+
+def _settle_handoffs(
+    session: Session, key: tuple[int, str, str], *, session_id: str, before: int
+) -> None:
+    """Mark the ticket's comments before position *before* that wait on *session_id*
+    as answered by it, in the caller's transaction. A comment that no other session
+    still needs to answer is marked queued once its delivery is complete.
+
+    Only the newest page in each delivery state is read and locked (see
+    :func:`_awaiting_events`), whoever the comments wait on, so a reply's transaction
+    locks at most ``2 * EVENT_PAGE_MAX`` events.
+    """
+    for row in _awaiting_events(session, key, before=before, lock=True):
+        recipients = row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("pending", [])
+        if session_id not in recipients:
+            continue
+        remaining = [recipient for recipient in recipients if recipient != session_id]
+        answered = row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("answered", [])
+        row.payload = {
+            **row.payload,
+            HANDOFF_PAYLOAD_KEY: {"pending": remaining, "answered": [*answered, session_id]},
+        }
+        if not remaining and row.notification_state == NOTIFICATION_AWAITING_WORKER:
+            row.notification_state = NOTIFICATION_QUEUED
+
+
+def _awaiting_filter(key: tuple[int, str, str]) -> tuple[Any, ...]:
+    workspace_id, project, ticket = key
+    return (
+        SqlProjectTicketEvent.notification_state.in_(
+            (NOTIFICATION_AWAITING_WORKER, NOTIFICATION_HANDOFF_PENDING)
+        ),
+        SqlProjectTicketEvent.workspace_id == workspace_id,
+        SqlProjectTicketEvent.project_id == project,
+        SqlProjectTicketEvent.ticket_id == ticket,
+    )
+
+
+def _check_kinds(kinds: Iterable[str]) -> None:
+    unknown = sorted(set(kinds) - EVENT_KINDS.keys())
+    if unknown:
+        raise TicketStoreError(f"unknown event kind {unknown[0]!r}")
+
+
+def _check_actor(actor: EventActor, session_ids: SessionIdCodec) -> None:
+    if actor.session_id is not None:
+        _stored_session(session_ids, actor.session_id, "session")
+    if actor.agent_id is not None:
+        _require_id(actor.agent_id, "agent")
 
 
 def _event_row(
@@ -870,8 +1294,14 @@ def _event_row(
     payload: dict[str, Any],
     actor: EventActor,
     now: int,
+    session_ids: SessionIdCodec,
     notification_state: int = NOTIFICATION_PENDING,
 ) -> SqlProjectTicketEvent:
+    stored_session = (
+        _stored_session(session_ids, actor.session_id, "session")
+        if actor.session_id is not None
+        else None
+    )
     return SqlProjectTicketEvent(
         project_id=ticket.project_id,
         ticket_id=ticket.id,
@@ -879,7 +1309,7 @@ def _event_row(
         position=position,
         kind=EVENT_KINDS[kind],
         user_id=actor.user_id,
-        session_id=parse_id(actor.session_id),
+        session_id=stored_session,
         agent_id=parse_id(actor.agent_id),
         payload=payload,
         created_at=now,
@@ -901,6 +1331,7 @@ def _append(
     notification_state: int = NOTIFICATION_PENDING,
     *,
     stage_move: bool = False,
+    session_ids: SessionIdCodec,
 ) -> SqlProjectTicketEvent:
     """Add an event at the locked ticket's next position and advance its counters."""
     if not _has_room(ticket, stage_move=stage_move):
@@ -912,7 +1343,14 @@ def _append(
         )
     now = now_epoch()
     event = _event_row(
-        ticket, ticket.next_event_position, kind, payload, actor, now, notification_state
+        ticket,
+        ticket.next_event_position,
+        kind,
+        payload,
+        actor,
+        now,
+        session_ids,
+        notification_state,
     )
     session.add(event)
     ticket.next_event_position += 1
@@ -955,6 +1393,7 @@ def move_locked_ticket(
     latest_update: str,
     payload: dict[str, Any],
     actor: EventActor,
+    session_ids: SessionIdCodec,
 ) -> bool:
     """Move a ticket that *session* has locked to *stage_id*, recording an ``updated`` event.
 
@@ -969,5 +1408,5 @@ def move_locked_ticket(
     if not _has_room(ticket, stage_move=True):
         ticket.updated_at = now_epoch()
         return False
-    _append(session, ticket, "updated", payload, actor, stage_move=True)
+    _append(session, ticket, "updated", payload, actor, stage_move=True, session_ids=session_ids)
     return True

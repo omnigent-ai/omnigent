@@ -254,10 +254,12 @@ def test_session_start_hook_maps_workspace_hosted_server_to_ui_mount(
     }
 
 
+@pytest.mark.parametrize("as_role", [False, True], ids=["ordinary", "role"])
 def test_clear_session_start_hook_rotates_before_printing_conversation_url(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    as_role: bool,
 ) -> None:
     """
     ``/clear`` SessionStart prints the URL for the replacement Omnigent session.
@@ -267,6 +269,15 @@ def test_clear_session_start_hook_rotates_before_printing_conversation_url(
     regresses to the launch conversation URL after ``/clear``, or if the
     replacement loses the old session's title or project.
     """
+    role_labels = (
+        {
+            "omnigent.project_identity_id": "identity_role",
+            "omnigent.role_approval_required": "1",
+            "omnigent.role_continuation_source": "conv_old",
+        }
+        if as_role
+        else {}
+    )
     requests: list[tuple[str, str, dict[str, object] | None]] = []
 
     class _FakeHttpxClient:
@@ -327,9 +338,7 @@ def test_clear_session_start_hook_rotates_before_printing_conversation_url(
                     "runner_id": "runner_one",
                     "labels": {
                         "omnigent.claude_native.bridge_id": "bridge_shared",
-                        "omnigent.project_identity_id": "identity_role",
-                        "omnigent.role_approval_required": "1",
-                        "omnigent.role_continuation_source": "conv_old",
+                        **role_labels,
                     },
                     "title": "Fix login flow",
                     "project_id": "proj_alpha",
@@ -414,9 +423,7 @@ def test_clear_session_start_hook_rotates_before_printing_conversation_url(
                 "agent_id": "ag_claude",
                 "labels": {
                     "omnigent.claude_native.bridge_id": "bridge_shared",
-                    "omnigent.project_identity_id": "identity_role",
-                    "omnigent.role_approval_required": "1",
-                    "omnigent.role_continuation_source": "conv_old",
+                    **role_labels,
                 },
                 "title": "Fix login flow",
                 "project_id": "proj_alpha",
