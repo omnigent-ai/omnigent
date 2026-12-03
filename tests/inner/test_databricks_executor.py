@@ -3,6 +3,7 @@
 import asyncio
 import datetime as dt
 import json
+import os
 import sys
 import threading
 import unittest
@@ -1129,6 +1130,7 @@ def test_read_databrickscfg_missing_profile_uses_ambient_credentials(
             return {"Authorization": "Bearer ambient-bearer-token"}
 
     monkeypatch.setattr(_sdk_config_mod, "Config", _AmbientOnlyConfig)
+    monkeypatch.setenv("DATABRICKS_HOST", "https://ambient.example.com")
 
     creds = _read_databrickscfg("no-such-profile-xyz")
 
@@ -1236,6 +1238,7 @@ def test_read_databrickscfg_missing_profile_service_principal_via_ambient(
             return {"Authorization": "Bearer sp-m2m-access-token"}
 
     monkeypatch.setattr(_sdk_config_mod, "Config", _SPAmbientConfig)
+    monkeypatch.setenv("DATABRICKS_HOST", "https://sp-workspace.example.com")
 
     creds = _read_databrickscfg("missing-named-profile")
 
@@ -1247,6 +1250,61 @@ def test_read_databrickscfg_missing_profile_service_principal_via_ambient(
         f"Expected SP workspace host; got {creds.host!r}."
     )
     assert creds.token == "sp-m2m-access-token", f"Expected M2M bearer token; got {creds.token!r}."
+
+
+def test_no_ambient_databricks_source_skips_the_sdk(
+    tmp_path: _Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clean_databricks_env: None,
+) -> None:
+    """With no config file and no ``DATABRICKS_*`` variable, the SDK is never consulted.
+
+    A host without Databricks credentials would otherwise pay the SDK's
+    import on its way to the server for a lookup that cannot succeed.
+    """
+    from omnigent.inner.databricks_executor import DatabricksAuthError, _resolve_databricks_auth
+
+    for name in [name for name in os.environ if name.startswith("DATABRICKS_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    def _unexpected_config(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("the SDK was consulted with nothing to resolve")
+
+    monkeypatch.setattr(_sdk_config_mod, "Config", _unexpected_config)
+
+    assert _read_databrickscfg(None) is None
+    assert _read_databrickscfg("dev") is None
+    with pytest.raises(DatabricksAuthError, match="databricks auth login -p dev"):
+        _resolve_databricks_auth("dev")
+
+
+def test_a_databricks_config_file_alone_consults_the_sdk(
+    tmp_path: _Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clean_databricks_env: None,
+) -> None:
+    """An existing config file is enough for the SDK to be asked, even with no variables set."""
+    for name in [name for name in os.environ if name.startswith("DATABRICKS_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".databrickscfg").write_text("[DEFAULT]\n")
+
+    class _Config:
+        host = "https://file.example.com"
+
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def authenticate(self) -> dict[str, str]:
+            return {"Authorization": "Bearer from-file"}
+
+    monkeypatch.setattr(_sdk_config_mod, "Config", _Config)
+
+    creds = _read_databrickscfg(None)
+
+    assert creds is not None
+    assert creds.token == "from-file"
 
 
 def test_read_databrickscfg_oauth_profile_returns_fresh_bearer(
@@ -1333,6 +1391,7 @@ def test_resolve_databricks_auth_returns_bearer_auth_and_host(
             return {"Authorization": "Bearer fresh-tok"}
 
     monkeypatch.setattr(_sdk_config_mod, "Config", lambda **_kw: _FakeConfig())
+    monkeypatch.setenv("DATABRICKS_HOST", "https://ambient.example.com")
 
     auth, host = _resolve_databricks_auth("dev")
     assert isinstance(auth, _DatabricksBearerAuth)
@@ -1457,6 +1516,7 @@ def test_resolve_databricks_auth_explicit_profile_not_found_raises(
     monkeypatch.setattr(_sdk_config_mod, "Config", _config_factory)
     monkeypatch.setattr(db_exec, "_read_databrickscfg", lambda _p: None)
     monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    monkeypatch.setenv("DATABRICKS_HOST", "https://ambient.example.com")
 
     with pytest.raises(DatabricksAuthError, match="databricks auth login -p dev"):
         _resolve_databricks_auth("dev")

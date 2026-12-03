@@ -24,8 +24,6 @@ import itertools
 import logging
 import os
 import shutil
-import socket
-import tempfile
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -83,6 +81,7 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
 from omnigent.entities.pagination import PagedList
 from omnigent.host import workspace_fuzzy
 from omnigent.host.frames import HostWorkspaceCallFrame, HostWorkspaceReplyFrame
+from omnigent.host.workspace_binding import WorkspaceSocketBinding, bind_workspace_socket
 from omnigent.host.workspace_git import comparison, context, working_copy
 from omnigent.host.workspace_git.ignored import DirectoryIgnores
 from omnigent.host.workspace_git.repository_folder import repository_folder
@@ -99,7 +98,7 @@ from omnigent.host.workspace_pull_requests import (
     run_pull_request_stream_op,
 )
 from omnigent.host.workspace_search import search_files, search_text
-from omnigent.host.workspace_tokens import new_token_key, verify_token
+from omnigent.host.workspace_tokens import verify_token
 from omnigent.inner.async_utils import run_sync_on_thread
 from omnigent.util.uvicorn_server import NoSignalServer
 from omnigent.workspace_fs import ListedEntry, WorkspaceReader, WorkspaceReaderError
@@ -652,9 +651,12 @@ class WorkspaceSocket:
 
 
 async def start_workspace_socket(
-    reader_for_workspace: Callable[[str], WorkspaceReader], *, host_id: str
+    reader_for_workspace: Callable[[str], WorkspaceReader],
+    *,
+    host_id: str,
+    binding: WorkspaceSocketBinding | None = None,
 ) -> WorkspaceSocket | None:
-    """Serve the workspace API on a fresh owner-only Unix socket.
+    """Serve the workspace API on an owner-only Unix socket.
 
     A call must carry ``Authorization: Bearer <token>`` with a token minted for
     this host; the token names the workspace it reads.
@@ -662,10 +664,19 @@ async def start_workspace_socket(
     :param reader_for_workspace: Returns the reader for an existing workspace
         directory, e.g. the host's shared reader cache.
     :param host_id: This host's id, which tokens must name.
+    :param binding: A socket the host already bound and announced, or ``None``
+        to bind a fresh one. This call owns it from here on.
     :returns: The running socket, or ``None`` when it could not start. Direct
         access is an optimization, so the host carries on without it.
     """
-    token_key = new_token_key()
+    # Bind here rather than in uvicorn, whose bind failure calls sys.exit().
+    if binding is None:
+        binding = bind_workspace_socket()
+    if binding is None:
+        return None
+    token_key = binding.token_key
+    path = binding.path
+    sock = binding.sock
 
     def reader_for(ctx: RequestContext | None) -> WorkspaceReader:
         authorization = (ctx.request_headers.get("authorization") if ctx else None) or ""
@@ -679,26 +690,6 @@ async def start_workspace_socket(
             raise ConnectError(Code.UNAUTHENTICATED, "A valid workspace token is required")
         return _reader_at(reader_for_workspace, grant.workspace)
 
-    # Bind here rather than in uvicorn, whose bind failure calls sys.exit().
-    directory: Path | None = None
-    try:
-        # mkdtemp's directory is mode 0700, so no other user can reach the socket.
-        directory = Path(tempfile.mkdtemp(prefix="omnigent-workspace-"))
-        path = directory / "workspace.sock"
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            sock.bind(str(path))
-            path.chmod(0o600)
-        except OSError:
-            sock.close()
-            raise
-    except (OSError, AttributeError):  # AttributeError: no AF_UNIX on this platform
-        _logger.warning(
-            "Workspace socket could not be created; direct access is off", exc_info=True
-        )
-        if directory is not None:
-            shutil.rmtree(directory, ignore_errors=True)
-        return None
     app = WorkspaceServiceASGIApplication(WorkspaceService(reader_for))
     config = uvicorn.Config(
         app, ws="none", lifespan="off", log_level="warning", access_log=False, log_config=None
