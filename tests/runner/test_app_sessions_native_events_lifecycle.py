@@ -6290,3 +6290,99 @@ async def test_events_stop_session_during_delivery_cancels_the_turn(
     assert "failed" not in statuses, events
     assert "idle" in statuses
     assert session_id not in app.state.interrupted_sessions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("escape_fails", [False, True])
+async def test_events_interrupt_during_routed_claude_delivery_cancels_the_turn(
+    escape_fails: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An Interrupt while Claude is still switching to the routed model keeps the message unsent.
+
+    A routed turn types ``/model`` before the message, so the runner's turn is
+    still delivering when the person interrupts after seeing the routing card.
+    A failed Escape returns 503 and, like a failed Stop, leaves that turn unmarked.
+    """
+    from omnigent.runner.app import _session_event_queues_ref
+    from tests.runner.conftest import _BlockingHarnessClient, _sse
+
+    session_id = "3b8e5f1a7c2d4e9b8a6f0c1d2e3f4a5b"
+
+    def _escape(*_args: Any, **_kwargs: Any) -> None:
+        if escape_fails:
+            raise RuntimeError("tmux target is not advertised")
+
+    monkeypatch.setattr(claude_native_bridge, "inject_interrupt", _escape)
+    delivery_released = asyncio.Event()
+
+    class _HarnessEndingOnInterrupt(_BlockingHarnessClient):
+        async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+            response = await super().post(url, json=json, timeout=timeout)
+            if json == {"type": "interrupt"}:
+                delivery_released.set()
+            return response
+
+    harness = _HarnessEndingOnInterrupt(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_routed"}}),
+            _sse({"type": "response.cancelled", "response": {"id": "resp_routed"}}),
+        ],
+        delivery_released,
+    )
+    spec = _harness_spec("claude-native")
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        create = await client.post(
+            "/v1/sessions", json={"session_id": session_id, "agent_id": "ag_routed"}
+        )
+        assert create.status_code == 201, create.text
+        queue = _session_event_queues_ref.get(session_id)
+        sent = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": "ag_routed",
+                "content": [{"type": "input_text", "text": "explain the retry loop"}],
+                "model_override": "claude-opus-4-8",
+            },
+        )
+        assert sent.status_code == 202, sent.text
+        await asyncio.wait_for(harness.post_seen.wait(), timeout=5)
+        turn = app.state.active_turns[session_id]
+        _drain_session_event_queue(queue)
+        try:
+            interrupted = await client.post(
+                f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
+            )
+            if escape_fails:
+                assert interrupted.status_code == 503, interrupted.text
+                assert not turn.done()
+                assert session_id not in app.state.interrupted_sessions
+            else:
+                assert interrupted.status_code == 204, interrupted.text
+                await asyncio.wait({turn}, timeout=budget(5))
+                assert turn.done(), (
+                    "Interrupt left the routed delivery running; the message is sent"
+                )
+        finally:
+            delivery_released.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(turn, timeout=5)
+        events = _drain_session_event_queue(queue)
+
+    statuses = [e.get("status") for e in events if e.get("type") == "session.status"]
+    assert "failed" not in statuses, events
+    assert session_id not in app.state.interrupted_sessions
+    assert harness.posted_bodies[0]["model_override"] == "claude-opus-4-8"

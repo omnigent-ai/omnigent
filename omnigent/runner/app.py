@@ -5154,6 +5154,35 @@ def create_runner_app(
                 await asyncio.wait({target}, timeout=settle_grace_s)
             await _cancel_active_turn(conv_id, expected_task=target)
 
+    async def _run_native_control_cancelling_delivery(
+        conv_id: str,
+        harness: str | None,
+        control: Callable[[str | None, str], Awaitable[Response | None]],
+    ) -> Response | None:
+        """Run a native interrupt or stop, then cancel a Claude turn still delivering.
+
+        A live claude-native runner Task is still delivering its message (a routed
+        ``/model`` switch, then the prompt): Escape does not stop it, and killing
+        the pane fails it, so it is marked interrupted first and cancelled on 204.
+
+        :param conv_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+        :param harness: The session's harness name, e.g. ``"claude-native"``.
+        :param control: ``NativeInterruptRunner.interrupt`` or ``NativeInterruptRunner.stop``.
+        :returns: The control's response, or ``None`` when no native control owns it.
+        """
+        cancels_turn = harness == "claude-native" and isinstance(
+            _active_turns.get(conv_id), asyncio.Task
+        )
+        if cancels_turn:
+            _interrupted_sessions.add(conv_id)
+        response = await control(harness, conv_id)
+        if response is not None and cancels_turn:
+            if response.status_code == 204:
+                await _cancel_inprocess_turn(conv_id)
+            else:
+                _interrupted_sessions.discard(conv_id)
+        return response
+
     async def _resync_turn_state(
         conv_id: str, reason: str, *, owner_response_id: str | None = None
     ) -> None:
@@ -8574,7 +8603,9 @@ def create_runner_app(
             _cancel_claude_prompt_waiter(conversation_id)
             _harness = _session_harness_name(conversation_id)
             resource_registry.note_terminal_control_request(conversation_id, "interrupt")
-            _interrupt_resp = await _native_interrupt_runner.interrupt(_harness, conversation_id)
+            _interrupt_resp = await _run_native_control_cancelling_delivery(
+                conversation_id, _harness, _native_interrupt_runner.interrupt
+            )
             if _interrupt_resp is not None:
                 return _interrupt_resp
             _had_live_turn = _has_live_turn(conversation_id)
@@ -8755,20 +8786,10 @@ def create_runner_app(
             resource_registry.note_terminal_control_request(conversation_id, "stop_session")
             _cancel_claude_prompt_waiter(conversation_id)
             _harness = _session_harness_name(conversation_id)
-            # Killing Claude's pane fails a turn still waiting to deliver into it;
-            # mark that turn interrupted first so it ends cancelled, not failed.
-            _cancels_turn = _harness == "claude-native" and isinstance(
-                _active_turns.get(conversation_id), asyncio.Task
+            _stop_resp = await _run_native_control_cancelling_delivery(
+                conversation_id, _harness, _native_interrupt_runner.stop
             )
-            if _cancels_turn:
-                _interrupted_sessions.add(conversation_id)
-            _stop_resp = await _native_interrupt_runner.stop(_harness, conversation_id)
             if _stop_resp is not None:
-                if _cancels_turn:
-                    if _stop_resp.status_code == 204:
-                        await _cancel_inprocess_turn(conversation_id)
-                    else:
-                        _interrupted_sessions.discard(conversation_id)
                 return _stop_resp
             _had_live_turn = _has_live_turn(conversation_id)
             await _cancel_inprocess_turn(
