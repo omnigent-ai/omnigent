@@ -131,10 +131,8 @@ import {
   pullRequestPageViewKey,
   viewForChosenPullRequest,
 } from "../../shell/pullRequestPanelView";
-import {
-  linkNeedsHostReason,
-  useLinkPullRequestAvailability,
-} from "../../shell/linkPullRequestAvailability";
+import { useLinkPullRequestAvailability } from "../../shell/linkPullRequestAvailability";
+import { useLinkNeedsHostReason } from "../../shell/pullRequestLinks/useLinkNeedsHostReason";
 import { IconButton, PanelMessage, PanelStateMessage } from "../../shell/PullRequestPanelControls";
 import { COMMIT_OPERATIONS, PullRequestCommitsTab } from "../../shell/PullRequestCommits";
 import {
@@ -341,7 +339,6 @@ import {
 import { PullRequestRefreshOwnerContext } from "@/pullRequestPage/pullRequestRefreshOwner";
 import { setPullRequestRefreshSurface } from "@/pullRequestPage/refreshPullRequest";
 import { SandboxResumeNotice } from "@/components/SandboxResumeNotice";
-import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { CONTEXT_LOAD_CSS } from "@/components/diff-review/contextLoadIndicator";
 import { ContextLoadStatus } from "@/components/diff-review/ContextLoadStatus";
 import {
@@ -1900,9 +1897,9 @@ export function PullRequestPanel({
   const stored = useSessionPullRequests(conversationId, info.data);
   const hostOffline = useSessionHostOffline(conversationId, info);
   const sandboxAsleep = useWorkspaceAsleep(conversationId);
-  const sandboxResuming = useSandboxResume(conversationId).status === "resuming";
   // Linking verifies the PR with the host's provider account.
-  const linkNeedsHost = storesPrs && hostOffline;
+  const linkHostReason = useLinkNeedsHostReason(conversationId, info);
+  const linkNeedsHost = linkHostReason !== null;
   const [knownAssociations, setKnownAssociations] = useState<{
     sessionId: string;
     data: Associations;
@@ -2691,9 +2688,9 @@ export function PullRequestPanel({
                       <p role="status" className="text-ui text-muted-foreground">
                         {linkBlockedReason}
                       </p>
-                    ) : linkNeedsHost ? (
+                    ) : linkHostReason ? (
                       <p role="status" className="text-ui text-muted-foreground">
-                        {linkNeedsHostReason(sandboxAsleep, sandboxResuming)}
+                        {linkHostReason}
                       </p>
                     ) : (
                       <Button onClick={() => openPullRequestAttach(conversationId)}>

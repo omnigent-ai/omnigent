@@ -3,7 +3,8 @@ import {
   updateNestedSessionDraft,
   removeNestedSessionDraft,
 } from "@/lib/nestedSessionDrafts";
-import { GADGET_START_PARAM } from "@/gadgets/host/gadgetPages";
+import { PROMPT_APPEND_PARAM, SPACE_START_PARAM } from "@/spaces/host/spacePages";
+import { landingDrafts } from "./landingDrafts";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { useComposerContext } from "@/hooks/useComposerContext";
@@ -216,7 +217,7 @@ import {
   noteSessionCreationFailed,
   noteFirstInputAccepted,
 } from "@/lib/sessionCreations";
-import { useGadgetRailRequest } from "@/lib/gadgetRailTabs";
+import { useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { appendPromptHistoryEntry } from "@/hooks/usePromptHistory";
 import { DesktopWindowContext, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { MODEL_PICKER_KEYS, useModelPickerHotkey } from "@/hooks/useModelPickerHotkey";
@@ -2139,9 +2140,14 @@ export function AgentHarnessPicker({
 
 // Drafts survive navigation within this page load, with one slot per source.
 // Successful creation clears only its slot; a page refresh starts clean.
-interface LandingDraft {
+export interface LandingDraft {
   /** Parked at prompt-link consumption: the composer keeps it in step with edits. */
   fromLink?: boolean;
+  /**
+   * The space whose start message a link put in this draft. A link from anywhere else, or a
+   * copied message, replaces the text and clears it.
+   */
+  spaceId?: string;
   mcpRegistryServices: string[];
   // `?project=` context the draft was composed under ("" = plain visit).
   // A draft restored under a DIFFERENT project only brings back its text and
@@ -2180,12 +2186,11 @@ interface LandingDraft {
 }
 
 const LANDING_IMPORT_DISMISSED_STORAGE_KEY = "omnigent:landing-import-dismissed";
-interface LandingDraftState {
+export interface LandingDraftState {
   draft: LandingDraft | null;
   revision: number;
   nestedProvisional?: ReturnType<typeof newTempConversation>;
 }
-const landingDrafts = new Map<string | null, LandingDraftState>();
 
 function writeLandingDraft(state: LandingDraftState, draft: LandingDraft | null): void {
   state.draft = draft;
@@ -2401,6 +2406,8 @@ function NewChatLandingContent({
   const replaceSearchParams = useReplaceSearchParams();
   const [searchParams] = useSearchParams();
   const linkedPrompt = searchParams.get("prompt");
+  // Text to add after the message already here (a space's later Reply); without one, the prompt.
+  const linkedAppend = searchParams.get(PROMPT_APPEND_PARAM);
   const handoffToken = searchParams.get(NEW_SESSION_HANDOFF_PARAM);
   // A copied message replaces the whole draft, even with no text or files. Read
   // once: the link effect below releases the token.
@@ -2670,41 +2677,74 @@ function NewChatLandingContent({
   // A handoff or prompt link replaces the parked draft's text, and with it the
   // tags that text's tokens pointed at.
   const restoresDraftText = handoff === null && !linkedPrompt?.trim() && !restoresKeptLinkedPrompt;
+  // A link that adds text after the parked message keeps that message, and so its tags.
+  const appendsToRestoredDraft =
+    handoff === null &&
+    Boolean(linkedPrompt?.trim()) &&
+    Boolean(linkedAppend?.trim()) &&
+    (restoredDraft?.message ?? "").trim() !== "";
   const [message, setMessage] = useState<string>(() => {
     if (handoff !== null) return handoff.text;
+    // Its tags only survive if the parked text is in the box from the start.
+    if (appendsToRestoredDraft)
+      return `${(restoredDraft?.message ?? "").trimEnd()}\n\n${linkedAppend}`;
     if (linkedPrompt?.trim()) return linkedPrompt;
     if (restoresKeptLinkedPrompt) return keptLinkedPrompt?.text ?? "";
     return restoredDraft?.message ?? "";
   });
+  // The message a link mounting this composer found here, before its prompt took the box: what
+  // the link's added text goes after. Null once used, or when the composer mounted without one.
+  const messageBeforeLinkRef = useRef<string | null>(
+    handoff === null && linkedPrompt?.trim() ? (restoredDraft?.message ?? "") : null,
+  );
   // Filled in once the mention browser below owns the tags.
   const clearTaggedMentionsRef = useRef<() => void>(() => {});
+  // The link last taken: React's development replay of this effect, before the link's query is
+  // removed, must not add its text a second time. Another navigation, even with the same text,
+  // is a new link.
+  const consumedLinkRef = useRef<URLSearchParams | null>(null);
+  // The space whose start message is in the draft; see `LandingDraft.spaceId`.
+  const linkSpaceRef = useRef<string | undefined>(restoredDraft?.spaceId);
   useEffect(() => {
     if (!searchParams.has("prompt") && handoffToken === null) return;
+    if (consumedLinkRef.current === searchParams) return;
+    consumedLinkRef.current = searchParams;
     if (linkedPrompt?.trim()) {
-      setMessage(linkedPrompt);
-      clearTaggedMentionsRef.current();
-      // The link's text is literal, so the parked copy carries none of the old tags.
+      const current = messageBeforeLinkRef.current ?? draftRef.current.message;
+      messageBeforeLinkRef.current = null;
+      const appending = Boolean(linkedAppend?.trim()) && current.trim() !== "";
+      const next = appending ? `${current.trimEnd()}\n\n${linkedAppend}` : linkedPrompt;
+      // Added text keeps the draft's space; a replacing link's text is from its own.
+      if (!appending) linkSpaceRef.current = searchParams.get(SPACE_START_PARAM) ?? undefined;
+      setMessage(next);
+      // Added text keeps the message's tags; a replacing link's text is literal, so the parked
+      // copy carries none of the old tags.
+      if (!appending) clearTaggedMentionsRef.current();
       writeLandingDraft(draftState, {
         ...draftRef.current,
-        message: linkedPrompt,
-        mentions: undefined,
+        message: next,
+        ...(appending ? {} : { mentions: undefined }),
         fromLink: true,
+        spaceId: linkSpaceRef.current,
       });
       syncsParkedDraftRef.current = true;
-      keptLinkedRef.current = keepLinkedPrompt(siblingSourceId, linkedPrompt);
+      keptLinkedRef.current = keepLinkedPrompt(siblingSourceId, next);
     } else if (handoff !== null) {
       // The handoff replaced the draft, so a prompt kept for this composer is stale.
+      linkSpaceRef.current = undefined;
       keptLinkedRef.current = null;
       forgetKeptLinkedPrompt(siblingSourceId, null);
     }
     // Consume the link once so returning to the composer preserves edits.
     const remaining = new URLSearchParams(searchParams);
     remaining.delete("prompt");
+    remaining.delete(PROMPT_APPEND_PARAM);
     remaining.delete(NEW_SESSION_HANDOFF_PARAM);
     forgetNewSessionHandoff(handoffToken);
     replaceSearchParams(remaining);
   }, [
     linkedPrompt,
+    linkedAppend,
     handoffToken,
     handoff,
     searchParams,
@@ -2730,7 +2770,12 @@ function NewChatLandingContent({
       (siblingSourceId && draftState.nestedProvisional !== nestedProvisionalRef.current)
     )
       return;
-    writeLandingDraft(draftState, { ...draftRef.current, fromLink: true });
+    // The render's snapshot can predate the link that just set the draft's space.
+    writeLandingDraft(draftState, {
+      ...draftRef.current,
+      fromLink: true,
+      spaceId: linkSpaceRef.current,
+    });
   }, [message, draftState, siblingSourceId]);
   const [mcpAuthorizing, setMcpAuthorizing] = useState(false);
   // Composer text captured when voice dictation starts, so Esc can revert to it.
@@ -3238,6 +3283,7 @@ function NewChatLandingContent({
     costControlMode,
     agentFromConfig: agentFromConfigRef.current,
     workspaceFromConfig: workspaceFromConfigRef.current,
+    spaceId: linkSpaceRef.current,
   };
   useEffect(() => {
     // Re-set on setup so StrictMode's setup→cleanup→setup double-invoke
@@ -3247,7 +3293,7 @@ function NewChatLandingContent({
       onScreenRef.current = false;
       if (!submittedRef.current) {
         if (!siblingSourceId || draftState.nestedProvisional === nestedProvisionalRef.current) {
-          writeLandingDraft(draftState, draftRef.current);
+          writeLandingDraft(draftState, { ...draftRef.current, spaceId: linkSpaceRef.current });
         }
       } else if (submittedDraftRevisionRef.current === draftState.revision) {
         writeLandingDraft(draftState, null);
@@ -5026,23 +5072,23 @@ function NewChatLandingContent({
     selectedAgent?.harness,
     harnessWarningHost,
   );
-  // What Create session in a full screen gadget's menu sends: the composer's own text, which
-  // full screen hides, however it got there (typed, a prompt link, or the gadget). The menu
-  // shows it unless that same menu already shows the same text as one its gadget wrote.
-  const gadgetWrittenReview = useGadgetRailRequest((state) => state.createSessionReview);
-  const gadgetReviewShownFor = useGadgetRailRequest((state) => state.createSessionReviewShownFor);
-  const gadgetCreateDraft = message.trim();
-  const gadgetCreateDraftShown =
-    gadgetCreateDraft !== "" &&
+  // What Create session in a full screen space's menu sends: the composer's own text, which
+  // full screen hides, however it got there (typed, a prompt link, or the space). The menu
+  // shows it unless that same menu already shows the same text as one its space wrote.
+  const spaceWrittenReview = useSpaceRailRequest((state) => state.createSessionReview);
+  const spaceReviewShownFor = useSpaceRailRequest((state) => state.createSessionReviewShownFor);
+  const spaceCreateDraft = message.trim();
+  const spaceCreateDraftShown =
+    spaceCreateDraft !== "" &&
     !(
-      gadgetWrittenReview !== null &&
-      gadgetReviewShownFor === gadgetWrittenReview.gadgetId &&
-      gadgetWrittenReview.prompt.trim() === gadgetCreateDraft
+      spaceWrittenReview !== null &&
+      spaceReviewShownFor === spaceWrittenReview.spaceId &&
+      spaceWrittenReview.prompt.trim() === spaceCreateDraft
     );
   // New session only warns about a harness the host can't run (the host re-checks at launch),
-  // but a full screen gadget's menu hides that warning: there Create session waits for one the
+  // but a full screen space's menu hides that warning: there Create session waits for one the
   // host can run, and says why.
-  const gadgetCreateHarnessBlocker =
+  const spaceCreateHarnessBlocker =
     selectedAgentUnconfigured &&
     harnessWarningHost != null &&
     !harnessReadinessOnHost(selectedAgent?.harness, harnessWarningHost).selectable
@@ -5690,7 +5736,8 @@ function NewChatLandingContent({
     text: message,
     setText: setMessage,
     textareaRef,
-    initialMentions: restoresDraftText ? restoredDraft?.mentions : undefined,
+    initialMentions:
+      restoresDraftText || appendsToRestoredDraft ? restoredDraft?.mentions : undefined,
   });
   clearTaggedMentionsRef.current = resetMentions;
   // The draft snapshot is built above the hook; add the tags it owns.
@@ -6329,7 +6376,7 @@ function NewChatLandingContent({
       createToken: string;
     } | null = null;
     let createdSessionId: string | undefined;
-    // A page waiting on this create (a gadget's New session) learns of the session only once
+    // A page waiting on this create (a space's New session) learns of the session only once
     // it took its first message; any other end of this call reports the attempt failed.
     const creationAttempt = beginSessionCreation();
     let creationNoted = false;
@@ -6345,10 +6392,10 @@ function NewChatLandingContent({
       const wasViewing = removeLocalConversation(localConv.tempConvId);
       // Gated on `wasViewing` (not `onScreenRef` — the landing already unmounted).
       if (wasViewing && stillOnTempRoute) {
-        // Back where the create started, keeping a gadget's New session (and full screen):
-        // a failed create is not the viewer leaving the gadget behind.
+        // Back where the create started, keeping a space's New session (and full screen):
+        // a failed create is not the viewer leaving the space behind.
         navigate(
-          returnToCanvas || siblingSourceId || searchParams.has(GADGET_START_PARAM)
+          returnToCanvas || siblingSourceId || searchParams.has(SPACE_START_PARAM)
             ? { pathname: "/", search: `?${searchParams.toString()}` }
             : "/",
         );
@@ -8219,8 +8266,8 @@ function NewChatLandingContent({
                 ),
                 trailing: (
                   <>
-                    {/* Create session, in the full screen gadget's menu: starts this session
-                    as the Start button does, while the gadget stays full screen. */}
+                    {/* Create session, in the full screen space's menu: starts this session
+                    as the Start button does, while the space stays full screen. */}
                     <SessionControlPortal sessionId={null} slot="create" inPlace={false}>
                       <div className="flex flex-col gap-2">
                         {createError && (
@@ -8228,10 +8275,10 @@ function NewChatLandingContent({
                             {createError}
                           </p>
                         )}
-                        {gadgetCreateDraftShown && (
+                        {spaceCreateDraftShown && (
                           <div
-                            data-testid="gadget-create-session-draft"
-                            data-gadget-draft-review
+                            data-testid="space-create-session-draft"
+                            data-space-draft-review
                             className="max-w-[min(36rem,calc(100vw-2rem))] rounded-md border bg-muted/50 p-2 text-sm"
                           >
                             <p className="mb-1 text-xs text-muted-foreground">
@@ -8246,13 +8293,13 @@ function NewChatLandingContent({
                           <p className="text-xs text-muted-foreground">{submitDisabledReason}</p>
                         )}
                         {submitDisabledReason === null &&
-                          gadgetCreateHarnessBlocker !== null &&
+                          spaceCreateHarnessBlocker !== null &&
                           !creating && (
                             <p
                               className="text-xs text-muted-foreground"
-                              data-testid="gadget-create-session-harness"
+                              data-testid="space-create-session-harness"
                             >
-                              {gadgetCreateHarnessBlocker} Pick another harness to start here.
+                              {spaceCreateHarnessBlocker} Pick another harness to start here.
                             </p>
                           )}
                         <Button
@@ -8262,10 +8309,10 @@ function NewChatLandingContent({
                           disabled={
                             creating ||
                             submitDisabledReason !== null ||
-                            gadgetCreateHarnessBlocker !== null
+                            spaceCreateHarnessBlocker !== null
                           }
                           loading={creating}
-                          data-testid="gadget-create-session"
+                          data-testid="space-create-session"
                           onClick={() => void handleCreate()}
                         >
                           <PlusIcon className="size-4" aria-hidden />
@@ -8273,7 +8320,7 @@ function NewChatLandingContent({
                         </Button>
                       </div>
                     </SessionControlPortal>
-                    {/* The harness New session will start, on the full screen gadget's Open
+                    {/* The harness New session will start, on the full screen space's Open
                     session button. */}
                     {selectedAgent && (
                       <SessionControlPortal sessionId={null} slot="icon" inPlace={false}>

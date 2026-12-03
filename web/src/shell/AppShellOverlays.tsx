@@ -6,6 +6,7 @@ import { useLoadedConversationsSelector } from "@/hooks/useSidebarData";
 import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { isElectronShell } from "@/lib/nativeBridge";
 import { updateOverlayToastOffset } from "@/lib/updateOverlayInset";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { CommandPalette } from "./CommandPalette";
 import { OpenSessionPublisher } from "./openSession";
 import { RecentSessionsSwitcher } from "./RecentSessionsSwitcher";
@@ -42,6 +43,13 @@ const ProjectActionHost = lazy(() =>
 const RecentSessionSwitchHost = lazy(() =>
   import("./quickPickShortcuts/RecentSessionSwitchHost").then((module) => ({
     default: module.RecentSessionSwitchHost,
+  })),
+);
+
+// The link picker and its ⌘K command load only with Pull Requests v2, whose list opens it.
+const PullRequestLinkOverlays = lazy(() =>
+  import("./pullRequestLinks/PullRequestLinkOverlays").then((module) => ({
+    default: module.PullRequestLinkOverlays,
   })),
 );
 
@@ -86,6 +94,7 @@ export function AppShellOverlays({
   // Both palettes take the same props; the flag picks one for ⌘K and the session switcher.
   const quickPick = isFeatureEnabled(serverInfo, "quick_pick_palette");
   const Palette = quickPick ? QuickPickCommandPalette : CommandPalette;
+  const pullRequestsV2 = usePullRequestsV2();
   return (
     <>
       {/* Keyboard-shortcuts reference. Self-contained (owns its open state +
@@ -115,6 +124,11 @@ export function AppShellOverlays({
           onGoToSession={goToSession}
         />
       </Suspense>
+      {pullRequestsV2 && (
+        <Suspense fallback={null}>
+          <LoadedPullRequestLinkOverlays sessionId={serverConversationId} />
+        </Suspense>
+      )}
       {/* ⌘K's theme and UI feature-flag pickers. */}
       {quickPick && (
         <Suspense fallback={null}>
@@ -165,6 +179,12 @@ export function AppShellOverlays({
       />
     </>
   );
+}
+
+/** Reads the rows itself, so a row update re-renders the Link a PR picker but not the overlays. */
+function LoadedPullRequestLinkOverlays({ sessionId }: { sessionId: string | undefined }) {
+  const conversations = useLoadedConversationsSelector((loaded) => loaded.rows);
+  return <PullRequestLinkOverlays conversations={conversations} sessionId={sessionId} />;
 }
 
 /**
