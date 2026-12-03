@@ -170,7 +170,7 @@ export async function deleteProject(id: string): Promise<void> {
 export interface TicketDeletionProgress {
   deleted: number;
   removed_rows: number;
-  remaining: number;
+  remaining: number | "unknown";
 }
 
 /** Preview or remove one bounded batch; preview never changes the project. */
@@ -191,7 +191,7 @@ export async function deleteProjectTickets(
         typeof info?.accounts_enabled === "boolean" &&
         (info.factory_ticket_cleanup === undefined || info.factory_ticket_cleanup === false)
       ) {
-        return { deleted: 0, removed_rows: 0, remaining: 0 };
+        return { deleted: 0, removed_rows: 0, remaining: "unknown" };
       }
     }
   }
@@ -199,7 +199,7 @@ export async function deleteProjectTickets(
   const progress = (await res.json()) as TicketDeletionProgress;
   if (
     ![progress.deleted, progress.removed_rows, progress.remaining].every(
-      (value) => Number.isSafeInteger(value) && value >= 0,
+      (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0,
     )
   ) {
     throw new Error("Invalid ticket cleanup response; the project was not deleted.");
@@ -214,6 +214,9 @@ export async function clearProjectTickets(
 ): Promise<void> {
   async function nextBatch(batch: number, stalled: number): Promise<void> {
     const progress = await deleteProjectTickets(id);
+    if (progress.remaining === "unknown") {
+      throw new Error("Ticket cleanup is unavailable on this server.");
+    }
     onProgress?.(progress.remaining);
     if (progress.remaining === 0) return;
     const noProgress = progress.removed_rows > 0 ? 0 : stalled + 1;

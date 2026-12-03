@@ -191,7 +191,7 @@ describe("ticket cleanup", () => {
   });
 
   it.each([{ detail: "Not Found" }, { error: { code: "not_found", message: "Not found" } }])(
-    "preserves project deletion when an older server lacks the preview route %#",
+    "reports an unknown ticket count when an older server lacks the preview route %#",
     async (body) => {
       fetchMock
         .mockResolvedValueOnce(mockResponse(body, { ok: false, status: 404 }))
@@ -199,7 +199,7 @@ describe("ticket cleanup", () => {
       expect(await deleteProjectTickets("p_1", true)).toEqual({
         deleted: 0,
         removed_rows: 0,
-        remaining: 0,
+        remaining: "unknown",
       });
       expect(fetchMock.mock.calls[1][0]).toBe("/v1/info");
     },

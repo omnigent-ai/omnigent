@@ -7813,7 +7813,7 @@ export function useProjectFolderMenu(
   const [deleteOpen, setDeleteOpen] = useState(false);
   // Set once the first Delete click finds members whose agents are working.
   const [deleteRunningCount, setDeleteRunningCount] = useState<number | null>(null);
-  const [deleteTicketCount, setDeleteTicketCount] = useState<number | null>(null);
+  const [deleteTicketCount, setDeleteTicketCount] = useState<number | "unknown" | null>(null);
   const [deleteTicketsRemaining, setDeleteTicketsRemaining] = useState<number | null>(null);
   const [renameOpen, setRenameOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -7916,7 +7916,12 @@ export function useProjectFolderMenu(
     if (deleteTicketCount !== null)
       return (
         <DialogDescription>
-          This permanently deletes {deleteTicketCount >= 5000 ? "5,000+" : deleteTicketCount}{" "}
+          This permanently deletes{" "}
+          {deleteTicketCount === "unknown"
+            ? "all"
+            : deleteTicketCount >= 5000
+              ? "5,000+"
+              : deleteTicketCount}{" "}
           tickets and their comments and activity, deletes the project, and archives its sessions.
           Ticket deletion cannot be undone.
           {deleteRunningCount !== null && " Working agents will also be stopped."}

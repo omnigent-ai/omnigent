@@ -307,54 +307,59 @@ describe("project folder header context menu", () => {
     expect(screen.getByRole("button", { name: "Delete project" })).toBeInTheDocument();
   });
 
-  it("requires explicit irreversible ticket confirmation and resets it on reopen", () => {
-    mocks.deleteProject.mutate.mockImplementationOnce(
-      (_vars: unknown, opts: { onSuccess?: (result: unknown) => void }) =>
-        opts.onSuccess?.({ status: "needs_ticket_confirmation", ticketCount: 3 }),
-    );
-    renderSidebar();
-    fireEvent.contextMenu(folderHeader());
-    fireEvent.click(screen.getByTestId("delete-project"));
-    fireEvent.click(screen.getByRole("button", { name: "Delete project" }));
-    expect(screen.getByRole("dialog")).toHaveTextContent("permanently deletes 3 tickets");
-    expect(screen.getByRole("dialog")).toHaveTextContent("cannot be undone");
-    fireEvent.click(screen.getByRole("button", { name: "Delete tickets and project" }));
-    expect(mocks.deleteProject.mutate).toHaveBeenLastCalledWith(
-      {
-        id: PROJECT_ID,
-        name: PROJECT_NAME,
-        deleteTickets: true,
-        onTicketProgress: expect.any(Function),
-      },
-      expect.anything(),
-    );
-    const onProgress = mocks.deleteProject.mutate.mock.calls.at(-1)![0].onTicketProgress;
-    act(() => {
-      mocks.deleteProject.isPending = true;
-      onProgress(2);
-    });
-    expect(screen.getByText("2 tickets remaining")).toHaveTextContent("2 tickets remaining");
-    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
-    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-    act(() => {
-      mocks.deleteProject.isPending = false;
-      mocks.deleteProject.isError = true;
-      mocks.deleteProject.error = new Error("Cleanup offline");
-      onProgress(1);
-    });
-    expect(screen.getByRole("alert")).toHaveTextContent("Cleanup offline");
-    fireEvent.click(screen.getByRole("button", { name: "Delete tickets and project" }));
-    expect(mocks.deleteProject.mutate).toHaveBeenLastCalledWith(
-      expect.objectContaining({ id: PROJECT_ID, deleteTickets: true }),
-      expect.anything(),
-    );
-    expect(screen.queryByText(/tickets remaining/)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    fireEvent.contextMenu(folderHeader());
-    fireEvent.click(screen.getByTestId("delete-project"));
-    expect(screen.getByRole("button", { name: "Delete project" })).toBeInTheDocument();
-  });
+  it.each([3, "unknown"])(
+    "requires irreversible ticket confirmation for %s and resets on reopen",
+    (ticketCount) => {
+      mocks.deleteProject.mutate.mockImplementationOnce(
+        (_vars: unknown, opts: { onSuccess?: (result: unknown) => void }) =>
+          opts.onSuccess?.({ status: "needs_ticket_confirmation", ticketCount }),
+      );
+      renderSidebar();
+      fireEvent.contextMenu(folderHeader());
+      fireEvent.click(screen.getByTestId("delete-project"));
+      fireEvent.click(screen.getByRole("button", { name: "Delete project" }));
+      expect(screen.getByRole("dialog")).toHaveTextContent(
+        `permanently deletes ${ticketCount === "unknown" ? "all" : ticketCount} tickets`,
+      );
+      expect(screen.getByRole("dialog")).toHaveTextContent("cannot be undone");
+      fireEvent.click(screen.getByRole("button", { name: "Delete tickets and project" }));
+      expect(mocks.deleteProject.mutate).toHaveBeenLastCalledWith(
+        {
+          id: PROJECT_ID,
+          name: PROJECT_NAME,
+          deleteTickets: true,
+          onTicketProgress: expect.any(Function),
+        },
+        expect.anything(),
+      );
+      const onProgress = mocks.deleteProject.mutate.mock.calls.at(-1)![0].onTicketProgress;
+      act(() => {
+        mocks.deleteProject.isPending = true;
+        onProgress(2);
+      });
+      expect(screen.getByText("2 tickets remaining")).toHaveTextContent("2 tickets remaining");
+      expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+      act(() => {
+        mocks.deleteProject.isPending = false;
+        mocks.deleteProject.isError = true;
+        mocks.deleteProject.error = new Error("Cleanup offline");
+        onProgress(1);
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent("Cleanup offline");
+      fireEvent.click(screen.getByRole("button", { name: "Delete tickets and project" }));
+      expect(mocks.deleteProject.mutate).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: PROJECT_ID, deleteTickets: true }),
+        expect.anything(),
+      );
+      expect(screen.queryByText(/tickets remaining/)).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      fireEvent.contextMenu(folderHeader());
+      fireEvent.click(screen.getByTestId("delete-project"));
+      expect(screen.getByRole("button", { name: "Delete project" })).toBeInTheDocument();
+    },
+  );
 
   it("drops the working-agent warning when Delete is cancelled and reopened", () => {
     mocks.deleteProject.mutate.mockImplementationOnce(

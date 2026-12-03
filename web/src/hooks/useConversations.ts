@@ -3095,7 +3095,7 @@ async function archiveAndUnfileConversation(id: string): Promise<Conversation> {
 export type DeleteProjectResult =
   | { status: "deleted"; succeeded: string[]; failed: string[] }
   | { status: "needs_running_confirmation"; runningCount: number }
-  | { status: "needs_ticket_confirmation"; ticketCount: number };
+  | { status: "needs_ticket_confirmation"; ticketCount: number | "unknown" };
 
 /**
  * Delete a project: archive AND unfile every member session, then delete the
@@ -3131,11 +3131,9 @@ export function useDeleteProject() {
         const runningCount = members.filter(isSessionWorking).length;
         if (runningCount > 0) return { status: "needs_running_confirmation", runningCount };
       }
-      if (id !== null && !deleteTickets) {
-        const preview = await deleteProjectTickets(id, true);
-        if (preview.remaining > 0) {
-          return { status: "needs_ticket_confirmation", ticketCount: preview.remaining };
-        }
+      const preview = id !== null ? await deleteProjectTickets(id, true) : null;
+      if (!deleteTickets && preview && (preview.remaining === "unknown" || preview.remaining > 0)) {
+        return { status: "needs_ticket_confirmation", ticketCount: preview.remaining };
       }
       const ids = members.map((member) => member.id);
       const representatives = new Map(
@@ -3181,7 +3179,9 @@ export function useDeleteProject() {
       // (A label-only folder has no row; clearing the labels above already
       // makes it vanish from the project list.)
       if (id !== null) {
-        if (deleteTickets) await clearProjectTickets(id, onTicketProgress);
+        if (deleteTickets && preview?.remaining !== "unknown") {
+          await clearProjectTickets(id, onTicketProgress);
+        }
         await apiDeleteProject(id);
       }
       return { status: "deleted", succeeded, failed };

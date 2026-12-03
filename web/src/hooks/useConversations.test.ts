@@ -4451,6 +4451,44 @@ describe("useDeleteProject", () => {
     });
     expect(order).toEqual(["archive", "tickets", "delete"]);
   });
+  it("requires ticket confirmation before an older server can delete tickets", async () => {
+    vi.mocked(projectsApi.deleteProjectTickets).mockRestore();
+    const order: string[] = [];
+    fetchMock.mockImplementation(async (url, init) => {
+      if (url.includes("tickets:delete-all")) {
+        expect(url).toContain("dry_run=true");
+        return mockResponse({ detail: "Not Found" }, { ok: false, status: 404 });
+      }
+      if (url === "/v1/info") return mockResponse({ accounts_enabled: false });
+      if (init?.method === "PATCH") {
+        order.push("archive");
+        return archivedConv("idle");
+      }
+      if (init?.method === "DELETE") {
+        order.push("delete");
+        return mockResponse({ deleted: true });
+      }
+      return mockResponse({ data: [{ id: "idle", status: "idle" }], has_more: false });
+    });
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+    await act(async () => {
+      expect(await result.current.mutateAsync({ id: "p_1", name: "Board" })).toEqual({
+        status: "needs_ticket_confirmation",
+        ticketCount: "unknown",
+      });
+    });
+    expect(order).toEqual([]);
+    await act(async () => {
+      expect(
+        await result.current.mutateAsync({ id: "p_1", name: "Board", deleteTickets: true }),
+      ).toMatchObject({ status: "deleted" });
+    });
+    expect(order).toEqual(["archive", "delete"]);
+  });
+
   function archivedConv(id: string) {
     return mockResponse({
       id,
