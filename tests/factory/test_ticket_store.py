@@ -1426,12 +1426,20 @@ def test_notification_page_boundaries_do_not_query_or_decrypt(
     assert statements == [] and cipher.calls == []
 
 
-@pytest.mark.parametrize("payload", [None, [], "invalid", 42])
-def test_notification_page_isolates_non_object_payloads(
-    store: SqlAlchemyProjectTicketStore, project: str, payload: Any
+@pytest.mark.parametrize("payload", [None, [], "invalid", 42, b"invalid-envelope"])
+def test_notification_page_isolates_damaged_payloads(
+    store: SqlAlchemyProjectTicketStore,
+    project: str,
+    payload: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from omnigent.db import envelope
     from omnigent.db.db_models import PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES
     from omnigent.db.envelope import EnvelopeDecodeError, seal_envelopes
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
 
     ticket = _create(store, project, "Notification page")
     bad = store.append_event(
@@ -1441,12 +1449,16 @@ def test_notification_page_isolates_non_object_payloads(
         project, ticket.id, kind="comment", payload={"text": "good"}, actor=PERSON
     )
     assert bad is not None and good is not None
-    stored = seal_envelopes(
-        0,
-        [payload],
-        max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
-        domain="factory",
-    )[0]
+    stored = (
+        payload
+        if isinstance(payload, bytes)
+        else seal_envelopes(
+            0,
+            [payload],
+            max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+            domain="factory",
+        )[0]
+    )
     with store._engine.begin() as connection:
         connection.execute(
             sa.update(SqlProjectTicketEvent)
@@ -1459,6 +1471,8 @@ def test_notification_page_isolates_non_object_payloads(
             .values(payload=sa.type_coerce(stored, sa.LargeBinary))
         )
     pending = store.pending_notifications([NOTIFICATION_PENDING]).items
+    cipher.calls.clear()
     opened = store.notification_events(pending)
+    assert cipher.calls == [("decrypt", 0, len(pending) - int(isinstance(payload, bytes)))]
     assert isinstance(opened[bad.id], EnvelopeDecodeError)
     assert opened[good.id] == good

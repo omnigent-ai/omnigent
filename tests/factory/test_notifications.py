@@ -1035,10 +1035,17 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
     project, ticket, _lead = projects[7]
     with workspace_scope(7):
         assert board.states(project, ticket) == [NOTIFICATION_PENDING]
-    now = board.worker._clock()
-    monkeypatch.setattr(
-        board.worker, "_clock", lambda: now + notifications.PENDING_MAX_AGE_SECONDS
+    pending = next(
+        event
+        for event in board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
+        if event.workspace_id == 7 and event.ticket_id == ticket and event.kind == "comment"
     )
+    boundary = pending.created_at + notifications.PENDING_MAX_AGE_SECONDS
+    monkeypatch.setattr(board.worker, "_clock", lambda: boundary - 1)
+    assert await board.worker.run_pass()
+    with workspace_scope(7):
+        assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+    monkeypatch.setattr(board.worker, "_clock", lambda: boundary)
     assert not await board.worker.run_pass()
     with workspace_scope(7):
         assert board.states(project, ticket) == [NOTIFICATION_DIGEST]
@@ -1089,10 +1096,6 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
             .values(payload=type_coerce(b"broken", LargeBinary))
         )
     pending = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
-    cipher.calls.clear()
-    opened = board.factory.tickets.notification_events(pending)
-    assert cipher.calls == [("decrypt", 0, len(pending) - 1)]
-    assert isinstance(opened[bad["id"]], envelope.EnvelopeDecodeError)
     delivered = []
 
     async def deliver(_project, event):
@@ -1102,11 +1105,12 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
         return NOTIFICATION_QUEUED
 
     monkeypatch.setattr(board.worker, "_event", deliver)
-    cipher.failure = "decrypt"
-    assert await board.worker.run_pass()
-    assert delivered == []
-    assert board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items == pending
-    cipher.failure = None
+    if delivery_error is None:
+        cipher.failure = "decrypt"
+        assert await board.worker.run_pass()
+        assert delivered == []
+        assert board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items == pending
+        cipher.failure = None
     if delivery_error is envelope.EnvelopeWorkspaceError:
         with pytest.raises(envelope.EnvelopeWorkspaceError):
             await board.worker.run_pass()
