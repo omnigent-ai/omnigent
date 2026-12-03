@@ -650,6 +650,28 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
   /** Route modifier-clicked page links to `onBrowserOpenTab` while supported. */
   browserSetOpenTabSupported: (supported) =>
     ipcRenderer.invoke("omnigent:browser-set-open-tab-supported", { supported }),
+  /**
+   * The loopback origin that serves a session's workspace files to its Browser
+   * tabs in this window. Resolves `{ ok, origin?, error? }`.
+   * @param {string} conversationId
+   */
+  workspacePreviewOrigin: (conversationId) =>
+    ipcRenderer.invoke("omnigent:workspace-preview-origin", { conversationId }),
+  /**
+   * Subscribe to the shell's reads for workspace previews
+   * (`{requestId, conversationId, path}`); answer each once with
+   * `workspacePreviewReadResult`. Returns an unsubscribe.
+   * @param {(request: { requestId: string, conversationId: string, path: string }) => void} callback
+   * @returns {() => void}
+   */
+  onWorkspacePreviewRead: (callback) => {
+    const listener = (_event, request) => callback(request);
+    ipcRenderer.on("workspace-preview-read", listener);
+    return () => ipcRenderer.removeListener("workspace-preview-read", listener);
+  },
+  /** @param {{ requestId: string, status: number, body?: Uint8Array }} result */
+  workspacePreviewReadResult: (result) =>
+    ipcRenderer.invoke("omnigent:workspace-preview-read-result", result),
   /** Clear the native Ctrl+Tab latch when the renderer has no sessions to show. */
   browserCancelRecentSessionSwitch: () =>
     ipcRenderer.invoke("omnigent:browser-cancel-recent-session-switch"),

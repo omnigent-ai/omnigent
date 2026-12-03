@@ -86,6 +86,23 @@ export function workspaceFileMediaUrl(conversationId: string, path: string): str
 }
 
 /**
+ * The raw-file response for a workspace file's complete bytes, through the
+ * host's authenticated transport; the JSON preview route caps its content.
+ *
+ * :param conversationId: The session/conversation ID, e.g. ``"sess_abc123"``.
+ * :param path: Workspace-relative or host-absolute file path.
+ */
+export function fetchWorkspaceFileDownload(
+  conversationId: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<Response> {
+  return authenticatedFetch(workspaceFileUrl(conversationId, path, { download: "true" }), {
+    signal,
+  });
+}
+
+/**
  * A video's bytes for the player, through the host's authenticated transport,
  * typed with its allowlisted video type and capped at the video payload limit.
  */
@@ -94,10 +111,7 @@ export async function fetchWorkspaceVideoBlob(
   path: string,
   signal?: AbortSignal,
 ): Promise<Blob> {
-  const res = await authenticatedFetch(
-    workspaceFileUrl(conversationId, path, { download: "true" }),
-    { signal },
-  );
+  const res = await fetchWorkspaceFileDownload(conversationId, path, signal);
   if (!res.ok) {
     void res.body?.cancel().catch(() => {});
     throw new Error(`${res.status} ${res.statusText}`);

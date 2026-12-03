@@ -104,6 +104,8 @@ function createBrowserViewRegistry({
   showContextMenu = () => {}, // (items) => Menu.buildFromTemplate(items).popup(...)
   onSuppressionChange = () => {}, // dismiss shell-owned UI when an overlay hides the pane
   allowsLocalhost: contextAllowsLocalhost = () => false,
+  // (url, partition) => whether url is the workspace preview that views in partition may load.
+  isWorkspacePreviewUrl = () => false,
   // (hostname, partition) => Promise<string[]> for the agent DNS check, and
   // (url, partition) => Promise<string> ("DIRECT" or a PAC-style proxy list).
   resolveHost = lookupHostAddresses,
@@ -138,6 +140,9 @@ function createBrowserViewRegistry({
     });
   }
   const allowsLocalhost = (context) => !context?.revoked && contextAllowsLocalhost(context);
+  // A session's own workspace preview is served from loopback, whichever host the session uses.
+  const allowsLocalhostAt = (url, context, viewId) =>
+    allowsLocalhost(context) || isWorkspacePreviewUrl(url, agentPartition(partitionScope, viewId));
 
   function needsAgentViewRevocation(entry, nextContext) {
     const context = entry?.agentContext;
@@ -281,7 +286,7 @@ function createBrowserViewRegistry({
       }
       if (entry.navigationPolicyEnforced) {
         const verdict = isAgentNavigationAllowed(url, {
-          allowLocalhost: allowsLocalhost(entry.agentContext),
+          allowLocalhost: allowsLocalhostAt(url, entry.agentContext, entry.conversationId),
         });
         if (!verdict.ok) {
           sendToRenderer("browser-nav-blocked", {
@@ -346,7 +351,7 @@ function createBrowserViewRegistry({
     const guard = (event, targetUrl) => {
       if (!entry.navigationPolicyEnforced) return;
       const verdict = isAgentNavigationAllowed(targetUrl, {
-        allowLocalhost: allowsLocalhost(entry.agentContext),
+        allowLocalhost: allowsLocalhostAt(targetUrl, entry.agentContext, conversationId),
       });
       if (!verdict.ok) {
         try {
@@ -506,7 +511,7 @@ function createBrowserViewRegistry({
   // The IPC first hop uses the same partition resolver as network preflight.
   function checkAgentNavigationFor(conversationId, url, agentContext) {
     return checkAgentNavigationWithPolicy(url, {
-      allowLocalhost: allowsLocalhost(agentContext),
+      allowLocalhost: allowsLocalhostAt(url, agentContext, conversationId),
       partition: agentPartition(partitionScope, conversationId),
     });
   }
@@ -558,6 +563,14 @@ function createBrowserViewRegistry({
     };
   }
 
+  // A request for its own session's workspace preview gets the loopback checks for that URL only.
+  function withPreviewAccess(policy, url) {
+    if (!policy || policy.allowLocalhost || !isWorkspacePreviewUrl(url, policy.partition)) {
+      return policy;
+    }
+    return { ...policy, allowLocalhost: true };
+  }
+
   function hostnameOf(url) {
     return URL.canParse(url) ? new URL(url).hostname : "";
   }
@@ -568,7 +581,7 @@ function createBrowserViewRegistry({
   async function shouldCancelAgentRequest({ webContentsId, url }, partition) {
     // A page in an embedded browser pane must not steer the user's main window.
     if (isDesktopOpenRequest(url)) return true;
-    const policy = requestPolicyFor(webContentsId, partition);
+    const policy = withPreviewAccess(requestPolicyFor(webContentsId, partition), url);
     if (!policy) return false;
     const policyUrl = httpUrlForWebSocket(url);
     let verdict = await checkAgentNavigationWithPolicy(policyUrl, policy);
@@ -628,7 +641,7 @@ function createBrowserViewRegistry({
     { webContentsId, url, ip, resourceType, statusCode },
     partition,
   ) {
-    const policy = requestPolicyFor(webContentsId, partition);
+    const policy = withPreviewAccess(requestPolicyFor(webContentsId, partition), url);
     if (!policy) return false;
     const policyUrl = httpUrlForWebSocket(url);
     const hostname = hostnameOf(policyUrl);
@@ -677,7 +690,7 @@ function createBrowserViewRegistry({
     // Validate before creating a view.
     if (opts && opts.agent && url) {
       const verdict = isAgentNavigationAllowed(url, {
-        allowLocalhost: allowsLocalhost(opts.agentContext),
+        allowLocalhost: allowsLocalhostAt(url, opts.agentContext, conversationId),
       });
       if (!verdict.ok) {
         return { ok: false, error: verdict.error };
@@ -852,6 +865,7 @@ function createBrowserViewRegistry({
     needsAgentViewRevocation,
     revokeAgentView,
     checkAgentNavigation: checkAgentNavigationFor,
+    partitionFor: (viewId) => agentPartition(partitionScope, viewId),
     ...agentNavigation,
     shouldCancelAgentRequest,
     agentRequestHeaders,

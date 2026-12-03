@@ -182,6 +182,7 @@ const {
 const omnigentCli = require("./omnigent_cli");
 const { workspaceSocketRequest } = require("./workspaceSocket");
 const { createWorkspaceSshForwards } = require("./workspaceSshForwards");
+const { createPageFileReads, createWorkspacePreviewServer } = require("./workspacePreview");
 const { createSshHostStore } = require("./sshHosts");
 const { createSshTargetChecks } = require("./sshTargets");
 const { createSshPreviewHosts } = require("./sshPreviewHosts");
@@ -409,6 +410,24 @@ const sshHosts = createSshHostStore(() => path.join(app.getPath("userData"), "ss
   onChange: onSshDestinationChanged,
 });
 const workspaceSshForwards = createWorkspaceSshForwards();
+// Browser tabs load a session's workspace files from loopback; the window's own
+// server page reads each file with the session's permissions.
+const workspacePreviewReads = createPageFileReads();
+const workspacePreviews = createWorkspacePreviewServer({
+  readFile: async ({ owner: win, conversationId }, filePath) => {
+    const origin = windows.get(win)?.origin;
+    if (win.isDestroyed() || !origin || originOf(win.webContents.getURL()) !== origin) {
+      return { status: 502 };
+    }
+    return workspacePreviewReads.read(
+      {
+        id: win.webContents.id,
+        send: (request) => win.webContents.send("workspace-preview-read", request),
+      },
+      { conversationId, path: filePath },
+    );
+  },
+});
 const sshTargetChecks = createSshTargetChecks({ record: sshHosts.record });
 // Preview identity proofs must not approve workspace file access.
 const sshPreviewDestinations = createSshHostStore(
@@ -3355,6 +3374,7 @@ function createWindow(targetUrl, opts = {}) {
     } catch {
       /* registry already torn down */
     }
+    workspacePreviews.revoke(win);
     awayWatches.get(win)?.dispose();
     awayWatches.delete(win);
     windows.delete(win);
@@ -4832,6 +4852,7 @@ function createBrowserRegistryForWindow(win) {
       if (suppressed) browserPermissionPrompt.dismiss(win);
       sharedDesignTools().visibilityChanged(win);
     },
+    isWorkspacePreviewUrl: (url, partition) => workspacePreviews.isPreviewUrl(url, partition),
     allowsLocalhost: (context) => {
       if (context?.revoked || win.isDestroyed() || !pinnedOrigin(win)) return false;
       const target = windowArcaServerUrl(win);
@@ -6278,6 +6299,25 @@ function registerIpc() {
     return { ...trustedRemoteHostsResult(event), removed: true };
   });
 
+  // SPA → the loopback origin that serves a session's workspace to its Browser
+  // tabs in this window. Only this window's own server page answers its reads.
+  ipcMain.handle("omnigent:workspace-preview-origin", async (event, args) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const registry = browserRegistryForSender(event);
+    const conversationId = args?.conversationId;
+    if (!isPinnedOriginSender(event) || !win || !registry) {
+      return { ok: false, error: "Previews are only available to a connected server page" };
+    }
+    if (typeof conversationId !== "string" || !conversationId) {
+      return { ok: false, error: "conversationId is required" };
+    }
+    const partition = registry.partitionFor(conversationId);
+    return { ok: true, origin: await workspacePreviews.originFor(win, conversationId, partition) };
+  });
+  ipcMain.handle("omnigent:workspace-preview-read-result", (event, result) => {
+    if (isPinnedOriginSender(event)) workspacePreviewReads.answer(event.sender.id, result);
+  });
+
   // SPA → a workspace API call on a session host's local socket. The socket and
   // call shape are checked in workspaceSocket.js; the host checks the token.
   ipcMain.handle("omnigent:workspace-socket-request", (event, request) => {
@@ -7337,6 +7377,7 @@ if (!gotLock) {
     globalShortcut.unregisterAll();
     void desktopOpenServer?.close();
     workspaceSshForwards.closeAll();
+    workspacePreviews.close();
   });
   app.on("window-all-closed", () => {
     // macOS apps typically stay alive until Cmd-Q.

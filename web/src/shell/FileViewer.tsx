@@ -52,6 +52,7 @@ import {
   EyeOffIcon,
   FileDiffIcon,
   FolderOpenIcon,
+  GlobeIcon,
   Link2Icon,
   ListIcon,
   MessageSquareTextIcon,
@@ -99,7 +100,8 @@ import { downloadWorkspaceFile, useFileContent } from "@/hooks/useFileContent";
 import { useHostSshTarget } from "@/hooks/useHostSshTarget";
 import { useRepositoryContext } from "@/hooks/useRepositoryContext";
 import { useSessionPullRequests } from "@/hooks/useSessionPullRequests";
-import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import { followLinkWithPopupFallback, openLinkInSidebar } from "@/lib/openLinkInApp";
+import { canPreviewWorkspaceFile, workspacePreviewUrl } from "@/lib/workspacePreview";
 import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
 import { workspaceFileLink } from "./fileCommands/codeHostFileLink";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -766,6 +768,15 @@ function FileViewerBody({
       console.warn("Open in new tab: the browser blocked the popup window.");
     }
   }, [fileQuery.data, path]);
+
+  // Open the page in a Browser tab beside the chat, served with the rest of the
+  // workspace so its relative stylesheets, scripts and images load.
+  const openHtmlInBrowser = useCallback(() => {
+    const failed = () => toast.error("Couldn't open the file in the Browser");
+    void workspacePreviewUrl(conversationId, path).then((url) => {
+      if (!url || !openLinkInSidebar(conversationId, url)) failed();
+    }, failed);
+  }, [conversationId, path]);
 
   const copyFileLink = useCallback(() => {
     if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
@@ -1575,6 +1586,14 @@ function FileViewerBody({
       label: "Open in new tab",
       icon: <SquareArrowOutUpRightIcon className="size-4" />,
       onSelect: openHtmlInNewTab,
+    });
+  }
+  if (lang === "html" && viewMode !== "diff" && canPreviewWorkspaceFile(path)) {
+    toolbarActions.push({
+      key: "open-in-browser",
+      label: "Open in Browser",
+      icon: <GlobeIcon className="size-4" />,
+      onSelect: openHtmlInBrowser,
     });
   }
   // Table of contents for markdown preview
