@@ -152,6 +152,8 @@ class StartupInputContext:
     user_id: str | None
     input_id: str
     submitted: bool = False
+    #: The most the input's turn may do in its project, saved with the input.
+    level_cap: int | None = None
 
     async def is_disconnected(self) -> bool:
         return False
@@ -203,6 +205,7 @@ async def deliver_turn(
     user_id: str | None,
     stable_id: str,
     automatic: str | None = None,
+    level_cap: int | None = None,
 ) -> bool | None:
     """Save *text* as the session's next user turn and start delivering it.
 
@@ -210,6 +213,7 @@ async def deliver_turn(
     *stable_id*, 32 lowercase hex characters, finds the turn saved before rather than
     adding another.
 
+    :param level_cap: The most the turn may do in the session's project, saved with it.
     :returns: Whether the turn will be delivered, or ``None`` to retry on its owning replica.
     """
     if not inputs.drains_here(app, conv):
@@ -229,7 +233,13 @@ async def deliver_turn(
     )
     try:
         await inputs.enqueue(
-            conv.id, event, user_id=user_id, headers=Headers(), first=False, automatic=automatic
+            conv.id,
+            event,
+            user_id=user_id,
+            headers=Headers(),
+            first=False,
+            automatic=automatic,
+            level_cap=level_cap,
         )
     except OmnigentError as exc:
         # The id names a turn saved by an earlier try, before its text changed.
@@ -267,12 +277,15 @@ class ManagedStartupInputs:
         headers: Headers,
         first: bool = True,
         automatic: str | None = None,
+        level_cap: int | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
         :param automatic: What sends an input nobody typed, e.g. ``"ticket_update"``.
             Set it only when what the input says is kept elsewhere: such an input that
             can't be delivered is dropped quietly instead of shown as undelivered.
+        :param level_cap: The most the input's turn may do in the session's project. It
+            is saved with the input, so the turn keeps it whichever server delivers it.
         """
         from omnigent.server.background_session_titles import background_session_titles_enabled
         from omnigent.server.routes._sessions.helpers import (
@@ -309,6 +322,7 @@ class ManagedStartupInputs:
                     background_titles_enabled=background_session_titles_enabled(headers),
                     scheduled_run=current_scheduled_run(),
                     automatic=automatic,
+                    level_cap=level_cap,
                 )
             }
         )
@@ -852,6 +866,7 @@ class ManagedStartupInputs:
                 ),
                 item.created_by,
                 item.id,
+                level_cap=options.level_cap if options else None,
             )
             event = SessionEventInput(
                 type=item.type,

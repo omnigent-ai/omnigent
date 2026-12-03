@@ -863,6 +863,9 @@ _pending_policy_ask_writes: WorkspaceScopedCache[str, _PendingPolicyAskWrites] =
 
 
 _TURN_ACTOR_LABEL = "omnigent.turn_actor"
+# The level cap of the session's latest turn capped below its user's level, as a level
+# number. Tools lower the turn actor's level to it; only the server writes it.
+_TURN_LEVEL_CAP_LABEL = "omnigent.turn_level_cap"
 
 
 # Sessions whose in-flight turn's assistant output a PHASE_LLM_RESPONSE
@@ -1281,6 +1284,7 @@ __all__ = [
     "_SUBAGENT_STATUS_TYPE",
     "_TERMINAL_RESPONSE_EVENT_TYPES",
     "_TURN_ACTOR_LABEL",
+    "_TURN_LEVEL_CAP_LABEL",
     "_UI_ADDED_AGENT_TITLE_PREFIX",
     "_UPLOAD_READ_CHUNK_BYTES",
     "_WATCHER_TASKS",

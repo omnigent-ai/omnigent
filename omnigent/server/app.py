@@ -72,7 +72,7 @@ from omnigent.extensions.registry import plugin_state as load_extension_plugin_s
 from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
 from omnigent.factory.instructions import FactoryInstructionsProvider
-from omnigent.factory.notifications import FactoryNotifications, TurnActor
+from omnigent.factory.notifications import LEVEL_CAPS, FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_ids import UUID_SESSION_IDS
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -2867,12 +2867,16 @@ def create_app(
         stable_id: str,
         automatic: str | None,
     ) -> bool | None:
-        """Save a Factory turn that acts as *actor*; the tools read their level at each call."""
+        """Save a Factory turn that acts as *actor*, with its level cap; the tools read
+        their level at each call."""
         if factory_inputs is None:
             return False
-        if actor.level_cap is not None:
-            # A saved turn records only its user, whose own level the tools then use.
-            _logger.warning("Not delivering a capped Factory turn to session %s", session.id)
+        if actor.level_cap is not None and actor.level_cap not in LEVEL_CAPS:
+            _logger.warning(
+                "Not delivering a Factory turn with level cap %r to session %s",
+                actor.level_cap,
+                session.id,
+            )
             return False
         return await deliver_turn(
             app,
@@ -2882,7 +2886,11 @@ def create_app(
             user_id=actor.user_id,
             stable_id=stable_id,
             automatic=automatic,
+            level_cap=actor.level_cap,
         )
+
+    # How the outbox worker hands a session a turn, kept so tests can deliver one the same way.
+    app.state.deliver_factory_turn = deliver_factory_turn
 
     def factory_owner_scope(owner_id: str | None) -> AbstractContextManager[None]:
         """A project owner's account scope, at their account's current generation."""

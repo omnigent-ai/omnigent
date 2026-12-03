@@ -355,6 +355,9 @@ class StartupInputOptions(BaseModel):
     scheduled_run: ScheduledRunLogContext | None = None
     #: What sent the input without anyone typing it, e.g. ``"ticket_update"``.
     automatic: str | None = None
+    #: The most the input's turn may do in its project, below its user's own level,
+    #: e.g. ``2`` for Editor; ``None`` leaves the user's level.
+    level_cap: int | None = None
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.

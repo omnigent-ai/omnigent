@@ -39,17 +39,22 @@ class FactoryCaller:
         which a Manager holds too, so :attr:`is_owner` never reads it.
     :param source_session_id: The verified agent session the request came from, or
         ``None`` for a person.
+    :param level_cap: The cap on the turn the call comes from, which *level* already
+        honors, or ``None``. A capped turn acts for someone else, so it never counts
+        as the owner.
     """
 
     user_id: str | None
     project: Project
     level: int
     source_session_id: str | None = None
+    level_cap: int | None = None
 
     @property
     def is_owner(self) -> bool:
-        """Whether the caller owns the project, by ``projects.user_id``, never a level."""
-        return self.project.user_id == self.user_id
+        """Whether the caller owns the project, by ``projects.user_id``, never a level,
+        in a turn without a level cap."""
+        return self.level_cap is None and self.project.user_id == self.user_id
 
     @property
     def actor(self) -> EventActor:

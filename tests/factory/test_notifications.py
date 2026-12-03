@@ -872,6 +872,16 @@ async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
 
     started = await call("identity_session", EDITOR, identity_id=builder.id)
     assert started["isError"] and "Only the project owner" in started["result"]["output"]
+    # Nor can a turn capped at Editor on the owner's behalf.
+    capped = {"run_as": OWNER, "level_cap": str(LEVEL_EDIT)}
+    started = await tools.call(
+        session,
+        "identity_session",
+        {"identity_id": builder.id},
+        capped,
+        request=cast(Any, SimpleNamespace()),
+    )
+    assert started["isError"] and "Only the project owner" in started["result"]["output"]
     # The level is the author's when the turn is delivered, not when they wrote it.
     tickets.comment_on_ticket(board.factory, editor, ticket, text="And the tests.")
     board.share(project, EDITOR, LEVEL_READ)

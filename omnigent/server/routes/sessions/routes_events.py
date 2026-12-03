@@ -194,6 +194,7 @@ from omnigent.server.routes._sessions.common import (
     _SNAPSHOT_RUNNER_TIMEOUT_S,
     _STOP_SESSION_TYPE,
     _SUBAGENT_STATUS_TYPE,
+    _TURN_LEVEL_CAP_LABEL,
     _intentional_stop_sessions,
     _interrupt_fenced_sessions,
     _logger,
@@ -1039,6 +1040,57 @@ _RUNNER_EVENT_TYPES = frozenset(
 _TURN_STARTING_EVENT_TYPES = frozenset({"message", "session_message", _SLASH_COMMAND_TYPE})
 # Also given ``in_flight``: a claude-sdk ``/compact`` runs a harness turn.
 _IN_FLIGHT_EVENT_TYPES = _TURN_STARTING_EVENT_TYPES | {_COMPACT_TYPE}
+
+
+async def _record_turn_level_cap(
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    request: Request | _RunnerEventContext | StartupInputContext,
+    *,
+    human_input: bool,
+) -> None:
+    """Record, before an input starts its turn, the level cap its tools act at.
+
+    A saved input writes the cap it was saved with, or clears the session's cap when it
+    has none: Factory saves a turn from outside the project with a cap, and an input no
+    person sent keeps the session's cap while it waits. A person's input clears the cap.
+    Other inputs from agents and runners leave it, so work a capped turn starts stays
+    capped. Like the turn actor, the cap belongs to the session: an input forwarded
+    while an earlier turn still runs changes it for that turn's remaining tool calls.
+
+    :raises OmnigentError: ``FORBIDDEN`` for a saved cap that isn't a level a turn can
+        be capped to, so the input isn't sent at its user's own level.
+    """
+    if isinstance(request, StartupInputContext) and request.level_cap is not None:
+        from omnigent.factory.notifications import LEVEL_CAPS
+
+        if request.level_cap not in LEVEL_CAPS:
+            raise OmnigentError(
+                "The saved message's access level can't be read, so it wasn't sent",
+                code=ErrorCode.FORBIDDEN,
+            )
+        # Raises rather than sends the input when the cap can't be written.
+        await asyncio.to_thread(
+            conversation_store.set_labels, conv.id, {_TURN_LEVEL_CAP_LABEL: str(request.level_cap)}
+        )
+    elif (human_input or isinstance(request, StartupInputContext)) and (
+        _TURN_LEVEL_CAP_LABEL in conv.labels
+    ):
+        await asyncio.to_thread(conversation_store.delete_label, conv.id, _TURN_LEVEL_CAP_LABEL)
+
+
+def _inherited_level_cap(conv: Conversation) -> int | None:
+    """The level cap an input no person sent keeps when it waits behind other saved
+    inputs: the session's current cap, so work a capped turn starts stays capped.
+
+    :raises OmnigentError: ``FORBIDDEN`` for a cap that can't be read.
+    """
+    written = conv.labels.get(_TURN_LEVEL_CAP_LABEL)
+    if written is None:
+        return None
+    from omnigent.factory.notifications import read_level_cap
+
+    return read_level_cap(written)
 
 
 def _legacy_side_chat_attachment(
@@ -1958,7 +2010,12 @@ def register_events_routes(
             # Identity is needed for deferred authorization; a saved task stays
             # accepted after later sharing.
             saved = await startup.enqueue(
-                session_id, body, user_id=user_id, headers=request.headers, first=False
+                session_id,
+                body,
+                user_id=user_id,
+                headers=request.headers,
+                first=False,
+                level_cap=None if human_input else _inherited_level_cap(current),
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -4204,6 +4261,7 @@ def register_events_routes(
                 permission_store,
                 target_id=session_id,
             )
+        await _record_turn_level_cap(conversation_store, conv, request, human_input=human_input)
         start_fire_stage("prompt_prepare", session_id=session_id)
         pending_background_title = prepare_background_session_title(
             coordinator=background_title_coordinator,
