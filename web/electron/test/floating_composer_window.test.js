@@ -67,6 +67,9 @@ class FakePanel extends EventEmitter {
   setOpacity(value) {
     this.calls.push(`setOpacity:${value}`);
   }
+  isFocused() {
+    return this.focused === true;
+  }
   focus() {
     this.calls.push("focus");
   }
@@ -183,6 +186,39 @@ test("the panel fades while another app has the focus and is solid again on rega
   panel.calls.length = 0;
   panel.emit("focus");
   assert.deepEqual(panel.calls, ["setOpacity:1"]);
+});
+
+test("a focus change mid-fade waits for the fade, which settles at the panel's real focus", () => {
+  const clock = manualClock();
+  const present = (panel, show) =>
+    fadeInFloatingComposer(panel, show, { reduceMotion: false, durationMs: 120, ...clock });
+  const finish = () => {
+    for (let step = 0; step < 30 && clock.pending() > 0; step += 1) clock.advance(10);
+  };
+
+  // Taking the keyboard mid-fade reports focus; the fade must not jump to solid early.
+  const { controller, created } = setup({ present });
+  controller.show("https://a.example");
+  const [gaining] = created;
+  gaining.focused = true;
+  clock.advance(30);
+  gaining.calls.length = 0;
+  gaining.emit("focus");
+  assert.deepEqual(gaining.calls, [], "no opacity jump while the fade runs");
+  finish();
+  assert.equal(gaining.calls.at(-1), "setOpacity:1");
+
+  // Another app taking focus mid-fade lands the fade at the faded value, not solid.
+  const { controller: other, created: otherCreated } = setup({ present });
+  other.show("https://b.example");
+  const [losing] = otherCreated;
+  losing.focused = false;
+  clock.advance(30);
+  losing.calls.length = 0;
+  losing.emit("blur");
+  assert.deepEqual(losing.calls, [], "no opacity drop while the fade runs");
+  finish();
+  assert.equal(losing.calls.at(-1), `setOpacity:${FLOATING_COMPOSER_UNFOCUSED_OPACITY}`);
 });
 
 test("keeps one panel per server identity", () => {
@@ -455,11 +491,15 @@ function fadingPanel() {
   return {
     opacities: [],
     destroyed: false,
+    focused: true,
     setOpacity(value) {
       this.opacities.push(value);
     },
     isDestroyed() {
       return this.destroyed;
+    },
+    isFocused() {
+      return this.focused;
     },
   };
 }

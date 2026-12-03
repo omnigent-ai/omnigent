@@ -101,6 +101,11 @@ const FLOATING_COMPOSER_UNFOCUSED_OPACITY = 0.92;
 /** Each panel's current fade, so reopening mid-fade stops the one before. */
 const fades = new WeakMap();
 
+/** Where a panel rests: solid while it has the focus, faded while another app does. */
+function floatingComposerRestingOpacity(panel) {
+  return panel.isFocused() ? 1 : FLOATING_COMPOSER_UNFOCUSED_OPACITY;
+}
+
 /**
  * Show `panel` by calling `show`, fading it in over `durationMs` unless the user reduces
  * motion. The fade eases out, so the panel is nearly there at once.
@@ -118,7 +123,7 @@ function fadeInFloatingComposer(panel, show, options) {
   if (options.reduceMotion) {
     // A fade still running from an earlier show would undo this.
     fades.delete(panel);
-    panel.setOpacity(1);
+    panel.setOpacity(floatingComposerRestingOpacity(panel));
     show();
     return;
   }
@@ -133,8 +138,14 @@ function fadeInFloatingComposer(panel, show, options) {
   const step = () => {
     if (panel.isDestroyed() || fades.get(panel) !== fade) return;
     const progress = Math.min(1, (now() - started) / durationMs);
-    panel.setOpacity(progress >= 1 ? 1 : 1 - (1 - progress) ** 3);
-    if (progress < 1) setTimer(step, 8);
+    const resting = floatingComposerRestingOpacity(panel);
+    if (progress >= 1) {
+      fades.delete(panel);
+      panel.setOpacity(resting);
+      return;
+    }
+    panel.setOpacity(resting * (1 - (1 - progress) ** 3));
+    setTimer(step, 8);
   };
   setTimer(step, 8);
 }
@@ -315,8 +326,13 @@ function createFloatingComposerController(deps) {
     };
     panel.on("moved", scheduleSave);
     panel.on("resized", scheduleSave);
-    panel.on("blur", () => panel.setOpacity(FLOATING_COMPOSER_UNFOCUSED_OPACITY));
-    panel.on("focus", () => panel.setOpacity(1));
+    // A running fade sets its own resting opacity when it ends, so focus changes wait for it.
+    panel.on("blur", () => {
+      if (!fades.has(panel)) panel.setOpacity(FLOATING_COMPOSER_UNFOCUSED_OPACITY);
+    });
+    panel.on("focus", () => {
+      if (!fades.has(panel)) panel.setOpacity(1);
+    });
     // A new document, or a renderer that went away, can't still have the picker open or be ready.
     const endDocument = () => {
       pickerOpen.delete(panel);
