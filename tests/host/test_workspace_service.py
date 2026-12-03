@@ -1313,3 +1313,43 @@ async def test_socket_bound_before_the_service_loads_answers_a_waiting_caller(
         await listener.stop()
 
     assert not binding.path.parent.exists()
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs Unix sockets")
+async def test_cancelling_socket_startup_stops_the_server_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A start cancelled before the server is up does not leave its serve task running."""
+    serving = asyncio.Event()
+    serve_cancelled = asyncio.Event()
+
+    class _NeverStartedServer:
+        started = False
+
+        def __init__(self, config: object) -> None:
+            self.config = config
+
+        async def serve(self, sockets: list[socket.socket]) -> None:
+            serving.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                serve_cancelled.set()
+                raise
+
+    monkeypatch.setattr("omnigent.host.workspace_service.NoSignalServer", _NeverStartedServer)
+    binding = bind_workspace_socket()
+    assert binding is not None
+    try:
+        start = asyncio.create_task(
+            start_workspace_socket(
+                lambda ws: WorkspaceReader(Path(ws)), host_id="host_a", binding=binding
+            )
+        )
+        await asyncio.wait_for(serving.wait(), timeout=5.0)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+        await asyncio.wait_for(serve_cancelled.wait(), timeout=5.0)
+    finally:
+        binding.discard()

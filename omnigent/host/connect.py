@@ -589,10 +589,8 @@ _RECYCLE_PROMPT_MAX_STREAK = 10
 # Fresh hosts get a short auth-retry window for Databricks OAuth refreshes.
 # Established hosts retry auth failures indefinitely to preserve sessions.
 _MAX_CONSECUTIVE_AUTH_ERRORS = 3
-# Consecutive connection-refused failures against a loopback server before the
-# host exits (~5 minutes: the prompt-retry window, then the backoff cap).
-# Refused on loopback means no process listens on the port — the local server
-# is gone, not unreachable.
+# Loopback refusals before exit (~5 min: prompt window, then backoff cap);
+# nothing listens on the port, so the local server is gone.
 _LOOPBACK_REFUSED_FATAL_ATTEMPTS = 160
 
 # Consecutive post-connect 401/403 (or 404) rejections (~90 s at the backoff
@@ -4067,10 +4065,7 @@ class HostProcess:
         # a launch that follows registration is not stuck behind them.
         with contextlib.suppress(Exception):
             await asyncio.to_thread(_import_model_probe_modules)
-        # Warm the pre-launch model listings once for the host lifetime so a
-        # first picker or launch can use the shared store instead of waiting
-        # on a harness probe. This is independent of any one server tunnel:
-        # reconnecting must not discard useful cold-start work.
+        # Prewarm model listings once per host lifetime; reconnects keep the result.
         self._ensure_model_options_prewarm()
         binding = self._workspace_binding
         if binding is not None and self._workspace_socket_task is None:

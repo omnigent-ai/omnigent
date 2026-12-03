@@ -700,13 +700,18 @@ async def start_workspace_socket(
     listener = WorkspaceSocket(server, task, path, token_key)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _SOCKET_STARTUP_TIMEOUT_S
-    while not server.started:
-        if task.done() or loop.time() >= deadline:
-            failure = task.exception() if task.done() and not task.cancelled() else None
-            _logger.warning(
-                "Workspace socket failed to start; direct access is off", exc_info=failure
-            )
-            await listener.stop()
-            return None
-        await asyncio.sleep(0.01)
+    try:
+        while not server.started:
+            if task.done() or loop.time() >= deadline:
+                failure = task.exception() if task.done() and not task.cancelled() else None
+                _logger.warning(
+                    "Workspace socket failed to start; direct access is off", exc_info=failure
+                )
+                await listener.stop()
+                return None
+            await asyncio.sleep(0.01)
+    except asyncio.CancelledError:
+        # A caller shutting down mid-startup must not leave the server task running.
+        task.cancel()
+        raise
     return listener
