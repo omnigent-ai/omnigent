@@ -221,6 +221,11 @@ async def test_people_reach_beta_routes_by_their_access_and_agents_never(
     SqlProjectShareProvider(db_uri).revoke(entity, BOB, actor=ALICE)
     assert (await client.get(url, headers=bob)).status_code == 404
     assert (await provider.call(session, "sample_ping", {}, {"run_as": BOB}))["isError"]
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
+    with monkeypatch.context() as flags:
+        flags.setattr(app.state.factory, "_enabled_for", lambda owner: owner == BOB)
+        assert (await client.get(url, headers=bob)).status_code == 404
+        assert (await provider.call(session, "sample_ping", {}, {"run_as": BOB}))["isError"]
     # A runner's request for an agent is refused even for the owner; agents use tools.
     agent = {RUNNER_TUNNEL_TOKEN_HEADER: TOKEN}
     assert (await client.get(url, headers=agent)).status_code == 403
