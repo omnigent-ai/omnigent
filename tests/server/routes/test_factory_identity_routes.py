@@ -649,26 +649,41 @@ async def test_a_manager_is_refused_each_launch_override_the_owner_sets(
     assert owned.json()["owner_set"] == [key]
     refused = await client.patch(url, json={"session_overrides": {key: other}}, headers=AS_BOB)
     assert refused.status_code == 403, refused.text
+    legacy = (await client.get(url, headers=AS_BOB)).json()
+    assert legacy["session_overrides"] == overrides and legacy["agent_id"] is None
+    assert legacy["owner_set"] == [key]
+    redacted_url = url + "?redact_owner_settings=true"
     # The Manager's own keys still change alongside it, leaving it as the owner set it.
     kept = {**overrides, **MANAGER_OVERRIDES}
-    managed = await client.patch(url, json={"session_overrides": kept}, headers=AS_BOB)
+    managed = await client.patch(redacted_url, json={"session_overrides": kept}, headers=AS_BOB)
     assert managed.status_code == 200, managed.text
     assert managed.json()["session_overrides"] == MANAGER_OVERRIDES
     assert managed.json()["owner_set"] == [key] and "agent_id" not in managed.json()
-    omitted = await client.patch(url, json={"session_overrides": {}}, headers=AS_BOB)
+    omitted = await client.patch(redacted_url, json={"session_overrides": {}}, headers=AS_BOB)
     assert omitted.status_code == 200 and omitted.json()["session_overrides"] == {}
     assert (await client.get(url, headers=AS_ALICE)).json()["session_overrides"] == overrides
     _share(db_uri, project_id, LEVEL_EDIT)
     for shown in (
-        (await client.get(url, headers=AS_BOB)).json(),
+        (await client.get(redacted_url, headers=AS_BOB)).json(),
         next(
             item
-            for item in (await client.get(_url(project_id), headers=AS_BOB)).json()["data"]
+            for item in (
+                await client.get(
+                    _url(project_id), params={"redact_owner_settings": True}, headers=AS_BOB
+                )
+            ).json()["data"]
             if item["id"] == pm
         ),
     ):
         assert shown["session_overrides"] == {} and shown["owner_set"] == [key]
         assert "agent_id" not in shown
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    for action, body in (("retire", {"reason": "Done"}), ("restore", {})):
+        response = await client.post(
+            url + "/" + action, params={"redact_owner_settings": True}, json=body, headers=AS_BOB
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["session_overrides"] == {} and "agent_id" not in response.json()
     cleared = await client.patch(url, json={"session_overrides": {}}, headers=AS_ALICE)
     assert cleared.status_code == 200 and cleared.json()["owner_set"] == []
 
@@ -762,7 +777,7 @@ async def test_agent_reference_patch_preserves_omitted_and_clears_explicit_null(
     url = _url(project_id, f"/{role['id']}")
     _share(db_uri, project_id, LEVEL_MANAGE)
     preserved = await client.patch(url, json={"instructions": "Build carefully."}, headers=AS_BOB)
-    assert preserved.status_code == 200 and "agent_id" not in preserved.json()
+    assert preserved.status_code == 200 and preserved.json()["agent_id"] == agent_id
     assert preserved.json()["owner_set"] == ["agent_id"]
     assert (await client.get(url, headers=AS_ALICE)).json()["agent_id"] == agent_id
     for headers in (AS_BOB, _from_agent(db_uri, ALICE)):
@@ -807,8 +822,9 @@ async def test_agent_reference_patch_preserves_omitted_and_clears_explicit_null(
 
 
 @pytest.mark.parametrize("actor", ["manager", "owner_agent"])
+@pytest.mark.parametrize("redact", [False, True])
 async def test_legacy_agent_echo_preserves_hidden_owner_settings(
-    board: Any, db_uri: str, tmp_path: Path, actor: str
+    board: Any, db_uri: str, tmp_path: Path, actor: str, redact: bool
 ) -> None:
     client, app, project_id = board
     agent_id = _server_agent(db_uri, tmp_path)
@@ -835,16 +851,17 @@ async def test_legacy_agent_echo_preserves_hidden_owner_settings(
     url = _url(project_id, f"/{role_id}")
     owner = (await client.get(url, headers=AS_ALICE)).json()
     assert owner["agent_id"] == agent_id
-    assert owner["session_overrides"] == {"permission_mode": "plan"}
+    assert owner["session_overrides"] == {"agent_id": agent_id, "permission_mode": "plan"}
     assert owner["owner_set"] == ["agent_id", "permission_mode"]
-    viewed = (await client.get(url, headers=headers)).json()
-    assert "agent_id" not in viewed["session_overrides"]
+    viewed = (
+        await client.get(url, params={"redact_owner_settings": redact}, headers=headers)
+    ).json()
     assert viewed["owner_set"] == ["agent_id", "permission_mode"]
-    if actor == "manager":
+    if redact and actor == "manager":
         assert "agent_id" not in viewed and viewed["session_overrides"] == {}
     else:
         assert viewed["agent_id"] == agent_id
-        assert viewed["session_overrides"] == {"permission_mode": "plan"}
+        assert viewed["session_overrides"] == {"agent_id": agent_id, "permission_mode": "plan"}
     for overrides in (
         viewed["session_overrides"],
         {"agent_id": str(uuid.UUID(agent_id)), "model": "m1"},

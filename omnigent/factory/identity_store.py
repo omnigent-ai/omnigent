@@ -127,7 +127,7 @@ def _stored_overrides(stored: str | None) -> dict[str, Any]:
 
 def _identity(row: SqlProjectIdentity, session_ids: SessionIdCodec) -> ProjectIdentity:
     overrides = _stored_overrides(row.session_overrides)
-    legacy_agent = overrides.pop("agent_id", None)
+    legacy_agent = overrides.get("agent_id")
     agent_id = row.agent_id or (parse_id(legacy_agent) if isinstance(legacy_agent, str) else None)
     return ProjectIdentity(
         project_id=row.project_id,

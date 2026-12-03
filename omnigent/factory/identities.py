@@ -88,12 +88,19 @@ def router_identity(
 
 
 def identity_view(
-    identity: ProjectIdentity, settings: Mapping[str, Any], router_id: str | None, *, owner: bool
+    identity: ProjectIdentity,
+    settings: Mapping[str, Any],
+    router_id: str | None,
+    *,
+    owner: bool = True,
+    redact_owner_settings: bool = False,
 ) -> dict[str, Any]:
     """An identity as the API shows it; ``instructions`` are its project-specific ones.
 
     A retired identity offers no active session, though one still running isn't stopped.
+    Redaction is opt-in presentation; the legacy response remains available.
     """
+    hide_owner_settings = redact_owner_settings and not owner
     retired = retired_identities(settings).get(identity.id)
     owner_set = set(identity.session_overrides) & OWNER_ONLY_OVERRIDE_KEYS
     if identity.agent_id is not None:
@@ -108,10 +115,10 @@ def identity_view(
         "session_overrides": {
             key: value
             for key, value in identity.session_overrides.items()
-            if owner or key not in OWNER_ONLY_OVERRIDE_KEYS
+            if not hide_owner_settings or key not in OWNER_ONLY_OVERRIDE_KEYS | {"agent_id"}
         },
         "owner_set": sorted(owner_set),
-        **({"agent_id": identity.agent_id} if owner else {}),
+        **({"agent_id": identity.agent_id} if not hide_owner_settings else {}),
         "active_session_id": None if retired else identity.active_session_id,
         "created_by_session_id": identity.created_by_session_id,
         "created_at": identity.created_at,
@@ -128,6 +135,7 @@ def _view(
     identity: ProjectIdentity,
     *,
     project: Project | None = None,
+    redact_owner_settings: bool = False,
 ) -> dict[str, Any]:
     project = project or caller.project
     return identity_view(
@@ -135,11 +143,17 @@ def _view(
         factory_settings(project.config),
         router_identity(factory, project),
         owner=caller.is_owner,
+        redact_owner_settings=redact_owner_settings,
     )
 
 
 def list_identities(
-    factory: FactoryRuntime, caller: FactoryCaller, *, after: str | None, limit: int
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    *,
+    after: str | None,
+    limit: int,
+    redact_owner_settings: bool = False,
 ) -> dict[str, Any]:
     """One page of the project's identities, oldest first, and its router."""
     project = caller.project
@@ -150,7 +164,14 @@ def list_identities(
     return {
         "object": "list",
         "data": [
-            identity_view(item, settings, router_id, owner=caller.is_owner) for item in page.items
+            identity_view(
+                item,
+                settings,
+                router_id,
+                owner=caller.is_owner,
+                redact_owner_settings=redact_owner_settings,
+            )
+            for item in page.items
         ],
         "next_cursor": page.next_cursor,
         "router_identity_id": api_identity_id(router_id) if router_id else None,
@@ -163,12 +184,16 @@ def _api_id(identity_id: str | None) -> str | None:
 
 
 def get_identity(
-    factory: FactoryRuntime, caller: FactoryCaller, identity_id: str
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    identity_id: str,
+    *,
+    redact_owner_settings: bool = False,
 ) -> dict[str, Any]:
     identity = factory.identities.get_identity(caller.project.id, identity_id)
     if identity is None:
         raise _identity_not_found()
-    return _view(factory, caller, identity)
+    return _view(factory, caller, identity, redact_owner_settings=redact_owner_settings)
 
 
 def create_identity(
@@ -179,6 +204,7 @@ def create_identity(
     instructions: str = "",
     session_overrides: Mapping[str, Any] | None = None,
     agent_id: object = UNCHANGED_AGENT,
+    redact_owner_settings: bool = False,
 ) -> dict[str, Any]:
     """Add an identity (Manager or more); an agent's is marked as agent-created."""
     _require_level(caller, LEVEL_MANAGE, "Adding an identity")
@@ -196,7 +222,7 @@ def create_identity(
         created_by_session_id=caller.source_session_id,
         agent_id=agent_id,
     )
-    return _view(factory, caller, identity)
+    return _view(factory, caller, identity, redact_owner_settings=redact_owner_settings)
 
 
 def update_identity(
@@ -208,6 +234,7 @@ def update_identity(
     instructions: str | None = None,
     session_overrides: Mapping[str, Any] | None = None,
     agent_id: object = UNCHANGED_AGENT,
+    redact_owner_settings: bool = False,
 ) -> dict[str, Any]:
     """Rename an identity or change its instructions or overrides (Manager or more;
     a person for protected identities, the owner for credential-bearing overrides).
@@ -250,7 +277,7 @@ def update_identity(
     )
     if identity is None:
         raise _identity_not_found()
-    return _view(factory, caller, identity)
+    return _view(factory, caller, identity, redact_owner_settings=redact_owner_settings)
 
 
 def delete_identity(
@@ -270,7 +297,12 @@ def delete_identity(
 
 
 def retire_identity(
-    factory: FactoryRuntime, caller: FactoryCaller, identity_id: str, *, reason: str
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    identity_id: str,
+    *,
+    reason: str,
+    redact_owner_settings: bool = False,
 ) -> dict[str, Any]:
     """Retire an identity: it keeps its row and name but starts no sessions."""
     _require_level(caller, LEVEL_MANAGE, "Retiring an identity", human_only=True)
@@ -286,11 +318,17 @@ def retire_identity(
     )
     if project is None:
         raise not_found()
-    return _view(factory, caller, identity, project=project)
+    return _view(
+        factory, caller, identity, project=project, redact_owner_settings=redact_owner_settings
+    )
 
 
 def restore_identity(
-    factory: FactoryRuntime, caller: FactoryCaller, identity_id: str
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    identity_id: str,
+    *,
+    redact_owner_settings: bool = False,
 ) -> dict[str, Any]:
     """Bring back a retired identity."""
     _require_level(caller, LEVEL_MANAGE, "Restoring an identity", human_only=True)
@@ -299,7 +337,9 @@ def restore_identity(
     if identity is None:
         raise _identity_not_found()
     if identity.is_lead:
-        return _view(factory, caller, identity, project=project)
+        return _view(
+            factory, caller, identity, project=project, redact_owner_settings=redact_owner_settings
+        )
     restored = factory.settings.set_retired(
         project.id,
         identity.id,
@@ -309,7 +349,9 @@ def restore_identity(
     )
     if restored is None:
         raise not_found()
-    return _view(factory, caller, identity, project=restored)
+    return _view(
+        factory, caller, identity, project=restored, redact_owner_settings=redact_owner_settings
+    )
 
 
 def set_router(

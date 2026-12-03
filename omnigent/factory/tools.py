@@ -31,7 +31,11 @@ from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identities, tickets
 from omnigent.factory.access import FactoryCaller, not_found
-from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
+from omnigent.factory.identity_routes import (
+    REDACT_OWNER_SETTINGS_DESCRIPTION,
+    IdentityCreate,
+    IdentityEdit,
+)
 from omnigent.factory.identity_sessions import start_identity_session
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
 from omnigent.factory.project_settings import factory_settings
@@ -115,12 +119,22 @@ class _SessionUnlink(_TicketRef):
     session_id: str = Id
 
 
-class _IdentityPage(_Arguments):
+class _IdentityView(_Arguments):
+    redact_owner_settings: bool = Field(
+        default=False, description=REDACT_OWNER_SETTINGS_DESCRIPTION
+    )
+
+
+class _IdentityCreate(IdentityCreate, _IdentityView):
+    pass
+
+
+class _IdentityPage(_IdentityView):
     after: str | None = Field(default=None, max_length=_CURSOR_MAX_CHARS)
     limit: int = Field(default=_PAGE, ge=1, le=IDENTITY_PAGE_MAX)
 
 
-class _IdentityUpdate(IdentityEdit):
+class _IdentityUpdate(IdentityEdit, _IdentityView):
     identity_id: str = Id
 
 
@@ -341,7 +355,7 @@ TOOLS: tuple[_Tool, ...] = (
         "instructions (Manager). Names are unique, and Lead and Orchestrator are "
         "reserved. Only the owner in person sets the agent reference and overrides that "
         "choose what runs as the owner." + _SCOPE,
-        IdentityCreate,
+        _IdentityCreate,
         _in_thread(identities.create_identity),
     ),
     _Tool(
