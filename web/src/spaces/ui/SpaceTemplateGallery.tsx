@@ -4,6 +4,7 @@ import {
   BugIcon,
   ChartLineIcon,
   FilePlusIcon,
+  GaugeIcon,
   HistoryIcon,
   Loader2Icon,
   MountainIcon,
@@ -53,6 +54,7 @@ const TEMPLATE_ICONS: Record<SpaceTemplate["id"], LucideIcon> = {
   "data-story": ChartLineIcon,
   "hill-climber": MountainIcon,
   "bug-burndown": BugIcon,
+  "kpi-keeper": GaugeIcon,
   blank: FilePlusIcon,
 };
 

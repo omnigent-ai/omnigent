@@ -427,7 +427,12 @@ the header menu), and each place is a separate entry point.
   sessions or entered directly, evaluates feasibility and proposes a plan. The
   person can revise the plan or approve it with **Go**, then follow the climb,
   hypotheses and metric series and answer approvals, questions, or blocked tasks
-  in **Waiting on you**. Task-list badges and **Review and approve**, **Answer**,
+  in **Waiting on you**. KPI keeper starts with a KPI or SLO chosen the same way,
+  checks that the metric and its change sources (deploy history, feature-flag
+  changes, traffic) can be read, and proposes a watch plan. The person can revise
+  the plan or approve it with **Go**, then follow the readings, the detected
+  changes and their candidate causes, and answer triage, approval or blocked tasks
+  in **Waiting on you**; **Measure now** runs one pass early. Task-list badges and **Review and approve**, **Answer**,
   and **Unblock** take the person to the matching controls. A separate
   **Conversation** card shows the latest three notes or all notes. **See an example climb** shows a read-only example;
   **Suggest more** and the hypothesis **Add** box propose further ideas. **Pause**
@@ -1754,6 +1759,22 @@ its discoverability.
   data; **Suggest more** requests hypotheses and the **Add** box adds the person's
   idea. **Pause**, **Resume**, **Stop**, and **Climb further** request state changes,
   including continuing a finished climb. Its template tests cover these actions.
+  KPI keeper's preview shows an example watch with controls off; **Use template**
+  creates a space where a person picks a KPI, reviews the watch plan, and starts
+  the watch with **Go**. **Watch this** picks a suggestion, **Measure now**
+  requests one pass, and a change card's **Investigate** opens an investigation
+  (its **Open investigation** link returns to the worker session) while
+  **Ignore** and **Dismiss** triage it; **Dismiss** confirms that it withdraws
+  the change's open questions, and a triaged change's tasks leave **Waiting on
+  you** and cannot be answered. The chart's **Table**/**Chart** switch flips
+  between the plot and the pass list. **See an example watch** opens made-up
+  data in the picker, and **Back to picking a KPI** returns from it. Before
+  starting, **Pick a different KPI** → **Discard** removes the KPI and its plan
+  and puts a picked suggestion back as **Saved** in the picker; a not-workable
+  KPI can take more context via **Check again**. **Pause** stops after the
+  current pass; **Resume** continues, **Stop** (after its confirmation) wraps
+  up, and **Watch again** continues a stopped watch. Its template tests cover
+  these actions, including the copied-space Resume and Pause.
   Once a story is built, Data story drops its "How this works" guide. Neither Data
   story nor Where was I has a way back to an earlier look on the page; the space session restores one
   when asked or when a design fails to draw. Their scheduled refreshes (Data story weekly
