@@ -11671,6 +11671,57 @@ describe("Composer with the CodeMirror release flag on", () => {
         ).not.toHaveAttribute("aria-disabled", "true"),
       );
     });
+    it("keeps a permission change's flight separate from other sessions' model picks", async () => {
+      let settlePermission!: () => void;
+      const setClaudePermissionMode = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            settlePermission = resolve;
+          }),
+      );
+      useChatStore.setState({ setClaudePermissionMode });
+      const flights: ReturnType<typeof deferred<void>>[] = [];
+      const setModel = vi.fn(() => {
+        const flight = deferred<void>();
+        flights.push(flight);
+        return flight.promise;
+      });
+      // The permission cycle needs a switchable current mode.
+      setComposerState({ setModel, claudePermissionMode: "default" });
+      const { editor } = await modelComposer({ showClaudePermissionMode: true });
+      // A deferred permission change makes session A busy.
+      fireEvent.keyDown(editor, { key: "Tab", shiftKey: true });
+      // A builtin "/model <name>" send waits for it, with the notice.
+      type(editor, "/model tw");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(screen.getByText(SESSION_CHANGE_PENDING_NOTICE)).toBeVisible();
+      expect(setModel).not.toHaveBeenCalled();
+      // Another session is unaffected: its sends and picks go through.
+      act(() => useChatStore.setState({ conversationId: "another-session" }));
+      type(editor, "/model tw");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(setModel).toHaveBeenCalledWith("tw", { expectConfirmation: true }),
+      );
+      type(editor, "/model one");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() => expect(setModel).toHaveBeenCalledTimes(2));
+      // Settling A's permission does not release B's own model flight.
+      await act(async () => settlePermission());
+      type(editor, "/model tw");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(screen.getByText(SESSION_CHANGE_PENDING_NOTICE)).toBeVisible();
+      expect(setModel).toHaveBeenCalledTimes(2);
+      // Settling B's model flight unlocks it.
+      await act(async () => flights[1].resolve());
+      await waitFor(() =>
+        expect(
+          within(screen.getByTestId("slash-argument-menu")).getByTestId(
+            "slash-argument-option-two",
+          ),
+        ).not.toHaveAttribute("aria-disabled", "true"),
+      );
+    });
     it("holds the session busy across a composer remount", async () => {
       const { setModel, settle } = pendingSetModel();
       setComposerState({ setModel });
@@ -11804,10 +11855,7 @@ describe("Composer with the CodeMirror release flag on", () => {
           .textContent,
       ).toContain("reset");
       supported.unmount();
-      // Without reset support the footer has no Enter action: the hint line
-      // above already says the handler refuses.
-      // The unmounted composer's draft persists, so the remounted one already
-      // holds "/model off" and its list opens without typing.
+      // The persisted "/model off" draft reopens the list; without reset support the footer drops ↵.
       const { editor } = await modelComposer({ codexModelOptions: [{ id: "gpt-5-codex" }] });
       const menu = screen.getByTestId("slash-argument-menu");
       expect(within(menu).getByRole("status")).toHaveTextContent("does not support resetting");

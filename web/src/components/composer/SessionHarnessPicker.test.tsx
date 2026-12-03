@@ -142,6 +142,62 @@ it("with a ⌘K source, offers Model and Reasoning Effort that change the sessio
   ).toBe(false);
 });
 
+it("applies a ⌘K choice whose key survived a catalog reorder and growth", async () => {
+  useChatStore.setState({ conversationId: "active", llmModel: "opus" });
+  const store = useChatStore.getState();
+  const setModel = vi.spyOn(store, "setModel").mockResolvedValue();
+  const catalog = (entries: [string, string][]) =>
+    entries.map(([id, displayName]) => ({ id, displayName }));
+  const picker = (ids: [string, string][]) => (
+    <CapabilitiesProvider
+      info={{ ...FALLBACK_SERVER_INFO, features: { quick_pick_palette: true } }}
+    >
+      <TooltipProvider>
+        <SessionHarnessPicker
+          busy={false}
+          busyRef={{ current: false }}
+          setBusy={() => {}}
+          agentName={null}
+          harnessLabel="Claude Code"
+          showModels
+          showEffort
+          effortLevels={["low", "high"]}
+          modelPickerKind="claude"
+          supportsModelReset={false}
+          codexModelOptions={catalog(ids)}
+          modelLabelOptions={catalog(ids)}
+          modelLabelHostId={null}
+          costRoutingEligible
+          modelPickWakesSession={false}
+          disabled={false}
+          paletteSettingsSource="composer:active"
+        />
+      </TooltipProvider>
+    </CapabilitiesProvider>
+  );
+  const view = render(
+    picker([
+      ["opus", "Opus"],
+      ["sonnet", "Sonnet"],
+    ]),
+  );
+  const staleSetting = expectSetting(registeredPaletteCommands(), "Model", {
+    choices: ["Smart Routing", "Opus", "Sonnet"],
+  });
+  // The catalog reorders and gains an entry; the pick's key must survive both.
+  view.rerender(
+    picker([
+      ["sonnet", "Sonnet"],
+      ["gemini", "Gemini"],
+      ["opus", "Opus"],
+    ]),
+  );
+  await act(async () => chooseSettingValue(staleSetting, "Sonnet"));
+  await waitFor(() =>
+    expect(setModel).toHaveBeenCalledWith("sonnet", { expectConfirmation: true }),
+  );
+});
+
 it("toasts a refused follow-up after the model applied", async () => {
   useChatStore.setState({
     conversationId: "active",

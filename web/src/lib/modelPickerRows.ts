@@ -60,6 +60,10 @@ export type ModelPickerRow = ModelPickerRowBase &
     | { kind: "current"; id: string }
   );
 
+// Synthetic keys are prefixed with a NUL byte, which no catalog id contains.
+const DEFAULT_KEY = "\u0000default";
+const CURRENT_KEY = "\u0000current";
+
 export function modelPickerRows({
   options,
   selected,
@@ -81,7 +85,7 @@ export function modelPickerRows({
   const rows: ModelPickerRow[] = [];
   if (supportsModelReset && !inferenceConfigured && !options.some((model) => model.isDefault)) {
     rows.push({
-      key: "default",
+      key: DEFAULT_KEY,
       kind: "default",
       id: null,
       label: "Default",
@@ -90,7 +94,12 @@ export function modelPickerRows({
       disabled,
     });
   }
-  for (const [index, model] of options.entries()) {
+  // Keys are the model id, with an occurrence suffix only for a duplicate id,
+  // so they stay stable when the catalog reorders or grows.
+  const keyUses = new Map<string, number>();
+  for (const model of options) {
+    const uses = (keyUses.get(model.id) ?? 0) + 1;
+    keyUses.set(model.id, uses);
     const descriptor = fusion?.fusion;
     const isFusionRow = descriptor !== undefined && model.id === fusion?.id;
     let value: string | null = model.id;
@@ -104,7 +113,7 @@ export function modelPickerRows({
     if (isFusionRow) checked = !routingOn && isFusionModelUid(selected);
     else checked = !routingOn && (model.id === selected || (value === null && selected === null));
     rows.push({
-      key: `catalog:${index}:${model.id}`,
+      key: uses === 1 ? model.id : `${model.id}#${uses}`,
       kind: "catalog",
       id: model.id,
       label: nativeModelLabel(model),
@@ -121,7 +130,7 @@ export function modelPickerRows({
     !options.some((model) => model.id === selected)
   ) {
     rows.push({
-      key: "current",
+      key: CURRENT_KEY,
       kind: "current",
       id: selected,
       label: `${summary ?? selected} (current)`,
