@@ -312,6 +312,8 @@ import {
 import { pickListInputProps } from "@/lib/listNavigationKeys";
 import { FileMentionMenu } from "@/components/FileMentionMenu";
 import { FileDropOverlay } from "@/components/FileDropOverlay";
+import { A2UI_BUILT } from "@/a2ui/built";
+import { A2uiOpenSurfacesBar } from "@/components/blocks/A2uiOpenSurfacesBar";
 import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
 import { ComposerMicButton } from "@/components/ComposerMicButton";
 import { ComposerAttachments } from "@/components/ComposerAttachments";
@@ -2009,6 +2011,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             />
           )}
 
+          {/* Live A2UI forms whose anchor is above the loaded history window. */}
+          {A2UI_BUILT ? <A2uiOpenSurfacesBar key={`a2ui:${sessionUiKey}`} /> : null}
           <Composer
             key={sessionUiKey}
             ref={composerRef}

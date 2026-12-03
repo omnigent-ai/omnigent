@@ -11,6 +11,7 @@ import type { SandboxProfile } from "./sandboxProfilesApi";
 // mirror `omnigent/server/schemas.py` (`SessionResponse`,
 // `SessionEventInput`, `SessionStatusEvent.status`).
 
+import type { OpenSurface } from "./a2uiSurfaces";
 import type { ConversationItem } from "./conversationItems";
 import type { McpServerStartup } from "./events";
 import type { MessageContentBlock } from "./blocks";
@@ -490,6 +491,11 @@ export interface Session {
    * back into the block stream.
    */
   pendingElicitations?: Record<string, unknown>[];
+  /**
+   * Live A2UI surface instances; any instance missing here renders as historical.
+   * Undefined when the server sent none or couldn't read them: keep the live list.
+   */
+  openSurfaces?: OpenSurface[];
   /**
    * Un-consumed web-composer user messages on native-terminal
    * sessions at snapshot time. Replayed so a client that posted then

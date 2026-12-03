@@ -3,19 +3,24 @@ import * as RadioGroupPrimitive from "radix-ui/radio-group";
 
 import { cn } from "@/lib/utils";
 
-/** A set of choices where one is picked; Radix owns roving focus, arrow keys and ARIA. */
-function RadioGroup({
-  className,
-  ...props
-}: React.ComponentProps<typeof RadioGroupPrimitive.Root>) {
+/**
+ * A set of choices where one is picked; Radix owns roving focus, arrow keys and ARIA.
+ * forwardRef so a caller can reach the group element; React 18 drops a plain function
+ * component's ref.
+ */
+const RadioGroup = React.forwardRef<
+  HTMLDivElement,
+  React.ComponentProps<typeof RadioGroupPrimitive.Root>
+>(function RadioGroup({ className, ...props }, ref) {
   return (
     <RadioGroupPrimitive.Root
+      ref={ref}
       data-slot="radio-group"
       className={cn("grid gap-2", className)}
       {...props}
     />
   );
-}
+});
 
 function RadioGroupItem({
   className,
