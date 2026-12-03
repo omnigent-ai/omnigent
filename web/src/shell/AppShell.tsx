@@ -3521,8 +3521,6 @@ function AppShellImpl() {
             allConversations={allConversations}
             serverConversationId={serverConversationId}
             updateOverlayHeight={updateOverlayHeight}
-            projectPage={projectHomeRef !== null}
-            inboxPage={location.pathname.replace(/\/$/, "") === rebasePath("/inbox")}
           />
         </ForkDialogContextProvider>
       </TerminalFirstContextProvider>

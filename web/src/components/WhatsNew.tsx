@@ -1,7 +1,7 @@
 // "What's new" release notes. While bundled entries are newer than the last one
-// this browser has seen, desktop shows a card under the sidebar's main
-// navigation and phones show a pill. Clicking either opens the notes and marks
-// them seen; × just dismisses. The profile menu reopens the notes any time.
+// this browser has seen, a card shows under the sidebar's main navigation, which on
+// a phone is its menu. Nothing floats over the page. Clicking the card opens the
+// notes and marks them seen; × just dismisses. The profile menu reopens the notes.
 
 import { SparklesIcon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -108,13 +108,13 @@ function DismissButton({ className }: { className?: string }) {
   );
 }
 
-/** Desktop: the newest update's headline, under the sidebar's main navigation. */
+/** The newest update's headline, under the sidebar's main navigation (a phone's menu). */
 export function WhatsNewSidebarCard() {
   const visible = useWhatsNewStore((state) => state.mounted && state.noticeVisible);
   const latest = useWhatsNewStore((state) => state.unseen[0]);
   if (!visible || !latest) return null;
   return (
-    <div className="relative px-2 pt-2 max-md:hidden" role="status" data-testid="whats-new-card">
+    <div className="relative px-2 pt-2" role="status" data-testid="whats-new-card">
       <button
         type="button"
         className="flex w-full items-start gap-2.5 rounded-lg border bg-card py-2.5 pr-8 pl-2.5 text-left shadow-xs transition-colors outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
@@ -133,20 +133,10 @@ export function WhatsNewSidebarCard() {
   );
 }
 
-/** Where the phone pill sits: under the header, above a chat composer, or at the screen's foot. */
-export type WhatsNewPhonePlacement = "top" | "above-composer" | "bottom";
-
-const PHONE_PLACEMENT_CLASS: Record<WhatsNewPhonePlacement, string> = {
-  // Just under the header, including a phone conversation's title row.
-  top: "top-[calc(var(--omnigent-header-height)-0.5rem+var(--omnigent-safe-top,0px))]",
-  "above-composer": "bottom-[calc(6.5rem+var(--omnigent-safe-bottom,0px))]",
-  bottom: "bottom-[calc(1rem+var(--omnigent-safe-bottom,0px))]",
-};
-
-export function WhatsNew({ phonePlacement = "top" }: { phonePlacement?: WhatsNewPhonePlacement }) {
+/** The release notes dialog, opened from the sidebar card or the profile menu. */
+export function WhatsNew() {
   const unseen = useWhatsNewStore((state) => state.unseen);
   const entries = useWhatsNewStore((state) => state.entries);
-  const noticeVisible = useWhatsNewStore((state) => state.noticeVisible);
   const notesOpen = useWhatsNewStore((state) => state.notesOpen);
   const [showEarlier, setShowEarlier] = useState(false);
   useEffect(() => {
@@ -156,55 +146,27 @@ export function WhatsNew({ phonePlacement = "top" }: { phonePlacement?: WhatsNew
   const earlier = entries.filter((entry) => !unseen.includes(entry));
 
   return (
-    <>
-      {noticeVisible && (
-        <div
-          role="status"
-          // Phones only (desktop shows the sidebar card): a one-line pill placed so it
-          // doesn't cover the page's own toolbar or content.
-          data-testid="whats-new"
-          className={cn(
-            "fixed left-1/2 z-50 flex -translate-x-1/2 items-center gap-0.5 rounded-full border bg-card py-0.5 pr-0.5 pl-3 text-sm text-foreground shadow-md md:hidden",
-            PHONE_PLACEMENT_CLASS[phonePlacement],
-          )}
-        >
-          <button
-            type="button"
-            className="flex items-center gap-1.5 rounded-full py-1.5 whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={openWhatsNew}
-          >
-            <SparklesIcon className="size-4 shrink-0 text-brand-accent" aria-hidden="true" />
-            <span className="font-medium">What&apos;s new</span>
-          </button>
-          <DismissButton className="size-8" />
-        </div>
-      )}
-      <Dialog
-        open={notesOpen}
-        onOpenChange={(open) => useWhatsNewStore.setState({ notesOpen: open })}
-      >
-        <DialogContent className="max-h-[80dvh] overflow-y-auto sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>What&apos;s new</DialogTitle>
-            <DialogDescription>
-              {unseen.length > 0 ? "Features released since your last visit." : "Recent updates."}
-            </DialogDescription>
-          </DialogHeader>
-          {unseen.length > 0 && <EntryList entries={unseen} />}
-          {earlier.length > 0 &&
-            (showEarlier || unseen.length === 0 ? (
-              <EntryList entries={earlier} />
-            ) : (
-              <Button
-                variant="link"
-                className="self-start px-0"
-                onClick={() => setShowEarlier(true)}
-              >
-                Show earlier updates
-              </Button>
-            ))}
-        </DialogContent>
-      </Dialog>
-    </>
+    <Dialog
+      open={notesOpen}
+      onOpenChange={(open) => useWhatsNewStore.setState({ notesOpen: open })}
+    >
+      <DialogContent className="max-h-[80dvh] overflow-y-auto sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>What&apos;s new</DialogTitle>
+          <DialogDescription>
+            {unseen.length > 0 ? "Features released since your last visit." : "Recent updates."}
+          </DialogDescription>
+        </DialogHeader>
+        {unseen.length > 0 && <EntryList entries={unseen} />}
+        {earlier.length > 0 &&
+          (showEarlier || unseen.length === 0 ? (
+            <EntryList entries={earlier} />
+          ) : (
+            <Button variant="link" className="self-start px-0" onClick={() => setShowEarlier(true)}>
+              Show earlier updates
+            </Button>
+          ))}
+      </DialogContent>
+    </Dialog>
   );
 }
