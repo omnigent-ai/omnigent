@@ -785,3 +785,47 @@ def test_a_default_without_any_restriction_is_kept() -> None:
 
     assert curation.restrict_to_agent_names == ()
     assert curation.default_agent_name == "polly"
+
+
+_THEME_MODE = {"background": "#ffffff", "primary": "rgb(10 20 30 / 50%)"}
+
+
+def test_branding_theme_is_validated_and_published(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "branding:\n"
+        "  theme:\n"
+        "    label: Acme Blue\n"
+        "    default: true\n"
+        "    light: {background: '#ffffff', primary: rgb(10 20 30 / 50%)}\n"
+        "    dark: {background: '#000000', primary: '#88c0d0'}\n"
+    )
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
+
+    theme = branding_config()["theme"]
+
+    assert theme is not None
+    assert theme["id"] == "acme-blue"
+    assert theme["default"] is True
+    assert theme["light"] == _THEME_MODE
+
+
+@pytest.mark.parametrize(
+    "theme_yaml",
+    [
+        "label: Acme\n    light: {primary: 'red; } body {x: y'}\n    dark: {primary: red}",
+        "label: Acme\n    light: {primary: 'url(https://example.com/x)'}\n    dark: {primary: red}",
+        "label: Acme\n    id: Bad_Id\n    light: {primary: red}\n    dark: {primary: red}",
+        "light: {primary: red}\n    dark: {primary: red}",
+    ],
+)
+def test_branding_theme_rejects_unsafe_or_incomplete_blocks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, theme_yaml: str
+) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(f"branding:\n  theme:\n    {theme_yaml}\n")
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
+
+    assert branding_config()["theme"] is None

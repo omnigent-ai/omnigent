@@ -41,7 +41,9 @@ export type ThemePalette = (typeof themePalettes)[number];
 
 /** Built-in palettes plus the user's derived custom configuration. */
 export const themeSelections = [...themePalettes, "custom"] as const;
-export type ThemeSelection = (typeof themeSelections)[number];
+
+/** A built-in id, `"custom"`, or the id of the palette registered from `branding.theme`. */
+export type ThemeSelection = string;
 
 /** Default palette: the Omni brand tokens already defined in `:root` / `.dark`. */
 export const DEFAULT_PALETTE: ThemePalette = "omni";
@@ -144,30 +146,32 @@ export const PALETTE_TOKEN_CSS_NAMES = {
   shellBackground: "shell-background",
 } as const satisfies Record<keyof PaletteTokens, string>;
 
-type PaletteTokenInput = Pick<
-  PaletteTokens,
-  | "background"
-  | "foreground"
-  | "card"
-  | "cardSolid"
-  | "primary"
-  | "primaryForeground"
-  | "selectionBackground"
-  | "secondary"
-  | "muted"
-  | "mutedForeground"
-  | "codeBackground"
-  | "accent"
-  | "accentForeground"
-  | "border"
-  | "borderStrong"
-  | "ring"
-  | "sidebar"
-  | "shellBackground"
-> &
+/** Tokens a `branding.theme` mode must supply; `paletteTokens` derives the rest. */
+export const REQUIRED_PALETTE_TOKENS = [
+  "background",
+  "foreground",
+  "card",
+  "cardSolid",
+  "primary",
+  "primaryForeground",
+  "selectionBackground",
+  "secondary",
+  "muted",
+  "mutedForeground",
+  "codeBackground",
+  "accent",
+  "accentForeground",
+  "border",
+  "borderStrong",
+  "ring",
+  "sidebar",
+  "shellBackground",
+] as const satisfies readonly (keyof PaletteTokens)[];
+
+type PaletteTokenInput = Pick<PaletteTokens, (typeof REQUIRED_PALETTE_TOKENS)[number]> &
   Partial<PaletteTokens>;
 
-function paletteTokens(tokens: PaletteTokenInput): PaletteTokens {
+export function paletteTokens(tokens: PaletteTokenInput): PaletteTokens {
   return {
     // Selection is a translucent wash of the palette's accent under the page
     // foreground, never an opaque block. Dark alphas are tuned per accent: a
@@ -201,7 +205,7 @@ function paletteTokens(tokens: PaletteTokenInput): PaletteTokens {
 }
 
 export interface PaletteMeta {
-  id: ThemePalette;
+  id: string;
   /** Display name shown under the swatch. */
   label: string;
   /** One-line description of the palette's character. */
@@ -677,6 +681,25 @@ export const PALETTES: readonly PaletteMeta[] = [
   },
 ] as const;
 
+// The operator palette from `branding.theme`, registered at runtime (see
+// brandTheme.ts) because it has no generated CSS block.
+let brandPalette: { meta: PaletteMeta; isDefault: boolean } | null = null;
+
+/** Registers (or clears, with null) the operator palette. */
+export function setBrandPalette(next: { meta: PaletteMeta; isDefault: boolean } | null): void {
+  brandPalette = next;
+}
+
+/** Built-in palettes followed by the operator palette, when one is registered. */
+export function allPalettes(): readonly PaletteMeta[] {
+  return brandPalette ? [...PALETTES, brandPalette.meta] : PALETTES;
+}
+
+/** The palette used when the user has chosen none: the operator's default or Omni. */
+export function defaultSelection(): ThemeSelection {
+  return brandPalette?.isDefault ? brandPalette.meta.id : DEFAULT_PALETTE;
+}
+
 /**
  * Return whether a string is a supported palette id.
  *
@@ -684,14 +707,14 @@ export const PALETTES: readonly PaletteMeta[] = [
  * lets call sites reject unknown ids before handing them to the UI or the DOM.
  *
  * @param value Palette string to validate, e.g. `"github"`.
- * @returns Whether the value is a supported palette id.
+ * @returns Whether the value is a built-in or registered palette id.
  */
-export function isThemePalette(value: unknown): value is ThemePalette {
-  return typeof value === "string" && (themePalettes as readonly string[]).includes(value);
+export function isThemePalette(value: unknown): value is string {
+  return typeof value === "string" && allPalettes().some((palette) => palette.id === value);
 }
 
 export function isThemeSelection(value: unknown): value is ThemeSelection {
-  return typeof value === "string" && (themeSelections as readonly string[]).includes(value);
+  return value === "custom" || isThemePalette(value);
 }
 
 /**
@@ -705,23 +728,23 @@ export function readThemePalette(): ThemeSelection {
   if (typeof window === "undefined") return DEFAULT_PALETTE;
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_PALETTE;
+    if (!raw) return defaultSelection();
     const parsed: unknown = JSON.parse(raw);
-    return isThemeSelection(parsed) ? parsed : DEFAULT_PALETTE;
+    return isThemeSelection(parsed) ? parsed : defaultSelection();
   } catch {
-    return DEFAULT_PALETTE;
+    return defaultSelection();
   }
 }
 
 /**
- * Persist the palette. An unknown id clears the preference (reverting to the
+ * Persist the palette. The default or an unknown id clears the preference (reverting to the
  * default) rather than storing garbage. Swallows quota/access errors so a
  * failed write can't break the app.
  */
 export function writeThemePalette(palette: ThemeSelection): void {
   if (typeof window === "undefined") return;
   try {
-    if (!isThemeSelection(palette) || palette === DEFAULT_PALETTE) {
+    if (!isThemeSelection(palette) || palette === defaultSelection()) {
       window.localStorage.removeItem(STORAGE_KEY);
       return;
     }

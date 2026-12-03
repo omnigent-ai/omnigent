@@ -1,4 +1,4 @@
-import { PALETTES } from "@/lib/themePalette";
+import { allPalettes } from "@/lib/themePalette";
 
 import { settingsEntry } from "./types";
 
@@ -42,7 +42,7 @@ export const COLOR_THEME_ENTRY = settingsEntry({
   description: "Choose a preset, then tune it across light and dark mode.",
   keywords: ["theme", "palette", "colors", "accent", "tint", "contrast", "translucent"],
   // The palette select's choices, as it lists them.
-  choices: [...PALETTES.map((palette) => palette.label), "Custom"],
+  choices: [...allPalettes().map((palette) => palette.label), "Custom"],
   parts: {
     accent: "Accent",
     tint: "Background tint",

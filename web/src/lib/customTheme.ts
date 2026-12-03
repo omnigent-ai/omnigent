@@ -1,11 +1,10 @@
 import {
   isThemePalette,
   PALETTE_TOKEN_CSS_NAMES,
-  PALETTES,
+  allPalettes,
   type PaletteMeta,
   type PaletteSwatch,
   type PaletteTokens,
-  type ThemePalette,
 } from "./themePalette";
 import { getStyleRoot, getThemeRoots } from "./host";
 
@@ -13,7 +12,7 @@ const STORAGE_KEY = "omnigent:custom-theme";
 const HEX_COLOR = /^#[0-9a-f]{6}$/i;
 
 export interface CustomTheme {
-  basePalette: ThemePalette;
+  basePalette: string;
   accent: string;
   darkAccent: string;
   tint: string;
@@ -71,13 +70,13 @@ function normalizeTheme(value: unknown): CustomTheme | null {
     accent: candidate.accent.toLowerCase(),
     darkAccent: isHexColor(candidate.darkAccent)
       ? candidate.darkAccent.toLowerCase()
-      : (PALETTES.find((palette) => palette.id === candidate.basePalette)?.tokens.dark.primary ??
-        DEFAULT_CUSTOM_THEME.darkAccent),
+      : (allPalettes().find((palette) => palette.id === candidate.basePalette)?.tokens.dark
+          .primary ?? DEFAULT_CUSTOM_THEME.darkAccent),
     tint: candidate.tint.toLowerCase(),
     darkTint: isHexColor(candidate.darkTint)
       ? candidate.darkTint.toLowerCase()
-      : (PALETTES.find((palette) => palette.id === candidate.basePalette)?.tokens.dark.background ??
-        DEFAULT_CUSTOM_THEME.darkTint),
+      : (allPalettes().find((palette) => palette.id === candidate.basePalette)?.tokens.dark
+          .background ?? DEFAULT_CUSTOM_THEME.darkTint),
     contrast: Math.round(clamp(candidate.contrast, 0, 100)),
     translucentSidebar: candidate.translucentSidebar,
   };
@@ -473,7 +472,7 @@ function rebaseVariant(
 export function deriveCustomTheme(theme: CustomTheme): DerivedCustomTheme {
   const normalized = normalizeTheme(theme) ?? DEFAULT_CUSTOM_THEME;
   const palette =
-    PALETTES.find((candidate) => candidate.id === normalized.basePalette) ?? PALETTES[0];
+    allPalettes().find((candidate) => candidate.id === normalized.basePalette) ?? allPalettes()[0];
   const referenceTheme = createCustomThemeFromPalette(palette);
   const reference = generateCustomTheme(referenceTheme);
   const current = generateCustomTheme({ ...normalized, translucentSidebar: false });
@@ -502,7 +501,7 @@ export function customThemeSwatches(theme: CustomTheme): {
 } {
   const normalized = normalizeTheme(theme) ?? DEFAULT_CUSTOM_THEME;
   const palette =
-    PALETTES.find((candidate) => candidate.id === normalized.basePalette) ?? PALETTES[0];
+    allPalettes().find((candidate) => candidate.id === normalized.basePalette) ?? allPalettes()[0];
   const reference = generateCustomTheme(createCustomThemeFromPalette(palette));
   const current = generateCustomTheme({ ...normalized, translucentSidebar: false });
 

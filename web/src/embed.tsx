@@ -35,7 +35,7 @@ import { ImageLightboxProvider } from "./components/ImageLightbox";
 import { RunnerHealthProvider } from "./hooks/RunnerHealthProvider";
 import { CapabilitiesContext } from "./lib/CapabilitiesContext";
 import { createBootServerInfo } from "./lib/bootCapabilities";
-import { resolveServerInfo, type ServerInfo } from "./lib/capabilities";
+import { FALLBACK_SERVER_INFO, resolveServerInfo, type ServerInfo } from "./lib/capabilities";
 import { EmbeddedProvider } from "./lib/embedded";
 import {
   type OmnigentHostConfig,
@@ -52,7 +52,9 @@ import {
   applyUiFontFamily,
   readUiFontFamily,
 } from "./lib/uiFontPreferences";
+import { registerCachedBrandTheme } from "./lib/brandTheme";
 import { applyThemePalette, readThemePalette } from "./lib/themePalette";
+import { syncServerBrandTheme } from "./store/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
 import {
   type RoutingApi,
@@ -146,6 +148,9 @@ function EmbedCapabilitiesProvider({ children }: { children: ReactNode }) {
     });
     void boot.settled.then((resolved) => {
       if (alive) setInfo(resolved);
+      if (alive && resolved !== FALLBACK_SERVER_INFO) {
+        syncServerBrandTheme(resolved.branding?.theme ?? null);
+      }
     });
     return () => {
       alive = false;
@@ -200,6 +205,7 @@ function OmnigentProviders({
       applyMobileAppTargetAttribute();
       applyStoredUiFontSize();
       applyUiFontFamily(readUiFontFamily());
+      registerCachedBrandTheme();
       applyThemePalette(readThemePalette());
       applyCustomTheme(readCustomTheme());
     }

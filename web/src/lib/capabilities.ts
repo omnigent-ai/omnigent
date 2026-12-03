@@ -15,6 +15,7 @@
  * Unauthed by design — must work before any cookie is present.
  */
 
+import { parseBrandTheme, type BrandTheme } from "./brandTheme";
 import { hostFetch } from "./host";
 import { effectiveQuickPickEnabled, readUiFeatureOverrides } from "./uiFeatureOverrides";
 
@@ -52,6 +53,8 @@ export interface Branding {
     favicon: string | null;
   };
   powered_by: boolean;
+  /** Operator color palette to offer in the theme picker, or null when unset. */
+  theme?: BrandTheme | null;
 }
 
 /** Release features understood by this frontend build. */
@@ -579,6 +582,7 @@ function parseBranding(raw: unknown): Branding | null {
     heading: typeof value.heading === "string" ? value.heading : null,
     logos,
     powered_by: value.powered_by !== false,
+    theme: parseBrandTheme(value.theme),
   };
   const isEmpty =
     branding.app_name === null &&
@@ -586,6 +590,7 @@ function parseBranding(raw: unknown): Branding | null {
     logos.main === null &&
     logos.loading === null &&
     logos.favicon === null &&
+    branding.theme === null &&
     branding.powered_by;
   return isEmpty ? null : branding;
 }

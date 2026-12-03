@@ -15,7 +15,7 @@ import { QueueFlushProvider } from "./hooks/QueueFlushProvider";
 import { prefetchSessionHostChain } from "./hooks/useSession";
 import { SessionUpdatesProvider } from "./hooks/SessionUpdatesProvider";
 import { getBasePath, withBasePath } from "./lib/basePath";
-import { resolveServerInfo, type ServerInfo } from "./lib/capabilities";
+import { FALLBACK_SERVER_INFO, resolveServerInfo, type ServerInfo } from "./lib/capabilities";
 import { CapabilitiesProvider } from "./lib/CapabilitiesContext";
 import { ExtensionProvider } from "./extensions/ExtensionProvider";
 import { createBootServerInfo, withBootTimeout } from "./lib/bootCapabilities";
@@ -32,7 +32,9 @@ import {
   readUiFontFamily,
 } from "./lib/uiFontPreferences";
 import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginationPreferences";
+import { registerCachedBrandTheme } from "./lib/brandTheme";
 import { applyThemePalette, readThemePalette } from "./lib/themePalette";
+import { syncServerBrandTheme } from "./store/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
 import { initChatStore } from "./store/chatStore";
 import "katex/dist/katex.min.css";
@@ -117,6 +119,7 @@ migrateLegacyProjectFolderPagination();
 // Apply the saved color palette (data-theme on <html>) before first paint too,
 // so the app renders in the chosen theme rather than flashing the brand default.
 applyCustomTheme(readCustomTheme());
+registerCachedBrandTheme();
 applyThemePalette(readThemePalette());
 
 // Probe /v1/info BEFORE the first render so the route table knows
@@ -138,6 +141,8 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
     let alive = true;
     void bootServerInfo.settled.then((resolved) => {
       if (alive) setInfo(resolved);
+      // A failed probe says nothing about branding, so it must not clear the cache.
+      if (resolved !== FALLBACK_SERVER_INFO) syncServerBrandTheme(resolved.branding?.theme ?? null);
     });
     return () => {
       alive = false;

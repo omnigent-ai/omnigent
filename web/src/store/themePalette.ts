@@ -1,5 +1,6 @@
 import { create } from "zustand";
 
+import { type BrandTheme, syncBrandTheme } from "@/lib/brandTheme";
 import {
   applyThemePalette,
   readThemePalette,
@@ -27,6 +28,12 @@ export function commitThemePalette(selection: ThemeSelection): void {
   writeThemePalette(selection);
   applyThemePalette(selection);
   useThemePaletteStore.setState({ selection });
+}
+
+/** Registers the server's `branding.theme` palette and re-resolves the selection against it. */
+export function syncServerBrandTheme(theme: BrandTheme | null): void {
+  syncBrandTheme(theme);
+  reloadThemePalette();
 }
 
 /** Re-reads the stored palette after something else wrote it, such as a settings import. */
