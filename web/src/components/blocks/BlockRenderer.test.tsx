@@ -18,6 +18,7 @@ import { FileViewerContext } from "@/shell/FileViewerContext";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
 import { BlockRenderer, mayDefineReferenceLink, rendersOnlyWorkedFold } from "./BlockRenderer";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+import { FIXTURE_INSTANCE_ID, mutationItem } from "@/a2ui/testFixtures";
 
 afterEach(cleanup);
 
@@ -3334,5 +3335,74 @@ describe("BlockRenderer pull request references", () => {
     expect(await within(prose).findByText("review")).toBeVisible();
     expect(prose).toHaveTextContent("Merged in #5551234");
     expect(within(prose).queryByRole("link")).not.toBeInTheDocument();
+  });
+});
+
+vi.mock("@/a2ui/A2uiSurfaceBlock", () => ({
+  default: ({ instanceId }: { instanceId: string }) => (
+    <div data-testid="a2ui-surface">{instanceId}</div>
+  ),
+}));
+
+describe("BlockRenderer A2UI surfaces", () => {
+  const tool = (n: number): RenderItem => ({
+    kind: "tool",
+    itemId: `fc_${n}`,
+    execution: {
+      name: `tool_${n}`,
+      arguments: {},
+      argsSummary: "",
+      callId: `c_${n}`,
+      agentName: "nessie",
+      executedBy: "server",
+      output: "ok",
+    },
+    output: "ok",
+    state: "output-available",
+    startedAt: null,
+    duration: undefined,
+  });
+  const surface = (revision: number, closed = false): RenderItem => {
+    const item = mutationItem({ revision, closed });
+    return { kind: "a2ui_surface", itemId: item.id, item, anchor: revision === 1 };
+  };
+  const renderItems = (items: RenderItem[]) =>
+    render(
+      <CapabilitiesProvider info={{ ...SERVER_INFO_OFFLINE_FALLBACK, features: { a2ui: true } }}>
+        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+          <BlockRenderer items={items} sessionStatus="idle" />
+        </FileViewerContext.Provider>
+      </CapabilitiesProvider>,
+    );
+
+  it("keeps a surface between tool calls out of the Worked fold, in transcript order", async () => {
+    renderItems([
+      tool(1),
+      tool(2),
+      tool(3),
+      surface(1),
+      tool(4),
+      tool(5),
+      { kind: "text", itemId: "m1", text: "Fill in the form.", final: true },
+    ]);
+
+    const block = await screen.findByTestId("a2ui-surface");
+    expect(block).toHaveTextContent(FIXTURE_INSTANCE_ID);
+    const folds = screen.getAllByTestId("turn-worked-fold");
+    expect(folds).toHaveLength(2);
+    expect(folds.some((fold) => fold.contains(block))).toBe(false);
+    const answer = screen.getByText("Fill in the form.");
+    expect(block.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("renders later mutations as compact rows instead of another surface", () => {
+    renderItems([surface(2), surface(3, true)]);
+
+    const rows = screen.getAllByTestId("a2ui-surface-update");
+    expect(rows.map((row) => row.textContent)).toEqual([
+      "Updated Booking form",
+      "Closed Booking form",
+    ]);
+    expect(screen.queryByTestId("a2ui-surface")).toBeNull();
   });
 });

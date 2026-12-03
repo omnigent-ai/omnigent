@@ -57,6 +57,8 @@ import {
   isNativeToolItem,
   isReasoningItem,
   isRoutingDecisionItem,
+  isA2uiSurfaceMutationItem,
+  readA2uiSurfaceMutationItem,
   isSlashCommandItem,
   isTerminalCommandItem,
   terminalCommandSubmission,
@@ -344,6 +346,10 @@ function itemToBlock(item: ConversationItem, agentName?: string | null): AnyBloc
   }
   if (isTerminalCommandItem(item)) {
     return terminalCommandToBlock(item);
+  }
+  if (isA2uiSurfaceMutationItem(item)) {
+    const surface = readA2uiSurfaceMutationItem(data);
+    return surface ? { type: "a2ui_surface", ctx: ctxFor(item), item: surface } : null;
   }
   // Unknown future item types — skip silently so the page still renders.
   return null;

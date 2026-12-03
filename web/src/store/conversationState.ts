@@ -8,6 +8,7 @@
 // onto the app-global store instead, where it would look correct until a second
 // conversation existed.
 
+import { createA2uiSessionIndex } from "@/lib/a2uiSurfaces";
 import type { ConversationState } from "./chatStore";
 
 // Exhaustive by construction: `Record<keyof ConversationState, true>` rejects a
@@ -66,6 +67,12 @@ const CONVERSATION_STATE_KEY_MAP: Record<keyof ConversationState, true> = {
   mcpStartup: true,
   mcpStartupLaunch: true,
   btwSidechat: true,
+  a2uiOpenSurfaces: true,
+  a2uiFetchedMutations: true,
+  a2uiFetchFailures: true,
+  a2uiClosedInstanceIds: true,
+  a2uiUnlistedAccepts: true,
+  a2uiIndex: true,
   abortController: true,
   runnerLaunchedAt: true,
   failedSendDraft: true,
@@ -143,6 +150,12 @@ export function createInitialConversationState(): ConversationState {
     mcpStartup: null,
     mcpStartupLaunch: { pending: false, dismissed: false },
     btwSidechat: null,
+    a2uiOpenSurfaces: [],
+    a2uiFetchedMutations: [],
+    a2uiFetchFailures: [],
+    a2uiClosedInstanceIds: [],
+    a2uiUnlistedAccepts: [],
+    a2uiIndex: createA2uiSessionIndex(),
     abortController: null,
     runnerLaunchedAt: null,
     failedSendDraft: null,

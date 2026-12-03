@@ -155,6 +155,8 @@ import {
 } from "@/lib/sessionDrafts";
 import { interrupt } from "@/lib/sessionsApi";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { A2uiOpenSurfacesBar } from "@/components/blocks/A2uiOpenSurfacesBar";
+import { A2UI_BUILT } from "@/a2ui/built";
 
 /** The block field that marks it as copied into a side chat. */
 interface CopiedBlock {
@@ -725,6 +727,8 @@ export function SideChatPane({
             fullSession={fullSession}
           />
         )}
+        {/* Live A2UI forms whose anchor is above the side chat's loaded history window. */}
+        {A2UI_BUILT ? <A2uiOpenSurfacesBar key={`a2ui:${childId}`} /> : null}
         {(!fullSession || !readOnly) && (
           <div className={cn("shrink-0 px-3 pt-3", evenComposerPadding ? "pb-3" : "pb-5")}>
             {readOnly ? (

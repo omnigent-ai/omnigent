@@ -35,7 +35,7 @@ import {
   isSessionScopedDecision,
   routingExtras,
 } from "./routingDecision";
-import type { AssistantMessagePhase } from "./conversationItems";
+import type { A2uiSurfaceMutationItem, AssistantMessagePhase } from "./conversationItems";
 import { isSystemUserContent } from "./systemMessage";
 import { readTaskActivity, repeatsTaskMarker } from "./taskActivity";
 import type { AgyPermission, CodexPersistMode, FileEditRequest, RememberScope } from "./types";
@@ -131,6 +131,13 @@ export type RenderItem =
       input: string | null;
       stdout: string | null;
       stderr: string | null;
+    }
+  | {
+      kind: "a2ui_surface";
+      itemId: string | null;
+      item: A2uiSurfaceMutationItem;
+      /** Revision 1 renders the live surface; later mutations render a compact row. */
+      anchor: boolean;
     }
   | { kind: "policy_denied"; itemId: string | null; reason: string; phase: string }
   | ({
@@ -1813,6 +1820,17 @@ function buildAssistantItems(
         input: b.input,
         stdout: b.stdout,
         stderr: b.stderr,
+      });
+      i += 1;
+      continue;
+    }
+
+    if (b.type === "a2ui_surface") {
+      items.push({
+        kind: "a2ui_surface",
+        itemId: b.ctx.itemId,
+        item: b.item,
+        anchor: b.item.revision === 1,
       });
       i += 1;
       continue;

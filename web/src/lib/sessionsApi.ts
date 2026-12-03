@@ -11,7 +11,13 @@ import type { SandboxProfile } from "./sandboxProfilesApi";
 // helpers below convert at the boundary so callers never see raw
 // wire fields.
 
-import { isMessageItem, type ConversationItem } from "./conversationItems";
+import { readOpenSurfaces } from "./a2uiSurfaces";
+import {
+  isMessageItem,
+  readA2uiSurfaceMutationItem,
+  type A2uiSurfaceMutationItem,
+  type ConversationItem,
+} from "./conversationItems";
 import type { SideChatModelSettings } from "./sideChat";
 import type { MessageContentBlock } from "./blocks";
 import type { McpServerStartup } from "./events";
@@ -244,6 +250,11 @@ interface SessionResponseWire {
    */
   pending_elicitations?: Record<string, unknown>[];
   /**
+   * Live A2UI surface instances (contract `OpenSurface` entries): `[]` when none are open
+   * or the feature is off, null when the server couldn't read its registry.
+   */
+  open_surfaces?: unknown[] | null;
+  /**
    * Un-consumed web-composer user messages on native-terminal sessions
    * at snapshot time, each ``{pending_id, content}``. Replayed so a
    * client that posted then navigated away / rebound re-hydrates the
@@ -425,6 +436,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     usageByModel: usageByModelFromWire(wire.usage_by_model),
     lastTaskError: wire.last_task_error,
     pendingElicitations: wire.pending_elicitations ?? [],
+    openSurfaces: readOpenSurfaces(wire.open_surfaces),
     pendingInputs: pendingInputsFromWire(wire.pending_inputs),
     failedInputs: pendingInputsFromWire(wire.failed_inputs),
     permissionLevel: wire.permission_level ?? null,
@@ -1745,6 +1757,23 @@ export async function fetchSessionItemsPage(
   const page = await readJsonOrThrow<SessionItemsResponseWire>(res);
   // Server returns newest-first; reverse to chronological for rendering.
   return { items: [...page.data].reverse(), hasMore: page.has_more };
+}
+
+/** The ordered mutation items of one A2UI surface instance, for a surface outside the loaded window. */
+export async function fetchSurfaceMutations(
+  sessionId: string,
+  instanceId: string,
+): Promise<A2uiSurfaceMutationItem[]> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/a2ui/surfaces/${encodeURIComponent(instanceId)}/mutations`,
+  );
+  const body = await readJsonOrThrow<{ items?: SessionItem[] }>(res);
+  return (body.items ?? []).flatMap((item) => {
+    const mutation = readA2uiSurfaceMutationItem(
+      flattenSessionItem(item) as unknown as Record<string, unknown>,
+    );
+    return mutation ? [mutation] : [];
+  });
 }
 
 /**
