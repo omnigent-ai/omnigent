@@ -2262,6 +2262,7 @@ describe("hill climber page order and counts", () => {
           source: "agent",
           order: 2,
         },
+        h4: { climb_id: "c1", title: "Agent queued", status: "queued", source: "agent", order: 3 },
         h3: {
           climb_id: "c1",
           title: "Your idea",
@@ -2277,7 +2278,7 @@ describe("hill climber page order and counts", () => {
     const upNext = [...document.querySelectorAll('[data-omnigent-ref^="hypotheses/"]')].map(
       (element) => element.getAttribute("data-omnigent-ref"),
     );
-    expect(upNext).toEqual(["hypotheses/h3", "hypotheses/h1", "hypotheses/h2"]);
+    expect(upNext).toEqual(["hypotheses/h3", "hypotheses/h4", "hypotheses/h1", "hypotheses/h2"]);
   });
 
   it("counts open suggestions only and lists saved ones apart", async () => {
