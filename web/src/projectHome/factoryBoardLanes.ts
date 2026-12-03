@@ -7,6 +7,8 @@ import { useState } from "react";
 export const LANE_MIN_PX = 208;
 export const LANE_STRIP_PX = 48;
 export const LANE_GAP_PX = 12;
+/** The lane row's padding on each side (px-4). */
+export const BOARD_PADDING_PX = 16;
 /** Below this the board doesn't fit lanes to its width; two open lanes need at least this. */
 export const MIN_FIT_WIDTH_PX = 2 * LANE_MIN_PX + LANE_GAP_PX;
 
@@ -66,17 +68,25 @@ function writeJson(key: string, value: unknown) {
   }
 }
 
+/** The lane choices in *stored*, ignoring anything that isn't a lane's true or false. */
+function storedPreferences(stored: unknown): LanePreferences {
+  if (typeof stored !== "object" || stored === null || Array.isArray(stored)) return {};
+  return Object.fromEntries(
+    Object.entries(stored).filter(([, collapsed]) => typeof collapsed === "boolean"),
+  );
+}
+
 /** The lanes a person opened or collapsed by hand on *projectId*'s board. */
 export function useLanePreferences(projectId: string) {
   const key = storageKey("collapsed", projectId);
-  const [preferences, setPreferences] = useState<LanePreferences>(() => {
-    const stored = readJson<unknown>(key, {});
-    return typeof stored === "object" && stored !== null ? (stored as LanePreferences) : {};
-  });
+  const [preferences, setPreferences] = useState(() => storedPreferences(readJson(key, {})));
   const setCollapsed = (laneId: string, collapsed: boolean) => {
-    const next = { ...preferences, [laneId]: collapsed };
-    setPreferences(next);
-    writeJson(key, next);
+    // Built on the latest choices, so two toggles before a render both stay.
+    setPreferences((current) => {
+      const next = { ...current, [laneId]: collapsed };
+      writeJson(key, next);
+      return next;
+    });
   };
   return [preferences, setCollapsed] as const;
 }

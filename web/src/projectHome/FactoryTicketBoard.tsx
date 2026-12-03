@@ -58,7 +58,12 @@ import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { LaneTabs } from "./LaneTabs";
 import { useProjectComposerStore } from "./ProjectHomeHeader";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
-import { collapsedLanes, useLanePreferences, usePhoneLane } from "./factoryBoardLanes";
+import {
+  BOARD_PADDING_PX,
+  collapsedLanes,
+  useLanePreferences,
+  usePhoneLane,
+} from "./factoryBoardLanes";
 import {
   PROJECT_PANEL_CHAT_PARAM,
   PROJECT_PANEL_TICKET_PARAM,
@@ -399,7 +404,6 @@ function FactoryTicketBoard({
   // A drag shows the end lanes, so a card can be dropped on the one it should finish as.
   const folded = searchTerm === "" && ends.length > 1 && !finishedOpen && dragged === null;
   const shown = folded ? stages.filter((stage) => !ends.includes(stage)) : stages;
-  // Phones show one stage at a time, so there's nowhere to drag a card to (see dragEnabled).
   const dragEndedAt = useRef(Number.NEGATIVE_INFINITY);
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 5 } }),
@@ -415,13 +419,14 @@ function FactoryTicketBoard({
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticket.id) });
     },
   });
+  // Phones show one stage at a time, so there's nowhere to drag a card to.
   const dragEnabled = canEdit && searchTerm === "" && !phone;
   // A move in flight holds further drags, so its result or refusal is the one shown.
   const dragHeld = move.isPending;
   const [preferences, setCollapsed] = useLanePreferences(projectId);
   const laneRow = useRef<HTMLDivElement>(null);
-  // The lanes' row, inside its 1rem padding on each side.
-  const boardWidth = useElementWidth(laneRow) - 32;
+  // The lanes' row, inside its padding.
+  const boardWidth = useElementWidth(laneRow) - 2 * BOARD_PADDING_PX;
   const fitted =
     searchTerm === "" && !phone
       ? collapsedLanes(
@@ -434,7 +439,7 @@ function FactoryTicketBoard({
         )
       : new Set<string>();
   // A drag keeps the lanes as they were when it started; the end lanes it unfolds show
-  // as strips, which take drops, so nothing moves under the pointer.
+  // as strips, which take drops, so no open lane collapses mid-drag.
   const [dragLayout, setDragLayout] = useState<ReadonlySet<string> | null>(null);
   const collapsed = dragLayout ?? fitted;
   // Collapsing or opening a lane swaps its control, so focus follows to the new one.
@@ -740,6 +745,8 @@ function TicketLane({
     },
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
+    // A strip shows only the stage's count, so its cards load once it opens.
+    enabled: !collapsed,
   });
   const pages = lane.data?.pages ?? [];
   let content: ReactNode = (

@@ -114,16 +114,19 @@ export function FactoryStagesDialog({
         factoryKeys.settings(projectId),
         (current) => current && { ...current, stages },
       );
-      void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
       void queryClient.invalidateQueries({ queryKey: factoryKeys.board(projectId) });
       // Tickets in a removed stage moved, so an open ticket's stage may have changed.
       void queryClient.invalidateQueries({ queryKey: factoryKeys.tickets(projectId) });
-      if (reviewStage !== undefined) {
-        try {
-          await setReviewStage(projectId, reviewStage);
-        } catch (error) {
-          throw new ReviewStageNotSaved(stages.stages, reviewStage, error);
+      try {
+        if (reviewStage !== undefined) {
+          const updated = await setReviewStage(projectId, reviewStage).catch((error: unknown) => {
+            throw new ReviewStageNotSaved(stages.stages, reviewStage, error);
+          });
+          queryClient.setQueryData(factoryKeys.settings(projectId), updated);
         }
+      } finally {
+        // Read after both writes, so a read between them can't keep the old review stage.
+        void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
       }
       return stages;
     },
@@ -195,10 +198,27 @@ class ReviewStageNotSaved extends Error {
   readonly reviewStage: string;
 
   constructor(stages: FactoryStage[], reviewStage: string, cause: unknown) {
-    super(`Stages saved; couldn’t set the review stage: ${writeErrorMessage(cause)}`);
+    super(`Stages saved; couldn’t set the review stage: ${writeErrorMessage(cause)}`, { cause });
+    this.name = "ReviewStageNotSaved";
     this.stages = stages;
     this.reviewStage = reviewStage;
   }
+}
+
+/** The server's review stages when the chosen one is gone (see `review_stage` in stages.py). */
+const DEFAULT_REVIEW_STAGE_IDS = ["review", "code_review"];
+
+/**
+ * The review stage once *stages* are saved: the one chosen, else the *saved* one, while it
+ * remains, else the server's default.
+ */
+function reviewStageShown(
+  chosen: string | null,
+  saved: string | null,
+  stages: readonly { id: string }[],
+): string | null {
+  const candidates = [chosen, saved, ...DEFAULT_REVIEW_STAGE_IDS];
+  return candidates.find((id) => stages.some((stage) => stage.id === id)) ?? null;
 }
 
 /** What a removed stage's destination picker says before one is chosen. */
@@ -247,6 +267,8 @@ function StageEditor({
   const active = stages.filter((row) => !row.isEnd);
   const ends = stages.filter((row) => row.isEnd);
   const removed = original.filter((stage) => !stages.some((row) => row.id === stage.id));
+  // The stages the review choice lists; a stage with no name yet can't be saved.
+  const named = stages.filter((row) => row.name.trim());
   const { counts } = occupancy;
   const occupied = new Set(
     (counts ?? []).filter((stage) => stage.count > 0 || stage.more).map((stage) => stage.id),
@@ -300,7 +322,7 @@ function StageEditor({
         event.preventDefault();
         if (!pending && canSave) {
           // Any stage may be the review stage, end stages included; the server decides.
-          const chosen = stages.some((row) => row.id === review) ? review : null;
+          const chosen = named.some((row) => row.id === review) ? review : null;
           onSave(
             stageEdit(stages, removed, moves, severalEnds),
             chosen !== null && chosen !== savedReviewStage ? chosen : undefined,
@@ -433,7 +455,7 @@ function StageEditor({
             </p>
           </div>
           <Select
-            value={stages.some((row) => row.id === review) ? (review ?? "") : ""}
+            value={reviewStageShown(review, savedReviewStage, named) ?? ""}
             disabled={pending}
             onValueChange={setReview}
           >
@@ -441,13 +463,11 @@ function StageEditor({
               <SelectValue placeholder="No review stage" />
             </SelectTrigger>
             <SelectContent position="popper">
-              {stages
-                .filter((row) => row.name.trim())
-                .map((row) => (
-                  <SelectItem key={row.id} value={row.id}>
-                    {row.name}
-                  </SelectItem>
-                ))}
+              {named.map((row) => (
+                <SelectItem key={row.id} value={row.id}>
+                  {row.name}
+                </SelectItem>
+              ))}
             </SelectContent>
           </Select>
         </section>

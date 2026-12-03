@@ -74,11 +74,12 @@ interface StageIconChoice {
   component: LucideIcon;
 }
 
-const DEFAULT_ICONS: Record<string, string> = {
-  open: "circle-dashed",
-  in_progress: "circle-dot",
-  review: "eye",
-};
+// A Map, so a stage id such as "constructor" finds no inherited value.
+const DEFAULT_ICONS = new Map([
+  ["open", "circle-dashed"],
+  ["in_progress", "circle-dot"],
+  ["review", "eye"],
+]);
 // Only the web draws a cancelled stage's default; it isn't a stored choice.
 const CANCELLED_ICON: StageIconChoice = {
   value: "cancelled",
@@ -101,7 +102,7 @@ export function stageAppearance(stage: AppearanceStage | undefined): {
   else if (stage?.id === "review") defaultColor = "amber";
   const defaultIcon = stage?.is_complete
     ? "circle-check"
-    : (DEFAULT_ICONS[stage?.id ?? ""] ?? "circle-dot");
+    : (DEFAULT_ICONS.get(stage?.id ?? "") ?? "circle-dot");
   const stored = STAGE_ICONS.find((icon) => icon.value === stage?.icon);
   return {
     color:

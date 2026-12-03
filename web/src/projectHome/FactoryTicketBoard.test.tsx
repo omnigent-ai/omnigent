@@ -1816,49 +1816,67 @@ describe("Factory board retained state", () => {
   });
 });
 
+/**
+ * A project the caller manages whose board has *stages*, with *counts* tickets by stage and
+ * the ticket listed in *ticketStage*. Opening the ticket reads *opened*, which stage moves
+ * update; a move back to Open clears its finish, as the server does.
+ */
+function serveStages({
+  stages,
+  ticketStage,
+  counts,
+  opened = { stage_id: ticketStage },
+}: {
+  stages: { id: string; name: string; is_complete: boolean; outcome: string | null }[];
+  ticketStage: string;
+  counts: Record<string, number>;
+  opened?: Record<string, unknown>;
+}) {
+  const project = `/v1/projects/${PROJECT_ID}`;
+  const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+  return serve({
+    owned: true,
+    level: LEVEL_MANAGE,
+    override: (method, path, body, url) => {
+      const stage = url.searchParams.get("stage_id");
+      if (path === `${project}/factory`) {
+        return [200, { stages: { stages }, permission_level: LEVEL_MANAGE }];
+      }
+      if (path === `${project}/tickets/summary`) {
+        const summary = stages.map(({ id }) => ({ id, count: counts[id] ?? 0, more: false }));
+        return [200, { stages: summary }];
+      }
+      if (path === `${project}/tickets` && method === "GET") {
+        return [200, list(stage === ticketStage ? [ticket({ stage_id: ticketStage })] : [])];
+      }
+      if (path === `${project}/read-state`) return [200, list([])];
+      if (path === `${project}/tickets/search`) return [200, list([])];
+      if (path === `${project}/tickets/${TICKET_ID}` && method === "PATCH") {
+        const move = body as { stage_id?: string };
+        Object.assign(opened, move, move.stage_id === "open" && { completed_at: null });
+        return [200, ticket(opened)];
+      }
+      if (path === `${project}/tickets/${TICKET_ID}` && method === "GET") {
+        return [200, ticket(opened)];
+      }
+      return undefined;
+    },
+  });
+}
+
 describe("Factory end stages", () => {
-  // Merged and Cancelled end stages; the opened ticket is in Cancelled unless *opened* says otherwise,
-  // and stage moves update it, with a move back to Open clearing its finish as the server does.
-  function serveEndStages(opened: Record<string, unknown> = { stage_id: "cancelled" }) {
-    const project = `/v1/projects/${PROJECT_ID}`;
-    const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
-    return serve({
-      owned: true,
-      level: LEVEL_MANAGE,
-      override: (method, path, body, url) => {
-        const stage = url.searchParams.get("stage_id");
-        if (path === `${project}/factory`) {
-          const stages = [
-            { id: "open", name: "Open", is_complete: false, outcome: null },
-            { id: "merged", name: "Merged", is_complete: true, outcome: "done" },
-            { id: "cancelled", name: "Cancelled", is_complete: true, outcome: "cancelled" },
-          ];
-          return [200, { stages: { stages }, permission_level: LEVEL_MANAGE }];
-        }
-        if (path === `${project}/tickets/summary`) {
-          const counts = { open: 0, merged: 2, cancelled: 1 };
-          return [
-            200,
-            { stages: Object.entries(counts).map(([id, count]) => ({ id, count, more: false })) },
-          ];
-        }
-        if (path === `${project}/tickets` && method === "GET") {
-          return [200, list(stage === "cancelled" ? [ticket({ stage_id: "cancelled" })] : [])];
-        }
-        if (path === `${project}/read-state`) return [200, list([])];
-        if (path === `${project}/tickets/search`) return [200, list([])];
-        if (path === `${project}/tickets/${TICKET_ID}` && method === "PATCH") {
-          const move = body as { stage_id?: string };
-          Object.assign(opened, move, move.stage_id === "open" && { completed_at: null });
-          return [200, ticket(opened)];
-        }
-        if (path === `${project}/tickets/${TICKET_ID}` && method === "GET") {
-          return [200, ticket(opened)];
-        }
-        return undefined;
-      },
+  // Merged and Cancelled end stages; the opened ticket is in Cancelled unless *opened* says otherwise.
+  const serveEndStages = (opened: Record<string, unknown> = { stage_id: "cancelled" }) =>
+    serveStages({
+      stages: [
+        { id: "open", name: "Open", is_complete: false, outcome: null },
+        { id: "merged", name: "Merged", is_complete: true, outcome: "done" },
+        { id: "cancelled", name: "Cancelled", is_complete: true, outcome: "cancelled" },
+      ],
+      ticketStage: "cancelled",
+      counts: { open: 0, merged: 2, cancelled: 1 },
+      opened,
     });
-  }
 
   it("folds several end stages into one Finished strip that opens and folds them together", async () => {
     const recorded = serveEndStages();
@@ -2045,10 +2063,54 @@ describe("Factory board controls", () => {
     const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
     layOutLanes();
     await dragCardToDone(card);
-    await new Promise((resolve) => {
-      setTimeout(resolve, 50);
-    });
     expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
+  });
+
+  it("holds drags while a move is in flight, then shows its refusal or the moved card", async () => {
+    const project = `/v1/projects/${PROJECT_ID}`;
+    const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+    let stageNow = "open";
+    let refuse!: (reply: Reply) => void;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path, body, url) => {
+        if (path === `${project}/tickets` && method === "GET") {
+          const stage = url.searchParams.get("stage_id");
+          return [200, list(stage === stageNow ? [ticket({ stage_id: stageNow })] : [])];
+        }
+        if (path !== `${project}/tickets/${TICKET_ID}` || method !== "PATCH") return undefined;
+        if (recorded.filter((request) => request.method === "PATCH").length === 1) {
+          return new Promise<Reply>((resolve) => {
+            refuse = resolve;
+          });
+        }
+        stageNow = (body as { stage_id: string }).stage_id;
+        return [200, ticket({ stage_id: stageNow })];
+      },
+    });
+    const moves = () => recorded.filter((request) => request.method === "PATCH");
+    renderHome(true);
+    const open = await screen.findByRole("region", { name: "Open" });
+    const card = await within(open).findByRole("link", { name: /Fix the login redirect/ });
+    layOutLanes();
+    await dragCardToDone(card);
+    await waitFor(() => expect(moves()).toHaveLength(1));
+    // A second drag waits for the first move's answer.
+    await dragCardToDone(card);
+    expect(moves()).toHaveLength(1);
+    await act(async () => {
+      refuse([403, { error: { code: "forbidden", message: "Not allowed to move it" } }]);
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn’t move Fix the login redirect: You can't do this: Not allowed to move it",
+    );
+    expect(within(open).getByRole("link", { name: /Fix the login redirect/ })).toBeInTheDocument();
+    await dragCardToDone(within(open).getByRole("link", { name: /Fix the login redirect/ }));
+    expect(moves()).toHaveLength(2);
+    const done = screen.getByRole("region", { name: "Done" });
+    await within(done).findByRole("link", { name: /Fix the login redirect/ });
+    expect(within(open).queryByRole("link", { name: /Fix the login redirect/ })).toBeNull();
   });
 
   it("collapses a lane to a strip, remembers it for the project, and expands it again", async () => {
@@ -2066,34 +2128,35 @@ describe("Factory board controls", () => {
       JSON.parse(localStorage.getItem(`omnigent.factoryBoard.collapsed.${PROJECT_ID}`) ?? "{}"),
     ).toEqual({ open: true });
     cleanup();
-    serve({ owned: true, level: LEVEL_EDIT });
+    const recorded = serve({ owned: true, level: LEVEL_EDIT });
     renderHome(true);
     const again = await screen.findByRole("region", { name: "Open" });
     expect(again).toHaveAttribute("data-collapsed");
+    // A strip shows only the count, so it loads no cards until it opens.
+    const laneReads = () =>
+      recorded.filter((request) =>
+        request.path.startsWith(`/v1/projects/${PROJECT_ID}/tickets?stage_id=open`),
+      );
+    expect(laneReads()).toEqual([]);
     fireEvent.click(within(again).getByRole("button", { name: /Expand Open/ }));
-    expect(screen.getByRole("region", { name: "Open" })).not.toHaveAttribute("data-collapsed");
+    const opened = screen.getByRole("region", { name: "Open" });
+    expect(opened).not.toHaveAttribute("data-collapsed");
+    await within(opened).findByRole("link", { name: /Fix the login redirect/ });
+    expect(laneReads()).toHaveLength(1);
   });
 
-  /** A board with two active and two end stages. */
-  function serveTwoEnds() {
-    const project = `/v1/projects/${PROJECT_ID}`;
-    return serve({
-      owned: true,
-      level: LEVEL_EDIT,
-      override: (_method, path) => {
-        if (path === `${project}/factory`) {
-          const stages = [
-            { id: "open", name: "Open", is_complete: false, outcome: null },
-            { id: "working", name: "Working", is_complete: false, outcome: null },
-            { id: "merged", name: "Merged", is_complete: true, outcome: "done" },
-            { id: "dropped", name: "Dropped", is_complete: true, outcome: "cancelled" },
-          ];
-          return [200, { stages: { stages }, permission_level: LEVEL_EDIT }];
-        }
-        return undefined;
-      },
+  // Two active and two end stages, with the ticket in Open.
+  const serveTwoEnds = () =>
+    serveStages({
+      stages: [
+        { id: "open", name: "Open", is_complete: false, outcome: null },
+        { id: "working", name: "Working", is_complete: false, outcome: null },
+        { id: "merged", name: "Merged", is_complete: true, outcome: "done" },
+        { id: "dropped", name: "Dropped", is_complete: true, outcome: "cancelled" },
+      ],
+      ticketStage: "open",
+      counts: { open: 1 },
     });
-  }
 
   /** A board *px* wide; 800 has room for three open lanes and a strip, not four lanes. */
   function narrowBoard(px = 800) {
