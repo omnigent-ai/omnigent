@@ -1,8 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import type * as WorkspaceFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import type { FactoryStage } from "@/lib/factoryApi";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 
@@ -14,6 +15,16 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => mocks.viewer }));
 vi.mock("@/lib/clipboard", () => ({ copyText: mocks.copyText }));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => mocks.phone }));
+// Only the Lead's workspace holds this file; listing a workspace is beyond this panel's tests.
+const LEAD_FILE = "web/src/auth/redirect.ts";
+vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
+  ...(await importOriginal<typeof WorkspaceFilesModule>()),
+  useWorkspaceFileExists: (sessionId: string | undefined, path: string | null) => ({
+    exists: sessionId === "lead-1" && path === LEAD_FILE,
+    isDirectory: false,
+    settled: true,
+  }),
+}));
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
@@ -29,6 +40,8 @@ const STAGES: FactoryStage[] = [
 interface Recorded {
   method: string;
   path: string;
+  /** The request's query string, e.g. `?after=…&limit=50`. */
+  query: string;
   body: unknown;
 }
 type Reply = [status: number, body: unknown];
@@ -104,7 +117,7 @@ function serve(
       const url = new URL(String(input), "http://localhost");
       const method = init?.method ?? "GET";
       const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
-      recorded.push({ method, path: url.pathname, body });
+      recorded.push({ method, path: url.pathname, query: url.search, body });
       const [status, reply] = answer(method, url.pathname, body);
       return new Response(JSON.stringify(reply), {
         status,
@@ -136,12 +149,19 @@ function renderPanel(canEdit: boolean, client = newClient()) {
                 />
               }
             />
+            <Route path="/c/:sessionId" element={<SessionPage />} />
           </Routes>
         </MemoryRouter>
       </TooltipProvider>
     </QueryClientProvider>,
   );
   return screen.findByRole("heading", { name: "Fix the login redirect" }).then(() => client);
+}
+
+/** Where a session link landed. */
+function SessionPage() {
+  const location = useLocation();
+  return <output data-testid="session-page">{`${location.pathname}${location.search}`}</output>;
 }
 
 function newClient() {
@@ -281,14 +301,17 @@ describe("Factory ticket details", () => {
   ])(
     "binds description file paths to %s only once a read succeeds",
     async (_name, status, cached, bound) => {
-      const recorded = serve({}, (_method, path) => {
-        if (path === "/v1/sessions/lead-1") {
-          return status === 200
-            ? [200, { id: "lead-1", title: "Lead", status: "idle", labels: {} }]
-            : [status, { error: { message: "No" } }];
-        }
-        return undefined;
-      });
+      const recorded = serve(
+        { description: `The guard is in [redirect.ts](${LEAD_FILE}).` },
+        (_method, path) => {
+          if (path === "/v1/sessions/lead-1") {
+            return status === 200
+              ? [200, { id: "lead-1", title: "Lead", status: "idle", labels: {} }]
+              : [status, { error: { message: "No" } }];
+          }
+          return undefined;
+        },
+      );
       const client = newClient();
       // A row another view cached a moment ago doesn't count as a read made now.
       if (cached) {
@@ -311,8 +334,64 @@ describe("Factory ticket details", () => {
         request.path.startsWith("/v1/sessions/lead-1/resources/"),
       );
       expect(workspace).toBe(bound);
+      const description = screen.getByTestId("factory-ticket-description");
+      if (!bound) {
+        expect(within(description).queryByRole("button", { name: "redirect.ts" })).toBeNull();
+        return;
+      }
+      // The file opens in the Lead session's viewer, at the path the description cites.
+      fireEvent.click(within(description).getByRole("button", { name: "redirect.ts" }));
+      expect(await screen.findByTestId("session-page")).toHaveTextContent(
+        `/c/lead-1?file=${encodeURIComponent(LEAD_FILE)}`,
+      );
     },
   );
+
+  it("rereads the Lead session's access on its refresh: a blip keeps file links, a refusal drops them", async () => {
+    let reply: [number, unknown] = [
+      200,
+      { id: "lead-1", title: "Lead", status: "running", labels: {} },
+    ];
+    const recorded = serve(
+      { description: `The guard is in [redirect.ts](${LEAD_FILE}).` },
+      (_method, path) => (path === "/v1/sessions/lead-1" ? reply : undefined),
+    );
+    const leadReads = () =>
+      recorded.filter((request) => request.path === "/v1/sessions/lead-1").length;
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const client = await renderPanel(false);
+      const description = screen.getByTestId("factory-ticket-description");
+      expect(await within(description).findByRole("button", { name: "redirect.ts" })).toBeVisible();
+      const leadStatus = () =>
+        within(screen.getByRole("region", { name: "Roles and sessions" })).getAllByTestId(
+          "factory-role-status",
+        )[0];
+      await waitFor(() => expect(leadStatus()).toHaveTextContent("Running"));
+      // A failed refresh keeps what the last read showed.
+      reply = [503, { error: { message: "Busy" } }];
+      const readsBefore = leadReads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      // Both reads of the Lead (its card and the link check) have failed and settled.
+      await waitFor(() => expect(leadReads()).toBeGreaterThanOrEqual(readsBefore + 2));
+      await waitFor(() => expect(client.isFetching()).toBe(0));
+      expect(leadStatus()).toHaveTextContent("Running");
+      expect(within(description).getByRole("button", { name: "redirect.ts" })).toBeVisible();
+      // A refusal on the next refresh unbinds the links and marks the card.
+      reply = [403, { error: { message: "Forbidden" } }];
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      await waitFor(() => expect(leadStatus()).toHaveTextContent("Unavailable"));
+      await waitFor(() =>
+        expect(within(description).queryByRole("button", { name: "redirect.ts" })).toBeNull(),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("treats the router as the default assignee when the owner chose another role", async () => {
     const recorded = serve({}, (_method, path) =>
@@ -502,6 +581,55 @@ describe("Factory ticket details", () => {
       "href",
       "/c/lead-1",
     );
+  });
+
+  it("pages related tickets, keeping the first page through a failed next one", async () => {
+    let nextFails = true;
+    const recorded = serve(
+      { related_ids: [RELATED_ID, "33333333333333334444444444444444"] },
+      (_method, path) => {
+        if (path !== `${TICKET}/related`) return undefined;
+        const page = recorded.at(-1)?.query ?? "";
+        if (!page.includes("after=")) {
+          return [
+            200,
+            {
+              object: "list",
+              data: [ticket({ id: RELATED_ID, title: "Sign-in timeout", stage_id: "done" })],
+              next_cursor: RELATED_ID,
+            },
+          ];
+        }
+        if (nextFails) return [500, { error: { message: "Busy" } }];
+        return [
+          200,
+          list([
+            ticket({
+              id: "33333333333333334444444444444444",
+              title: "Session cookie",
+              stage_id: "open",
+            }),
+          ]),
+        ];
+      },
+    );
+    await renderPanel(false);
+    const related = await screen.findByRole("region", { name: "Related tickets" });
+    expect(await within(related).findByRole("link", { name: /Sign-in timeout/ })).toBeVisible();
+    fireEvent.click(within(related).getByRole("button", { name: "Load more related tickets" }));
+    expect(await within(related).findByRole("alert")).toHaveTextContent(
+      "Couldn’t load related tickets.",
+    );
+    expect(within(related).getByRole("link", { name: /Sign-in timeout/ })).toBeVisible();
+    nextFails = false;
+    fireEvent.click(within(related).getByRole("button", { name: "Try again" }));
+    expect(await within(related).findByRole("link", { name: /Session cookie/ })).toBeVisible();
+    expect(within(related).getByRole("link", { name: /Sign-in timeout/ })).toBeVisible();
+    expect(
+      recorded
+        .filter((request) => request.path === `${TICKET}/related`)
+        .map((request) => request.query),
+    ).toEqual(["?limit=50", `?after=${RELATED_ID}&limit=50`, `?after=${RELATED_ID}&limit=50`]);
   });
 
   it("lists related tickets with their stage, each opening in the panel", async () => {
