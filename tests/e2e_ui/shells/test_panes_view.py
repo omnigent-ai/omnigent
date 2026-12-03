@@ -328,8 +328,9 @@ def test_a_chat_in_a_split_paints_the_lone_chat_cards_colors(
     assert page.evaluate(_CHAT_SURFACE_JS, "[data-chat-pane-body-host]") == lone
 
 
-# The floating cards' border colors: the sidebar body's, each shown main-view pane's, and the
-# active border's, read from a probe painted with it.
+# The floating cards' border colors: the sidebar body's, each shown main-view pane's beside the
+# plain card's from a probe inside it (so it reads that card's own --border), and the active
+# border's, read from a probe painted with it.
 _CARD_BORDERS_JS = """() => {
   const probe = document.createElement("div");
   probe.style.border = "1px solid var(--pane-active-border, var(--ring))";
@@ -347,7 +348,14 @@ _CARD_BORDERS_JS = """() => {
   return {
     active,
     sidebar: getComputedStyle(sidebar).borderTopColor,
-    panes: panes.map((pane) => getComputedStyle(pane).borderTopColor),
+    panes: panes.map((pane) => {
+      const plain = document.createElement("div");
+      plain.className = "border border-border/60";
+      pane.append(plain);
+      const plainColor = getComputedStyle(plain).borderTopColor;
+      plain.remove();
+      return { color: getComputedStyle(pane).borderTopColor, plain: plainColor };
+    }),
   };
 }"""
 
@@ -361,10 +369,10 @@ def _expect_active_cards(page: Page, *, sidebar: bool, panes: int) -> None:
         borders = page.evaluate(_CARD_BORDERS_JS)
         seen = {
             "sidebar": borders["sidebar"] == borders["active"],
-            "panes": sum(color == borders["active"] for color in borders["panes"]),
+            "panes": sum(pane["color"] == borders["active"] for pane in borders["panes"]),
         }
-        # A pane that steps back shows a plain card: its own border at 60%, as border-border/60.
-        plain = not sidebar or all(color.endswith("/ 0.6)") for color in borders["panes"])
+        # A pane that steps back shows exactly a plain card's border, in its own colors.
+        plain = not sidebar or all(pane["color"] == pane["plain"] for pane in borders["panes"])
         if seen == expected and plain:
             return
         page.wait_for_timeout(100)

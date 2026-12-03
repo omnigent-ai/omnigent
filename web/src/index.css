@@ -1522,8 +1522,8 @@ aside[aria-label="Workspace"][data-maximized] {
   .app-shell[data-floating-panes]
     [data-main-view]:has(aside[aria-label="Workspace"]:not([data-maximized]):focus-within)
     [data-pane-focus-shown]:not(aside[aria-label="Workspace"] *) {
-    /* The plain card's own border-border/60. */
-    border-color: color-mix(in oklab, var(--color-border) 60%, transparent);
+    /* A plain card's border-border/60, from the card's own --border: a terminal card sets it. */
+    border-color: color-mix(in oklab, var(--border) 60%, transparent);
   }
   /* Full screen, the body fills the window below the top row: only the corner facing the
    * sidebar is rounded, and it runs flush to the window's right and bottom edges. */
