@@ -887,6 +887,7 @@ def test_identity_storage_size_failure_is_validation_error(
     from tests.db.test_envelope import _BatchCipher
 
     role = store.create_identity(project, name="Before", actor_user_id=OWNER)
+    before = store.list_identities(project).items
     cipher = _BatchCipher()
     monkeypatch.setitem(envelope._ciphers, "factory", cipher)
     monkeypatch.setattr(
@@ -899,3 +900,4 @@ def test_identity_storage_size_failure_is_validation_error(
             store.create_identity(project, name="After", actor_user_id=OWNER)
     assert caught.value.http_status == 400
     assert store.get_identity(project, role.id).name == "Before"
+    assert store.list_identities(project).items == before

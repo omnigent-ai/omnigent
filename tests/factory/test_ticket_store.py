@@ -864,6 +864,32 @@ def test_a_reply_settles_one_bounded_page_of_handoffs_in_each_state(
             if HANDOFF_PAYLOAD_KEY in event.payload
         }
 
+    before_ticket = store.get_ticket(project, ticket.id)
+    before_events = _pages(lambda cursor: store.list_events(project, ticket.id, after=cursor))
+    before_handoffs = handoffs()
+    select_rows = ticket_store.select_envelope_rows
+
+    def fail_handoff_page(session: Any, statement: Any, model: Any) -> Any:
+        if model is ticket_store.SqlProjectTicketEvent:
+            inserted = session.scalar(
+                sa.select(sa.func.count()).select_from(model).where(model.ticket_id == ticket.id)
+            )
+            assert inserted == sum(len(page) for page in before_events) + 1
+            with monkeypatch.context() as patch:
+                patch.setattr(cipher, "failure", "decrypt")
+                return select_rows(session, statement, model)
+        return select_rows(session, statement, model)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ticket_store, "select_envelope_rows", fail_handoff_page)
+        with pytest.raises(envelope.EnvelopeCipherUnavailableError):
+            reply(worker)
+    assert store.get_ticket(project, ticket.id) == before_ticket
+    assert (
+        _pages(lambda cursor: store.list_events(project, ticket.id, after=cursor)) == before_events
+    )
+    assert handoffs() == before_handoffs
+
     awaiting, pending, done = (
         NOTIFICATION_AWAITING_WORKER,
         NOTIFICATION_HANDOFF_PENDING,
