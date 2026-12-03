@@ -161,10 +161,11 @@ describe("Factory activity paging", () => {
     expect(screen.getByText("Comment 1")).toBeInTheDocument();
   });
 
-  it("coalesces duplicate and out-of-order notices while preserving older history and scroll", async () => {
+  it("coalesces notices and preserves history through push and own-write refetch", async () => {
     vi.useFakeTimers();
     fetchEvents.mockImplementation(async (_project, _ticket, after, _newest, since) => {
-      if (since !== undefined) return { data: [entry(4), entry(5)], next_cursor: null };
+      if (since !== undefined)
+        return { data: since >= 5 ? [entry(6)] : [entry(4), entry(5)], next_cursor: null };
       return after === null
         ? { data: [entry(3), entry(2)], next_cursor: "older" }
         : { data: [entry(1), entry(0)], next_cursor: null };
@@ -201,6 +202,19 @@ describe("Factory activity paging", () => {
     expect(
       screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
     ).toEqual(["0", "1", "2", "3", "4", "5"]);
+    expect(scroller.scrollTop).toBe(42);
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.ticket("project", "ticket") });
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(fetchEvents).toHaveBeenCalledTimes(4);
+    expect(fetchEvents).toHaveBeenLastCalledWith("project", "ticket", null, false, 5);
+    const afterWrite = client.getQueryData<typeof before>(cacheKey)!;
+    expect(afterWrite.pages[1]).toBe(before.pages[1]);
+    expect(afterWrite.pageParams).toEqual(before.pageParams);
+    expect(
+      screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
+    ).toEqual(["0", "1", "2", "3", "4", "5", "6"]);
     expect(scroller.scrollTop).toBe(42);
   });
 
