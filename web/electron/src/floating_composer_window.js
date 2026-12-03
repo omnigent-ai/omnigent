@@ -99,7 +99,7 @@ const FLOATING_COMPOSER_PRELOAD_DELAY_MS = 3000;
 /** The panel's opacity while another app has the focus, so it reads as not in use. */
 const FLOATING_COMPOSER_UNFOCUSED_OPACITY = 0.92;
 /** How often a visible panel checks whether it still has the focus. */
-const FLOATING_COMPOSER_FOCUS_POLL_MS = 250;
+const FLOATING_COMPOSER_FOCUS_POLL_MS = 100;
 /** Each panel's current fade, so reopening mid-fade stops the one before. */
 const fades = new WeakMap();
 
