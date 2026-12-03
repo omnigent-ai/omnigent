@@ -1,3 +1,10 @@
+<!--
+Upload this page as a revision with these declarations (the page depends on them):
+  capabilities: ["data.read", "data.write"]
+  collections: {"ideas": {"type": "object", "required": ["title"], "additionalProperties": false,
+    "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 200}}}}
+  actions: [{"name": "summarize", "description": "Summarize the ideas; put the summary on the action."}]
+-->
 <!DOCTYPE html>
 <html>
 <head>
@@ -49,6 +56,7 @@
     }
   });
 
+  // Shows the status of one action and returns whether it is still open.
   function showStatus(progress) {
     const open = OPEN.includes(progress.status);
     $("summarize").disabled = open;
@@ -58,20 +66,10 @@
     return open;
   }
 
-  // The one status source. Without actionIds the watch follows the viewer's recent
-  // actions, so a reloaded page shows the last summary again. While a request is in
-  // flight, or until the requested action appears, it keeps the current status.
-  let requested = null; // the action this page asked for, until it ends
-  let requesting = false; // a request is in flight; its ID is not known yet
-  let failed = false; // the last request failed; keep its error until the next request
-  client.agent.watch((snapshot) => {
-    if (requesting || failed) return;
-    if (requested) {
-      const progress = snapshot.items.find((item) => item.id === requested);
-      if (!progress) return;
-      if (!showStatus(progress)) requested = null;
-      return;
-    }
+  // On load, show the last summary. Without actionIds the watch follows the viewer's
+  // recent actions, so a reloaded page shows them again. It stops once this page
+  // requests an action, and the request's own watch takes over.
+  let restore = client.agent.watch((snapshot) => {
     const latest = snapshot.items
       .filter((item) => item.action === "summarize")
       .sort((a, b) => (b.requestedAt ?? "").localeCompare(a.requestedAt ?? ""))[0];
@@ -100,20 +98,30 @@
     if (event.key === "Enter") add();
   });
 
+  let following = null;
   $("summarize").addEventListener("click", async () => {
-    failed = false;
-    requesting = true;
+    if (restore) restore.dispose();
+    restore = null;
+    if (following) following.dispose();
+    following = null;
     $("summarize").disabled = true;
     $("status").textContent = "Requesting…";
     try {
       const { actionId } = await client.agent.request("summarize", {});
-      requested = actionId;
+      // Follow this action by its ID: the ledger keeps it even after it leaves the
+      // recent actions, which an untargeted watch would drop.
+      const watch = client.agent.watch((snapshot) => {
+        const progress = snapshot.items.find((item) => item.id === actionId);
+        if (!progress) return;
+        if (!showStatus(progress)) {
+          watch.dispose();
+          if (following === watch) following = null;
+        }
+      }, { actionIds: [actionId] });
+      following = watch;
     } catch (error) {
-      failed = true;
       $("status").textContent = "Could not request it: " + error.message;
       $("summarize").disabled = false;
-    } finally {
-      requesting = false;
     }
   });
 })();

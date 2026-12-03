@@ -104,7 +104,7 @@ First build, in order:
    `sys_space_revision_create`: `html` (one self-contained page), `sdk_version` `1`, `capabilities`,
    `collections`, and optionally `actions`, `guide`, `constraints`, `collection_scopes`,
    `collection_defaults` and `automation`. `references/example-page.html` is a complete, working page to
-   start from.
+   start from; its leading comment gives the capabilities, collection and action it needs.
 3. Publish with `sys_space_publish`. Pass `if_version` `null` only for a space's first publication. Once a
    space is published, pass the `version` from `sys_space_get`: `null` fails with `CONFLICT` saying the space
    is already published, and a stale version fails with `CONFLICT` too (another editor published meanwhile).

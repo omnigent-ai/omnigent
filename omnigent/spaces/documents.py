@@ -745,7 +745,6 @@ class ImmutableDocumentStore:
         clean = self._validate_value(value)
         _validate_operation_id(operation_id)
         _validate_actor(actor)
-        self._validate_existing_version(if_version, ref)
         digest = _request_digest(
             method=_REPLACE,
             collection=collection,
@@ -765,7 +764,6 @@ class ImmutableDocumentStore:
         ref = self._ref(collection, id)
         _validate_operation_id(operation_id)
         _validate_actor(actor)
-        self._validate_existing_version(if_version, ref)
         digest = _request_digest(
             method=_DELETE,
             collection=collection,
@@ -805,8 +803,6 @@ class ImmutableDocumentStore:
         clean = None if kind == _DELETE else self._validate_value(value)
         _validate_operation_id(operation_id)
         _validate_actor(actor)
-        if kind != _CREATE:
-            self._validate_existing_version(if_version, ref)
         digest = _request_digest(
             method=kind,
             collection=collection,
@@ -817,6 +813,8 @@ class ImmutableDocumentStore:
             has_value=kind != _DELETE,
         )
         head = self._load_head(ref)
+        if kind != _CREATE:
+            self._check_version_token(if_version, ref, head)
         if kind == _CREATE:
             if head is None:
                 return None
@@ -896,8 +894,7 @@ class ImmutableDocumentStore:
         digest: str,
     ) -> Document | DeleteResult:
         head = self._load_head(ref)
-        if head is None:
-            raise NotFound("document does not exist")
+        self._check_version_token(if_version, ref, head)
         # The whole replay window, even when the caller names the current version: an
         # operation ID used a few revisions ago for something else is reuse, refused, and
         # its first request keeps its replay.
@@ -1851,14 +1848,13 @@ class ImmutableDocumentStore:
         body = f"{scope}.{revision.generation}.{revision.revision}.{revision.digest[:32]}"
         return _VERSION_PREFIX + _b64encode(body)
 
-    def _validate_existing_version(self, token: Any, ref: _Ref) -> None:
-        """Check *token* for a write to a record that may be missing or deleted.
+    def _check_version_token(self, token: Any, ref: _Ref, head: _Head | None) -> None:
+        """Check a write's token against the record's loaded *head*.
 
-        A token that is malformed or names another record is NOT_FOUND for a missing or
-        deleted record. A valid token is left to the write, so a retry of an earlier
+        A token that is malformed or names another record is NOT_FOUND when the record is
+        missing or deleted. A valid token is left to the write, so a retry of an earlier
         delete still gets its original answer.
         """
-        head = self._load_head(ref)
         gone = head is None or head.latest.kind in _GONE
         try:
             self._validate_version(token, ref)

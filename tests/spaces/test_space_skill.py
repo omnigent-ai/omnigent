@@ -85,12 +85,17 @@ const document = {
   getElementById: element,
   createElement: (tag) => ({ tagName: tag, textContent: "", className: "", dataset: {} }),
 };
-const agentWatches = [];
+// Every agent.watch call, with its options; disposed watches receive nothing.
+const watches = [];
 const requests = [];
 const client = {
   data: { collection: () => ({ watch: () => ({ dispose() {} }), create: async () => ({}) }) },
   agent: {
-    watch: (listener) => { agentWatches.push(listener); return { dispose() {} }; },
+    watch: (listener, options) => {
+      const watch = { listener, options, disposed: false, dispose() { this.disposed = true; } };
+      watches.push(watch);
+      return watch;
+    },
     request: () => new Promise((resolve, reject) => requests.push({ resolve, reject })),
   },
 };
@@ -103,8 +108,18 @@ const observed = [];
 const record = (step) => observed.push({
   step, status: element("status").textContent, disabled: element("summarize").disabled,
 });
-const deliver = (items) =>
-  agentWatches[0]({ status: "live", items, updatedAt: null, error: null, action: null });
+const snapshot = (items) =>
+  ({ status: "live", items, updatedAt: null, error: null, action: null });
+// The untargeted watch: the recent-actions one, while it is still running.
+const deliverRecent = (items) => {
+  const watch = watches.find((item) => !item.options && !item.disposed);
+  if (watch) watch.listener(snapshot(items));
+};
+// The watch on one requested action: the newest one still running.
+const deliverFollowed = (items) => {
+  const watch = watches.filter((item) => item.options?.actionIds && !item.disposed).at(-1);
+  if (watch) watch.listener(snapshot(items));
+};
 const action = (id, status, requestedAt, summary = null) => ({
   id, status, action: "summarize", requestedAt, summary, reason: null, params: null,
   sessionId: null, sessionIds: [],
@@ -113,29 +128,31 @@ const action = (id, status, requestedAt, summary = null) => ({
   vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
   await flush();
   const old = action("a1", "done", "2026-01-01T00:00:00Z", "Old");
-  deliver([old]);
+  deliverRecent([old]);
   record("loaded");
   element("summarize").listeners.click();
   await flush();
   record("requesting");
-  deliver([old]);
-  record("stale snapshot while requesting");
+  deliverRecent([old]);
+  record("recent snapshot while requesting");
   requests[0].resolve({ actionId: "a2" });
   await flush();
-  deliver([old]);
+  deliverFollowed([]);
   record("requested action not listed yet");
-  deliver([old, action("a2", "running", "2026-01-02T00:00:00Z")]);
+  deliverFollowed([action("a2", "running", "2026-01-02T00:00:00Z")]);
   record("requested action running");
-  deliver([old, action("a2", "done", "2026-01-02T00:00:00Z", "S")]);
-  record("requested action done");
-  deliver([old, action("a2", "done", "2026-01-02T00:00:00Z", "S")]);
-  record("later snapshot keeps the newest result");
+  // Another tab requests B; A leaves the recent actions. Following A still shows its end.
+  deliverRecent([old, action("b1", "queued", "2026-01-03T00:00:00Z")]);
+  deliverFollowed([action("a2", "done", "2026-01-02T00:00:00Z", "S")]);
+  record("requested action done after leaving the recent list");
+  deliverRecent([old]);
+  record("recent snapshot after the request ended");
   element("summarize").listeners.click();
   await flush();
   requests[1].reject(new Error("boom"));
   await flush();
   record("request rejected");
-  deliver([old, action("a2", "done", "2026-01-02T00:00:00Z", "S")]);
+  deliverFollowed([action("a2", "done", "2026-01-02T00:00:00Z", "S")]);
   record("snapshot after a rejected request");
   console.log(JSON.stringify(observed));
 })().catch((error) => { console.error(error); process.exit(1); });
@@ -159,15 +176,11 @@ def test_the_example_page_has_one_status_source_while_following_a_request(tmp_pa
         check=True,
     )
     observed = {step["step"]: step for step in json.loads(result.stdout)}
-    # Older snapshots never replace the status of the request in flight.
-    assert observed["loaded"] == {
-        "step": "loaded",
-        "status": "done: Old",
-        "disabled": False,
-    }
+    assert observed["loaded"] == {"step": "loaded", "status": "done: Old", "disabled": False}
+    # While a request is in flight, the recent-actions snapshot is not used.
     for step in (
         "requesting",
-        "stale snapshot while requesting",
+        "recent snapshot while requesting",
         "requested action not listed yet",
     ):
         assert observed[step]["status"] == "Requesting…", step
@@ -177,10 +190,14 @@ def test_the_example_page_has_one_status_source_while_following_a_request(tmp_pa
         "status": "running…",
         "disabled": True,
     }
-    assert observed["requested action done"]["status"] == "done: S"
-    assert observed["requested action done"]["disabled"] is False
-    assert observed["later snapshot keeps the newest result"]["status"] == "done: S"
-    # A failed request keeps its error until the next request, not an older outcome.
+    # A leaves the recent list, but the watch on A still reports its end and re-enables Summarize.
+    assert observed["requested action done after leaving the recent list"] == {
+        "step": "requested action done after leaving the recent list",
+        "status": "done: S",
+        "disabled": False,
+    }
+    assert observed["recent snapshot after the request ended"]["status"] == "done: S"
+    # A failed request keeps its error; no later snapshot replaces it.
     assert observed["request rejected"] == {
         "step": "request rejected",
         "status": "Could not request it: boom",
