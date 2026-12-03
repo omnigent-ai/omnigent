@@ -1,15 +1,10 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import {
-  Link,
-  Outlet,
-  MemoryRouter,
-  useLocation as useRouterLocation,
-  useNavigate,
-} from "react-router-dom";
+import { Link, Outlet, MemoryRouter, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { PROJECT_KANBAN_BOARD_STORAGE_KEY } from "@/lib/projectKanbanPreferences";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { RoutingProvider, basenamedRouting, reactRouterRouting } from "@/lib/routing";
 
 vi.mock("@/lib/analytics", () => ({
@@ -539,24 +534,21 @@ describe("Settings routes", () => {
     });
   });
 
-  it("redirects bare settings to the canonical General section", async () => {
-    renderRoute("/settings");
-
-    expect(await screen.findByTestId("settings-location")).toHaveTextContent("/settings/general");
-  });
-
-  it("reports one General page view when bare settings canonicalizes", async () => {
-    const pageViews = new Set<string>();
-    vi.mocked(useOmnigentPageView).mockImplementation((pageId) => {
-      const { pathname } = useRouterLocation();
-      if (pageId !== null) pageViews.add(`${pageId} ${pathname}`);
-    });
+  it("redirects bare settings to General and reports one page view", async () => {
+    const actual = await vi.importActual<typeof import("@/lib/analytics")>("@/lib/analytics");
+    vi.mocked(useOmnigentPageView).mockImplementation(actual.useOmnigentPageView);
+    const analytics = vi.fn();
+    setOmnigentHostConfig({ analytics });
     try {
       renderRoute("/settings");
 
       expect(await screen.findByTestId("settings-location")).toHaveTextContent("/settings/general");
-      expect([...pageViews]).toEqual(["settings.general /settings/general"]);
+      expect(analytics).toHaveBeenCalledExactlyOnceWith({
+        type: "page_view",
+        pageId: "settings.general",
+      });
     } finally {
+      setOmnigentHostConfig({});
       vi.mocked(useOmnigentPageView).mockReset();
     }
   });
