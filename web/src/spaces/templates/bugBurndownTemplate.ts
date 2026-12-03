@@ -11,6 +11,9 @@ import {
   workingInParallelGuide,
 } from "./templateKit";
 
+// The most bytes one issue, task or queue record may take; the page refuses a save above it.
+export const BUG_RECORD_BUDGET_BYTES = 7 * 1024;
+
 // Pace collection watches to reduce steady-state bridge load.
 export const BUG_BURNDOWN_POLLING = {
   intervalMs: { queues: 3000, suggestions: 6000, issues: 6000, tasks: 6000 },
@@ -315,7 +318,7 @@ const PAGE_SCRIPT = `
   const pagination = (() => { ${SPACE_KIT_HELPERS} return { watchEveryPage, mergeKnown }; })();
   ${SPACE_INTERACTION_HELPERS}
   // The 200-entry unique index and pending metadata share the 30 KiB guard.
-  const BUG_RECORD_BUDGET = 7 * 1024;
+  const BUG_RECORD_BUDGET = ${BUG_RECORD_BUDGET_BYTES};
   ${SPACE_TASK_HELPERS}
   ${SPACE_BINDING_HELPERS}
   function append(node, children) { for (const child of children) { if (child === null || child === undefined || child === false) continue; if (Array.isArray(child)) append(node, child); else node.append(typeof child === "object" && child.nodeType ? child : document.createTextNode(String(child))); } }
@@ -713,7 +716,7 @@ export const BUG_BURNDOWN_GUIDE = [
   "",
   "For each issue reproduce locally, record concise reproduction notes, write a failing regression test and record its path, then implement and verify the fix. When reproduction fails, set cannot_reproduce and set its task needs_input and ask in the session, offering more detail, skip, or close as not reproducible. Closing or commenting on an issue is outward-facing: draft the exact text and wait for approval before posting; never close without explicit approval. If a fix changes behavior according to the plan, set behavior_change and create a needs_approval task for the proposed approach before implementing it. Do not claim a failing test was observed without running it.",
   "",
-  "A fix may be pushed and a PR opened without another approval. Record its link and drive review, feedback and CI to merge-ready; opening a PR is not completion. Ask the person to approve each merge and only proceed on an explicit approval. Merging, deploying, reverts, quarantines, feature-flag ramps, and any change to shared, staging or production systems require a separate needs_approval task. Go approves the plan, not those later actions. Verify completion and update the issue record; do not assert a merge or close without evidence.",
+  "A fix may be pushed to its branch. Opening its pull request needs the person's explicit approval first: ask with a needs_approval task and open the PR only after a yes. Once it is open, record its link and drive review, feedback and CI to merge-ready; opening a PR is not completion. Ask the person to approve each merge and only proceed on an explicit approval. Merging, deploying, reverts, quarantines, feature-flag ramps, and any change to shared, staging or production systems require a separate needs_approval task. Go approves the plan, not those later actions. Verify completion and update the issue record; do not assert a merge or close without evidence.",
   "",
   ...waitingOnPersonGuide({
     additionalWaitingClause: "; a planned queue also waits for Go",
@@ -840,7 +843,7 @@ export const BUG_BURNDOWN_REVISION: CreateSpaceRevisionRequest = {
     {
       name: "start_queue",
       description:
-        "The person said Go. Refuse if params.queue_id or plan_revision does not match the current queue and plan, or if its stage is no longer planned; after a conditional-write conflict reread and repeat these checks. Verify ownership or adopt a copy as the guide says. Conditionally claim owner_session_id and owner_space_id, set draining, create this session's child loop and set this session's queue and hourly stall timers. Go does not approve merges, outward issue comments or behavior changes. Pushing and opening PRs are allowed. Ignore request_id.",
+        "The person said Go. Refuse if params.queue_id or plan_revision does not match the current queue and plan, or if its stage is no longer planned; after a conditional-write conflict reread and repeat these checks. Verify ownership or adopt a copy as the guide says. Conditionally claim owner_session_id and owner_space_id, set draining, create this session's child loop and set this session's queue and hourly stall timers. Go does not approve merges, outward issue comments, behavior changes or pull requests; each pull request needs its own approval. Pushing a fix branch is allowed. Ignore request_id.",
       params: {
         type: "object",
         additionalProperties: false,

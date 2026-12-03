@@ -576,7 +576,6 @@ def test_every_read_names_a_key_or_carries_a_limit(
     SqlAlchemyFactorySettingsStore(db_uri).update(
         project, actor_user_id=OWNER, changes={"enabled": True}
     )
-    store.get_lead(project, actor_user_id=OWNER)
     statements: list[str] = []
 
     def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
@@ -585,6 +584,7 @@ def test_every_read_names_a_key_or_carries_a_limit(
 
     sa.event.listen(store._engine, "before_cursor_execute", record)
     try:
+        store.get_lead(project, actor_user_id=OWNER)
         identity = store.create_identity(project, actor_user_id=OWNER, name="Bounded")
         store.update_identity(project, identity.id, actor_user_id=OWNER, name="Still bounded")
         store.get_identity(project, identity.id)

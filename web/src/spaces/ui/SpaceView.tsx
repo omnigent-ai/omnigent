@@ -60,6 +60,7 @@ function PublishedSpace({
   onReloadSpace,
   onContentLoaded,
   onAddComment,
+  commentsStacked,
 }: {
   space: Space;
   revision: string;
@@ -67,6 +68,7 @@ function PublishedSpace({
   onReloadSpace: () => void;
   onContentLoaded?: (content: SpaceContent) => void;
   onAddComment?: Parameters<typeof SpaceFrame>[0]["onAddComment"];
+  commentsStacked?: boolean;
 }) {
   // Once the viewer has used the page, it keeps the content on screen until they reload. A newer
   // version, or a refresh of this one, would otherwise remount the frame and clear what they typed.
@@ -205,6 +207,7 @@ function PublishedSpace({
           onRevisionChanged={onRevisionChanged}
           sessionId={sessionId}
           onAddComment={onAddComment}
+          commentsStacked={commentsStacked}
         />
       </div>
     </div>
@@ -251,9 +254,15 @@ export function SpaceView({
     [navigate, sessionId, space],
   );
   const comments = useSpaceComments(space, space.permissions.publish ? address : undefined);
+  const commentsButtonRef = useRef<HTMLButtonElement>(null);
+  // The panel's close control is only shown on small screens, where the toggle is the way back.
+  const closeComments = useCallback(() => {
+    comments.setOpen(false);
+    commentsButtonRef.current?.focus();
+  }, [comments]);
   const controls = (
     <div className="flex min-w-0 flex-1 items-center gap-1">
-      {renderToolbar(<SpaceCommentsButton comments={comments} />)}
+      {renderToolbar(<SpaceCommentsButton comments={comments} buttonRef={commentsButtonRef} />)}
     </div>
   );
   const reload = useCallback(() => {
@@ -281,8 +290,9 @@ export function SpaceView({
           </span>
         </div>
       )}
-      <div className="flex min-h-0 flex-1">
-        <div className="flex min-w-0 flex-1 flex-col">
+      {/* Below md the panel stacks under the space; from md it sits beside it. */}
+      <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           {space.published_revision ? (
             <PublishedSpace
               // A new revision of this space keeps its state; another space, or the viewer's
@@ -294,6 +304,7 @@ export function SpaceView({
               onReloadSpace={reload}
               onContentLoaded={onContentLoaded}
               onAddComment={comments.canComment ? comments.startComment : undefined}
+              commentsStacked={comments.open}
             />
           ) : (
             <SpaceBuildingState
@@ -305,7 +316,14 @@ export function SpaceView({
             />
           )}
         </div>
-        {comments.open && <CommentsPanel {...comments.panel} />}
+        {comments.open && (
+          <CommentsPanel
+            {...comments.panel}
+            onClose={closeComments}
+            // Short screens keep part of the space: the panel takes at most 40% of the height.
+            className="max-md:h-[min(16rem,40dvh)]"
+          />
+        )}
       </div>
     </div>
   );

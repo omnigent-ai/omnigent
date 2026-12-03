@@ -424,6 +424,130 @@ def test_external_frontend_changes_are_detected_before_serving(spaces: Fixture) 
         service.content(app["id"])
 
 
+def _forget_verified_revisions() -> None:
+    service_module._verified_revisions.clear()
+    service_module._verified_revision_bytes = 0
+
+
+def test_a_verified_revision_is_read_again_only_when_its_publication_changes(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forget_verified_revisions()
+    reads: list[str] = []
+    read_frontend = SpaceService._frontend
+
+    def counting_read(self, space, revision_id, **kwargs):  # type: ignore[no-untyped-def]
+        reads.append(revision_id)
+        return read_frontend(self, space, revision_id, **kwargs)
+
+    monkeypatch.setattr(SpaceService, "_frontend", counting_read)
+    service = spaces.service()
+    app = publish_board(service)
+
+    service.content(app["id"])
+    first_read = len(reads)
+    service.content(app["id"])
+    rpc(service, app, "list")
+    # A new service instance, as each request gets one, reuses the same verified revision.
+    spaces.service().content(app["id"])
+    assert len(reads) == first_read
+
+    # The same revision under a publication with another digest is verified again, and fails.
+    space, _ = service._resolve(app["id"])
+    publication = service._publication(space)
+    other_digest = {"value": {**publication["value"], "digest": "0" * 64}}
+    with pytest.raises(CorruptData):
+        service._published(space, other_digest)
+    assert len(reads) == first_read + 1
+
+    revision = service.create_revision(
+        app["id"],
+        {
+            "html": "<main>Second synthetic revision</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write", "sessions.read"],
+            "collections": CARDS,
+        },
+    )
+    app = service.publish(app["id"], {"revision_id": revision["id"], "if_version": app["version"]})
+    before_serving = len(reads)
+    assert service.content(app["id"])["html"] == "<main>Second synthetic revision</main>"
+    assert len(reads) == before_serving + 1
+    service.content(app["id"])
+    assert len(reads) == before_serving + 1
+
+
+def test_a_verified_revision_is_never_served_for_another_space(spaces: Fixture) -> None:
+    _forget_verified_revisions()
+    service = spaces.service()
+    first = publish_board(service)
+    revision_id = first["published_revision"]
+    second = service.create("Second synthetic space")
+    # The same revision ID and content, in a second space: only the space tells them apart.
+    files = spaces.store.space_files(second["id"])
+    files.mkdirs("code/revisions")
+    files.create_json(
+        f"code/revisions/{revision_id}.json",
+        json.loads(spaces.revision_path(first, revision_id).read_text()),
+    )
+    second = service.publish(
+        second["id"], {"revision_id": revision_id, "if_version": second["version"]}
+    )
+    service.content(first["id"])
+
+    path = spaces.revision_path(second, revision_id)
+    changed = json.loads(path.read_text())
+    changed["html"] = "<main>Changed externally</main>"
+    path.write_text(json.dumps(changed))
+    with pytest.raises(CorruptData):
+        service.content(second["id"])
+
+
+def test_the_verified_revision_memo_stays_within_its_byte_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forget_verified_revisions()
+    content = json.dumps({"id": 0, "pad": "x" * 40}).encode()
+    monkeypatch.setattr(service_module, "MAX_VERIFIED_REVISION_BYTES", 2 * len(content))
+    for index in range(3):
+        service_module._remember_verified_revision(
+            "space", f"rev{index}", "digest", json.dumps({"id": index, "pad": "x" * 40}).encode()
+        )
+    assert service_module._verified_revision_bytes <= 2 * len(content)
+    assert service_module._verified_revision("space", "rev0", "digest") is None
+    assert service_module._verified_revision("space", "rev2", "digest") == {
+        "id": 2,
+        "pad": "x" * 40,
+    }
+
+    service_module._remember_verified_revision(
+        "space", "huge", "digest", b"{" + b"x" * 2 * len(content)
+    )
+    assert service_module._verified_revision("space", "huge", "digest") is None
+
+
+def test_mutating_returned_revision_does_not_change_published_validation(
+    spaces: Fixture,
+) -> None:
+    _forget_verified_revisions()
+    service = spaces.service()
+    app = publish_board(service)
+    space, _ = service._resolve(app["id"])
+    publication = service._publication(space)
+    first = service._published(space, publication)
+    first["collections"]["cards"]["required"].clear()
+    first["collections"]["cards"]["properties"]["title"]["type"] = "number"
+
+    again = service._published(space, publication)
+    assert again["collections"] == CARDS
+    # A hit returns its own object too: changing it leaves the next read as published.
+    again["collections"]["cards"]["required"].clear()
+    third = service._published(space, publication)
+    assert third["collections"] == CARDS
+    with pytest.raises(InvalidInput):
+        rpc(service, app, "create", value={"title": 7}, operation_id="create:typed")
+
+
 def test_external_schema_references_are_rejected_even_for_direct_uploads(
     spaces: Fixture,
 ) -> None:
