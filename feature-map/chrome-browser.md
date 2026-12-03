@@ -10,6 +10,8 @@ A workspace tab that shows a Chrome running on the session's host as a live pict
 - `chrome-browser-host-owned`: with `host.chrome_browser: host` (or `omnigent host --chrome-browser`) the host runs headless Chrome itself on a saved loopback port, restarts it on exit, and the tab shows why when the port is taken.
 - `chrome-browser-session-tabs`: with host-owned Chrome each session opens its own tab, lists only its own tabs, gets the pop-ups its tabs open, and its tabs close when the server stops its runner.
 - `chrome-browser-tabs`: when Chrome has several tabs, a toolbar picker switches the picture between them. Tabs Chrome refuses to attach to (a managed extension's New Tab page) are left out until they show another page; with only those open, a blank tab is opened.
+- `chrome-browser-profile-setup`: when a page needs a signed-in profile, the tab offers **Set up browser** and **Not now**; during setup it says to finish signing in in the Chrome window on the host, with **Cancel**, and other sessions on the host say which session started it; a failed setup shows the reason with **Try again**; after success the tab opens the typed address again. A host too old for setup says so.
+- `chrome-browser-reset`: **⋯** > **Reset browser…** in the tab's toolbar, after a confirm, signs the host's Chrome out by deleting its profile; `omnigent host --reset-chrome-browser` does the same with the host stopped.
 - `chrome-browser-owner-only`: a viewer who does not own the session gets "Only the session owner can see this browser." and no picture.
 - `chrome-browser-unavailable`: a host with no browser configured says so and stops retrying; a session whose runner isn't connected says "This session isn't running right now." with **Retry**; a dropped stream says it is reconnecting and reattaches on its own.
 
@@ -25,7 +27,9 @@ Preconditions: a server started with `OMNIGENT_FEATURES=chrome_browser`, and a h
 - Runner bridge (frame pacing, input translation, navigation rules, tab switching, refused tabs, screencast restart on resize, dialogs): `uv run --no-sync pytest tests/runner/test_chrome_browser.py`.
 - Host-owned Chrome (fixed port, restarts, leftover Chrome, stale lock, port taken, hold for setup, session tab cleanup) against a fake Chrome process: `uv run --no-sync pytest tests/host/test_chrome_browser_host.py tests/runner/test_chrome_browser_state.py`.
 - Server relay, owner-only access and the offline close: `uv run --no-sync pytest tests/server/routes/test_chrome_browser_attach.py`.
-- Pane, protocol and rail wiring: `pnpm --filter web test src/components/ChromeBrowserPane src/shell/WorkspacePanel.test.tsx src/shell/workspaceActiveView.test.ts`.
+- Pane, protocol, setup cards, reset and rail wiring: `pnpm --filter web test src/components/ChromeBrowserPane src/shell/WorkspacePanel.test.tsx src/shell/workspaceActiveView.test.ts`.
+- Offline reset and `--reset-chrome-browser`: `uv run --no-sync pytest tests/host/test_chrome_browser_host.py -k reset`.
+- Real Chrome, opt-in: `OMNIGENT_TEST_CHROME_BINARY=<path to Chrome> uv run --no-sync pytest tests/host/test_chrome_browser_real_chrome.py`. It uses a throwaway profile.
 - Human check: open the tab, load a page from the address bar, click a link, type into a field, scroll, resize the rail, and confirm each shows in the picture. Stop Chrome and confirm the pane says it is reconnecting, then start it again and confirm the picture returns.
 
 ## Gotchas

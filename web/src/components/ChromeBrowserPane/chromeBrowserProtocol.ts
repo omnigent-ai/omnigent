@@ -8,6 +8,8 @@ const WS_CLOSE_OWNER_ONLY = 4403;
 const WS_CLOSE_RUNNER_OFFLINE = 4503;
 /** The server refused the viewer. */
 const WS_CLOSE_POLICY_VIOLATION = 1008;
+/** The host is signing its Chrome profile in; attach again once setup ends. */
+const WS_CLOSE_SETTING_UP = 4409;
 
 export interface ChromeBrowserFrame {
   seq: number;
@@ -170,6 +172,11 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
     };
   }
   return null;
+}
+
+/** Whether a close means the host's browser setup is running, not that the stream failed. */
+export function isSettingUpClose(code: number): boolean {
+  return code === WS_CLOSE_SETTING_UP;
 }
 
 /** Why a connection closed for good; the pane waits for the user instead of dialing again. */
