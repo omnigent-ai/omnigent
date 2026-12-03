@@ -1124,6 +1124,7 @@ describe("kpi keeper revision", () => {
     expect(guide).toMatch(/asks them in that same session, never through the page/);
     expect(guide).toMatch(/Before Go, the space session asks pre-start questions itself/);
     expect(guide).toMatch(/stops waiting for those answers/);
+    expect(guide).toMatch(/triage worker[^.]*so the loop keeps running its passes/);
     expect(guide).not.toMatch(/answer_id|asked_at|respond_to_task/);
   });
 

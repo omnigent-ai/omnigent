@@ -1258,7 +1258,7 @@ describe("task and conversation helpers", () => {
 describe("task guide sections", () => {
   it("preserves the full Hill climber guide byte-for-byte", () => {
     expect(createHash("sha256").update(HILL_CLIMBER_GUIDE).digest("hex")).toBe(
-      "a75726e87f3a0a91d91c1b1a806d445e22500827e30efe3fc151f9793937101f",
+      "ff2a34d0d1dc998a67f1a500100e916dde6a6d28cf556a4b7241f874b2f2ec7f",
     );
   });
 
@@ -1303,6 +1303,17 @@ describe("task guide sections", () => {
     expect(guide).toContain("sys_session_send only reaches direct children");
     expect(guide).toContain("cancel the timer and clear `stall_timer_id`");
     expect(guide).toContain("Check the PR's review status.");
+  });
+
+  it("keeps an explicit approval question apart from a tool's permission prompt", () => {
+    const waiting = waitingOnPersonGuide().join("\n");
+    expect(waiting).toContain(
+      "ask an explicit approve-or-reject question before running it, whatever the session's permission mode",
+    );
+    expect(waiting).toContain("a tool's own permission prompt is not the approval");
+    expect(waiting).toContain(
+      "re-read the task and the records it depends on before acting: if the task was skipped or withdrawn, or what it acts on finished meanwhile, do not act on the answer",
+    );
   });
 
   it("leaves optional slots empty and never rewrites supplied prose or code spans", () => {

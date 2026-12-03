@@ -859,9 +859,9 @@ export function waitingOnPersonGuide(options: WaitingOnPersonGuideOptions = {}):
   return [
     "## Waiting on the person",
     "",
-    "A session that needs the person asks them in that same session, never through the page: for an action that needs approval (a staging deploy, opening a pull request), run it and let Omnigent ask for permission; for a choice or missing information, ask with your harness's question tool (AskUserQuestion, or the question it offers). Before asking, set the task's status to `needs_approval`, `needs_input`, or `blocked`, put a one-line summary of what you ask in `ask`, and set `session_id` to the asking session" +
+    "A session that needs the person asks them in that same session, never through the page, with your harness's question tool (AskUserQuestion, or the question it offers). For an action that needs approval (a staging deploy, opening a pull request), ask an explicit approve-or-reject question before running it, whatever the session's permission mode: a tool's own permission prompt is not the approval, and some sessions run without one. For a choice or missing information, ask the question with its options. Before asking, set the task's status to `needs_approval`, `needs_input`, or `blocked`, put a one-line summary of what you ask in `ask`, and set `session_id` to the asking session" +
       (options.additionalWaitingClause || "") +
-      '. The task then shows in "Waiting on you", where **Answer** opens that session\'s own question or approval. Once answered, move the task on: `running`, then `done`, or `skipped` with the reason in `result`. A refusal means skip it or ask how to continue. ' +
+      '. The task then shows in "Waiting on you", where **Answer** opens that session\'s own question. Once answered, re-read the task and the records it depends on before acting: if the task was skipped or withdrawn, or what it acts on finished meanwhile, do not act on the answer. Then move the task on: `running`, then `done`, or `skipped` with the reason in `result`. A rejection means skip it or ask how to continue. ' +
       (options.preStartAnswer || ""),
     "",
   ];

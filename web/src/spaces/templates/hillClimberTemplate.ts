@@ -1709,7 +1709,7 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
         '"Running the climb" section describes the loop. The person approved the plan, not every step: ' +
         "anything the plan lists as needing approval, and anything that deploys, touches shared, staging or " +
         "production environments, pushes or merges code, or spends significant compute, needs a " +
-        "`needs_approval` task, with the approval asked in the session doing it. A kept change is done only once it " +
+        "`needs_approval` task and an explicit approval question before it runs. A kept change is done only once it " +
         "is reviewed, merged, rolled out and measured where the metric lives, as the guide's \"Shipping a " +
         'win" section says; the loop drives it there and asks the person when it needs them. Run independent hypotheses in ' +
         "parallel through subagents or child sessions whenever you can, as the guide's \"Working in " +

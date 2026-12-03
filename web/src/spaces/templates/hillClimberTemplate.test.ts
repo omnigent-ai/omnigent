@@ -1972,6 +1972,10 @@ describe("hill climber template", () => {
     await waitFor(() => expect(byId("answer-t1")).not.toBeNull());
     expect(byId("needs-t1").textContent).toContain("Awaiting response");
     expect(button("Show what to answer")).toBeUndefined();
+    // The task list's badge and button go to it.
+    button("Review and approve")?.click();
+    expect(document.activeElement).toBe(byId("answer-t1"));
+    expect(byId("needs-t1").classList.contains("flash")).toBe(true);
 
     byId("answer-t1").click();
     expect(pendingInput.shown).toEqual([{ sessionId: "w1", anchor: byId("answer-t1") }]);
@@ -2012,19 +2016,6 @@ describe("hill climber template", () => {
     // The viewer can ask again.
     button("Show what to answer")?.click();
     expect(pendingInput.starts).toBe(2);
-  });
-
-  it("goes from a waiting task in the task list to its Answer", async () => {
-    const { load, pendingInput, ready } = startClimber();
-    await waitFor(() => expect(ready()).toBe(true));
-    await load({ climbs: { c1: CLIMBING }, tasks: { t1: { ...WAITING_TASK, session_id: "w1" } } });
-    await waitFor(() => expect(button("Show what to answer")).toBeDefined());
-    button("Show what to answer")?.click();
-    pendingInput.report(["w1"]);
-    await waitFor(() => expect(byId("answer-t1")).not.toBeNull());
-    button("Review and approve")?.click();
-    expect(document.activeElement).toBe(byId("answer-t1"));
-    expect(byId("needs-t1").classList.contains("flash")).toBe(true);
   });
 
   it("shows an example climb in a template preview, with its controls off", async () => {
@@ -2148,7 +2139,11 @@ describe("hill climber revision", () => {
       guide.indexOf("## Running the climb"),
     );
     expect(waitingSection).toMatch(/asks them in that same session, never through the page/);
-    expect(waitingSection).toMatch(/let Omnigent ask for permission/);
+    expect(waitingSection).toMatch(
+      /explicit approve-or-reject question before running it, whatever the session's permission mode/,
+    );
+    expect(waitingSection).toMatch(/a tool's own permission prompt is not the approval/);
+    expect(waitingSection).toMatch(/re-read the task and the records it depends on before acting/);
     expect(waitingSection).toMatch(/AskUserQuestion/);
     expect(waitingSection).toMatch(/`session_id` to the asking session/);
     expect(waitingSection).toMatch(/Before Go, the space session asks pre-start questions itself/);
@@ -2156,7 +2151,7 @@ describe("hill climber revision", () => {
     expect(guide).not.toMatch(/answer_id|asked_at|respond_to_task/);
     const start =
       HILL_CLIMBER_REVISION.actions?.find((item) => item.name === "start_climb")?.description ?? "";
-    expect(start).toMatch(/approval asked in the session doing it/);
+    expect(start).toMatch(/explicit approval question before it runs/);
   });
 
   it("adopts copied climbs without touching the original loop or timer", () => {
