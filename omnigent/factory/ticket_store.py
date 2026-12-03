@@ -21,6 +21,7 @@ from sqlalchemy import LargeBinary, delete, func, select, type_coerce, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import Session, defer
+from sqlalchemy.orm.attributes import set_committed_value
 
 from omnigent.db.db_models import (
     SqlProject,
