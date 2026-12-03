@@ -50,6 +50,8 @@ export interface Branding {
     main: string | null;
     loading: string | null;
     favicon: string | null;
+    /** Optional sidebar brand mark; the app name or wordmark shows when unset. */
+    sidebar?: string | null;
   };
   powered_by: boolean;
 }
@@ -573,6 +575,7 @@ function parseBranding(raw: unknown): Branding | null {
     main: nonEmpty(rawLogos.main),
     loading: nonEmpty(rawLogos.loading),
     favicon: nonEmpty(rawLogos.favicon),
+    sidebar: nonEmpty(rawLogos.sidebar),
   };
   const branding = {
     app_name: nonEmpty(value.app_name),
@@ -586,6 +589,7 @@ function parseBranding(raw: unknown): Branding | null {
     logos.main === null &&
     logos.loading === null &&
     logos.favicon === null &&
+    logos.sidebar === null &&
     branding.powered_by;
   return isEmpty ? null : branding;
 }

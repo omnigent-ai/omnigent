@@ -28,8 +28,9 @@ export function useHeading(): string {
 }
 
 /** Logo URL for a variant, or null to fall back to the mascot; `loading` falls back to `main`. */
-export function useLogoUrl(variant: "main" | "loading"): string | null {
+export function useLogoUrl(variant: "main" | "loading" | "sidebar"): string | null {
   const { logos } = useBranding();
+  if (variant === "sidebar") return logos.sidebar ?? null;
   return variant === "loading" ? (logos.loading ?? logos.main) : logos.main;
 }
 

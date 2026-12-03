@@ -225,7 +225,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/capabilities";
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
-import { useBranding } from "@/lib/branding";
+import { useBranding, useLogoUrl } from "@/lib/branding";
 import { relativeTime } from "@/lib/relativeTime";
 import { showToast } from "@/components/ui/toast";
 import { showArchiveUndoToast } from "./archiveUndoToast";
@@ -918,6 +918,7 @@ function SidebarImpl({
 }: SidebarProps) {
   const sidebarData = useSidebarData();
   const branding = useBranding();
+  const sidebarLogoUrl = useLogoUrl("sidebar");
   const serverInfo = useServerInfo();
   // Canvas and Usage: the same gates and destinations for the nav links and ⌘K.
   const navDestinations = useSidebarNavDestinations();
@@ -1613,7 +1614,14 @@ function SidebarImpl({
                 componentId="sidebar.home"
                 className="sidebar-brand rounded-none transition-opacity duration-200 ease-[var(--ease-otto)] hover:opacity-70"
               >
-                {branding.app_name ? (
+                {sidebarLogoUrl ? (
+                  <img
+                    src={sidebarLogoUrl}
+                    alt={branding.app_name ?? "Omnigent"}
+                    data-testid="sidebar-logo"
+                    className="h-5 w-auto max-w-40 shrink-0 object-contain"
+                  />
+                ) : branding.app_name ? (
                   <span className="text-[15px] font-semibold tracking-tight">
                     {branding.app_name}
                   </span>
