@@ -1,5 +1,5 @@
 """A session with a level cap starts, copies and messages no other session, and its
-agent's requests to Factory's routes act at its cap.
+agent's requests to Factory's routes act at its cap and never as the project's owner.
 
 Every other session the user has runs at the user's own level, so each way a session
 creates another one, from its parent, its fork source or the session that asked for
@@ -25,6 +25,7 @@ from starlette.requests import Request
 from omnigent.db.db_models import SqlConversation, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
+from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.notifications import FactoryNotifications
 from omnigent.factory.ticket_store import (
@@ -576,6 +577,96 @@ async def test_factory_routes_act_at_a_capped_sessions_level(
     assert created.status_code in (200, 201), created.text
     started = await _start(client, project_id, identity_id, uncapped)
     assert started.status_code == 200, started.text
+
+
+def _record_owner_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str | None, str | None, int | None, bool]]:
+    """Record each Factory caller whose ``is_owner`` is read: its source session, user,
+    cap and the answer."""
+    checks: list[tuple[str | None, str | None, int | None, bool]] = []
+    is_owner = FactoryCaller.is_owner.fget
+    assert is_owner is not None
+
+    def spy(caller: FactoryCaller) -> bool:
+        owner = is_owner(caller)
+        checks.append((caller.source_session_id, caller.user_id, caller.level_cap, owner))
+        return owner
+
+    monkeypatch.setattr(FactoryCaller, "is_owner", property(spy))
+    return checks
+
+
+async def _identities(
+    client: httpx.AsyncClient,
+    project_id: str,
+    agent: dict[str, str],
+    how: str,
+    **query: Any,
+) -> list[dict[str, Any]]:
+    """The project's identities as the session in *agent* lists them, over HTTP or
+    through the tools."""
+    if how == "http":
+        listed = await client.get(
+            f"/v1/projects/{project_id}/identities",
+            params={key: json.dumps(value) for key, value in query.items()},
+            headers=agent,
+        )
+        assert listed.status_code == 200, listed.text
+        return listed.json()["data"]
+    failed, output = await _call(client, agent, "identity_list", **query)
+    assert not failed, output
+    return output["data"]
+
+
+@pytest.mark.parametrize("cap", [LEVEL_EDIT, LEVEL_READ], ids=["editor", "viewer"])
+async def test_a_capped_session_running_as_the_owner_is_never_the_owner(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    cap: int,
+) -> None:
+    """A turn someone outside the project starts runs as the owner's user, at its
+    session's cap. That caller is never the owner, over HTTP or through the tools, so
+    owner-only rules and views treat it like anyone else at its level."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    capped = await _created_session(client, db_uri, project_id, cap)
+    uncapped = await _created_session(client, db_uri, project_id, None)
+    checks = _record_owner_checks(monkeypatch)
+    for agent, level_cap, owner in ((capped, cap, False), (uncapped, None, True)):
+        session_id, _token = _session_of(agent)
+        for how in ("http", "tool"):
+            checks.clear()
+            await _identities(client, project_id, agent, how)
+            assert checks and set(checks) == {(session_id, ALICE, level_cap, owner)}, (how, checks)
+
+
+async def test_a_capped_session_running_as_the_owner_sees_no_owner_only_settings(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """With owner-only settings redacted, a capped session that runs as the owner lists
+    the roles without those settings or the agent reference, over HTTP and through the
+    tools, while the owner's own session still sees them. The listing asks for the
+    redaction, since a response doesn't redact them by default yet."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    capped = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+    uncapped = await _created_session(client, db_uri, project_id, None)
+    for how in ("http", "tool"):
+        shown = await _identities(client, project_id, capped, how, redact_owner_settings=True)
+        assert {role["name"] for role in shown} == {"Lead", "Reviewer"}, (how, shown)
+        for role in shown:
+            assert "agent_id" not in role and role["session_overrides"] == {}, (how, role)
+        written = json.dumps(shown)
+        assert IDENTITY_AGENT_ID not in written and "/work/reviewer" not in written, (how, shown)
+        owned = await _identities(client, project_id, uncapped, how, redact_owner_settings=True)
+        [reviewer] = [role for role in owned if role["name"] == "Reviewer"]
+        assert reviewer["agent_id"] == IDENTITY_AGENT_ID, (how, reviewer)
+        assert reviewer["session_overrides"] == {"workspace": "/work/reviewer"}, (how, reviewer)
 
 
 async def test_an_identity_session_cant_be_capped(
