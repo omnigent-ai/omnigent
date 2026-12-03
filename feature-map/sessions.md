@@ -1081,13 +1081,6 @@ to switch, or press Escape to cancel.
 
 ## Driving it with the repro environment
 
-For the Factory board's gates, draft retention, ticket creation/search/detail and
-linked-session navigation, the focused non-browser contract is
-`pnpm --dir web exec vitest run src/projectHome/FactoryTicketBoard.test.tsx`.
-This command needs no running server. The board requires runtime
-`factory_available` and an opted-in project. UI-only
-feature overrides cannot enable unavailable ticket routes.
-
 Preconditions: a running instance (`verify-env start`, then `verify-env
 doctor`), the built web UI, and at least one session (the `seeded_session`
 fixture creates one). Run each test through the instance:
@@ -1100,6 +1093,13 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
 Tests that stop a runner, restart the server, or read the database cannot run
 through `verify-env run`. They are marked "own environment" below; run them with
 plain `uv run pytest`, which starts a private server for the test.
+
+For the Factory board's gates, draft retention, ticket creation/search/detail and
+linked-session navigation, the focused non-browser contract is
+`pnpm --dir web exec vitest run src/projectHome/FactoryTicketBoard.test.tsx`.
+This command needs no running server. The board requires runtime
+`factory_available` and an opted-in project. UI-only
+feature overrides cannot enable unavailable ticket routes.
 
 - **`session-grid` (browser contract):**
   `tests/browser_ui/chat/test_session_grid.py` drives sidebar drops, previews,
