@@ -736,7 +736,11 @@ class SqlAlchemyProjectTicketStore:
     def awaiting_worker(
         self, project_id: str, ticket_id: str, *, session_id: str | None = None
     ) -> bool:
-        """Whether a handed-off comment awaits this session (or any worker when omitted)."""
+        """Whether a handed-off comment awaits this session (or any worker when omitted).
+
+        Reads the same newest pages a reply settles, so it agrees with what the
+        session's next reply would answer.
+        """
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return False
@@ -1142,26 +1146,38 @@ def _latest_event_query(key: tuple[int, str, str], kind: str) -> Any:
 
 def _awaiting_events(
     session: Session, key: tuple[int, str, str], *, before: int | None = None, lock: bool = False
-):
-    """Walk each delivery-state index range in bounded position pages."""
+) -> list[SqlProjectTicketEvent]:
+    """The ticket's newest handed-off comments: one page of at most
+    :data:`EVENT_PAGE_MAX` in each delivery state.
+
+    Each page is one statement on its state's range of
+    ``ix_project_ticket_events_notification``, read newest first, so the work doesn't
+    grow with the ticket's history. Older handoffs past a page wait until newer ones
+    are answered and they come into it.
+    """
+    rows: list[SqlProjectTicketEvent] = []
     for state in (NOTIFICATION_AWAITING_WORKER, NOTIFICATION_HANDOFF_PENDING):
-        after = -1
-        while True:
-            stmt = select(SqlProjectTicketEvent).where(
-                *_awaiting_filter(key),
-                SqlProjectTicketEvent.notification_state == state,
-                SqlProjectTicketEvent.position > after,
+        stmt = select(SqlProjectTicketEvent).where(
+            *_awaiting_filter(key),
+            SqlProjectTicketEvent.notification_state == state,
+        )
+        if before is not None:
+            stmt = stmt.where(SqlProjectTicketEvent.position < before)
+        # MySQL must use this state's index range, so a locked read locks only the
+        # rows it returns.
+        stmt = (
+            stmt.with_hint(
+                SqlProjectTicketEvent,
+                "FORCE INDEX (ix_project_ticket_events_notification)",
+                "mysql",
             )
-            if before is not None:
-                stmt = stmt.where(SqlProjectTicketEvent.position < before)
-            stmt = stmt.order_by(SqlProjectTicketEvent.position).limit(EVENT_PAGE_MAX)
-            if lock:
-                stmt = stmt.with_for_update()
-            rows = list(session.scalars(stmt))
-            yield from rows
-            if len(rows) < EVENT_PAGE_MAX:
-                break
-            after = rows[-1].position
+            .order_by(SqlProjectTicketEvent.position.desc(), SqlProjectTicketEvent.id.desc())
+            .limit(EVENT_PAGE_MAX)
+        )
+        if lock:
+            stmt = stmt.with_for_update()
+        rows += session.scalars(stmt)
+    return rows
 
 
 def _settle_handoffs(
@@ -1169,7 +1185,12 @@ def _settle_handoffs(
 ) -> None:
     """Mark the ticket's comments before position *before* that wait on *session_id*
     as answered by it, in the caller's transaction. A comment that no other session
-    still needs to answer stops waiting and is marked queued."""
+    still needs to answer stops waiting and is marked queued.
+
+    Only the newest page in each delivery state is read and locked (see
+    :func:`_awaiting_events`), whoever the comments wait on, so a reply's transaction
+    locks at most ``2 * EVENT_PAGE_MAX`` events.
+    """
     for row in _awaiting_events(session, key, before=before, lock=True):
         recipients = row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("pending", [])
         if session_id not in recipients:
