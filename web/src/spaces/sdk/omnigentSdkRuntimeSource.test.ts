@@ -89,6 +89,8 @@ function loadRuntime(
     document?: Document;
     MutationObserver?: typeof MutationObserver;
     globals?: Record<string, unknown>;
+    /** The frame's timer, for a test that needs to see what the runtime throws from one. */
+    setTimeout?: typeof setTimeout;
   } = {},
 ) {
   const listeners = new Set<(event: WindowMessage) => void>();
@@ -117,7 +119,7 @@ function loadRuntime(
     AbortController,
     crypto,
     TextEncoder,
-    setTimeout,
+    setTimeout: dom.setTimeout ?? setTimeout,
     clearTimeout,
   });
   const sdk = frameWindow.omnigent;
@@ -1027,11 +1029,27 @@ describe("omnigent SDK pending input", () => {
   });
 
   it("tells onError when the viewer did not allow it", async () => {
-    const runtime = loadRuntime();
+    // What the runtime throws from a timer (a subscriber's failing handler) lands here.
+    const uncaught: unknown[] = [];
+    const frameSetTimeout = ((handler: () => void, ms?: number) =>
+      setTimeout(() => {
+        try {
+          handler();
+        } catch (error) {
+          uncaught.push(error);
+        }
+      }, ms)) as typeof setTimeout;
+    const runtime = loadRuntime({ setTimeout: frameSetTimeout });
     const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
     const listener = vi.fn();
     const onError = vi.fn();
 
+    // The first subscriber's handler throws; the second still hears the failure.
+    const thrown = new Error("handler bug");
+    const failing = vi.fn(() => {
+      throw thrown;
+    });
+    client.sessions.onPendingInputChange(vi.fn(), failing);
     client.sessions.onPendingInputChange(listener, onError);
     await vi.waitFor(() =>
       expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.pendingInput" }),
@@ -1045,7 +1063,9 @@ describe("omnigent SDK pending input", () => {
     await vi.waitFor(() =>
       expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: "PERMISSION_DENIED" })),
     );
+    expect(failing).toHaveBeenCalled();
     expect(listener).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(uncaught).toEqual([thrown]));
   });
 
   it("sends only the session and the anchor's box, and resolves when the host says it closed", async () => {

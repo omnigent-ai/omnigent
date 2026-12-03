@@ -821,8 +821,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         deliverPendingInput((result && result.items) || []);
       }, function (error) {
         pendingInputSubscribing = false;
+        // One listener's failing handler doesn't keep the failure from the others.
         pendingInputListeners.slice().forEach(function (other) {
-          if (other.onError) other.onError(error);
+          if (!other.onError) return;
+          try { other.onError(error); } catch (thrown) { setTimeout(function () { throw thrown; }, 0); }
         });
       });
     }

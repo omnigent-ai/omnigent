@@ -73,8 +73,9 @@ export const MultiQuestionCarousel: Story = {
   play: async ({ canvasElement }) => {
     await userEvent.click(requiredElement(canvasElement, '[data-testid="ask-user-question-next"]'));
     // Input IDs are scoped to the form, so the options are found by their visible labels.
-    await userEvent.click(within(canvasElement).getByLabelText("Loading"));
-    await userEvent.click(within(canvasElement).getByLabelText("Error"));
+    // Each label also holds its description, so match its start.
+    await userEvent.click(within(canvasElement).getByLabelText(/^Loading/));
+    await userEvent.click(within(canvasElement).getByLabelText(/^Error/));
   },
 };
 
