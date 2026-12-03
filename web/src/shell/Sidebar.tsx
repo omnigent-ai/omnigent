@@ -1397,20 +1397,26 @@ function SidebarImpl({
   const prefersReducedMotion =
     typeof window !== "undefined" &&
     window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-  // A dismissed peek card drops back into the flow at width 0; animating that
-  // width would push the chat aside, so the motion returns a frame later.
+  // A dismissed peek card drops back into the flow at width 0, and entering
+  // Settings pins the sidebar open beside its first frame. Animating either
+  // width would push the main pane aside, so the motion returns a frame later.
   const [lastPeek, setLastPeek] = useState(Boolean(peek));
-  const [peekDismissed, setPeekDismissed] = useState(false);
+  const [lastInSettings, setLastInSettings] = useState(inSettings);
+  const [motionPaused, setMotionPaused] = useState(false);
   if (Boolean(peek) !== lastPeek) {
     setLastPeek(Boolean(peek));
-    setPeekDismissed(!peek);
+    setMotionPaused(!peek);
+  }
+  if (inSettings !== lastInSettings) {
+    setLastInSettings(inSettings);
+    if (inSettings) setMotionPaused(true);
   }
   useEffect(() => {
-    if (!peekDismissed) return;
-    const frame = requestAnimationFrame(() => setPeekDismissed(false));
+    if (!motionPaused) return;
+    const frame = requestAnimationFrame(() => setMotionPaused(false));
     return () => cancelAnimationFrame(frame);
-  }, [peekDismissed]);
-  const sidebarMotion = !peek && !peekDismissed && !resizing;
+  }, [motionPaused]);
+  const sidebarMotion = !peek && !motionPaused && !resizing;
 
   // While peeking, leaving the card closes it after a short grace period;
   // re-entering before that fires cancels the close so a wobble doesn't

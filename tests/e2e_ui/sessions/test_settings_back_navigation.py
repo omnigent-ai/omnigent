@@ -120,11 +120,17 @@ def _describe(samples: list[dict[str, Any]]) -> str:
 
 
 def _assert_settings_painted_whole(samples: list[dict[str, Any]]) -> None:
-    """Fail on any frame showing the Settings nav beside an empty main or collapsed sidebar."""
+    """Fail on any Settings frame with an empty main or a layout short of the settled one."""
+    settled = samples[-1]
     half_drawn = [
         sample
         for sample in samples
-        if sample["settingsNav"] and (sample["mainContent"] == "empty" or sample["asideCollapsed"])
+        if sample["settingsNav"]
+        and (
+            sample["mainContent"] == "empty"
+            or sample["asideCollapsed"]
+            or (sample["aside"], sample["main"]) != (settled["aside"], settled["main"])
+        )
     ]
     assert not half_drawn, (
         "Settings painted half-drawn:\n"
@@ -193,7 +199,7 @@ def test_settings_from_collapsed_sidebar_opens_it_before_first_paint(
     page: Page,
     seeded_session: tuple[str, str],
 ) -> None:
-    """Settings never paints beside a collapsed sidebar, and Back collapses it again."""
+    """Settings paints beside the fully open sidebar, and Back collapses it again."""
     base_url, session_id = seeded_session
     _open_conversation(page, base_url, session_id)
     # The collapsed sidebar is aria-hidden, so locate it by CSS rather than role.

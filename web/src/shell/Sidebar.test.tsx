@@ -292,14 +292,14 @@ function renderSidebar(
   config: SidebarConfig = sidebarConfig,
 ) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const tree = () => (
+  const tree = (isOpen = open) => (
     <QueryClientProvider client={qc}>
       <CapabilitiesProvider info={info ?? "loading"}>
         <SidebarDataProvider config={config}>
           <ExtensionCatalogProvider extensions={extensions}>
             <TooltipProvider>
               <MemoryRouter initialEntries={[initialEntry]}>
-                <Sidebar open={open} onClose={onClose} onOpenSearch={onOpenSearch} />
+                <Sidebar open={isOpen} onClose={onClose} onOpenSearch={onOpenSearch} />
               </MemoryRouter>
             </TooltipProvider>
           </ExtensionCatalogProvider>
@@ -309,7 +309,11 @@ function renderSidebar(
   );
   const result = render(tree());
   // Re-render the same tree, as a query does when the hook mocks return new data.
-  return { ...result, queryClient: qc, refresh: () => result.rerender(tree()) };
+  return {
+    ...result,
+    queryClient: qc,
+    refresh: (isOpen?: boolean) => result.rerender(tree(isOpen)),
+  };
 }
 
 // Session scope lives in the Sessions heading's filter menu; pick an option to
@@ -4462,6 +4466,18 @@ describe("Sidebar open/close motion", () => {
     expect(aside).not.toHaveClass("md:transition-[width,opacity]");
     fireEvent.mouseUp(window);
     expect(aside).toHaveAttribute("data-sidebar-motion");
+  });
+
+  it("opens at full width on entering Settings, then animates again", async () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    const { container, refresh } = renderSidebar(false);
+    const aside = container.querySelector("aside.conversations-sidebar")!;
+    fireEvent.click(screen.getByTestId("sidebar-profile-settings"));
+    // AppShell pins the sidebar open for the Settings nav before the first paint.
+    refresh(true);
+    expect(aside).not.toHaveAttribute("data-collapsed");
+    expect(aside).not.toHaveClass("md:transition-[width,opacity]");
+    await waitFor(() => expect(aside).toHaveClass("md:transition-[width,opacity]"));
   });
 });
 
