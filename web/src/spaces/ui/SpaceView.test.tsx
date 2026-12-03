@@ -125,6 +125,17 @@ describe("a space beside a session", () => {
     expect(onReload).toHaveBeenCalledTimes(1);
   });
 
+  it("shows the error and Retry when refreshing the page fails, though its old content is still there", async () => {
+    renderView();
+    await screen.findByTestId("space-frame");
+    vi.mocked(getSpaceContent).mockRejectedValueOnce(new Error("upstream exploded"));
+    act(() => frameProps?.onRevisionChanged());
+    expect(await screen.findByText("Couldn’t load the space")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByTestId("space-frame")).toHaveTextContent("<p>board</p>");
+  });
+
   it("tells a used page about a newer version the space names, without any notice from the page", async () => {
     const onReload = vi.fn();
     const view = (space: Space) => (

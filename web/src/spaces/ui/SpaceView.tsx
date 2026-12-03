@@ -113,17 +113,18 @@ function PublishedSpace({
     if (content.data && !content.isPlaceholderData) onContentLoaded?.(content.data);
   }, [content.data, content.isPlaceholderData, onContentLoaded]);
 
+  // A used page keeps its frame when a refresh fails: the error would replace it and lose the draft.
+  if (content.isError && usedContent === undefined) {
+    return (
+      <SpaceErrorNotice
+        className="m-3"
+        title="Couldn’t load the space"
+        error={content.error}
+        onRetry={() => void content.refetch()}
+      />
+    );
+  }
   if (shownContent === undefined) {
-    if (content.isError) {
-      return (
-        <SpaceErrorNotice
-          className="m-3"
-          title="Couldn’t load the space"
-          error={content.error}
-          onRetry={() => void content.refetch()}
-        />
-      );
-    }
     return (
       <div className="flex min-h-60 flex-1 items-center justify-center gap-2 text-ui text-muted-foreground">
         <Loader2Icon className="size-4 animate-spin" />
