@@ -807,9 +807,10 @@ def test_an_agents_label_values_are_stored_redacted_and_audited(
         assert secret not in _stored(factory, project, filed["id"])
         previous_ask = refreshed["ask"]
 
-    tickets.update_ticket(
+    keyed = tickets.update_ticket(
         factory, agent, filed["id"], add_labels=[{"key": SECRET, "value": SECRET}]
     )
+    assert {"key": SECRET, "value": "[REDACTED]"} in keyed["labels"]
     audit = _events(factory, project, filed["id"])[-1]["payload"]["redacted"]
     assert audit == _audit("label:0")
     assert SECRET not in repr(audit)
