@@ -85,12 +85,6 @@ describe("useSessionNumberHotkeys", () => {
     expect(steps).toEqual(["switch b /c/x", "navigate /c/b"]);
   });
 
-  it("switches nothing for the session the window shows", () => {
-    render(ids, "/c/b");
-    press("2");
-    expect(steps).toEqual([]);
-  });
-
   it("Cmd+3 opens the third pinned session", () => {
     render(ids);
     press("3");
@@ -161,6 +155,7 @@ describe("useSessionNumberHotkeys", () => {
     render(ids, "/c/a");
     const e = press("1");
     expect(navigate).not.toHaveBeenCalled();
+    expect(steps).toEqual([]);
     expect(e.defaultPrevented).toBe(true); // but still suppresses native tab-switch
   });
 
