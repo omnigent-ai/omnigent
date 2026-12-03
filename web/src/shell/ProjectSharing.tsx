@@ -371,6 +371,10 @@ export function ProjectReviewersSection({ projectId }: { projectId: string }) {
         <code className="text-xs">approved</code> on its ticket. With none picked, the persona named
         Reviewer can. The owner always can.
       </p>
+      <p className="text-muted-foreground text-sm" data-testid="reviewers-hint">
+        Once you pick personas, only those listed can approve: removing Reviewer takes its approval
+        away, and if every listed persona is deleted, only the owner can approve.
+      </p>
       {isOwner && addable.length > 0 && (
         <form onSubmit={onSubmit} className="flex gap-2">
           <Select value={draft} onValueChange={setDraft}>

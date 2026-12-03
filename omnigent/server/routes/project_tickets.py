@@ -685,7 +685,7 @@ def create_project_tickets_router(
         - ``product-ok``: a product approver only, never an agent.
         - ``approved`` and other repositories' ``approved-<repo>``: people other than the
           owner are refused (the Reviewer's session is checked separately).
-        - ``kind``: the orchestrator, the Reviewer, the owner or a product approver,
+        - ``kind``: the orchestrator, a reviewer persona, the owner or a product approver,
           so a worker or member can't relabel a feature as a fix.
         """
         keys = (
@@ -731,14 +731,16 @@ def create_project_tickets_router(
                 context = await review_context(request, project_id, who)
                 router = await router_session_id(request.app, project, restore=False)
                 allowed = who.session_id is not None and (
-                    who.session_id == router or (context is not None and context[3])
+                    who.session_id == router
+                    or (context is not None and context[3])
+                    or await is_approving_session(request, project_id, who)
                 )
             else:
                 allowed = who.user_id in approvers
             if not allowed:
                 raise OmnigentError(
-                    "Only the project's router (its Lead by default), the Reviewer or a product "
-                    "approver can set `kind`",
+                    "Only the project's router (its Lead by default), a Reviewer persona or a "
+                    "product approver can set `kind`",
                     code=ErrorCode.FORBIDDEN,
                 )
             kind = product_approval.ticket_kind(after_labels)
@@ -869,6 +871,9 @@ def create_project_tickets_router(
             if author_is_reviewer
             else superseding_sha(text, approved, other_repository_approvals(ticket.get("labels")))
         )
+        # A listed reviewer persona citing another commit doesn't withdraw an approval either.
+        if newer is not None and await is_approving_session(request, project_id, who):
+            newer = None
         if newer is not None:
             assert approved is not None
             stage_ids = [stage["id"] for stage in board["stages"]]

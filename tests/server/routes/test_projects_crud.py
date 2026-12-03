@@ -2313,6 +2313,65 @@ async def test_a_listed_second_reviewer_persona_sets_and_clears_approved(
     assert await label({"labels": [{"key": "approved-docs", "value": "b" * 40}]}, managed) == 200
 
 
+async def test_a_listed_reviewers_own_comment_keeps_its_approval_and_it_may_set_kind(
+    project_client: httpx.AsyncClient,
+) -> None:
+    """A listed reviewer citing another commit keeps its approval; a worker's comment clears it."""
+    created = (await project_client.post("/v1/projects", json={"name": "Cited SHAs"})).json()
+    path = f"/v1/projects/{created['id']}"
+
+    async def persona(name: str) -> dict[str, Any]:
+        made = await project_client.post(
+            f"{path}/identities", json={"name": name, "instructions": "x"}
+        )
+        assert made.status_code in (200, 201), made.text
+        return made.json()
+
+    reviewer, managed, builder = [
+        await persona(name) for name in ("Reviewer", "Managed Reviewer", "Builder")
+    ]
+    listed = {"reviewer_identities": [reviewer["id"], managed["id"]]}
+    assert (await project_client.patch(path, json={"config": listed})).status_code == 200
+
+    def as_session(identity: dict[str, Any]) -> dict[str, str]:
+        return {ORCHESTRATION_SOURCE_HEADER: identity["active_session_id"]}
+
+    ticket = (await project_client.post(f"{path}/tickets", json={"title": "Change"})).json()
+    ticket_path = f"{path}/tickets/{ticket['id']}"
+    approved, base = "a" * 40, "b" * 40
+    approval = {"key": "approved", "value": approved}
+
+    async def labels() -> dict[str, str | None]:
+        current = (await project_client.get(ticket_path)).json()["labels"]
+        return {label["key"]: label.get("value") for label in current}
+
+    set_approved = await project_client.patch(
+        ticket_path, json={"labels": [approval]}, headers=as_session(managed)
+    )
+    assert set_approved.status_code == 200, set_approved.text
+    cited = await project_client.post(
+        f"{ticket_path}/comments",
+        json={"text": f"Checked against base {base}; approving {approved}."},
+        headers=as_session(managed),
+    )
+    assert cited.status_code == 201, cited.text
+    assert (await labels()).get("approved") == approved
+
+    # A listed reviewer may correct `kind`; a worker still can't.
+    kind = [approval, {"key": "kind", "value": "fix"}]
+    for identity, status in ((builder, 403), (managed, 200)):
+        relabel = await project_client.patch(
+            ticket_path, json={"labels": kind}, headers=as_session(identity)
+        )
+        assert relabel.status_code == status, relabel.text
+
+    rebased = await project_client.post(
+        f"{ticket_path}/comments", json={"text": f"Rebased to {base}"}, headers=as_session(builder)
+    )
+    assert rebased.status_code == 201, rebased.text
+    assert "approved" not in await labels()
+
+
 async def test_a_role_keeps_a_stored_scope_its_session_never_sees(
     project_client: httpx.AsyncClient,
 ) -> None:

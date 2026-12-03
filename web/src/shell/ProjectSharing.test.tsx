@@ -169,6 +169,9 @@ describe("ProjectReviewersSection", () => {
     await waitFor(() =>
       expect(screen.getByTestId("reviewer-list").textContent).toBe("Reviewer (default)"),
     );
+    expect(screen.getByTestId("reviewers-hint").textContent).toContain(
+      "only those listed can approve",
+    );
     await user.click(await screen.findByRole("combobox", { name: "Persona to add as a reviewer" }));
     expect(screen.queryByRole("option", { name: "Lead" })).toBeNull();
     await user.click(screen.getByRole("option", { name: "Managed Reviewer" }));
