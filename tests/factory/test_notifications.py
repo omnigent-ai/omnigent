@@ -986,7 +986,7 @@ async def test_background_recovery_reads_nothing_while_disabled(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["create", "enter"])
+@pytest.mark.parametrize("phase", ["create", "enter", "storage"])
 async def test_background_provider_outage_isolated_and_aged_events_expire(
     board: _Board,
     monkeypatch: pytest.MonkeyPatch,
@@ -1021,6 +1021,14 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
         return scope(workspace)
 
     monkeypatch.setattr(background, "_provider", provider)
+    read_events = board.factory.tickets.notification_events
+
+    def storage(events):
+        if phase == "storage" and current_workspace_id() == 7:
+            raise envelope.EnvelopeCipherUnavailableError("private storage details")
+        return read_events(events)
+
+    monkeypatch.setattr(board.factory.tickets, "notification_events", storage)
     assert await board.worker.run_pass()
     assert {turn.workspace_id for turn in board.sent.turns} == {0, 9}
     assert set(visited) == {0, 7, 9}
@@ -1034,7 +1042,9 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
     assert not await board.worker.run_pass()
     with workspace_scope(7):
         assert board.states(project, ticket) == [NOTIFICATION_DIGEST]
-    assert "workspace 7" in caplog.text and "private principal details" not in caplog.text
+    assert "private principal details" not in caplog.text
+    assert "private storage details" not in caplog.text
+    assert ("storage unavailable" if phase == "storage" else "workspace 7") in caplog.text
     monkeypatch.setattr(background, "_provider", None)
     assert not await board.worker.run_pass()
     assert {turn.workspace_id for turn in board.sent.turns} == {0, 9}
