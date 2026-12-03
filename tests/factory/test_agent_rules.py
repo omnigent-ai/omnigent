@@ -34,16 +34,42 @@ from omnigent.stores.project_store.access import DefaultProjectAccessProvider
         ("cursor", "auto", {}, None, False),
         ("cursor", "unknown", {}, None, False),
         ("cursor", "ask", {}, None, True),
+        ("claude-sdk", None, {}, None, False),
+        ("claude-sdk", "auto", {}, None, False),
+        ("claude-sdk", "default", {}, None, True),
+        ("claude-sdk", "acceptEdits", {}, None, True),
+        ("claude-sdk", "plan", {}, None, True),
+        ("claude-sdk", "unknown", {}, None, False),
+        ("claude-sdk", ["default"], {}, None, False),
+        ("claude-sdk", {}, {}, None, False),
+        ("codex", "default", {}, None, False),
+        ("kimi", None, {}, None, False),
+        ("antigravity", None, {}, None, False),
+        ("omnigent", None, {}, None, False),
+        ("open-responses", None, {}, None, False),
+        ("databricks", None, {}, None, False),
+        ("acp", None, {}, None, True),
+        ("acp", "auto", {}, None, True),
+        ("acp", "bypassPermissions", {}, None, False),
+        ("acp:example", None, {}, None, True),
+        ("grok", None, {}, None, True),
+        ("jcode", None, {}, None, True),
+        ("copilot", None, {}, None, True),
+        ("goose", None, {}, None, True),
+        ("qwen", None, {}, None, True),
+        ("pi", None, {}, None, True),
+        ("hermes", None, {}, None, True),
+        ("openai-agents-sdk", None, {}, None, True),
     ],
 )
 def test_uploaded_role_launch_settings_are_validated_together(
     harness: str,
-    mode: str | None,
+    mode: object,
     labels: dict[str, str],
     launch_args: list[str] | None,
     allowed: bool,
 ) -> None:
-    config = {"harness": harness}
+    config: dict[str, object] = {"harness": harness}
     if mode is not None:
         config["permission_mode"] = mode
     spec = AgentSpec(
@@ -61,17 +87,26 @@ def test_uploaded_role_launch_settings_are_validated_together(
 
 
 @pytest.mark.parametrize("sub_agent", [False, True])
-@pytest.mark.parametrize("mode", [None, "ask"])
+@pytest.mark.parametrize(
+    ("harness", "mode", "allowed"),
+    [
+        ("cursor", None, False),
+        ("cursor", "ask", True),
+        ("claude-sdk", None, False),
+        ("claude-sdk", "default", True),
+        ("codex", "default", False),
+    ],
+)
 @pytest.mark.parametrize("harness_source", ["executor-type", "session-override"])
-def test_role_cursor_permission_uses_the_effective_harness(
-    harness_source: str, mode: str | None, sub_agent: bool
+def test_role_sdk_permission_uses_the_effective_harness(
+    harness_source: str, harness: str, mode: str | None, allowed: bool, sub_agent: bool
 ) -> None:
     config = {} if mode is None else {"permission_mode": mode}
     effective = AgentSpec(
         spec_version=1,
         name="worker",
         executor=ExecutorSpec(
-            type="cursor" if harness_source == "executor-type" else "omnigent",
+            type=harness if harness_source == "executor-type" else "claude-native",
             config=config,
         ),
     )
@@ -79,14 +114,14 @@ def test_role_cursor_permission_uses_the_effective_harness(
         AgentSpec(
             spec_version=1,
             name="parent",
-            executor=ExecutorSpec(type="omnigent"),
+            executor=ExecutorSpec(type="claude-native"),
             sub_agents=[effective],
         )
         if sub_agent
         else effective
     )
-    override = "cursor" if harness_source == "session-override" else None
-    if mode == "ask":
+    override = harness if harness_source == "session-override" else None
+    if allowed:
         assert (
             require_spec_keeps_approval(
                 spec,

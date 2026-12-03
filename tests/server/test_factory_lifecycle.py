@@ -480,7 +480,12 @@ async def test_role_continuations_detach_only_deleted_identities(
     identities = app.state.factory.identities
     identity = identities.create_identity(project_id, actor_user_id=None, name="Reviewer")
     store = SqlAlchemyConversationStore(db_uri)
-    source_id = await create_placed_session(client, store, host=False)
+    source_id = await create_placed_session(
+        client,
+        store,
+        host=False,
+        executor={"config": {"harness": "claude-sdk", "permission_mode": "default"}},
+    )
     store.set_conversation_project(source_id, project_id)
     store.update_conversation(
         source_id,
