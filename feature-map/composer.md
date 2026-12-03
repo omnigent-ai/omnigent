@@ -529,8 +529,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - Type `@` mid-sentence and pick a session, a subagent of this session, or (in a
   native coding-agent session) a file or folder; the pick becomes a pill in the
   sentence. Send it, then click the session pill in the sent message to open
-  that session. From the file viewer, **Attach to agent** adds a file token to
-  the end of the draft.
+  that session. Copying a sent prompt or copying/cutting a composer range and
+  pasting into the main composer, New Chat, or a grid-cell side chat keeps pills
+  where tagging is allowed. From the file viewer, **Attach to agent** adds a
+  file token to the end of the draft.
 - Send while the agent is working to queue a message, then steer it.
 - Hover one of your sent messages and click Edit and resend (pencil) to copy
   its text into the message box, revise, and send it as a new message.

@@ -49,6 +49,7 @@ import {
 import { cn } from "@/lib/utils";
 import { clipboardFiles } from "@/lib/attachments";
 import { copyMentionSelection, readMentionClipboard } from "@/lib/composerMentionClipboard";
+import { sessionClipboardKey } from "@/lib/sessionClipboardKey";
 
 import type {
   ComposerEditorSurface,
@@ -834,7 +835,11 @@ function CodeMirrorComposer({
                   clipboardFiles(clipboard).length === 0 &&
                   !capability.isLargePasteAttachment?.(clipboard)
                 ) {
-                  const draft = readMentionClipboard(text, clipboard.getData("text/html"));
+                  const draft = readMentionClipboard(
+                    text,
+                    clipboard.getData("text/html"),
+                    sessionClipboardKey(),
+                  );
                   if (draft && capability.paste(surfaceRef.current!, draft)) {
                     pasteEvent.preventDefault();
                     return true;

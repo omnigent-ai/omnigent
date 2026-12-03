@@ -727,24 +727,18 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
   };
 
   const clipboardMentions: MentionBrowser["clipboardMentions"] = {
-    mentions: {
-      files: mentionedItems,
-      sessions: mentionedSessions,
-      attachments: mentionedAttachments,
-    },
+    mentions: hasReplyQuotes
+      ? undefined
+      : {
+          files: mentionedItems,
+          sessions: mentionedSessions,
+          attachments: mentionedAttachments,
+        },
     isLargePasteAttachment,
     paste: (target, draft) => {
       if (hasReplyQuotes) return false;
       const owned = mergeTags(activeRef.current, releasedRef.current);
-      const activeIds = new Set(activeRef.current.sessions.map((session) => session.id));
-      const sessions = sessionMentionsEnabled
-        ? draft.mentions.sessions.filter((session) => {
-            if (activeIds.has(session.id)) return true;
-            if (activeIds.size >= SESSION_MENTION_CAP) return false;
-            activeIds.add(session.id);
-            return true;
-          })
-        : [];
+      const sessions = sessionMentionsEnabled ? draft.mentions.sessions : [];
       const files = fileMentionsEnabled ? draft.mentions.files : [];
       if (!files.length && !sessions.length) return false;
       const allowed = new Set([...files.map(fileMentionToken), ...sessions.map(sessionTagToken)]);

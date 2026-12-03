@@ -9,13 +9,16 @@ import {
 } from "@codemirror/commands";
 import { Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { act, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, waitFor } from "@testing-library/react";
 import userEvents from "@testing-library/user-event";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import { MENTION_TOKEN_CLASS } from "@/components/composer/MentionTokenOverlay";
 import { insertComposerText, insertPastedText } from "@/lib/composerText";
 import { quoteLine } from "@/lib/replyDraftDocument";
+import { useMentionBrowser } from "@/hooks/useMentionBrowser";
+import { readMentionClipboard } from "@/lib/composerMentionClipboard";
+import { sessionClipboardKey } from "@/lib/sessionClipboardKey";
 import { CodeMirrorComposerInput } from "./testing/codeMirrorComposer";
 import { COMPOSER_EDITING_KEYMAP, leadingCommandSpan } from "./CodeMirrorComposerInput";
 import {
@@ -845,21 +848,40 @@ describe("CodeMirrorComposerInput reply quotes", () => {
   });
 
   it("copies, drags and cuts quotes as markdown", () => {
-    const value = lines("Intro", b, "Reply");
-    const markdown = lines("Intro", "> Beta", "> more", "Reply");
-    const { content, caretAt, target, run } = mountQuotes(value);
-    act(() => target().focus());
-    caretAt(0, value.length);
-    const setData = vi.fn();
-    fireEvent.copy(content, { clipboardData: { setData, clearData: vi.fn() } });
-    expect(setData).toHaveBeenLastCalledWith("text/plain", markdown);
-    fireEvent.dragStart(content, { dataTransfer: { setData } });
-    expect(setData).toHaveBeenLastCalledWith("Text", markdown);
-    fireEvent.cut(content, { clipboardData: { setData, clearData: vi.fn() } });
-    expect(setData).toHaveBeenLastCalledWith("text/plain", markdown);
-    expect(target().value).toBe("");
-    run(undo);
-    expect(target().value).toBe(value);
+    const value = lines("Intro", b, "Reply @readme.md");
+    const markdown = lines("Intro", "> Beta", "> more", "Reply @readme.md");
+    const { result } = renderHook(() =>
+      useMentionBrowser({
+        mention: null,
+        setMention: () => {},
+        mentionEntries: [],
+        text: value,
+        setText: () => {},
+        textareaRef: { current: null },
+        hasReplyQuotes: true,
+        initialMentions: { files: [{ path: "readme.md", isDir: false }], sessions: [] },
+      }),
+    );
+    const { content, caretAt, target, run } = mountQuotes(value, {
+      mentionTokens: ["@readme.md"],
+      clipboardMentions: result.current.clipboardMentions,
+    });
+    try {
+      act(() => target().focus());
+      caretAt(0, value.length);
+      const setData = vi.fn();
+      fireEvent.copy(content, { clipboardData: { setData, clearData: vi.fn() } });
+      expect(setData).toHaveBeenLastCalledWith("text/plain", markdown);
+      fireEvent.dragStart(content, { dataTransfer: { setData } });
+      expect(setData).toHaveBeenLastCalledWith("Text", markdown);
+      fireEvent.cut(content, { clipboardData: { setData, clearData: vi.fn() } });
+      expect(setData).toHaveBeenLastCalledWith("text/plain", markdown);
+      expect(target().value).toBe("");
+      run(undo);
+      expect(target().value).toBe(value);
+    } finally {
+      document.getSelection()?.removeAllRanges();
+    }
   });
 
   it("strips tokens from a paste the composer inserts itself", () => {
@@ -899,9 +921,9 @@ describe("mention clipboard events", () => {
   const mentions = { files: [{ path: "readme.md", isDir: false }], sessions: [] };
   const html =
     '<span data-omnigent-token="@readme.md" data-omnigent-mention="[Attached: readme.md]">@readme.md</span>';
-  const data = (text = "@readme.md", items: unknown[] = []) => ({
+  const data = (text = "@readme.md", items: unknown[] = [], htmlText = html) => ({
     items,
-    getData: (type: string) => (type === "text/plain" ? text : html),
+    getData: (type: string) => (type === "text/plain" ? text : htmlText),
     setData: vi.fn(),
     clearData: vi.fn(),
   });
@@ -987,10 +1009,31 @@ describe("mention clipboard events", () => {
     const transfer =
       kind === "file"
         ? data("@readme.md", [{ kind: "file", getAsFile: () => file }])
-        : data("x".repeat(4000));
+        : data(`${"x".repeat(4000)} @readme.md`, [], `${"x".repeat(4000)} ${html}`);
+    expect(
+      readMentionClipboard(
+        transfer.getData("text/plain"),
+        transfer.getData("text/html"),
+        sessionClipboardKey(),
+      ),
+    ).not.toBeNull();
     fireEvent.paste(content, { clipboardData: transfer });
     expect(onPaste).toHaveBeenCalledOnce();
     expect(clipboardMentions.paste).not.toHaveBeenCalled();
+  });
+
+  it.each([null, "wrong-key"])("pastes a session with an untrusted key as plain text", (key) => {
+    const clipboardMentions = capability();
+    const onPaste = vi.fn((event: ComposerPasteEvent) => {
+      insertPastedText(event);
+    });
+    const { content, target } = mount({ onPaste, clipboardMentions });
+    const attribute = key ? ` data-omnigent-session-key="${key}"` : "";
+    const session = `<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]"${attribute}>@Plan</span>`;
+    fireEvent.paste(content, { clipboardData: data("@Plan", [], session) });
+    expect(clipboardMentions.paste).not.toHaveBeenCalled();
+    expect(onPaste).toHaveBeenCalledOnce();
+    expect(target().value).toBe("@Plan");
   });
 
   it("recovers mentions before normal paste", () => {

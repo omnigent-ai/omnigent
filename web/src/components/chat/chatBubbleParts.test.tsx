@@ -13,6 +13,7 @@ import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import type { ConversationItem } from "@/lib/conversationItems";
 import type { PendingInput } from "@/lib/types";
 import { SESSION_MENTION_HINT } from "@/lib/composerMentions";
+import { sessionClipboardKey } from "@/lib/sessionClipboardKey";
 import { PEER_SESSION_MESSAGES_STORAGE_KEY } from "@/lib/peerSessionMessagePreferences";
 import { formatLocalReviewComments } from "@/lib/localReviewComments";
 import type { Comment } from "@/hooks/useComments";
@@ -283,6 +284,7 @@ describe("UserBubble inline mentions", () => {
       "@src/a.ts",
       "@Alpha *planning*",
     ]);
+    expect(pills[0]).toHaveAttribute("data-omnigent-session-key", sessionClipboardKey());
     expect(pills[1]).toHaveAttribute("data-omnigent-mention", "[Attached: src/a.ts]");
     // Session pills open the tagged session; the pill sits inside the paragraph.
     expect(pills[0]).toHaveAttribute("href", "/c/s_child");
@@ -291,70 +293,70 @@ describe("UserBubble inline mentions", () => {
     );
     expect(screen.queryByText(/Tagged sessions/)).not.toBeInTheDocument();
   });
-});
 
-it("preserves the original file marker on its transcript pill", () => {
-  render(
-    <QueryClientProvider client={new QueryClient()}>
-      <BubbleView
-        bubble={{
-          kind: "user",
-          itemId: "file_copy",
-          content: [{ type: "input_text", text: "[Attached file: src/a.ts]" }],
-        }}
-        isLastAssistant={false}
-      />
-    </QueryClientProvider>,
-  );
-  expect(screen.getByTestId("mention-pill")).toHaveAttribute(
-    "data-omnigent-mention",
-    "[Attached file: src/a.ts]",
-  );
-});
-
-it("exports only a whole selected transcript pill without a mounted composer", () => {
-  render(
-    <QueryClientProvider client={new QueryClient()}>
-      <BubbleView
-        bubble={{
-          kind: "user",
-          itemId: "user_copy",
-          content: [
-            {
-              type: "input_text",
-              text: `[Session: "Plan" id=s_one subagent=no]\n\n${SESSION_MENTION_HINT}`,
-            },
-          ],
-        }}
-        isLastAssistant={false}
-      />
-    </QueryClientProvider>,
-  );
-  const label = screen.getByTestId("mention-pill").querySelector("span")!;
-  const selection = document.getSelection()!;
-  const range = document.createRange();
-  const setData = vi.fn();
-  try {
-    range.setStart(label.firstChild!, 0);
-    range.setEnd(label.firstChild!, 3);
-    selection.removeAllRanges();
-    selection.addRange(range);
-    const partial = fireEvent.copy(label, { clipboardData: { setData } });
-    expect(partial).toBe(true);
-    expect(setData).not.toHaveBeenCalled();
-    range.selectNodeContents(label);
-    selection.removeAllRanges();
-    selection.addRange(range);
-    const full = fireEvent.copy(label, { clipboardData: { setData } });
-    expect(full).toBe(false);
-    expect(setData).toHaveBeenCalledWith("text/plain", "@Plan");
-    expect(setData).toHaveBeenCalledWith(
-      "text/html",
-      expect.stringContaining("data-omnigent-mention"),
+  it("preserves the original file marker on its transcript pill", () => {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <BubbleView
+          bubble={{
+            kind: "user",
+            itemId: "file_copy",
+            content: [{ type: "input_text", text: "[Attached file: src/a.ts]" }],
+          }}
+          isLastAssistant={false}
+        />
+      </QueryClientProvider>,
     );
-  } finally {
-    selection.removeAllRanges();
-  }
+    expect(screen.getByTestId("mention-pill")).toHaveAttribute(
+      "data-omnigent-mention",
+      "[Attached file: src/a.ts]",
+    );
+  });
+
+  it("exports only a whole selected transcript pill without a mounted composer", () => {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <BubbleView
+          bubble={{
+            kind: "user",
+            itemId: "user_copy",
+            content: [
+              {
+                type: "input_text",
+                text: `[Session: "Plan" id=s_one subagent=no]\n\n${SESSION_MENTION_HINT}`,
+              },
+            ],
+          }}
+          isLastAssistant={false}
+        />
+      </QueryClientProvider>,
+    );
+    const label = screen.getByTestId("mention-pill").querySelector("span")!;
+    const selection = document.getSelection()!;
+    const range = document.createRange();
+    const setData = vi.fn();
+    try {
+      range.setStart(label.firstChild!, 0);
+      range.setEnd(label.firstChild!, 3);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      const partial = fireEvent.copy(label, { clipboardData: { setData } });
+      expect(partial).toBe(true);
+      expect(setData).not.toHaveBeenCalled();
+      range.selectNodeContents(label);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      const full = fireEvent.copy(label, { clipboardData: { setData } });
+      expect(full).toBe(false);
+      expect(setData).toHaveBeenCalledWith("text/plain", "@Plan");
+      expect(setData).toHaveBeenCalledWith(
+        "text/html",
+        expect.stringContaining("data-omnigent-mention"),
+      );
+    } finally {
+      selection.removeAllRanges();
+    }
+  });
 });
 
 describe("UserBubble messages from another session", () => {

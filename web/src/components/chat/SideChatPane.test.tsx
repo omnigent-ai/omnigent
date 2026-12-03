@@ -50,6 +50,7 @@ import {
 } from "@/components/composer/engine/codeMirrorComposerLoader";
 import { composerTargetOf } from "@/components/composer/engine/composerInput";
 import { insertComposerText } from "@/lib/composerText";
+import { sessionClipboardKey } from "@/lib/sessionClipboardKey";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import {
   resetDesignOutbox,
@@ -3760,8 +3761,7 @@ describe("side-chat composer engine", () => {
       const editor = screen.getByTestId("side-chat-input");
       const values: Record<string, string> = {
         "text/plain": "Ask @Plan",
-        "text/html":
-          'Ask <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>',
+        "text/html": `Ask <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]" data-omnigent-session-key="${sessionClipboardKey()}">@Plan</span>`,
       };
       fireEvent.paste(editor, {
         clipboardData: { items: [], getData: (type: string) => values[type] ?? "" },
@@ -3788,8 +3788,7 @@ describe("side-chat composer engine", () => {
     const editor = screen.getByTestId("side-chat-input");
     const values: Record<string, string> = {
       "text/plain": "@Plan",
-      "text/html":
-        '<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>',
+      "text/html": `<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]" data-omnigent-session-key="${sessionClipboardKey()}">@Plan</span>`,
     };
     fireEvent.paste(editor, {
       clipboardData: { items: [], getData: (type: string) => values[type] ?? "" },

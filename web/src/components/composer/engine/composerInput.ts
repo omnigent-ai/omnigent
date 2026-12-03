@@ -176,7 +176,7 @@ export interface ComposerInputProps {
   mentionTokens?: readonly string[];
   /** Clipboard support owned by the mention browser; used only by CodeMirror. */
   clipboardMentions?: {
-    mentions: LiveMentions;
+    mentions: LiveMentions | undefined;
     isLargePasteAttachment?: (data: DataTransfer) => boolean;
     paste: (target: ComposerTextTarget, draft: MentionClipboardDraft) => boolean;
   };

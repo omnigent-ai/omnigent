@@ -60,6 +60,7 @@ import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { cn } from "@/lib/utils";
 import { parseMentionPillTitle } from "@/lib/mentionPills";
+import { SESSION_CLIPBOARD_KEY_ATTRIBUTE, sessionClipboardKey } from "@/lib/sessionClipboardKey";
 import { mentionMarkerFor, sessionMentionMarker } from "@/lib/composerMentions";
 import {
   useFileViewer,
@@ -885,11 +886,16 @@ export function SessionMentionPill(props: SessionMentionPillProps) {
   );
 }
 
-function sessionMentionAttributes({ id, isSubagent, mentionTitle }: SessionMentionPillProps) {
+function sessionMentionAttributes({
+  id,
+  isSubagent,
+  mentionTitle,
+}: Pick<SessionMentionPillProps, "id" | "isSubagent" | "mentionTitle">) {
   if (mentionTitle === undefined) return {};
   return {
     "data-omnigent-mention": sessionMentionMarker({ id, title: mentionTitle, isSubagent }),
     "data-omnigent-token": `@${mentionTitle}`,
+    [SESSION_CLIPBOARD_KEY_ATTRIBUTE]: sessionClipboardKey(),
   };
 }
 
@@ -905,7 +911,7 @@ function RoutedSessionMentionPill({
   return (
     <Link
       to={`/c/${encodeURIComponent(id)}`}
-      {...sessionMentionAttributes({ id, isSubagent, mentionTitle, children })}
+      {...sessionMentionAttributes({ id, isSubagent, mentionTitle })}
       data-testid="mention-pill"
       className={cn(MENTION_PILL_CLASS, className)}
       title={isSubagent ? "Subagent" : "Session"}
@@ -925,7 +931,7 @@ function SessionPillLink({
 }: SessionMentionPillProps) {
   return (
     <a
-      {...sessionMentionAttributes({ id, isSubagent, mentionTitle, children })}
+      {...sessionMentionAttributes({ id, isSubagent, mentionTitle })}
       data-testid="mention-pill"
       href={withBasePath(`/c/${encodeURIComponent(id)}`)}
       className={cn(MENTION_PILL_CLASS, className)}

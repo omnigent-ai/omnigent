@@ -1,15 +1,27 @@
-import { describe, expect, it } from "vitest";
-import { copyMentionSelection, readMentionClipboard } from "./composerMentionClipboard";
+import { describe, expect, it, vi } from "vitest";
+import {
+  copyMentionSelection,
+  readMentionClipboard as readClipboard,
+} from "./composerMentionClipboard";
+import { SESSION_CLIPBOARD_KEY_ATTRIBUTE, sessionClipboardKey } from "./sessionClipboardKey";
 import { mergeTaggedDrafts, sessionMentionMarker } from "./composerMentions";
 import { mentionPillMarkdown, parseMentionPillTitle } from "./mentionPills";
 
 const plan = { id: "session_one", title: "Planning session", isSubagent: false };
 const marker = sessionMentionMarker(plan);
 
-function chip(token: string, value: string): string {
+const readMentionClipboard = (text: string, html: string) =>
+  readClipboard(text, html, sessionClipboardKey());
+
+function chip(
+  token: string,
+  value: string,
+  key: string | null = value.startsWith("[Session:") ? sessionClipboardKey() : null,
+): string {
   const element = document.createElement("span");
   element.setAttribute("data-omnigent-token", token);
   element.setAttribute("data-omnigent-mention", value);
+  if (key !== null) element.setAttribute(SESSION_CLIPBOARD_KEY_ATTRIBUTE, key);
   element.textContent = token;
   return element.outerHTML;
 }
@@ -63,6 +75,9 @@ describe("mention clipboard", () => {
     expect(copyMentionSelection(transfer, text, 0, text.length - 3, mentions)).toBe(true);
     expect(data.get("text/plain")).toBe("@Plan.png @Plan @docs/a");
     expect(data.get("text/html")).not.toContain("[Attached:");
+    expect(data.get("text/html")).toContain(
+      `${SESSION_CLIPBOARD_KEY_ATTRIBUTE}="${sessionClipboardKey()}"`,
+    );
     expect(
       readMentionClipboard(data.get("text/plain")!, data.get("text/html")!)?.mentions.sessions[0]
         ?.id,
@@ -80,6 +95,23 @@ describe("mention clipboard", () => {
       "Literal @Planning session\nAsk @Planning session, then @Planning session (other_).",
     );
     expect(draft?.mentions.sessions.map((session) => session.id)).toEqual([plan.id, other.id]);
+  });
+
+  it("requires the profile key for sessions but not for files", () => {
+    const token = "@Planning session";
+    const file = chip("@file.txt", "[Attached: file.txt]");
+    expect(readMentionClipboard(token, chip(token, marker))?.mentions.sessions[0]?.id).toBe(
+      plan.id,
+    );
+    expect(localStorage.getItem("omnigent:session-clipboard-key")).toBe(sessionClipboardKey());
+    for (const key of [null, "wrong-key"]) {
+      const session = chip(token, marker, key);
+      expect(readMentionClipboard(token, session)).toBeNull();
+      const mixed = readMentionClipboard(`${token} @file.txt`, `${session} ${file}`);
+      expect(mixed?.text).toBe(`${token} @file.txt`);
+      expect(mixed?.mentions.sessions).toEqual([]);
+      expect(mixed?.mentions.files[0]?.path).toBe("file.txt");
+    }
   });
 
   it("recovers folders and ranges and derives labels from markers", () => {
@@ -118,7 +150,10 @@ describe("mention clipboard", () => {
       ),
     ).toBeNull();
     expect(
-      readMentionClipboard("@Planning session", chip("@Planning session", `extra ${marker}`)),
+      readMentionClipboard(
+        "@Planning session",
+        chip("@Planning session", `extra ${marker}`, sessionClipboardKey()),
+      ),
     ).toBeNull();
     expect(readMentionClipboard("ordinary", "<p>ordinary</p>")).toBeNull();
   });
@@ -176,5 +211,35 @@ describe("mention clipboard", () => {
         mentions: { files: [{ path: "a", isDir: false }], sessions: [] },
       }).mentions,
     ).not.toHaveProperty("attachments");
+  });
+  it("rejects session chips if a random profile key cannot be generated", () => {
+    const storage = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+    const random = vi.spyOn(crypto, "randomUUID").mockImplementation(() => {
+      throw new Error("unavailable");
+    });
+    try {
+      expect(sessionClipboardKey()).toBe("");
+      expect(
+        readClipboard("@Planning session", chip("@Planning session", marker, ""), ""),
+      ).toBeNull();
+    } finally {
+      storage.mockRestore();
+      random.mockRestore();
+    }
+  });
+
+  it("keeps an in-memory key when storage is unavailable", () => {
+    const getItem = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+    try {
+      const key = sessionClipboardKey();
+      expect(key).toMatch(/^[a-f0-9-]{36}$/);
+      expect(sessionClipboardKey()).toBe(key);
+    } finally {
+      getItem.mockRestore();
+    }
   });
 });

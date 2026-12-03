@@ -174,6 +174,7 @@ import { composerTargetOf } from "@/components/composer/engine/composerInput";
 import { redo, undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import { insertComposerText } from "@/lib/composerText";
+import { sessionClipboardKey } from "@/lib/sessionClipboardKey";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { ATTACHMENT_SIZE_LIMITS_MB } from "@/lib/attachments";
@@ -1174,8 +1175,7 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     const editor = screen.getByLabelText("Message the agent");
     const values: Record<string, string> = {
       "text/plain": "@Plan",
-      "text/html":
-        '<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>',
+      "text/html": `<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]" data-omnigent-session-key="${sessionClipboardKey()}">@Plan</span>`,
     };
     fireEvent.paste(editor, {
       clipboardData: { items: [], getData: (mimeType: string) => values[mimeType] ?? "" },
@@ -1184,6 +1184,7 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     fireEvent.submit(editor.closest("form")!);
     expect(onSend).toHaveBeenCalledOnce();
     expect(onSend.mock.calls[0][0]).toContain("@Plan");
+    expect(onSend.mock.calls[0][0]).toContain("Quoted text");
     expect(onSend.mock.calls[0][0]).not.toContain("[Session:");
   });
 
@@ -1198,8 +1199,7 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     );
     const values: Record<string, string> = {
       "text/plain": "@Plan",
-      "text/html":
-        '<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>',
+      "text/html": `<span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]" data-omnigent-session-key="${sessionClipboardKey()}">@Plan</span>`,
     };
     const input = textarea();
     fireEvent.paste(input, {
@@ -1266,7 +1266,7 @@ describe("Composer @-file mentions with the CodeMirror composer", () => {
     const text = "x".repeat(4000) + " @Plan";
     const values: Record<string, string> = {
       "text/plain": text,
-      "text/html": `${"x".repeat(4000)} <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]">@Plan</span>`,
+      "text/html": `${"x".repeat(4000)} <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=s_one subagent=no]" data-omnigent-session-key="${sessionClipboardKey()}">@Plan</span>`,
     };
     fireEvent.paste(editor, {
       clipboardData: { items: [], getData: (mimeType: string) => values[mimeType] ?? "" },

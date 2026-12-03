@@ -14,6 +14,7 @@ import {
   type LiveMentions,
   type TaggedMentions,
 } from "@/lib/composerMentions";
+import { SESSION_CLIPBOARD_KEY_ATTRIBUTE, sessionClipboardKey } from "@/lib/sessionClipboardKey";
 
 const MARKER_ATTRIBUTE = "data-omnigent-mention";
 const TOKEN_ATTRIBUTE = "data-omnigent-token";
@@ -65,6 +66,11 @@ export function copyMentionSelection(
 ): boolean {
   const tags = composerInlineMentions({ files: mentions.files, sessions: mentions.sessions }, null);
   const markers = new Map(tags.map(({ token, marker }) => [token, marker]));
+  const sessions = new Set(
+    composerInlineMentions({ files: [], sessions: mentions.sessions }, null).map(
+      ({ token }) => token,
+    ),
+  );
   const namespace = composerInlineMentions(mentions, null).map(({ token }) => token);
   const ranges = findMentionTokens(text, namespace).filter(
     (range) => range.start >= from && range.end <= to && markers.has(range.token),
@@ -77,6 +83,8 @@ export function copyMentionSelection(
     const chip = document.createElement("span");
     chip.setAttribute(MARKER_ATTRIBUTE, markers.get(range.token)!);
     chip.setAttribute(TOKEN_ATTRIBUTE, range.token);
+    if (sessions.has(range.token))
+      chip.setAttribute(SESSION_CLIPBOARD_KEY_ATTRIBUTE, sessionClipboardKey());
     chip.textContent = range.token;
     container.append(chip);
     cursor = range.end;
@@ -105,6 +113,7 @@ export interface MentionClipboardDraft {
 export function readMentionClipboard(
   clipboardText: string,
   html: string,
+  sessionKey: string,
 ): MentionClipboardDraft | null {
   if (!clipboardText || !html.includes(MARKER_ATTRIBUTE)) return null;
   const plain = clipboardText.replace(/\r\n?/g, "\n");
@@ -159,6 +168,8 @@ export function readMentionClipboard(
     if (sessions.length + files.length !== 1) continue;
     let token: string;
     if (sessions.length) {
+      if (!sessionKey || chip.getAttribute(SESSION_CLIPBOARD_KEY_ATTRIBUTE) !== sessionKey)
+        continue;
       const session = sessions[0]!;
       if (sessionMentionMarker(session) !== marker) continue;
       token = sessionMentionToken(session, []);

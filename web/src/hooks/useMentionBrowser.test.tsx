@@ -24,6 +24,7 @@ import {
 } from "@/lib/composerMentions";
 import { useMentionBrowser } from "./useMentionBrowser";
 import { readMentionClipboard } from "@/lib/composerMentionClipboard";
+import { sessionClipboardKey } from "@/lib/sessionClipboardKey";
 
 const childId = "conv_hook_child";
 const readme = { path: "readme.md", isDir: false, token: "@readme.md" };
@@ -718,31 +719,48 @@ describe("mention clipboard eligibility", () => {
     expect(result.current.mentionedSessions).toEqual([]);
   });
 
-  it("leaves unsupported files as labels while retaining allowed sessions", () => {
+  it("keeps a forged unsupported file label beside an allowed session and closes the menu", () => {
     const { input, result, setMention } = setup({ sessionMentionsEnabled: true });
-    act(() => {
-      result.current.clipboardMentions.paste(input, draft);
-    });
-    expect(setMention).toHaveBeenCalledWith(null);
-    expect(input.value).toBe("@file.txt @Plan");
-    expect(result.current.mentionedItems).toEqual([]);
-    expect(result.current.mentionedSessions.map((item) => item.id)).toEqual([session.id]);
-  });
-
-  it("keeps an ineligible forged label unchanged beside an allowed chip", () => {
-    const { input, result } = setup({ sessionMentionsEnabled: true });
-    const html =
-      '<span data-omnigent-token="@fake" data-omnigent-mention="[Attached: real.txt]">@fake</span> <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=session_plan subagent=no]">@Plan</span>';
-    const parsed = readMentionClipboard("@fake @Plan", html)!;
+    const html = `<span data-omnigent-token="@fake" data-omnigent-mention="[Attached: real.txt]">@fake</span> <span data-omnigent-token="@Plan" data-omnigent-mention="[Session: &quot;Plan&quot; id=session_plan subagent=no]" data-omnigent-session-key="${sessionClipboardKey()}">@Plan</span>`;
+    const parsed = readMentionClipboard("@fake @Plan", html, sessionClipboardKey())!;
     act(() => {
       result.current.clipboardMentions.paste(input, parsed);
     });
+    expect(setMention).toHaveBeenCalledWith(null);
     expect(input.value).toBe("@fake @Plan");
     expect(result.current.mentionedItems).toEqual([]);
     expect(result.current.mentionedSessions.map((item) => item.id)).toEqual([session.id]);
   });
 
-  it("leaves a session as plain text when the cap is full", () => {
+  it.each(["fresh", "released"] as const)(
+    "tags a canonical file label, including %s files",
+    (state) => {
+      const initialMentions = state === "released" ? { files: [file], sessions: [] } : undefined;
+      const { input, result, rerender } = setup(
+        { fileMentionsEnabled: true, initialMentions },
+        state === "released" ? "@file.txt" : "",
+      );
+      if (state === "released") {
+        input.value = "";
+        input.setSelectionRange(0, 0);
+        rerender();
+        expect(result.current.mentionedItems).toEqual([]);
+      }
+      const html =
+        '<span data-omnigent-token="@fake" data-omnigent-mention="[Attached: file.txt]">@fake</span>';
+      const parsed = readMentionClipboard("@fake", html, sessionClipboardKey())!;
+      act(() => {
+        result.current.clipboardMentions.paste(input, parsed);
+      });
+      expect(input.value).toBe("@file.txt");
+      expect(result.current.mentionedItems).toEqual([
+        state === "released" ? file : { ...file, token: "@file.txt" },
+      ]);
+      expect(result.current.mentionTokens).toEqual(["@file.txt"]);
+    },
+  );
+
+  it("allows more session tags than the menu row cap", () => {
     const sessions = Array.from({ length: SESSION_MENTION_CAP }, (_, index) => ({
       id: `id_${index}`,
       title: `Title${index}`,
@@ -752,7 +770,7 @@ describe("mention clipboard eligibility", () => {
       { sessionMentionsEnabled: true, initialMentions: { files: [], sessions } },
       sessions.map((item) => `@${item.title}`).join(" ") + " ",
     );
-    let handled = true;
+    let handled = false;
     act(() => {
       handled = result.current.clipboardMentions.paste(input, {
         text: "@Plan",
@@ -760,8 +778,9 @@ describe("mention clipboard eligibility", () => {
         mentions: { files: [], sessions: [session] },
       });
     });
-    expect(handled).toBe(false);
-    expect(result.current.mentionedSessions).toHaveLength(SESSION_MENTION_CAP);
+    expect(handled).toBe(true);
+    expect(result.current.mentionedSessions).toHaveLength(SESSION_MENTION_CAP + 1);
+    expect(input.value.endsWith("@Plan")).toBe(true);
   });
 
   it.each(["active", "released"] as const)(
