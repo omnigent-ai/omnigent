@@ -465,7 +465,7 @@ async def test_a_capped_sessions_runner_starts_and_messages_no_other_session(
     assert "error" not in child and child["conversation_id"], child
     assert _cap_label(db_uri, child["conversation_id"]) is None
 
-    # An incomplete runner lookup cannot prove the runner has no capped sessions.
+    # Many uncapped bindings do not make a runner capped; a later cap still counts.
     from omnigent.runner.identity import token_bound_runner_id
     from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
     from omnigent.server.session_level_cap import _runner_hosts_capped_session
@@ -475,6 +475,7 @@ async def test_a_capped_sessions_runner_starts_and_messages_no_other_session(
         store.create_conversation(
             conversation_id=f"{index:032x}", agent_id=IDENTITY_AGENT_ID, runner_id=shared_runner
         )
+    assert not _runner_hosts_capped_session(store, shared_runner)
     store.replace_runner_id(capped_id, shared_runner)
     assert _runner_hosts_capped_session(store, shared_runner)
 
@@ -1007,9 +1008,26 @@ async def test_without_a_cap_sessions_run_as_before_while_factory_is_off(
     _app, forwarded, runner = _deliveries(client, agent, monkeypatch)
     factory = app.state.factory
     _turn_factory(client, factory, off)
+
+    def unexpected_origin_lookup(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Factory-off requests must not resolve a source for cap checks")
+
+    for module in (
+        "omnigent.server.routes.sessions.routes_events",
+        "omnigent.server.routes.sessions.routes_core",
+        "omnigent.server.routes.scheduled_tasks",
+    ):
+        monkeypatch.setattr(f"{module}.resolve_agent_origin", unexpected_origin_lookup)
+    unverified = {**agent, ORCHESTRATION_SOURCE_HEADER: "f" * 32}
     try:
         with recorded_statements(db_uri) as statements:
-            for headers in (HEADERS, agent):
+            if off == "server":
+                forked = await client.post(
+                    f"/v1/sessions/{session_id}/fork", json={}, headers=unverified
+                )
+                assert forked.status_code == 201, forked.text
+            inputs = (HEADERS, agent, unverified) if off == "server" else (HEADERS, agent)
+            for headers in inputs:
                 sent = await client.post(
                     f"/v1/sessions/{session_id}/events",
                     json=_message(f"From {len(headers)} headers"),

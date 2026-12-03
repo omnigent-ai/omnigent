@@ -1628,7 +1628,13 @@ def register_events_routes(
             "external_subagent_start",
             "external_codex_subagent_start",
         ):
-            if isinstance(request, Request) and ORCHESTRATION_SOURCE_HEADER in request.headers:
+            factory = getattr(request.app.state, "factory", None)
+            if (
+                isinstance(request, Request)
+                and ORCHESTRATION_SOURCE_HEADER in request.headers
+                and factory is not None
+                and factory.may_be_enabled()
+            ):
                 origin = await asyncio.to_thread(
                     resolve_agent_origin,
                     request,

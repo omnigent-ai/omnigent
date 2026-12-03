@@ -6351,6 +6351,51 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "rollback_profiled_runner", write)
 
+    def runner_has_conversation_label(self, runner_id: str, label_key: str) -> bool:
+        """Whether any session bound to *runner_id* has *label_key*."""
+        workspace_id = current_workspace_id()
+        bindings = select(SqlConversationMetadata.id).where(
+            SqlConversationMetadata.workspace_id == workspace_id,
+            SqlConversationMetadata.runner_id == runner_id,
+        )
+        labels = select(SqlConversationLabel.conversation_id).where(
+            SqlConversationLabel.workspace_id == workspace_id,
+            SqlConversationLabel.key == label_key,
+        )
+        operation = "runner_has_conversation_label"
+        if self._conv_engine is self._engine:
+            with self._session(operation) as session:
+                return (
+                    session.execute(
+                        labels.where(SqlConversationLabel.conversation_id.in_(bindings)).limit(1)
+                    ).first()
+                    is not None
+                )
+
+        # Separate databases cannot join. Check bounded pages of binding IDs until
+        # a matching label is found or every binding has been checked.
+        page_size = 100
+        after: str | None = None
+        while True:
+            page = bindings.order_by(SqlConversationMetadata.id).limit(page_size)
+            if after is not None:
+                page = page.where(SqlConversationMetadata.id > after)
+            with self._session(operation) as session:
+                ids = list(session.execute(page).scalars())
+            if not ids:
+                return False
+            with self._conv_session(operation) as session:
+                if (
+                    session.execute(
+                        labels.where(SqlConversationLabel.conversation_id.in_(ids)).limit(1)
+                    ).first()
+                    is not None
+                ):
+                    return True
+            if len(ids) < page_size:
+                return False
+            after = ids[-1]
+
     def list_conversations_by_runner_id(
         self,
         runner_id: str,

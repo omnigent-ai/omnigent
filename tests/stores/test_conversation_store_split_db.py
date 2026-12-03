@@ -1337,3 +1337,34 @@ def test_interruption_notice_preserves_stop_fence(
         ],
     )
     assert store.get_session_recovery(conv.id) == (None if user_authored else state)
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["single-db", "split-db"])
+def test_runner_label_lookup_is_exact_across_many_bindings(tmp_path: Path, split: bool) -> None:
+    """Archived uncapped bindings never imply a cap, and a cap after them is found."""
+    from omnigent.db.db_models import workspace_scope
+    from tests._helpers.statements import recorded_statements
+
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path / 'metadata.db'}",
+        f"sqlite:///{tmp_path / 'labels.db'}" if split else None,
+    )
+    runner_id = "runner_with_many_sessions"
+    label = "session.cap"
+    for index in range(101):
+        session = store.create_conversation(conversation_id=f"{index:032x}", runner_id=runner_id)
+        store.update_conversation(session.id, archived=True)
+    unrelated = store.create_conversation(runner_id="another_runner")
+    store.set_labels(unrelated.id, {label: "2"})
+    with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+        assert not store.runner_has_conversation_label(runner_id, label)
+    queries = [statement for statement in statements if statement.startswith("SELECT")]
+    if not split:
+        assert len(queries) == 1
+    assert queries and all("LIMIT" in query for query in queries)
+    # Presence counts even when a cap's value cannot be read.
+    store.set_labels(session.id, {label: ""})
+    assert store.runner_has_conversation_label(runner_id, label)
+    assert not store.runner_has_conversation_label(runner_id, "another.label")
+    with workspace_scope(1):
+        assert not store.runner_has_conversation_label(runner_id, label)

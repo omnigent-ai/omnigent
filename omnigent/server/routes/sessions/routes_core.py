@@ -5673,7 +5673,12 @@ def register_core_routes(
             refuse_capped_source(
                 source, "start side chats" if body.side_chat else "be forked into a new session"
             )
-        if ORCHESTRATION_SOURCE_HEADER in request.headers:
+        factory = getattr(request.app.state, "factory", None)
+        if (
+            ORCHESTRATION_SOURCE_HEADER in request.headers
+            and factory is not None
+            and factory.may_be_enabled()
+        ):
             origin = await asyncio.to_thread(
                 resolve_agent_origin,
                 request,

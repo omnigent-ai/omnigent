@@ -2375,6 +2375,15 @@ class ConversationStore(ABC):
         )
 
     @abstractmethod
+    def runner_has_conversation_label(self, runner_id: str, label_key: str) -> bool:
+        """Whether any session bound to *runner_id* has *label_key*, regardless of value.
+
+        Includes archived sessions. The answer must be exact, even when the runner
+        has many sessions; read bounded results without hydrating conversations.
+        """
+        ...
+
+    @abstractmethod
     def list_conversations_by_runner_id(
         self,
         runner_id: str,

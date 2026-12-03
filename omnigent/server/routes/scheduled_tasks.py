@@ -1198,6 +1198,9 @@ def create_scheduled_tasks_router(
             to verify the one the request names, if any.
         :raises OmnigentError: ``FORBIDDEN`` for a capped source session or runner.
         """
+        factory = getattr(request.app.state, "factory", None)
+        if factory is None or not factory.may_be_enabled():
+            return
         if ORCHESTRATION_SOURCE_HEADER in request.headers:
             origin = getattr(request.state, "verified_agent_origin", None)
             if origin is None:

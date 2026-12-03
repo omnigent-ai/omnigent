@@ -2929,6 +2929,24 @@ async def test_create_keeps_utc_unless_the_owners_recorded_zone_is_requested(
     assert retained.json()["next_run_at"] == task["next_run_at"]
 
 
+async def test_default_timezone_with_factory_off_does_not_verify_source(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_lookup(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Factory-off cap checks must not resolve the source session")
+
+    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    monkeypatch.setattr(scheduled_tasks_routes, "resolve_agent_origin", unexpected_lookup)
+    response = await auth_client.put(
+        "/v1/scheduled-tasks/default-timezone",
+        json={"timezone": "UTC"},
+        headers={**_headers(), ORCHESTRATION_SOURCE_HEADER: "f" * 32},
+    )
+    assert response.status_code == 200, response.text
+
+
 async def test_set_default_timezone_reports_unsupported_store(
     auth_client: httpx.AsyncClient,
     auth_app: FastAPI,
