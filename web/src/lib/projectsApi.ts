@@ -207,6 +207,11 @@ export async function deleteProjectTickets(
   return progress;
 }
 
+// Each request removes up to 5,000 rows (25 batches of 200), so 500 cover 2.5 million rows.
+const CLEANUP_REQUEST_LIMIT = 500;
+// Stop after ten consecutive requests that remove no rows.
+const CLEANUP_NO_PROGRESS_LIMIT = 10;
+
 /** Clear tickets with bounded retries, including tickets spanning several batches. */
 export async function clearProjectTickets(
   id: string,
@@ -220,7 +225,7 @@ export async function clearProjectTickets(
     onProgress?.(progress.remaining);
     if (progress.remaining === 0) return;
     const noProgress = progress.removed_rows > 0 ? 0 : stalled + 1;
-    if (batch >= 12_499 || noProgress >= 10) {
+    if (batch + 1 >= CLEANUP_REQUEST_LIMIT || noProgress >= CLEANUP_NO_PROGRESS_LIMIT) {
       throw new Error(
         "Ticket cleanup is incomplete. Try again to continue; the project was not deleted.",
       );

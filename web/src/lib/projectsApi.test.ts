@@ -166,24 +166,24 @@ describe("ticket cleanup", () => {
     expect(progress).toHaveBeenCalledTimes(12);
     expect(progress).toHaveBeenLastCalledWith(0);
   });
-  it("clears a large board with activity across more than 500 batches", async () => {
-    // 20,000 tickets with 19 activity rows each take 2,000 batches of 200 rows.
-    for (let batch = 0; batch < 2_000; batch++) {
+  it("clears a large board with several batches per request", async () => {
+    // 20,000 tickets with 19 activity rows each take 80 requests of 5,000 rows.
+    for (let batch = 0; batch < 80; batch++) {
       fetchMock.mockResolvedValueOnce(
         mockResponse({
-          deleted: 10,
-          removed_rows: 200,
-          remaining: Math.max(0, 20_000 - (batch + 1) * 10),
+          deleted: 250,
+          removed_rows: 5_000,
+          remaining: Math.max(0, 20_000 - (batch + 1) * 250),
         }),
       );
     }
     await clearProjectTickets("p_1");
-    expect(fetchMock).toHaveBeenCalledTimes(2_000);
+    expect(fetchMock).toHaveBeenCalledTimes(80);
   });
 
   it.each([
     { name: "stalled", response: { deleted: 0, removed_rows: 0, remaining: 1 }, calls: 10 },
-    { name: "limit", response: { deleted: 0, removed_rows: 1, remaining: 1 }, calls: 12_500 },
+    { name: "limit", response: { deleted: 0, removed_rows: 1, remaining: 1 }, calls: 500 },
     { name: "invalid", response: {}, calls: 1 },
     { name: "forbidden", response: {}, init: { ok: false, status: 403 }, calls: 1 },
   ])("stops on $name cleanup", async ({ response, init, calls }) => {
