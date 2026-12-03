@@ -208,6 +208,7 @@ def test_host_pagination_and_workspace_isolation(db_uri):
         store.append(session_id, [_input()])
     assert store.list_host_conversation_ids(host_id, limit=2) == ids[:2]
     assert store.list_host_conversation_ids(host_id, after=ids[1], limit=2) == ids[2:]
+    store.set_labels(ids[0], {STARTUP_LABEL: "cancelled"})
     original_inputs = {session_id: store.list_pending_inputs(session_id) for session_id in ids}
     with workspace_scope(17):
         assert store.list_host_conversation_ids(host_id) == []
@@ -216,6 +217,7 @@ def test_host_pagination_and_workspace_isolation(db_uri):
     assert {
         session_id: store.list_pending_inputs(session_id) for session_id in ids
     } == original_inputs
+    assert store.get_labels(ids[0], (STARTUP_LABEL,)) == {STARTUP_LABEL: "cancelled"}
     if not db_uri.startswith("sqlite"):
         return  # The plan check below uses SQLite's EXPLAIN syntax.
     with store._session("test_host_query_plan") as db:

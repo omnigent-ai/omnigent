@@ -946,17 +946,36 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
     session_id = await _create(env)
     entry = _bind(env, session_id)
     settle = env.conv_store.settle_pending_inputs
+    late_inputs: list[str] = []
 
     def claim_before_cleanup(session: str, *, cancel: bool = False) -> list[str]:
         if cancel:
             assert env.conv_store.transition_pending_input(
                 session, entry.id, expected="in_progress", status="incomplete"
             )
+            late = env.conv_store.append(
+                session,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id=entry.response_id,
+                        status="in_progress",
+                        stable_id=uuid4().hex,
+                        data=MessageData(
+                            role="user", content=[{"type": "input_text", "text": "Late input"}]
+                        ),
+                    )
+                ],
+            )[0]
+            late_inputs.append(late.id)
         return settle(session, cancel=cancel)
 
     monkeypatch.setattr(env.conv_store, "settle_pending_inputs", claim_before_cleanup)
     startup = env.app.state.startup_inputs
     await startup.cancel(session_id)
+    assert len(late_inputs) == 1
+    assert env.conv_store.get_item(session_id, late_inputs[0]) is None
+    assert [item.id for item in env.conv_store.list_pending_inputs(session_id)] == [entry.id]
     await startup._finish(session_id)
     assert env.conv_store.get_conversation(session_id).labels[STARTUP_LABEL] == "cancelled"
     assert await startup.snapshot(session_id) == ([], [])
