@@ -1,7 +1,9 @@
 "use strict";
-const { test } = require("node:test");
+const { mock, test } = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
+// The focus poll runs on a timer; tests advance it with mock.timers.tick, and nothing real leaks.
+mock.timers.enable({ apis: ["setInterval"] });
 const {
   FLOATING_COMPOSER_FOCUS_POLL_MS,
   FLOATING_COMPOSER_PRELOAD_DELAY_MS,
@@ -73,6 +75,7 @@ class FakePanel extends EventEmitter {
   }
   focus() {
     this.calls.push("focus");
+    this.focused = true;
   }
   /** As Electron does: "close" can be cancelled, and only an uncancelled one closes. */
   close() {
@@ -197,33 +200,29 @@ test("the panel fades while another app has the focus and is solid again on rega
   assert.deepEqual(panel.calls, ["setOpacity:1"]);
 });
 
-test("a visible panel fades when the focus moves away, even with no blur from its window", (t) => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
+test("a visible panel fades when the focus moves away, even with no blur from its window", () => {
   let focused = null;
   const { controller, created } = setup({ focusedWindow: () => focused });
   controller.show("https://a.example");
   const [panel] = created;
   focused = panel;
   panel.calls.length = 0;
-  t.mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS);
+  mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS);
   assert.deepEqual(panel.calls, ["setOpacity:1"], "the focused panel is solid");
   // The panel keeps its window key through the app switch, so no blur comes; the poll sees it.
   focused = null;
   panel.calls.length = 0;
-  t.mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS);
+  mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS);
   assert.deepEqual(panel.calls, [`setOpacity:${FLOATING_COMPOSER_UNFOCUSED_OPACITY}`]);
-  // Nothing changed since, so the poll sets nothing.
   panel.calls.length = 0;
-  t.mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS * 4);
+  mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS * 4);
   assert.deepEqual(panel.calls, []);
-  // Coming back to the panel restores it on the next poll.
   focused = panel;
-  t.mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS);
+  mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS);
   assert.deepEqual(panel.calls.at(-1), "setOpacity:1");
 });
 
-test("the focus poll stops when no panel is visible, and restarts when one opens", (t) => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
+test("the focus poll stops when no panel is visible, and restarts when one opens", () => {
   let reads = 0;
   const { controller, created } = setup({
     focusedWindow: () => {
@@ -233,14 +232,14 @@ test("the focus poll stops when no panel is visible, and restarts when one opens
   });
   controller.show("https://a.example");
   const [panel] = created;
-  t.mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS);
+  mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS);
   assert.ok(reads > 0, "polls while the panel is visible");
   controller.hide(panel);
   const readsWhenHidden = reads;
-  t.mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS * 4);
+  mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS * 4);
   assert.equal(reads, readsWhenHidden, "no polling once no panel is visible");
   controller.show("https://a.example");
-  t.mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS);
+  mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS);
   assert.ok(reads > readsWhenHidden, "polls again once a panel opens");
 });
 
@@ -255,8 +254,8 @@ test("a click inside the unfocused panel restores opacity and keys it, so a late
   assert.deepEqual(panel.calls, [], "a pointer move alone doesn't restore it");
   panel.webContents.emit("input-event", {}, { type: "mouseDown" });
   assert.deepEqual(panel.calls, ["setOpacity:1", "focus"]);
+  assert.equal(panel.isFocused(), true);
   // Keyed now, so the next app switch fires blur and the panel fades again.
-  panel.focused = true;
   panel.calls.length = 0;
   panel.emit("blur");
   assert.deepEqual(panel.calls, [`setOpacity:${FLOATING_COMPOSER_UNFOCUSED_OPACITY}`]);
@@ -274,17 +273,23 @@ test("a click inside an already keyed panel doesn't focus it again", () => {
 
 test("a focus change mid-fade waits for the fade, which settles at the panel's real focus", () => {
   const clock = manualClock();
+  let focused = null;
   const present = (panel, show) =>
-    fadeInFloatingComposer(panel, show, { reduceMotion: false, durationMs: 120, ...clock });
+    fadeInFloatingComposer(panel, show, {
+      reduceMotion: false,
+      durationMs: 120,
+      focused: () => focused === panel,
+      ...clock,
+    });
   const finish = () => {
     for (let step = 0; step < 30 && clock.pending() > 0; step += 1) clock.advance(10);
   };
 
   // Taking the keyboard mid-fade reports focus; the fade must not jump to solid early.
-  const { controller, created } = setup({ present });
+  const { controller, created } = setup({ present, focusedWindow: () => focused });
   controller.show("https://a.example");
   const [gaining] = created;
-  gaining.focused = true;
+  focused = gaining;
   clock.advance(30);
   gaining.calls.length = 0;
   gaining.emit("focus");
@@ -293,17 +298,53 @@ test("a focus change mid-fade waits for the fade, which settles at the panel's r
   assert.equal(gaining.calls.at(-1), "setOpacity:1");
 
   // Another app taking focus mid-fade lands the fade at the faded value, not solid.
-  const { controller: other, created: otherCreated } = setup({ present });
+  let otherFocused = null;
+  const otherPresent = (panel, show) =>
+    fadeInFloatingComposer(panel, show, {
+      reduceMotion: false,
+      durationMs: 120,
+      focused: () => otherFocused === panel,
+      ...clock,
+    });
+  const { controller: other, created: otherCreated } = setup({
+    present: otherPresent,
+    focusedWindow: () => otherFocused,
+  });
   other.show("https://b.example");
   const [losing] = otherCreated;
-  losing.focused = true;
+  otherFocused = losing;
   clock.advance(30);
-  losing.focused = false;
+  otherFocused = null;
   losing.calls.length = 0;
   losing.emit("blur");
   assert.deepEqual(losing.calls, [], "no opacity drop while the fade runs");
   finish();
   assert.equal(losing.calls.at(-1), `setOpacity:${FLOATING_COMPOSER_UNFOCUSED_OPACITY}`);
+});
+
+test("a focus change mid-fade is read by the poll, with no blur, so the panel settles faded", () => {
+  const clock = manualClock();
+  let focused = null;
+  const present = (panel, show) =>
+    fadeInFloatingComposer(panel, show, {
+      reduceMotion: false,
+      durationMs: 120,
+      focused: () => focused === panel,
+      ...clock,
+    });
+  const { controller, created } = setup({ present, focusedWindow: () => focused });
+  controller.show("https://a.example");
+  const [panel] = created;
+  focused = panel;
+  clock.advance(30);
+  // The app switch lands mid-fade: the window keeps its key status (isFocused stays true) and
+  // Electron reports no blur. The poll reads the switch while the fade runs.
+  focused = null;
+  panel.focused = true;
+  mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS);
+  for (let step = 0; step < 30 && clock.pending() > 0; step += 1) clock.advance(10);
+  mock.timers.tick(FLOATING_COMPOSER_FOCUS_POLL_MS);
+  assert.equal(panel.calls.at(-1), `setOpacity:${FLOATING_COMPOSER_UNFOCUSED_OPACITY}`);
 });
 
 test("keeps one panel per server identity", () => {
@@ -589,6 +630,10 @@ function fadingPanel() {
   };
 }
 
+function focusOf(panel) {
+  return () => panel.focused;
+}
+
 function manualClock() {
   let time = 0;
   const timers = [];
@@ -613,6 +658,7 @@ test("an opening panel starts clear, comes on screen, then eases to fully opaque
   fadeInFloatingComposer(panel, () => order.push(`show at ${panel.opacities.at(-1)}`), {
     reduceMotion: false,
     durationMs: 120,
+    focused: focusOf(panel),
     ...clock,
   });
   assert.deepEqual(order, ["show at 0"]);
@@ -629,7 +675,11 @@ test("with Reduce motion the panel just appears, fully opaque", () => {
   const panel = fadingPanel();
   const clock = manualClock();
   let shown = false;
-  fadeInFloatingComposer(panel, () => (shown = true), { reduceMotion: true, ...clock });
+  fadeInFloatingComposer(panel, () => (shown = true), {
+    reduceMotion: true,
+    focused: focusOf(panel),
+    ...clock,
+  });
   assert.equal(shown, true);
   assert.deepEqual(panel.opacities, [1]);
   assert.equal(clock.pending(), 0);
@@ -638,7 +688,12 @@ test("with Reduce motion the panel just appears, fully opaque", () => {
 test("a panel destroyed mid-fade stops fading", () => {
   const panel = fadingPanel();
   const clock = manualClock();
-  fadeInFloatingComposer(panel, () => {}, { reduceMotion: false, durationMs: 120, ...clock });
+  fadeInFloatingComposer(panel, () => {}, {
+    reduceMotion: false,
+    durationMs: 120,
+    focused: focusOf(panel),
+    ...clock,
+  });
   clock.advance(10);
   panel.destroyed = true;
   const steps = panel.opacities.length;
@@ -650,7 +705,7 @@ test("a panel destroyed mid-fade stops fading", () => {
 test("reopening mid-fade stops the earlier fade, so the opacity never goes backwards", () => {
   const panel = fadingPanel();
   const clock = manualClock();
-  const options = { reduceMotion: false, durationMs: 120, ...clock };
+  const options = { reduceMotion: false, durationMs: 120, focused: focusOf(panel), ...clock };
   fadeInFloatingComposer(panel, () => {}, options);
   clock.advance(60);
   fadeInFloatingComposer(panel, () => {}, options);
@@ -668,7 +723,11 @@ test("with Reduce motion an unfocused panel appears at the faded opacity", () =>
   const panel = fadingPanel();
   panel.focused = false;
   const clock = manualClock();
-  fadeInFloatingComposer(panel, () => {}, { reduceMotion: true, ...clock });
+  fadeInFloatingComposer(panel, () => {}, {
+    reduceMotion: true,
+    focused: focusOf(panel),
+    ...clock,
+  });
   assert.deepEqual(panel.opacities, [FLOATING_COMPOSER_UNFOCUSED_OPACITY]);
   assert.equal(clock.pending(), 0);
 });
@@ -676,10 +735,19 @@ test("with Reduce motion an unfocused panel appears at the faded opacity", () =>
 test("Reduce motion stops a fade still running from an earlier show", () => {
   const panel = fadingPanel();
   const clock = manualClock();
-  fadeInFloatingComposer(panel, () => {}, { reduceMotion: false, durationMs: 120, ...clock });
+  fadeInFloatingComposer(panel, () => {}, {
+    reduceMotion: false,
+    durationMs: 120,
+    focused: focusOf(panel),
+    ...clock,
+  });
   clock.advance(10);
   const before = panel.opacities.length;
-  fadeInFloatingComposer(panel, () => {}, { reduceMotion: true, ...clock });
+  fadeInFloatingComposer(panel, () => {}, {
+    reduceMotion: true,
+    focused: focusOf(panel),
+    ...clock,
+  });
   for (let step = 0; step < 20 && clock.pending() > 0; step += 1) clock.advance(10);
   assert.deepEqual(panel.opacities.slice(before), [1]);
 });

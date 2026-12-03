@@ -104,8 +104,8 @@ const FLOATING_COMPOSER_FOCUS_POLL_MS = 100;
 const fades = new WeakMap();
 
 /** Where a panel rests: solid while it has the focus, faded while another app does. */
-function floatingComposerRestingOpacity(panel) {
-  return panel.isFocused() ? 1 : FLOATING_COMPOSER_UNFOCUSED_OPACITY;
+function floatingComposerRestingOpacity(focused) {
+  return focused ? 1 : FLOATING_COMPOSER_UNFOCUSED_OPACITY;
 }
 
 /**
@@ -119,13 +119,15 @@ function floatingComposerRestingOpacity(panel) {
  *   durationMs?: number,
  *   now?: () => number,
  *   setTimer?: (callback: () => void, ms: number) => unknown,
- * }} options
+ *   focused: () => boolean,
+ * }} options `focused` says whether the panel has the focus now: the same signal the focus poll
+ *   reads, since a panel can still report itself focused after the app switched away.
  */
 function fadeInFloatingComposer(panel, show, options) {
   if (options.reduceMotion) {
     // A fade still running from an earlier show would undo this.
     fades.delete(panel);
-    panel.setOpacity(floatingComposerRestingOpacity(panel));
+    panel.setOpacity(floatingComposerRestingOpacity(options.focused()));
     show();
     return;
   }
@@ -140,7 +142,7 @@ function fadeInFloatingComposer(panel, show, options) {
   const step = () => {
     if (panel.isDestroyed() || fades.get(panel) !== fade) return;
     const progress = Math.min(1, (now() - started) / durationMs);
-    const resting = floatingComposerRestingOpacity(panel);
+    const resting = floatingComposerRestingOpacity(options.focused());
     if (progress >= 1) {
       fades.delete(panel);
       panel.setOpacity(resting);
@@ -286,13 +288,16 @@ function createFloatingComposerController(deps) {
   function pollFocus() {
     const focusedWindow = deps.getFocusedWindow();
     for (const panel of visiblePanels()) {
+      // A fade still running sets its own resting opacity when it ends, from the focus then;
+      // until it ends, nothing is cached for the poll to skip.
+      if (fades.has(panel)) {
+        polledFocus.delete(panel);
+        continue;
+      }
       const focused = focusedWindow === panel;
       if (polledFocus.get(panel) === focused) continue;
       polledFocus.set(panel, focused);
-      // A fade still running sets its own resting opacity when it ends.
-      if (!fades.has(panel)) {
-        panel.setOpacity(focused ? 1 : FLOATING_COMPOSER_UNFOCUSED_OPACITY);
-      }
+      panel.setOpacity(floatingComposerRestingOpacity(focused));
     }
     syncFocusPoll();
   }
@@ -374,9 +379,12 @@ function createFloatingComposerController(deps) {
     panel.on("resized", scheduleSave);
     // A running fade sets its own resting opacity when it ends, so focus changes wait for it.
     panel.on("blur", () => {
+      // The opacity changed here, so the poll's cached state no longer matches it.
+      polledFocus.delete(panel);
       if (!fades.has(panel)) panel.setOpacity(FLOATING_COMPOSER_UNFOCUSED_OPACITY);
     });
     const restoreOpacity = () => {
+      polledFocus.delete(panel);
       if (!fades.has(panel)) panel.setOpacity(1);
     };
     panel.on("focus", restoreOpacity);
