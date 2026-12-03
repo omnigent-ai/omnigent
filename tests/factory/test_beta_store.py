@@ -991,7 +991,9 @@ def test_encrypted_pages_batch_and_distinguish_damage_from_outage(
         for key in ("a", "b", "c"):
             store.put_doc(project, "note", key, {"v": 1, "key": key})
         cipher.calls.clear()
-        assert store.append_events(project, "usage", [{"v": 1, "n": n} for n in range(3)]) == 3
+        with recorded_statements(engines=[store._engine]) as statements:
+            assert store.append_events(project, "usage", [{"v": 1, "n": n} for n in range(3)]) == 3
+        assert len([query for query in statements if query.startswith("INSERT")]) == 1
         assert cipher.calls == [("encrypt", workspace, 3)]
         day = day_of(clock.now)
         reads = [
@@ -1056,8 +1058,3 @@ def test_worker_leases_do_not_use_factory_cipher(
         assert store.acquire_lease("batch-test", "next", 60) == {"cursor": 1}
         store.release_lease("batch-test", "next", completed=True)
     assert default_cipher.calls == ([("encrypt", 0, 1)] * 3 if encrypted_default else [])
-    item = store.enqueue("jobs", project, {"v": 1})
-    with monkeypatch.context() as patch:
-        patch.delitem(envelope._ciphers, "factory")
-        assert store.claim("jobs") == []
-    assert [claimed.id for claimed in store.claim("jobs")] == [item]

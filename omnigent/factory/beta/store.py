@@ -38,10 +38,21 @@ from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar, cast
 
 import zstandard
-from sqlalchemy import LargeBinary, case, delete, or_, select, tuple_, type_coerce, update
+from sqlalchemy import (
+    LargeBinary,
+    Table,
+    bindparam,
+    case,
+    delete,
+    or_,
+    select,
+    tuple_,
+    type_coerce,
+    update,
+)
 from sqlalchemy.exc import IntegrityError, OperationalError, StatementError, TimeoutError
 from sqlalchemy.orm import Session
 
@@ -771,18 +782,23 @@ class SqlAlchemyBetaFactoryStore:
                 max_stored_bytes=BETA_FACTORY_EVENT_PAYLOAD_MAX_STORED_BYTES,
                 domain=FACTORY_ENVELOPE_DOMAIN,
             )
-            session.add_all(
-                SqlBetaFactoryEvent(
-                    workspace_id=workspace,
-                    project_id=project,
-                    stream=spec.code,
-                    day=day,
-                    # Time-ordered: milliseconds, then 80 random bits.
-                    id=f"{int(now * 1000):012x}{os.urandom(10).hex()}",
-                    payload=type_coerce(payload, LargeBinary),
-                    created_at=int(now),
-                )
-                for payload in sealed
+            session.execute(
+                cast(Table, SqlBetaFactoryEvent.__table__)
+                .insert()
+                .values(payload=bindparam("payload", type_=LargeBinary)),
+                [
+                    {
+                        "workspace_id": workspace,
+                        "project_id": project,
+                        "stream": spec.code,
+                        "day": day,
+                        # Time-ordered: milliseconds, then 80 random bits.
+                        "id": f"{int(now * 1000):012x}{os.urandom(10).hex()}",
+                        "payload": payload,
+                        "created_at": int(now),
+                    }
+                    for payload in sealed
+                ],
             )
 
         if kept:
