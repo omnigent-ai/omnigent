@@ -8,6 +8,8 @@ export const SPACE_SDK_VERSION = 1;
 /** Window messages exchanged before the per-mount MessagePort exists. */
 export const SPACE_HELLO_MESSAGE_TYPE = "omnigentSpace:hello";
 export const SPACE_CONNECT_MESSAGE_TYPE = "omnigentSpace:connect";
+/** Sent by the frame as its document is about to leave the page; the host stops the frame. */
+export const SPACE_LEAVING_MESSAGE_TYPE = "omnigentSpace:leaving";
 
 /**
  * Budgets enforced by both sides. The server is the authorization boundary; these only
