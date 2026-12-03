@@ -571,25 +571,30 @@ def register_resource_routes(
 
         declared_terminal = None
         terminals_map = {}
+        available_shells: list[str] = []
+        is_native = (
+            native_coding_agent_for_agent_name(getattr(agent_spec, "name", None)) is not None
+        )
+        offers_host_shells = is_native
         if agent_spec is not None:
             terminals_map = getattr(agent_spec, "terminals", None) or {}
             declared_terminal = terminals_map.get(terminal_name)
-            if (
-                not terminals_map
-                and native_coding_agent_for_agent_name(getattr(agent_spec, "name", None)) is None
-            ):
+            available_shells = list(terminals_map)
+            if not terminals_map and not is_native:
                 from omnigent.runner._entry import _host_interactive_shells_from_env
 
                 # The server offers the session owner the host's shells for an
                 # agent declaring none; launch them under the agent's own os_env.
-                if terminal_name in (_host_interactive_shells_from_env() or []):
+                offers_host_shells = True
+                available_shells = _host_interactive_shells_from_env() or []
+                if terminal_name in available_shells:
                     declared_terminal = TerminalEnvSpec(
                         command=_resolve_interactive_shell(terminal_name) or terminal_name
                     )
 
         if (
             declared_terminal is None
-            and native_coding_agent_for_agent_name(getattr(agent_spec, "name", None)) is not None
+            and offers_host_shells
             and normalize_interactive_shells([terminal_name])
         ):
             return JSONResponse(
@@ -599,7 +604,7 @@ def register_resource_routes(
                         "code": ErrorCode.INVALID_INPUT,
                         "message": (
                             f"Shell {terminal_name!r} is not available on this host. "
-                            f"Available shells: {list(terminals_map) or 'none'}."
+                            f"Available shells: {available_shells or 'none'}."
                         ),
                     }
                 },

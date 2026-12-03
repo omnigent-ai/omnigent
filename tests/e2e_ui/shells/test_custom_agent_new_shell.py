@@ -163,7 +163,10 @@ def test_custom_agent_session_offers_the_host_shell(
         ).last
         expect(second_view).to_have_attribute("data-state", "connected", timeout=30_000)
     except AssertionError as error:
-        facts = _session_facts(base_url, session_id) if session_id else "no session"
+        try:
+            facts = _session_facts(base_url, session_id) if session_id else "no session"
+        except (httpx.HTTPError, ValueError) as diagnostics_error:
+            facts = f"diagnostics unavailable: {diagnostics_error!r}"
         raise AssertionError(f"{error}; {facts}") from error
     finally:
         if session_id:
