@@ -12,6 +12,7 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 
 from omnigent.db import utils as db_utils
 from omnigent.db.account_authority import (
@@ -19,6 +20,7 @@ from omnigent.db.account_authority import (
     account_generation,
     current_account_user,
 )
+from omnigent.db.beta_factory_models import SqlBetaFactoryEvent
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Conversation, MessageData, NewConversationItem
@@ -246,7 +248,28 @@ def test_concurrent_stable_events_and_tenant_isolation(
             )
             == 1
         )
-    assert usage.telemetry(store, project, now=clock.now)["counts"] == {"turn.ended": 1}
+    new_id = uuid.uuid4().hex
+    assert (
+        store.append_events(
+            project,
+            "usage",
+            [{"v": 1, "name": "ticket.filed"}, {"v": 1, "name": "board.read"}],
+            event_ids=[event_id, new_id],
+            created_at=int(clock.now),
+        )
+        == 1
+    )
+    rows = store.read_events(
+        project, "usage", first_day=day_of(clock.now), last_day=day_of(clock.now)
+    )
+    assert {row.id: row.payload for row in rows.items} == {
+        event_id: {"v": 1, "name": "turn.ended"},
+        new_id: {"v": 1, "name": "board.read"},
+    }
+    assert usage.telemetry(store, project, now=clock.now)["counts"] == {
+        "board.read": 1,
+        "turn.ended": 1,
+    }
     assert usage.telemetry(store, uuid.uuid4().hex, now=clock.now)["counts"] == {}
 
 
@@ -320,6 +343,22 @@ def test_window_counts_page_budget_and_unknown_versions(
         "ticket.filed": 1,
         "turn.ended": 1,
     }
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlBetaFactoryEvent).values(
+                workspace_id=0,
+                project_id=project,
+                stream=usage.EVENT_STREAMS["usage"].code,
+                day=day_of(clock.now),
+                id="f" * 32,
+                payload=sa.bindparam("damaged", type_=sa.LargeBinary),
+                created_at=int(clock.now),
+            ),
+            {"damaged": b"not-an-envelope"},
+        )
+    damaged = usage.telemetry(store, project, now=clock.now)
+    assert damaged["counts"] == {"ticket.filed": 1, "turn.ended": 1}
+    assert damaged["reasons"] == ["lossy_collection", "unreadable_events"]
     store.append_events(project, "usage", [{"v": 2, "name": "ticket.filed"}])
     store.append_events(project, "usage", [{"v": 1, "name": "unknown"}])
     assert usage.telemetry(store, project, now=clock.now)["reasons"] == [
@@ -329,6 +368,21 @@ def test_window_counts_page_budget_and_unknown_versions(
     for index in range(205):
         clock.now += 1
         runtime.record_usage("ticket.filed", project_id=project)
+    pages = []
+    read_events = store.read_events
+
+    def record_pages(*args: Any, **kwargs: Any) -> Any:
+        page = read_events(*args, **kwargs)
+        pages.append(page)
+        return page
+
+    with monkeypatch.context() as recorded:
+        recorded.setattr(store, "read_events", record_pages)
+        complete = usage.telemetry(store, project, now=clock.now)
+    assert len(pages) == 3
+    assert pages[-1].next_cursor is None and pages[-1].unreadable == 1
+    assert complete["counts"] == {"ticket.filed": 206, "turn.ended": 1}
+    assert complete["reasons"] == ["lossy_collection", "unreadable_events"]
     monkeypatch.setattr(usage, "TELEMETRY_MAX_PAGES", 2)
     with recorded_statements(engines=[store._engine]) as statements:
         result = usage.telemetry(store, project, now=clock.now)

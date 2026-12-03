@@ -61,8 +61,6 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
     needs the deployment-wide background gate; each event passes its scoped gate.
     """
     stops: list[Callable[[], None]] = []
-    # Usage registers only where Factory can be enabled deployment-wide. Other
-    # callbacks retain their own registration and scoped gating rules.
     turn_callbacks = [
         callback
         for callback in TURN_END

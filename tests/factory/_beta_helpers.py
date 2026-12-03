@@ -35,11 +35,7 @@ def record_doc_reads(
 
     def record(*args: Any, **kwargs: Any) -> Any:
         page = original(*args, **kwargs)
-        reads.append(
-            kwargs["limit"] + 1
-            if page.next_cursor is not None
-            else len(page.items) + page.unreadable
-        )
+        reads.append(kwargs["limit"] + 1 if page.next_cursor is not None else len(page.items))
         return page
 
     monkeypatch.setattr(store, "list_docs", record)
