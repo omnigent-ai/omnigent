@@ -159,7 +159,7 @@ function createBrowserViewRegistry({
     return isAgentNavigationAllowed(url, { allowLocalhost });
   }
 
-  // One confirmation at a time, so a page or agent can't stack prompts.
+  // One confirmation per window (this registry), so a page or agent can't stack prompts.
   let localFilePromptOpen = false;
 
   /**
@@ -195,7 +195,8 @@ function createBrowserViewRegistry({
       grant =
         localFiles.find(partition, inspected.filePath) ?? localFiles.add(partition, inspected);
     }
-    return { ok: true, url: localFiles.pageUrl(grant, inspected.filePath) };
+    const { search, hash } = new URL(fileUrl.trim());
+    return { ok: true, url: localFiles.pageUrl(grant, inspected.filePath, { search, hash }) };
   }
 
   /** The address the user sees for a view's URL: a local page's `file:` URL, else unchanged. */

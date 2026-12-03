@@ -81,7 +81,11 @@ const { registerServerAwayWatch, AWAY_BANNER_DELAY_MS } = require("./away_banner
 const { createReturnBanner } = require("./return_banner");
 const { createReconnectOverlay } = require("./reconnect_overlay");
 const { createBrowserViewRegistry } = require("./browserViewRegistry");
-const { LOCAL_FILE_SCHEME, LOCAL_FILE_SCHEME_PRIVILEGES } = require("./browserLocalFiles");
+const {
+  LOCAL_FILE_SCHEME,
+  LOCAL_FILE_SCHEME_PRIVILEGES,
+  createLocalFileHandler,
+} = require("./browserLocalFiles");
 const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
 const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
@@ -4712,23 +4716,15 @@ function serveApprovedLocalFiles(partition, registry) {
   const ses = session.fromPartition(partition);
   if (localFileSessions.has(ses)) return;
   localFileSessions.add(ses);
-  ses.protocol.handle(LOCAL_FILE_SCHEME, async (request) => {
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      return new Response(null, { status: 405 });
-    }
-    const resolved = await registry.resolveLocalFileRequest(partition, request.url);
-    if (!resolved.ok) return new Response("Not found", { status: resolved.status });
-    const response = await net.fetch(pathToFileURL(resolved.filePath).href, {
-      bypassCustomProtocolHandlers: true,
-    });
-    const headers = new Headers(response.headers);
-    // Edits on disk show on reload.
-    headers.set("Cache-Control", "no-store");
-    return new Response(request.method === "HEAD" ? null : response.body, {
-      status: response.status,
-      headers,
-    });
-  });
+  ses.protocol.handle(
+    LOCAL_FILE_SCHEME,
+    createLocalFileHandler({
+      resolveRequest: (url) => registry.resolveLocalFileRequest(partition, url),
+      fetchFile: (fileUrl, init) =>
+        net.fetch(fileUrl, { ...init, bypassCustomProtocolHandlers: true }),
+      warn: (message) => console.warn(`[omnigent] ${message}`),
+    }),
+  );
 }
 
 /**

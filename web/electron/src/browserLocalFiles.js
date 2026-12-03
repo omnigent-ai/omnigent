@@ -55,17 +55,22 @@ function hasHiddenSegment(root, filePath) {
 /**
  * The confirmation shown before a local file opens. Pure, so its wording is testable.
  *
- * @param {{ filePath: string, root: string, scope: "folder" | "file" }} grant
+ * @param {{ filePath: string, root: string, scope: "folder" | "file",
+ *           requestedBy?: "user" | "agent" }} grant
  * @returns {{ message: string, detail: string }}
  */
-function buildLocalFilePrompt({ filePath, root, scope }) {
+function buildLocalFilePrompt({ filePath, root, scope, requestedBy = "user" }) {
   const name = path.basename(filePath);
+  const message =
+    requestedBy === "agent"
+      ? `The agent wants to open "${name}" in the Browser pane. Allow it?`
+      : `Open "${name}" in the Browser pane?`;
   const reach =
     scope === "folder"
       ? `Omnigent will show files from this folder and its subfolders, so the page's styles, scripts and images load:\n${root}`
       : "Omnigent will show only this file.";
   return {
-    message: `Open "${name}" in the Browser pane?`,
+    message,
     detail:
       `${filePath}\n\n${reach}\n\n` +
       "This session's browser tabs, and the agent working in them, can read what they show " +
@@ -101,9 +106,11 @@ function createLocalFileGrants({
     return isWithin(grant.root, filePath) && !hasHiddenSegment(grant.root, filePath);
   }
 
-  function pageUrl(grant, filePath) {
+  /** The local page URL for `filePath`, keeping a typed address's query and hash. */
+  function pageUrl(grant, filePath, { search = "", hash = "" } = {}) {
     const segments = path.relative(grant.root, filePath).split(path.sep);
-    return `${LOCAL_FILE_SCHEME}://${grant.id}/${segments.map(encodeURIComponent).join("/")}`;
+    const encoded = segments.map(encodeURIComponent).join("/");
+    return `${LOCAL_FILE_SCHEME}://${grant.id}/${encoded}${search}${hash}`;
   }
 
   /**
@@ -134,9 +141,13 @@ function createLocalFileGrants({
     } catch {
       return { ok: false, error: `File not found: ${requested}` };
     }
+    if (path.basename(filePath).startsWith(".")) {
+      return { ok: false, error: "Hidden files can't open in the Browser pane." };
+    }
     const folder = path.dirname(filePath);
-    // A page directly in the home folder or a drive root would expose all of it.
-    const broad = folder === path.parse(folder).root || folder === path.resolve(homeDir());
+    const home = await realpath(homeDir()).catch(() => path.resolve(homeDir()));
+    // A page in the home folder, a folder above it, or a drive root would expose all of it.
+    const broad = folder === path.parse(folder).root || isWithin(folder, home);
     const html = HTML_EXTENSIONS.has(path.extname(filePath).toLowerCase());
     return { ok: true, filePath, root: folder, scope: html && !broad ? "folder" : "file" };
   }
@@ -168,7 +179,12 @@ function createLocalFileGrants({
     const grant = id ? byPartition.get(partition)?.get(id) : null;
     if (!grant) return null;
     const { pathname, search, hash } = new URL(url);
-    const relative = decodeURIComponent(pathname).replace(/^\/+/, "");
+    let relative;
+    try {
+      relative = decodeURIComponent(pathname).replace(/^\/+/, "");
+    } catch {
+      return null;
+    }
     return pathToFileURL(path.join(grant.root, relative)).href + search + hash;
   }
 
@@ -210,11 +226,52 @@ function createLocalFileGrants({
   return { inspect, find, add, allows, displayUrl, pageUrl, resolveRequest };
 }
 
+/**
+ * The protocol handler for one partition: it serves only files `resolveRequest`
+ * allows, read through `fetchFile` (Electron's `net.fetch` for `file:` URLs).
+ *
+ * @param {{ resolveRequest: (url: string) => Promise<{ ok: true, filePath: string }
+ *             | { ok: false, status: number }>,
+ *           fetchFile: (fileUrl: string, init: { headers: Headers }) => Promise<Response>,
+ *           warn?: (message: string) => void }} deps
+ * @returns {(request: Request) => Promise<Response>}
+ */
+function createLocalFileHandler({ resolveRequest, fetchFile, warn = () => {} }) {
+  return async (request) => {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response(null, { status: 405 });
+    }
+    const resolved = await resolveRequest(request.url);
+    if (!resolved.ok) return new Response("Not found", { status: resolved.status });
+    // Media and the PDF viewer read files in ranges.
+    const headers = new Headers();
+    const range = request.headers.get("range");
+    if (range) headers.set("range", range);
+    let response;
+    try {
+      response = await fetchFile(pathToFileURL(resolved.filePath).href, { headers });
+    } catch (error) {
+      warn(`local file read failed: ${error?.message ?? error}`);
+      return new Response("Not found", { status: 404 });
+    }
+    const responseHeaders = new Headers(response.headers);
+    // Edits on disk show on reload.
+    responseHeaders.set("Cache-Control", "no-store");
+    let body = response.body;
+    if (request.method === "HEAD") {
+      await body?.cancel().catch(() => {});
+      body = null;
+    }
+    return new Response(body, { status: response.status, headers: responseHeaders });
+  };
+}
+
 module.exports = {
   LOCAL_FILE_SCHEME,
   LOCAL_FILE_SCHEME_PRIVILEGES,
   buildLocalFilePrompt,
   createLocalFileGrants,
+  createLocalFileHandler,
   isFileUrl,
   isLocalPageUrl,
 };

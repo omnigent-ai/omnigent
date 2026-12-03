@@ -11,6 +11,7 @@ const { pathToFileURL } = require("node:url");
 const {
   buildLocalFilePrompt,
   createLocalFileGrants,
+  createLocalFileHandler,
   isFileUrl,
   isLocalPageUrl,
 } = require("../src/browserLocalFiles");
@@ -36,6 +37,9 @@ before(() => {
   write("outside/secret.html");
   write("guide.pdf");
   write("home/top.html");
+  write("above-home.html");
+  write("site/.draft.html");
+  fs.symlinkSync(path.join(base, "home"), path.join(base, "home-link"));
   fs.symlinkSync(path.join(base, "outside/secret.html"), path.join(base, "site/escape.html"));
   fs.symlinkSync(path.join(base, "site/about.html"), path.join(base, "site/alias.html"));
 });
@@ -77,9 +81,15 @@ describe("browserLocalFiles — address checks", () => {
     });
   });
 
-  it("grants only the file for a page directly in the home folder", async () => {
-    const inspected = await grants().inspect(fileUrl("home/top.html"));
-    assert.equal(inspected.scope, "file");
+  it("grants only the file for a page in the home folder or a folder above it", async () => {
+    assert.equal((await grants().inspect(fileUrl("home/top.html"))).scope, "file");
+    assert.equal((await grants().inspect(fileUrl("above-home.html"))).scope, "file");
+    const linkedHome = createLocalFileGrants({ homeDir: () => path.join(base, "home-link") });
+    assert.equal((await linkedHome.inspect(fileUrl("home/top.html"))).scope, "file");
+  });
+
+  it("refuses a hidden HTML file", async () => {
+    assert.match((await grants().inspect(fileUrl("site/.draft.html"))).error, /Hidden files/);
   });
 
   it("refuses other hosts, other file types and missing files", async () => {
@@ -115,6 +125,16 @@ describe("browserLocalFiles — address checks", () => {
     });
     assert.match(file.detail, /only this file/);
     assert.doesNotMatch(file.detail, /subfolders/);
+    const fromAgent = buildLocalFilePrompt({
+      filePath: "/work/guide.pdf",
+      root: "/work",
+      scope: "file",
+      requestedBy: "agent",
+    });
+    assert.equal(
+      fromAgent.message,
+      'The agent wants to open "guide.pdf" in the Browser pane. Allow it?',
+    );
   });
 });
 
@@ -149,6 +169,7 @@ describe("browserLocalFiles — serving a grant", () => {
       ".git/config",
       "%2Egit/config",
       "css/%2E%2E/%2E%2E/outside/secret.html",
+      "css%2F..%2F..%2Foutside%2Fsecret.html",
       "escape.html",
       "missing.html",
     ];
@@ -195,7 +216,81 @@ describe("browserLocalFiles — serving a grant", () => {
       local.displayUrl("p1", at("docs/a%20b.html?q=1#top")),
       `${fileUrl("site/docs/a b.html")}?q=1#top`,
     );
+    assert.equal(
+      local.pageUrl(grant, path.join(base, "site/index.html"), { search: "?q=1", hash: "#top" }),
+      `omnigent-local://${grant.id}/index.html?q=1#top`,
+    );
+    assert.equal(local.displayUrl("p1", at("bad%E0%A4%A.html")), null);
     assert.equal(local.displayUrl("p1", "https://example.com/"), null);
     assert.equal(local.displayUrl("p2", at("about.html")), null);
+  });
+});
+
+describe("browserLocalFiles — protocol handler", () => {
+  const pagePath = "/work/site/index.html";
+  function handler({ resolved = { ok: true, filePath: pagePath }, fetchFile } = {}) {
+    const calls = { resolved: [], fetched: [], warnings: [] };
+    const handle = createLocalFileHandler({
+      resolveRequest: async (url) => {
+        calls.resolved.push(url);
+        return resolved;
+      },
+      fetchFile:
+        fetchFile ??
+        (async (url, init) => {
+          calls.fetched.push({ url, range: init.headers.get("range") });
+          return new Response("<p>page</p>", {
+            status: init.headers.get("range") ? 206 : 200,
+            headers: { "content-type": "text/html" },
+          });
+        }),
+      warn: (message) => calls.warnings.push(message),
+    });
+    return { handle, calls };
+  }
+  const request = (init) => new Request("omnigent-local://grant1/index.html", init);
+
+  it("serves a resolved file uncached, forwarding a range", async () => {
+    const { handle, calls } = handler();
+    const response = await handle(request());
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "<p>page</p>");
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("content-type"), "text/html");
+    assert.deepEqual(calls.resolved, ["omnigent-local://grant1/index.html"]);
+    assert.deepEqual(calls.fetched, [{ url: pathToFileURL(pagePath).href, range: null }]);
+    const ranged = await handle(request({ headers: { range: "bytes=0-3" } }));
+    assert.equal(ranged.status, 206);
+    assert.equal(calls.fetched[1].range, "bytes=0-3");
+  });
+
+  it("answers HEAD without a body", async () => {
+    let cancelled = false;
+    const body = new ReadableStream({ cancel: () => (cancelled = true) });
+    const { handle } = handler({ fetchFile: async () => new Response(body) });
+    const response = await handle(request({ method: "HEAD" }));
+    assert.equal(response.status, 200);
+    assert.equal(response.body, null);
+    assert.equal(cancelled, true);
+  });
+
+  it("refuses other methods, unresolved files and failed reads", async () => {
+    const { handle, calls } = handler();
+    assert.equal((await handle(request({ method: "POST", body: "x" }))).status, 405);
+    assert.deepEqual(calls.resolved, [], "a refused method reads nothing");
+    const refused = await Promise.all(
+      [400, 404].map((status) => handler({ resolved: { ok: false, status } }).handle(request())),
+    );
+    assert.deepEqual(
+      refused.map((response) => response.status),
+      [400, 404],
+    );
+    const failing = handler({
+      fetchFile: async () => {
+        throw new Error("EACCES");
+      },
+    });
+    assert.equal((await failing.handle(request())).status, 404);
+    assert.match(failing.calls.warnings[0], /EACCES/);
   });
 });

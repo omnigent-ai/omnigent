@@ -1710,7 +1710,10 @@ describe("browserViewRegistry — local files", () => {
 
   function localRegistry() {
     let next = 0;
-    const localFiles = createLocalFileGrants({ randomId: () => `grant${++next}` });
+    const localFiles = createLocalFileGrants({
+      randomId: () => `grant${++next}`,
+      homeDir: () => path.join(os.tmpdir(), "registry-local-home"),
+    });
     return makeEventCapturingRegistry({ localFiles });
   }
   const fileUrl = (name) => pathToFileURL(path.join(site, name)).href;
@@ -1735,6 +1738,14 @@ describe("browserViewRegistry — local files", () => {
     assert.equal(registry.displayUrl("conv", opened.url), fileUrl("index.html"));
   });
 
+  it("keeps the typed address's query and hash", async () => {
+    const { registry } = localRegistry();
+    const typed = `${fileUrl("index.html")}?tab=2#notes`;
+    const opened = await registry.openLocalFile("conv", typed, async () => true);
+    assert.deepEqual(opened, { ok: true, url: "omnigent-local://grant1/index.html?tab=2#notes" });
+    assert.equal(registry.displayUrl("conv", opened.url), typed);
+  });
+
   it("reuses a grant for files it covers within the session, and asks again elsewhere", async () => {
     const { registry } = localRegistry();
     await registry.openLocalFile("conv", fileUrl("index.html"), async () => true);
@@ -1756,15 +1767,17 @@ describe("browserViewRegistry — local files", () => {
   it("shows one confirmation at a time and treats a failed prompt as cancel", async () => {
     const { registry } = localRegistry();
     let answer;
-    const first = registry.openLocalFile(
-      "conv",
-      fileUrl("index.html"),
-      () =>
-        new Promise((resolve) => {
-          answer = resolve;
-        }),
-    );
-    await new Promise(setImmediate);
+    let asking;
+    const asked = new Promise((resolve) => {
+      asking = resolve;
+    });
+    const first = registry.openLocalFile("conv", fileUrl("index.html"), () => {
+      asking();
+      return new Promise((resolve) => {
+        answer = resolve;
+      });
+    });
+    await asked;
     assert.deepEqual(
       await registry.openLocalFile("conv", fileUrl("about.html"), async () => true),
       {

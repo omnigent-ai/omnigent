@@ -39,6 +39,18 @@ describe("normalizeTypedUrl", () => {
     expect(normalizeTypedUrl("d:/docs/guide.pdf")).toBe("file:///d:/docs/guide.pdf");
   });
 
+  it("escapes characters in file names that a URL would read as syntax", () => {
+    expect(normalizeTypedUrl("/Users/me/Q3 #1?.html")).toBe("file:///Users/me/Q3%20%231%3F.html");
+    expect(normalizeTypedUrl("/Users/me/100%.html")).toBe("file:///Users/me/100%25.html");
+    expect(normalizeTypedUrl("C:\\docs\\a#b.pdf")).toBe("file:///C:/docs/a%23b.pdf");
+  });
+
+  it("turns a Windows network path into a file URL with its server", () => {
+    expect(normalizeTypedUrl("\\\\fileserver\\share\\guide.pdf")).toBe(
+      "file://fileserver/share/guide.pdf",
+    );
+  });
+
   it("does not treat a protocol-relative address as a file path", () => {
     expect(normalizeTypedUrl("//example.com/x")).not.toMatch(/^file:/);
   });

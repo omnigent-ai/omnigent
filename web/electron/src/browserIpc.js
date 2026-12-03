@@ -548,10 +548,21 @@ function registerBrowserIpc({
     if (isFileUrl(url)) {
       // Main asks the user; a renderer's request alone never opens a file.
       const local = await g.registry.openLocalFile(conversationId, url, (grant) =>
-        confirmLocalFile({ ...grant, parentWindow: getWindowForEvent(event) }),
+        confirmLocalFile({
+          ...grant,
+          requestedBy: purpose,
+          parentWindow: getWindowForEvent(event),
+        }),
       );
       if (!isCurrent()) return cancelled;
-      if (!local.ok) return { ok: false, created: false, error: local.error };
+      if (!local.ok) {
+        return {
+          ok: false,
+          created: false,
+          error: local.error,
+          ...(local.cancelled && { cancelled: true }),
+        };
+      }
       url = local.url;
     }
     const navigate = async (registry) => {

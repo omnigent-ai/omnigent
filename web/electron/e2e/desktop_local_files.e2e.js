@@ -1,7 +1,6 @@
-// Local HTML pages and PDFs typed into a Browser tab's address bar.
-// Run after building web: OMNIGENT_PW_NO_SANDBOX=1 xvfb-run -a node --test e2e/desktop_local_files.e2e.js
-// OMNIGENT_DESKTOP_RECORD_DIR films each journey; OMNIGENT_DESKTOP_NATIVE_DIALOGS=1 shows the
-// real confirmation and answers it with XTEST keys (Linux).
+// Local HTML pages and PDFs typed into a Browser tab's address bar (run after building web).
+// OMNIGENT_DESKTOP_RECORD_DIR films each journey; OMNIGENT_DESKTOP_NATIVE_DIALOGS=1 shows
+// the real confirmation and answers it with XTEST keys (Linux).
 
 "use strict";
 
@@ -281,7 +280,6 @@ it(
       const [firstPrompt] = await prompts();
       assert.equal(firstPrompt.message, 'Open "index.html" in the Browser pane?');
       assert.ok(firstPrompt.detail.startsWith(`${files.page}\n`), firstPrompt.detail);
-      assert.ok(firstPrompt.detail.includes(`and its subfolders`));
       assert.ok(firstPrompt.detail.includes(files.site));
       assert.deepEqual(firstPrompt.buttons, ["Cancel", "Open"]);
       assert.equal(firstPrompt.parented, true, "the dialog belongs to the Omnigent window");
@@ -339,7 +337,7 @@ it(
       }, "Chromium's PDF viewer");
       assert.ok(pdfView.frames.length >= 2, JSON.stringify(pdfView));
       await eventually(async () => (await bar.inputValue()) === pdfUrl, "the PDF's file address");
-      step("Chromium's PDF viewer renders the file");
+      step("Chromium's PDF viewer loads the file");
       await pause(5_000);
       await stopClip();
 

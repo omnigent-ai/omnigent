@@ -695,10 +695,11 @@ describe("browser IPC local files", () => {
       navigated.push(url);
       return open(id, url, ...rest);
     };
-    const navigate = (url) =>
+    const navigate = (url, opts) =>
       ctx.ipcMain.invoke("omnigent:browser-open-or-navigate", ctx.event, {
         conversationId: "conv_1",
         url,
+        ...(opts && { opts }),
       });
     return { ...ctx, window, navigated, checked, navigate };
   }
@@ -719,7 +720,12 @@ describe("browser IPC local files", () => {
     const result = await ctx.navigate(FILE);
     assert.equal(result.ok, true);
     assert.deepEqual(prompts, [
-      { filePath: "/work/site/index.html", scope: "folder", parentWindow: ctx.window },
+      {
+        filePath: "/work/site/index.html",
+        scope: "folder",
+        requestedBy: "user",
+        parentWindow: ctx.window,
+      },
     ]);
     assert.deepEqual(ctx.checked, [PAGE], "the policy still judges the local page URL");
     assert.deepEqual(ctx.navigated, [PAGE]);
@@ -740,16 +746,33 @@ describe("browser IPC local files", () => {
       openLocalFile: async (_id, _url, confirm) =>
         (await confirm({}))
           ? { ok: true, url: PAGE }
-          : { ok: false, error: "Opening was cancelled." },
+          : { ok: false, cancelled: true, error: "Opening was cancelled." },
       confirmLocalFile: async () => false,
     });
     assert.deepEqual(await ctx.navigate(FILE), {
       ok: false,
       created: false,
+      cancelled: true,
       error: "Opening was cancelled.",
     });
     assert.deepEqual(ctx.navigated, []);
     assert.deepEqual(ctx.checked, []);
+  });
+
+  it("tells the user when the agent asks to open a file", async () => {
+    const prompts = [];
+    const ctx = localSetup({
+      openLocalFile: async (_id, _url, confirm) =>
+        (await confirm({ filePath: "/work/site/index.html" }))
+          ? { ok: true, url: PAGE }
+          : { ok: false, cancelled: true, error: "cancelled" },
+      confirmLocalFile: async (request) => {
+        prompts.push(request.requestedBy);
+        return true;
+      },
+    });
+    assert.equal((await ctx.navigate(FILE, { agent: true })).ok, true);
+    assert.deepEqual(prompts, ["agent"]);
   });
 
   it("leaves web URLs to the URL policy without asking about files", async () => {
