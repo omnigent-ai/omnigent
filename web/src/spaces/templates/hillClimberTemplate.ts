@@ -948,15 +948,19 @@ const PAGE_SCRIPT = `
     });
   }
   function suggestionsSection() {
+    // Saved suggestions are restored from a discarded target; the guide does not count them as open.
     const all = [...store.suggestions.values()];
-    const open = all.filter((s) => ["open", "saved"].includes(s.value.status || "open")).sort(byCreated);
+    const open = all.filter((s) => (s.value.status || "open") === "open").sort(byCreated);
     const tried = all.filter((s) => s.value.status === "not_feasible").sort(byCreated);
     const picked = all.filter((s) => s.value.status === "picked").sort(byCreated);
+    const saved = all.filter((s) => s.value.status === "saved").sort(byCreated);
     const dismissed = all.filter((s) => s.value.status === "dismissed").length;
-    if (!open.length && !tried.length && !picked.length) return dismissed ? h("p", { class: "muted small-text", style: "margin-top:14px" }, dismissed + " dismissed suggestion" + (dismissed === 1 ? "" : "s") + ". Scan again for more.") : null;
+    if (!open.length && !tried.length && !picked.length && !saved.length) return dismissed ? h("p", { class: "muted small-text", style: "margin-top:14px" }, dismissed + " dismissed suggestion" + (dismissed === 1 ? "" : "s") + ". Scan again for more.") : null;
     return [
-      h("div", { class: "group-title" }, "Suggestions · " + (open.length + tried.length + picked.length)),
-      h("div", { class: "sugg-list" }, open.concat(tried, picked).map(suggestionCard)),
+      open.length || tried.length || picked.length ? h("div", { class: "group-title" }, "Suggestions · " + (open.length + tried.length + picked.length)) : null,
+      open.length || tried.length || picked.length ? h("div", { class: "sugg-list" }, open.concat(tried, picked).map(suggestionCard)) : null,
+      saved.length ? h("div", { class: "group-title" }, "Saved · " + saved.length) : null,
+      saved.length ? h("div", { class: "sugg-list" }, saved.map(suggestionCard)) : null,
     ];
   }
   async function hasClimb() {
@@ -999,12 +1003,16 @@ const PAGE_SCRIPT = `
   }
   function otherSuggestions() {
     if (ui.demo) return null;
-    const rest = [...store.suggestions.values()].filter((s) => ["open", "saved"].includes(s.value.status || "open")).sort(byCreated);
-    if (!rest.length) return null;
+    const all = [...store.suggestions.values()];
+    const rest = all.filter((s) => (s.value.status || "open") === "open").sort(byCreated);
+    const saved = all.filter((s) => s.value.status === "saved").sort(byCreated);
+    if (!rest.length && !saved.length) return null;
+    const listed = (items) => items.map((s) => h("div", Object.assign({ class: "item" }, refAttrs("suggestions", s, s.value.title)),
+      h("div", { class: "t" }, s.value.title), s.value.description ? inlineMd(s.value.description, "sub small-text") : null));
     return h("div", { style: "margin-top:14px" }, detailsBox("others", "Other suggestions from the scan (" + rest.length + ")", [
       h("p", { class: "sub small-text" }, "This Hill climber works on one target. To climb one of these, create another Hill climber from the template and enter it there as your own target."),
-      rest.map((s) => h("div", Object.assign({ class: "item" }, refAttrs("suggestions", s, s.value.title)),
-        h("div", { class: "t" }, s.value.title), s.value.description ? inlineMd(s.value.description, "sub small-text") : null)),
+      listed(rest),
+      saved.length ? [h("h4", {}, "Saved (" + saved.length + ")"), listed(saved)] : null,
     ]));
   }
 
@@ -1381,7 +1389,10 @@ const PAGE_SCRIPT = `
     const list = mine("hypotheses", c);
     const ord = (a, b) => (a.value.order || 0) - (b.value.order || 0);
     const testing = list.filter((x) => x.value.status === "testing").sort(ord);
-    const next = list.filter((x) => x.value.status === "queued" || x.value.status === "proposed").sort((a, b) => (a.value.status === b.value.status ? ord(a, b) : a.value.status === "queued" ? -1 : 1));
+    // The person's own ideas come first: the guide says to try them early unless clearly worse.
+    const yoursFirst = (x) => (x.value.source === "user" ? 0 : 1);
+    const queuedFirst = (x) => (x.value.status === "queued" ? 0 : 1);
+    const next = list.filter((x) => x.value.status === "queued" || x.value.status === "proposed").sort((a, b) => yoursFirst(a) - yoursFirst(b) || queuedFirst(a) - queuedFirst(b) || ord(a, b));
     const done = list.filter((x) => ["won", "lost", "inconclusive", "dropped"].includes(x.value.status)).sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
     const st = stats(c);
     const row = (x) => {
@@ -1539,6 +1550,7 @@ export const HILL_CLIMBER_GUIDE = [
   "- Write ISO 8601 UTC timestamps in `at` and `updated_at`.",
   "- Read a record right before replacing it, and retry on a conflict.",
   "- `series.points` holds at most 200 runs and the whole serialized UTF-8 series record must fit within 26,624 bytes, leaving room in the 30,720-byte rule guard for operation metadata and reference updates. Before each write, thin the oldest runs that were not a new best, keeping the baseline; if needed thin old bests too, then shorten point notes or labels. Never discard the baseline or newest point.",
+  "- The store refuses a record over 32,768 bytes (`value exceeds 32768 bytes`). A write under rules must also fit the 30,720-byte rule guard, or it fails with `This change is too large for a collection with rules`. On either error, shorten feedback, notes or labels and retry.",
   '- The page\'s "See an example climb" view and the template preview show made-up data kept in the page; they never write records.',
   "- Write for a reader: short, specific summaries, and no internal IDs in them.",
 ].join("\n");

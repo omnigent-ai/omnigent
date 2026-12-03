@@ -11,12 +11,14 @@ legacy writers, history preservation, and guarded rollback.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
 from importlib import import_module
 from io import StringIO
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -24,6 +26,7 @@ import sqlalchemy as sa
 from alembic import command
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from alembic.util.exc import CommandError
 from packaging.version import Version
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -776,6 +779,10 @@ class _RollbackDatabase:
     from, which is usually only a few revisions away, and every table is emptied.
     A test that fails may leave a schema that no migration can repair, so its
     database is dropped and the next test builds a new one.
+
+    Only rows are cleared between tests. Autoincrement counters and schema
+    changes made by hand carry over to the next test that borrows the database.
+    Tests must not rely on fresh counters or leave hand-made schema changes behind.
     """
 
     def __init__(self, directory: Path) -> None:
@@ -795,12 +802,21 @@ class _RollbackDatabase:
                 self.drop()
                 self._engine = self._build(revision)
             else:
-                with self._engine.begin() as conn:
-                    preparer = conn.dialect.identifier_preparer
-                    for table in sa.inspect(conn).get_table_names():
-                        if table != "alembic_version":
-                            conn.execute(sa.text(f"DELETE FROM {preparer.quote(table)}"))
-                self._migrate_to(revision)
+                try:
+                    with self._engine.begin() as conn:
+                        preparer = conn.dialect.identifier_preparer
+                        for table in sa.inspect(conn).get_table_names():
+                            if table != "alembic_version":
+                                conn.execute(sa.text(f"DELETE FROM {preparer.quote(table)}"))
+                    self._migrate_to(revision)
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Could not reuse the rollback database at revision %s; rebuilding it",
+                        revision,
+                        exc_info=True,
+                    )
+                    self.drop()
+                    self._engine = self._build(revision)
         except BaseException:
             self.drop()
             raise
@@ -875,6 +891,97 @@ class _RollbackDatabase:
             for head in heads
         )
         (command.downgrade if below_every_head else command.upgrade)(config, revision)
+
+
+def test_rollback_database_close_disposes_admin_when_drop_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DB_URI", raising=False)
+    database = _RollbackDatabase(tmp_path)
+    admin = Mock(spec=Engine)
+    database._admin = admin
+    error = RuntimeError("Database could not be dropped")
+    drop = Mock(side_effect=error)
+    monkeypatch.setattr(database, "drop", drop)
+
+    with pytest.raises(RuntimeError) as caught:
+        database.close()
+
+    assert caught.value is error
+    drop.assert_called_once_with()
+    admin.dispose.assert_called_once_with()
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_rollback_database_does_not_retry_failed_fresh_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reuse: bool
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DB_URI", raising=False)
+    database = _RollbackDatabase(tmp_path)
+    try:
+        if reuse:
+            engine = database.lend(_COMPLETED_STATE_REVISION)
+            with engine.begin() as conn:
+                conn.execute(sa.text("DELETE FROM alembic_version"))
+            database.take_back(reusable=True)
+        error = RuntimeError("Fresh database could not be built")
+        build = Mock(side_effect=error)
+        monkeypatch.setattr(database, "_build", build)
+
+        with pytest.raises(RuntimeError) as caught:
+            database.lend(_DISPATCH_REVISION)
+
+        assert caught.value is error
+        build.assert_called_once_with(_DISPATCH_REVISION)
+        assert database._engine is None
+        assert not database._sqlite_path.exists()
+    finally:
+        database.close()
+
+
+def test_rollback_database_rebuilds_after_unreachable_transition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DB_URI", raising=False)
+    database = _RollbackDatabase(tmp_path)
+    logger = logging.getLogger(__name__)
+    # Alembic replaces the root handlers, so capture this logger directly.
+    logger.addHandler(caplog.handler)
+    try:
+        engine = database.lend(_COMPLETED_STATE_REVISION)
+        with engine.begin() as conn:
+            conn.execute(sa.text("DELETE FROM alembic_version"))
+        database.take_back(reusable=True)
+
+        rebuilt = database.lend(_DISPATCH_REVISION)
+
+        warning = next(record for record in caplog.records if record.name == __name__)
+        assert warning.levelno == logging.WARNING
+        assert _DISPATCH_REVISION in warning.getMessage()
+        assert warning.exc_info is not None
+        assert isinstance(warning.exc_info[1], CommandError)
+        assert "not a valid downgrade target" in str(warning.exc_info[1])
+        assert warning.exc_info[2] is not None
+        assert rebuilt is not engine
+        tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=rebuilt)
+        with rebuilt.begin() as conn:
+            assert MigrationContext.configure(conn).get_current_heads() == (_DISPATCH_REVISION,)
+            conn.execute(
+                tasks.insert().values(
+                    id=b"a" * 16,
+                    name="fresh",
+                    prompt=b"p",
+                    rrule="FREQ=DAILY",
+                    agent_id=b"g" * 16,
+                    timezone="UTC",
+                    state=1,
+                    created_at=1,
+                )
+            )
+            assert conn.execute(sa.select(sa.func.count()).select_from(tasks)).scalar_one() == 1
+    finally:
+        logger.removeHandler(caplog.handler)
+        database.close()
 
 
 def test_rollback_database_clears_completed_tasks_before_downgrade(
