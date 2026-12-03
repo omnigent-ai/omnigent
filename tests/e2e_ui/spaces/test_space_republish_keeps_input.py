@@ -2,15 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-
 import httpx
-import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Frame, Page, expect
 
-from tests._helpers.compat import compat_server_cwd, server_executable, server_pythonpath
-from tests._helpers.live_server import isolated_local_server
-from tests.e2e_ui.conftest import _BUILD_OUTPUT, _REPO_ROOT
+from tests._helpers.polling import poll_until
 
 _DRAFT_TEXT = "half written thought"
 _UI_MS = 20_000
@@ -27,21 +22,22 @@ window.omnigent.connect().then(function (client) {{
 </script></body></html>"""
 
 
-@pytest.fixture(scope="module")
-def spaces_server(built_spa: None, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Run a server with ``OMNIGENT_FEATURES=spaces`` and yield its URL."""
-    with isolated_local_server(
-        tmp_path_factory.mktemp("spaces_republish_server"),
-        env={
-            "OMNIGENT_FEATURES": "spaces",
-            "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
-            "PYTHONPATH": server_pythonpath(_REPO_ROOT),
-        },
-        executable=server_executable(),
-        cwd=compat_server_cwd(),
-        health_timeout=180.0,
-    ) as base_url:
-        yield base_url
+def _frame_showing(page: Page, version: str) -> Frame:
+    """The frame whose document shows *version*, however the page nests the space frame."""
+
+    def find() -> Frame | None:
+        for frame in page.frames:
+            try:
+                if frame.locator("#version").text_content(timeout=500) == version:
+                    return frame
+            except Exception:  # not this frame, or it was replaced
+                continue
+        return None
+
+    poll_until(lambda: find() is not None, timeout_s=_UI_MS / 1000)
+    frame = find()
+    assert frame is not None
+    return frame
 
 
 def _create_space(base: str, html: str) -> str:
@@ -76,9 +72,8 @@ def test_publishing_a_newer_version_keeps_the_draft_until_the_viewer_reloads(
 ) -> None:
     space_id = _create_space(spaces_server, _page_html("version one"))
     page.goto(f"{spaces_server}/space/{space_id}")
-    frame = page.frame_locator("iframe[sandbox]")
+    frame = _frame_showing(page, "version one")
     draft = frame.get_by_label("Draft")
-    expect(frame.locator("#version")).to_have_text("version one", timeout=_UI_MS)
     draft.fill(_DRAFT_TEXT)
 
     with httpx.Client(base_url=spaces_server, timeout=30.0, trust_env=False) as client:
@@ -92,5 +87,5 @@ def test_publishing_a_newer_version_keeps_the_draft_until_the_viewer_reloads(
     expect(frame.locator("#version")).to_have_text("version one")
 
     page.get_by_role("button", name="Reload").click()
-    expect(frame.locator("#version")).to_have_text("version two", timeout=_UI_MS)
-    expect(draft).to_have_value("")
+    reloaded = _frame_showing(page, "version two")
+    expect(reloaded.get_by_label("Draft")).to_have_value("")
