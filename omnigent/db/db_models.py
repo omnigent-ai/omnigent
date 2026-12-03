@@ -1076,8 +1076,7 @@ class SqlProjectTicket(OmnigentBase):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
-    # Future lane filters. Keep unset columns out of ordinary reads and inserts
-    # until the schema and the service that maintains these values are deployed.
+    # Maintained on ticket writes; ordinary reads defer these until filtered lanes ship.
     owner_id: Mapped[str | None] = mapped_column(
         String(256).evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
     )

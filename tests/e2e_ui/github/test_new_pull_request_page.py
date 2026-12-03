@@ -4,8 +4,9 @@ The page reads only through the workspace API, so this runs its own server, with
 ``workspace_api_server_access``, ``workspace_sidebar_v2`` and ``pull_requests_v2`` on, and a
 real host whose ``gh`` is the stand-in in ``_pull_request_page_gh.py``. A draft PR's list row
 marks it ready through the host, and the list's Link a PR button and ⌘K open the link picker,
-which links a pasted PR through the host. A PR link in the chat opens a menu that shows the PR
-in a sidebar tab. A push while Changes is open keeps the previous push's changes, marked
+which links a pasted PR through the host. The list shows each PR's diff size and last update
+from the host's stats read, newest update first. A PR link in the chat opens a menu that shows
+the PR in a sidebar tab. A push while Changes is open keeps the previous push's changes, marked
 Outdated, until the new ones load. With ``pull_requests_v2`` off, the same host's session shows
 the classic page in the tabs sidebar. On a server with sidebar v2 and Pull Requests v2 off,
 ⌘K's UI flag overrides turn each on, with floating panes, and Automatic turns them off again.
@@ -20,6 +21,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -84,13 +86,21 @@ _FEATURES = "workspace_api_server_access,workspace_sidebar_v2,pull_requests_v2"
 
 @contextmanager
 def _pull_request_stack(
-    tmp_path: Path, *, draft: bool = False, linked: bool = True, features: str = _FEATURES
+    tmp_path: Path,
+    *,
+    draft: bool = False,
+    linked: bool = True,
+    features: str = _FEATURES,
+    others: dict[int, str] | None = None,
+    stats: dict[int, dict[str, Any]] | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
     :param draft: Whether the PR starts as a draft.
     :param linked: Whether the PR starts linked to the session.
     :param features: The server's ``OMNIGENT_FEATURES``.
+    :param others: Titles by number of more open PRs in the repository, linked too.
+    :param stats: What the list's stats read answers, by PR number.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -113,7 +123,13 @@ def _pull_request_stack(
         subprocess.run(["git", *args], check=True, capture_output=True)
     binary = tmp_path / "gh-bin"
     config = pull_request_config(
-        repo=_REPO, number=_NUMBER, title=_TITLE, login="contributor", draft=draft
+        repo=_REPO,
+        number=_NUMBER,
+        title=_TITLE,
+        login="contributor",
+        draft=draft,
+        others=others,
+        stats=stats,
     )
     write_fake_gh(binary, {**config, "revisions": _REVISIONS})
     server_env = {
@@ -138,10 +154,12 @@ def _pull_request_stack(
         )
         created.raise_for_status()
         session_id = created.json()["id"]
-        if linked:
+        linked_urls = [_PR_URL] if linked else []
+        linked_urls += [f"https://github.com/{_REPO}/pull/{number}" for number in others or {}]
+        for url in linked_urls:
             response = client.post(
                 f"/v1/sessions/{session_id}/resources/github/prs",
-                json={"url": _PR_URL, "action": "attach"},
+                json={"url": url, "action": "attach"},
             )
             response.raise_for_status()
         yield PullRequestSession(stack.base_url, session_id, binary, agent["name"])
@@ -246,6 +264,44 @@ def test_a_draft_list_row_is_marked_ready_through_the_host(
     )
     expect(ready).to_have_count(0)
     _assert_no_gh_call_failed(session.gh_binary)
+
+
+def _hours_ago(hours: float) -> str:
+    """GitHub's form of a time ``hours`` before now."""
+    moment = datetime.now(UTC) - timedelta(hours=hours)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_the_list_shows_and_sorts_by_the_hosts_diff_sizes_and_update_times(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """The host's stats read fills each row's Diff and Updated, newest update first."""
+    others = {12: "Split words on any whitespace", 9: "Keep blank lines out of the output"}
+    stats = {
+        _NUMBER: {"additions": 40, "deletions": 3, "updatedAt": _hours_ago(2)},
+        12: {"additions": 1200, "deletions": 85, "updatedAt": _hours_ago(5)},
+        9: {"additions": 9, "deletions": 2, "updatedAt": _hours_ago(30)},
+    }
+    with _pull_request_stack(tmp_path, others=others, stats=stats) as session:
+        sidebar = _open_pull_request_list(page, session)
+        rows = sidebar.get_by_role("region", name="Open", exact=True).locator(
+            "[data-pull-request-row]"
+        )
+        # Update order, which differs from number order: 7 was updated last, 9 first.
+        expected = [(_NUMBER, "2h"), (12, "5h"), (9, "1d")]
+        for index, (number, age) in enumerate(expected):
+            row = rows.nth(index)
+            expect(row).to_have_attribute(
+                "data-pull-request-row",
+                f"https://github.com/{_REPO}/pull/{number}",
+                timeout=60_000,
+            )
+            expect(row).to_contain_text(age)
+        # The Diff column shows once the list has room for it.
+        sidebar.get_by_role("button", name="Full screen").click()
+        for index, diff in enumerate(["+40−3", "+1.2k−85", "+9−2"]):
+            expect(rows.nth(index)).to_contain_text(re.compile(r"\s*".join(map(re.escape, diff))))
+        _assert_no_gh_call_failed(session.gh_binary)
 
 
 def test_link_a_pr_and_the_command_palette_open_the_link_picker(
