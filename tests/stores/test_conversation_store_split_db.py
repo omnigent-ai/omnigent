@@ -8,6 +8,7 @@ rows land in the right database.
 from __future__ import annotations
 
 import asyncio
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -1031,7 +1032,16 @@ def test_recovery_state_shares_input_transaction_and_workspace_scope(
                     "EXPLAIN QUERY PLAN " + statement, parameters
                 )
             )
-            assert "(workspace_id=? AND conversation_id=? AND key=?)" in plan, plan
+            # Either label index may serve it; every key column must be an equality seek.
+            seek = re.search(
+                r"SEARCH conversation_labels USING (?:COVERING )?INDEX \S+ \(([^)]*)\)", plan
+            )
+            assert seek is not None, plan
+            assert set(seek.group(1).split(" AND ")) == {
+                "workspace_id=?",
+                "conversation_id=?",
+                "key=?",
+            }, plan
             assert len(parameters) == 2 + len(fields(SessionRecovery))
     assert store.get_session_recovery(conv.id) is None
     assert not store.replace_session_recovery(

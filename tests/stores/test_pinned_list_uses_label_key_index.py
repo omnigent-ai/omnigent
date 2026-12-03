@@ -2,6 +2,7 @@
 
 from uuid import uuid4
 
+import pytest
 import sqlalchemy as sa
 
 from omnigent.stores.conversation_store import pinned_label_key
@@ -12,7 +13,7 @@ _VIEWER = "viewer@example.com"
 
 def test_pinned_list_seeks_labels_by_key_instead_of_scanning(db_uri: str) -> None:
     if not db_uri.startswith("sqlite"):
-        return  # The plan check below uses SQLite's EXPLAIN syntax.
+        pytest.skip("The plan check uses SQLite's EXPLAIN syntax.")
     store = SqlAlchemyConversationStore(db_uri)
     agent_id = uuid4().hex
     pinned = store.create_conversation(agent_id=agent_id)
@@ -38,4 +39,5 @@ def test_pinned_list_seeks_labels_by_key_instead_of_scanning(db_uri: str) -> Non
     with store._engine.connect() as connection:
         plan = connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {sql}", params).all()
     plan_text = " | ".join(str(row[-1]) for row in plan)
-    assert "ix_conversation_labels_key" in plan_text, plan_text
+    # The label lookup must seek on the viewer's pin keys, not only on the workspace.
+    assert "ix_conversation_labels_key (workspace_id=? AND key=?)" in plan_text, plan_text

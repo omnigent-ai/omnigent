@@ -1,4 +1,4 @@
-"""The label-key index is additive and reversible on existing label rows."""
+"""The label-key index is additive, retryable and reversible on existing label rows."""
 
 from importlib import import_module
 
@@ -6,8 +6,15 @@ import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
+_EXPECTED_INDEX = {
+    "name": "ix_conversation_labels_key",
+    "column_names": ["workspace_id", "key", "conversation_id"],
+    "unique": 0,
+    "dialect_options": {},
+}
 
-def test_conversation_labels_key_index_preserves_existing_rows() -> None:
+
+def test_conversation_labels_key_index_is_retryable_and_preserves_rows() -> None:
     migration = import_module(
         "omnigent.db.migrations.versions.b4e1c7d2a9f3_index_conversation_labels_by_key"
     )
@@ -26,22 +33,17 @@ def test_conversation_labels_key_index_preserves_existing_rows() -> None:
             )
         )
         migration.upgrade()
-        indexes = sa.inspect(connection).get_indexes("conversation_labels")
-        assert indexes == [
-            {
-                "name": "ix_conversation_labels_key",
-                "column_names": ["workspace_id", "key", "conversation_id"],
-                "unique": 0,
-                "dialect_options": {},
-            }
-        ]
+        # An upgrade interrupted after its DDL but before the version stamp reruns cleanly.
+        migration.upgrade()
+        assert sa.inspect(connection).get_indexes("conversation_labels") == [_EXPECTED_INDEX]
         plan = connection.execute(
             sa.text(
                 "EXPLAIN QUERY PLAN SELECT conversation_id FROM conversation_labels "
                 "WHERE workspace_id = 0 AND key IN ('omnigent.pinned.a', 'omnigent.pinned.b')"
             )
         ).all()
-        assert "ix_conversation_labels_key" in str(plan)
+        assert "ix_conversation_labels_key (workspace_id=? AND key=?)" in str(plan)
+        migration.downgrade()
         migration.downgrade()
         assert sa.inspect(connection).get_indexes("conversation_labels") == []
         assert (
