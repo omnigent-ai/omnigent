@@ -179,7 +179,7 @@ class TicketChange:
     after it, and *events* are ``(kind, payload)`` pairs appended last.
     *latest_update* replaces the ticket's summary when any event is recorded.
     *comment_with_move* marks a comment that belongs to a lone stage move, such as a
-    final update posted with the move into the completed stage, so it may use the
+    final update posted with the move into an end stage, so it may use the
     events kept for moves too. *settles_handoffs_for* names the session whose reply
     *comment* is: the earlier comments handed to that session are marked answered in
     the same write, so the reply and those marks are saved or fail together.

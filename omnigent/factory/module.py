@@ -85,7 +85,7 @@ def settings_view(snapshot: FactorySettingsSnapshot, caller: FactoryCaller) -> d
         "project_id": snapshot.project_id,
         "enabled": factory_turned_on(snapshot),
         "mandate": mandate if isinstance(mandate, str) else "",
-        "stages": stages.document(),
+        "stages": stages.view(),
         "review_stage": reviewed.id if reviewed is not None else None,
         "permission_level": caller.level,
     }
@@ -180,7 +180,11 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
 
     @router.put("/projects/{project_id}/factory/stages")
     async def edit_stages(request: Request, body: StageEdit, caller: editor) -> dict[str, Any]:
-        """Replace the project's stages, moving removed stages' tickets (Editor or more)."""
+        """Replace the project's stages, moving removed stages' tickets (Editor or more).
+
+        End stages change only in an edit that sends ``outcome``, as
+        :func:`~omnigent.factory.stages.stage_change` describes.
+        """
         factory = factory_for(request, caller.project.user_id)
         await asyncio.to_thread(
             factory.require_coordination, caller.source_session_id, "Editing stages"
@@ -190,12 +194,13 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             caller.project.id,
             actor=caller.actor,
             actor_level=caller.level,
-            document=body.model_dump(mode="json", exclude={"moves"}),
+            # Leave unsent fields out, so stage_change keeps completion flags and outcomes.
+            document=body.model_dump(mode="json", exclude={"moves"}, exclude_unset=True),
             moves=body.moves,
         )
         if stages is None:
             raise not_found()
-        return stages.document()
+        return stages.view()
 
     @router.put("/projects/{project_id}/factory/shares/{user_id}")
     async def grant_share(

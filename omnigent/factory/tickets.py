@@ -260,8 +260,8 @@ def _stage(stages: Stages, stage_id: str) -> Stage:
 def _require_complete(stage: Stage | None) -> None:
     if stage is None or not stage.is_complete:
         raise _invalid(
-            "A final update is only for a ticket in its completed stage; "
-            "move it there in the same edit, or post an ordinary comment"
+            "A final update is only for a ticket in an end stage; "
+            "move it to one in the same edit, or post an ordinary comment"
         )
 
 
@@ -624,10 +624,10 @@ def update_ticket(
 
     Label adds and removes apply to the labels as they are when the write commits,
     so concurrent label edits all survive. A final update is valid only when the
-    ticket is in, or this edit moves it into, the completed stage. A stage move on
-    its own may use the activity entries kept for moves; one batched with other
-    edits can't, except a final update posted with a lone move into the completed
-    stage, which counts as part of the move.
+    ticket is in, or this edit moves it into, an end stage, done or cancelled. A stage
+    move on its own may use the activity entries kept for moves; one batched with other
+    edits can't, except a final update posted with a lone move into an end stage, which
+    counts as part of the move.
     """
     require_level(caller, LEVEL_EDIT)
     factory.require_coordination(caller.source_session_id, "Editing tickets")
@@ -780,7 +780,7 @@ def comment_on_ticket(
             settles_handoffs_for=settles,
         )
 
-    hint = "; post the final update with the move into the completed stage" if final else ""
+    hint = "; post the final update with the move into an end stage" if final else ""
     with _store_errors(hint):
         written = factory.tickets.edit_ticket(
             caller.project.id,

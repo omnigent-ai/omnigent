@@ -333,6 +333,43 @@ def test_a_final_update_needs_the_completed_stage_and_is_for_the_human(
     assert again["comment"]["payload"]["audience"] == "human"
 
 
+def test_a_ticket_finishes_in_a_done_or_cancelled_end_stage_and_can_be_reopened(
+    factory: FactoryRuntime, project: Project
+) -> None:
+    factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        document={
+            "stages": [
+                {"id": "open", "name": "Open"},
+                {"id": "merged", "name": "Merged", "is_complete": True, "outcome": "done"},
+                {
+                    "id": "cancelled",
+                    "name": "Cancelled",
+                    "is_complete": True,
+                    "outcome": "cancelled",
+                },
+            ]
+        },
+        moves={},
+    )
+    owner, ticket = _as(project), _file(factory, project)
+    tickets.update_ticket(factory, owner, ticket, stage_id="merged", comment=FINAL, final=True)
+    # Moving between end stages takes a final update too, and records both outcomes.
+    tickets.update_ticket(factory, owner, ticket, stage_id="cancelled", comment=FINAL, final=True)
+    *_, move, final = tickets.list_events(factory, owner, ticket)["data"]
+    assert move["payload"]["previous_stage"]["outcome"] == "done"
+    assert move["payload"]["stage"]["outcome"] == "cancelled" and final["payload"]["final"]
+    tickets.comment_on_ticket(factory, owner, ticket, text=FINAL, final=True)
+    reopened = tickets.update_ticket(factory, owner, ticket, stage_id="open")
+    assert reopened["stage_id"] == "open"
+    refused = _refused(
+        lambda: tickets.comment_on_ticket(factory, owner, ticket, text=FINAL, final=True),
+        ErrorCode.INVALID_INPUT,
+    )
+    assert "only for a ticket in an end stage" in refused.message
+
+
 def test_assignees_store_the_role_id_and_show_its_current_name(
     factory: FactoryRuntime, project: Project
 ) -> None:
@@ -471,7 +508,7 @@ def test_a_full_ticket_still_gets_the_final_update_posted_with_its_completion(
         lambda: tickets.comment_on_ticket(factory, owner, ticket, text=FINAL, final=True),
         ErrorCode.CONFLICT,
     ).message
-    assert "with the move into the completed stage" in alone
+    assert "with the move into an end stage" in alone
 
 
 @pytest.mark.parametrize("write", ["create", "move"])

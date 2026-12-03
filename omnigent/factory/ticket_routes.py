@@ -33,7 +33,7 @@ _AUDIENCE = (
 )
 _FINAL = (
     "Post the comment as the ticket's final update, for the human. Only for a ticket "
-    "in its completed stage, or that this edit moves there; needs Editor."
+    "in an end stage, or that this edit moves to one; needs Editor."
 )
 
 Audience = Literal["human", "agents"]

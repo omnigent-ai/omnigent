@@ -327,6 +327,45 @@ async def test_an_editor_edits_stages_and_their_tickets_move_with_them(
     assert (await client.put(url, json=duplicate, headers=AS_ALICE)).status_code == 400
 
 
+@pytest.mark.asyncio
+async def test_end_stages_and_outcomes_round_trip_and_an_edit_leaving_them_out_keeps_them(
+    server: Any, db_uri: str
+) -> None:
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    url = f"/v1/projects/{project_id}/factory/stages"
+    names = [("open", "Open"), ("review", "Review"), ("merged", "Merged"), ("dropped", "Dropped")]
+    plain = [{"id": stage_id, "name": name} for stage_id, name in names]
+    ended = [
+        *plain[:2],
+        {**plain[2], "is_complete": True, "outcome": "done"},
+        {**plain[3], "is_complete": True, "outcome": "cancelled"},
+    ]
+    moves = {"in_progress": "open", "done": "merged"}
+    edited = await client.put(url, json={"stages": ended, "moves": moves}, headers=AS_ALICE)
+    assert edited.status_code == 200, edited.text
+    outcomes = [(stage["id"], stage["outcome"]) for stage in edited.json()["stages"]]
+    assert outcomes == [
+        ("open", None),
+        ("review", None),
+        ("merged", "done"),
+        ("dropped", "cancelled"),
+    ]
+    # Fields left out, an older server's positional flags, or null outcomes keep them all.
+    positional = [{**stage, "is_complete": stage["id"] == "dropped"} for stage in plain]
+    nulls = [{**stage, "outcome": None} for stage in ended]
+    for stages in (plain, positional, nulls):
+        kept = await client.put(url, json={"stages": stages}, headers=AS_ALICE)
+        assert kept.status_code == 200, kept.text
+        assert kept.json() == edited.json()
+    view = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)).json()
+    assert view["stages"] == edited.json()
+    misplaced = {"stages": [*plain, {"id": "qa", "name": "QA"}]}
+    refused = await client.put(url, json=misplaced, headers=AS_ALICE)
+    assert refused.status_code == 400
+    assert "end stages must come after every active stage" in refused.text
+
+
 def _actor() -> Any:
     from omnigent.factory.ticket_store import EventActor
 

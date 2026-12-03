@@ -202,7 +202,7 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
         "project_id": project.id,
         "name": project.name,
         "mandate": mandate if isinstance(mandate, str) else "",
-        "stages": project_stages(settings).document(),
+        "stages": project_stages(settings).view(),
         "identity": (
             {
                 "id": api_identity_id(identity.id),
@@ -254,8 +254,9 @@ async def _start(call: _Call, arguments: BaseModel) -> dict[str, Any]:
 TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "project_get",
-        "Read this project's mandate, its ordered stages, and the identity this session "
-        "works as with its project-specific instructions. Re-read it when they may have "
+        "Read this project's mandate, its ordered stages with the end stages (done or "
+        "cancelled) last, and the identity this session works as with its "
+        "project-specific instructions. Re-read it when they may have "
         "changed: the newest text wins over what you were started with." + _SCOPE,
         _NoArguments,
         _project,
@@ -324,7 +325,7 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "ticket_comment",
         "Comment on a ticket. A final update, for the human, needs Editor and a ticket in "
-        "its completed stage." + _SCOPE,
+        "one of its end stages." + _SCOPE,
         _TicketComment,
         _in_thread(tickets.comment_on_ticket, "ticket_id"),
     ),

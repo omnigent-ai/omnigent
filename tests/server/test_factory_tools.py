@@ -170,6 +170,13 @@ async def test_tools_call_the_board_in_process_as_the_session(
     assert not failed, project
     assert project["mandate"] == "Ship the release."
     assert project["identity"]["id"] == identity_id and project["identity"]["name"] == "Reviewer"
+    # Each stage carries its outcome, as the board's settings do.
+    assert [(stage["id"], stage["outcome"]) for stage in project["stages"]["stages"]] == [
+        ("open", None),
+        ("in_progress", None),
+        ("review", None),
+        ("done", "done"),
+    ]
     failed, ticket = await _call(client, agent, "ticket_create", title="Release notes")
     assert not failed, ticket
     failed, page = await _call(client, agent, "ticket_list")

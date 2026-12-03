@@ -19,7 +19,7 @@ from omnigent.factory.mentions import mentioned_people
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.signoffs import land_gate
-from omnigent.factory.stages import default_stages
+from omnigent.factory.stages import default_stages, validate_stages
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -448,6 +448,11 @@ def test_a_ticket_labeled_before_asks_were_recorded_waits_on_the_owner(
 def test_the_land_gate_says_why_a_ticket_may_not_land() -> None:
     stages = default_stages()
     review, done = stages.get("review"), stages.get("done")
+    dropped = {"id": "dropped", "name": "Dropped", "is_complete": True, "outcome": "cancelled"}
+    cancelled = validate_stages({"stages": [{"id": "open", "name": "Open"}, dropped]}).get(
+        "dropped"
+    )
+    assert cancelled is not None and cancelled.outcome == "cancelled"
 
     def gate(labels: dict[str, str], **kwargs: Any) -> tuple[str, ...]:
         decision = land_gate(
@@ -466,6 +471,7 @@ def test_the_land_gate_says_why_a_ticket_may_not_land() -> None:
         ({}, {}, "isn't approved"),
         (approved, {"sha": "f" * 40}, "not ffffffffffff"),
         (approved, {"stage": done}, "already complete"),
+        (approved, {"stage": cancelled}, "already complete"),
         (approved, {"stage": None}, "isn't one of the project's stages"),
         ({**approved, "needs-human": ""}, {}, "waiting on a person"),
         ({**approved, "risk": "auth"}, {}, "risk-ok"),
