@@ -62,7 +62,7 @@ class EnvelopeSizeError(ValueError):
     """A value exceeds its column's decoded or stored size bound."""
 
 
-class EnvelopeWorkspaceError(ValueError):
+class EnvelopeWorkspaceError(RuntimeError):
     """A batch names a workspace other than the current scope."""
 
 
@@ -341,11 +341,12 @@ def open_envelope_values(
                 "no envelope cipher is configured for this domain"
             )
         batch = getattr(cipher, "decrypt_many", None)
+        frames: list[bytes | EnvelopeDecodeError]
         try:
             if batch is not None:
                 frames = batch(workspace_id, [item for _, item in entries])
             else:
-                frames: list[bytes | EnvelopeDecodeError] = []
+                frames = []
                 for _, item in entries:
                     try:
                         frames.append(cipher.decrypt(*item))

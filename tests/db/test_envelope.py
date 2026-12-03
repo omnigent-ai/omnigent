@@ -393,6 +393,7 @@ def test_batch_failure_kinds_and_workspace_checks(failure: str) -> None:
     stored = envelope.seal_envelopes(workspace, values, **kwargs)
     if failure == "scope":
         cipher.calls.clear()
+        assert not issubclass(envelope.EnvelopeWorkspaceError, ValueError)
         with pytest.raises(envelope.EnvelopeWorkspaceError):
             envelope.open_envelopes(workspace + 1, stored, **kwargs)
         with pytest.raises(envelope.EnvelopeWorkspaceError):

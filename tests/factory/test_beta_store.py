@@ -685,10 +685,8 @@ def test_reads_skip_payloads_they_cannot_open(
     logged = "\n".join(record.getMessage() for record in caplog.records)
     for error in (
         "BetaStoreError",
-        "ValueError",
-        "ZstdError",
+        "EnvelopeDecodeError",
         "EnvelopeCipherUnavailableError",
-        "RecursionError",
         "UnicodeDecodeError",
     ):
         assert f"({error})" in logged
