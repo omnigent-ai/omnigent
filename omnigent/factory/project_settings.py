@@ -10,7 +10,7 @@ Lead row exists.
 
 Known settings are checked before they're stored, and those naming identities
 (``router_identity``, ``retired_roles``) against the identities under the project
-row's lock. ``stages`` changes only through
+row's lock. ``stages`` and the end stages' ``stage_outcomes`` change only through
 :meth:`SqlAlchemyFactorySettingsStore.update_stages`, which also moves the tickets of
 removed stages.
 """
@@ -60,6 +60,7 @@ from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.stages import (
     REVIEW_STAGE_SETTING,
     STAGE_EDIT_TICKET_MAX,
+    STAGE_OUTCOMES_SETTING,
     STAGES_SETTING,
     Stages,
     project_stages,
@@ -533,8 +534,11 @@ class SqlAlchemyFactorySettingsStore:
 
         Each key of *moves* is a removed stage and its value the remaining stage its
         tickets move to; a removed stage that still holds tickets must be listed. The
-        moves, their ``updated`` events and the new document commit together, under the
-        project row's lock, and at most :data:`STAGE_EDIT_TICKET_MAX` tickets move.
+        moves, their ``updated`` events, the new document and its end stages' outcomes
+        commit together, under the project row's lock, and at most
+        :data:`STAGE_EDIT_TICKET_MAX` tickets move. End stages change only in an edit
+        that sends ``outcome``, as :func:`~omnigent.factory.stages.stage_change`
+        describes.
         The owner may edit stages; anyone else needs *actor_level* to satisfy the
         ``stages`` level in :data:`NON_OWNER_SETTINGS`, EDIT.
 
@@ -599,6 +603,12 @@ class SqlAlchemyFactorySettingsStore:
                     session_ids=self._session_ids,
                 )
             settings[STAGES_SETTING] = change.stages.document()
+            # Outside the document, which an older server's format-1 reader must still parse.
+            outcomes = change.stages.outcomes()
+            if outcomes:
+                settings[STAGE_OUTCOMES_SETTING] = outcomes
+            else:
+                settings.pop(STAGE_OUTCOMES_SETTING, None)
             config[FACTORY_CONFIG_KEY] = settings
             encoded = _encode_within_room(config, "these stages", "them or the mandate")
             if encoded != row.config:

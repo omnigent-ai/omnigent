@@ -329,7 +329,7 @@ def test_a_stage_edit_moves_the_tickets_of_removed_stages_with_the_document(
     assert event is not None and event.actor == EDITOR
     assert event.payload == {
         "changes": {"stage_id": "done"},
-        "stage": {"id": "done", "name": "Done", "is_complete": True},
+        "stage": {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"},
         "previous_stage": {"id": "review", "name": "Review", "is_complete": False},
         "reason": "stage_removed",
     }
@@ -407,6 +407,54 @@ def test_a_ticket_with_a_full_history_still_moves_when_its_stage_is_removed(
     moved = tickets.get_ticket(project_id, full)
     assert moved is not None and moved.next_event_position == 4
     assert moved.latest_update == "Moved to Done (stage removed)"
+
+
+def test_end_stage_outcomes_are_stored_beside_the_stages_and_kept_by_edits_omitting_them(
+    projects: SqlAlchemyProjectStore,
+    settings: SqlAlchemyFactorySettingsStore,
+    tickets: SqlAlchemyProjectTicketStore,
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    shipped = _ticket(tickets, project_id, "done")
+    ends = [
+        {"id": "merged", "name": "Merged", "is_complete": True, "outcome": "done"},
+        {"id": "dropped", "name": "Dropped", "is_complete": True, "outcome": "cancelled"},
+    ]
+    document = {"stages": [*_stages("open", "review")["stages"], *ends]}
+    settings.update_stages(
+        project_id, actor=OWNER_ACTOR, document=document, moves={"done": "dropped"}
+    )
+    stored = projects.get(project_id, user_id=OWNER)
+    assert stored is not None
+    stored_settings = factory_settings(stored.config)
+    assert all("outcome" not in stage for stage in stored_settings["stages"]["stages"])
+    assert stored_settings["stage_outcomes"] == {"dropped": "cancelled"}
+    event = tickets.latest_event(project_id, shipped, "updated")
+    assert event is not None
+    assert (event.payload["previous_stage"]["outcome"], event.payload["stage"]["outcome"]) == (
+        "done",
+        "cancelled",
+    )
+    # An edit that leaves the fields out, as an older client sends, keeps both end stages.
+    plain = [{"id": stage["id"], "name": stage["name"]} for stage in document["stages"]]
+    kept = settings.update_stages(
+        project_id, actor=OWNER_ACTOR, document={"stages": plain}, moves={}
+    )
+    assert kept is not None
+    assert [(stage.id, stage.outcome) for stage in kept.end_stages] == [
+        ("merged", "done"),
+        ("dropped", "cancelled"),
+    ]
+    # Only a stage edit writes the outcomes, and one without a cancelled stage clears them.
+    with pytest.raises(OmnigentError) as refused:
+        settings.update(project_id, actor_user_id=OWNER, changes={"stage_outcomes": {}})
+    assert refused.value.code == ErrorCode.INVALID_INPUT
+    settings.update_stages(
+        project_id, actor=OWNER_ACTOR, document={"stages": plain[:3]}, moves={"dropped": "merged"}
+    )
+    stored = projects.get(project_id, user_id=OWNER)
+    assert stored is not None and "stage_outcomes" not in factory_settings(stored.config)
 
 
 def test_generic_config_writes_keep_the_factory_namespace(
