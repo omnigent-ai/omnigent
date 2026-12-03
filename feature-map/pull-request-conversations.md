@@ -66,6 +66,15 @@ together in Comments.
   the lowest to twice the highest), and stay text when two repos could be meant.
   All of them stay text in tool output, code, existing links and after an
   escaped `#`. Full PR URLs link as before.
+- `chat-link-menu`: With `pull_requests_v2`, right-click, Shift+F10 or the Menu
+  key on a PR link in chat, a side chat included, opens a menu. It offers **Link
+  to this session**, **Open in workspace sidebar** (where the sidebar shows PRs in
+  their own tabs), **Open on GitHub**, **Copy GitHub link** and **Copy pull
+  request number**. Link is greyed out with its reason when the session already
+  links the PR, is full, or its host can't check the link. While the link has
+  keyboard focus, ⌘K offers the same actions. A side chat's link goes to the side
+  chat's own session. A GitHub Enterprise link gets the menu only where the
+  session already has a PR on that host.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 
@@ -185,6 +194,14 @@ checkout, send `See #4242 and acme/lib#7` and have the agent repeat it; both lin
 to github.com when the session links #4242. A number the session doesn't link
 stays text. With #4242 linked, have the agent write "PR 4243": it links to pull
 4243 in #4242's repo by number range. Repeat in a side chat and through /btw.
+
+`chat-link-menu`: `web/src/shell/pullRequestLinks/ChatPullRequestLinkMenu.test.tsx`
+covers the items, reasons, linking, side chats, Enterprise hosts and ⌘K, and
+`tests/e2e_ui/github/test_new_pull_request_page.py::test_a_chat_pull_request_link_opens_its_menu`
+right-clicks an agent's PR link, opens the menu again with Shift+F10, and opens
+the PR in the workspace sidebar. Manually, with `pull_requests_v2` on, right-click
+a PR link in an agent reply and choose **Link to this session**; a toast confirms
+it and the Pull Requests tab shows the PR.
 
 ## Gotchas
 
