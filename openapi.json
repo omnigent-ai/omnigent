@@ -8787,6 +8787,11 @@
             "title": "Space Copy",
             "type": "boolean"
           },
+          "space_drafts": {
+            "default": false,
+            "title": "Space Drafts",
+            "type": "boolean"
+          },
           "space_restore": {
             "default": false,
             "title": "Space Restore",

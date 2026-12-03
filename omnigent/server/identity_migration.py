@@ -182,6 +182,9 @@ def _holds_space_data(user: SqlUser, space_store: SpaceStore | None) -> bool:
     registration = workspace_registration(account_registration(user.created_at))
     if space_store.owns_any(user.id, owner_registration=registration):
         return True
+    # A space deleted within its restore window still belongs to the user until purged.
+    if space_store.owns_trashed(user.id, owner_registration=registration):
+        return True
     files = space_store.user_files(user.id, owner_registration=registration)
     # What they keep for other people's spaces (drafts, viewer records, space sessions)
     # lives here too; a marker written before the first such folder says so in one read.

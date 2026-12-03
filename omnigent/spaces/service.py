@@ -805,9 +805,10 @@ class SpaceService:
         return PrefixedFiles(files, f"{USER_SPACES_ROOT}/{space.id}")
 
     def _gone(self, space_id: str) -> bool:
-        """Whether the space is neither live nor in its restore window. Trashed is read first:
-        a restore that lands between the two reads shows up as live, never as gone."""
-        if self.store.trashed(space_id) is not None:
+        """Whether the space is neither live nor retained. Retained is read first: a restore
+        that lands between the two reads shows up as live, never as gone, and a space past its
+        window but not yet purged keeps its viewers' files until the purge."""
+        if self.store.retained(space_id):
             return False
         return self.store.get(space_id) is None
 

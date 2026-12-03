@@ -435,6 +435,11 @@ export interface ServerInfo {
    * offers Undo. Absent on older servers and where the store deletes outright.
    */
   space_restore?: boolean;
+  /**
+   * The server keeps an unsent build as a draft (`draft` on a space). Absent on older servers,
+   * where leaving New session removes the space it made.
+   */
+  space_drafts?: boolean;
   /** Spaces can be shared with the caller at all (Shared with you); absent on older servers. */
   space_shared_list?: boolean;
   /**
@@ -894,6 +899,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           space_template_links: data.space_template_links === true,
           space_shared_listing: data.space_shared_listing !== false,
           space_restore: data.space_restore === true,
+          space_drafts: data.space_drafts === true,
           space_shared_list: data.space_shared_list === true,
           session_title_instructions: data.session_title_instructions === true,
           admin_view: data.admin_view === true,

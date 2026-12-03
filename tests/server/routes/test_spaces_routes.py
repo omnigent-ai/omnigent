@@ -517,6 +517,7 @@ async def test_an_owner_restores_a_deleted_space_over_the_api_within_its_window(
     assert (await client.get(base, headers=_as(ALICE))).status_code == 200
     info = (await client.get("/v1/info")).json()
     assert info["space_restore"] is True
+    assert info["space_drafts"] is True
 
 
 async def test_a_description_makes_an_unbuilt_draft_that_the_list_shows_until_it_is_built(

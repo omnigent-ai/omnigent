@@ -1010,3 +1010,23 @@ def test_a_refused_purge_keeps_its_space_retryable_past_an_ordinary_trash_drain(
     ] == [expired.id]
     assert asked == [expired.id, expired.id]
     assert not retained.exists()
+
+
+def test_retained_and_owns_trashed_follow_the_window_until_the_purge(
+    store: LocalSpaceStore,
+) -> None:
+    import time
+
+    space = store.create(ALICE, "Board")
+    assert store.retained(space.id) is False
+    assert store.owns_trashed(ALICE) is False
+    store.trash(space.id, keep_until=time.time() + 3600)
+    assert store.retained(space.id) is True
+    assert store.owns_trashed(ALICE) is True
+    assert store.owns_trashed(BOB) is False
+    # Past its window it is still kept until the purge, but no longer counts as theirs.
+    store.trash(store.create(BOB, "Other").id, keep_until=time.time() - 1)
+    assert store.owns_trashed(BOB) is False
+    assert store.purge_trash(now=time.time() + 7200) != []
+    assert store.retained(space.id) is False
+    assert store.owns_trashed(ALICE) is False

@@ -4568,3 +4568,32 @@ def test_a_read_racing_an_undo_keeps_the_restored_viewers_draft_and_session(
     kept = {part for path in own.rglob("*.json") for part in path.relative_to(own).parts}
     assert {"draft", "session"} <= kept
     assert owner.get_space_session(app["id"])["session_id"] == "s_build"
+
+
+def test_a_read_past_the_deadline_during_a_restore_keeps_the_viewers_files(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import omnigent.stores.space_store.local as local_module
+
+    owner = spaces.service()
+    app = owner.create("Reading list", "Kept through the deadline")
+    owner.set_space_session(app["id"], {"session_id": "s_build"})
+    deleted = owner.delete(app["id"])
+    real_restorable_segment = spaces.store._restorable_segment
+
+    def read_past_the_deadline_then_finish(owner_dir, record, segment):  # type: ignore[no-untyped-def]
+        # The restore passed its check; the deadline passes before it moves the space back.
+        monkeypatch.setattr(local_module.time, "time", lambda: deleted["restorable_until"] + 1)
+        with pytest.raises(NotFound):
+            owner.get(app["id"])
+        return real_restorable_segment(owner_dir, record, segment)
+
+    monkeypatch.setattr(spaces.store, "_restorable_segment", read_past_the_deadline_then_finish)
+    monkeypatch.setattr(local_module.time, "time", lambda: deleted["restorable_until"] - 60)
+    assert owner.restore(app["id"])["id"] == app["id"]
+    monkeypatch.undo()
+
+    own = spaces.store._user_dir(person(1)) / "spaces" / app["id"]
+    kept = {part for path in own.rglob("*.json") for part in path.relative_to(own).parts}
+    assert {"draft", "session"} <= kept
+    assert owner.get_space_session(app["id"])["session_id"] == "s_build"

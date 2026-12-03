@@ -76,6 +76,8 @@ def test_revoked_and_deleted_spaces_drop_out_and_are_forgotten(
 
     del unlisted.access.grants[person(2), revoked["id"]]
     owner.delete(deleted["id"])
+    # Past its window, it is only gone once the purge removes it.
+    owner.list_owned()
 
     assert [item["id"] for item in reader.shared()["items"]] == [kept["id"]]
     assert opened_ids(reader) == [kept["id"]]

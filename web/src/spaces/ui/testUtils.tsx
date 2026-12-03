@@ -36,6 +36,7 @@ export const SPACES_INFO: ServerInfo = {
   // The local store keeps a deleted space for an undo; tests of a store that deletes outright
   // override it.
   space_restore: true,
+  space_drafts: true,
 };
 
 /** Shows the router's current location, for asserting where a click navigated. */

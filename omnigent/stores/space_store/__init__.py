@@ -444,6 +444,17 @@ class SpaceStore(ABC):
         del space_id
         return None
 
+    def retained(self, space_id: str) -> bool:
+        """Whether the space's files are still kept for a restore, whether or not its window
+        is open. Only a space past its window and purged is gone."""
+        del space_id
+        return False
+
+    def owns_trashed(self, owner_id: str, *, owner_registration: str | None = None) -> bool:
+        """Whether *owner_id* has a space in its restore window, which still belongs to them."""
+        del owner_id, owner_registration
+        return False
+
     def purge_trash(
         self,
         *,

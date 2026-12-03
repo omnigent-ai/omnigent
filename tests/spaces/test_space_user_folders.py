@@ -183,6 +183,8 @@ def test_an_opened_space_deleted_since_loses_its_folder_when_the_list_prunes_it(
     )
     spaces.service(1).delete(app["id"])
     assert user_folder(spaces, 2, app)
+    # Past its window, the purge removes the space and the list then prunes the viewer's folder.
+    spaces.service(1).list_owned()
 
     assert viewer.shared()["items"] == []
     assert not user_folder(spaces, 2, app)

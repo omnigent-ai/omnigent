@@ -804,6 +804,37 @@ class LocalSpaceStore(SpaceStore):
             return None
         return self._parse_record(space_id, retained)
 
+    def retained(self, space_id: str) -> bool:
+        return (
+            _SPACE_ID.fullmatch(space_id) is not None and (self._retained_root / space_id).is_dir()
+        )
+
+    def owns_trashed(self, owner_id: str, *, owner_registration: str | None = None) -> bool:
+        try:
+            with os.scandir(self._retained_root) as entries:
+                for examined, entry in enumerate(entries):
+                    if examined >= _PURGE_ENTRIES_PER_CALL:
+                        # More than a bounded look covers: assume one may be theirs.
+                        return True
+                    if _SPACE_ID.fullmatch(entry.name) is None:
+                        continue
+                    until = _trash_until(Path(entry.path))
+                    if until is None or until <= time.time():
+                        continue
+                    try:
+                        record = self._parse_record(entry.name, Path(entry.path))
+                    except CorruptData:
+                        continue
+                    if (
+                        record is not None
+                        and record[0].owner_id == owner_id
+                        and (record[0].owner_registration == owner_registration)
+                    ):
+                        return True
+        except FileNotFoundError:
+            return False
+        return False
+
     def trashed(self, space_id: str) -> Space | None:
         found = self._trashed_record(space_id, time.time())
         return found[0] if found is not None else None

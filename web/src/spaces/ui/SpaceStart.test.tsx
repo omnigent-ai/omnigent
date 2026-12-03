@@ -14,7 +14,7 @@ import {
 } from "@/spaces/api/spaceApi";
 import { SPACE_START_PARAM } from "@/spaces/host/spacePages";
 import { SPACE_INTRO, SpaceStartDialog, SpaceStartPage } from "./SpaceStart";
-import { renderWithSpaces, spaceFixture } from "./testUtils";
+import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
 import { useAdoptStartedSpaceSession } from "./useAdoptStartedSpaceSession";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 
@@ -32,7 +32,12 @@ vi.mock("@/spaces/host/SpaceFrame", () => ({
   SpaceFrame: () => <div data-testid="space-frame" />,
 }));
 
-const CREATED = spaceFixture({ id: "new-1", name: "Incident tracker", published_revision: null });
+const CREATED = spaceFixture({
+  id: "new-1",
+  name: "Incident tracker",
+  published_revision: null,
+  draft: { description: "An incident tracker for my team" },
+});
 
 function location() {
   return new URL(screen.getByLabelText("location").textContent ?? "", "https://example.com");
@@ -72,7 +77,7 @@ describe("New space", () => {
     expect(opened.searchParams.get("prompt")).toMatch(/An incident tracker for my team$/);
   });
 
-  it("keeps the space a Build made when New session is left before the message is sent", async () => {
+  async function buildThenLeave(info: typeof SPACES_INFO) {
     // The page-level hook reads the New session URL the Build opened, as the app does.
     vi.mocked(createSpace).mockResolvedValue(CREATED);
     vi.mocked(getSpace).mockResolvedValue(CREATED);
@@ -91,7 +96,7 @@ describe("New space", () => {
         <SpaceStartDialog open onOpenChange={vi.fn()} />
         <LeaveNewSession />
       </>,
-      { path: "/space" },
+      { path: "/space", info },
     );
     const dialog = screen.getByRole("dialog", { name: "New space" });
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Describe the space" }), {
@@ -108,33 +113,19 @@ describe("New space", () => {
       });
     });
     expect(location().pathname).toBe("/tasks");
+  }
+
+  it("keeps the space a Build made when New session is left before the message is sent", async () => {
+    await buildThenLeave(SPACES_INFO);
     // Left unsent, the space stays as the viewer's draft: nothing discards or deletes it.
     expect(discardUnbuiltSpace).not.toHaveBeenCalled();
     expect(deleteSpace).not.toHaveBeenCalled();
   });
 
-  it("deletes instead of opening a space whose create finishes after Cancel", async () => {
-    let finishCreate: (space: Space) => void = () => {};
-    vi.mocked(createSpace).mockReturnValue(
-      new Promise<Space>((resolve) => {
-        finishCreate = resolve;
-      }),
-    );
-    vi.mocked(deleteSpace).mockResolvedValue({ restorableUntil: null });
-    const onOpenChange = vi.fn();
-    renderWithSpaces(<SpaceStartDialog open onOpenChange={onOpenChange} />, {
-      path: "/space",
-    });
-    const dialog = screen.getByRole("dialog", { name: "New space" });
-    fireEvent.change(within(dialog).getByRole("textbox", { name: "Describe the space" }), {
-      target: { value: "A reading list" },
-    });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Build" }));
-    await waitFor(() => expect(createSpace).toHaveBeenCalled());
-    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    finishCreate(CREATED);
-    await waitFor(() => expect(deleteSpace).toHaveBeenCalledWith("new-1"));
-    expect(location().pathname).toBe("/space");
+  it("removes the space a Build made on a server without drafts when New session is left", async () => {
+    // Such a server can't keep the unsent build, so the space is removed as it always was.
+    await buildThenLeave({ ...SPACES_INFO, space_drafts: false });
+    await waitFor(() => expect(discardUnbuiltSpace).toHaveBeenCalledWith("new-1"));
   });
 
   it("refreshes the list only after a space whose create finished after Cancel is deleted", async () => {
