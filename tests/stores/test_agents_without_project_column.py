@@ -47,8 +47,8 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle
 
-# The head before ``agents.project_id`` was added.
-_REVISION_WITHOUT_COLUMN = "130b0e8d0e13"
+# The down_revision of b6331f2646e7, which adds ``agents.project_id``.
+_REVISION_WITHOUT_COLUMN = "84d572255c16"
 # A statement that reads or writes the ``agents`` table itself.
 _ON_AGENTS = re.compile(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+[`\"]?agents\b", re.IGNORECASE)
 _ALICE = {"X-Forwarded-Email": "alice@example.com"}
