@@ -720,49 +720,34 @@ def test_an_agents_final_update_is_stored_redacted_and_audited(
     assert SECRET not in _stored(factory, project, ticket)
 
 
-def test_an_agents_title_is_stored_redacted_and_audited(
-    writer: FactoryCaller, factory: FactoryRuntime, project: Project
+@pytest.mark.parametrize("field", ["title", "description"])
+def test_an_agents_text_fields_are_stored_redacted_and_audited(
+    writer: FactoryCaller, factory: FactoryRuntime, project: Project, field: str
 ) -> None:
-    agent = writer
-    filed = tickets.create_ticket(factory, agent, title=f"Rotate {SECRET}")
-    assert filed["title"] == "Rotate [REDACTED]"
+    filed = tickets.create_ticket(factory, writer, **{"title": "Leak", field: f"Rotate {SECRET}"})
+    assert filed[field] == "Rotate [REDACTED]"
     [created] = _events(factory, project, filed["id"])
-    assert created["payload"]["redacted"] == _audit("title")
-    tickets.update_ticket(factory, agent, filed["id"], title=f"Rotated {SECRET}")
+    assert created["payload"]["redacted"] == _audit(field)
+    tickets.update_ticket(factory, writer, filed["id"], **{field: f"Rotated {SECRET}"})
     assert _events(factory, project, filed["id"])[-1]["payload"] == {
-        "changes": {"title": "Rotated [REDACTED]"},
-        "redacted": _audit("title"),
+        "changes": {field: "Rotated [REDACTED]"},
+        "redacted": _audit(field),
     }
-    # A title that redacts to what's stored isn't written, so its hit isn't audited.
-    tickets.update_ticket(
-        factory,
-        agent,
-        filed["id"],
-        title=f"Rotated {SECRET}",
-        add_labels=[{"key": "area", "value": "login"}],
-    )
-    assert "redacted" not in _events(factory, project, filed["id"])[-1]["payload"]
-    # Redacting can make text longer, but the stored title still fits its limit.
-    longer = tickets.update_ticket(factory, agent, filed["id"], title="token=x " * 20)
-    assert longer["title"] == ("token=[REDACTED] " * 20)[: tickets.TITLE_MAX_CHARS]
-    last = _events(factory, project, filed["id"])[-1]["payload"]
-    assert last["redacted"] == _audit("title", rule="labeled_secret")
-    assert SECRET not in _stored(factory, project, filed["id"])
-
-
-def test_an_agents_description_is_stored_redacted_and_audited(
-    writer: FactoryCaller, factory: FactoryRuntime, project: Project
-) -> None:
-    agent = writer
-    filed = tickets.create_ticket(factory, agent, title="Leak", description=f"Key: {SECRET}")
-    assert filed["description"] == "Key: [REDACTED]"
-    [created] = _events(factory, project, filed["id"])
-    assert created["payload"]["redacted"] == _audit("description")
-    tickets.update_ticket(factory, agent, filed["id"], description=f"Still {SECRET}")
-    assert _events(factory, project, filed["id"])[-1]["payload"] == {
-        "changes": {"description": "Still [REDACTED]"},
-        "redacted": _audit("description"),
-    }
+    if field == "title":
+        # A title that redacts to what's stored isn't written or audited.
+        tickets.update_ticket(
+            factory,
+            writer,
+            filed["id"],
+            title=f"Rotated {SECRET}",
+            add_labels=[{"key": "area", "value": "login"}],
+        )
+        assert "redacted" not in _events(factory, project, filed["id"])[-1]["payload"]
+        longer = tickets.update_ticket(factory, writer, filed["id"], title="token=x " * 20)
+        assert longer["title"] == ("token=[REDACTED] " * 20)[: tickets.TITLE_MAX_CHARS]
+        assert _events(factory, project, filed["id"])[-1]["payload"]["redacted"] == _audit(
+            "title", rule="labeled_secret"
+        )
     assert SECRET not in _stored(factory, project, filed["id"])
 
 
@@ -883,6 +868,9 @@ def test_an_agents_clean_writes_are_stored_as_written(
         "Found it",
     ]
     assert all("redacted" not in event["payload"] for event in events)
+    unchanged = tickets.update_ticket(factory, agent, filed["id"], add_labels=[question])
+    assert unchanged["ask"]["position"] == ticket["ask"]["position"]
+    assert _events(factory, project, filed["id"]) == events
 
 
 def test_a_persons_writes_are_not_scanned(factory: FactoryRuntime, project: Project) -> None:

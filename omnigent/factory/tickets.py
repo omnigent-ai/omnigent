@@ -225,11 +225,7 @@ def _related(ticket_id: str | None, related_ids: Sequence[str]) -> list[str]:
 def _scanned(
     caller: FactoryCaller, field: str, text: str, max_chars: int, found: list[dict[str, Any]]
 ) -> str:
-    """*text* as stored. An agent's text has its secrets redacted, is cut back to
-    *max_chars* if redacting made it longer, and each hit is recorded in *found* with
-    its field and rule names. If the scan fails, all of the agent's text is redacted.
-    A person's text is stored as written.
-    """
+    """Leave human text unchanged; fail closed for agents and bound the redacted text."""
     session_id = caller.actor.session_id
     if session_id is None or not text:
         return text
