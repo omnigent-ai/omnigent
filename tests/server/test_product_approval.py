@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from omnigent.server.product_approval import (
+    asks_for_sign_off,
     human_request_routing,
     owner_sign_off_pending,
     pending_sign_offs,
@@ -89,3 +92,47 @@ def test_an_ask_waits_on_product_ok_only_when_the_ticket_still_needs_it() -> Non
     )
     approved = [feature, {"key": "product-ok"}, ASK]
     assert human_request_routing(PROJECT, approved, MEMBER) == ("owner", {OWNER})
+
+
+BOTH_OWED = ["risk-ok", "product-ok"]
+
+
+@pytest.mark.parametrize(
+    ("question", "label", "requested"),
+    [
+        # Requests: a giving verb, "your", "please" or "from you" beside the sign-off.
+        ("@Ann @Bo: **can one of you add `product-ok` and `risk-ok`?** It's ready.", None, True),
+        ("Carol, can you add product-ok so this can land?", None, True),
+        ("Could you give it risk-ok?", None, True),
+        ("It needs your product-ok before it lands.", None, True),
+        ("product-ok, please: it's verified.", None, True),
+        ("risk-ok from one of you would unblock it.", None, True),
+        ("Please give this product approval.", None, True),
+        # A marker: the needs-human value starts with, or requests, the sign-off.
+        ("Details are above.", "product-ok for the export", True),
+        ("Details are above.", "Product approvers: add product-ok and risk-ok", True),
+        # Passing mentions of a sign-off, in a question about something else.
+        (
+            "Should we build on main or the branch? Each one still needs product-ok from a "
+            "product approver before it merges, and one also needs risk-ok.",
+            "Owner: build on main or the branch?",
+            False,
+        ),
+        ("It still needs product-ok before landing; which option?", None, False),
+        ("Aaron added product-ok yesterday. Which layout?", None, False),
+        ("Set the kind to feature, which needs product-ok. OK?", None, False),
+        ("Which option?", "Owner: main vs branch (features still need product-ok)", False),
+        ("It needs a product approver to look. CSV or JSON?", None, False),
+    ],
+)
+def test_an_ask_requests_a_sign_off_only_by_asking_for_it(
+    question: str, label: str | None, requested: bool
+) -> None:
+    assert asks_for_sign_off(BOTH_OWED, question, label) is requested
+
+
+def test_a_request_counts_only_for_a_sign_off_still_owed() -> None:
+    assert asks_for_sign_off(["risk-ok"], "Could you give it risk-ok?", None)
+    assert not asks_for_sign_off(["product-ok"], "Could you give it risk-ok?", None)
+    assert not asks_for_sign_off([], "Can you add product-ok?", "product-ok")
+    assert not asks_for_sign_off(["owner-ok"], "Can you add owner-ok?", None)

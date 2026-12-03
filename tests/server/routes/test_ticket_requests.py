@@ -606,6 +606,70 @@ async def test_a_plain_question_on_a_feature_goes_to_the_requester_not_the_appro
     assert await _requests(client, carol) == ["Launch"]
 
 
+async def test_only_a_request_for_an_owed_sign_off_goes_to_every_approver(
+    multi_user_client, db_uri
+):
+    """Mentioning a sign-off in passing keeps a question plain, and an @mention wins."""
+    client = multi_user_client
+    carol = "carol@example.com"
+    project = (
+        await client.post("/v1/projects", json={"name": "Signals"}, headers=_as_user(ALICE))
+    ).json()
+    for member in (BOB, carol):
+        await client.post(
+            f"/v1/projects/{project['id']}/shares",
+            json={"user_id": member},
+            headers=_as_user(ALICE),
+        )
+    await client.patch(
+        f"/v1/projects/{project['id']}",
+        json={"config": {"product_approvers": [carol]}},
+        headers=_as_user(ALICE),
+    )
+    store = ProjectTicketStore(db_uri)
+    worker = TicketActor(ALICE, uuid4().hex, uuid4().hex)
+    feature = [{"key": "kind", "value": "feature"}]
+    risk = [{"key": "risk", "value": "db"}]
+    base = f"/v1/projects/{project['id']}/tickets"
+
+    def raise_ask(title: str, question: str, labels: list[dict]) -> str:
+        ticket = store.create(
+            project["id"], CreateTicket(title=title, labels=labels), TicketActor(BOB)
+        )
+        store.update(
+            project["id"],
+            ticket["id"],
+            UpdateTicket(labels=[*labels, {"key": "needs-human"}], comment=question),
+            worker,
+        )
+        return ticket["id"]
+
+    passing = "Each one still needs product-ok from an approver, and one also needs risk-ok."
+    owners = raise_ask("Where to build", f"@Alice, main or the branch? {passing}", feature)
+    unaddressed = raise_ask("Docs", f"Which docs page first? {passing}", feature)
+    sign_off = raise_ask("Launch", "@Alice @Carol: can one of you add `product-ok`?", feature)
+    named_risky = raise_ask("Index", f"@Carol, which index should it add? {passing}", risk)
+    bare_risky = raise_ask("Migrate", "OK to migrate?", risk)
+
+    async def routed(ticket_id: str) -> tuple[str, list[str], str]:
+        got = await client.get(f"{base}/{ticket_id}", headers=_as_user(ALICE))
+        waiting = got.json()["waiting_on"]
+        return waiting["reason"], waiting["responders"], waiting["ask_kind"]
+
+    # A question that names someone goes to them, whatever sign-offs it mentions.
+    assert await routed(owners) == ("owner", [ALICE], "question")
+    assert await routed(named_risky) == ("owner", [carol], "question")
+    # Un-addressed, a feature's question goes to its requester, as before.
+    assert await routed(unaddressed) == ("owner", [BOB], "question")
+    # Asking for an owed sign-off, or a bare ask on a risk ticket, stays with the approvers.
+    approvers = sorted([ALICE, carol])
+    assert await routed(sign_off) == ("product-ok", approvers, "sign-off")
+    assert await routed(bare_risky) == ("risk-ok", approvers, "sign-off")
+    assert await _requests(client, ALICE) == ["Launch", "Migrate", "Where to build"]
+    assert await _requests(client, carol) == ["Index", "Launch", "Migrate"]
+    assert await _requests(client, BOB) == ["Docs"]
+
+
 async def test_an_answer_keeps_a_receipt_of_what_became_of_it(multi_user_client, db_uri):
     client = multi_user_client
     project = (

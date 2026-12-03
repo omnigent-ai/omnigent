@@ -2464,14 +2464,20 @@ class ProjectTicketStore:
         owed their own sign-off. A plain question goes to the people its question
         @mentions, else to the member who requested the ticket, else to the owner; the
         owner may always answer it.
+
+        An agent's question on a ticket owing ``product-ok`` or ``risk-ok`` is a sign-off ask
+        only when it requests one (:func:`asks_for_sign_off`). Otherwise it is plain when it
+        @mentions members, or when a feature's ``product-ok`` is all that's owed. A bare,
+        unaddressed or a person's ask stays with the approvers.
         """
         from omnigent.server.product_approval import (
             REQUEST_OWNER,
-            asks_for_product_ok,
+            asks_for_sign_off,
             human_request_routing,
             is_plain_ask,
             only_product_ok_owed,
             owner_sign_off_pending,
+            pending_sign_offs,
         )
 
         reason, responders = human_request_routing(
@@ -2482,27 +2488,29 @@ class ProjectTicketStore:
             return reason, responders, {owner}, False
         plain = is_plain_ask(routing_project, ticket.labels, ticket.requested_by)
         context = None
-        if not plain and only_product_ok_owed(ticket.labels, ticket.requested_by):
-            # On a feature still missing product-ok, an agent's question that doesn't ask
-            # for it goes where a plain one would; a bare or a person's ask stays with
-            # the approvers.
+        named: set[str | None] = set()
+        if not plain:
             context = self._open_ask_context(session, ticket)
             asker, question = context
             label = next(
                 (lb.get("value") for lb in ticket.labels if lb.get("key") == NEEDS_HUMAN_LABEL),
                 None,
             )
-            plain = (
+            owed = pending_sign_offs(routing_project, ticket.labels, ticket.requested_by)
+            if (
                 asker is None
-                and bool(question and question.strip())
-                and not asks_for_product_ok(question, label)
-            )
+                and question
+                and question.strip()
+                and not asks_for_sign_off(owed, question, label)
+            ):
+                named = self._named_members(session, owner, ticket, asker, question)
+                plain = bool(named) or only_product_ok_owed(ticket.labels, ticket.requested_by)
             if plain:
                 reason = REQUEST_OWNER
         if not plain:
             return reason, responders, responders, False
         asker, question = context or self._open_ask_context(session, ticket)
-        responders = self._plain_ask_responders(session, owner, ticket, asker, question)
+        responders = named or self._plain_ask_responders(session, owner, ticket, asker, question)
         return reason, responders, {*responders, owner}, True
 
     def _open_ask_context(
@@ -2538,9 +2546,39 @@ class ProjectTicketStore:
         asker: str | None,
         question: str | None,
     ) -> set[str | None]:
+        named = self._named_members(session, owner, ticket, asker, question)
+        if named:
+            return named
+        # A person who raised the ask is asking someone else.
+        requester = ticket.requested_by
+        if requester in self._project_members(session, owner, ticket) and requester != asker:
+            return {requester}
+        return {owner}
+
+    def _named_members(
+        self,
+        session: Session,
+        owner: str | None,
+        ticket: SqlProjectTicket,
+        asker: str | None,
+        question: str | None,
+    ) -> set[str | None]:
+        """The project members the ask's question @mentions, its asker aside."""
         from omnigent.server.persona_mentions import find_mentions, person_aliases, split_mentions
 
-        members = {
+        if not question or "@" not in question:
+            return set()
+        members = self._project_members(session, owner, ticket)
+        _, named = split_mentions(
+            find_mentions(question, person_aliases(sorted(members - {asker}), []))
+        )
+        return {entry["user_id"] for entry in named}
+
+    def _project_members(
+        self, session: Session, owner: str | None, ticket: SqlProjectTicket
+    ) -> set[str]:
+        """The ticket's project's owner and the people it's shared with."""
+        return {
             *session.scalars(
                 select(SqlProjectShare.user_id).where(
                     SqlProjectShare.workspace_id == ticket.workspace_id,
@@ -2549,17 +2587,6 @@ class ProjectTicketStore:
             ),
             *([owner] if owner else []),
         }
-        if question and "@" in question:
-            _, named = split_mentions(
-                find_mentions(question, person_aliases(sorted(members - {asker}), []))
-            )
-            if named:
-                return {entry["user_id"] for entry in named}
-        # A person who raised the ask is asking someone else.
-        requester = ticket.requested_by
-        if requester in members and requester != asker:
-            return {requester}
-        return {owner}
 
     def _ask_question_text(
         self,

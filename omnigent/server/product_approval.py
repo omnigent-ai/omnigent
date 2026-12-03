@@ -124,7 +124,7 @@ def human_request_routing(
 
 
 def is_plain_ask(
-    project: Any, labels: list[dict[str, Any]] | None, requested_by: str | None
+    _project: Any, labels: list[dict[str, Any]] | None, requested_by: str | None
 ) -> bool:
     """Whether a ``needs-human`` ask is a plain question rather than a sign-off.
 
@@ -140,12 +140,47 @@ def is_plain_ask(
     return not owner_sign_off_pending(labels, requested_by)
 
 
-_PRODUCT_OK_ASK = re.compile(r"product[\s-]*ok|product\s+(?:approv|sign[\s-]*off)", re.I)
+# How people and agents write each sign-off's name.
+_SIGN_OFF_NAMES = {
+    PRODUCT_OK_LABEL: r"product[\s-]*ok|product\s+(?:approval|sign[\s-]*off)",
+    "risk-ok": r"risk[\s-]*ok",
+}
+# Up to a few words within one clause: no sentence or clause break in between.
+_SAME_CLAUSE = r"[^.,;:!?\n]{0,40}?"
 
 
-def asks_for_product_ok(*texts: str | None) -> bool:
-    """Whether an ask's question or label asks for product approval, not just a question."""
-    return any(text and _PRODUCT_OK_ASK.search(text) for text in texts)
+def _sign_off_request(name: str) -> re.Pattern[str]:
+    """Asking for the sign-off, not mentioning it: "add `product-ok`", "your risk-ok",
+    "product-ok, please" or "product-ok from you"."""
+    return re.compile(
+        rf"\b(?:add|give|grant|set|apply|provide)\b{_SAME_CLAUSE}(?:{name})"
+        rf"|\byour\W{_SAME_CLAUSE}(?:{name})"
+        rf"|(?:{name})[^.;:!?\n]{{0,20}}?\b(?:please|from\s+(?:you|one\s+of\s+you))\b",
+        re.I,
+    )
+
+
+_SIGN_OFF_REQUESTS = {key: _sign_off_request(name) for key, name in _SIGN_OFF_NAMES.items()}
+_SIGN_OFF_MARKERS = {
+    key: re.compile(rf"^\W*(?:{name})\b", re.I) for key, name in _SIGN_OFF_NAMES.items()
+}
+
+
+def asks_for_sign_off(sign_offs: list[str], question: str | None, label: str | None) -> bool:
+    """Whether an ask requests one of *sign_offs*, rather than mentioning it in passing.
+
+    It does when its question or ``needs-human`` value asks someone to add the sign-off,
+    or when the ``needs-human`` value starts with the sign-off's name.
+    """
+    for key in sign_offs:
+        request = _SIGN_OFF_REQUESTS.get(key)
+        if request is None:
+            continue
+        if any(text and request.search(text) for text in (question, label)):
+            return True
+        if label and _SIGN_OFF_MARKERS[key].search(label):
+            return True
+    return False
 
 
 def only_product_ok_owed(labels: list[dict[str, Any]] | None, requested_by: str | None) -> bool:
