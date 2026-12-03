@@ -49,8 +49,8 @@ describe("Factory filtered reads", () => {
     [{ group: "kind", value: "" }, null, `${PROJECT}/tickets?stage_id=open&kind=&limit=10`],
     [
       { group: "owner", value: "BuildBot" },
-      "f1.x",
-      `${PROJECT}/tickets?stage_id=open&owner=BuildBot&after=f1.x&limit=10`,
+      "f1.a+b/c=",
+      `${PROJECT}/tickets?stage_id=open&owner=BuildBot&after=f1.a%2Bb%2Fc%3D&limit=10`,
     ],
   ] as const)("lists a cell for %o after %s", async (filter, after, path) => {
     expect(await requestedPath(() => listCellTickets("p1", "open", filter, after))).toBe(path);

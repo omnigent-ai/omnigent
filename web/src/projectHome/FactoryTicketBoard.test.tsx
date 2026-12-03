@@ -1671,6 +1671,19 @@ describe("Factory board groups", () => {
   const STAGE_IDS = ["open", "done"];
   const hexId = (seed: number) => seed.toString(16).padStart(32, "a");
 
+  // Opaque cursors bound to one cell or one grouping, with characters a query must escape.
+  const cellCursor = (cell: string, page: number | "") => `cell/${cell}#${page}`;
+  const laneCursor = (group: string, page: number | "") => `lanes/${group}#${page}`;
+  const pageOf = (cursor: string, prefix: string) =>
+    cursor.startsWith(prefix) ? Number(cursor.slice(prefix.length)) : Number.NaN;
+  const cellPath = (stage: string, filter: string, value: string, after?: string) =>
+    `${PROJECT}/tickets?${new URLSearchParams({
+      stage_id: stage,
+      [filter]: value,
+      ...(after === undefined ? {} : { after }),
+      limit: "10",
+    })}`;
+
   /**
    * A server with ticket filters (unless *filters* says otherwise) that compares *groups*
    * exactly: *lanePages* is each lanes page, and `cells["<value>|<stage>"]` each page of a
@@ -1690,7 +1703,11 @@ describe("Factory board groups", () => {
     /** `null` leaves ticket_filters out, and `undefined` groups the list, as older servers do. */
     filters?: () => boolean | null;
     groups?: () => string[] | undefined;
-    override?: (method: string, path: string, url: URL) => Reply | undefined;
+    override?: (
+      method: string,
+      path: string,
+      url: URL,
+    ) => Reply | undefined | Promise<Reply | undefined>;
   }): Recorded[] {
     return serve({
       owned: true,
@@ -1699,14 +1716,16 @@ describe("Factory board groups", () => {
         ticket_filters: filters() ?? undefined,
         ticket_filter_groups: groups(),
       }),
-      override: (method, path, _body, url) => {
-        const fromTest = override?.(method, path, url);
+      override: async (method, path, _body, url) => {
+        const fromTest = await override?.(method, path, url);
         if (fromTest) return fromTest;
         const group = url.searchParams.get("group");
+        const after = url.searchParams.get("after");
         if (path === `${PROJECT}/tickets/lanes`) {
-          const index = Number(url.searchParams.get("after") ?? 0);
+          const index = after === null ? 0 : pageOf(after, laneCursor(`${group}`, ""));
+          if (Number.isNaN(index)) return [400, { error: { message: "Wrong lanes cursor" } }];
           const more = index + 1 < lanePages.length;
-          const next_cursor = more ? String(index + 1) : null;
+          const next_cursor = more ? laneCursor(`${group}`, index + 1) : null;
           return [200, { group, lanes: lanePages[index], has_more: more, next_cursor }];
         }
         if (path === `${PROJECT}/tickets/counts`) {
@@ -1725,8 +1744,10 @@ describe("Factory board groups", () => {
         if (path !== `${PROJECT}/tickets` || filter === undefined) return undefined;
         const cell = `${url.searchParams.get(filter)}|${url.searchParams.get("stage_id")}`;
         const pages = cells[cell] ?? [[]];
-        const index = Number(url.searchParams.get("after")?.replace("next-", "") ?? 0);
-        const next_cursor = index + 1 < pages.length ? `next-${index + 1}` : null;
+        // Like the server, a cursor from another cell is refused.
+        const index = after === null ? 0 : pageOf(after, cellCursor(cell, ""));
+        if (Number.isNaN(index)) return [400, { error: { message: "Wrong cell cursor" } }];
+        const next_cursor = index + 1 < pages.length ? cellCursor(cell, index + 1) : null;
         return [200, { object: "list", data: pages[index], next_cursor }];
       },
     });
@@ -1749,6 +1770,10 @@ describe("Factory board groups", () => {
   }
 
   it("groups by the server's kind lanes and filters each cell by its exact kind and stage", async () => {
+    let releaseCounts = () => {};
+    const countsHeld = new Promise<void>((resolve) => {
+      releaseCounts = resolve;
+    });
     const recorded = serveGroups({
       lanePages: [
         [
@@ -1766,6 +1791,10 @@ describe("Factory board groups", () => {
         "bug|open": [[ticket()]],
       },
       capped: ["bug|open"],
+      override: async (_method, path) => {
+        if (path.endsWith("/tickets/counts")) await countsHeld;
+        return undefined;
+      },
     });
     renderHome(true);
     await screen.findByRole("link", { name: /Fix the login redirect/ });
@@ -1776,6 +1805,14 @@ describe("Factory board groups", () => {
     const options = await screen.findAllByRole("menuitemradio");
     expect(options.map((option) => option.textContent)).toEqual(["None", "Assignee", "Kind"]);
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Kind" }));
+
+    // Cells wait for their lane's counts: none is requested while the counts are outstanding.
+    await waitFor(() =>
+      expect(recorded.some(({ path }) => path.includes("/tickets/counts"))).toBe(true),
+    );
+    expect(await screen.findAllByLabelText("Loading Open")).toHaveLength(4);
+    expect(recorded.filter(({ path }) => path.includes("kind="))).toEqual([]);
+    releaseCounts();
 
     expect(
       await within(await laneCell("UX")).findByRole("link", { name: /Polish the header/ }),
@@ -1829,7 +1866,9 @@ describe("Factory board groups", () => {
         "ux|done": [[], [ticket({ id: hexId(10), title: "Finished UX", stage_id: "done" })]],
       },
       override: (_method, path, url) =>
-        nextPageDown && path.endsWith("/tickets") && url.searchParams.get("after") === "next-1"
+        nextPageDown &&
+        path.endsWith("/tickets") &&
+        url.searchParams.get("after") === cellCursor("bug|open", 1)
           ? [500, { error: { message: "Temporarily unavailable" } }]
           : undefined,
     });
@@ -1855,8 +1894,12 @@ describe("Factory board groups", () => {
     expect(within(ux).queryByRole("link", { name: /Second UX/ })).toBeNull();
     expect(within(ux).getByRole("button", { name: "Load more" })).toBeInTheDocument();
     const paths = () => recorded.map(({ path }) => path);
-    expect(paths()).toContain(`${PROJECT}/tickets?stage_id=open&kind=bug&after=next-1&limit=10`);
+    expect(paths()).toContain(cellPath("open", "kind", "bug", cellCursor("bug|open", 1)));
     expect(paths().filter((path) => path.includes("stage_id=open&kind=ux&after="))).toEqual([]);
+    // The other cell pages with its own cursor; reusing Bug's would be refused.
+    fireEvent.click(within(ux).getByRole("button", { name: "Load more" }));
+    expect(await within(ux).findByRole("link", { name: /Second UX/ })).toBeInTheDocument();
+    expect(paths()).toContain(cellPath("open", "kind", "ux", cellCursor("ux|open", 1)));
     const uxDone = await laneCell("UX", "Done");
     expect(within(uxDone).getByText("No tickets yet")).toBeInTheDocument();
     fireEvent.click(within(uxDone).getByRole("button", { name: "Load more" }));
@@ -1871,9 +1914,7 @@ describe("Factory board groups", () => {
     const again = await laneCell("Bug");
     await within(again).findByRole("link", { name: /First bug/ });
     expect(within(again).queryByRole("link", { name: /Second bug/ })).toBeNull();
-    expect(
-      paths().filter((path) => path === `${PROJECT}/tickets?stage_id=open&kind=bug&limit=10`),
-    ).toHaveLength(2);
+    expect(paths().filter((path) => path === cellPath("open", "kind", "bug"))).toHaveLength(2);
   });
 
   it("opens the first eight lanes and loads a later lane's counts and cells when opened", async () => {
@@ -1935,7 +1976,9 @@ describe("Factory board groups", () => {
     fireEvent.click(screen.getByRole("button", { name: "Load more lanes" }));
     await screen.findByRole("region", { name: "No role lane" });
     expect(laneLabels()).toEqual([...roles.map((role) => `${role.name} lane`), "No role lane"]);
-    expect(paths()).toContain(`${PROJECT}/tickets/lanes?group=assignee&after=1`);
+    expect(paths()).toContain(
+      `${PROJECT}/tickets/lanes?${new URLSearchParams({ group: "assignee", after: laneCursor("assignee", 1) })}`,
+    );
     for (const name of ["Role 10", "No role"]) {
       const lane = screen.getByRole("region", { name: `${name} lane` });
       expect(within(lane).getByRole("button", { name: new RegExp(name) })).toHaveAttribute(
@@ -2103,6 +2146,74 @@ describe("Factory board groups", () => {
     expect(screen.getByTestId("factory-ticket-groups")).toBeInTheDocument();
     await chooseGroup("Group: Owner", "None");
     expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
+  });
+
+  it("re-reads settings once for a burst of refusals, discarding an older read", async () => {
+    let exact = ["owner", "assignee", "kind"];
+    let releaseStale = () => {};
+    let holdNextSettings = false;
+    let staleGroups: string[] | null = null;
+    let staleAnswered = false;
+    const recorded = serveGroups({
+      lanePages: [[{ value: "pat@example.com" }, { value: "sam@example.com" }]],
+      cells: Object.fromEntries(
+        ["pat@example.com", "sam@example.com"].flatMap((owner) =>
+          STAGE_IDS.map((stage) => [`${owner}|${stage}`, [[ticket({ stage_id: stage })]]]),
+        ),
+      ),
+      groups: () => {
+        // The held read answers with the groups it saw when it was sent.
+        if (staleGroups === null) return exact;
+        const seen = staleGroups;
+        staleGroups = null;
+        staleAnswered = true;
+        return seen;
+      },
+      override: async (_method, path, url) => {
+        if (path.endsWith("/factory") && holdNextSettings) {
+          holdNextSettings = false;
+          const seen = exact;
+          await new Promise<void>((resolve) => {
+            releaseStale = resolve;
+          });
+          staleGroups = seen;
+          return undefined;
+        }
+        const ownerCell = path.endsWith("/tickets") && url.searchParams.has("owner");
+        return !exact.includes("owner") && ownerCell
+          ? [409, { error: { code: "conflict", message: "Owner isn't available" } }]
+          : undefined;
+      },
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: 3, retryDelay: 0 } } });
+    renderHome(true, undefined, { client });
+    await screen.findByRole("link", { name: /Fix the login redirect/ });
+    const settingsReads = () => recorded.filter(({ path }) => path === `${PROJECT}/factory`).length;
+    // A settings read starts while Owner is still listed, and its answer is held.
+    holdNextSettings = true;
+    void client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    await waitFor(() => expect(settingsReads()).toBe(2));
+    exact = ["assignee", "kind"];
+    // All four cells refuse Owner at once.
+    await chooseGroup("Group tickets into lanes", "Owner");
+    await waitFor(() => expect(screen.queryByTestId("factory-ticket-groups")).toBeNull());
+    expect(recorded.filter(({ path }) => path.includes("owner="))).toHaveLength(4);
+    expect(settingsReads()).toBe(3);
+    // The older read finishes last, still listing Owner; its answer is discarded.
+    releaseStale();
+    await waitFor(() => expect(staleAnswered).toBe(true));
+    // One more task lets the client read the held reply's body before the checks.
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.queryByTestId("factory-ticket-groups")).toBeNull();
+    fireEvent.keyDown(screen.getByRole("button", { name: "Group tickets into lanes" }), {
+      key: "ArrowDown",
+    });
+    const options = await screen.findAllByRole("menuitemradio");
+    expect(options.map((option) => option.textContent)).toEqual(["None", "Assignee", "Kind"]);
   });
 
   it("shows a failed lane count with a retry and keeps the lane's tickets", async () => {
