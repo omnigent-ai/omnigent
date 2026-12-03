@@ -2965,9 +2965,8 @@ function ComposerImpl(
   const composerBranch = useChatStore((s) => s.gitBranch);
   const claudePermissionMode = useChatStore((s) => s.claudePermissionMode);
   const codexApprovalMode = useChatStore((s) => s.codexApprovalMode);
-  // A config change (model pick, permission mode) is busy only for the session
-  // it started in — while this composer stays mounted, where the counts live —
-  // so another session's composer stays unlocked meanwhile.
+  // Config flights are scoped to their originating session and survive
+  // composer remounts.
   const configFlights = useConfigFlights((flights) => flights.get(conversationId));
   const configBusy = (configFlights ?? 0) > 0;
   // Read-only for the picker's single-flight guard; flights begin and end
@@ -3369,7 +3368,7 @@ function ComposerImpl(
       return;
     if (useLoopCommandFeedback.getState().get(composerSessionId) !== loopFeedback) return;
     setLoopCommandFeedback(composerSessionId);
-    setCommandError(loopFeedback.hint ?? null);
+    if (loopFeedback.hint !== undefined) setCommandError(loopFeedback.hint);
     if (
       loopFeedback.restoreDraft !== undefined &&
       valueRef.current === "" &&
@@ -4653,11 +4652,8 @@ function ComposerImpl(
       setCommandError(null);
       return;
     }
-    // An inline model change in flight: a "/model <name>" that would reach the
-    // builtin handler below waits rather than racing it — on either engine —
-    // and says so instead of dropping the send. Submissions with message
-    // context (attachments, quotes, mentions) are ordinary messages and still
-    // go out.
+    // Hold a builtin "/model <name>" while a change is in flight, on either
+    // engine; drafts with message context still send.
     if (
       showModel &&
       !carriesMessageContext(draft, files, sendContext) &&

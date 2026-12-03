@@ -11371,17 +11371,22 @@ function renderComposerWith(props: ReturnType<typeof composerProps>, info: Serve
   // A QueryClient for the composer's comment chips, which only mount when a
   // local review comment is pending.
   const queryClient = new QueryClient();
-  const ui = (serverInfo: ServerInfo) => (
+  const ui = (nextProps: ReturnType<typeof composerProps>, serverInfo: ServerInfo) => (
     <QueryClientProvider client={queryClient}>
       <CapabilitiesProvider info={serverInfo}>
         <TooltipProvider>
-          <Composer {...props} ref={ref} />
+          <Composer {...nextProps} ref={ref} />
         </TooltipProvider>
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
-  const view = render(ui(info));
-  return { ...view, ref, switchTo: (next: ServerInfo) => view.rerender(ui(next)) };
+  const view = render(ui(props, info));
+  return {
+    ...view,
+    ref,
+    rerender: (nextProps: ReturnType<typeof composerProps>) => view.rerender(ui(nextProps, info)),
+    switchTo: (next: ServerInfo) => view.rerender(ui(props, next)),
+  };
 }
 
 /** The message box once the CodeMirror editor has taken it over. */
@@ -11677,9 +11682,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       // session's flight still holds it.
       first.unmount();
       const second = await modelComposer();
-      console.log("SECOND_VALUE", JSON.stringify(composerTargetOf(second.editor)?.value));
       type(second.editor, "/model ");
-      console.log("AFTER_TYPE", JSON.stringify(composerTargetOf(second.editor)?.value));
       expect(
         within(screen.getByTestId("slash-argument-menu")).getByTestId("slash-argument-option-two"),
       ).toHaveAttribute("aria-disabled", "true");
@@ -11689,7 +11692,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(setModel).toHaveBeenCalledOnce();
       await settle();
       // Retype a matching filter so the unlocked rows are visible again.
-      const target = composerTargetOf(second.editor)!;
+      const target = targetOf(second.editor);
       act(() => insertComposerText(target, "/model two", 0, target.value.length));
       await waitFor(() =>
         expect(
@@ -11893,14 +11896,23 @@ describe("Composer with the CodeMirror release flag on", () => {
       await waitFor(() => expect(targetOf(editor).value).toBe(""));
       await refuse();
       expect(toastError).toHaveBeenCalledWith("Model refused");
-      // The toast already reported the failure, so returning shows no inline hint.
+      // The toast already reported the failure, so returning shows no inline
+      // hint — and a hint-less restore wipes no unrelated inline error.
+      type(editor, "/effort bogus");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(screen.getByText(/Usage: \/effort/)).toBeVisible();
       act(() => useChatStore.setState({ conversationId: "model-session" }));
       await waitFor(() => expect(targetOf(editor).value).toBe("/model two"));
       expect(screen.queryByText("Model refused")).toBeNull();
+      expect(screen.getByText(/Usage: \/effort/)).toBeVisible();
       // A newer draft in the source session outlives the next stale failure.
       fireEvent.keyDown(editor, { key: "Enter" });
       await waitFor(() => expect(setModel).toHaveBeenCalledTimes(2));
       act(() => useChatStore.setState({ conversationId: "another-session" }));
+      await waitFor(() => expect(targetOf(editor).value).toBe("/effort bogus"));
+      // Clear the other session's draft for the rest of the scenario.
+      const target = composerTargetOf(editor)!;
+      act(() => insertComposerText(target, "", 0, target.value.length));
       await waitFor(() => expect(targetOf(editor).value).toBe(""));
       act(() => useChatStore.setState({ conversationId: "model-session" }));
       type(editor, "a newer draft");
@@ -12049,24 +12061,24 @@ describe("Composer with the CodeMirror release flag on", () => {
       props.onRetryModelCatalog = retry;
       props.inferenceError = "Catalog refused";
       props.codexModelOptions = [{ id: "one" }];
-      rerender(
-        <CapabilitiesProvider info={codeMirrorInfo}>
-          <TooltipProvider>
-            <Composer {...props} />
-          </TooltipProvider>
-        </CapabilitiesProvider>,
-      );
-      // The prop change re-keys the editor; drive the remounted one.
-      const liveEditor = await editorReady();
+      rerender(props);
+      // Loading and error are states of the same list on the same composer.
+      expect(screen.getByTestId("slash-argument-menu")).toBe(loadingMenu);
       const retryRow = screen.getByTestId("slash-argument-retry");
       expect(retryRow).toHaveTextContent("Catalog refused Retry");
       // The live region announces the cached rows alongside the Retry label.
       expect(
         within(screen.getByTestId("slash-argument-menu")).getByRole("status"),
       ).toHaveTextContent("1 choice. Catalog refused Retry");
-      fireEvent.keyDown(liveEditor, { key: "ArrowDown" });
-      fireEvent.keyDown(liveEditor, { key: "ArrowDown" });
-      fireEvent.keyDown(liveEditor, { key: "Enter" });
+      // Retry appears but is never auto-highlighted: it takes an explicit
+      // move onto its row before Enter runs it.
+      expect(
+        within(screen.getByTestId("slash-argument-menu")).getByTestId("slash-argument-retry"),
+      ).toHaveAttribute("aria-selected", "false");
+      expect(editor).not.toHaveAttribute("aria-activedescendant");
+      fireEvent.keyDown(editor, { key: "ArrowDown" });
+      fireEvent.keyDown(editor, { key: "ArrowDown" });
+      fireEvent.keyDown(editor, { key: "Enter" });
       expect(retry).toHaveBeenCalledOnce();
     });
     it("waits for the rendered engine when a composition delays handoff", async () => {
