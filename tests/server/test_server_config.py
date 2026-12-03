@@ -787,45 +787,58 @@ def test_a_default_without_any_restriction_is_kept() -> None:
     assert curation.default_agent_name == "polly"
 
 
-_THEME_MODE = {"background": "#ffffff", "primary": "rgb(10 20 30 / 50%)"}
+_THEME_TOKENS = sorted(server_config_module._THEME_REQUIRED_TOKENS)
+
+
+def _theme_yaml(extra: str = "", *, omit: str | None = None, label: str = "Acme Blue") -> str:
+    tokens = ", ".join(f"{name}: '#112233'" for name in _THEME_TOKENS if name != omit)
+    return (
+        "branding:\n  theme:\n"
+        f"    label: {label}\n{extra}"
+        f"    light: {{{tokens}}}\n    dark: {{{tokens}}}\n"
+    )
+
+
+def _theme_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text: str) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(text)
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
 
 
 def test_branding_theme_is_validated_and_published(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    config = tmp_path / "config.yaml"
-    config.write_text(
-        "branding:\n"
-        "  theme:\n"
-        "    label: Acme Blue\n"
-        "    default: true\n"
-        "    light: {background: '#ffffff', primary: rgb(10 20 30 / 50%)}\n"
-        "    dark: {background: '#000000', primary: '#88c0d0'}\n"
-    )
-    monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
+    _theme_config(monkeypatch, tmp_path, _theme_yaml("    default: true\n"))
 
     theme = branding_config()["theme"]
 
     assert theme is not None
     assert theme["id"] == "acme-blue"
     assert theme["default"] is True
-    assert theme["light"] == _THEME_MODE
+    assert theme["light"]["primary"] == "#112233"
 
 
 @pytest.mark.parametrize(
-    "theme_yaml",
+    ("label", "extra", "omit", "tokens_override"),
     [
-        "label: Acme\n    light: {primary: 'red; } body {x: y'}\n    dark: {primary: red}",
-        "label: Acme\n    light: {primary: 'url(https://example.com/x)'}\n    dark: {primary: red}",
-        "label: Acme\n    id: Bad_Id\n    light: {primary: red}\n    dark: {primary: red}",
-        "light: {primary: red}\n    dark: {primary: red}",
+        pytest.param("Acme", "", None, "red; } body {x: y", id="breakout-value"),
+        pytest.param("Acme", "", None, "url(https://example.com/x)", id="url-value"),
+        pytest.param("Acme", "    id: Bad_Id\n", None, None, id="bad-id"),
+        pytest.param("GitHub", "", None, None, id="reserved-slug"),
+        pytest.param("Acme", "", "cardSolid", None, id="missing-required-token"),
     ],
 )
 def test_branding_theme_rejects_unsafe_or_incomplete_blocks(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, theme_yaml: str
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    label: str,
+    extra: str,
+    omit: str | None,
+    tokens_override: str | None,
 ) -> None:
-    config = tmp_path / "config.yaml"
-    config.write_text(f"branding:\n  theme:\n    {theme_yaml}\n")
-    monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
+    text = _theme_yaml(extra, omit=omit, label=label)
+    if tokens_override is not None:
+        text = text.replace("primary: '#112233'", f"primary: '{tokens_override}'")
+    _theme_config(monkeypatch, tmp_path, text)
 
     assert branding_config()["theme"] is None

@@ -41,8 +41,10 @@ export const COLOR_THEME_ENTRY = settingsEntry({
   label: "Color theme",
   description: "Choose a preset, then tune it across light and dark mode.",
   keywords: ["theme", "palette", "colors", "accent", "tint", "contrast", "translucent"],
-  // The palette select's choices, as it lists them.
-  choices: [...allPalettes().map((palette) => palette.label), "Custom"],
+  // The palette select's choices, as it lists them; read live so the operator palette is found.
+  get choices() {
+    return [...allPalettes().map((palette) => palette.label), "Custom"];
+  },
   parts: {
     accent: "Accent",
     tint: "Background tint",

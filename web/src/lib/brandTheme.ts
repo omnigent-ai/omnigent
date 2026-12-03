@@ -53,6 +53,14 @@ function parseMode(raw: unknown): BrandThemeTokens | null {
 
 /** Validates a `branding.theme` payload; unknown tokens are dropped, anything unsafe rejects it. */
 export function parseBrandTheme(raw: unknown): BrandTheme | null {
+  const theme = validateBrandTheme(raw);
+  if (!theme && raw !== null && raw !== undefined) {
+    console.warn("branding.theme is invalid and was ignored");
+  }
+  return theme;
+}
+
+function validateBrandTheme(raw: unknown): BrandTheme | null {
   if (raw === null || typeof raw !== "object") return null;
   const value = raw as Record<string, unknown>;
   const { id, label, blurb } = value;

@@ -53,8 +53,7 @@ import {
   readUiFontFamily,
 } from "./lib/uiFontPreferences";
 import { registerCachedBrandTheme } from "./lib/brandTheme";
-import { applyThemePalette, readThemePalette } from "./lib/themePalette";
-import { syncServerBrandTheme } from "./store/themePalette";
+import { reloadThemePalette, syncServerBrandTheme } from "./store/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
 import {
   type RoutingApi,
@@ -206,8 +205,8 @@ function OmnigentProviders({
       applyStoredUiFontSize();
       applyUiFontFamily(readUiFontFamily());
       registerCachedBrandTheme();
-      applyThemePalette(readThemePalette());
       applyCustomTheme(readCustomTheme());
+      reloadThemePalette();
     }
   }, []);
 

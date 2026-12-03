@@ -479,6 +479,32 @@ _THEME_TOKEN_RE = re.compile(r"^[a-z][A-Za-z0-9]{0,39}$")
 # Plain CSS color/gradient/var() syntax only: no declaration or rule breakout.
 _THEME_VALUE_RE = re.compile(r"^[A-Za-z0-9#%(),.\s/+-]{1,300}$")
 _THEME_FORBIDDEN_VALUE_FRAGMENTS = ("url(", "/*", "image(", "expression(")
+# Mirrors REQUIRED_PALETTE_TOKENS and themePalettes/"custom" in web/src/lib/themePalette.ts.
+_THEME_REQUIRED_TOKENS = frozenset(
+    {
+        "background",
+        "foreground",
+        "card",
+        "cardSolid",
+        "primary",
+        "primaryForeground",
+        "selectionBackground",
+        "secondary",
+        "muted",
+        "mutedForeground",
+        "codeBackground",
+        "accent",
+        "accentForeground",
+        "border",
+        "borderStrong",
+        "ring",
+        "sidebar",
+        "shellBackground",
+    }
+)
+_THEME_RESERVED_IDS = frozenset(
+    {"omni", "dracula", "github", "catppuccin", "gruvbox", "solarized", "nord", "custom"}
+)
 
 
 def _theme_modes(raw: Any) -> dict[str, str] | None:
@@ -515,11 +541,21 @@ def _branding_theme(section: Mapping[str, Any]) -> dict[str, Any] | None:
         return None
     if theme_id is None:
         theme_id = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
-    blurb = _branding_str(raw, "blurb") or ""
-    light, dark = _theme_modes(raw.get("light")), _theme_modes(raw.get("dark"))
-    if not _THEME_ID_RE.match(theme_id) or len(blurb) > 120 or light is None or dark is None:
-        logger.warning("branding.theme has an invalid id, blurb, light or dark block — ignoring")
+    blurb = (_branding_str(raw, "blurb") or "")[:120]
+    if not _THEME_ID_RE.match(theme_id) or theme_id in _THEME_RESERVED_IDS:
+        logger.warning("branding.theme.id %r is invalid or reserved — ignoring theme", theme_id)
         return None
+    light, dark = _theme_modes(raw.get("light")), _theme_modes(raw.get("dark"))
+    if light is None or dark is None:
+        logger.warning("branding.theme light/dark must be maps of safe CSS values — ignoring")
+        return None
+    for mode_name, tokens in (("light", light), ("dark", dark)):
+        missing = sorted(_THEME_REQUIRED_TOKENS - tokens.keys())
+        if missing:
+            logger.warning(
+                "branding.theme.%s lacks required tokens %s — ignoring", mode_name, missing
+            )
+            return None
     return {
         "id": theme_id,
         "label": label,
