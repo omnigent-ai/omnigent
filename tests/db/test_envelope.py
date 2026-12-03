@@ -601,3 +601,18 @@ def test_cipher_workspace_errors_are_never_reclassified(
         with pytest.raises(envelope.EnvelopeWorkspaceError) as scalar:
             envelope.open_envelope(stored[0])
         assert scalar.value is failure
+
+
+@pytest.mark.parametrize("text", [False, True])
+def test_legacy_ciphertext_is_compatible_when_domains_share_the_legacy_cipher(text: bool) -> None:
+    cipher = _BatchCipher()
+    set_envelope_cipher(cipher)
+    value = "Legacy text" if text else {"legacy": [1, "value"]}
+    seal_value = seal_text if text else seal
+    open_value = open_text if text else open_envelope
+    bounds = {"max_decoded_bytes": 1024} if text else {}
+    legacy = seal_value(value)
+    set_envelope_cipher(cipher, domain=envelope.FACTORY_ENVELOPE_DOMAIN)
+    assert open_value(legacy, domain=envelope.FACTORY_ENVELOPE_DOMAIN, **bounds) == value
+    updated = seal_value(value, domain=envelope.FACTORY_ENVELOPE_DOMAIN)
+    assert open_value(updated, **bounds) == value
