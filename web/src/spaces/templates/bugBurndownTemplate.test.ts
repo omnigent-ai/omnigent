@@ -993,10 +993,26 @@ describe("bug burndown failed checks", () => {
     expect(button("Go: start the burndown")).toBeUndefined();
   });
 
+  it("waits for the check's status before offering Check again", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: CHECKING } });
+    await waitFor(() => expect(document.body.textContent).toContain("The check is still running"));
+    expect(button("Check again")).toBeUndefined();
+    expect(page.requests).toHaveLength(0);
+  });
+
   it("Check again asks for a fresh check of the same queue", async () => {
     const page = startPage();
     await waitFor(() => expect(page.ready()).toBe(true));
     await page.load({ queues: { q1: CHECKING } });
+    page.progress({
+      id: "a-eval",
+      action: "evaluate_queue",
+      status: "failed",
+      params: { queue_id: "q1" },
+      summary: "The tracker returned HTTP 503.",
+    });
     await waitFor(() => expect(button("Check again")).toBeDefined());
     button("Check again")?.click();
     await waitFor(() => expect(page.requests).toHaveLength(1));

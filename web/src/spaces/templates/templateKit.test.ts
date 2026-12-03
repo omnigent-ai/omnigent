@@ -258,6 +258,8 @@ interface ActionRow {
   action: string;
   status: string;
   summary?: string | null;
+  requestedAt?: string | null;
+  params?: Record<string, unknown> | null;
 }
 interface ActionFailure {
   message: string;
@@ -279,6 +281,7 @@ interface ActionTools {
   mergeActions: (items: ActionRow[]) => void;
   openAction: (name: string) => ActionRow | null;
   lastTracked: (...names: string[]) => ActionRow | null;
+  latestAction: (names: string[], belongs?: (action: ActionRow) => boolean) => ActionRow | null;
   reconcileUnresolved: (items: unknown[]) => boolean;
 }
 interface FreshDoc extends Doc {
@@ -1405,5 +1408,56 @@ describe("bounded metric chart helpers", () => {
         .map((ref) => ref.label),
     ).toEqual(["Baseline", "Target", "Threshold"]);
     expect(chartKit.metricChartReferences({ baseline: 0 }).map((ref) => ref.v)).toEqual([0]);
+  });
+});
+
+describe("latest action", () => {
+  const row = (id: string, requestedAt: string | null, status: string, params = {}): ActionRow => ({
+    id,
+    action: "evaluate",
+    status,
+    requestedAt,
+    params,
+  });
+
+  it("picks the newest request by time, not by arrival order", () => {
+    const { tools } = actionHarness(() => Promise.reject(new Error("unused")));
+    tools.mergeActions([
+      row("late", "2026-12-02T10:02:00Z", "failed"),
+      row("early", "2026-12-02T10:01:00Z", "done"),
+    ]);
+    expect(tools.latestAction(["evaluate"])?.id).toBe("late");
+  });
+
+  it("lets a later success supersede an earlier failure", () => {
+    const { tools } = actionHarness(() => Promise.reject(new Error("unused")));
+    tools.mergeActions([
+      row("failed", "2026-12-02T10:01:00Z", "failed"),
+      row("done", "2026-12-02T10:03:00Z", "done"),
+    ]);
+    expect(tools.latestAction(["evaluate"])?.status).toBe("done");
+  });
+
+  it("skips actions that belong to another target", () => {
+    const { tools } = actionHarness(() => Promise.reject(new Error("unused")));
+    tools.mergeActions([
+      row("mine", "2026-12-02T10:01:00Z", "failed", { climb_id: "c1" }),
+      row("theirs", "2026-12-02T10:05:00Z", "failed", { climb_id: "c2" }),
+    ]);
+    expect(
+      tools.latestAction(["evaluate"], (action: ActionRow) => action.params?.climb_id === "c1")?.id,
+    ).toBe("mine");
+  });
+
+  it("falls back to arrival order when a request has no time", () => {
+    const { tools } = actionHarness(() => Promise.reject(new Error("unused")));
+    tools.mergeActions([row("first", null, "failed"), row("second", null, "done")]);
+    expect(tools.latestAction(["evaluate"])?.id).toBe("second");
+  });
+
+  it("returns nothing when no action has one of the names", () => {
+    const { tools } = actionHarness(() => Promise.reject(new Error("unused")));
+    tools.mergeActions([row("only", "2026-12-02T10:01:00Z", "failed")]);
+    expect(tools.latestAction(["revise"])).toBeNull();
   });
 });

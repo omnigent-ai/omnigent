@@ -429,9 +429,16 @@ const PAGE_SCRIPT = `
   const revision = (key, doc) => key === "eval" ? null : doc && doc.value.plan ? doc.value.plan.revision ?? null : null;
   const binding = (key, doc) => recordBinding(doc, revision(key, doc));
   const sameBinding = (key, original, doc) => sameRecordBinding(original, doc, revision(key, doc));
+  // Stopped only when this page's newest check of the queue has finished. Missing or open progress
+  // is unknown: another viewer may be checking, or the progress has not loaded yet.
+  function checkStopped(queue) {
+    const last = tools.latestAction(["evaluate_queue"], (action) => !action.params || !action.params.queue_id || action.params.queue_id === queue.id);
+    return !!last && !OPEN.includes(last.status);
+  }
   function preStartRetryBlock(key, original) {
     const doc = current();
     if (original && !sameBinding(key, original, doc)) return "The target or plan changed.";
+    if (key === "eval" && doc && doc.value.stage === "evaluating" && !checkStopped(doc)) return "The check is still running, or its status is not known yet.";
     const allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
     const evaluationRecovery = key === "eval" && unresolved.has(key) && doc && doc.value.stage === "planned";
     if (!doc || (!allowed.includes(doc.value.stage) && !evaluationRecovery)) return "The queue moved past this step.";
@@ -457,6 +464,7 @@ const PAGE_SCRIPT = `
     if (pre && (!sameBinding(key, bound, current()) || protectedBusy())) return Promise.resolve(null);
     if (pre) {
       const doc = current(), allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
+      if (key === "eval" && doc.value.stage === "evaluating" && !checkStopped(doc)) { errs.set(key, { message: "The check is still running, or its status is not known yet." }); scheduleRender(); return Promise.resolve(null); }
       if (!allowed.includes(doc.value.stage) || (["go", "rev"].includes(key) && (!doc.value.plan || !isNum(doc.value.plan.revision) || doc.value.plan.revision < 1))) { errs.set(key, { message: "Review the current plan before continuing." }); scheduleRender(); return Promise.resolve(null); }
     }
     return tools.act(key, name, params, undefined, after, false, bound);
@@ -551,6 +559,7 @@ const PAGE_SCRIPT = `
     await run("discard", async () => {
       const doc = await cols.queues.get(c.id);
       if (!doc || !["new", "planned", "not_feasible", "evaluating"].includes(doc.value.stage) || !sameBinding("rev", binding("rev", c), doc) || protectedBusy()) throw new Error("The target changed or an action is running. Review it first.");
+      if (doc.value.stage === "evaluating" && !checkStopped(doc)) throw new Error("The check is still running, or its status is not known yet.");
       await cols.queues.delete(c.id, { ifVersion: doc.version }); markFresh(fresh, "queues", c.id, null); live.queues.delete(c.id); ui.confirm = null; scheduleRender();
     });
   }
@@ -653,7 +662,8 @@ const PAGE_SCRIPT = `
       if (pre) {
         if (v.stage === "new" || v.stage === "not_feasible") out.push(h("section", { class: "card stack" }, h("h3", {}, "Check the queue"), h("p", {}, "Check tracker access, repository, test command, and a sample issue before planning."), field("context", { multiline: true, placeholder: "Repository, query, test command, or context (optional)", "data-omnigent-requires": "action" }), h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending, onclick: () => request("eval", "evaluate_queue", Object.assign({ queue_id: c.id }, (drafts.context || "").trim() ? { context: drafts.context.trim() } : {}), undefined, binding("eval", c)) }, "Evaluate")));
         if (v.stage === "planned") out.push(h("section", { class: "card stack attn-soft attn-target" }, h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && isNum(v.plan.revision) ? " · revision " + v.plan.revision : "")), badge("Waiting for your go", "warn")), (!v.plan || !isNum(v.plan.revision) || v.plan.revision < 1) ? h("p", { class: "error" }, "This plan needs a revision before it can be approved or revised. Ask the agent to update it.") : null, h("p", { class: "t" }, v.plan && v.plan.summary || "Review the plan before starting."), v.plan && v.plan.markdown ? md(v.plan.markdown) : null, v.plan && isNum(v.plan.interval_s) ? h("p", {}, "Schedule: " + cadence(v.plan.interval_s)) : null, h("h4", {}, "Your call"), field("feedback", { multiline: true, placeholder: "Feedback, or leave blank and press Go", "data-omnigent-requires": "action" }), h("div", { class: "row" }, h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision) || v.plan.revision < 1, onclick: () => { const text = (drafts.feedback || "").trim(); const params = { queue_id: c.id }; if (v.plan && isNum(v.plan.revision)) params.plan_revision = v.plan.revision; if (text) params.note = text; return request("go", "start_queue", params, () => addFeedback(c, text || "Go", "go", "feedback"), binding("go", c)); } }, "Go: start the burndown"), h("button", { type: "button", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision) || v.plan.revision < 1, onclick: () => { const text = (drafts.feedback || "").trim(); if (!text) { errs.set("rev", { message: "Enter feedback before revising the plan." }); scheduleRender(); return; } return request("rev", "revise_plan", { queue_id: c.id, plan_revision: v.plan && v.plan.revision, feedback: text }, () => addFeedback(c, text, "feedback", "feedback"), binding("rev", c)); } }, "Revise plan"), discardControl(c, pending))));
-        if (v.stage === "evaluating" && !pending) out.push(h("section", { class: "card stack attn-soft" }, h("h3", {}, "The check did not finish"), h("p", {}, "No check is running, and this queue has no verdict yet. Check again, with anything the agent missed, or pick a different queue."), field("context", { multiline: true, placeholder: "Repository, query, test command, or context (optional)", "data-omnigent-requires": "action" }), h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", onclick: () => request("eval", "evaluate_queue", Object.assign({ queue_id: c.id }, (drafts.context || "").trim() ? { context: drafts.context.trim() } : {}), undefined, binding("eval", c)) }, "Check again")));
+        if (v.stage === "evaluating" && !pending && !checkStopped(c)) out.push(h("p", { class: "sub small-text", role: "status" }, "The check is still running, or its status is not known yet."));
+        if (v.stage === "evaluating" && !pending && checkStopped(c)) out.push(h("section", { class: "card stack attn-soft" }, h("h3", {}, "The check did not finish"), h("p", {}, "No check is running, and this queue has no verdict yet. Check again, with anything the agent missed, or pick a different queue."), field("context", { multiline: true, placeholder: "Repository, query, test command, or context (optional)", "data-omnigent-requires": "action" }), h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", onclick: () => request("eval", "evaluate_queue", Object.assign({ queue_id: c.id }, (drafts.context || "").trim() ? { context: drafts.context.trim() } : {}), undefined, binding("eval", c)) }, "Check again")));
         if (["new", "not_feasible", "evaluating"].includes(v.stage)) out.push(discardControl(c, pending));
         out.push(errLine("discard"));
       } else {

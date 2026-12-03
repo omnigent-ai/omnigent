@@ -647,6 +647,7 @@ const PAGE_SCRIPT = `
     if (original && !samePreStartBinding(key, original, c)) return "This request belongs to a different target or plan.";
     if (c && unresolvedTargets.has(key) && unresolvedTargets.get(key) !== c.id) return "This request belongs to a different target.";
     const allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
+    if (key === "eval" && c && c.value.stage === "evaluating" && !evaluationStopped(c)) return "The evaluation is still running, or its status is not known yet.";
     const evaluationRecovery = key === "eval" && unresolved.has(key) && c && c.value.stage === "planned";
     if (!c || (!allowed.includes(c.value.stage) && !evaluationRecovery)) return "The climb has moved past this step.";
     const names = { eval: "evaluate_climb", rev: "revise_plan", go: "start_climb" };
@@ -1103,6 +1104,7 @@ const PAGE_SCRIPT = `
       const cur = await cols.climbs.get(c.id);
       if (cur) {
         if (!["new", "planned", "not_feasible", "evaluating"].includes(cur.value.stage)) throw new Error("This climb has already started; it cannot be discarded.");
+        if (cur.value.stage === "evaluating" && !evaluationStopped(c)) throw new Error("The evaluation is still running, or its status is not known yet.");
         status = cur.value.stage === "not_feasible" ? "not_feasible" : "saved";
         attempted = true;
         await cols.climbs.delete(c.id, { ifVersion: cur.version });
@@ -1117,6 +1119,12 @@ const PAGE_SCRIPT = `
   }
   // An action's target: the one climb record, or none recorded in its request.
   const forClimb = (c) => (a) => !a.params || !a.params.climb_id || a.params.climb_id === c.id;
+  // Stopped only when this page's newest evaluation of the target has finished. Missing or open
+  // progress is unknown: another viewer may be evaluating, or the progress has not loaded yet.
+  function evaluationStopped(c) {
+    const last = latestAction(["evaluate_climb"], forClimb(c));
+    return !!last && !OPEN.includes(last.status);
+  }
   // An evaluation that stopped before a verdict: no action is open, so the person can run it again
   // or drop this target.
   function evaluationStalledCard(c) {
@@ -1156,8 +1164,8 @@ const PAGE_SCRIPT = `
     }
     // A receipt that is still unresolved may mean the agent is evaluating, so only a settled stop is stalled.
     if (v.stage === "evaluating" && !working) {
-      if (unresolved.size || busy.has("eval")) out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is evaluating this target…"));
-      else out.push(evaluationStalledCard(c));
+      if (!unresolved.size && !busy.has("eval") && evaluationStopped(c)) out.push(evaluationStalledCard(c));
+      else out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is evaluating this target…"));
     }
     out.push(evidenceCard(v));
 

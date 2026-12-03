@@ -2089,10 +2089,29 @@ describe("hill climber failed actions", () => {
     expect(page.requests[0].params).toMatchObject({ climb_id: "c1" });
   });
 
+  it("waits for the evaluation's status before offering retry or discard", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    // Progress has not loaded yet: the evaluation may still be running elsewhere.
+    await waitFor(() => expect(document.body.textContent).toContain("The agent is evaluating"));
+    expect(button("Evaluate again")).toBeUndefined();
+    expect(button("Pick a different target")).toBeUndefined();
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [{ ...FAILED_EVALUATION, status: "running" }],
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Checking the metric"));
+    expect(button("Evaluate again")).toBeUndefined();
+    expect(button("Pick a different target")).toBeUndefined();
+    expect(page.requests).toHaveLength(0);
+  });
+
   it("lets the person discard a target whose evaluation stopped before a verdict", async () => {
     const page = startClimber();
     await waitFor(() => expect(page.ready()).toBe(true));
     await page.load({ climbs: { c1: EVALUATING } });
+    page.actionWatches[0].listener({ status: "live", items: [FAILED_EVALUATION] } as never);
     await waitFor(() => expect(button("Pick a different target")).toBeDefined());
     button("Pick a different target")?.click();
     await waitFor(() => expect(button("Discard")).toBeDefined());

@@ -658,6 +658,7 @@ const PAGE_SCRIPT = `
     if (original && !samePreStartBinding(key, original, w)) return "This request belongs to a different target or plan.";
     if (w && unresolvedTargets.has(key) && unresolvedTargets.get(key) !== w.id) return "This request belongs to a different target.";
     const allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
+    if (key === "eval" && w && w.value.stage === "evaluating" && !checkStopped(w)) return "The check is still running, or its status is not known yet.";
     const evaluationRecovery = key === "eval" && unresolved.has(key) && w && w.value.stage === "planned";
     if (!w || (!allowed.includes(w.value.stage) && !evaluationRecovery)) return "The watch has moved past this step.";
     const names = { eval: "evaluate_watch", rev: "revise_plan", go: "start_watch" };
@@ -1098,6 +1099,7 @@ const PAGE_SCRIPT = `
       const cur = await cols.watches.get(w.id);
       if (cur) {
         if (!["new", "planned", "not_feasible", "evaluating"].includes(cur.value.stage)) throw new Error("This watch has already started; it cannot be discarded.");
+        if (cur.value.stage === "evaluating" && !checkStopped(w)) throw new Error("The check is still running, or its status is not known yet.");
         attempted = true;
         await cols.watches.delete(w.id, { ifVersion: cur.version });
       } else if (!attempted) throw new Error("This KPI was already deleted.");
@@ -1111,6 +1113,12 @@ const PAGE_SCRIPT = `
   }
   // An action's target: the one watch record, or none recorded in its request.
   const forWatch = (w) => (a) => !a.params || !a.params.watch_id || a.params.watch_id === w.id;
+  // Stopped only when this page's newest check of the KPI has finished. Missing or open progress is
+  // unknown: another viewer may be checking, or the progress has not loaded yet.
+  function checkStopped(w) {
+    const last = latestAction(["evaluate_watch"], forWatch(w));
+    return !!last && !OPEN.includes(last.status);
+  }
   // A check that stopped before a verdict: no action is open, so the person can check again or drop
   // this KPI.
   function checkStalledCard(w) {
@@ -1151,8 +1159,8 @@ const PAGE_SCRIPT = `
     }
     // A receipt that is still unresolved may mean the agent is checking, so only a settled stop is stalled.
     if (v.stage === "evaluating" && !working) {
-      if (unresolved.size || busy.has("eval")) out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is checking this KPI…"));
-      else out.push(checkStalledCard(w));
+      if (!unresolved.size && !busy.has("eval") && checkStopped(w)) out.push(checkStalledCard(w));
+      else out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is checking this KPI…"));
     }
     out.push(evidenceCard(v));
 
