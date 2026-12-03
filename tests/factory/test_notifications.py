@@ -355,6 +355,15 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
         assert board.sent.to() == [builder.active_session_id, lead]
         assert MENTIONED in board.sent.turns[0].text
         assert board.states(project, ticket)[0] == NOTIFICATION_QUEUED
+        comments = [
+            event
+            for event in board.factory.tickets.list_events(project.id, ticket).items
+            if event.kind == "comment"
+        ]
+        assert comments[0].payload[ticket_store.HANDOFF_PAYLOAD_KEY] == {
+            "pending": [],
+            "answered": [builder.active_session_id],
+        }
         assert not board.factory.tickets.awaiting_worker(project.id, ticket)
         return
     await board.worker.run_pass()
