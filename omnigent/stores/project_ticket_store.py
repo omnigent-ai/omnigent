@@ -5,12 +5,13 @@ from __future__ import annotations
 import builtins
 import re
 import uuid
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import batched
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 from pydantic import ValidationError
 from sqlalchemy import CursorResult, and_, case, delete, func, or_, select, union_all, update
@@ -544,6 +545,40 @@ def _human_asks(rows: builtins.list[SqlProjectTicketEvent]) -> builtins.list[_Hu
         elif not _has_needs_human(labels) and active is not None:
             active.end = row.position
     return asks
+
+
+_T = TypeVar("_T")
+# ``Session.info`` key for one read's remembered ask histories and ask events.
+_ASK_READS = "omnigent.ticket_ask_reads"
+
+
+@contextmanager
+def _ask_reads_once(session: Session) -> Iterator[None]:
+    """Within one read-only session, load each ticket's ask history and ask events once."""
+    if _ASK_READS in session.info:
+        yield
+        return
+    session.info[_ASK_READS] = {}
+    try:
+        yield
+    finally:
+        session.info.pop(_ASK_READS, None)
+
+
+def _batched(session: Session, key: tuple[Any, ...]) -> Any:
+    """What a batch read stored under *key* for this read, or ``None`` when it didn't."""
+    memo = session.info.get(_ASK_READS)
+    return memo.get(key) if memo is not None else None
+
+
+def _remembered(session: Session, key: tuple[Any, ...], load: Callable[[], _T]) -> _T:
+    """*load*'s value, read once per :func:`_ask_reads_once` scope; uncached outside one."""
+    memo = session.info.get(_ASK_READS)
+    if memo is None:
+        return load()
+    if key not in memo:
+        memo[key] = load()
+    return memo[key]
 
 
 def _partial_sign_off(row: SqlProjectTicketEvent) -> bool:
@@ -1522,17 +1557,174 @@ class ProjectTicketStore:
         session: Session, owner: SqlProject | SqlProjectTicket, ticket_id: str
     ) -> builtins.list[_HumanAsk]:
         project_id = owner.id if isinstance(owner, SqlProject) else owner.project_id
-        rows = session.scalars(
+
+        def load() -> builtins.list[_HumanAsk]:
+            rows = session.scalars(
+                select(SqlProjectTicketEvent)
+                .where(
+                    SqlProjectTicketEvent.workspace_id == owner.workspace_id,
+                    SqlProjectTicketEvent.project_id == project_id,
+                    SqlProjectTicketEvent.ticket_id == ticket_id,
+                    SqlProjectTicketEvent.kind.in_(NEW_UPDATE_KINDS),
+                )
+                .order_by(SqlProjectTicketEvent.position)
+            ).all()
+            return _human_asks(builtins.list(rows))
+
+        return _remembered(session, ("asks", owner.workspace_id, project_id, ticket_id), load)
+
+    @staticmethod
+    def _human_asks_by_ticket(
+        session: Session, project: SqlProject, ticket_ids: Collection[str]
+    ) -> dict[str, builtins.list[_HumanAsk]]:
+        """Several tickets' ask histories in one read; also remembered for this read."""
+        ids = sorted(set(ticket_ids))
+        if not ids:
+            return {}
+        rows_by_ticket: dict[str, builtins.list[SqlProjectTicketEvent]] = {
+            ticket_id: [] for ticket_id in ids
+        }
+        for row in session.scalars(
             select(SqlProjectTicketEvent)
             .where(
-                SqlProjectTicketEvent.workspace_id == owner.workspace_id,
-                SqlProjectTicketEvent.project_id == project_id,
-                SqlProjectTicketEvent.ticket_id == ticket_id,
+                SqlProjectTicketEvent.workspace_id == project.workspace_id,
+                SqlProjectTicketEvent.project_id == project.id,
+                SqlProjectTicketEvent.ticket_id.in_(ids),
                 SqlProjectTicketEvent.kind.in_(NEW_UPDATE_KINDS),
             )
-            .order_by(SqlProjectTicketEvent.position)
-        ).all()
-        return _human_asks(builtins.list(rows))
+            .order_by(SqlProjectTicketEvent.ticket_id, SqlProjectTicketEvent.position)
+        ):
+            rows_by_ticket[row.ticket_id].append(row)
+        asks = {ticket_id: _human_asks(rows) for ticket_id, rows in rows_by_ticket.items()}
+        memo = session.info.get(_ASK_READS)
+        if memo is not None:
+            for ticket_id, ticket_asks in asks.items():
+                memo[("asks", project.workspace_id, project.id, ticket_id)] = ticket_asks
+                memo[("update_events", project.workspace_id, project.id, ticket_id)] = (
+                    rows_by_ticket[ticket_id]
+                )
+        return asks
+
+    @staticmethod
+    def _open_ask_reads_by_ticket(
+        session: Session, project: SqlProject, tickets: Collection[SqlProjectTicket]
+    ) -> None:
+        """Load what each ticket's open ask reads, for several tickets in two reads.
+
+        That is the event that raised it, people's events since, and the raising
+        session's newest comments, which hold its question. Each is remembered for this
+        read, under the key the per-ticket helper looks for. Call after
+        :meth:`_human_asks_by_ticket`, inside :func:`_ask_reads_once`.
+        """
+        memo = session.info.get(_ASK_READS)
+        if memo is None:
+            return
+        workspace, project_id = project.workspace_id, project.id
+        open_asks: dict[str, builtins.list[_HumanAsk]] = {}
+        for ticket in tickets:
+            asks = memo.get(("asks", workspace, project_id, ticket.id))
+            if _has_needs_human(ticket.labels) and asks and asks[-1].end is None:
+                open_asks[ticket.id] = asks
+        if not open_asks:
+            return
+        event = SqlProjectTicketEvent
+        scope = (event.workspace_id == workspace, event.project_id == project_id)
+        by_person = (event.session_id.is_(None), event.agent_id.is_(None))
+        person_kinds = (*NEW_UPDATE_KINDS, *NEW_COMMENT_KINDS)
+        since: dict[str, builtins.list[SqlProjectTicketEvent]] = {tid: [] for tid in open_asks}
+        for row in session.scalars(
+            select(event)
+            .where(
+                *scope,
+                or_(
+                    *(
+                        and_(
+                            event.ticket_id == ticket_id,
+                            or_(
+                                event.position == asks[-1].start,
+                                and_(
+                                    event.position >= asks[-1].start,
+                                    *by_person,
+                                    event.kind.in_(person_kinds),
+                                ),
+                            ),
+                        )
+                        for ticket_id, asks in open_asks.items()
+                    )
+                ),
+            )
+            .order_by(event.ticket_id, event.position)
+        ):
+            memo[("event", workspace, project_id, row.ticket_id, row.position)] = row
+            if row.session_id is None and row.agent_id is None and row.kind in person_kinds:
+                since[row.ticket_id].append(row)
+        for ticket_id, rows in since.items():
+            start = open_asks[ticket_id][-1].start
+            memo[("person_events_since", workspace, project_id, ticket_id, start)] = rows
+            memo.setdefault(("event", workspace, project_id, ticket_id, start), None)
+        # The raising session's newest comments, which :meth:`_read_latest_ask_position` scans.
+        scans: dict[str, tuple[str, int | None]] = {}
+        for ticket_id, asks in open_asks.items():
+            raiser = asks[-1].session_id
+            if raiser is not None:
+                scans[ticket_id] = (raiser, asks[-2].end if len(asks) > 1 else None)
+        if not scans:
+            return
+        newest_first = (
+            func.row_number()
+            .over(partition_by=event.ticket_id, order_by=event.position.desc())
+            .label("rank")
+        )
+        ranked = (
+            select(event, newest_first)
+            .where(
+                *scope,
+                event.kind.in_(NEW_COMMENT_KINDS),
+                or_(
+                    *(
+                        and_(
+                            event.ticket_id == ticket_id,
+                            event.session_id == raiser,
+                            *(() if previous_end is None else (event.position > previous_end,)),
+                        )
+                        for ticket_id, (raiser, previous_end) in scans.items()
+                    )
+                ),
+            )
+            .subquery()
+        )
+        recent = aliased(event, ranked)
+        newest: dict[str, builtins.list[SqlProjectTicketEvent]] = {tid: [] for tid in scans}
+        for row in session.scalars(
+            select(recent)
+            .where(ranked.c.rank <= ASK_QUESTION_SCAN)
+            .order_by(recent.ticket_id, recent.position.desc())
+        ):
+            memo[("event", workspace, project_id, row.ticket_id, row.position)] = row
+            newest[row.ticket_id].append(row)
+        for ticket_id, rows in newest.items():
+            raiser, previous_end = scans[ticket_id]
+            memo[
+                ("raiser_newest_comments", workspace, project_id, ticket_id, raiser, previous_end)
+            ] = rows
+
+    @staticmethod
+    def _ticket_event_at(
+        session: Session, ticket: SqlProjectTicket, position: int
+    ) -> SqlProjectTicketEvent | None:
+        """The ticket's event at *position*, remembered for this read."""
+        return _remembered(
+            session,
+            ("event", ticket.workspace_id, ticket.project_id, ticket.id, position),
+            lambda: session.scalar(
+                select(SqlProjectTicketEvent).where(
+                    SqlProjectTicketEvent.workspace_id == ticket.workspace_id,
+                    SqlProjectTicketEvent.project_id == ticket.project_id,
+                    SqlProjectTicketEvent.ticket_id == ticket.id,
+                    SqlProjectTicketEvent.position == position,
+                )
+            ),
+        )
 
     def _answers_open_ask(
         self, session: Session, project: SqlProject, ticket: SqlProjectTicket, actor: TicketActor
@@ -1889,16 +2081,21 @@ class ProjectTicketStore:
                 updated_since=updated_since,
             )
             latest_comments = self._latest_comments(session, project, rows[:limit])
-            page: dict[str, Any] = {
-                **configuration.model_dump(),
-                "data": [
+            with _ask_reads_once(session):
+                asked = [row for row in rows[:limit] if _has_needs_human(row.labels)]
+                self._human_asks_by_ticket(session, project, [row.id for row in asked])
+                self._open_ask_reads_by_ticket(session, project, asked)
+                data = [
                     {
                         **_ticket(row),
                         "waiting_on": self._waiting_on(session, project, row),
                         "latest_comment": latest_comments.get(row.id),
                     }
                     for row in rows[:limit]
-                ],
+                ]
+            page: dict[str, Any] = {
+                **configuration.model_dump(),
+                "data": data,
                 "has_more": len(rows) > limit,
                 "last_id": rows[min(limit, len(rows)) - 1].id if rows else None,
             }
@@ -2253,26 +2450,32 @@ class ProjectTicketStore:
                 routing_project = SimpleNamespace(
                     user_id=project.user_id, config=_decode_config(project.config)
                 )
-                for ticket in rows[:TICKET_SUMMARY_SCAN_MAX]:
-                    if not _has_needs_human(ticket.labels):
-                        continue
-                    reason, responders, request = self._routed_ask(
-                        session, routing_project, ticket, user_id, only_for_viewer=True
-                    )
-                    if request is None:
-                        continue
-                    requests.append(
-                        {
-                            **request,
-                            "project_id": project.id,
-                            "project_name": project.name,
-                            "ticket_id": ticket.id,
-                            "title": ticket.title,
-                            "stage": _stage_snapshot(_stage(stages, _stage_id(ticket))),
-                            "reason": reason,
-                            "responders": sorted(r for r in responders if r is not None),
-                        }
-                    )
+                asked = [
+                    ticket
+                    for ticket in rows[:TICKET_SUMMARY_SCAN_MAX]
+                    if _has_needs_human(ticket.labels)
+                ]
+                with _ask_reads_once(session):
+                    self._human_asks_by_ticket(session, project, [ticket.id for ticket in asked])
+                    self._open_ask_reads_by_ticket(session, project, asked)
+                    for ticket in asked:
+                        reason, responders, request = self._routed_ask(
+                            session, routing_project, ticket, user_id, only_for_viewer=True
+                        )
+                        if request is None:
+                            continue
+                        requests.append(
+                            {
+                                **request,
+                                "project_id": project.id,
+                                "project_name": project.name,
+                                "ticket_id": ticket.id,
+                                "title": ticket.title,
+                                "stage": _stage_snapshot(_stage(stages, _stage_id(ticket))),
+                                "reason": reason,
+                                "responders": sorted(r for r in responders if r is not None),
+                            }
+                        )
             requests.sort(key=lambda item: item["raised_at"], reverse=True)
             return {
                 "data": requests[:HUMAN_REQUEST_MAX],
@@ -2519,18 +2722,7 @@ class ProjectTicketStore:
         """The person who raised the open ask (``None`` for an agent) and its question."""
         asks = self._human_asks(session, ticket)
         ask = asks[-1] if asks and asks[-1].end is None else None
-        raised = (
-            session.scalar(
-                select(SqlProjectTicketEvent).where(
-                    SqlProjectTicketEvent.workspace_id == ticket.workspace_id,
-                    SqlProjectTicketEvent.project_id == ticket.project_id,
-                    SqlProjectTicketEvent.ticket_id == ticket.id,
-                    SqlProjectTicketEvent.position == ask.start,
-                )
-            )
-            if ask is not None
-            else None
-        )
+        raised = self._ticket_event_at(session, ticket, ask.start) if ask is not None else None
         asker = (
             raised.user_id
             if raised is not None and raised.session_id is None and raised.agent_id is None
@@ -2578,15 +2770,19 @@ class ProjectTicketStore:
         self, session: Session, owner: str | None, ticket: SqlProjectTicket
     ) -> set[str]:
         """The ticket's project's owner and the people it's shared with."""
-        return {
-            *session.scalars(
-                select(SqlProjectShare.user_id).where(
-                    SqlProjectShare.workspace_id == ticket.workspace_id,
-                    SqlProjectShare.project_id == ticket.project_id,
+        shared = _remembered(
+            session,
+            ("members", ticket.workspace_id, ticket.project_id),
+            lambda: frozenset(
+                session.scalars(
+                    select(SqlProjectShare.user_id).where(
+                        SqlProjectShare.workspace_id == ticket.workspace_id,
+                        SqlProjectShare.project_id == ticket.project_id,
+                    )
                 )
             ),
-            *([owner] if owner else []),
-        }
+        )
+        return {*shared, *([owner] if owner else [])}
 
     def _ask_question_text(
         self,
@@ -2603,7 +2799,26 @@ class ProjectTicketStore:
             SqlProjectTicketEvent.project_id == ticket.project_id,
             SqlProjectTicketEvent.ticket_id == ticket.id,
         )
-        if asker is not None:
+        since = _batched(
+            session,
+            (
+                "person_events_since",
+                ticket.workspace_id,
+                ticket.project_id,
+                ticket.id,
+                asks[-1].start,
+            ),
+        )
+        if asker is not None and since is not None:
+            position = min(
+                (
+                    row.position
+                    for row in since
+                    if row.kind in NEW_COMMENT_KINDS and row.user_id == asker
+                ),
+                default=None,
+            )
+        elif asker is not None:
             position = session.scalar(
                 select(func.min(SqlProjectTicketEvent.position)).where(
                     *scope,
@@ -2618,9 +2833,7 @@ class ProjectTicketStore:
             position = self._latest_ask_position(session, ticket, asks)
         if position is None:
             return None
-        row = session.scalar(
-            select(SqlProjectTicketEvent).where(*scope, SqlProjectTicketEvent.position == position)
-        )
+        row = self._ticket_event_at(session, ticket, position)
         return str(row.payload.get("text") or "") if row is not None else None
 
     def _routed_ask(
@@ -2719,15 +2932,7 @@ class ProjectTicketStore:
             SqlProjectTicketEvent.session_id.is_(None),
             SqlProjectTicketEvent.agent_id.is_(None),
         )
-        raised = (
-            session.scalar(
-                select(SqlProjectTicketEvent).where(
-                    *scope, SqlProjectTicketEvent.position == start
-                )
-            )
-            if start >= 0
-            else None
-        )
+        raised = self._ticket_event_at(session, ticket, start) if start >= 0 else None
         raised_by_person = (
             raised is not None and raised.session_id is None and raised.agent_id is None
         )
@@ -2737,8 +2942,23 @@ class ProjectTicketStore:
         answerers = [
             r for r in responders if r is not None and not (raised_by_person and r == asker)
         ]
+        since = (
+            _batched(
+                session,
+                ("person_events_since", ticket.workspace_id, ticket.project_id, ticket.id, start),
+            )
+            if ask is not None
+            else None
+        )
         candidates = (
-            session.scalars(
+            [
+                row
+                for row in since
+                if row.position > start
+                and (row.user_id in answerers if answerers else row.user_id is None)
+            ]
+            if since is not None and (answerers or not raised_by_person)
+            else session.scalars(
                 select(SqlProjectTicketEvent)
                 .where(
                     *scope,
@@ -2761,8 +2981,17 @@ class ProjectTicketStore:
             session, ticket, start, product_ok_from
         ):
             return None
-        if raised_by_person:
+        if raised_by_person and since is not None:
             # The comment a person sent with the label (or right after) states the question.
+            question_position = min(
+                (
+                    row.position
+                    for row in since
+                    if row.kind in NEW_COMMENT_KINDS and row.user_id == asker
+                ),
+                default=None,
+            )
+        elif raised_by_person:
             question_position = session.scalar(
                 select(func.min(SqlProjectTicketEvent.position)).where(
                     *scope,
@@ -2777,11 +3006,7 @@ class ProjectTicketStore:
         else:
             question_position = self._latest_ask_position(session, ticket, asks)
         question = (
-            session.scalar(
-                select(SqlProjectTicketEvent).where(
-                    *scope, SqlProjectTicketEvent.position == question_position
-                )
-            )
+            self._ticket_event_at(session, ticket, question_position)
             if question_position is not None
             else None
         )
@@ -2799,16 +3024,20 @@ class ProjectTicketStore:
         session: Session, ticket: SqlProjectTicket, start: int, approvers: set[str]
     ) -> bool:
         """Whether one of *approvers* added ``product-ok`` after position *start*."""
-        rows = session.scalars(
-            select(SqlProjectTicketEvent)
-            .where(
-                SqlProjectTicketEvent.workspace_id == ticket.workspace_id,
-                SqlProjectTicketEvent.project_id == ticket.project_id,
-                SqlProjectTicketEvent.ticket_id == ticket.id,
-                SqlProjectTicketEvent.kind.in_(NEW_UPDATE_KINDS),
-            )
-            .order_by(SqlProjectTicketEvent.position)
+        rows = _batched(
+            session, ("update_events", ticket.workspace_id, ticket.project_id, ticket.id)
         )
+        if rows is None:
+            rows = session.scalars(
+                select(SqlProjectTicketEvent)
+                .where(
+                    SqlProjectTicketEvent.workspace_id == ticket.workspace_id,
+                    SqlProjectTicketEvent.project_id == ticket.project_id,
+                    SqlProjectTicketEvent.ticket_id == ticket.id,
+                    SqlProjectTicketEvent.kind.in_(NEW_UPDATE_KINDS),
+                )
+                .order_by(SqlProjectTicketEvent.position)
+            )
         had = False
         for row in rows:
             labels = _event_labels(row)
@@ -3008,18 +3237,22 @@ class ProjectTicketStore:
             # Only human-facing comments count; stage, label and other edits are routine.
             # Who a comment is for lives in its payload, so agent notes are filtered here.
             orchestrator_session_id = _orchestrator_session_id(session, project)
-            asks_by_ticket: dict[str, builtins.list[_HumanAsk]] = {}
-            for row in session.scalars(
-                select(event)
-                .outerjoin(read, seen_marker)
-                .where(unseen, event.kind.in_(NEW_COMMENT_KINDS))
-            ):
-                human = _note_audience(row, row.payload, orchestrator_session_id) == "human"
+            rows = [
+                (row, _note_audience(row, row.payload, orchestrator_session_id) == "human")
+                for row in session.scalars(
+                    select(event)
+                    .outerjoin(read, seen_marker)
+                    .where(unseen, event.kind.in_(NEW_COMMENT_KINDS))
+                )
+            ]
+            # An agent note posted while its session's ask was open is for the human too.
+            asks_by_ticket = self._human_asks_by_ticket(
+                session,
+                project,
+                {row.ticket_id for row, human in rows if not human and row.session_id is not None},
+            )
+            for row, human in rows:
                 if not human and row.session_id is not None:
-                    if row.ticket_id not in asks_by_ticket:
-                        asks_by_ticket[row.ticket_id] = self._human_asks_for(
-                            session, project, row.ticket_id
-                        )
                     human = any(
                         ask.covers(row.session_id, row.position)
                         for ask in asks_by_ticket[row.ticket_id]
@@ -3416,6 +3649,17 @@ class ProjectTicketStore:
     def _latest_ask_position(
         session: Session, ticket: SqlProjectTicket, asks: builtins.list[_HumanAsk]
     ) -> int | None:
+        """:meth:`_read_latest_ask_position`, remembered for this read."""
+        return _remembered(
+            session,
+            ("latest_ask", ticket.workspace_id, ticket.project_id, ticket.id),
+            lambda: ProjectTicketStore._read_latest_ask_position(session, ticket, asks),
+        )
+
+    @staticmethod
+    def _read_latest_ask_position(
+        session: Session, ticket: SqlProjectTicket, asks: builtins.list[_HumanAsk]
+    ) -> int | None:
         """While needs-human is open, the raiser's latest comment stating the ask is the question.
 
         A comment states the ask when it came with setting or changing needs-human, or the
@@ -3440,12 +3684,24 @@ class ProjectTicketStore:
         if previous_end is not None:
             in_ticket = (*in_ticket, SqlProjectTicketEvent.position > previous_end)
         # Payloads are encrypted, so read the raiser's newest comments and check each.
-        recent = session.scalars(
-            select(SqlProjectTicketEvent)
-            .where(*in_ticket)
-            .order_by(SqlProjectTicketEvent.position.desc())
-            .limit(ASK_QUESTION_SCAN)
+        recent = _batched(
+            session,
+            (
+                "raiser_newest_comments",
+                ticket.workspace_id,
+                ticket.project_id,
+                ticket.id,
+                raiser,
+                previous_end,
+            ),
         )
+        if recent is None:
+            recent = session.scalars(
+                select(SqlProjectTicketEvent)
+                .where(*in_ticket)
+                .order_by(SqlProjectTicketEvent.position.desc())
+                .limit(ASK_QUESTION_SCAN)
+            )
         for row in recent:
             payload = row.payload
             if payload.get("ask") or (
@@ -4009,22 +4265,48 @@ class ProjectTicketStore:
         self, session: Session, ticket: SqlProjectTicket, user_id: str, since: int
     ) -> builtins.list[SqlProjectTicketEvent]:
         """The person's own comments on *ticket* since *since* that answered an ask."""
-        rows = session.scalars(
+        return self._recent_answers_by_ticket(
+            session, ticket.workspace_id, ticket.project_id, [ticket.id], user_id, since
+        )[ticket.id]
+
+    @staticmethod
+    def _recent_answers_by_ticket(
+        session: Session,
+        workspace_id: int,
+        project_id: str,
+        ticket_ids: Collection[str],
+        user_id: str,
+        since: int,
+    ) -> dict[str, builtins.list[SqlProjectTicketEvent]]:
+        """Per ticket, the person's newest own comments since *since* that answered an ask.
+
+        One read for all the tickets; each keeps its newest ``ANSWER_SCAN`` comments.
+        """
+        recent: dict[str, builtins.list[SqlProjectTicketEvent]] = {
+            ticket_id: [] for ticket_id in ticket_ids
+        }
+        if not recent:
+            return {}
+        for row in session.scalars(
             select(SqlProjectTicketEvent)
             .where(
-                SqlProjectTicketEvent.workspace_id == ticket.workspace_id,
-                SqlProjectTicketEvent.project_id == ticket.project_id,
-                SqlProjectTicketEvent.ticket_id == ticket.id,
+                SqlProjectTicketEvent.workspace_id == workspace_id,
+                SqlProjectTicketEvent.project_id == project_id,
+                SqlProjectTicketEvent.ticket_id.in_(builtins.list(recent)),
                 SqlProjectTicketEvent.kind == EVENT_CODES["comment"],
                 SqlProjectTicketEvent.session_id.is_(None),
                 SqlProjectTicketEvent.agent_id.is_(None),
                 SqlProjectTicketEvent.user_id == user_id,
                 SqlProjectTicketEvent.created_at >= since,
             )
-            .order_by(SqlProjectTicketEvent.position.desc())
-            .limit(ANSWER_SCAN)
-        )
-        return [row for row in rows if row.payload.get("cleared_needs_human") is True]
+            .order_by(SqlProjectTicketEvent.ticket_id, SqlProjectTicketEvent.position.desc())
+        ):
+            if len(recent[row.ticket_id]) < ANSWER_SCAN:
+                recent[row.ticket_id].append(row)
+        return {
+            ticket_id: [row for row in rows if row.payload.get("cleared_needs_human") is True]
+            for ticket_id, rows in recent.items()
+        }
 
     def my_answer(
         self, project_id: str, ticket_id: str, *, user_id: str | None
@@ -4073,22 +4355,34 @@ class ProjectTicketStore:
                     .limit(ANSWER_SCAN)
                 ).all()
                 stages = _stages(project)
-                for ticket_id in ticket_ids:
-                    ticket = session.scalar(
-                        select(ticket_row).where(
-                            ticket_row.workspace_id == project.workspace_id,
-                            ticket_row.project_id == project.id,
-                            ticket_row.id == ticket_id,
+                tickets_by_id = (
+                    {
+                        ticket.id: ticket
+                        for ticket in session.scalars(
+                            select(ticket_row).where(
+                                ticket_row.workspace_id == project.workspace_id,
+                                ticket_row.project_id == project.id,
+                                ticket_row.id.in_(ticket_ids),
+                            )
                         )
-                    )
+                    }
+                    if ticket_ids
+                    else {}
+                )
+                answers = self._recent_answers_by_ticket(
+                    session, project.workspace_id, project.id, tickets_by_id, user_id, since
+                )
+                asks = self._human_asks_by_ticket(
+                    session, project, [ticket_id for ticket_id, rows in answers.items() if rows]
+                )
+                for ticket_id in ticket_ids:
+                    ticket = tickets_by_id.get(ticket_id)
                     if ticket is None:
                         continue
-                    rows = self._recent_answer_rows(session, ticket, user_id, since)
+                    rows = answers[ticket.id]
                     if not rows:
                         continue
-                    receipt = self._answer_receipt(
-                        session, ticket, rows[0], self._human_asks(session, ticket)
-                    )
+                    receipt = self._answer_receipt(session, ticket, rows[0], asks[ticket.id])
                     entries.append(
                         {
                             "project_id": project.id,

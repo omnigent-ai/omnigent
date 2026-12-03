@@ -113,6 +113,70 @@ def test_only_a_real_edit_or_a_note_for_people_changes_the_card_summary(board):
     )
 
 
+def test_a_lane_and_the_inbox_read_open_asks_in_a_fixed_number_of_statements(board, db_uri):
+    """Each listed ask matches its ticket's own read, and more asks add no statements."""
+    tickets, _, project = board
+    person = TicketActor("alice")
+
+    def add_asks(count: int) -> None:
+        for index in range(count):
+            worker = TicketActor("alice", uuid4().hex, uuid4().hex)
+            made = tickets.create(project.id, CreateTicket(title=f"Ask {index}"), person)
+            ticket_id = made["id"]
+
+            def edit(actor, ticket_id=ticket_id, **fields):
+                tickets.update(project.id, ticket_id, UpdateTicket(**fields), actor)
+
+            edit(worker, stage_id="in_progress", comment="Started.")
+            if index % 4 == 0:  # An agent's question.
+                edit(worker, labels=[{"key": "needs-human"}], comment="Ship it?")
+            elif index % 4 == 1:  # A person's question for someone else.
+                edit(person, labels=[{"key": "needs-human"}], comment="@bob which region?")
+            elif index % 4 == 2:  # Answered, then asked again from another session.
+                edit(worker, labels=[{"key": "needs-human"}], comment="Ship it?")
+                tickets.comment(project.id, ticket_id, CommentOnTicket(text="Yes."), person)
+                again = TicketActor("alice", uuid4().hex, uuid4().hex)
+                edit(again, labels=[{"key": "needs-human", "value": "docs"}], comment="Docs?")
+            else:  # The question for the human came just before the label.
+                question = CommentOnTicket(text="Which date?", audience="human")
+                tickets.comment(project.id, ticket_id, question, worker)
+                edit(worker, add_labels=[{"key": "needs-human"}])
+
+    def lane():
+        return tickets.list(project.id, user_id="alice", stage_id="in_progress")
+
+    def inbox():
+        return tickets.human_requests(user_id="alice")
+
+    def statements_for(read) -> tuple[int, dict]:
+        engine, statements = get_or_create_engine(db_uri), []
+
+        def capture(*_args):
+            statements.append(1)
+
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            result = read()
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+        return len(statements), result
+
+    add_asks(4)
+    few, page = statements_for(lane)
+    few_inbox, _ = statements_for(inbox)
+    rows = page["data"]
+    assert len(rows) == 4 and all(row["waiting_on"] for row in rows)
+    for row in rows:
+        single = tickets.get(project.id, row["id"], user_id="alice")
+        assert row["waiting_on"] == single["waiting_on"]
+    add_asks(12)
+    many, page = statements_for(lane)
+    many_inbox, _ = statements_for(inbox)
+    assert len(page["data"]) == 16
+    assert (many, many_inbox) == (few, few_inbox)
+    assert many <= 12
+
+
 def test_saving_unchanged_values_records_no_activity_and_keeps_the_ask(board):
     tickets, _, project = board
     worker, person = TicketActor("alice", uuid4().hex, uuid4().hex), TicketActor("alice")
