@@ -1499,6 +1499,71 @@ def test_ucode_config_retains_live_fable_when_opted_in(
     assert config is not None
     assert config.env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
 
+    # Opting out, then back in, between picker resolutions shows Fable again.
+    from omnigent.onboarding.provider_config import ProviderEntry
+
+    entry = ProviderEntry(name="test", kind="databricks", profile="test-profile")
+    workspace_state.fable_enabled = False
+    with _picker_scope():
+        hidden = claude_native._native_claude_config_from_entry(entry)
+    workspace_state.fable_enabled = True
+    with _picker_scope():
+        shown = claude_native._native_claude_config_from_entry(entry)
+
+    assert hidden is not None and shown is not None
+    assert "ANTHROPIC_DEFAULT_FABLE_MODEL" not in hidden.env
+    assert "system.ai.claude-fable-5" not in hidden.routable_models
+    assert shown.env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
+    assert "system.ai.claude-fable-5" in shown.routable_models
+
+
+def _picker_scope() -> contextlib.AbstractContextManager[object]:
+    """The host picker's discovery-reuse scope, or a plain resolution before it existed."""
+    scope = getattr(claude_native, "reusing_live_claude_discovery", None)
+    return scope(300.0) if scope is not None else contextlib.nullcontext()
+
+
+def test_picker_resolutions_keep_each_profiles_workspace_models_apart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A picker resolution answers with its own profile's current workspace models."""
+    from omnigent.onboarding.provider_config import ProviderEntry
+
+    # The staged workspace state, with working per-workspace listings in place of
+    # its failing discovery.
+    _stage_cached_models_fallback(monkeypatch)
+    hosts = {"profile-a": "https://a.example.com", "profile-b": "https://b.example.com"}
+    monkeypatch.setattr(
+        "omnigent.onboarding.databricks_config.get_workspace_url_for_profile", hosts.get
+    )
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        lambda profile: SimpleNamespace(host=hosts[profile], token=f"token-{profile}"),
+    )
+
+    def _discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        model = f"system.ai.claude-opus-{host.removeprefix('https://').split('.')[0]}"
+        return DatabricksClaudeCatalog(families={"opus": model}, model_ids=(model,))
+
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
+        _discover,
+    )
+
+    def _opus(profile: str) -> str:
+        entry = ProviderEntry(name=profile, kind="databricks", profile=profile)
+        config = claude_native._native_claude_config_from_entry(entry)
+        assert config is not None
+        return config.env["ANTHROPIC_DEFAULT_OPUS_MODEL"]
+
+    with _picker_scope():
+        assert _opus("profile-a") == "system.ai.claude-opus-a"
+        assert _opus("profile-b") == "system.ai.claude-opus-b"
+        assert _opus("profile-a") == "system.ai.claude-opus-a"
+        # The same profile signed in to another workspace gets that workspace's models.
+        hosts["profile-a"] = "https://c.example.com"
+        assert _opus("profile-a") == "system.ai.claude-opus-c"
+
 
 def test_ucode_config_uses_cached_models_when_live_refresh_fails(
     monkeypatch: pytest.MonkeyPatch,
