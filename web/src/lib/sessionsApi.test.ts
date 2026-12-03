@@ -1380,11 +1380,13 @@ describe("getSession", () => {
     expect(session.sideChatAllowed).toBe(false);
   });
 
+  // An older server omits the field, which must not read as a cleared wait.
   it.each([
-    ["permission prompt", "permission prompt"],
-    [null, undefined],
-    ["", undefined],
-  ])("maps blocked_on %j to blockedOn %j", async (blockedOn, expected) => {
+    [{ blocked_on: "permission prompt" }, "permission prompt"],
+    [{ blocked_on: null }, null],
+    [{ blocked_on: "" }, null],
+    [{}, undefined],
+  ])("maps %j to blockedOn %j", async (wireFields, expected) => {
     fetchMock.mockResolvedValueOnce(
       mockJsonResponse({
         id: "conv_abc",
@@ -1392,7 +1394,7 @@ describe("getSession", () => {
         status: "running",
         created_at: 1704067200,
         items: [],
-        blocked_on: blockedOn,
+        ...wireFields,
       }),
     );
 

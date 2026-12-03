@@ -6451,8 +6451,11 @@ function reconnectStatusPatch(
   }
   if (!settleTurn) return patch;
   patch.sessionStatus = session.status;
-  // The edge that parked the turn on a terminal prompt is not replayed either.
-  patch.blockedOn = session.blockedOn ?? null;
+  // The edge that parked the turn on a terminal prompt is not replayed either. An
+  // older server omits the reason, so a still-running turn keeps the live one.
+  if (session.blockedOn !== undefined || session.status !== "running") {
+    patch.blockedOn = session.blockedOn ?? null;
+  }
   // `waiting` is a TURN-END snapshot (the turn finished; only background work
   // outlives it), so it settles the local send lifecycle like `idle` — it must
   // NOT reopen a streaming response. The server keeps `active_response_id`

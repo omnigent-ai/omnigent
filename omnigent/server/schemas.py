@@ -2395,7 +2395,7 @@ class SessionResponse(BaseModel):
     :param blocked_on: Why a ``"running"`` session's agent is parked on a
         terminal prompt, e.g. ``"permission prompt"``, as of the last status
         edge, so a reload still says where to answer. ``None`` when it is not
-        parked or its runner is offline.
+        parked, or when a liveness lookup finds its runner offline.
     :param created_at: Unix epoch seconds of creation.
     :param title: Optional human-readable title, e.g.
         ``"debugging auth flow"``. ``None`` when unset.

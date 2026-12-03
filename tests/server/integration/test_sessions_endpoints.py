@@ -1682,6 +1682,7 @@ async def test_snapshot_reports_a_terminal_prompt_wait_until_the_next_edge(
     The parking status edge is SSE-only, so the snapshot carries its reason
     from the cache or, on a replica that never saw the edge, from the row.
     """
+    from omnigent.server import session_live_state
     from omnigent.server.routes import sessions as sessions_module
 
     agent = await create_test_agent(client)
@@ -1697,15 +1698,22 @@ async def test_snapshot_reports_a_terminal_prompt_wait_until_the_next_edge(
         assert resp.status_code == 202, resp.text
         return (await client.get(f"/v1/sessions/{sid}")).json()
 
+    async def read_from_other_replica() -> dict[str, Any]:
+        """Read the snapshot from the persisted row, as a replica without the cache would."""
+        await asyncio.wrap_future(session_live_state.submit("drain", lambda: None))
+        sessions_module._session_blocked_on_cache.pop(sid, None)
+        return (await client.get(f"/v1/sessions/{sid}")).json()
+
     try:
         parked = await post_status({"status": "running", "blocked_on": "permission prompt"})
-        sessions_module._session_blocked_on_cache.pop(sid, None)
-        other_replica = (await client.get(f"/v1/sessions/{sid}")).json()
+        parked_elsewhere = await read_from_other_replica()
         resumed = await post_status({"status": "running"})
+        resumed_elsewhere = await read_from_other_replica()
 
         assert parked["blocked_on"] == "permission prompt"
-        assert other_replica["blocked_on"] == "permission prompt"
-        assert resumed.get("blocked_on") is None
+        assert parked_elsewhere["blocked_on"] == "permission prompt"
+        assert resumed["blocked_on"] is None
+        assert resumed_elsewhere["blocked_on"] is None
     finally:
         sessions_module._session_status_cache.pop(sid, None)
         sessions_module._session_blocked_on_cache.pop(sid, None)

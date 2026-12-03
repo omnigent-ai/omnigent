@@ -7513,55 +7513,61 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     }
   });
 
-  it("restores a terminal prompt wait the reconnect's snapshot reports", async () => {
-    seedSession("conv_parked", [assistantMessage("resp_1", "answer")]);
-    const sinks = routeStreamOpens(["server-a", "server-b"]);
-    const normalFetch = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const path = String(input).split("?")[0]!;
-      if (path === "/v1/sessions/conv_parked" && (init?.method ?? "GET") === "GET") {
-        return Promise.resolve(
-          mockResponse({
-            id: "conv_parked",
-            agent_id: "agent_xyz",
-            status: "running",
-            created_at: 0,
-            items: sessionSnapshots.get("conv_parked") ?? [],
-            labels: {},
-            pending_elicitations: [],
-            pending_inputs: [],
-            blocked_on: "permission prompt",
-          }),
-        );
+  it.each([
+    ["running", { blocked_on: "permission prompt" }, null, "permission prompt"],
+    ["idle", {}, "permission prompt", null],
+  ] as const)(
+    "a reconnect to a %s snapshot with %j sets the terminal prompt wait",
+    async (status, snapshotFields, blockedOnBefore, expected) => {
+      seedSession("conv_parked", [assistantMessage("resp_1", "answer")]);
+      const sinks = routeStreamOpens(["server-a", "server-b"]);
+      const normalFetch = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input).split("?")[0]!;
+        if (path === "/v1/sessions/conv_parked" && (init?.method ?? "GET") === "GET") {
+          return Promise.resolve(
+            mockResponse({
+              id: "conv_parked",
+              agent_id: "agent_xyz",
+              status,
+              created_at: 0,
+              items: sessionSnapshots.get("conv_parked") ?? [],
+              labels: {},
+              pending_elicitations: [],
+              pending_inputs: [],
+              ...snapshotFields,
+            }),
+          );
+        }
+        return normalFetch(input, init);
+      });
+      const controller = new AbortController();
+      useChatStore.setState({
+        conversationId: "conv_parked",
+        abortController: controller,
+        sessionStatus: "running",
+        blockedOn: blockedOnBefore,
+        blocks: [],
+      });
+      const loop = startStreamPump("conv_parked", controller, setState, getState);
+      try {
+        await vi.advanceTimersByTimeAsync(1);
+        sinks[0]!.error();
+        await vi.advanceTimersByTimeAsync(50);
+        await drainAsync(2);
+        expect(useChatStore.getState().blockedOn).toBe(expected);
+      } finally {
+        controller.abort();
+        const last = sinks[sinks.length - 1];
+        if (last) {
+          last.push("data: [DONE]\n\n");
+          last.close();
+        }
+        await vi.advanceTimersByTimeAsync(20);
+        await loop;
       }
-      return normalFetch(input, init);
-    });
-    const controller = new AbortController();
-    useChatStore.setState({
-      conversationId: "conv_parked",
-      abortController: controller,
-      sessionStatus: "running",
-      blockedOn: null,
-      blocks: [],
-    });
-    const loop = startStreamPump("conv_parked", controller, setState, getState);
-    try {
-      await vi.advanceTimersByTimeAsync(1);
-      sinks[0]!.error();
-      await vi.advanceTimersByTimeAsync(50);
-      await drainAsync(2);
-      expect(useChatStore.getState().blockedOn).toBe("permission prompt");
-    } finally {
-      controller.abort();
-      const last = sinks[sinks.length - 1];
-      if (last) {
-        last.push("data: [DONE]\n\n");
-        last.close();
-      }
-      await vi.advanceTimersByTimeAsync(20);
-      await loop;
-    }
-  });
+    },
+  );
 
   it.each([
     ["moved on", { stage: "provisioning", error: null }, null],
@@ -8519,6 +8525,27 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await drainAsync(2);
     await loop;
   });
+
+  it.each([
+    ["omits it, as an older server does", {}, "permission prompt"],
+    ["clears it", { blocked_on: null }, null],
+  ] as const)(
+    "a periodic reconcile whose running snapshot %s settles the terminal prompt wait",
+    async (_label, snapshotFields, expected) => {
+      const pump = await startMissedEventPump("conv_parked_reconcile", "running", {
+        snapshotFields,
+      });
+      pump.bound.set({ pendingUserMessages: [], blockedOn: "permission prompt" });
+
+      await advanceWithHeartbeats(pump.sinks[0]!, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+      await drainAsync();
+
+      expect(pump.snapshotFetches()).toBe(1);
+      expect(pump.sinks).toHaveLength(1);
+      expect(pump.bound.get().blockedOn).toBe(expected);
+      await pump.stop();
+    },
+  );
 
   /**
    * Pump a native conversation mid-turn on `resp_live` with one posted send,
