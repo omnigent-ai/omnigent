@@ -1023,6 +1023,50 @@ describe("omnigent SDK runtime", () => {
         watch.dispose();
       });
 
+      it("keeps the requested cadence for a watch created right after an unawaited request", async () => {
+        const request = client.agent.request("run_card", {});
+        const watch = client.agent.watch(() => undefined, { intervalMs: 3_000 });
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.request"),
+          ok: true,
+          result: { actionId: "a1", delivery: "sent" },
+        });
+        await request;
+        // The watch's first answer shows nothing yet; it still polls at the requested cadence.
+        await answer([]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(2);
+        watch.dispose();
+      });
+
+      it("keeps the requested cadence until every watched action has settled", async () => {
+        const watch = client.agent.watch(() => undefined, {
+          actionIds: ["a1", "a2"],
+          intervalMs: 3_000,
+        });
+        // a2 is not in the answer yet, so it counts as open.
+        await answer([{ id: "a1", status: "done" }]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(2);
+
+        await answer([
+          { id: "a1", status: "done" },
+          { id: "a2", status: "running" },
+        ]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(3);
+
+        await answer([
+          { id: "a1", status: "done" },
+          { id: "a2", status: "failed" },
+        ]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(3);
+        await vi.advanceTimersByTimeAsync(27_000);
+        expect(progressRequests()).toHaveLength(4);
+        watch.dispose();
+      });
+
       it.each([["not_found"], ["a status a newer server reports"]])(
         "treats a watched action reported as %s as finished",
         async (status) => {

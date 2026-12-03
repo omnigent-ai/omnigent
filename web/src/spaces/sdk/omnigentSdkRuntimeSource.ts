@@ -61,6 +61,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var watches = new Set();
   // Viewer-wide action watches; a request queued from this page wakes each one.
   var actionWakers = new Set();
+  // When this page last queued an action; a viewer watch created soon after starts on the requested cadence.
+  var lastActionSubmittedAt = null;
   function wakeActionWatches() {
     Array.from(actionWakers).forEach(function (wake) {
       wake();
@@ -717,7 +719,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     var controller = null;
     // Starts fast: the first answer says whether an action is open.
     var openAction = true;
-    var wakeUntil = 0;
+    var wakeUntil = actionIds.length === 0 && lastActionSubmittedAt !== null ? lastActionSubmittedAt + ACTION_WAKE_WINDOW_MS : 0;
     var snapshot = { status: 'loading', items: [], updatedAt: null, error: null };
     function cadence() {
       return openAction || Date.now() < wakeUntil ? intervalMs : Math.max(intervalMs, IDLE_ACTION_POLL_MS);
@@ -1185,6 +1187,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           var operationId = operationIdFrom(options);
           var submitted = call('agent.v1.request', { action: action, params: params || {}, operationId: operationId }, options, operationId);
           // Wake at submission: the host can hold the response until delivery, and the server may record the action even if the response fails.
+          lastActionSubmittedAt = Date.now();
           wakeActionWatches();
           return submitted.then(function (receipt) {
             if (!receipt || typeof receipt.actionId !== 'string') {
