@@ -814,7 +814,7 @@ class SqlAlchemyBetaFactoryStore:
         Not gated: it runs when the project is deleted. Events go first, then
         documents, with the counters last. Callers loop, pacing, until it returns 0.
         Queue rows are removed by the bounded queue sweep after project deletion.
-        Run the kinds' cleaners (``omnigent.factory.beta.cleanup``) first.
+        Callers go through ``omnigent.factory.beta.cleanup``.
 
         :raises BetaStoreError: For a reserved scope, which no project delete removes.
         """
@@ -862,64 +862,6 @@ class SqlAlchemyBetaFactoryStore:
             if deleted:
                 return deleted
         return 0
-
-    def delete_with_reverse_docs(
-        self, project_id: str, kind: str, *, reverse_kind: str, key_field: str
-    ) -> int:
-        """Delete up to :data:`DELETE_BATCH` of a project's *kind* documents, each with the
-        workspace-scope *reverse_kind* document its payload's *key_field* names.
-
-        Each batch is one transaction, so a reverse document never outlives the document
-        that points at it. A reverse document goes only while its payload's
-        ``project_id`` is this project's, so a claim another project has taken since
-        stays. A cipher outage aborts the transaction so both documents can be
-        retried later. Not gated: it runs when the project is deleted.
-
-        :returns: How many *kind* documents went; callers loop until it returns 0.
-        """
-        project, workspace = _project(project_id), current_workspace_id()
-        source, reverse = (
-            _doc_kind(kind, project),
-            _doc_kind(reverse_kind, WORKSPACE_SCOPE),
-        )
-        docs, now = SqlBetaFactoryDoc, int(self._clock())
-        batch = (
-            select(*_DOC_COLUMNS)
-            .where(docs.workspace_id == workspace, docs.project_id == project)
-            .where(docs.kind == source.code)
-            .order_by(docs.doc_key)
-            .limit(DELETE_BATCH)
-            .with_for_update()
-        )
-        raw_payload = type_coerce(docs.payload, LargeBinary)
-
-        def open_document(stored: bytes) -> dict[str, Any]:
-            try:
-                return _payload(stored)
-            except EnvelopeCipherUnavailableError as error:
-                _log_cipher_unavailable(error, project, f"{kind} document cleanup")
-                # Returning zero would let the caller bulk-delete the owner rows.
-                raise
-            except _UNREADABLE:
-                return {}
-
-        def write(session: Session) -> int:
-            rows = list(session.execute(batch))
-            for row in rows:
-                target = open_document(row[1]).get(key_field)
-                if isinstance(target, str) and reverse.key.matches(target):
-                    pk = _doc_pk(workspace, WORKSPACE_SCOPE, reverse.code, target.encode())
-                    found = session.execute(select(raw_payload).where(*pk).with_for_update())
-                    claim = found.first()
-                    if claim is not None and open_document(claim[0]).get("project_id") == project:
-                        session.execute(delete(docs).where(*pk))
-                        self._count(session, workspace, WORKSPACE_SCOPE, reverse, -1, now)
-                pk = _doc_pk(workspace, project, source.code, row.doc_key)
-                session.execute(delete(docs).where(*pk))
-                self._count(session, workspace, project, source, -1, now)
-            return len(rows)
-
-        return self._write("delete_docs_with_reverse", write)
 
     # ── Queue ───────────────────────────────────────────────────────────────
 
