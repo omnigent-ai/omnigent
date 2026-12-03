@@ -132,6 +132,7 @@ import {
   viewForChosenPullRequest,
 } from "../../shell/pullRequestPanelView";
 import { useLinkPullRequestAvailability } from "../../shell/linkPullRequestAvailability";
+import { LinkPullRequestInline } from "../../shell/pullRequestLinks/LinkPullRequestInline";
 import { useLinkNeedsHostReason } from "../../shell/pullRequestLinks/useLinkNeedsHostReason";
 import { IconButton, PanelMessage, PanelStateMessage } from "../../shell/PullRequestPanelControls";
 import { COMMIT_OPERATIONS, PullRequestCommitsTab } from "../../shell/PullRequestCommits";
@@ -2692,6 +2693,9 @@ export function PullRequestPanel({
                       <p role="status" className="text-ui text-muted-foreground">
                         {linkHostReason}
                       </p>
+                    ) : pageV2 ? (
+                      // Links in place, without the picker a second click would need.
+                      <LinkPullRequestInline sessionId={conversationId} />
                     ) : (
                       <Button onClick={() => openPullRequestAttach(conversationId)}>
                         {LINK_PULL_REQUEST_LABEL}
