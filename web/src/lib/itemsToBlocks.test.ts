@@ -18,6 +18,9 @@ import type {
 } from "./blocks";
 import type { ConversationItem, ErrorItem } from "./conversationItems";
 import { itemsToBlocks } from "./itemsToBlocks";
+import { BlockStream } from "./blockStream";
+import { parseEvent } from "./sse";
+import { mutationItem } from "@/a2ui/testFixtures";
 
 function userMessage(responseId: string, text: string, id = "msg_user"): ConversationItem {
   return {
@@ -1038,5 +1041,27 @@ describe("itemsToBlocks — Claude sub-agent handback", () => {
       functionCallOutput("resp_1", "c1", "ok"),
     ];
     expect(itemsToBlocks(items).map((b) => b.type)).toEqual(["tool_group", "tool_result"]);
+  });
+});
+
+describe("itemsToBlocks — A2UI surface mutations", () => {
+  const created = mutationItem({ revision: 1 });
+
+  function liveSurfaceBlocks(item: Record<string, unknown>) {
+    const event = parseEvent("response.output_item.done", {
+      item,
+      response_id: item.response_id,
+    });
+    const events = event ? [event] : [];
+    return new BlockStream({ textFlushThreshold: 10 })
+      .reduceSync(events)
+      .filter((block) => block.type === "a2ui_surface");
+  }
+
+  it("drops a malformed mutation item on both paths", () => {
+    const malformed = { ...created, revision: "1" } as unknown as ConversationItem;
+
+    expect(itemsToBlocks([malformed])).toEqual([]);
+    expect(liveSurfaceBlocks(malformed as unknown as Record<string, unknown>)).toEqual([]);
   });
 });

@@ -9,11 +9,17 @@ import { parseNativePermissionDelivery } from "./nativePermissionDelivery";
 // reducer never seeing certain events, which the reducer's tests can't
 // catch — please add an SSE-parser test when you touch this.
 
-import { assistantMessagePhase, terminalCommandSubmission } from "./conversationItems";
+import {
+  assistantMessagePhase,
+  readA2uiSurfaceMutationItem,
+  terminalCommandSubmission,
+} from "./conversationItems";
 import type { JournalEntry } from "./sessionJournal";
 import { readSubagentActivity } from "./subagentActivity";
 import { readTaskActivity } from "./taskActivity";
 import type {
+  A2uiActionAcceptedEvent,
+  A2uiSurfaceMutationEvent,
   BrowserActionRequestEvent,
   ClientTaskCancel,
   CompactionCompleted,
@@ -1029,6 +1035,22 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     } satisfies SessionPresenceEvent;
   }
 
+  if (eventType === "a2ui.action.accepted") {
+    const { instance_id, action_id, component_id, revision, action_cursor } = data;
+    if (typeof instance_id !== "string" || !instance_id || typeof component_id !== "string") {
+      return null;
+    }
+    if (typeof revision !== "number" || typeof action_cursor !== "number") return null;
+    return {
+      type: "a2ui_action_accepted",
+      instanceId: instance_id,
+      actionId: typeof action_id === "string" ? action_id : "",
+      componentId: component_id,
+      revision,
+      actionCursor: action_cursor,
+    } satisfies A2uiActionAcceptedEvent;
+  }
+
   if (eventType === "ui.open_file") {
     if (typeof data.path !== "string" || !data.path) return null;
     return { type: "ui_open_file", path: data.path };
@@ -1385,6 +1407,17 @@ function parseOutputItem(data: Record<string, unknown>): StreamEvent | null {
       itemId,
       responseId,
     } satisfies RoutingDecision;
+  }
+
+  if (itemType === "a2ui_surface_mutation") {
+    const surface = readA2uiSurfaceMutationItem(rec);
+    if (!surface) return null;
+    return {
+      type: "a2ui_surface_mutation",
+      item: surface,
+      itemId,
+      responseId,
+    } satisfies A2uiSurfaceMutationEvent;
   }
 
   if (itemType === "terminal_command") {

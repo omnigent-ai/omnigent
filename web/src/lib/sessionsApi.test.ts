@@ -229,6 +229,8 @@ describe("createSession", () => {
       shareWorkspaceFiles: false,
       reasoningEffort: undefined,
       pendingElicitations: [],
+      // No open_surfaces field: unknown, so the store keeps its live list.
+      openSurfaces: undefined,
       pendingInputs: [],
       failedInputs: [],
       permissionLevel: null,

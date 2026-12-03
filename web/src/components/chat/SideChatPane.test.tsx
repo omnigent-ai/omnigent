@@ -361,6 +361,46 @@ describe("editing a sent side-chat message", () => {
   });
 });
 
+describe("A2UI forms in a side chat", () => {
+  it("pins the side chat's own open form above its composer", () => {
+    const form = {
+      surfaceId: "booking",
+      revision: 1,
+      producer: { kind: "tool" as const, name: "my-agent" },
+      interactive: true,
+      consumedComponentIds: [],
+      consumedRevision: 1,
+    };
+    // The main chat has its own open form, which mustn't show in the pane.
+    useChatStore.setState({
+      a2uiOpenSurfaces: [{ ...form, instanceId: "instance_main", title: "Main form" }],
+    });
+    conversationRegistry.acquire(childId).setState({
+      a2uiOpenSurfaces: [
+        {
+          instanceId: "instance_side",
+          surfaceId: "booking",
+          revision: 1,
+          title: "Side form",
+          producer: { kind: "tool", name: "my-agent" },
+          interactive: true,
+          consumedComponentIds: [],
+          consumedRevision: 1,
+        },
+      ],
+    });
+
+    renderPane(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features: { a2ui: true } }}>
+        <SideChatPane childId={childId} />
+      </CapabilitiesProvider>,
+    );
+
+    expect(screen.getByRole("button", { name: "Open form: Side form" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open form: Main form" })).toBeNull();
+  });
+});
+
 describe("side-chat working indicator", () => {
   it("shows the full session history and live state without exposing a read-only composer", () => {
     const entry = conversationRegistry.acquire(childId);
