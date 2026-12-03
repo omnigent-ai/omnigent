@@ -78,6 +78,7 @@ export function latestActivityErrorWindow(
       case "file":
       case "policy_denied":
       case "routing_decision":
+      case "a2ui_surface":
       case "elicitation":
         return { state: resolvedFailure(), boundaryResolved: true };
       case "retry":

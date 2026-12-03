@@ -18,6 +18,8 @@ interface ImportMetaEnv {
    * key on host-scoped traffic; see `isDatabricksWorkspace` in `host.ts`.
    */
   readonly VITE_DATABRICKS_WORKSPACE?: string;
+  /** `"true"` builds the A2UI renderer in; otherwise surfaces render as one-line rows. */
+  readonly VITE_OMNIGENT_A2UI?: string;
 }
 
 interface ImportMeta {
