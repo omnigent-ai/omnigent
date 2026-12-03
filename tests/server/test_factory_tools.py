@@ -71,7 +71,13 @@ async def _rpc(
 
 
 async def _call(
-    client: httpx.AsyncClient, headers: dict[str, str], tool: str, /, **arguments: Any
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    tool: str,
+    /,
+    *,
+    parse_json: bool = True,
+    **arguments: Any,
 ) -> tuple[bool, Any]:
     """Call *tool* from the session in *headers*: whether it failed, and its output."""
     response = await _rpc(client, headers, "tools/call", {"name": tool, "arguments": arguments})
@@ -81,7 +87,7 @@ async def _call(
     text = result["content"][0]["text"]
     if result.get("isError"):
         return True, text
-    return False, json.loads(text)
+    return False, json.loads(text) if parse_json else text
 
 
 def _as(db_uri: str, headers: dict[str, str], user: str) -> None:
@@ -126,11 +132,21 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
             headers={**HEADERS, MCP_SELECTION_HEADER: "1"},
         )
         listed = await _rpc(client, agent, "tools/list")
-        called = await _rpc(client, agent, "tools/call", {"name": "ticket_list", "arguments": {}})
+        for name, arguments in (
+            ("ticket_list", {}),
+            ("artifact_list", {}),
+            ("artifact_save", {"filename": "a.md", "content": "a"}),
+            ("file_view", {"file_id": "0" * 32}),
+        ):
+            called = await _rpc(
+                client, agent, "tools/call", {"name": name, "arguments": arguments}
+            )
+            assert called.status_code == 403, (name, called.text)
     assert contents.status_code == 200, contents.text
     assert FACTORY_MCP_SELECTION not in json.loads(contents.headers[MCP_SELECTION_HEADER])
-    assert listed.status_code == called.status_code == 403
+    assert listed.status_code == 403
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
+    assert not any(re.search(r"\bfiles\b", statement) for statement in statements)
 
 
 async def test_tools_call_the_board_in_process_as_the_session(
