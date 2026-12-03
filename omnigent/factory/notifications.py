@@ -326,7 +326,7 @@ class FactoryNotifications:
                     state = None
                 except EnvelopeDecodeError:
                     _logger.warning("Unreadable notification context for event %s", event.id)
-                    state = NOTIFICATION_SKIPPED
+                    state = None
                 except Exception:
                     _logger.exception("Could not deliver ticket event %s", event.id)
                     state = None

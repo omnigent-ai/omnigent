@@ -1123,9 +1123,11 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
     cipher = _BatchCipher()
     monkeypatch.setitem(envelope._ciphers, "factory", cipher)
     project = board.project()
+    if delivery_error is None:
+        board.lead(project)
     ticket = board.ticket(project)
     bad = board.comment(project, ticket, "bad")
-    board.comment(project, ticket, "good")
+    good = board.comment(project, ticket, "good")
     with get_or_create_engine(board.db_uri).begin() as connection:
         connection.execute(
             update(SqlProjectTicketEvent)
@@ -1146,29 +1148,43 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
         delivered.append(event.id)
         return NOTIFICATION_QUEUED
 
-    monkeypatch.setattr(board.worker, "_event", deliver)
+    if delivery_error is not None:
+        monkeypatch.setattr(board.worker, "_event", deliver)
     if delivery_error is None:
         cipher.failure = "decrypt"
         assert await board.worker.run_pass()
         assert delivered == []
         assert board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items == pending
         cipher.failure = None
+        assert await board.worker.run_pass()
+        assert board.sent.turns == []
+        assert good["id"] in {
+            event.id
+            for event in board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
+        }
+        assert {
+            event.id
+            for event in board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED]).items
+        } == {bad["id"]}
+        created_at = next(event.created_at for event in pending if event.id == good["id"])
+        monkeypatch.setattr(
+            board.worker, "_clock", lambda: created_at + notifications.PENDING_MAX_AGE_SECONDS
+        )
+        assert not await board.worker.run_pass()
+        assert good["id"] in {
+            event.id
+            for event in board.factory.tickets.pending_notifications([NOTIFICATION_DIGEST]).items
+        }
+        assert board.sent.turns == []
+        return
     if delivery_error is envelope.EnvelopeWorkspaceError:
         with pytest.raises(envelope.EnvelopeWorkspaceError):
             await board.worker.run_pass()
         delivery_error = None
-    elif delivery_error is envelope.EnvelopeCipherUnavailableError:
+    elif delivery_error in {envelope.EnvelopeCipherUnavailableError, envelope.EnvelopeDecodeError}:
         assert await board.worker.run_pass()
         assert delivered == []
         delivery_error = None
-    elif delivery_error is envelope.EnvelopeDecodeError:
-        assert not await board.worker.run_pass()
-        assert delivered == []
-        assert {
-            event.id
-            for event in board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED]).items
-        } == {event.id for event in pending}
-        return
     assert not await board.worker.run_pass()
     assert set(delivered) == {event.id for event in pending} - {bad["id"]}
     assert [
