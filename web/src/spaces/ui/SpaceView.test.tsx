@@ -185,6 +185,34 @@ describe("a space beside a session", () => {
     expect(frameProps?.content.revision_id).toBe("rev-1");
   });
 
+  it("keeps the content on screen when a refresh of the same version lands after the viewer used it", async () => {
+    renderView();
+    await screen.findByTestId("space-frame");
+    let finish: (content: Awaited<ReturnType<typeof getSpaceContent>>) => void = () => {};
+    vi.mocked(getSpaceContent).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    // A newer version is published, so the page refreshes the revision it shows.
+    act(() => frameProps?.onRevisionChanged());
+    const input = await useFrame();
+    await act(async () => {
+      finish({
+        revision_id: "rev-2",
+        html: "<p>new look</p>",
+        sdk_version: SPACE_SDK_VERSION,
+        capabilities: ["data.read"],
+      });
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
+    expect(screen.getByTestId("space-frame")).toHaveTextContent("<p>board</p>");
+    expect(screen.getByLabelText("Frame input")).toBe(input);
+    expect(frameProps?.content.revision_id).toBe("rev-1");
+  });
+
   it("keeps the previous version running while a newly published one loads", async () => {
     const { rerender } = renderWithSpaces(
       <SpaceView

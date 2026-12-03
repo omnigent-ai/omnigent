@@ -68,13 +68,12 @@ function PublishedSpace({
   onContentLoaded?: (content: SpaceContent) => void;
   onAddComment?: Parameters<typeof SpaceFrame>[0]["onAddComment"];
 }) {
-  // Once the viewer has used the page, it keeps the revision on screen until they reload: a
-  // newer one would remount the frame and clear what they typed.
-  const [pageUsed, setPageUsed] = useState(false);
-  const [usedRevision, setUsedRevision] = useState(revision);
-  const contentRevision = pageUsed ? usedRevision : revision;
+  // Once the viewer has used the page, it keeps the content on screen until they reload. A newer
+  // version, or a refresh of this one, would otherwise remount the frame and clear what they typed.
+  const [usedContent, setUsedContent] = useState<SpaceContent>();
+  const pageUsed = usedContent !== undefined;
   const content = useQuery<SpaceContent, Error, SpaceContent, readonly unknown[]>({
-    queryKey: spaceContentKey(space, contentRevision),
+    queryKey: spaceContentKey(space, usedContent?.revision_id ?? revision),
     queryFn: ({ signal }) => getSpaceContent(space.id, signal),
     staleTime: Infinity,
     gcTime: SPACE_CONTENT_GC_TIME_MS,
@@ -93,13 +92,13 @@ function PublishedSpace({
     if (!pageUsed) onReloadSpace();
   }, [onReloadSpace, pageUsed]);
   const pageFrameRef = useRef<HTMLDivElement>(null);
-  // The revision the frame is running: while the next one loads, that is the previous content.
-  const displayedRevision = content.data?.revision_id ?? revision;
+  // What the frame shows: the content the viewer has used, or else the query's, which is the
+  // previous version while a new one loads.
+  const shownContent = usedContent ?? content.data;
   const markPageUsed = useCallback(() => {
-    if (pageUsed) return;
-    setUsedRevision(displayedRevision);
-    setPageUsed(true);
-  }, [displayedRevision, pageUsed]);
+    if (usedContent || !content.data) return;
+    setUsedContent(content.data);
+  }, [content.data, usedContent]);
   // Focus moving into the sandboxed frame blurs this window and leaves the frame as the active
   // element; focus events don't cross into this document, so that is how the page is seen used.
   useEffect(() => {
@@ -114,7 +113,17 @@ function PublishedSpace({
     if (content.data && !content.isPlaceholderData) onContentLoaded?.(content.data);
   }, [content.data, content.isPlaceholderData, onContentLoaded]);
 
-  if (content.isPending) {
+  if (shownContent === undefined) {
+    if (content.isError) {
+      return (
+        <SpaceErrorNotice
+          className="m-3"
+          title="Couldn’t load the space"
+          error={content.error}
+          onRetry={() => void content.refetch()}
+        />
+      );
+    }
     return (
       <div className="flex min-h-60 flex-1 items-center justify-center gap-2 text-ui text-muted-foreground">
         <Loader2Icon className="size-4 animate-spin" />
@@ -122,17 +131,7 @@ function PublishedSpace({
       </div>
     );
   }
-  if (content.isError) {
-    return (
-      <SpaceErrorNotice
-        className="m-3"
-        title="Couldn’t load the space"
-        error={content.error}
-        onRetry={() => void content.refetch()}
-      />
-    );
-  }
-  if (content.data.sdk_version !== SPACE_SDK_VERSION) {
+  if (shownContent.sdk_version !== SPACE_SDK_VERSION) {
     return (
       <SpaceErrorNotice
         className="m-3"
@@ -172,7 +171,7 @@ function PublishedSpace({
           </Button>
         </div>
       )}
-      {pageUsed && (revisionChanged || revision !== usedRevision) && (
+      {usedContent !== undefined && (revisionChanged || revision !== usedContent.revision_id) && (
         <div
           role="status"
           className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/40 px-3 py-2 text-ui"
@@ -186,7 +185,7 @@ function PublishedSpace({
             size="sm"
             componentId="spaces.reload_new_version"
             onClick={() => {
-              setPageUsed(false);
+              setUsedContent(undefined);
               setRevisionChanged(false);
               onReloadSpace();
             }}
@@ -198,9 +197,9 @@ function PublishedSpace({
       <div ref={pageFrameRef} className="flex min-h-0 flex-1 flex-col">
         <SpaceFrame
           // A change to the viewer's access starts the page again, with what it may do now.
-          key={`${content.data.revision_id}:${permissionsKey(space)}`}
+          key={`${shownContent.revision_id}:${permissionsKey(space)}`}
           app={space}
-          content={content.data}
+          content={shownContent}
           onRevisionChanged={onRevisionChanged}
           sessionId={sessionId}
           onAddComment={onAddComment}
