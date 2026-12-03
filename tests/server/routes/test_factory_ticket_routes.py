@@ -71,6 +71,13 @@ async def test_cursor_catch_up_reads_only_new_events(board: Any) -> None:
     final = _ok(await client.get(f"{url}/events", params=params, headers=AS_ALICE))
     assert [event["payload"]["text"] for event in final["data"]] == ["Three"]
     assert final["next_cursor"] is None
+    reverse_params = {"since_position": 0, "newest_first": True, "limit": 2}
+    reverse = _ok(await client.get(f"{url}/events", params=reverse_params, headers=AS_ALICE))
+    assert [event["payload"]["text"] for event in reverse["data"]] == ["Three", "Two"]
+    reverse_params["after"] = reverse["next_cursor"]
+    earlier = _ok(await client.get(f"{url}/events", params=reverse_params, headers=AS_ALICE))
+    assert [event["payload"]["text"] for event in earlier["data"]] == ["One"]
+    assert earlier["next_cursor"] is None
     assert (
         await client.get(f"{url}/events?since_position=-1", headers=AS_ALICE)
     ).status_code == 422

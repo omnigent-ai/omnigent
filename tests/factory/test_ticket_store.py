@@ -361,6 +361,23 @@ def test_events_take_consecutive_positions_and_count_comments(
             assert [event.position for page in caught_up for event in page] == list(
                 range(max(boundary, cursor_position) + 1, 6)
             )
+    reverse_cursor = store.list_events(project, ticket.id, limit=2, newest_first=True).next_cursor
+    assert reverse_cursor is not None
+    for boundary in (0, 2, 4, 5, 6):
+        for start_after, cursor_position in ((None, 6), (reverse_cursor, 4)):
+            caught_up = _pages(
+                lambda after, start_after=start_after, boundary=boundary: store.list_events(
+                    project,
+                    ticket.id,
+                    after=after if after is not None else start_after,
+                    limit=2,
+                    since_position=boundary,
+                    newest_first=True,
+                )
+            )
+            assert [event.position for page in caught_up for event in page] == list(
+                range(min(cursor_position, 6) - 1, boundary, -1)
+            )
     latest = store.latest_event(project, ticket.id, "comment")
     assert latest is not None and latest.payload == {"text": "note 4"}
     with pytest.raises(TicketStoreError):
@@ -368,6 +385,8 @@ def test_events_take_consecutive_positions_and_count_comments(
 
     with pytest.raises(TicketStoreError, match="cursor"):
         store.list_events(project, ticket.id, since_position=6, after="invalid")
+    with pytest.raises(TicketStoreError, match="cursor"):
+        store.list_events(project, ticket.id, since_position=6, after="invalid", newest_first=True)
     if store._dialect == "sqlite":
         with store._engine.begin() as connection:
             template = dict(
@@ -404,13 +423,20 @@ def test_events_take_consecutive_positions_and_count_comments(
                 connections.add(raw)
                 raw.set_progress_handler(lambda: instructions.append(1) or 0, 1)
 
-        def measured_page(boundary: int | None) -> tuple[list[int], int, str]:
+        def measured_page(
+            boundary: int | None, *, newest_first: bool = False
+        ) -> tuple[list[int], int, str]:
             instructions.clear()
             reads.clear()
             sa.event.listen(store._engine, "before_cursor_execute", capture)
             try:
                 page = store.list_events(
-                    project, ticket.id, after=deep.next_cursor, since_position=boundary, limit=3
+                    project,
+                    ticket.id,
+                    after=deep.next_cursor,
+                    since_position=boundary,
+                    limit=3,
+                    newest_first=newest_first,
                 )
                 assert instructions, "Instrument the connection used by the store"
                 positions = [item.position for item in page.items]
@@ -439,6 +465,14 @@ def test_events_take_consecutive_positions_and_count_comments(
             continued_plan,
         )
         assert equal_steps <= baseline_steps * 2 + 200, (baseline_steps, equal_steps, equal_plan)
+        reverse_baseline, reverse_steps, _ = measured_page(None, newest_first=True)
+        reverse_bounded, bounded_steps, bounded_plan = measured_page(0, newest_first=True)
+        assert reverse_baseline == reverse_bounded == [1799, 1798, 1797]
+        assert bounded_steps <= reverse_steps * 2 + 200, (
+            reverse_steps,
+            bounded_steps,
+            bounded_plan,
+        )
 
 
 def test_concurrent_appends_keep_positions_and_comment_counts(
