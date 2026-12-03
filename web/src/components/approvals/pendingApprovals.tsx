@@ -13,6 +13,8 @@ import {
   affectedSessionIds,
   beginLocalElicitationResolution,
   cancelLocalElicitationResolution,
+  currentHoldToken,
+  observeSessionPendingElicitations,
 } from "@/lib/localElicitationResolutions";
 import { ApiError, approve, getSession } from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
@@ -61,7 +63,19 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
         row.pending_elicitations_revision ?? null,
         row.updated_at,
       ],
-      queryFn: () => getSession(row.id),
+      queryFn: async () => {
+        const readStartedAt = currentHoldToken();
+        const session = await getSession(row.id);
+        // A read that does not list a held prompt shows it resolved (see the observer).
+        observeSessionPendingElicitations(
+          row.id,
+          (session.pendingElicitations ?? []).flatMap((event) =>
+            typeof event.elicitation_id === "string" ? [event.elicitation_id] : [],
+          ),
+          readStartedAt,
+        );
+        return session;
+      },
       retry: 1,
       // A row that leaves the waiting set drops its snapshot at once: its next prompt can repeat
       // this key, and a cached snapshot would show the answered prompt again.

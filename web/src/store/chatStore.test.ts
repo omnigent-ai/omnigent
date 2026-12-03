@@ -5002,6 +5002,29 @@ describe("chatStore — submitApproval", () => {
     expect(useChatStore.getState().blocks).toHaveLength(0);
   });
 
+  it("keeps the card answered when the server reports the prompt already settled", async () => {
+    // A 409 conflict means the verdict is already recorded (an earlier delivery's response
+    // was lost) or another surface answered it. Rolling back would offer buttons again.
+    useChatStore.setState({
+      conversationId: "conv_abc",
+      blocks: [elicitationBlock("elic_settled")],
+    });
+    fetchMock.mockImplementationOnce(() =>
+      mockResponse(
+        { error: { code: "conflict", message: "already answered" } },
+        { ok: false, status: 409 },
+      ),
+    );
+
+    await useChatStore.getState().submitApproval("elic_settled", "accept");
+
+    const block = useChatStore.getState().blocks[0];
+    expect(block?.type).toBe("elicitation");
+    if (block?.type !== "elicitation") throw new Error("expected an elicitation block");
+    expect(block.status).toBe("responded");
+    expect(block.response).not.toBeNull();
+  });
+
   it("rolls back to 'pending' when the network call fails", async () => {
     useChatStore.setState({
       conversationId: "conv_abc",

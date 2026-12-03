@@ -29,6 +29,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { startTimedInteraction } from "@/lib/analyticsEmit";
@@ -735,49 +736,32 @@ export async function fetchConversationsPage({
 let initialListLoadTimed = false;
 
 /**
- * Keep the newer pending state of any row a list read returns.
+ * Keep the newer pending state of rows a list read returned.
  *
- * A list read that started before a stream frame can finish after it. Its
- * rows then carry the count the frame superseded, and the re-asked prompt stays
- * hidden until the next reconcile. A row whose pending revision is older than
- * the one already cached keeps the cached count and revision. Revisions only
- * grow, so an older one is always the stale one.
+ * A list read can finish after a stream frame that changed a row it also read, and
+ * then restore the older count. A stream report keeps its place over the read only
+ * when it arrived after the read started and carries a newer revision. A report from
+ * before the read started loses, so a server that reset its revisions still wins.
  *
- * @param queryClient - The app QueryClient, whose cached list pages are the newer source.
  * @param page - The page a list read just returned.
- * @returns The page, with stale pending fields replaced where the cache is newer.
+ * @param sinceOrder - The stream order taken when the read started.
+ * @returns The page, with rows' pending fields replaced where a newer stream report exists.
  */
 export function keepNewerPendingState(
-  queryClient: QueryClient,
   page: ConversationsPage,
+  sinceOrder: number,
 ): ConversationsPage {
-  const newest = new Map<string, Conversation>();
-  for (const [, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
-    queryKey: ["conversations"],
-  })) {
-    for (const cached of data?.pages.flatMap((p) => p.data) ?? []) {
-      const revision = cached.pending_elicitations_revision;
-      if (revision === undefined) continue;
-      const seen = newest.get(cached.id)?.pending_elicitations_revision;
-      if (seen === undefined || revision > seen) newest.set(cached.id, cached);
-    }
-  }
-  if (newest.size === 0) return page;
   let changed = false;
   const data = page.data.map((row) => {
-    const cached = newest.get(row.id);
     const fetchedRevision = row.pending_elicitations_revision;
-    if (
-      cached === undefined ||
-      fetchedRevision === undefined ||
-      (cached.pending_elicitations_revision ?? 0) <= fetchedRevision
-    )
-      return row;
+    if (fetchedRevision === undefined) return row;
+    const streamed = streamPendingStateSince(row.id, sinceOrder);
+    if (streamed === undefined || streamed.revision <= fetchedRevision) return row;
     changed = true;
     return {
       ...row,
-      pending_elicitations_count: cached.pending_elicitations_count,
-      pending_elicitations_revision: cached.pending_elicitations_revision,
+      pending_elicitations_count: streamed.count,
+      pending_elicitations_revision: streamed.revision,
     };
   });
   return changed ? { ...page, data } : page;
@@ -854,9 +838,10 @@ export function useConversations(
           sortBy,
           signal,
         });
+      const sinceOrder = currentPendingOrder();
       return keepNewerPendingState(
-        queryClient,
         await timeInitialConversationLoad(pageParam, visibility, fetchPage),
+        sinceOrder,
       );
     },
 

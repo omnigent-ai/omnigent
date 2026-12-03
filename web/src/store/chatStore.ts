@@ -4162,8 +4162,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
         void recheckAnsweredElicitation(sessionId, elicitationId);
       }
-    } catch {
+    } catch (error) {
       cancelLocalElicitationResolution(elicitationId, holdToken);
+      if (error instanceof ApiError && error.code === "conflict") {
+        // The server already settled this prompt: an earlier delivery of this verdict
+        // was recorded (its response was lost), or another surface answered it. Keep the
+        // card answered, and revive it only if the snapshot shows it still waiting. Rolling
+        // back here would offer buttons for a prompt that is no longer waiting.
+        void recheckAnsweredElicitation(sessionId, elicitationId);
+        return;
+      }
       // Roll back to pending so the user can retry. Surfacing the
       // error is a future affordance — for now, the buttons
       // reappear and the user can try again.

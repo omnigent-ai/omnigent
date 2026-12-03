@@ -1,5 +1,5 @@
-import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
+import { currentPendingOrder, noteStreamPendingState } from "@/lib/pendingStateLedger";
 import {
   type Conversation,
   type ConversationsPage,
@@ -30,41 +30,48 @@ function page(rows: Conversation[]): ConversationsPage {
   } as ConversationsPage;
 }
 
-describe("keepNewerPendingState", () => {
-  it("keeps a newer cached pending state over a list read that started before it", () => {
-    const client = new QueryClient();
-    // A stream frame has already overlaid the re-asked prompt (count 1, revision 12).
-    client.setQueryData(["conversations", "", false], {
-      pages: [page([row("sess_1", 1, 12)])],
-      pageParams: [undefined],
-    });
+function streamed(id: string, count: number, revision: number) {
+  noteStreamPendingState([
+    { id, pending_elicitations_count: count, pending_elicitations_revision: revision },
+  ]);
+}
 
-    // The list read that started before the re-ask returns the answered state.
-    const result = keepNewerPendingState(client, page([row("sess_1", 0, 10)]));
+describe("keepNewerPendingState", () => {
+  it("keeps a stream report that arrived after the read started and is newer", () => {
+    // Read starts; then a stream frame reports the re-asked prompt; then the read returns
+    // the state from before the re-ask.
+    const since = 0;
+    streamed("sess_newer", 1, 12);
+
+    const result = keepNewerPendingState(page([row("sess_newer", 0, 10)]), since);
 
     expect(result.data[0]?.pending_elicitations_count).toBe(1);
     expect(result.data[0]?.pending_elicitations_revision).toBe(12);
   });
 
-  it("takes a fetched pending state that is newer than the cache", () => {
-    const client = new QueryClient();
-    client.setQueryData(["conversations", "", false], {
-      pages: [page([row("sess_1", 1, 10)])],
-      pageParams: [undefined],
-    });
+  it("does not keep a report from before the read started, even with a larger revision", () => {
+    // A server restart resets its revisions. The cached report predates this read, so the
+    // read's authoritative (lower) revision wins instead of the stale count sticking.
+    streamed("sess_reset", 1, 100);
+    const since = currentPendingOrder();
 
-    const fetched = page([row("sess_1", 0, 12)]);
-    expect(keepNewerPendingState(client, fetched)).toBe(fetched);
+    const fetched = page([row("sess_reset", 0, 0)]);
+    expect(keepNewerPendingState(fetched, since)).toBe(fetched);
+  });
+
+  it("keeps a fetched row whose revision is newer than the stream report", () => {
+    const since = 0;
+    streamed("sess_fetched", 1, 10);
+
+    const fetched = page([row("sess_fetched", 0, 12)]);
+    expect(keepNewerPendingState(fetched, since)).toBe(fetched);
   });
 
   it("leaves rows alone when the server sends no revision", () => {
-    const client = new QueryClient();
-    client.setQueryData(["conversations", "", false], {
-      pages: [page([row("sess_1", 1, 12)])],
-      pageParams: [undefined],
-    });
+    const since = 0;
+    streamed("sess_legacy", 1, 12);
 
-    const fetched = page([row("sess_1", 0)]);
-    expect(keepNewerPendingState(client, fetched)).toBe(fetched);
+    const fetched = page([row("sess_legacy", 0)]);
+    expect(keepNewerPendingState(fetched, since)).toBe(fetched);
   });
 });

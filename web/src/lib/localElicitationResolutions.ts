@@ -41,7 +41,6 @@ export interface LocalElicitationResolutions {
 // Insertion order is the age order: a re-begun elicitation moves to the end.
 const holds = new Map<string, Hold>();
 let lastObservedCounts = new Map<string, number>();
-let lastObservedRevisions = new Map<string, number>();
 const listeners = new Set<() => void>();
 const EMPTY_RESOLUTIONS: LocalElicitationResolutions = {
   heldBySession: new Map(),
@@ -162,46 +161,20 @@ export function cancelLocalElicitationResolution(elicitationId: string, token: n
  * becomes the observed count of the holds that remain. A held session whose
  * row was unloaded is compared with its count when last observed.
  *
- * A session whose count reads the same but whose pending revision moved was
- * answered and asked again between two reads. The answered prompt is gone, so
- * all of that session's holds are released; the count alone cannot show it.
- *
- * @param rows - Loaded session rows with the server's pending counts and,
- *   when the server sends them, pending revisions.
+ * @param rows - Loaded session rows with the server's pending counts.
  */
 export function observeSessionPendingCounts(
-  rows: readonly Pick<
-    Conversation,
-    "id" | "pending_elicitations_count" | "pending_elicitations_revision"
-  >[],
+  rows: readonly Pick<Conversation, "id" | "pending_elicitations_count">[],
 ): void {
   const previousCounts = lastObservedCounts;
-  const previousRevisions = lastObservedRevisions;
   const currentCounts = new Map<string, number>();
-  const currentRevisions = new Map<string, number>();
-  for (const row of rows) {
-    currentCounts.set(row.id, row.pending_elicitations_count ?? 0);
-    if (row.pending_elicitations_revision !== undefined) {
-      currentRevisions.set(row.id, row.pending_elicitations_revision);
-    }
-  }
+  for (const row of rows) currentCounts.set(row.id, row.pending_elicitations_count ?? 0);
   let changed = false;
   for (const [sessionId, count] of currentCounts) {
     const previousCount = previousCounts.get(sessionId) ?? heldCount(sessionId);
-    if (previousCount === undefined) continue;
-    const currentRevision = currentRevisions.get(sessionId);
-    const previousRevision = previousRevisions.get(sessionId);
-    const reasked =
-      count === previousCount &&
-      currentRevision !== undefined &&
-      previousRevision !== undefined &&
-      currentRevision !== previousRevision;
-    if (count === previousCount && !reasked) continue;
+    if (previousCount === undefined || count === previousCount) continue;
     if (count < previousCount) {
       changed = releaseHoldsForCountDrop(sessionId, previousCount - count) || changed;
-    }
-    if (reasked) {
-      changed = releaseHoldsForCountDrop(sessionId, Number.POSITIVE_INFINITY) || changed;
     }
     for (const hold of holds.values()) {
       if (hold.counts.has(sessionId)) {
@@ -211,7 +184,43 @@ export function observeSessionPendingCounts(
     }
   }
   lastObservedCounts = currentCounts;
-  lastObservedRevisions = currentRevisions;
+  if (changed) publish();
+}
+
+/** The token of the most recent hold. A read that starts after a hold began has a larger token. */
+export function currentHoldToken(): number {
+  return lastToken;
+}
+
+/**
+ * Release the holds on `sessionId` whose prompts a snapshot read after they began no longer lists.
+ *
+ * Answered prompts leave the server's pending list when they are resolved, so a read
+ * that started after the answer and does not list one shows it resolved, even when a
+ * re-asked prompt keeps the count where it was. A prompt still listed keeps its hold,
+ * so a prompt whose answer is still being delivered (or is native and unconfirmed)
+ * stays held. A read that started before the answer proves nothing, and is ignored.
+ *
+ * @param sessionId - The session whose snapshot was read.
+ * @param elicitationIds - The prompt ids the snapshot lists as pending.
+ * @param readStartedAt - `currentHoldToken()` taken when the read started.
+ */
+export function observeSessionPendingElicitations(
+  sessionId: string,
+  elicitationIds: readonly string[],
+  readStartedAt: number,
+): void {
+  const listed = new Set(elicitationIds);
+  let changed = false;
+  for (const [elicitationId, hold] of holds) {
+    if (hold.token > readStartedAt || listed.has(elicitationId)) continue;
+    if (!hold.counts.delete(sessionId)) continue;
+    changed = true;
+    if (hold.counts.size === 0) {
+      clearTimeout(hold.timer);
+      holds.delete(elicitationId);
+    }
+  }
   if (changed) publish();
 }
 
@@ -304,6 +313,5 @@ export function resetLocalElicitationResolutionsForTests(): void {
   for (const hold of holds.values()) clearTimeout(hold.timer);
   holds.clear();
   lastObservedCounts = new Map();
-  lastObservedRevisions = new Map();
   publish();
 }

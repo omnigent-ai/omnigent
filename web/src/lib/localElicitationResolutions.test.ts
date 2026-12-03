@@ -9,12 +9,14 @@ import {
   applyLocalElicitationResolutions,
   beginLocalElicitationResolution,
   cancelLocalElicitationResolution,
+  currentHoldToken,
   getLocalElicitationResolutions,
   observeSessionPendingCounts,
+  observeSessionPendingElicitations,
   resetLocalElicitationResolutionsForTests,
 } from "./localElicitationResolutions";
 
-function row(id: string, pendingCount: number | undefined, pendingRevision?: number): Conversation {
+function row(id: string, pendingCount: number | undefined): Conversation {
   return {
     id,
     object: "conversation",
@@ -24,7 +26,6 @@ function row(id: string, pendingCount: number | undefined, pendingRevision?: num
     labels: {},
     permission_level: 4,
     pending_elicitations_count: pendingCount,
-    ...(pendingRevision === undefined ? {} : { pending_elicitations_revision: pendingRevision }),
   };
 }
 
@@ -129,34 +130,52 @@ describe("local elicitation resolutions", () => {
     expect(adjusted[1]).toBe(rows[1]);
   });
 
-  it("releases the answered prompt's hold when the count reads the same but the revision moved", () => {
-    // Answered and re-asked between two reads: the count stays at 1 and the Inbox must not
-    // keep subtracting the answer that is gone.
-    observeSessionPendingCounts([row("sess_1", 1, 10)]);
-    beginLocalElicitationResolution("elicit_q1", ["sess_1"], { nativeDelivery: false });
-    expect(displayedCounts([row("sess_1", 1, 10)])).toEqual({ sess_1: 0 });
-
-    observeSessionPendingCounts([row("sess_1", 1, 12)]);
-
-    expect(displayedCounts([row("sess_1", 1, 12)])).toEqual({ sess_1: 1 });
-    expect(currentResolutions().answeredElicitationIds.size).toBe(0);
-  });
-
-  it("keeps a hold when the count rises for a new prompt and the revision moves", () => {
-    // A prompt that arrives while an answer is still being delivered must not release it.
-    observeSessionPendingCounts([row("sess_1", 1, 10)]);
-    beginLocalElicitationResolution("elicit_q1", ["sess_1"], { nativeDelivery: false });
-
-    observeSessionPendingCounts([row("sess_1", 2, 11)]);
-
-    expect(currentResolutions().answeredElicitationIds.has("elicit_q1")).toBe(true);
-  });
-
-  it("does not treat a missing revision as a change", () => {
+  it("releases an answered prompt's hold once a read that started after the answer no longer lists it", () => {
     observeSessionPendingCounts([row("sess_1", 1)]);
+    const token = beginLocalElicitationResolution("elicit_q1", ["sess_1"], {
+      nativeDelivery: false,
+    });
+    acknowledgeLocalElicitationResolution("elicit_q1", token);
+    const readStartedAt = currentHoldToken();
+
+    // The question was answered and the session asked again: the count still reads 1.
+    observeSessionPendingElicitations("sess_1", ["elicit_q2"], readStartedAt);
+
+    expect(currentResolutions().answeredElicitationIds.size).toBe(0);
+    expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 1 });
+  });
+
+  it("keeps the hold of a prompt that is still listed while another is answered and re-asked", () => {
+    // A and B are held. The server resolves A and parks C before the next read; B's answer is
+    // still in flight, so B stays held and only the newly parked C is shown.
+    observeSessionPendingCounts([row("sess_1", 2)]);
+    beginLocalElicitationResolution("elicit_a", ["sess_1"], { nativeDelivery: false });
+    beginLocalElicitationResolution("elicit_b", ["sess_1"], { nativeDelivery: false });
+    const readStartedAt = currentHoldToken();
+
+    observeSessionPendingElicitations("sess_1", ["elicit_b", "elicit_c"], readStartedAt);
+
+    expect([...currentResolutions().answeredElicitationIds]).toEqual(["elicit_b"]);
+    expect(displayedCounts([row("sess_1", 2)])).toEqual({ sess_1: 1 });
+  });
+
+  it("keeps a native answer held while the terminal republishes the prompt as sending", () => {
+    observeSessionPendingCounts([row("sess_1", 1)]);
+    beginLocalElicitationResolution("elicit_n", ["sess_1"], { nativeDelivery: true });
+    const readStartedAt = currentHoldToken();
+
+    observeSessionPendingElicitations("sess_1", ["elicit_n"], readStartedAt);
+
+    expect(currentResolutions().answeredElicitationIds.has("elicit_n")).toBe(true);
+    expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 0 });
+  });
+
+  it("ignores a read that started before the answer began", () => {
+    observeSessionPendingCounts([row("sess_1", 1)]);
+    const readStartedAt = currentHoldToken();
     beginLocalElicitationResolution("elicit_q1", ["sess_1"], { nativeDelivery: false });
 
-    observeSessionPendingCounts([row("sess_1", 1, 12)]);
+    observeSessionPendingElicitations("sess_1", [], readStartedAt);
 
     expect(currentResolutions().answeredElicitationIds.has("elicit_q1")).toBe(true);
   });

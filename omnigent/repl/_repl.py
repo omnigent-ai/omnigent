@@ -2811,9 +2811,10 @@ class _SessionsChatReplAdapter:
                 )
                 return
             except OmnigentError as exc:
-                if exc.code == "not_found":
+                if exc.code in {"not_found", "conflict"}:
                     # Another client may have resolved it while the terminal
-                    # prompt was open, or the first POST reached the server.
+                    # prompt was open, or the first POST reached the server. A
+                    # conflict means the server already settled this prompt.
                     return
                 raise
             except Exception as exc:

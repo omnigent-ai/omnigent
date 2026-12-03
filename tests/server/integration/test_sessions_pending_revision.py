@@ -32,6 +32,15 @@ async def _list_row(client: httpx.AsyncClient, session_id: str) -> dict:
     return next(row for row in rows if row["id"] == session_id)
 
 
+async def _release(tasks: list[asyncio.Task]) -> None:
+    """Cancel and await hook tasks a failed assertion left parked, then clear the index."""
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    pending_elicitations.reset_for_tests()
+
+
 async def _snapshot_prompt_ids(client: httpx.AsyncClient, session_id: str) -> list[str]:
     resp = await client.get(f"/v1/sessions/{session_id}")
     assert resp.status_code == 200, resp.text
@@ -47,8 +56,10 @@ async def test_re_ask_after_answer_changes_the_row_revision_with_the_count_uncha
     """
     agent = await create_test_agent(client, "test-revision-reask")
     session_id = await _create_session(client, agent["id"])
+    tasks: list[asyncio.Task] = []
     try:
         first_task, first_id = await _park_permission_hook(client, session_id)
+        tasks.append(first_task)
         before = await _list_row(client, session_id)
         assert before["pending_elicitations_count"] == 1
 
@@ -61,6 +72,7 @@ async def test_re_ask_after_answer_changes_the_row_revision_with_the_count_uncha
             await first_task
 
         second_task, second_id = await _park_permission_hook(client, session_id)
+        tasks.append(second_task)
         after = await _list_row(client, session_id)
 
         assert after["pending_elicitations_count"] == 1
@@ -75,7 +87,7 @@ async def test_re_ask_after_answer_changes_the_row_revision_with_the_count_uncha
         async with asyncio.timeout(5):
             await second_task
     finally:
-        pending_elicitations.reset_for_tests()
+        await _release(tasks)
 
 
 async def test_stale_verdict_for_an_answered_prompt_is_refused_after_a_re_ask(
@@ -87,8 +99,10 @@ async def test_stale_verdict_for_an_answered_prompt_is_refused_after_a_re_ask(
     """
     agent = await create_test_agent(client, "test-revision-stale-card")
     session_id = await _create_session(client, agent["id"])
+    tasks: list[asyncio.Task] = []
     try:
         first_task, first_id = await _park_permission_hook(client, session_id)
+        tasks.append(first_task)
         answered = await client.post(
             f"/v1/sessions/{session_id}/elicitations/{first_id}/resolve",
             json={"action": "accept"},
@@ -98,6 +112,7 @@ async def test_stale_verdict_for_an_answered_prompt_is_refused_after_a_re_ask(
             await first_task
 
         second_task, second_id = await _park_permission_hook(client, session_id)
+        tasks.append(second_task)
 
         stale = await client.post(
             f"/v1/sessions/{session_id}/elicitations/{first_id}/resolve",
@@ -114,4 +129,4 @@ async def test_stale_verdict_for_an_answered_prompt_is_refused_after_a_re_ask(
         async with asyncio.timeout(5):
             await second_task
     finally:
-        pending_elicitations.reset_for_tests()
+        await _release(tasks)

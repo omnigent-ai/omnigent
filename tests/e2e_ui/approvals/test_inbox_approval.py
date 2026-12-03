@@ -47,8 +47,8 @@ _REPARK_CYCLES = 3
 # Inbox-surface and clear assertions ride the WS patch (≤4s rescan) plus a
 # snapshot refetch, so allow well past that without masking a real hang.
 _REPARK_TIMEOUT_MS = 30_000
-# A re-asked prompt must reach the Inbox within a few stream ticks. The reconcile
-# that used to recover it runs once a minute, so this bound fails on that path.
+# Keep this bound below the minute-long list reconciliation, so a pass means the
+# stream delivered the re-asked prompt.
 _REASK_SHOW_TIMEOUT_MS = 15_000
 
 
