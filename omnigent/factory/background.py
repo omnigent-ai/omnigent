@@ -1,7 +1,8 @@
 """Deployment-provided principal scopes for Factory background content reads."""
 
+import sys
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeWorkspaceError
@@ -32,12 +33,19 @@ def background_scope(workspace_id: int) -> Iterator[None]:
     Only unavailable errors from provider creation or entry are reclassified.
     Worker body, context exit, and workspace mismatch errors propagate unchanged.
     """
-    with workspace_scope(workspace_id), ExitStack() as stack:
+    with workspace_scope(workspace_id):
         try:
-            if _provider is not None:
-                stack.enter_context(_provider(workspace_id))
+            scope = _provider(workspace_id) if _provider is not None else nullcontext()
+            scope.__enter__()
         except EnvelopeCipherUnavailableError as exc:
             raise BackgroundScopeUnavailableError("background principal unavailable") from exc
-        if current_workspace_id() != workspace_id:
-            raise EnvelopeWorkspaceError("background provider changed its workspace")
-        yield
+        try:
+            if current_workspace_id() != workspace_id:
+                raise EnvelopeWorkspaceError("background provider changed its workspace")
+            yield
+        except BaseException:
+            # Providers clean up, but cannot suppress worker or workspace failures.
+            scope.__exit__(*sys.exc_info())
+            raise
+        else:
+            scope.__exit__(None, None, None)

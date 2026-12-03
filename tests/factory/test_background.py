@@ -1,6 +1,6 @@
 """Background principal boundaries without a worker or transport."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 
 import pytest
 
@@ -9,7 +9,10 @@ from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeWorkspa
 from omnigent.factory import background
 
 
-@pytest.mark.parametrize("phase", ["create", "enter", "body", "exit", "workspace"])
+@pytest.mark.parametrize(
+    "phase",
+    ["create", "enter", "body", "exit", "workspace", "suppress-body", "suppress-workspace"],
+)
 def test_background_provider_contains_only_entry_outages(phase: str) -> None:
     failure = EnvelopeCipherUnavailableError("service details")
 
@@ -18,8 +21,11 @@ def test_background_provider_contains_only_entry_outages(phase: str) -> None:
         assert current_workspace_id() == workspace
         if phase == "enter":
             raise failure
-        with workspace_scope(workspace + 1 if phase == "workspace" else workspace):
-            yield
+        with suppress(RuntimeError) if phase.startswith("suppress-") else nullcontext():
+            with workspace_scope(
+                workspace + 1 if phase in {"workspace", "suppress-workspace"} else workspace
+            ):
+                yield
         if phase == "exit":
             raise failure
 
@@ -34,15 +40,15 @@ def test_background_provider_contains_only_entry_outages(phase: str) -> None:
             background.BackgroundScopeUnavailableError
             if phase in {"create", "enter"}
             else EnvelopeWorkspaceError
-            if phase == "workspace"
+            if phase in {"workspace", "suppress-workspace"}
             else EnvelopeCipherUnavailableError
         )
         with workspace_scope(19), pytest.raises(expected) as caught:
             with background.background_scope(7):
                 assert current_workspace_id() == 7
-                if phase == "body":
+                if phase in {"body", "suppress-body"}:
                     raise failure
-        if phase in {"body", "exit"}:
+        if phase in {"body", "exit", "suppress-body"}:
             assert caught.value is failure
     finally:
         background.set_background_scope(None)

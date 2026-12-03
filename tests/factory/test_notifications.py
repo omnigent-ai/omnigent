@@ -1041,9 +1041,19 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delivery_error",
+    [
+        None,
+        envelope.EnvelopeCipherUnavailableError,
+        envelope.EnvelopeDecodeError,
+        envelope.EnvelopeWorkspaceError,
+    ],
+)
 async def test_notification_page_batches_and_retains_outages_but_skips_damage(
     board: _Board,
     monkeypatch: pytest.MonkeyPatch,
+    delivery_error: type[Exception] | None,
 ) -> None:
     from sqlalchemy import LargeBinary, type_coerce, update
 
@@ -1076,6 +1086,8 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
     delivered = []
 
     async def deliver(_project, event):
+        if delivery_error is not None:
+            raise delivery_error("private failure details")
         delivered.append(event.id)
         return NOTIFICATION_QUEUED
 
@@ -1085,6 +1097,22 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
     assert delivered == []
     assert board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items == pending
     cipher.failure = None
+    if delivery_error is envelope.EnvelopeWorkspaceError:
+        with pytest.raises(envelope.EnvelopeWorkspaceError):
+            await board.worker.run_pass()
+        delivery_error = None
+    elif delivery_error is envelope.EnvelopeCipherUnavailableError:
+        assert await board.worker.run_pass()
+        assert delivered == []
+        delivery_error = None
+    elif delivery_error is envelope.EnvelopeDecodeError:
+        assert not await board.worker.run_pass()
+        assert delivered == []
+        assert {
+            event.id
+            for event in board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED]).items
+        } == {event.id for event in pending}
+        return
     assert not await board.worker.run_pass()
     assert set(delivered) == {event.id for event in pending} - {bad["id"]}
     assert [

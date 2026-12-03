@@ -162,6 +162,13 @@ def run_purge(
     return run.deleted
 
 
+def _delete_project_in_scope(
+    store: SqlAlchemyBetaFactoryStore, workspace: int, project: str
+) -> int:
+    with background_scope(workspace):
+        return delete_project_batch(store, project)
+
+
 def run_sweep(
     store: SqlAlchemyBetaFactoryStore,
     *,
@@ -217,9 +224,8 @@ def run_sweep(
                 if workspace in unavailable_workspaces:
                     continue
                 try:
-                    with background_scope(workspace):
-                        while run.batch(partial(delete_project_batch, store, project)):
-                            pass
+                    while run.batch(partial(_delete_project_in_scope, store, workspace, project)):
+                        pass
                 except BackgroundScopeUnavailableError:
                     unavailable_workspaces.add(workspace)
                     _logger.warning("Background principal unavailable in workspace %d", workspace)

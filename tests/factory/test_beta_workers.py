@@ -1684,12 +1684,36 @@ def test_sweep_background_provider_outage_isolated_and_retried(
     phase: str,
 ) -> None:
     from contextlib import contextmanager
+    from contextvars import ContextVar
 
     from omnigent.factory import background
+    from omnigent.factory.beta import workers
 
     for workspace in (0, 7, 9):
         with workspace_scope(workspace):
             store.put_doc(project, "note", "x", {"v": 1})
+    principal: ContextVar[int | None] = ContextVar("test_principal", default=None)
+    acquire, release, delete_batch = (
+        store.acquire_lease,
+        store.release_lease,
+        workers.delete_project_batch,
+    )
+
+    def acquire_without_principal(*args, **kwargs):
+        assert principal.get() is None
+        return acquire(*args, **kwargs)
+
+    def release_without_principal(*args, **kwargs):
+        assert principal.get() is None
+        return release(*args, **kwargs)
+
+    def delete_with_principal(*args, **kwargs):
+        assert principal.get() == current_workspace_id()
+        return delete_batch(*args, **kwargs)
+
+    monkeypatch.setattr(store, "acquire_lease", acquire_without_principal)
+    monkeypatch.setattr(store, "release_lease", release_without_principal)
+    monkeypatch.setattr(workers, "delete_project_batch", delete_with_principal)
     visited = []
 
     @contextmanager
@@ -1697,7 +1721,11 @@ def test_sweep_background_provider_outage_isolated_and_retried(
         assert current_workspace_id() == workspace
         if workspace == 7 and phase == "enter":
             raise EnvelopeCipherUnavailableError("private principal details")
-        yield
+        token = principal.set(workspace)
+        try:
+            yield
+        finally:
+            principal.reset(token)
 
     def provider(workspace):
         visited.append(workspace)
@@ -1712,7 +1740,8 @@ def test_sweep_background_provider_outage_isolated_and_retried(
         with workspace_scope(workspace):
             assert bool(store.get_doc(project, "note", "x")) == (workspace == 7)
     assert "workspace 7" in caplog.text and "private principal details" not in caplog.text
-    monkeypatch.setattr(background, "_provider", None)
+    monkeypatch.setattr(background, "_provider", scope)
+    phase = "recovered"
     run_sweep(store, holder="scope-test", sleep=lambda _seconds: None)
     with workspace_scope(7):
         assert store.get_doc(project, "note", "x") is None
