@@ -29,6 +29,7 @@ from omnigent.harnesses.codex_native.app_server import (
     codex_resume_current_model_provider,
     codex_resume_unconfigured_model_provider,
     input_too_large_limits,
+    is_compaction_start_refusal,
     is_compaction_steer_refusal,
     is_project_hooks_config_refusal,
     is_server_draining_error,
@@ -195,6 +196,10 @@ class _CodexNativeInputUndelivered(RuntimeError):
         super().__init__(failure.message)
 
 
+class _CodexCompactionStartRefused(Exception):
+    """The turn/start boundary explicitly refused input while compaction owns the thread."""
+
+
 class _CodexNativeSettingsUpdateFailed(RuntimeError):
     """A settings request failed before any native input was submitted."""
 
@@ -313,7 +318,9 @@ def _codex_binding_matches(
     )
 
 
-def _require_codex_binding(bridge_dir: Path, expected: CodexNativeBridgeState) -> None:
+def _require_codex_binding(
+    bridge_dir: Path, expected: CodexNativeBridgeState
+) -> CodexNativeBridgeState:
     """Refuse unsent input when an await outlives the original session binding."""
     current = read_bridge_state(bridge_dir)
     if current is None or not _codex_binding_matches(current, expected):
@@ -324,6 +331,7 @@ def _require_codex_binding(bridge_dir: Path, expected: CodexNativeBridgeState) -
             ),
             preserve_session=True,
         )
+    return current
 
 
 async def _connect_to_app_server(state: CodexNativeBridgeState) -> CodexAppServerClient | None:
@@ -545,7 +553,10 @@ async def _native_delivery_request_once(
             outcome = "timeout"
         elif isinstance(exc, CodexAppServerResponseError) and is_server_draining_error(exc):
             outcome = "rpc_rejected_draining"
-        elif isinstance(exc, CodexAppServerResponseError) and is_compaction_steer_refusal(exc):
+        elif isinstance(exc, CodexAppServerResponseError) and (
+            (method == "turn/start" and is_compaction_start_refusal(exc))
+            or (method == "turn/steer" and is_compaction_steer_refusal(exc))
+        ):
             outcome = "rpc_rejected_compacting"
         elif isinstance(exc, CodexAppServerResponseError) and input_too_large_limits(exc):
             outcome = "rpc_rejected_input_too_large"
@@ -562,6 +573,12 @@ async def _native_delivery_request_once(
             exception_type=type(exc).__name__,
             rpc_error_code=exc.code if isinstance(exc, CodexAppServerResponseError) else None,
         )
+        if (
+            method == "turn/start"
+            and isinstance(exc, CodexAppServerResponseError)
+            and is_compaction_start_refusal(exc)
+        ):
+            raise _CodexCompactionStartRefused from exc
         if isinstance(exc, (OSError, WebSocketException)):
             if isinstance(client_message_id, str):
                 confirmed_turn = await _read_native_delivery_receipt(
@@ -827,6 +844,17 @@ async def _reconcile_shell_command(
     timeout_seconds: float,
 ) -> None:
     """Probe core turn state after earlier shell operations, without adding input."""
+    known, active_turn_id = await _probe_codex_active_turn(client, state, timeout_seconds)
+    if known:
+        reconcile_shell_command_state(bridge_dir, state, active_turn_id)
+
+
+async def _probe_codex_active_turn(
+    client: CodexAppServerClient,
+    state: CodexNativeBridgeState,
+    timeout_seconds: float,
+) -> tuple[bool, str | None]:
+    """Read core turn admission through its FIFO; unknown never means idle."""
     expected_turn_id = f"omnigent-shell-fence-{uuid.uuid4().hex}"
     try:
         # Shell and steer requests share Codex's per-thread FIFO. Unlike the
@@ -838,18 +866,18 @@ async def _reconcile_shell_command(
             )
     except CodexAppServerResponseError as error:
         if error.code != -32600:
-            return
+            return False, None
         if error.message == "no active turn to steer":
-            reconcile_shell_command_state(bridge_dir, state, None)
-            return
+            return True, None
         prefix = f"expected active turn id `{expected_turn_id}` but found `"
         message = error.message or ""
         if message.startswith(prefix) and message.endswith("`"):
             active_turn_id = message[len(prefix) : -1]
             if active_turn_id and "`" not in active_turn_id:
-                reconcile_shell_command_state(bridge_dir, state, active_turn_id)
+                return True, active_turn_id
     except (TimeoutError, OSError, RuntimeError, WebSocketException):
         _logger.debug("Codex shell reconciliation remains unresolved", exc_info=True)
+    return False, None
 
 
 async def _wait_for_shell_completion(
@@ -926,38 +954,114 @@ async def _inject_codex_turn(
 ) -> NativeTurnAcceptance | None:
     """Retain input while a standalone shell or explicitly refused compaction settles."""
     state = await _wait_for_shell_completion(client, bridge_dir, state)
-    try:
-        return await _inject_codex_turn_once(
-            client,
-            bridge_dir=bridge_dir,
-            state=state,
-            input_items=input_items,
-            settings_overrides=settings_overrides,
-        )
-    except CodexAppServerResponseError as error:
-        if state.active_turn_id is None or not is_compaction_steer_refusal(error):
+    deadline: float | None = None
+    while True:
+        try:
+            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                raise _CodexNativeInputUndelivered(_CODEX_COMPACTING_FAILURE)
+            remaining = None if deadline is None else deadline - asyncio.get_running_loop().time()
+            async with asyncio.timeout(remaining):
+                return await _inject_codex_turn_once(
+                    client,
+                    bridge_dir=bridge_dir,
+                    state=state,
+                    input_items=input_items,
+                    settings_overrides=settings_overrides,
+                )
+        except _CodexCompactionStartRefused:
+            start_refused = True
+        except CodexAppServerResponseError as error:
+            start_refused = False
+            if (
+                deadline is not None
+                or state.active_turn_id is None
+                or not is_compaction_steer_refusal(error)
+            ):
+                raise
+        except _CodexNativeInputUndelivered:
             raise
-    recovered_state = await _wait_for_compaction_turn(bridge_dir, state)
+        except Exception as exc:
+            if deadline is None:
+                raise
+            # A recovery request may be accepted before its reply or deadline is lost.
+            raise InjectionDeliveryAmbiguous(str(exc)) from exc
+        if deadline is None:
+            deadline = asyncio.get_running_loop().time() + _COMPACTION_WAIT_TIMEOUT_SECONDS
+        if start_refused:
+            state = await _wait_for_compaction_start(client, bridge_dir, state, deadline)
+        else:
+            state = await _wait_for_compaction_turn(bridge_dir, state, deadline=deadline)
+
+
+async def _wait_for_compaction_start(
+    client: CodexAppServerClient,
+    bridge_dir: Path,
+    state: CodexNativeBridgeState,
+    deadline: float,
+) -> CodexNativeBridgeState:
+    """Retain explicitly refused input until core, including unadvertised turns, is idle."""
+    log_input_event(
+        _logger,
+        "codex_native_compaction_wait",
+        session_id=state.session_id,
+        thread_id=state.thread_id,
+        stage="compaction_start",
+        outcome="waiting",
+    )
+    outcome = "error"
     try:
-        return await _inject_codex_turn_once(
-            client,
-            bridge_dir=bridge_dir,
-            state=recovered_state,
-            input_items=input_items,
-            settings_overrides=settings_overrides,
-        )
-    except (CodexAppServerResponseError, _CodexNativeInputUndelivered):
+        while True:
+            _require_codex_binding(bridge_dir, state)
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                outcome = "timed_out"
+                raise _CodexNativeInputUndelivered(_CODEX_COMPACTING_FAILURE)
+            known, active_turn_id = await _probe_codex_active_turn(
+                client, state, min(_SHELL_RECONCILIATION_RPC_SECONDS, remaining)
+            )
+            _require_codex_binding(bridge_dir, state)
+            if not known:
+                outcome = "unavailable"
+                raise _CodexNativeInputUndelivered(
+                    CodexStartupFailure(
+                        message="Codex could not verify that compaction had finished, so this "
+                        "message was not delivered.",
+                        code="codex_compacting",
+                        title="Codex compaction state unavailable",
+                        remediation="Inspect the terminal before sending this message again.",
+                    ),
+                    preserve_session=True,
+                )
+            if active_turn_id is None:
+                current = _require_codex_binding(bridge_dir, state)
+                outcome = "settled"
+                return current
+            await asyncio.sleep(
+                min(
+                    _BRIDGE_STATE_SLOW_POLL_SECONDS,
+                    max(0, deadline - asyncio.get_running_loop().time()),
+                )
+            )
+    except asyncio.CancelledError:
+        outcome = "cancelled"
         raise
-    except Exception as exc:
-        # Codex may have accepted the resubmitted input before its reply was lost.
-        raise InjectionDeliveryAmbiguous(str(exc)) from exc
+    finally:
+        log_input_event(
+            _logger,
+            "codex_native_compaction_wait",
+            session_id=state.session_id,
+            thread_id=state.thread_id,
+            stage="compaction_start",
+            outcome=outcome,
+        )
 
 
 async def _wait_for_compaction_turn(
-    bridge_dir: Path, state: CodexNativeBridgeState
+    bridge_dir: Path, state: CodexNativeBridgeState, *, deadline: float | None = None
 ) -> CodexNativeBridgeState:
     """Wait for the rejected turn to settle without clearing a live native turn."""
-    deadline = asyncio.get_running_loop().time() + _COMPACTION_WAIT_TIMEOUT_SECONDS
+    if deadline is None:
+        deadline = asyncio.get_running_loop().time() + _COMPACTION_WAIT_TIMEOUT_SECONDS
     log_input_event(
         _logger,
         "codex_native_compaction_wait",

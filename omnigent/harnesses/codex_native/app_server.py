@@ -1263,12 +1263,21 @@ def input_too_large_limits(error: CodexAppServerResponseError) -> tuple[int, int
 
 def is_compaction_steer_refusal(error: CodexAppServerResponseError) -> bool:
     """Whether Codex refused input because its active task is compaction."""
+    if is_compaction_start_refusal(error):
+        return True
     if error.code != _CODEX_INVALID_REQUEST_CODE or error.message != "cannot steer a compact turn":
         return False
     data = error.error.get("data") if isinstance(error.error, dict) else None
     info = data.get("codexErrorInfo") if isinstance(data, dict) else None
     refusal = info.get("activeTurnNotSteerable") if isinstance(info, dict) else None
     return isinstance(refusal, dict) and refusal.get("turnKind") == "compact"
+
+
+def is_compaction_start_refusal(error: CodexAppServerResponseError) -> bool:
+    """Whether turn/start explicitly rejected input without submitting it to compaction."""
+    return error.code == _CODEX_INTERNAL_ERROR_CODE and error.message == (
+        "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }"
+    )
 
 
 def is_unreadable_thread_error(exc: BaseException) -> bool:
