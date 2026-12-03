@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from collections.abc import AsyncIterator
@@ -28,14 +29,18 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.spec.parser import parse_tool_groups
-from omnigent.spec.types import AgentSpec
+from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.tools import ToolManager
-from omnigent_a2ui.protocol import CATALOG_ID
-from omnigent_a2ui.runner import execute_a2ui_tool
+from omnigent_a2ui.protocol import CATALOG_ID, WAIT_HARD_CAP_S
+from omnigent_a2ui.runner import (
+    STILL_OPEN_DETAIL,
+    WAIT_HTTP_SLACK_S,
+    execute_a2ui_tool,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -118,6 +123,7 @@ async def _run(client: httpx.AsyncClient, tool: str, args: dict[str, Any], **kwa
         call_id=kwargs.get("call_id", "call_1"),
         invocation_id=kwargs.get("invocation_id", "inv_1"),
         agent_name=kwargs.get("agent_name", "my-agent"),
+        harness=kwargs.get("harness"),
     )
     return json.loads(output)
 
@@ -241,13 +247,321 @@ async def test_render_and_delete_against_the_real_routes(server: httpx.AsyncClie
         return json.loads(output)
 
     rendered = await call("sys_a2ui_render", {"messages": [CREATE]}, "call_1")
-    waited = await call("sys_a2ui_render", {"messages": [CREATE], "wait": True}, "call_2")
+    buttonless = {
+        "version": "1.0",
+        "createSurface": {**CREATE["createSurface"], "surfaceId": "card"},
+    }
+    waited = await call("sys_a2ui_render", {"messages": [buttonless], "wait": True}, "call_2")
     closed = await call("sys_a2ui_delete", {"surface_id": "booking"}, "call_3")
 
     [surface] = rendered["surfaces"]
     assert rendered["status"] == "rendered" and surface["revision"] == 1
-    assert waited["error"]["code"] == "WAIT_UNSUPPORTED"
+    # wait=true needs a Button the user can press.
+    assert waited["error"]["code"] == "WAIT_UNREACHABLE"
     assert closed["status"] == "closed" and closed["instance_id"] == surface["instance_id"]
+
+
+# ── wait=true ────────────────────────────────────────────────────
+
+WAITER = "c" * 32
+SURFACES = [{"surface_id": "booking", "instance_id": "a" * 32, "revision": 1, "item_id": "b" * 32}]
+ACTION = {
+    "action_id": "d" * 32,
+    "surface_id": "booking",
+    "instance_id": "a" * 32,
+    "name": "go",
+    "component_id": "go",
+    "context": {"date": "2026-12-04"},
+    "submitted_by": "alice@example.com",
+    "summary": "alice@example.com submitted Booking",
+}
+WAITER_URL = f"/v1/sessions/{SESSION}/a2ui/waiters/{WAITER}"
+
+
+def _rendered(waiter_id: str | None = WAITER) -> httpx.Response:
+    return httpx.Response(200, json={"surfaces": SURFACES, "waiter_id": waiter_id})
+
+
+def _collected() -> httpx.Response:
+    return httpx.Response(200, json={"status": "action", "action": ACTION, "lease": 2})
+
+
+@pytest.mark.parametrize(
+    ("harness", "acknowledged"),
+    [("codex-native", True), ("claude-native", False), (None, False)],
+    ids=["codex-native", "claude-native", "sdk"],
+)
+async def test_wait_returns_the_users_action_as_the_tool_result(
+    harness: str | None, acknowledged: bool
+) -> None:
+    seen: list[httpx.Request] = []
+    responses = [_rendered(), _collected(), httpx.Response(200, json={"delivered": True})]
+    async with _mock(responses, seen) as client:
+        result = await _run(
+            client,
+            "sys_a2ui_render",
+            {"messages": [CREATE], "wait": True, "wait_seconds": 30},
+            harness=harness,
+        )
+
+    assert result == {"status": "action", "waiter_id": WAITER, "action": ACTION}
+    assert json.loads(seen[0].content)["wait"] is True
+    assert seen[1].url.path == f"{WAITER_URL}/wait"
+    assert json.loads(seen[1].content) == {"timeout_s": 30}
+    assert seen[1].extensions["timeout"]["read"] == 30 + WAIT_HTTP_SLACK_S
+    # Only Codex's relay never records the tool output, so only it acknowledges
+    # the collector's claim; recovery finds the others' output in the transcript,
+    # even from a call its turn abandoned.
+    assert [request.url.path for request in seen[2:]] == (
+        [f"{WAITER_URL}/ack"] if acknowledged else []
+    )
+    if acknowledged:
+        assert json.loads(seen[2].content) == {"lease": 2}
+
+
+async def test_a_failed_acknowledgement_still_returns_the_action() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/render"):
+            return _rendered()
+        if request.url.path.endswith("/wait"):
+            return _collected()
+        raise httpx.ConnectError("server restarting", request=request)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://s"
+    ) as client:
+        result = await _run(
+            client,
+            "sys_a2ui_render",
+            {"messages": [CREATE], "wait": True},
+            harness="codex-native",
+        )
+
+    # Recovery then looks for the result in the transcript; the waiter isn't released.
+    assert result == {"status": "action", "waiter_id": WAITER, "action": ACTION}
+    assert [request.url.path.rsplit("/", 1)[-1] for request in seen] == ["render", "wait", "ack"]
+
+
+async def test_an_interrupt_during_the_acknowledgement_releases_the_waiter() -> None:
+    seen: list[httpx.Request] = []
+    acking = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/render"):
+            return _rendered()
+        if request.url.path.endswith("/wait"):
+            return _collected()
+        if request.url.path.endswith("/ack"):
+            acking.set()
+            await asyncio.Event().wait()
+        return httpx.Response(200, json={"released": True, "redelivered_action_id": "d" * 32})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://s"
+    ) as client:
+        call = asyncio.create_task(
+            _run(
+                client,
+                "sys_a2ui_render",
+                {"messages": [CREATE], "wait": True},
+                harness="codex-native",
+            )
+        )
+        await asyncio.wait_for(acking.wait(), timeout=5)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    # The result won't reach the agent: the release takes back an ack the server
+    # may have recorded, so the action goes as a message instead.
+    assert seen[-1].url.path == f"{WAITER_URL}/release"
+    assert json.loads(seen[-1].content) == {"reason": "interrupt", "lease": 2}
+
+
+async def test_a_wait_that_ends_without_an_action_returns_still_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent_a2ui import runner
+
+    # An instant render leaves the whole cap to the wait.
+    monkeypatch.setattr(runner, "_clock", lambda: 1_000.0)
+    seen: list[httpx.Request] = []
+    responses = [_rendered(), httpx.Response(200, json={"status": "still_open", "action": None})]
+    async with _mock(responses, seen) as client:
+        result = await _run(client, "sys_a2ui_render", {"messages": [CREATE], "wait": True})
+
+    assert result == {"status": "still_open", "detail": STILL_OPEN_DETAIL}
+    assert json.loads(seen[1].content) == {"timeout_s": WAIT_HARD_CAP_S}
+    assert len(seen) == 2
+
+
+async def test_a_slow_render_leaves_the_whole_call_inside_the_native_tool_relay_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The relay can't extend its budget past the server hop, so the whole call must end first."""
+    from omnigent.harnesses.claude_native import bridge
+    from omnigent_a2ui import runner
+
+    now = [1_000.0]
+    monkeypatch.setattr(runner, "_clock", lambda: now[0])
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/render"):
+            now[0] += 50.0  # The render took most of its own timeout.
+            return _rendered()
+        return httpx.Response(200, json={"status": "still_open", "action": None})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://s"
+    ) as client:
+        await _run(
+            client,
+            "sys_a2ui_render",
+            {"messages": [CREATE], "wait": True, "wait_seconds": WAIT_HARD_CAP_S},
+        )
+
+    wait = seen[1]
+    assert json.loads(wait.content) == {"timeout_s": WAIT_HARD_CAP_S - 50.0}
+    # From the call's start, the render and the wait's HTTP deadline fit the relay.
+    assert 50.0 + wait.extensions["timeout"]["read"] < bridge._TOOL_CALL_TIMEOUT_S
+
+
+async def test_a_cancelled_wait_releases_the_waiter_and_stays_cancelled() -> None:
+    seen: list[httpx.Request] = []
+    waiting = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/render"):
+            return _rendered()
+        if request.url.path.endswith("/wait"):
+            waiting.set()
+            await asyncio.Event().wait()
+        return httpx.Response(200, json={"released": True, "redelivered_action_id": None})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://s"
+    ) as client:
+        call = asyncio.create_task(
+            _run(client, "sys_a2ui_render", {"messages": [CREATE], "wait": True})
+        )
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    assert seen[-1].url.path == f"{WAITER_URL}/release"
+    assert json.loads(seen[-1].content) == {"reason": "interrupt"}
+
+
+async def test_a_failed_wait_releases_the_waiter_and_returns_still_open() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/render"):
+            return _rendered()
+        if request.url.path.endswith("/wait"):
+            raise httpx.ReadTimeout("no answer", request=request)
+        return httpx.Response(200, json={"released": True, "redelivered_action_id": None})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://s"
+    ) as client:
+        result = await _run(client, "sys_a2ui_render", {"messages": [CREATE], "wait": True})
+
+    assert result == {"status": "still_open", "detail": STILL_OPEN_DETAIL}
+    assert seen[-1].url.path == f"{WAITER_URL}/release"
+    assert json.loads(seen[-1].content) == {"reason": "timeout"}
+
+
+def _waiting_server(
+    seen: list[httpx.Request], waiting: asyncio.Event | None = None
+) -> httpx.AsyncClient:
+    """Renders with a waiter; /wait answers still_open, or hangs once ``waiting`` is set."""
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        path = request.url.path
+        if path.endswith("/render"):
+            body = json.loads(request.content)
+            return _rendered(waiter_id=WAITER if body["wait"] else None)
+        if path.endswith("/wait"):
+            if waiting is not None:
+                waiting.set()
+                await asyncio.Event().wait()
+            return httpx.Response(200, json={"status": "still_open", "action": None})
+        return httpx.Response(200, json={"released": True, "redelivered_action_id": None})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://s")
+
+
+async def _dispatch(client: httpx.AsyncClient, harness: str) -> Any:
+    """A tool call as the native MCP relay makes it: no call id, no invocation id."""
+    output = await execute_tool(
+        tool_name="sys_a2ui_render",
+        arguments=json.dumps({"messages": [CREATE], "wait": True, "wait_seconds": 1}),
+        server_client=client,
+        conversation_id=SESSION,
+        agent_name="my-agent",
+        call_id=None,
+        invocation_id=None,
+        effective_harness=harness,
+    )
+    return json.loads(output)
+
+
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
+async def test_a_native_relay_call_returns_the_action_with_its_waiter(harness: str) -> None:
+    """The waiter id in the result is what lets recovery recognize the action as delivered."""
+    seen: list[httpx.Request] = []
+    responses = [_rendered(), _collected(), httpx.Response(200, json={"delivered": True})]
+    async with _mock(responses, seen) as client:
+        result = await _dispatch(client, harness)
+
+    assert result == {"status": "action", "waiter_id": WAITER, "action": ACTION}
+
+
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
+async def test_a_native_relay_call_waits_and_returns_within_its_budget(harness: str) -> None:
+    seen: list[httpx.Request] = []
+    async with _waiting_server(seen) as client:
+        result = await asyncio.wait_for(_dispatch(client, harness), timeout=10)
+
+    assert result == {"status": "still_open", "detail": STILL_OPEN_DETAIL}
+    assert [request.url.path.rsplit("/", 1)[-1] for request in seen] == ["render", "wait"]
+    assert json.loads(seen[1].content) == {"timeout_s": 1}
+
+
+@pytest.mark.parametrize("harness", ["pi-native", "native-pi"])
+async def test_pi_native_renders_and_returns_still_open_without_waiting(harness: str) -> None:
+    seen: list[httpx.Request] = []
+    async with _waiting_server(seen) as client:
+        result = await _dispatch(client, harness)
+
+    assert [request.url.path.rsplit("/", 1)[-1] for request in seen] == ["render"]
+    assert json.loads(seen[0].content)["wait"] is False
+    assert result["status"] == "still_open"
+
+
+async def test_cancelling_a_claude_sdk_tool_call_releases_its_waiter() -> None:
+    seen: list[httpx.Request] = []
+    waiting = asyncio.Event()
+    async with _waiting_server(seen, waiting) as client:
+        call = asyncio.create_task(_dispatch(client, "claude-sdk"))
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    assert seen[-1].url.path == f"{WAITER_URL}/release"
+    assert json.loads(seen[-1].content) == {"reason": "interrupt"}
 
 
 async def test_non_finite_numbers_are_refused_before_the_request() -> None:
@@ -272,6 +586,27 @@ async def test_a_call_id_repeated_in_another_invocation_gets_another_op_id() -> 
 
     first, second = (json.loads(request.content)["op_id"] for request in seen)
     assert first != second and len(first) == 64
+
+
+async def test_a_spec_declared_pi_native_harness_renders_without_waiting() -> None:
+    """No harness override reaches the dispatch, so the spec's own harness decides."""
+    seen: list[httpx.Request] = []
+    spec = _a2ui_spec(executor=ExecutorSpec(type="omnigent", config={"harness": "pi-native"}))
+    async with _waiting_server(seen) as client:
+        output = await execute_tool(
+            tool_name="sys_a2ui_render",
+            arguments=json.dumps({"messages": [CREATE], "wait": True, "wait_seconds": 1}),
+            server_client=client,
+            conversation_id=SESSION,
+            agent_name="my-agent",
+            call_id="call_1",
+            invocation_id=None,
+            agent_spec=spec,
+        )
+
+    assert [request.url.path.rsplit("/", 1)[-1] for request in seen] == ["render"]
+    assert json.loads(seen[0].content)["wait"] is False
+    assert json.loads(output)["status"] == "still_open"
 
 
 async def test_an_oversized_body_comes_back_as_the_structured_error() -> None:

@@ -684,6 +684,11 @@ from omnigent.server.routes._sessions.orchestration import (
     _wait_for_host_reconnect as _wait_for_host_reconnect,
     _wake_parent_for_blocked_child as _wake_parent_for_blocked_child,
     configure_subagent_block_notifier as configure_subagent_block_notifier,
+    SyntheticInputUnchecked as SyntheticInputUnchecked,
+    SyntheticMessageNotAccepted as SyntheticMessageNotAccepted,
+    check_synthetic_input_policy as check_synthetic_input_policy,
+    deliver_synthetic_user_message as deliver_synthetic_user_message,
+    SyntheticMessageRefused as SyntheticMessageRefused,
     ensure_runner_connected as ensure_runner_connected,
 )
 from omnigent.server.routes._sessions.orchestration import (

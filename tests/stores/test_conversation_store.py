@@ -2823,6 +2823,158 @@ async def test_delete_conversation(
     assert await conversation_store.delete_conversation(conv.id) is False
 
 
+def _add_a2ui_rows(store: SqlAlchemyConversationStore, session_id: str) -> None:
+    """Insert one surface, waiter and action row for *session_id*."""
+    import uuid as _uuid
+
+    from omnigent.db.db_models import SqlA2uiAction, SqlA2uiSurface, SqlA2uiWaiter
+
+    instance_id = _uuid.uuid4().hex
+    with store._session("test_setup") as session:
+        session.add(
+            SqlA2uiSurface(
+                workspace_id=0,
+                conversation_id=session_id,
+                instance_id=instance_id,
+                surface_id="booking",
+                status=1,
+                revision=1,
+                committed_revision=1,
+                producer_kind=1,
+                producer_name="agent",
+                title="booking",
+                anchor_item_id=None,
+                state={},
+                committed_state=None,
+                op_ids=[],
+                pending_since=None,
+                created_at=1,
+                closed_at=None,
+            )
+        )
+        session.add(
+            SqlA2uiWaiter(
+                workspace_id=0,
+                conversation_id=session_id,
+                waiter_id=_uuid.uuid4().hex,
+                instance_ids=[instance_id],
+                status=1,
+                action_id=None,
+                expires_at=2,
+                created_at=1,
+            )
+        )
+        session.add(
+            SqlA2uiAction(
+                workspace_id=0,
+                conversation_id=session_id,
+                action_id=_uuid.uuid4().hex,
+                instance_id=instance_id,
+                revision=1,
+                component_id="go",
+                name="go",
+                payload={},
+                field_labels={},
+                submitted_by=None,
+                status=1,
+                delivery=2,
+                may_duplicate=False,
+                failed_deliveries=0,
+                claim_expires_at=2,
+                lease=1,
+                waiter_id=None,
+                action_cursor=1,
+                created_at=1,
+                delivered_at=None,
+            )
+        )
+
+
+def _add_a2ui_head(store: SqlAlchemyConversationStore, session_id: str) -> None:
+    """Insert the session's A2UI head row."""
+    from omnigent.db.db_models import SqlA2uiSessionHead
+
+    with store._session("test_setup") as session:
+        session.add(
+            SqlA2uiSessionHead(
+                workspace_id=0, conversation_id=session_id, created_at=1, recent_mutation_times=[]
+            )
+        )
+
+
+def _a2ui_row_counts(store: SqlAlchemyConversationStore, session_id: str) -> list[int]:
+    from sqlalchemy import func, select
+
+    from omnigent.db.db_models import (
+        SqlA2uiAction,
+        SqlA2uiSessionHead,
+        SqlA2uiSurface,
+        SqlA2uiWaiter,
+    )
+
+    with store._session("test_read") as session:
+        return [
+            session.scalar(
+                select(func.count()).select_from(model).where(model.conversation_id == session_id)
+            )
+            for model in (SqlA2uiSurface, SqlA2uiWaiter, SqlA2uiAction, SqlA2uiSessionHead)
+        ]
+
+
+@pytest.mark.asyncio
+async def test_delete_conversation_removes_its_a2ui_surfaces_waiters_and_actions(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    conv = conversation_store.create_conversation()
+    other = conversation_store.create_conversation()
+    for session_id in (conv.id, other.id):
+        _add_a2ui_rows(conversation_store, session_id)
+        _add_a2ui_head(conversation_store, session_id)
+
+    assert await conversation_store.delete_conversation(conv.id) is True
+
+    assert _a2ui_row_counts(conversation_store, conv.id) == [0, 0, 0, 0]
+    assert _a2ui_row_counts(conversation_store, other.id) == [1, 1, 1, 1]
+
+
+@pytest.mark.asyncio
+async def test_delete_conversation_drains_a2ui_rows_in_bounded_batches(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import event
+
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "_DELETE_A2UI_BATCH_SIZE", 2)
+    conv = conversation_store.create_conversation()
+    other = conversation_store.create_conversation()
+    for _ in range(5):
+        _add_a2ui_rows(conversation_store, conv.id)
+    _add_a2ui_rows(conversation_store, other.id)
+    for session_id in (conv.id, other.id):
+        _add_a2ui_head(conversation_store, session_id)
+    deleted: dict[str, list[int]] = {}
+
+    def capture(_connection, cursor, statement, _parameters, _context, _many) -> None:
+        if statement.startswith("DELETE FROM a2ui_"):
+            table = statement.split()[2]
+            deleted.setdefault(table, []).append(cursor.rowcount)
+
+    event.listen(conversation_store._engine, "after_cursor_execute", capture)
+    try:
+        assert await conversation_store.delete_conversation(conv.id) is True
+    finally:
+        event.remove(conversation_store._engine, "after_cursor_execute", capture)
+
+    assert deleted == {
+        **{table: [2, 2, 1] for table in ("a2ui_surfaces", "a2ui_waiters", "a2ui_actions")},
+        # One head row per session, so a batch of sessions bounds its delete.
+        "a2ui_session_heads": [1],
+    }
+    assert _a2ui_row_counts(conversation_store, conv.id) == [0, 0, 0, 0]
+    assert _a2ui_row_counts(conversation_store, other.id) == [1, 1, 1, 1]
+
+
 @pytest.mark.asyncio
 async def test_delete_conversation_with_items(
     conversation_store: SqlAlchemyConversationStore,

@@ -279,6 +279,7 @@ from omnigent.server.routes._sessions.helpers import (
     _antigravity_subagent_title,
     _await_settled_managed_launch,
     _blocked_on_for,
+    _build_actor,
     _build_new_item,
     _build_policy_engine_from_spec,
     _child_session_summary_from_conversation,
@@ -343,6 +344,7 @@ from omnigent.server.routes._sessions.helpers import (
     _pending_elicitation_snapshot_for_session,
     _permission_level_from_grants,
     _persist_native_policy_notice,
+    _persist_policy_deny_sentinel,
     _persist_session_for_uploaded_agent,
     _persist_session_status_error_labels,
     _persist_stored_session_bundle,
@@ -12196,6 +12198,184 @@ async def _evaluate_input_policy(
     }
 
 
+class SyntheticMessageRefused(OmnigentError):
+    """A checked synthetic message the session refuses: it is closed, or a policy denied it."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason, code=ErrorCode.CONFLICT)
+        self.reason = reason
+
+
+class SyntheticInputUnchecked(OmnigentError):
+    """A user's input whose session's policies couldn't be checked; it may be retried."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason, code=ErrorCode.INTERNAL_ERROR)
+        self.reason = reason
+
+
+class SyntheticMessageNotAccepted(OmnigentError):
+    """The session's runner didn't accept a synthetic message, though the session may
+    have recorded it (a native terminal that can't start records it as consumed)."""
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(
+            f"session {session_id} did not accept the message", code=ErrorCode.RUNNER_UNAVAILABLE
+        )
+
+
+async def deliver_synthetic_user_message(
+    session_id: str,
+    text: str,
+    *,
+    created_by: str | None,
+    stable_id: str | None,
+    conversation_store: ConversationStore,
+    runner_router: RunnerRouter | None,
+    agent_store: AgentStore | None = None,
+    refuse_closed: bool = False,
+) -> bool:
+    """
+    Post host-generated text to a session as a synthetic user message.
+
+    Uses the session's ``POST /v1/sessions/{id}/events`` path, so it starts a
+    turn on an idle session or coalesces with pending input on a busy one.
+    Best-effort: a missing session, missing runner, or transport error is
+    logged and reported as ``False`` so the caller can retry.
+
+    :param session_id: Target session id, e.g. ``"conv_parent123"``.
+    :param text: The message text.
+    :param created_by: Identity the message is attributed to, e.g.
+        ``"alice@example.com"``; ``None`` for a system notice.
+    :param stable_id: 32-hex id that makes a retried post with identical
+        content idempotent; ``None`` lets the store assign one.
+    :param conversation_store: Loads the session and persists the item.
+    :param runner_router: Resolves the session's bound runner; ``None`` in
+        in-process setups (the runtime singleton is consulted as a fallback).
+    :param agent_store: Resolves the session agent's current bundle, so a
+        reinstall since its last turn reaches this turn too.
+    :param refuse_closed: The message is a user's input, so a closed session
+        refuses it. Its input policies are the caller's to check beforehand
+        (:func:`check_synthetic_input_policy`).
+    :returns: ``True`` when the session's runner accepted the message.
+    :raises SyntheticMessageRefused: With ``refuse_closed``, when the session is
+        closed; or when ``stable_id`` already names another author's item, which
+        no retry can change.
+    :raises SyntheticMessageNotAccepted: When the runner didn't accept it; the
+        session may have recorded it, so a retry can add a copy.
+    """
+    conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    if conv is None:
+        _logger.debug("synthetic message: session %s missing; dropping it", session_id)
+        return False
+    data: dict[str, Any] = {"role": "user", "content": [{"type": "input_text", "text": text}]}
+    if stable_id is not None:
+        data["stable_id"] = stable_id
+    body = SessionEventInput(type="message", data=data)
+    if refuse_closed and is_session_closed(conv.labels, conv.title):
+        raise SyntheticMessageRefused("the session is closed")
+    runner_client = await _get_runner_client(session_id, runner_router)
+    if runner_client is None:
+        # WARNING (not DEBUG): an unbound session is the transient miss callers
+        # retry — surface it rather than burying it as routine.
+        _logger.warning("synthetic message: no runner bound for session %s", session_id)
+        return False
+    # Ensure the session's SSE relay is live so the turn's output is
+    # persisted (parity with post_event).
+    _ensure_runner_relay(
+        session_id,
+        conv.runner_id,
+        runner_client,
+        conversation_store,
+        conversation=conv,
+    )
+    agent = (
+        await asyncio.to_thread(agent_store.get, conv.agent_id)
+        if agent_store is not None and conv.agent_id
+        else None
+    )
+    try:
+        # None args: a synthetic message carries no agent/files/artifacts; the
+        # runner recomputes has_mcp_servers from the session's cached spec.
+        result = await _dispatch_session_event_to_runner(
+            session_id,
+            conv,
+            body,
+            conversation_store,
+            runner_client,
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            created_by=created_by,
+            runner_router=runner_router,
+            agent_revision=mcp_selection_revision(agent.bundle_location, conv.labels)
+            if agent is not None
+            else None,
+        )
+    except OmnigentError as error:
+        if error.code == ErrorCode.CONFLICT:
+            # The stable id names another author's item; no retry changes that.
+            raise SyntheticMessageRefused(str(error)) from error
+        _logger.warning("synthetic message POST failed for session=%s", session_id, exc_info=True)
+        return False
+    except httpx.HTTPError:
+        _logger.warning("synthetic message POST failed for session=%s", session_id, exc_info=True)
+        return False
+    if not result.accepted:
+        raise SyntheticMessageNotAccepted(session_id)
+    return True
+
+
+async def check_synthetic_input_policy(
+    session_id: str,
+    text: str,
+    *,
+    created_by: str | None,
+    conversation_store: ConversationStore,
+    agent_store: AgentStore | None,
+    runner_router: RunnerRouter | None,
+) -> None:
+    """Run the session's input policies on a user's input posted for them later.
+
+    As for a typed message, except no one waits on it, so a policy that asks for
+    approval denies it. A denial's notice is recorded in the transcript.
+
+    :param text: The message the session will receive, e.g. a framed A2UI action.
+    :raises SyntheticMessageRefused: When a policy denies it.
+    :raises SyntheticInputUnchecked: When the policies can't be checked; retry later.
+    """
+    conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    if conv is None or conv.agent_id is None:
+        return
+    if agent_store is None:
+        raise SyntheticInputUnchecked("the session's input policies can't be checked")
+    body = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": text}]},
+    )
+    try:
+        verdict = await _evaluate_input_policy(
+            None,
+            session_id,
+            conv,
+            body,
+            conversation_store,
+            agent_store,
+            runner_router,
+            actor=_build_actor(created_by),
+        )
+    except Exception as exc:
+        _logger.exception("Input policy evaluation failed for session %s", session_id)
+        raise SyntheticInputUnchecked(
+            f"the session's input policies couldn't be checked ({type(exc).__name__})"
+        ) from exc
+    if verdict is None:
+        return
+    reason = str(verdict.get("reason") or "Denied by policy")
+    await _persist_policy_deny_sentinel(session_id, conv, reason, conversation_store, agent_store)
+    raise SyntheticMessageRefused(reason)
+
+
 async def _wake_parent_for_blocked_child(
     parent_id: str,
     child: Conversation,
@@ -12209,95 +12389,39 @@ async def _wake_parent_for_blocked_child(
     Deliver a parent-wake notice when a sub-agent blocks on an approval.
 
     Posts the ``[System: …]`` notice as a synthetic user message to the
-    parent's ``POST /v1/sessions/{id}/events`` — the same path the runner's
-    terminal-completion wake uses, so it starts a continuation turn (idle
-    parent) or coalesces with pending input (busy parent). Best-effort: a
-    missing parent, missing runner, or transport error is logged and swallowed
-    (a dropped wake is no worse than the pre-fix no-wake baseline), but the
-    *outcome* is reported back so the notifier can release its per-block
-    debounce and let a later publish retry rather than silencing the block.
+    parent (see :func:`deliver_synthetic_user_message`) — the same path the
+    runner's terminal-completion wake uses. Best-effort: a dropped wake is no
+    worse than the pre-fix no-wake baseline, but the *outcome* is reported
+    back so the notifier can release its per-block debounce and let a later
+    publish retry rather than silencing the block. A notice a native terminal
+    that can't start records as consumed counts as delivered, so the parent
+    isn't sent a copy, and an error banner, on every retry.
 
     :param parent_id: Parent session id, e.g. ``\"conv_parent123\"``.
-    :param child: The blocked child :class:`Conversation`; used only for its
-        label/id in the notice and logs.
+    :param child: The blocked child :class:`Conversation`; used only for logs.
     :param notice: The ``[System: …]`` text to inject into the parent.
-    :param conversation_store: Used to load the parent :class:`Conversation`
-        and persist the synthetic user message item.
-    :param runner_router: Router used to resolve the parent's bound
-        runner. ``None`` in in-process setups (the runtime singleton is
-        consulted as a fallback).
-    :param agent_store: Resolves the parent agent's current bundle, so a
-        reinstall since the parent's last turn reaches this wake turn too.
-    :returns: ``True`` when the notice was dispatched to the parent's runner;
-        ``False`` when delivery could not happen (parent gone, no runner bound,
-        or the forward raised a transport error).
+    :param conversation_store: Loads the parent and persists the message.
+    :param runner_router: Router used to resolve the parent's bound runner.
+    :param agent_store: Resolves the parent agent's current bundle.
+    :returns: ``True`` when the notice was dispatched to the parent's runner.
     """
-    parent_conv = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
-    if parent_conv is None:
-        # Parent vanished between publish and wake (cascading-delete race).
-        _logger.debug(
-            "subagent block notifier: parent %s missing; dropping wake for %s",
-            parent_id,
-            child.id,
-        )
-        return False
-    runner_client = await _get_runner_client(parent_id, runner_router)
-    if runner_client is None:
-        # WARNING (not DEBUG): an unbound parent is the transient-miss case the
-        # notifier retries — surface it rather than burying it as routine.
-        _logger.warning(
-            "subagent block notifier: no runner bound for parent %s; dropping wake for %s",
-            parent_id,
-            child.id,
-        )
-        return False
-    # Ensure the parent's SSE relay is live so the wake turn's output is
-    # persisted (parity with post_event).
-    _ensure_runner_relay(
-        parent_id,
-        parent_conv.runner_id,
-        runner_client,
-        conversation_store,
-        conversation=parent_conv,
-    )
-    body = SessionEventInput(
-        type="message",
-        data={
-            "role": "user",
-            "content": [{"type": "input_text", "text": notice}],
-        },
-    )
-    parent_agent = (
-        await asyncio.to_thread(agent_store.get, parent_conv.agent_id)
-        if agent_store is not None and parent_conv.agent_id
-        else None
-    )
     try:
-        # None args: a system notice carries no agent/files/artifacts; the runner
-        # recomputes has_mcp_servers from the parent's cached spec.
-        await _dispatch_session_event_to_runner(
+        delivered = await deliver_synthetic_user_message(
             parent_id,
-            parent_conv,
-            body,
-            conversation_store,
-            runner_client,
-            agent_name=None,
-            file_store=None,
-            artifact_store=None,
+            notice,
+            created_by=None,
+            stable_id=None,
+            conversation_store=conversation_store,
             runner_router=runner_router,
-            agent_revision=mcp_selection_revision(parent_agent.bundle_location, parent_conv.labels)
-            if parent_agent is not None
-            else None,
+            agent_store=agent_store,
         )
-    except (httpx.HTTPError, OmnigentError):
-        _logger.warning(
-            "subagent block wake POST failed for parent=%s child=%s",
-            parent_id,
-            child.id,
-            exc_info=True,
-        )
-        return False
-    return True
+    except SyntheticMessageNotAccepted:
+        delivered = True
+    except SyntheticMessageRefused:
+        delivered = False
+    if not delivered:
+        _logger.debug("subagent block notifier: wake for %s not delivered", child.id)
+    return delivered
 
 
 def configure_subagent_block_notifier(
@@ -15771,6 +15895,46 @@ async def _run_runner_status_probe(
         _runner_status_probe_inflight.pop(session_id, None)
 
 
+# How far up a Codex child thread's parents to look for the session running it.
+_MAX_CODEX_THREAD_DEPTH = 8
+
+
+async def _end_a2ui_waits(
+    app_state: Any, conv: Conversation, conversation_store: ConversationStore
+) -> None:
+    """Close the open A2UI waits of a session whose turn was stopped or finished.
+
+    A native harness doesn't cancel the tool call its turn left waiting; that
+    call would take a later click the agent never sees, so the click goes as a
+    message instead. A Codex child thread or side chat calls through the relay of
+    the session running its Codex process, so that session's waits close too,
+    and any other wait open there ends early. Best-effort.
+
+    :param app_state: The server's ``app.state``.
+    """
+    from omnigent import a2ui_integration
+
+    a2ui = a2ui_integration.integration()
+    if a2ui is None or not a2ui_integration.enabled(app_state):
+        return
+    try:
+        session_ids = [conv.id]
+        current: Conversation | None = conv
+        for _ in range(_MAX_CODEX_THREAD_DEPTH):
+            if current is None or not _is_codex_native_subagent(current):
+                break
+            parent_id = current.parent_conversation_id
+            if not parent_id:
+                break
+            current = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
+            if current is not None:
+                session_ids.append(current.id)
+        for session_id in session_ids:
+            await a2ui.end_waits(app_state, session_id)
+    except Exception:  # noqa: BLE001 - a registry outage must not fail the turn's event
+        _logger.warning("Could not end the A2UI waits of %s", conv.id, exc_info=True)
+
+
 async def _open_a2ui_surfaces(
     request: Request | None, session_id: str
 ) -> list[OpenSurface] | None:
@@ -16262,6 +16426,9 @@ def _read_session_snapshot_inputs(
 
 
 __all__ = [
+    "SyntheticInputUnchecked",
+    "SyntheticMessageNotAccepted",
+    "SyntheticMessageRefused",
     "_accumulate_session_usage",
     "_archive_stop",
     "_best_effort_stop",
@@ -16335,6 +16502,8 @@ __all__ = [
     "_wait_for_host_bound_runner_client",
     "_wait_for_host_reconnect",
     "_wake_parent_for_blocked_child",
+    "check_synthetic_input_policy",
     "configure_subagent_block_notifier",
+    "deliver_synthetic_user_message",
     "ensure_runner_connected",
 ]

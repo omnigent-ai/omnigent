@@ -8912,6 +8912,10 @@ async def execute_tool(
                 call_id=call_id,
                 invocation_id=invocation_id,
                 agent_name=agent_name,
+                # The spec's harness stands when the caller knows no override.
+                harness=effective_harness
+                if agent_spec is None
+                else _effective_harness_name(agent_spec, effective_harness),
             )
         elif tool_name in _SPACE_TOOLS:
             output = await execute_space_tool(
