@@ -1,0 +1,362 @@
+"""Merged PRs derived on request, and line counts reported by a host or agent.
+
+Session PRs count once their stored state is MERGED. Older session documents have
+no merge date, so these entries remain undated until a completed ticket supplies
+one. Only tickets in a done end stage count; their PR output events are dated by
+the latest recorded move into that stage. URLs are canonicalized and deduplicated.
+
+A refresh uses bounded source reads and reconciles documents through the beta
+store's normal caps and rate limits. A refused refresh leaves its marker incomplete
+and can be requested again: unchanged documents need no further write. Reads expose
+the marker so an incomplete rebuild never looks like a completed snapshot. There
+is no timer, status cache, forge client or server-side Git operation here.
+"""
+
+import asyncio
+import hashlib
+import re
+import time
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Annotated, Any
+
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from sqlalchemy import select
+
+from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
+from omnigent.factory.beta.kinds import DOC_KINDS
+from omnigent.factory.beta.routes import BetaCaller, BetaGate
+from omnigent.factory.beta.store import (
+    PAGE_MAX,
+    BetaCapError,
+    BetaRateLimitError,
+    BetaStoreError,
+    Doc,
+)
+from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.stages import DONE, project_stages
+from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.session_pull_requests import open_store
+from omnigent.stores.session_pull_request_store import _RELATIONSHIP_RANK
+
+if TYPE_CHECKING:
+    from omnigent.entities import Project
+    from omnigent.factory.beta.tools import BetaToolCall
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.ticket_store import TicketEvent
+
+#: Source limits per refresh. Reaching one refuses the rebuild instead of publishing
+#: a count that silently leaves out sources.
+SOURCE_MAX = 2_000
+EVENT_MAX = 10_000
+LINE_STATS_BATCH_MAX = 50
+_PR_PATH = re.compile(
+    r"^/[^/]+/[^/]+(?:/[^/]+)*?/(?:pull|pulls|merge_requests|-/merge_requests)/[0-9]+"
+)
+
+
+def canonical_pr_url(url: str) -> str:
+    """Lowercase the scheme and host, and discard query, fragment and PR subpages."""
+    match = re.fullmatch(r"(https?)://([^/?#]+)([^?#]*)(?:[?#].*)?", url.strip(), re.I)
+    if match is None:
+        raise BetaStoreError("A PR output must have an HTTP or HTTPS URL")
+    path = match[3]
+    pr = _PR_PATH.match(path)
+    return f"{match[1].lower()}://{match[2].lower()}{(pr[0] if pr else path).rstrip('/')}"
+
+
+def pr_key(url: str) -> str:
+    """The registered opaque key; the URL itself stays in the encrypted payload."""
+    return hashlib.sha256(canonical_pr_url(url).encode()).hexdigest()[:32]
+
+
+def _ticket_events(
+    runtime: "FactoryRuntime", project_id: str, ticket_id: str, remaining: int
+) -> list["TicketEvent"]:
+    events: list[TicketEvent] = []
+    cursor = None
+    for _ in range(EVENT_MAX // PAGE_MAX + 1):
+        page = runtime.tickets.list_events(
+            project_id, ticket_id, after=cursor, limit=min(PAGE_MAX, remaining - len(events) + 1)
+        )
+        events.extend(page.items)
+        if len(events) > remaining:
+            raise BetaCapError("PR source events per refresh", EVENT_MAX)
+        cursor = page.next_cursor
+        if cursor is None:
+            return events
+    raise BetaCapError("PR source events per refresh", EVENT_MAX)
+
+
+def derive(runtime: "FactoryRuntime", project: "Project") -> dict[str, dict[str, Any]]:
+    """Read bounded project sources and return one encrypted payload per canonical URL."""
+    prs = open_store(runtime.conversation_store)
+    if prs is None:
+        raise BetaStoreError("Session PR storage is unavailable")
+    session_db = make_named_managed_session_maker(
+        get_or_create_engine(prs.storage_location),
+        query_name_prefix="omnigent.factory.beta.pr_metrics",
+    )
+    with session_db("read_project_session_ids") as session:
+        session_ids = list(
+            session.scalars(
+                select(SqlConversationMetadata.id)
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.project_id == project.id,
+                )
+                .order_by(SqlConversationMetadata.id)
+                .limit(SOURCE_MAX + 1)
+            )
+        )
+    if len(session_ids) > SOURCE_MAX:
+        raise BetaCapError("PR source sessions per refresh", SOURCE_MAX)
+    items: dict[str, dict[str, Any]] = {}
+    claims: dict[str, tuple[int, float, str]] = {}
+    for session_id, linked in prs.read_many(session_ids).items():
+        for pr in linked.entries:
+            if pr.state != "MERGED":
+                continue
+            url = canonical_pr_url(pr.url)
+            claim = (-_RELATIONSHIP_RANK.get(pr.relationship, 0), pr.first_seen_at, session_id)
+            if url not in claims or claim < claims[url]:
+                claims[url] = claim
+                items[url] = {
+                    "v": 1,
+                    "url": url,
+                    "merged_at": None,
+                    "session_id": session_id,
+                    "ticket_ids": [],
+                }
+
+    done = {
+        stage.id
+        for stage in project_stages(factory_settings(project.config)).end_stages
+        if stage.outcome == DONE
+    }
+    cursor, read_events = None, 0
+    for batch in range(SOURCE_MAX // PAGE_MAX + 1):
+        page = runtime.tickets.list_tickets(project.id, after=cursor, limit=PAGE_MAX)
+        if batch * PAGE_MAX + len(page.items) > SOURCE_MAX:
+            raise BetaCapError("PR source tickets per refresh", SOURCE_MAX)
+        for ticket in page.items:
+            if ticket.stage_id not in done:
+                continue
+            events = _ticket_events(runtime, project.id, ticket.id, EVENT_MAX - read_events)
+            read_events += len(events)
+            moved_at = None
+            urls = set()
+            for event in events:
+                changes = event.payload.get("changes")
+                if (
+                    event.kind == "updated"
+                    and isinstance(changes, dict)
+                    and changes.get("stage_id") == ticket.stage_id
+                ):
+                    moved_at = event.created_at
+                if event.kind == "output" and event.payload.get("type") == "pull_request":
+                    url = event.payload.get("url")
+                    if isinstance(url, str):
+                        urls.add(canonical_pr_url(url))
+            if moved_at is None:
+                continue
+            for url in sorted(urls):
+                item = items.setdefault(
+                    url,
+                    {"v": 1, "url": url, "merged_at": None, "session_id": None, "ticket_ids": []},
+                )
+                if item["merged_at"] is None or moved_at < item["merged_at"]:
+                    item["merged_at"] = moved_at
+                item["ticket_ids"].append(ticket.id)
+        cursor = page.next_cursor
+        if cursor is None:
+            break
+    else:
+        raise BetaCapError("PR source tickets per refresh", SOURCE_MAX)
+    if len(items) > DOC_KINDS["merged_prs"].cap:
+        raise BetaCapError("merged_prs", DOC_KINDS["merged_prs"].cap)
+    return {
+        pr_key(url): {**item, "ticket_ids": sorted(item["ticket_ids"])}
+        for url, item in items.items()
+    }
+
+
+def _stored(runtime: "FactoryRuntime", project_id: str) -> dict[str, Doc]:
+    docs = {}
+    cursor = None
+    for _ in range(DOC_KINDS["merged_prs"].cap // PAGE_MAX + 1):
+        page = runtime.beta.list_docs(project_id, "merged_prs", after=cursor, limit=PAGE_MAX)
+        if page.unreadable:
+            raise BetaStoreError("Stored merged PRs cannot be read")
+        docs.update((doc.key, doc) for doc in page.items)
+        cursor = page.next_cursor
+        if cursor is None:
+            return docs
+    raise BetaCapError("merged_prs", DOC_KINDS["merged_prs"].cap)
+
+
+@contextmanager
+def _writer(runtime: "FactoryRuntime", project_id: str) -> Iterator[Callable[[], None]]:
+    """Serialize reports and rebuilds across servers, with time left before lease expiry."""
+    name, holder = f"pr-metrics:{project_id}", uuid.uuid4().hex
+    store = runtime.beta
+    if store.acquire_lease(name, holder, 300) is None:
+        raise BetaRateLimitError("A PR metrics write is already running", retry_after_seconds=5)
+    deadline = time.monotonic() + 60
+
+    def check() -> None:
+        if time.monotonic() >= deadline:
+            raise BetaRateLimitError("The PR metrics write ran out of time", retry_after_seconds=5)
+
+    try:
+        yield check
+    finally:
+        store.release_lease(name, holder, completed=True)
+
+
+def refresh(runtime: "FactoryRuntime", project: "Project") -> dict[str, Any]:
+    """Reconcile the derived rows; a refusal leaves the refresh marker incomplete."""
+    with _writer(runtime, project.id) as check:
+        return _refresh(runtime, project, check)
+
+
+def _refresh(
+    runtime: "FactoryRuntime", project: "Project", check: Callable[[], None]
+) -> dict[str, Any]:
+    store, project_id = runtime.beta, project.id
+    marker = store.get_doc(project_id, "merged_prs_refresh", "refresh")
+    pending = {"v": 1, "complete": False}
+    if marker is None or marker.payload != pending:
+        if not store.put_doc(project_id, "merged_prs_refresh", "refresh", pending):
+            raise BetaStoreError("Factory is off for this project")
+    wanted, stored = derive(runtime, project), _stored(runtime, project_id)
+    for key in sorted(stored.keys() - wanted.keys()):
+        check()
+        store.delete_doc(project_id, "merged_prs", key)
+    for key, payload in sorted(wanted.items()):
+        check()
+        if key not in stored or stored[key].payload != payload:
+            if not store.put_doc(project_id, "merged_prs", key, payload):
+                raise BetaStoreError("Factory is off for this project")
+    check()
+    completed = {"v": 1, "complete": True, "refreshed_at": int(time.time()), "count": len(wanted)}
+    if not store.put_doc(project_id, "merged_prs_refresh", "refresh", completed):
+        raise BetaStoreError("Factory is off for this project")
+    return completed
+
+
+class CommitLineStats(BaseModel):
+    """Counts computed on the caller's checkout, with generated lines separated."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    added: int = Field(ge=0, le=2**63 - 1)
+    removed: int = Field(ge=0, le=2**63 - 1)
+    raw_added: int = Field(ge=0, le=2**63 - 1)
+    raw_removed: int = Field(ge=0, le=2**63 - 1)
+    files: int = Field(ge=0, le=2**63 - 1)
+
+    @model_validator(mode="after")
+    def raw_counts_include_generated(self) -> "CommitLineStats":
+        if self.added > self.raw_added or self.removed > self.raw_removed:
+            raise ValueError("Raw line counts must include the non-generated lines")
+        return self
+
+
+class RecordLineStats(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    stats: list[CommitLineStats] = Field(min_length=1, max_length=LINE_STATS_BATCH_MAX)
+
+
+def record(runtime: "FactoryRuntime", project_id: str, arguments: dict[str, Any]) -> int:
+    """Validate the whole batch before writing, and keep the first report for each SHA."""
+    try:
+        batch = RecordLineStats.model_validate(arguments)
+    except ValidationError as exc:
+        raise BetaStoreError(
+            "Supply 1 to 50 line-stat records with full lowercase SHAs "
+            "and non-negative integer counts"
+        ) from exc
+    with _writer(runtime, project_id) as check:
+        recorded = 0
+        for stats in batch.stats:
+            check()
+            if runtime.beta.get_doc(project_id, "line_stats", stats.sha) is not None:
+                continue
+            payload = {"v": 1, **stats.model_dump(exclude={"sha"})}
+            if not runtime.beta.put_doc(project_id, "line_stats", stats.sha, payload):
+                raise BetaStoreError("Factory is off for this project")
+            recorded += 1
+        return recorded
+
+
+def record_tool(call: "BetaToolCall") -> str:
+    """Record caller-computed commit statistics through the beta tool's Editor gate."""
+    count = record(call.runtime, call.project.id, call.arguments)
+    return f"Recorded line counts for {count} commits."
+
+
+def add_routes(router: APIRouter, gate: BetaGate) -> None:
+    """Mount JSON reads for viewers and rebuilds and reports for editors."""
+    path = "/v1/projects/{project_id}/factory/beta"
+
+    @router.get(path + "/merged-prs")
+    async def merged_prs(
+        request: Request,
+        caller: Annotated[BetaCaller, Depends(gate.project())],
+        after: str | None = None,
+        limit: int = Query(50, ge=1, le=PAGE_MAX),
+    ) -> dict[str, Any]:
+        def read() -> dict[str, Any]:
+            store = request.app.state.factory.beta
+            marker = store.get_doc(caller.project.id, "merged_prs_refresh", "refresh")
+            page = store.list_docs(caller.project.id, "merged_prs", after=after, limit=limit)
+            return {
+                "items": [doc.payload for doc in page.items],
+                "next_cursor": page.next_cursor,
+                "refresh": marker.payload if marker else None,
+                "unreadable": page.unreadable,
+            }
+
+        return await asyncio.to_thread(read)
+
+    @router.post(path + "/merged-prs/refresh")
+    async def rebuild(
+        request: Request,
+        caller: Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_EDIT))],
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(refresh, request.app.state.factory, caller.project)
+
+    @router.get(path + "/line-stats")
+    async def line_stats(
+        request: Request,
+        caller: Annotated[BetaCaller, Depends(gate.project())],
+        after: str | None = None,
+        limit: int = Query(50, ge=1, le=PAGE_MAX),
+    ) -> dict[str, Any]:
+        page = await asyncio.to_thread(
+            request.app.state.factory.beta.list_docs,
+            caller.project.id,
+            "line_stats",
+            after=after,
+            limit=limit,
+        )
+        return {
+            "items": [{"sha": doc.key, **doc.payload} for doc in page.items],
+            "next_cursor": page.next_cursor,
+            "unreadable": page.unreadable,
+        }
+
+    @router.post(path + "/line-stats")
+    async def record_stats(
+        request: Request,
+        body: RecordLineStats,
+        caller: Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_EDIT))],
+    ) -> dict[str, int]:
+        count = await asyncio.to_thread(
+            record, request.app.state.factory, caller.project.id, body.model_dump()
+        )
+        return {"recorded": count}

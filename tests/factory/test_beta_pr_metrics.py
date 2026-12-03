@@ -1,0 +1,327 @@
+"""Bounded PR derivation, resumable rebuilds and caller-reported line counts."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Iterator
+from dataclasses import replace
+from typing import Any
+
+import pytest
+
+from omnigent.db.db_models import workspace_scope
+from omnigent.entities import Project
+from omnigent.factory import tickets
+from omnigent.factory.access import FactoryCaller
+from omnigent.factory.beta import kinds, pr_metrics
+from omnigent.factory.beta.pr_metrics import canonical_pr_url, derive, pr_key, record, refresh
+from omnigent.factory.beta.store import (
+    BetaCapError,
+    BetaRateLimitError,
+    BetaStoreError,
+    SqlAlchemyBetaFactoryStore,
+)
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.ticket_store import EventActor
+from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.session_pull_request_store import (
+    FetchedState,
+    PullRequestReport,
+    SessionPullRequestStore,
+)
+from tests.factory._beta_helpers import FakeClock
+
+URL = "https://example.com/team/repo/pull/7"
+SHA = "a" * 40
+COUNTS = {"sha": SHA, "added": 3, "removed": 1, "raw_added": 5, "raw_removed": 2, "files": 2}
+
+
+@pytest.fixture
+def runtime(
+    db_uri: str, store: SqlAlchemyBetaFactoryStore, project: str
+) -> Iterator[FactoryRuntime]:
+    SqlAlchemyProjectStore(db_uri).create(project, "PR board", None)
+    factory = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _: True,
+        access_provider=DefaultProjectAccessProvider(),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+    )
+    factory.settings.update(project, actor_user_id=None, changes={"enabled": True})
+    factory._stores["beta"] = store
+    yield factory
+    factory.close()
+
+
+def _project(runtime: FactoryRuntime, project: str) -> Project:
+    result = runtime.project(project)
+    assert result is not None
+    return result
+
+
+def _session(
+    runtime: FactoryRuntime,
+    project: str,
+    url: str = URL,
+    *,
+    relationship: str = "created",
+    state: str = "MERGED",
+) -> str:
+    conversations = runtime.conversation_store
+    assert conversations is not None
+    session = conversations.create_conversation(conversation_id=uuid.uuid4().hex)
+    conversations.set_conversation_project(session.id, project)
+    prs = SessionPullRequestStore(conversations.storage_location)
+    report = PullRequestReport(url, "github", "example.com", "team/repo", 7, relationship, 1, 2)
+    prs.apply_report(
+        session.id,
+        [report],
+        fetched=FetchedState(url, 7, state, False),
+        requested_at=10,
+        complete=True,
+    )
+    return session.id
+
+
+def _ticket(
+    runtime: FactoryRuntime, project: str, url: str | None = URL, *, done: bool = True
+) -> str:
+    entity = _project(runtime, project)
+    caller = FactoryCaller(None, entity, LEVEL_MANAGE)
+    ticket = tickets.create_ticket(runtime, caller, title="Ship a change")["id"]
+    if url is not None:
+        runtime.tickets.append_event(
+            project,
+            ticket,
+            kind="output",
+            actor=EventActor(),
+            payload={"type": "pull_request", "url": url},
+        )
+    if done:
+        tickets.update_ticket(runtime, caller, ticket, stage_id="done")
+    return ticket
+
+
+@pytest.mark.parametrize("suffix", ["", "/files", "/commits?x=1#comment", "?x=1", "/"])
+def test_urls_are_canonicalized_without_changing_repository_case(suffix: str) -> None:
+    assert canonical_pr_url("HTTPS://EXAMPLE.COM/team/repo/pull/7" + suffix) == URL
+    assert pr_key(URL + suffix) == pr_key(URL)
+    assert len(pr_key(URL)) == 32
+
+
+def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
+    runtime: FactoryRuntime, project: str
+) -> None:
+    attached = _session(runtime, project, URL + "/files", relationship="attached")
+    created = _session(runtime, project)
+    _session(runtime, project, URL + "8", state="OPEN")
+    first = _ticket(runtime, project)
+    second = _ticket(runtime, project, URL + "?tab=checks")
+    _ticket(runtime, project, URL + "9", done=False)
+    _ticket(runtime, project, None)
+    items = derive(runtime, _project(runtime, project))
+    assert set(items) == {pr_key(URL)}
+    item = items[pr_key(URL)]
+    assert item["session_id"] == created != attached
+    assert item["ticket_ids"] == sorted([first, second])
+    assert item["merged_at"] is not None
+
+
+def test_undated_session_prs_stay_undated_and_other_projects_and_workspaces_do_not_count(
+    runtime: FactoryRuntime, project: str
+) -> None:
+    _session(runtime, project)
+    _session(runtime, uuid.uuid4().hex, URL + "8")
+    with workspace_scope(7):
+        _session(runtime, project, URL + "9")
+    assert [
+        item["merged_at"] for item in derive(runtime, _project(runtime, project)).values()
+    ] == [None]
+
+
+def test_only_a_done_ticket_with_a_recorded_move_and_pr_output_counts(
+    runtime: FactoryRuntime, project: str
+) -> None:
+    _ticket(runtime, project)
+    raw = runtime.tickets.create_ticket(
+        project, title="Imported", description="", stage_id="done", actor=EventActor()
+    )
+    runtime.tickets.append_event(
+        project,
+        raw.id,
+        kind="output",
+        actor=EventActor(),
+        payload={"type": "pull_request", "url": URL + "8"},
+    )
+    runtime.tickets.append_event(
+        project,
+        raw.id,
+        kind="output",
+        actor=EventActor(),
+        payload={"type": "link", "url": URL + "9"},
+    )
+    assert len(derive(runtime, _project(runtime, project))) == 1
+
+
+def test_refresh_replaces_stale_rows_and_keeps_a_marker(
+    runtime: FactoryRuntime, project: str
+) -> None:
+    entity = _project(runtime, project)
+    ticket = _ticket(runtime, project)
+    assert runtime.beta.get_doc(project, "merged_prs_refresh", "refresh") is None
+    assert refresh(runtime, entity)["count"] == 1
+    marker = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh")
+    assert marker is not None and marker.payload["complete"] is True
+    tickets.update_ticket(
+        runtime, FactoryCaller(None, entity, LEVEL_MANAGE), ticket, stage_id="open"
+    )
+    assert refresh(runtime, entity)["count"] == 0
+    assert runtime.beta.list_docs(project, "merged_prs").items == []
+
+
+def test_rate_refusal_leaves_an_incomplete_marker_and_retry_skips_finished_writes(
+    runtime: FactoryRuntime, project: str, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = kinds.DOC_KINDS["merged_prs"]
+    monkeypatch.setitem(kinds.DOC_KINDS, "merged_prs", replace(original, burst=1))
+    for number in (7, 8):
+        _ticket(runtime, project, f"https://example.com/team/repo/pull/{number}")
+    entity = _project(runtime, project)
+    with pytest.raises(BetaRateLimitError):
+        refresh(runtime, entity)
+    assert (
+        runtime.beta.get_doc(project, "merged_prs_refresh", "refresh").payload["complete"] is False
+    )
+    clock.now += 1
+    assert refresh(runtime, entity)["count"] == 2
+    assert len(runtime.beta.list_docs(project, "merged_prs").items) == 2
+
+
+def test_source_bounds_refuse_instead_of_publishing_partial_counts(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _session(runtime, project)
+    _session(runtime, project, URL + "8")
+    monkeypatch.setattr(pr_metrics, "SOURCE_MAX", 1)
+    with pytest.raises(BetaCapError, match="sessions"):
+        refresh(runtime, _project(runtime, project))
+    assert (
+        runtime.beta.get_doc(project, "merged_prs_refresh", "refresh").payload["complete"] is False
+    )
+
+
+def test_event_budget_refuses_before_mutating_derived_rows(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ticket(runtime, project)
+    monkeypatch.setattr(pr_metrics, "EVENT_MAX", 1)
+    with pytest.raises(BetaCapError, match="events"):
+        refresh(runtime, _project(runtime, project))
+    assert runtime.beta.list_docs(project, "merged_prs").items == []
+
+
+def test_record_keeps_existing_counts_and_validates_the_whole_batch(
+    runtime: FactoryRuntime, project: str
+) -> None:
+    assert record(runtime, project, {"stats": [COUNTS, COUNTS]}) == 1
+    assert record(runtime, project, {"stats": [{**COUNTS, "added": 4}]}) == 0
+    assert runtime.beta.get_doc(project, "line_stats", SHA).payload["added"] == 3
+    with pytest.raises(BetaStoreError):
+        record(
+            runtime, project, {"stats": [{**COUNTS, "sha": "b" * 40}, {**COUNTS, "sha": "bad"}]}
+        )
+    assert runtime.beta.get_doc(project, "line_stats", "b" * 40) is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"sha": "a" * 39},
+        {"sha": "A" * 40},
+        {"sha": "g" * 40},
+        {"added": -1},
+        {"files": True},
+        {"removed": "1"},
+        {"raw_added": 1},
+        {"raw_removed": 0},
+        {"files": 2**63},
+        {"unknown": 1},
+    ],
+)
+def test_line_stats_reject_invalid_shas_counts_and_fields(
+    runtime: FactoryRuntime, project: str, change: dict[str, Any]
+) -> None:
+    with pytest.raises(BetaStoreError):
+        record(runtime, project, {"stats": [{**COUNTS, **change}]})
+    assert runtime.beta.list_docs(project, "line_stats").items == []
+
+
+@pytest.mark.parametrize("stats", [[], [COUNTS] * 51])
+def test_line_stats_bound_the_input_batch(
+    runtime: FactoryRuntime, project: str, stats: list[dict[str, Any]]
+) -> None:
+    with pytest.raises(BetaStoreError):
+        record(runtime, project, {"stats": stats})
+
+
+def test_the_five_thousand_cap_is_enforced_by_the_store(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = kinds.DOC_KINDS["line_stats"]
+    assert original.cap == 5_000
+    monkeypatch.setitem(kinds.DOC_KINDS, "line_stats", replace(original, cap=1))
+    assert record(runtime, project, {"stats": [COUNTS]}) == 1
+    with pytest.raises(BetaCapError, match="line_stats"):
+        record(runtime, project, {"stats": [{**COUNTS, "sha": "b" * 40}]})
+
+
+def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
+    runtime: FactoryRuntime, project: str
+) -> None:
+    name = f"pr-metrics:{project}"
+    assert runtime.beta.acquire_lease(name, "other-server", 300) == {}
+    with pytest.raises(BetaRateLimitError, match="already running"):
+        refresh(runtime, _project(runtime, project))
+    with pytest.raises(BetaRateLimitError, match="already running"):
+        record(runtime, project, {"stats": [COUNTS]})
+    runtime.beta.release_lease(name, "other-server", completed=True)
+    assert refresh(runtime, _project(runtime, project))["complete"]
+    assert runtime.beta.acquire_lease(name, "next-server", 300) == {}
+    runtime.beta.release_lease(name, "next-server", completed=True)
+
+
+def test_a_refresh_reads_all_event_pages_and_excludes_cancelled_tickets(
+    runtime: FactoryRuntime, project: str
+) -> None:
+    entity = _project(runtime, project)
+    caller = FactoryCaller(None, entity, LEVEL_MANAGE)
+    runtime.settings.update_stages(
+        project,
+        actor=EventActor(),
+        moves={},
+        document={
+            "stages": [
+                {"id": "open", "name": "Open"},
+                {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"},
+                {
+                    "id": "cancelled",
+                    "name": "Cancelled",
+                    "is_complete": True,
+                    "outcome": "cancelled",
+                },
+            ]
+        },
+    )
+    entity = _project(runtime, project)
+    caller = FactoryCaller(None, entity, LEVEL_MANAGE)
+    ticket = _ticket(runtime, project)
+    for number in range(101):
+        runtime.tickets.append_event(
+            project, ticket, kind="comment", actor=EventActor(), payload={"text": str(number)}
+        )
+    cancelled = _ticket(runtime, project, URL + "8")
+    tickets.update_ticket(runtime, caller, cancelled, stage_id="cancelled")
+    assert set(derive(runtime, entity)) == {pr_key(URL)}

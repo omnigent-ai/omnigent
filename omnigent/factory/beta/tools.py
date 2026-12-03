@@ -31,6 +31,7 @@ from omnigent.factory.beta.memory import (
     in_prefix,
     validate_path,
 )
+from omnigent.factory.beta.pr_metrics import RecordLineStats, record_tool
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
@@ -80,6 +81,13 @@ class BetaTool:
 
 #: Beta tools by the name sessions call them by.
 TOOLS: dict[str, BetaTool] = {
+    "line_stats_record": BetaTool(
+        "Record line counts computed on your checkout for up to 50 full commit SHAs. "
+        "Existing counts are kept. Needs Editor access.",
+        RecordLineStats.model_json_schema(),
+        record_tool,
+        min_level=LEVEL_EDIT,
+    ),
     "mandate_propose": BetaTool(
         "Propose a replacement project mandate for a person to review and accept. "
         "Needs Editor access.",

@@ -1048,3 +1048,71 @@ async def test_memory_writes_need_the_roles_current_session(make: Any, db_uri: s
     # The old session can still read the role's notes by their relative path.
     read = await call(old, "read", path="notes")
     assert not read["isError"] and "from the new session" in read["result"]["output"]
+
+
+@pytest.mark.asyncio
+async def test_pr_metrics_routes_and_tool_enforce_access_and_refuse_agent_http(
+    make: Any, db_uri: str
+) -> None:
+    from tests.factory.test_beta_pr_metrics import COUNTS
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    base = f"/v1/projects/{project}/factory/beta"
+    bob = {"X-Forwarded-Email": BOB}
+    entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    assert entity is not None
+    shares = SqlProjectShareProvider(db_uri)
+    for path in ("/merged-prs", "/line-stats"):
+        assert (await client.get(base + path, headers=bob)).status_code == 404
+    shares.grant(entity, BOB, LEVEL_READ, actor=ALICE)
+    assert (await client.get(base + "/merged-prs", headers=bob)).json()["refresh"] is None
+    assert (await client.get(base + "/line-stats", headers=bob)).json()["items"] == []
+    assert (await client.post(base + "/merged-prs/refresh", headers=bob)).status_code == 403
+    assert (
+        await client.post(base + "/line-stats", headers=bob, json={"stats": [COUNTS]})
+    ).status_code == 403
+    session = SqlAlchemyConversationStore(db_uri).create_conversation(project_id=project)
+    provider = BetaToolProvider(app.state.factory)
+    arguments = {"stats": [COUNTS]}
+    refused = await provider.call(session, "line_stats_record", arguments, {"run_as": BOB})
+    assert refused["isError"]
+    shares.grant(entity, BOB, LEVEL_EDIT, actor=ALICE)
+    result = await provider.call(session, "line_stats_record", arguments, {"run_as": BOB})
+    assert not result["isError"] and "1 commits" in result["result"]["output"]
+    assert (await client.post(base + "/line-stats", headers=bob, json=arguments)).json() == {
+        "recorded": 0
+    }
+    assert (await client.get(base + "/line-stats", headers=bob)).json()["items"][0][
+        "sha"
+    ] == COUNTS["sha"]
+    assert (await client.post(base + "/merged-prs/refresh", headers=bob)).json()[
+        "complete"
+    ] is True
+    for method, path in (
+        ("GET", "/merged-prs"),
+        ("POST", "/merged-prs/refresh"),
+        ("GET", "/line-stats"),
+        ("POST", "/line-stats"),
+    ):
+        response = await client.request(
+            method,
+            base + path,
+            headers={RUNNER_TUNNEL_TOKEN_HEADER: TOKEN},
+            json=arguments if method == "POST" else None,
+        )
+        assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_line_stats_route_uses_pagination_and_validates_input(make: Any) -> None:
+    from tests.factory.test_beta_pr_metrics import COUNTS
+
+    _, client, project, _ = await make("factory", opted_in=True)
+    url = f"/v1/projects/{project}/factory/beta/line-stats"
+    body = {"stats": [COUNTS, {**COUNTS, "sha": "b" * 40}]}
+    assert (await client.post(url, json=body)).json() == {"recorded": 2}
+    first = (await client.get(url, params={"limit": 1})).json()
+    assert first["items"][0]["sha"] == "a" * 40 and first["next_cursor"]
+    second = (await client.get(url, params={"limit": 1, "after": first["next_cursor"]})).json()
+    assert second["items"][0]["sha"] == "b" * 40 and second["next_cursor"] is None
+    assert (await client.post(url, json={"stats": [{**COUNTS, "sha": "bad"}]})).status_code == 422
