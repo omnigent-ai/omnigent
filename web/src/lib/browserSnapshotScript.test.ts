@@ -116,12 +116,31 @@ describe("the page snapshot", () => {
       '<div style="height: 0"><div class="ant-select-dropdown"><div>' +
       '<div role="listbox" style="height: 0; width: 0; overflow: hidden">' +
       '<div aria-label="us-east-1" role="option"></div><div aria-label="us-west-2" role="option"></div></div>' +
+      `<div style="height: 0; overflow: hidden">${row("us-east-1")}${row("us-west-2")}</div>` +
       `<div class="ant-select-dropdown-list">${row("us-east-1")}${row("us-west-2")}</div>` +
       "</div></div></div>" +
       '<div style="width: 0; overflow: hidden"><button>Clipped</button></div>';
     expect(snapshot()).toBe(
       ['- option "us-east-1" [ref=1]', '- option "us-west-2" [ref=2]'].join("\n"),
     );
+    const refs = (window as unknown as { __omni_refs__: Map<number, WeakRef<Element>> })
+      .__omni_refs__;
+    expect(refs.get(2)?.deref()).toBe(
+      document.querySelector('.ant-select-dropdown-list [title="us-west-2"]'),
+    );
+  });
+
+  it("doesn't take a title beside a menu's copy for one of its choices", () => {
+    // A select's shown value can carry the title of the option it's set to.
+    document.body.innerHTML =
+      '<div><span title="Red" style="cursor: pointer">Red</span>' +
+      '<div role="listbox" style="height: 0; overflow: hidden">' +
+      '<div role="option" aria-label="Red"></div><div role="option" aria-label="Blue"></div></div>' +
+      '<div><div title="Red">Red</div><div title="Blue">Blue</div></div></div>';
+    expect(snapshot()).toBe(['- option "Red" [ref=1]', '- option "Blue" [ref=2]'].join("\n"));
+    const refs = (window as unknown as { __omni_refs__: Map<number, WeakRef<Element>> })
+      .__omni_refs__;
+    expect(refs.get(1)?.deref()?.tagName).toBe("DIV");
   });
 
   it("lists a grouped menu's choices, but not its groups' headings", () => {
@@ -132,15 +151,18 @@ describe("the page snapshot", () => {
       '<div title="Warm" style="cursor: default">Warm</div>' +
       '<div title="Red">Red</div>' +
       '<div title="Cool" style="cursor: default">Cool</div>' +
-      '<div title="Blue" style="cursor: pointer">Blue</div></div>';
-    expect(snapshot()).toBe(['- option "Red" [ref=1]', '- option "Blue" [ref=2]'].join("\n"));
+      '<div title="Blue" style="cursor: pointer">Blue<span role="img" aria-label="check"></span></div></div>';
+    expect(snapshot()).toBe(
+      ['- option "Red" [ref=1]', '- option "Blue" [ref=2]', '  - img "check" [ref=3]'].join("\n"),
+    );
   });
 
   it("keeps the role and ref of a control with no size that shows what it holds", () => {
     document.body.innerHTML =
       '<a href="/orders" style="height: 0"><span>Orders</span></a>' +
       '<button style="height: 0"> </button>' +
-      '<button style="height: 0; overflow: hidden">Clipped</button>';
+      '<button style="height: 0; overflow: hidden">Clipped</button>' +
+      '<div style="height: 0"><button style="height: 0">Hidden action</button></div>';
     expect(snapshot()).toBe('- link "Orders" [ref=1]');
   });
 
@@ -285,7 +307,9 @@ describe("the page snapshot", () => {
         '<button data-y="-40">Top</button><button data-y="100">Here</button>' +
         `<button data-y="${window.innerHeight}">Next</button>` +
         `<button data-x="${window.innerWidth}" data-y="100">Slide 2</button>` +
-        '<button data-x="-20" data-y="100">Slide 0</button>';
+        '<button data-x="-20" data-y="100">Slide 0</button>' +
+        `<a href="/more" style="height: 0" data-y="${window.innerHeight + 50}">` +
+        `<span data-y="${window.innerHeight + 50}">More</span></a>`;
       expect(fullTree()).toBe(
         [
           `viewport: 900–${900 + window.innerHeight} of 10430px`,
@@ -294,6 +318,7 @@ describe("the page snapshot", () => {
           '- button "Next" [below] [ref=3]',
           '- button "Slide 2" [right] [ref=4]',
           '- button "Slide 0" [left] [ref=5]',
+          '- link "More" [below] [ref=6]',
         ].join("\n"),
       );
     } finally {
