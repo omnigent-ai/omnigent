@@ -1808,6 +1808,7 @@ describe("Factory board groups", () => {
   });
 
   it("pages each cell on its own and starts every cell again when the grouping changes", async () => {
+    let nextPageDown = true;
     const recorded = serveGroups({
       lanePages: [
         [
@@ -1827,13 +1828,27 @@ describe("Factory board groups", () => {
         // A page can come back empty while the cell has more.
         "ux|done": [[], [ticket({ id: hexId(10), title: "Finished UX", stage_id: "done" })]],
       },
+      override: (_method, path, url) =>
+        nextPageDown && path.endsWith("/tickets") && url.searchParams.get("after") === "next-1"
+          ? [500, { error: { message: "Temporarily unavailable" } }]
+          : undefined,
     });
-    const client = renderHome(true);
+    // Retries on, as in the app, without delay here.
+    const client = renderHome(true, undefined, {
+      client: new QueryClient({ defaultOptions: { queries: { retry: 3, retryDelay: 0 } } }),
+    });
     await chooseGroup("Group tickets into lanes", "Kind");
     const bug = await laneCell("Bug");
-    await within(bug).findByRole("link", { name: /First bug/ });
+    const first = await within(bug).findByRole("link", { name: /First bug/ });
+    // A failed next page keeps the cell's cards, and Try again resumes from the same cursor.
     fireEvent.click(within(bug).getByRole("button", { name: "Load more" }));
+    expect(await within(bug).findByRole("alert")).toHaveTextContent("Couldn’t load more tickets.");
+    expect(within(bug).getByRole("link", { name: /First bug/ })).toBe(first);
+    nextPageDown = false;
+    fireEvent.click(within(bug).getByRole("button", { name: "Try again" }));
     expect(await within(bug).findByRole("link", { name: /Second bug/ })).toBeInTheDocument();
+    expect(within(bug).getAllByTestId("factory-ticket-card")).toHaveLength(2);
+    expect(within(bug).queryByRole("alert")).toBeNull();
     expect(within(bug).queryByRole("button", { name: "Load more" })).toBeNull();
     const ux = await laneCell("UX");
     expect(within(ux).getByRole("link", { name: /First UX/ })).toBeInTheDocument();
@@ -2023,8 +2038,46 @@ describe("Factory board groups", () => {
       });
       const options = await screen.findAllByRole("menuitemradio");
       expect(options.map((option) => option.textContent)).toEqual(["None", "Assignee", "Kind"]);
+      fireEvent.keyDown(options[0], { key: "Escape" });
+
+      // Owner comes back on a later settings read; the board stays on its stage columns.
+      exact = ["owner", "assignee", "kind"];
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+      });
+      fireEvent.keyDown(screen.getByRole("button", { name: "Group tickets into lanes" }), {
+        key: "ArrowDown",
+      });
+      expect(await screen.findByRole("menuitemradio", { name: "Owner" })).toBeInTheDocument();
+      expect(screen.queryByTestId("factory-ticket-groups")).toBeNull();
     },
   );
+
+  it("keeps a refused grouping and its error when the settings re-read fails", async () => {
+    let exact = ["owner", "assignee", "kind"];
+    let settingsDown = false;
+    serveGroups({
+      lanePages: [[{ value: "pat@example.com" }]],
+      groups: () => exact,
+      override: (_method, path) => {
+        if (settingsDown && path.endsWith("/factory")) return [500, { error: { message: "Down" } }];
+        return !exact.includes("owner") && path.endsWith("/tickets/lanes")
+          ? [409, { error: { code: "conflict", message: "Owner isn't available" } }]
+          : undefined;
+      },
+    });
+    renderHome(true);
+    await screen.findByRole("link", { name: /Fix the login redirect/ });
+    exact = ["assignee", "kind"];
+    settingsDown = true;
+    await chooseGroup("Group tickets into lanes", "Owner");
+    // Without fresh settings the board can't tell the grouping is gone, so it keeps it with
+    // its error; None returns to the stage columns.
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load the lanes.");
+    expect(screen.getByTestId("factory-ticket-groups")).toBeInTheDocument();
+    await chooseGroup("Group: Owner", "None");
+    expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
+  });
 
   it("shows a failed lane count with a retry and keeps the lane's tickets", async () => {
     let countsDown = true;

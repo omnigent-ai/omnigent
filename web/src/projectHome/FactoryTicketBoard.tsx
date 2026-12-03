@@ -387,8 +387,11 @@ function FactoryTicketBoard({
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
   const [chosenGroup, setChosenGroup] = useState<TicketGroup | null>(null);
-  // A grouping the server stops offering falls back to the stage columns.
-  const group = chosenGroup !== null && groupings.includes(chosenGroup) ? chosenGroup : null;
+  // A grouping the server stops offering is dropped, so it doesn't come back by itself
+  // if the server offers it again.
+  const offered = chosenGroup !== null && groupings.includes(chosenGroup);
+  if (chosenGroup !== null && !offered) setChosenGroup(null);
+  const group = offered ? chosenGroup : null;
   const summary = useQuery({
     queryKey: [...factoryKeys.board(projectId), "summary"],
     queryFn: () => getTicketSummary(projectId),
