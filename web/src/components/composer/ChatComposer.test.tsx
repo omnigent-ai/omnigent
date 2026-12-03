@@ -673,3 +673,31 @@ describe("ChatComposer label collapse", () => {
     await waitFor(() => expect(row).not.toHaveAttribute("data-labels"));
   });
 });
+
+describe("ChatComposer body clicks", () => {
+  it("focuses the input when the empty body is clicked", () => {
+    render(
+      <ChatComposer
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft" }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    const body = document.querySelector("[data-composer-input-area]")!;
+    fireEvent.mouseDown(body);
+    expect(document.activeElement).toBe(screen.getByRole("textbox"));
+  });
+
+  it("leaves a control in the body to handle its own click", () => {
+    render(
+      <ChatComposer
+        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        input={{ "aria-label": "Draft" }}
+        slots={{ inputPrefix: <button type="button">Skill</button> }}
+        actions={{ leading: null, trailing: null }}
+      />,
+    );
+    // fireEvent returns false when the handler called preventDefault.
+    expect(fireEvent.mouseDown(screen.getByRole("button", { name: "Skill" }))).toBe(true);
+  });
+});
