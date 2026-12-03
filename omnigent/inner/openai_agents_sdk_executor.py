@@ -36,6 +36,7 @@ from omnigent.llms.errors import is_context_length_exceeded as _is_context_lengt
 from omnigent.models import model_catalog
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.process_logging import redact_log_text
+from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.spec.types import RetryPolicy
 from omnigent.util.json_types import JsonObject as _JsonObject
 from omnigent.util.reasoning_effort import OPENAI_AGENTS_EFFORTS, validate_effort
@@ -119,6 +120,25 @@ ToolResult: TypeAlias = Any  # type: ignore[explicit-any]
 # Parsed tool arguments / tool-call-output dict. JSON-shaped bag handed
 # to the Omnigent tool executor.
 ToolArgs: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
+
+
+def _tool_output_text(value: object) -> str:
+    """Render a tool result as the text the model reads in a function call output.
+
+    The Agents SDK passes a non-string return value through ``str()``, which gives a
+    Python repr (single quotes, ``True``, ``None``). Strings pass through; other values
+    are JSON, as the native harnesses encode them. An image result envelope is unwrapped
+    to its MCP shape first.
+
+    :param value: Tool executor result, e.g. ``{"space": {...}}`` or ``{"error": "..."}``.
+    :returns: Text for the model.
+    """
+    if isinstance(value, str):
+        return value
+    image_result = decode_mcp_image_result(value)
+    if image_result is not None:
+        value = {"content": image_result.content, "isError": image_result.is_error}
+    return json.dumps(value, default=str)
 
 
 def _normalize_responses_items_for_chat(
@@ -1654,7 +1674,7 @@ class OpenAIAgentsSDKExecutor(Executor):
                 _tool_name: str = tool_name,
             ) -> ToolResult:
                 if self._tool_executor is None:
-                    return {"error": f"No tool executor for '{_tool_name}'"}
+                    return _tool_output_text({"error": f"No tool executor for '{_tool_name}'"})
 
                 try:
                     args = json.loads(input_json) if input_json else {}
@@ -1664,7 +1684,7 @@ class OpenAIAgentsSDKExecutor(Executor):
                 result = self._tool_executor(_tool_name, args)
                 if hasattr(result, "__await__"):
                     result = await result  # type: ignore[assignment]
-                return result
+                return _tool_output_text(result)
 
             sdk_tools.append(
                 agents_sdk.FunctionTool(
