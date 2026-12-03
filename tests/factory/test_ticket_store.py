@@ -1092,7 +1092,10 @@ def _default_workspace() -> Iterator[None]:
 
 
 def test_ticket_pages_and_multi_field_writes_use_one_cipher_batch(
-    store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
+    store: SqlAlchemyProjectTicketStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from omnigent.db import envelope
     from tests.db.test_envelope import _BatchCipher
@@ -1137,8 +1140,11 @@ def test_ticket_pages_and_multi_field_writes_use_one_cipher_batch(
     assert len(events.items) == 2
     assert cipher.calls == [("decrypt", 0, 2)]
     cipher.damage = 0
+    caplog.clear()
     with pytest.raises(envelope.EnvelopeDecodeError):
         store.list_tickets(project)
+    assert "Unreadable stored content in project_tickets" in caplog.text
+    assert all(value not in caplog.text for value in ("Renamed", "New text", "damaged item"))
     cipher.damage = None
     cipher.failure = "decrypt"
     with pytest.raises(envelope.EnvelopeCipherUnavailableError):
