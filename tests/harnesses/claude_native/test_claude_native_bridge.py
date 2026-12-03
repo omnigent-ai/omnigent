@@ -2010,6 +2010,25 @@ def test_read_transcript_leaves_unflagged_login_text_untouched(
     assert _assistant_transcript_text(tmp_path, raw_text) == raw_text
 
 
+def test_read_transcript_endpoint_zero_uses_endpoint_guidance(tmp_path: Path) -> None:
+    raw_text = (
+        "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0."
+    )
+    rendered = _assistant_transcript_text(tmp_path, raw_text, is_api_error=True)
+
+    assert rendered.startswith(raw_text + "\n\n")
+    assert "endpoint is disabled" in rendered
+    assert "rate limit is 0" in rendered
+    assert "omni setup" not in rendered
+
+
+def test_read_transcript_unflagged_endpoint_zero_prose_is_untouched(tmp_path: Path) -> None:
+    raw_text = (
+        "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0."
+    )
+    assert _assistant_transcript_text(tmp_path, raw_text) == raw_text
+
+
 @pytest.mark.parametrize(
     "raw_text",
     [
@@ -2018,6 +2037,7 @@ def test_read_transcript_leaves_unflagged_login_text_untouched(
         # single-line anchor alone would miss them.
         "Login expired · Please run /login",
         "OAuth token revoked · Please run /login",
+        "Please run /login · API Error: 401 Invalid Token",
         "Your organization has disabled API key authentication · Run /login "
         "to sign in with your claude.ai account",
     ],
@@ -10313,6 +10333,26 @@ def test_hook_record_stop_failure_output_limit_details_are_rewritten() -> None:
             "Context limit reached",
         ),
         ("Login expired · Please run /login", "native_turn_error", "Login expired"),
+        (
+            "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0.",
+            "model_endpoint_disabled",
+            "Please run /login · API Error: 403",
+        ),
+        (
+            'Please run /login · API Error: 403 Budget "example" has reached its limit of $1.',
+            "native_turn_error",
+            "Please run /login · API Error: 403 Budget",
+        ),
+        (
+            "Please run /login · API Error: 429 rate limit exceeded",
+            "native_turn_error",
+            "Please run /login · API Error: 429",
+        ),
+        (
+            "Please run /login · API Error: 503 Service Unavailable",
+            "native_turn_error",
+            "Please run /login · API Error: 503",
+        ),
         ("API Error: 500 upstream failed", "native_turn_error", "API Error: 500 upstream failed"),
     ],
 )
