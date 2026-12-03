@@ -38,13 +38,24 @@ from omnigent.harnesses.muse_native.main import (
 )
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
+    CompactionComplete,
     ExecutorConfig,
     ExecutorError,
     TextChunk,
     TurnComplete,
 )
+from omnigent.inner.muse.msp_client import (
+    MspApprovalRequested,
+    MspClient,
+    MspError,
+    MspItemUpdate,
+    MspTurnCompleted,
+)
 from omnigent.inner.muse.msp_transport import MspTransport
 from omnigent.inner.muse.muse_executor import (
+    MuseApprovalChoice,
+    MuseApprovalRequested,
+    MuseCompactionCompleted,
     MuseEvent,
     MuseExecutor,
     MuseImageInput,
@@ -67,6 +78,7 @@ class _FakeMuseTransport:
         self.model_switches: list[tuple[str, str]] = []
         self.turns: list[list[MuseInputPart]] = []
         self.steers: list[tuple[str, str, list[MuseInputPart]]] = []
+        self.approval_decisions: list[tuple[str, str, str]] = []
         self.active_provider: str | None = "echo"
         self.closed = False
 
@@ -90,7 +102,7 @@ class _FakeMuseTransport:
             yield event
 
     async def decide_approval(self, session_id: str, approval_id: str, choice_id: str) -> None:
-        del session_id, approval_id, choice_id
+        self.approval_decisions.append((session_id, approval_id, choice_id))
 
     async def steer_turn(
         self,
@@ -401,6 +413,288 @@ async def test_muse_native_executor_delegates_to_tmux_bridge(
     assert injected[-1] == (tmp_path, "steer")
     assert await executor.interrupt_session("k") is True
     assert interrupted == [tmp_path]
+
+
+async def test_msp_client_initialize_reads_schema_and_declares_no_user_input_dialogs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = MspClient.__new__(MspClient)
+    client._label = "muse"
+    client._proc = SimpleNamespace()
+    client.fingerprint = None
+    client.host_version = None
+    requests: list[dict[str, Any]] = []
+
+    async def request(method: str, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        assert method == "initialize"
+        requests.append(params)
+        return {"schema": {"fingerprint": "schema-fingerprint"}, "serverInfo": {"version": "1.0"}}
+
+    monkeypatch.setattr(client, "request", request)
+    monkeypatch.setattr(client, "notify", lambda method, params=None: None)
+    monkeypatch.setattr(
+        "omnigent.inner.muse.msp_client._proc.refresh_process_tree", lambda proc: None
+    )
+
+    await client._initialize(
+        1.0,
+        client_name="omnigent_muse",
+        client_version="1.0",
+        client_title=None,
+        requested_capabilities=("sessionMcp",),
+    )
+
+    capabilities = requests[0]["capabilities"]
+    assert capabilities["userInputDialogs"] is False
+    assert capabilities["requestedCapabilities"] == ["sessionMcp"]
+    assert client.fingerprint == "schema-fingerprint"
+    assert client.host_version == "1.0"
+
+
+async def test_msp_client_set_model_uses_wire_model_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = MspClient.__new__(MspClient)
+    commands: list[tuple[str, dict[str, Any]]] = []
+
+    async def command(method: str, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        commands.append((method, params))
+        return {"status": "accepted"}
+
+    monkeypatch.setattr(client, "command", command)
+
+    await client.set_model("sess-1", "muse-spark")
+
+    assert commands == [
+        (
+            "session/setModel",
+            {"sessionId": "sess-1", "model": {"modelId": "muse-spark"}},
+        )
+    ]
+
+
+async def test_msp_client_send_turn_returns_authoritative_ack_turn_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = MspClient.__new__(MspClient)
+    client._proc = SimpleNamespace()
+
+    async def command(method: str, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        del params, kwargs
+        assert method == "turn/start"
+        return {"status": "accepted", "turnId": "server-turn"}
+
+    monkeypatch.setattr(client, "command", command)
+    monkeypatch.setattr(client, "_start_turn_tracking", lambda turn_id: None)
+    monkeypatch.setattr(client, "_stop_turn_tracking", lambda turn_id=None: None)
+    monkeypatch.setattr(
+        "omnigent.inner.muse.msp_client._proc.refresh_process_tree", lambda proc: None
+    )
+
+    assert await client.send_turn("sess-1", [{"type": "text", "text": "hello"}]) == "server-turn"
+
+
+def test_msp_client_translates_nested_session_token_usage() -> None:
+    event = MspClient._translate_notification(
+        "sess-1",
+        "turn-1",
+        "session/tokenUsage",
+        {
+            "sessionId": "sess-1",
+            "turnId": "turn-1",
+            "promptTokens": 11,
+            "totalTokens": 18,
+            "usage": {"inputTokens": 13, "outputTokens": 7},
+        },
+    )
+
+    assert event is not None
+    assert event.prompt_tokens == 11
+    assert event.output_tokens == 7
+    assert event.total_tokens == 18
+
+
+async def test_msp_transport_turn_usage_reads_wire_token_shape() -> None:
+    class WireStream:
+        def __enter__(self) -> WireStream:
+            return self
+
+        def __exit__(self, *exc_info: object) -> None:
+            del exc_info
+
+        async def follow(self, turn_id: str) -> AsyncIterator[object]:
+            assert turn_id == "turn-1"
+            yield MspTurnCompleted(
+                session_id="sess-1",
+                turn_id="turn-1",
+                terminal="completed",
+                usage={
+                    "inputTokens": 11,
+                    "outputTokens": 7,
+                    "cachedTokens": 2,
+                    "reasoningTokens": 3,
+                },
+            )
+
+    class WireClient:
+        async def send_turn(self, *args: Any, **kwargs: Any) -> str:
+            del args, kwargs
+            return "turn-1"
+
+        def open_stream(self, session_id: str) -> WireStream:
+            assert session_id == "sess-1"
+            return WireStream()
+
+    transport = MspTransport(client=WireClient())
+    events = [
+        event
+        async for event in transport.run_turn(
+            "sess-1", parts=[MuseTextInput("hello")], reasoning_effort=None
+        )
+    ]
+
+    finished = events[-1]
+    assert isinstance(finished, MuseTurnFinished)
+    assert finished.usage == {
+        "inputTokens": 11,
+        "outputTokens": 7,
+        "cachedTokens": 2,
+        "reasoningTokens": 3,
+    }
+
+
+def test_msp_transport_approval_uses_wire_shape_and_normalizes_decisions() -> None:
+    raw = {
+        "approvalId": "approval-1",
+        "sessionId": "sess-1",
+        "turnId": "turn-1",
+        "toolName": "shell",
+        "rawArgs": '{"command":"ls"}',
+        "currentRequirementId": {"approvalId": "approval-1", "sourceIndex": 0},
+        "availableChoices": [
+            {
+                "choiceId": "allow-session",
+                "label": "Allow for session",
+                "decision": "approvedForSession",
+                "scope": "session",
+            },
+            {
+                "choiceId": "deny-once",
+                "label": "Deny",
+                "decision": "denied",
+                "scope": "once",
+            },
+            {
+                "choiceId": "allow-once",
+                "label": "Allow once",
+                "decision": "approved",
+                "scope": "once",
+            },
+        ],
+    }
+
+    transport = MspTransport()
+    event = transport._approval(
+        MspApprovalRequested(session_id="sess-1", approval_id="approval-1", raw=raw)
+    )
+
+    assert event.tool_name == "shell"
+    assert event.arguments == '{"command":"ls"}'
+    assert [(choice.choice_id, choice.decision, choice.scope) for choice in event.choices] == [
+        ("allow-session", "allow", "session"),
+        ("deny-once", "deny", "once"),
+        ("allow-once", "allow", "once"),
+    ]
+    assert transport._approval_requirements[("sess-1", "approval-1")] == {
+        "approvalId": "approval-1",
+        "sourceIndex": 0,
+    }
+
+
+def test_msp_transport_compaction_item_uses_terminal_compaction_facts() -> None:
+    item = {
+        "itemId": "item-1",
+        "kind": "compaction",
+        "status": "completed",
+        "outcome": "compacted",
+        "fallbackText": "Compacted earlier context",
+        "tokensAfter": 4200,
+    }
+
+    event = MspTransport()._item(MspItemUpdate("completed", item))
+
+    assert event == MuseCompactionCompleted("Compacted earlier context", 4200)
+    assert MspTransport()._item(MspItemUpdate("completed", {**item, "outcome": "failed"})) is None
+
+
+async def test_muse_executor_surfaces_compaction_before_turn_completion() -> None:
+    transport = _FakeMuseTransport(
+        [
+            MuseCompactionCompleted("Compacted earlier context", 4200),
+            MuseTextDelta("ok"),
+            MuseTurnFinished("t-1", "completed"),
+        ]
+    )
+    executor = MuseExecutor(lambda: transport, model="muse-spark")
+
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hello"}],
+            tools=[],
+            system_prompt="",
+        )
+    ]
+
+    compaction = next(event for event in events if isinstance(event, CompactionComplete))
+    assert compaction.summary == "Compacted earlier context"
+    assert compaction.token_count == 4200
+    assert compaction.model == "muse-spark"
+    assert compaction.compacted_messages is None
+    assert events.index(compaction) < len(events) - 1
+    assert isinstance(events[-1], TurnComplete)
+
+
+async def test_msp_transport_acks_only_approval_presentation_requests() -> None:
+    assert await MspTransport._server_request_handler("approval/request", {}) == {}
+    with pytest.raises(MspError) as exc_info:
+        await MspTransport._server_request_handler("userInput/request", {})
+    assert exc_info.value.kind == "method_not_found"
+
+
+async def test_muse_executor_policy_decisions_pick_least_privileged_wire_choice() -> None:
+    transport = _FakeMuseTransport()
+    executor = MuseExecutor(lambda: transport)
+    executor._transport = transport
+    choices = (
+        MuseApprovalChoice("allow-session", "Allow for session", "allow", "session"),
+        MuseApprovalChoice("deny-once", "Deny", "deny", "once"),
+        MuseApprovalChoice("allow-once", "Allow once", "allow", "once"),
+    )
+    event = MuseApprovalRequested(
+        approval_id="approval-1",
+        tool_name="shell",
+        arguments={"command": "ls"},
+        choices=choices,
+    )
+
+    for action, expected_choice in (
+        ("POLICY_ACTION_ALLOW", "allow-once"),
+        ("POLICY_ACTION_DENY", "deny-once"),
+    ):
+
+        async def evaluator(
+            phase: str, payload: dict[str, Any], *, action: str = action
+        ) -> object:
+            del payload
+            assert phase == "PHASE_TOOL_CALL"
+            return SimpleNamespace(action=action)
+
+        executor._policy_evaluator = evaluator
+        await executor._resolve_approval("sess-1", event)
+        assert transport.approval_decisions[-1] == ("sess-1", "approval-1", expected_choice)
 
 
 async def test_real_muse_serve_echo_round_trip(tmp_path: Path) -> None:

@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
 from omnigent.inner.executor import (
+    CompactionComplete,
     EnqueuedContent,
     Executor,
     ExecutorConfig,
@@ -221,6 +222,7 @@ class MuseApprovalChoice:
     choice_id: str
     label: str
     decision: str
+    scope: str = "once"
 
 
 @dataclass(frozen=True)
@@ -229,6 +231,12 @@ class MuseApprovalRequested:
     tool_name: str
     arguments: object
     choices: tuple[MuseApprovalChoice, ...] = ()
+
+
+@dataclass(frozen=True)
+class MuseCompactionCompleted:
+    summary: str
+    token_count: int
 
 
 @dataclass(frozen=True)
@@ -247,6 +255,7 @@ type MuseEvent = (
     | MuseTurnStarted
     | MuseToolCall
     | MuseApprovalRequested
+    | MuseCompactionCompleted
     | MuseTurnFinished
 )
 
@@ -620,7 +629,11 @@ class MuseExecutor(Executor):
     def _choice(
         choices: tuple[MuseApprovalChoice, ...], decision: str
     ) -> MuseApprovalChoice | None:
-        return next((choice for choice in choices if choice.decision == decision), None)
+        candidates = [choice for choice in choices if choice.decision == decision]
+        if not candidates:
+            return None
+        scope_rank = {"once": 0, "session": 1, "localpersistent": 2}
+        return min(candidates, key=lambda choice: scope_rank.get(choice.scope, 3))
 
     def _format_auth_error(self, error_kind: str | None) -> str | None:
         """Return a provider-aware message for ``authRequired``, else ``None``.
@@ -839,6 +852,13 @@ class MuseExecutor(Executor):
                         yield translated
                 elif isinstance(event, MuseApprovalRequested):
                     await self._resolve_approval(session_id, event)
+                elif isinstance(event, MuseCompactionCompleted):
+                    yield CompactionComplete(
+                        summary=event.summary,
+                        token_count=event.token_count,
+                        model=effective_model,
+                        compacted_messages=None,
+                    )
                 elif isinstance(event, MuseTurnFinished):
                     if event.state == "completed":
                         yield TurnComplete(

@@ -360,9 +360,12 @@ class MspClient:
         client_info: JsonObject = {"name": client_name, "version": client_version}
         if client_title is not None:
             client_info["title"] = client_title
-        params: JsonObject = {"clientInfo": client_info}
+        params: JsonObject = {
+            "clientInfo": client_info,
+            "capabilities": {"userInputDialogs": False},
+        }
         if requested_capabilities:
-            params["capabilities"] = {"requestedCapabilities": list(requested_capabilities)}
+            params["capabilities"]["requestedCapabilities"] = list(requested_capabilities)
         try:
             result = await self.request("initialize", params, timeout=timeout)
         except (TimeoutError, MspConnectionClosed, MspProtocolError) as exc:
@@ -371,7 +374,7 @@ class MspClient:
             raise MspConnectionClosed(
                 f"{self._label}: initialize rejected ({exc.kind}): {exc.message}"
             ) from exc
-        schema_info = result.get("schemaInfo") or {}
+        schema_info = result.get("schema") or result.get("schemaInfo") or {}
         server_info = result.get("serverInfo") or {}
         self.fingerprint = schema_info.get("fingerprint")
         self.host_version = server_info.get("version")
@@ -926,11 +929,20 @@ class MspClient:
         _proc.refresh_process_tree(self._proc)
         self._start_turn_tracking(command_id)
         try:
-            await self.command("turn/start", params, command_id=command_id, timeout=timeout)
+            result = await self.command(
+                "turn/start", params, command_id=command_id, timeout=timeout
+            )
         except BaseException:
             self._stop_turn_tracking(command_id)
             raise
-        return command_id
+        turn_id = result.get("turnId")
+        if not isinstance(turn_id, str) or not turn_id:
+            self._stop_turn_tracking(command_id)
+            raise MspProtocolError("turn/start result has no authoritative turnId")
+        if turn_id != command_id:
+            self._stop_turn_tracking(command_id)
+            self._start_turn_tracking(turn_id)
+        return turn_id
 
     def open_stream(self, session_id: str) -> TurnStream:
         """Subscribe to a session's notification stream.
@@ -964,10 +976,12 @@ class MspClient:
                 field=field_name if isinstance(field_name, str) else None,
             )
         if method == "session/tokenUsage":
+            raw_usage = params.get("usage")
+            usage = raw_usage if isinstance(raw_usage, dict) else {}
             return MspTokenUsage(
                 session_id=session_id,
                 prompt_tokens=_as_int(params.get("promptTokens")),
-                output_tokens=_as_int(params.get("outputTokens")),
+                output_tokens=_as_int(usage.get("outputTokens")),
                 total_tokens=_as_int(params.get("totalTokens")),
                 cumulative=_as_int_map(params.get("cumulative")),
                 duration_ms=_as_int(params.get("durationMs")),
@@ -1099,7 +1113,7 @@ class MspClient:
         """Switch a session's model mid-conversation."""
         return await self.command(
             "session/setModel",
-            {"sessionId": session_id, "model": model},
+            {"sessionId": session_id, "model": {"modelId": model}},
             timeout=timeout,
         )
 

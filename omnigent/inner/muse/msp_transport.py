@@ -27,6 +27,7 @@ from .msp_client import (
 from .muse_executor import (
     MuseApprovalChoice,
     MuseApprovalRequested,
+    MuseCompactionCompleted,
     MuseEvent,
     MuseImageInput,
     MuseInputPart,
@@ -194,6 +195,7 @@ class MspTransport:
         finally:
             if cleanup is not None:
                 cleanup()
+        client.set_server_request_handler(self._server_request_handler)
         previous_helpers, self._stop_launch_helpers = (
             self._stop_launch_helpers,
             stop_helpers,
@@ -201,6 +203,17 @@ class MspTransport:
         if previous_helpers is not None:
             previous_helpers()
         return client
+
+    @staticmethod
+    async def _server_request_handler(method: str, params: JsonObject) -> JsonObject:
+        del params
+        if method == "approval/request":
+            return {}
+        raise MspError(
+            -32601,
+            f"unsupported Muse host request {method}",
+            kind="method_not_found",
+        )
 
     @property
     def active_provider(self) -> str | None:
@@ -340,7 +353,7 @@ class MspTransport:
                     elif isinstance(event, MspTurnCompleted):
                         usage = (
                             self._usage(
-                                prompt_tokens=event.usage.get("promptTokens"),
+                                prompt_tokens=event.usage.get("inputTokens"),
                                 output_tokens=event.usage.get("outputTokens"),
                                 total_tokens=event.usage.get("totalTokens"),
                                 cached_tokens=event.usage.get("cachedTokens"),
@@ -437,31 +450,11 @@ class MspTransport:
 
     def _approval(self, event: MspApprovalRequested) -> MuseApprovalRequested:
         raw = event.raw
-        approval = _object(raw.get("approval"))
-        requirement = _object(approval.get("requirement") or raw.get("requirement"))
-        tool = _object(
-            requirement.get("toolCall")
-            or approval.get("toolCall")
-            or raw.get("toolCall")
-            or requirement.get("tool")
-        )
-        requirement_id = _object(
-            raw.get("currentRequirementId")
-            or requirement.get("requirementId")
-            or requirement.get("id")
-            or approval.get("requirementId")
-            or raw.get("requirementId")
-        )
+        requirement_id = _object(raw.get("currentRequirementId"))
         if not requirement_id:
             requirement_id = {"approvalId": event.approval_id, "sourceIndex": 0}
         self._approval_requirements[(event.session_id, event.approval_id)] = requirement_id
-        raw_choices = (
-            raw.get("availableChoices")
-            or approval.get("choices")
-            or requirement.get("choices")
-            or raw.get("choices")
-            or []
-        )
+        raw_choices = raw.get("availableChoices") or []
         choices: list[MuseApprovalChoice] = []
         if isinstance(raw_choices, Sequence) and not isinstance(raw_choices, str):
             for value in raw_choices:
@@ -472,44 +465,53 @@ class MspTransport:
                 label = _first_str(choice.get("label"), choice.get("title")) or choice_id
                 decision = _first_str(
                     choice.get("decision"), choice.get("kind"), choice.get("value")
-                ) or self._decision(choice_id)
-                choices.append(MuseApprovalChoice(choice_id, label, decision.lower()))
+                )
+                scope = _first_str(choice.get("scope")) or "once"
+                choices.append(
+                    MuseApprovalChoice(
+                        choice_id,
+                        label,
+                        self._decision(decision or choice_id),
+                        scope.lower(),
+                    )
+                )
         return MuseApprovalRequested(
             approval_id=event.approval_id,
-            tool_name=_first_str(
-                tool.get("name"),
-                requirement.get("toolName"),
-                approval.get("toolName"),
-                raw.get("toolName"),
-            )
-            or "muse_action",
-            arguments=tool.get(
-                "arguments",
-                raw.get(
-                    "arguments",
-                    requirement.get(
-                        "arguments", approval.get("arguments", raw.get("subject", {}))
-                    ),
-                ),
-            ),
+            tool_name=_first_str(raw.get("toolName")) or "muse_action",
+            arguments=raw.get("rawArgs", raw.get("arguments", raw.get("subject", {}))),
             choices=tuple(choices),
         )
 
     @staticmethod
-    def _decision(choice_id: str) -> str:
-        normalized = choice_id.lower()
+    def _decision(value: str) -> str:
+        normalized = value.lower()
+        if normalized.startswith(("approved", "allow", "approve", "accept")):
+            return "allow"
+        if normalized.startswith(("denied", "deny", "reject", "abort", "timedout")):
+            return "deny"
         if any(word in normalized for word in ("deny", "reject", "abort")):
             return "deny"
         if any(word in normalized for word in ("allow", "approve", "accept")):
             return "allow"
         return normalized
 
-    def _item(self, event: MspItemUpdate) -> MuseToolCall | None:
+    def _item(self, event: MspItemUpdate) -> MuseToolCall | MuseCompactionCompleted | None:
         item = event.item
         item_id = _first_str(item.get("itemId"), item.get("callId"))
         kind = _first_str(item.get("kind"))
         if item_id is not None and kind is not None:
             self._item_kinds[item_id] = kind
+        if kind == "compaction":
+            if event.phase != "completed" or item.get("outcome") != "compacted":
+                return None
+            tokens = item.get("tokensAfter", item.get("tokensBefore"))
+            return MuseCompactionCompleted(
+                summary=_first_str(item.get("fallbackText"))
+                or "[Muse compaction: context was compacted]",
+                token_count=(
+                    tokens if isinstance(tokens, int) and not isinstance(tokens, bool) else 0
+                ),
+            )
         if kind != "toolCall" or item_id is None:
             return None
         status = _first_str(item.get("status")) or (
