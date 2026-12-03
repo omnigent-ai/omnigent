@@ -8348,6 +8348,11 @@
             "title": "Enabled Connections",
             "type": "array"
           },
+          "factory_available": {
+            "default": false,
+            "title": "Factory Available",
+            "type": "boolean"
+          },
           "features": {
             "additionalProperties": {
               "type": "boolean"

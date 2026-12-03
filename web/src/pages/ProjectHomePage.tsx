@@ -1,4 +1,4 @@
-import { useCallback, useEffect, type KeyboardEvent } from "react";
+import { useCallback, useEffect, type KeyboardEvent, type ReactNode } from "react";
 import { PageScroll } from "@/components/PageScroll";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
@@ -12,6 +12,8 @@ import {
   PROJECT_PANEL_SESSION_PARAM,
   projectSessionPanelSearch,
 } from "@/projectHome/projectHomeNavigation";
+import { FactoryProjectGate } from "@/projectHome/FactoryTicketBoard";
+import { useFactoryProject } from "@/projectHome/useFactoryProject";
 import { ProjectKanbanBoard } from "@/projectHome/ProjectKanbanBoard";
 import { ProjectSessionPanel } from "@/projectHome/ProjectSessionPanel";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
@@ -21,12 +23,15 @@ const SESSION_PANEL_MIN_WIDTH_PX = 360;
 
 /**
  * A project's home: its sessions board, with the header's composer floating over
- * it and a card's quick view open in a side panel.
+ * it and a card's quick view open in a side panel. A Factory project shows its
+ * ticket board instead.
  */
 export function ProjectHomePage() {
   const { projectName = "" } = useParams<{ projectName: string }>();
   const isMobile = useIsMobileViewport();
-  const composerOpen = useProjectComposerStore((state) => state.open) && !isMobile;
+  const { canCreateSession } = useFactoryProject(projectName);
+  const composerOpen =
+    useProjectComposerStore((state) => state.open) && !isMobile && canCreateSession;
   const setComposerOpen = useProjectComposerStore((state) => state.setOpen);
   useEffect(() => () => setComposerOpen(false), [setComposerOpen]);
   const searchQuery = useProjectBoardSearchStore((state) => state.query);
@@ -34,6 +39,82 @@ export function ProjectHomePage() {
   // Each project starts unfiltered.
   useEffect(() => () => setSearchQuery(""), [projectName, setSearchQuery]);
 
+  function closeComposerOnEscape(event: KeyboardEvent<HTMLDivElement>) {
+    // Portaled menus bubble through React too; they handle their own Escape.
+    if (
+      event.key === "Escape" &&
+      !event.defaultPrevented &&
+      event.currentTarget.contains(event.target as Node)
+    ) {
+      // Handled here, so an open session panel stays.
+      event.preventDefault();
+      setComposerOpen(false);
+    }
+  }
+
+  const composer = composerOpen ? (
+    <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex justify-center px-4 pb-6">
+      <div
+        data-testid="project-floating-composer"
+        // drop-shadow() takes no spread, so this can't use the spread-based shadow tokens.
+        className="project-floating-composer pointer-events-auto w-full max-w-3xl [filter:drop-shadow(0_16px_48px_rgb(var(--ui-shadow-neutral-rgb)/0.2))]"
+        onKeyDown={closeComposerOnEscape}
+      >
+        <NewChatLandingScreen
+          projectName={projectName}
+          onSessionStarted={() => setComposerOpen(false)}
+          onClose={() => setComposerOpen(false)}
+        />
+      </div>
+    </div>
+  ) : null;
+  const overlayClearance = composerOpen ? "10rem" : undefined;
+  const sessionsBoard = (
+    <ProjectSessionsHome
+      projectName={projectName}
+      searchQuery={searchQuery}
+      isMobile={isMobile}
+      composer={composer}
+      overlayClearance={overlayClearance}
+    />
+  );
+
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      {/* Only the lanes and the panel scroll; the page stays put. */}
+      <PageScroll
+        className="overflow-hidden"
+        maxWidthClassName="max-w-none"
+        contentClassName="flex h-full"
+        // Clears the taller header the project title gets on desktop.
+        extraTop={isMobile ? "0.75rem" : "calc(3rem - var(--project-board-header-offset, 0px))"}
+        extraBottom="0px"
+      >
+        <FactoryProjectGate
+          projectName={projectName}
+          searchQuery={searchQuery}
+          sessionsBoard={sessionsBoard}
+          composer={composer}
+          overlayClearance={overlayClearance}
+        />
+      </PageScroll>
+    </div>
+  );
+}
+
+function ProjectSessionsHome({
+  projectName,
+  searchQuery,
+  isMobile,
+  composer,
+  overlayClearance,
+}: {
+  projectName: string;
+  searchQuery: string;
+  isMobile: boolean;
+  composer: ReactNode;
+  overlayClearance?: string;
+}) {
   // Phones have no room beside the board; their cards open the full session.
   const [searchParams] = useSearchParams();
   const panelSessionId = isMobile ? null : searchParams.get(PROJECT_PANEL_SESSION_PARAM);
@@ -60,76 +141,37 @@ export function ProjectHomePage() {
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [panelSessionId, closePanel]);
 
-  function closeComposerOnEscape(event: KeyboardEvent<HTMLDivElement>) {
-    // Portaled menus bubble through React too; they handle their own Escape.
-    if (
-      event.key === "Escape" &&
-      !event.defaultPrevented &&
-      event.currentTarget.contains(event.target as Node)
-    ) {
-      // Handled here, so an open session panel stays.
-      event.preventDefault();
-      setComposerOpen(false);
-    }
-  }
-
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
-      {/* Only the lanes and the panel scroll; the page stays put. */}
-      <PageScroll
-        className="overflow-hidden"
-        maxWidthClassName="max-w-none"
-        contentClassName="flex h-full"
-        // Clears the taller header the project title gets on desktop.
-        extraTop={isMobile ? "0.75rem" : "calc(3rem - var(--project-board-header-offset, 0px))"}
-        extraBottom="0px"
-      >
+    <>
+      <div className="relative flex min-h-0 min-w-0 flex-1">
         <ProjectKanbanBoard
           projectName={projectName}
           searchQuery={searchQuery}
           quickViewHref={isMobile ? undefined : projectSessionPanelSearch}
           selectedSessionId={panelSessionId}
           onCloseQuickView={closePanel}
-          overlayClearance={composerOpen ? "10rem" : undefined}
+          overlayClearance={overlayClearance}
         />
-        {panelSessionId !== null && (
-          <aside
-            aria-label="Session quick view"
-            // It closes on Escape, so page-wide Escape shortcuts leave keys inside it alone.
-            data-escape-owner=""
-            className="relative flex shrink-0 flex-col pt-1 pr-4 pb-4"
-            style={{ width: panelWidth }}
-          >
-            <div
-              {...handleProps}
-              aria-label="Resize session panel"
-              className="group/resize absolute inset-y-0 -left-2 z-10 flex w-2 cursor-col-resize items-center justify-center outline-none"
-            >
-              <span className="h-9 w-0.5 rounded-full bg-muted-foreground/30 opacity-0 group-hover/resize:opacity-100 group-focus-visible/resize:opacity-100" />
-            </div>
-            <ProjectSessionPanel sessionId={panelSessionId} onClose={closePanel} />
-          </aside>
-        )}
-      </PageScroll>
-      {composerOpen && (
-        <div
-          className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex justify-center px-4 pb-6"
-          // Centered over the board, clear of the session panel.
-          style={{ right: panelSessionId !== null ? panelWidth : undefined }}
+        {composer}
+      </div>
+      {panelSessionId !== null && (
+        <aside
+          aria-label="Session quick view"
+          // It closes on Escape, so page-wide Escape shortcuts leave keys inside it alone.
+          data-escape-owner=""
+          className="relative flex shrink-0 flex-col pt-1 pr-4 pb-4"
+          style={{ width: panelWidth }}
         >
           <div
-            data-testid="project-floating-composer"
-            // drop-shadow() takes no spread, so this can't use the spread-based shadow tokens.
-            className="project-floating-composer pointer-events-auto w-full max-w-3xl [filter:drop-shadow(0_16px_48px_rgb(var(--ui-shadow-neutral-rgb)/0.2))]"
-            onKeyDown={closeComposerOnEscape}
+            {...handleProps}
+            aria-label="Resize session panel"
+            className="group/resize absolute inset-y-0 -left-2 z-10 flex w-2 cursor-col-resize items-center justify-center outline-none"
           >
-            <NewChatLandingScreen
-              projectName={projectName}
-              onSessionStarted={() => setComposerOpen(false)}
-            />
+            <span className="h-9 w-0.5 rounded-full bg-muted-foreground/30 opacity-0 group-hover/resize:opacity-100 group-focus-visible/resize:opacity-100" />
           </div>
-        </div>
+          <ProjectSessionPanel sessionId={panelSessionId} onClose={closePanel} />
+        </aside>
       )}
-    </div>
+    </>
   );
 }

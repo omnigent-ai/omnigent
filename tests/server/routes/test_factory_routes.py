@@ -26,11 +26,12 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.feature_flags import FeatureFlags
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_access import _app, _RecordingShares
-from tests.server.test_factory_lifecycle import FACTORY_TABLES
+from tests.server.test_factory_lifecycle import FACTORY_TABLES, _PilotOnlyFlags
 from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
 
 AS_ALICE = {"X-Forwarded-Email": ALICE}
@@ -44,7 +45,9 @@ GATED_TABLES = (*FACTORY_TABLES, "beta_factory_", "factory_seen")
 async def server(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator[Any]:
     opened: list[tuple[FastAPI, httpx.AsyncClient]] = []
 
-    async def make(features: str) -> tuple[httpx.AsyncClient, _RecordingShares, FastAPI]:
+    async def make(
+        features: str | FeatureFlags,
+    ) -> tuple[httpx.AsyncClient, _RecordingShares, FastAPI]:
         app, provider = _app(db_uri, tmp_path, features)
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         opened.append((app, client))
@@ -113,6 +116,7 @@ def _counted(statements: list[str]) -> list[str]:
 @pytest.mark.asyncio
 async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db_uri: str) -> None:
     client, provider, app = await server("")
+    assert (await client.get("/v1/info", headers=AS_ALICE)).json()["factory_available"] is False
     project_id = await _project(client, db_uri)
     routes = _factory_routes(app)
     assert OPT_IN in routes and len(routes) >= 5
@@ -501,7 +505,7 @@ async def test_unknown_share_names_are_bad_input(server: Any, db_uri: str, name:
 async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
     server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    client, _, app = await server("factory")
+    client, _, app = await server(_PilotOnlyFlags())
     project_id = await _project(client, db_uri)
     checked = []
 
@@ -510,6 +514,9 @@ async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
         return user_id != BOB
 
     monkeypatch.setattr(app.state.factory, "_enabled_for", enabled_for)
+    info = (await client.get("/v1/info", headers=AS_BOB)).json()
+    assert info["factory_available"] is True
+    assert info["features"]["factory"] is False
     url = f"/v1/projects/{project_id}/factory/shares"
     response = await client.put(f"{url}/{BOB}", json={"level": "editor"}, headers=AS_ALICE)
     assert response.status_code == 200, response.text

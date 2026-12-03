@@ -309,6 +309,7 @@ class FilesystemAttachmentsInfo(BaseModel):
 
 
 class ServerInfoResponse(BaseModel):
+    factory_available: bool = False
     accounts_enabled: bool
     single_user: bool
     login_url: str | None
@@ -4440,6 +4441,9 @@ def create_app(
         )
         return ServerInfoResponse.model_validate(
             {
+                "factory_available": (
+                    app.state.factory is not None and app.state.factory.may_be_enabled()
+                ),
                 "accounts_enabled": accounts_enabled,
                 "single_user": single_user,
                 "login_url": login_url,

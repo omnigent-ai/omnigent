@@ -4,6 +4,7 @@ import {
   MessageCirclePlusIcon,
   MoreHorizontalIcon,
   PencilIcon,
+  RefreshCwIcon,
   SearchIcon,
   Settings2Icon,
   Trash2Icon,
@@ -15,6 +16,7 @@ import { ProjectLandingIcon } from "@/components/ProjectIconPicker";
 import { useProjectHomePaletteCommands } from "@/projectHome/useProjectHomePaletteCommands";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Spinner } from "@/components/ui/spinner";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -26,12 +28,15 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useProjectConfig, useProjects } from "@/hooks/useConversations";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useNavigate } from "@/lib/routing";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { cn } from "@/lib/utils";
 import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
 import { MOBILE_GLASS_SURFACE } from "@/shell/mobileGlass";
 import { SessionMenuHeader } from "@/shell/SessionMenuHeader";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
 import { projectHomePath } from "./projectHomeNavigation";
+import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
+import { FactoryProjectActions } from "./FactoryProjectActions";
 
 interface ProjectComposerState {
   open: boolean;
@@ -43,6 +48,19 @@ export const useProjectComposerStore = create<ProjectComposerState>((set) => ({
   open: false,
   setOpen: (open) => set({ open }),
 }));
+
+function useOpenProjectComposer(projectName: string, canCreateSession: boolean) {
+  const isMobile = useIsMobileViewport();
+  const navigate = useNavigate();
+  const setOpen = useProjectComposerStore((state) => state.setOpen);
+  const allowed = useRef(canCreateSession);
+  allowed.current = canCreateSession;
+  return useCallback(() => {
+    if (!allowed.current) return;
+    if (isMobile) void navigate(`/?project=${encodeURIComponent(projectName)}`);
+    else setOpen(true);
+  }, [isMobile, navigate, projectName, setOpen]);
+}
 
 interface ProjectBoardSearchState {
   query: string;
@@ -70,6 +88,10 @@ function useProjectHomeConfig(projectName: string) {
 export function ProjectHomeTitle({ projectName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
   const { projectId, config, projectsLoading } = useProjectHomeConfig(projectName);
+  const factoryFeature = useFactoryFeature();
+  const serverInfo = useServerInfo();
+  const { owner } = useFactoryProject(projectName);
+  const canEditIcon = (serverInfo !== "loading" && !factoryFeature) || owner;
   if (isMobile) return <h1 className="sr-only">{projectName}</h1>;
   return (
     <div className="flex min-w-0 items-center gap-3">
@@ -79,7 +101,9 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
         config={config}
         // The PATCH replaces the whole config, so editing waits until it loads.
         // A label-only folder (`projectId === null`) has no config to lose.
-        configReady={!projectsLoading && (projectId === null || config !== undefined)}
+        configReady={
+          canEditIcon && !projectsLoading && (projectId === null || config !== undefined)
+        }
         small
       />
       <h1 className="min-w-0 truncate text-xl font-medium text-foreground">{projectName}</h1>
@@ -91,17 +115,85 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
 /** The header's right-hand actions; phones add the project actions as the session page's icon buttons. */
 export function ProjectHomeHeaderActions({ projectName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
+  const { projectId, pending, error, canEdit, canCreateSession } = useFactoryProject(projectName);
+  const openComposer = useOpenProjectComposer(projectName, canCreateSession);
+  let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
+  if (pending || error) searchLabel = "Search project";
+  let createAction = null;
+  if (projectId !== null && canEdit) {
+    createAction = (
+      <FactoryProjectActions
+        key={projectId}
+        projectId={projectId}
+        onNewSession={canCreateSession ? openComposer : undefined}
+      />
+    );
+  } else if (canCreateSession) {
+    createAction = (
+      <ProjectNewSessionButton projectName={projectName} canCreateSession={canCreateSession} />
+    );
+  }
   return (
     <>
-      <ProjectBoardSearch />
-      <ProjectNewSessionButton projectName={projectName} />
+      <ProjectBoardSearch label={searchLabel} />
+      {createAction}
       {isMobile && <ProjectHomeActions projectName={projectName} />}
     </>
   );
 }
 
-/** Project settings, plus an overflow menu to rename or delete the project. */
+/**
+ * Project settings, plus an overflow menu to rename or delete the project. A Factory
+ * project someone shared with the caller isn't theirs to change, so those stay
+ * hidden; the flag check comes first so no Factory query runs while it's off.
+ */
 function ProjectHomeActions({ projectName }: { projectName: string }) {
+  const factoryFeature = useFactoryFeature();
+  const serverInfo = useServerInfo();
+  return serverInfo === "loading" || factoryFeature ? (
+    <FactoryProjectHomeActions projectName={projectName} />
+  ) : (
+    <ProjectHomeActionsMenu projectName={projectName} ownerActions />
+  );
+}
+
+function FactoryProjectHomeActions({ projectName }: { projectName: string }) {
+  const { owner, pending, error, retry } = useFactoryProject(projectName);
+  return (
+    <>
+      {!owner && pending && (
+        <Spinner aria-label="Checking project access" className="shrink-0 text-muted-foreground" />
+      )}
+      {!owner && !pending && error && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <MobileHeaderButton
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Retry project access"
+              className="text-muted-foreground"
+              onClick={retry}
+            >
+              <RefreshCwIcon />
+            </MobileHeaderButton>
+          </TooltipTrigger>
+          <TooltipContent>Project access unavailable. Retry.</TooltipContent>
+        </Tooltip>
+      )}
+      <ProjectHomeActionsMenu projectName={projectName} ownerActions={owner} />
+    </>
+  );
+}
+
+/** :param ownerActions: Whether to offer project settings, rename and delete. */
+function ProjectHomeActionsMenu({
+  projectName,
+  ownerActions,
+}: {
+  projectName: string;
+  ownerActions: boolean;
+}) {
   const isMobile = useIsMobileViewport();
   const navigate = useNavigate();
   const { projectId, config } = useProjectHomeConfig(projectName);
@@ -112,37 +204,37 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
     (_oldName, newName) => navigate(projectHomePath(newName), { replace: true }),
     () => navigate("/", { replace: true }),
   );
-  const setComposerOpen = useProjectComposerStore((state) => state.setOpen);
+  const { canCreateSession } = useFactoryProject(projectName);
+  const openComposer = useOpenProjectComposer(projectName, canCreateSession);
   useProjectHomePaletteCommands(
     projectName,
-    actions,
-    // As the New session button: the floating composer, or the full-screen one on phones.
-    useCallback(() => {
-      if (isMobile) void navigate(`/?project=${encodeURIComponent(projectName)}`);
-      else setComposerOpen(true);
-    }, [isMobile, navigate, projectName, setComposerOpen]),
+    ownerActions ? actions : null,
+    canCreateSession ? openComposer : null,
   );
   const buttonClass = cn("text-muted-foreground", isMobile && "mobile-touch-target");
   const iconClass = isMobile ? "size-5" : undefined;
   const itemClass = cn("mobile-touch-target", isMobile && "gap-2.5 px-2.5 py-2");
+  if (!ownerActions) return null;
   return (
     <div className={isMobile ? "contents" : "flex shrink-0 items-center gap-0.5"}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <MobileHeaderButton
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            aria-label="Project settings"
-            data-testid="project-home-settings"
-            className={buttonClass}
-            onClick={actions.openSettings}
-          >
-            <Settings2Icon className={iconClass} />
-          </MobileHeaderButton>
-        </TooltipTrigger>
-        <TooltipContent side="bottom">Project settings</TooltipContent>
-      </Tooltip>
+      {ownerActions && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <MobileHeaderButton
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Project settings"
+              data-testid="project-home-settings"
+              className={buttonClass}
+              onClick={actions.openSettings}
+            >
+              <Settings2Icon className={iconClass} />
+            </MobileHeaderButton>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">Project settings</TooltipContent>
+        </Tooltip>
+      )}
       {/* Non-modal on phones, as in the session header: a modal menu leaves itself the only touch target. */}
       <DropdownMenu
         modal={!isMobile}
@@ -171,10 +263,12 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
           onCloseAutoFocus={actions.onCloseAutoFocus}
         >
           {isMobile && <SessionMenuHeader title={projectName} />}
-          <DropdownMenuItem className={itemClass} onSelect={actions.openRename}>
-            <PencilIcon className="size-3.5" />
-            Rename project
-          </DropdownMenuItem>
+          {ownerActions && (
+            <DropdownMenuItem className={itemClass} onSelect={actions.openRename}>
+              <PencilIcon className="size-3.5" />
+              Rename project
+            </DropdownMenuItem>
+          )}
           {actions.mute && (
             <DropdownMenuItem
               className={itemClass}
@@ -190,15 +284,19 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
               {actions.mute.muted ? "Unmute project" : "Mute project"}
             </DropdownMenuItem>
           )}
-          <DropdownMenuSeparator />
-          <DropdownMenuItem
-            className={itemClass}
-            variant="destructive"
-            onSelect={actions.openDelete}
-          >
-            <Trash2Icon className="size-3.5" />
-            Delete project
-          </DropdownMenuItem>
+          {ownerActions && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                className={itemClass}
+                variant="destructive"
+                onSelect={actions.openDelete}
+              >
+                <Trash2Icon className="size-3.5" />
+                Delete project
+              </DropdownMenuItem>
+            </>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
       {dialogs}
@@ -207,7 +305,7 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
 }
 
 /** Filters the board to matching cards. Desktop only; the phone header has no room. */
-export function ProjectBoardSearch() {
+export function ProjectBoardSearch({ label = "Filter sessions" }: { label?: string }) {
   const isMobile = useIsMobileViewport();
   const query = useProjectBoardSearchStore((state) => state.query);
   const setQuery = useProjectBoardSearchStore((state) => state.setQuery);
@@ -224,8 +322,8 @@ export function ProjectBoardSearch() {
         type="search"
         value={query}
         onChange={(event) => setQuery(event.target.value)}
-        placeholder="Filter sessions…"
-        aria-label="Filter sessions"
+        placeholder={`${label}…`}
+        aria-label={label}
         data-testid="project-board-search"
         className="pr-8 pl-8 [&::-webkit-search-cancel-button]:appearance-none"
       />
@@ -253,11 +351,18 @@ export function ProjectBoardSearch() {
  * full-screen project composer instead, since it moves its pickers into the
  * header.
  */
-export function ProjectNewSessionButton({ projectName }: { projectName: string }) {
+export function ProjectNewSessionButton({
+  projectName,
+  canCreateSession,
+}: {
+  projectName: string;
+  canCreateSession: boolean;
+}) {
   const isMobile = useIsMobileViewport();
-  const navigate = useNavigate();
+  const openComposer = useOpenProjectComposer(projectName, canCreateSession);
   const open = useProjectComposerStore((state) => state.open);
   const setOpen = useProjectComposerStore((state) => state.setOpen);
+  if (!canCreateSession) return null;
   if (isMobile) {
     // A button, not a link: the phone header's button group hides itself when it holds no button.
     return (
@@ -266,7 +371,7 @@ export function ProjectNewSessionButton({ projectName }: { projectName: string }
         aria-label="New session"
         data-testid="project-new-session-button"
         className="mobile-touch-target text-muted-foreground"
-        onClick={() => navigate(`/?project=${encodeURIComponent(projectName)}`)}
+        onClick={openComposer}
       >
         <MessageCirclePlusIcon className="size-5" />
       </MobileHeaderButton>
@@ -276,7 +381,7 @@ export function ProjectNewSessionButton({ projectName }: { projectName: string }
     <Button
       aria-expanded={open}
       data-testid="project-new-session-button"
-      onClick={() => setOpen(!open)}
+      onClick={() => (open ? setOpen(false) : openComposer())}
     >
       <MessageCirclePlusIcon />
       New session
