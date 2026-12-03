@@ -24,6 +24,7 @@ import math
 import os
 import re
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -71,12 +72,9 @@ Object.defineProperty(navigator, "userAgentData", { value: { platform: "macOS" }
 """
 
 
-@pytest.fixture
-def panes_session(
-    live_server: str, tmp_path_factory: pytest.TempPathFactory
-) -> Iterator[tuple[str, str]]:
-    """A terminal-first session bound to the runner; the runner starts its agent terminal."""
-    respawned_runner = _ensure_runner_online(live_server, tmp_path_factory)
+@contextmanager
+def _terminal_first_session(live_server: str) -> Iterator[str]:
+    """A terminal-first session bound to the runner, deleted on exit."""
     bundle = bundle_files({f"{_AGENT_NAME}.yaml": _AGENT_YAML.encode()})
     created = post_session_bundle(httpx.post, f"{live_server}/v1/sessions", bundle, timeout=10.0)
     created.raise_for_status()
@@ -90,9 +88,21 @@ def panes_session(
             json={"labels": {"omnigent.ui": "terminal"}},
             timeout=10.0,
         ).raise_for_status()
-        yield live_server, session_id
+        yield session_id
     finally:
         httpx.delete(f"{live_server}/v1/sessions/{session_id}", timeout=10.0)
+
+
+@pytest.fixture
+def panes_session(
+    live_server: str, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[tuple[str, str]]:
+    """A terminal-first session bound to the runner; the runner starts its agent terminal."""
+    respawned_runner = _ensure_runner_online(live_server, tmp_path_factory)
+    try:
+        with _terminal_first_session(live_server) as session_id:
+            yield live_server, session_id
+    finally:
         if respawned_runner is not None:
             respawned_runner.terminate()
             respawned_runner.wait(timeout=10)
@@ -632,3 +642,66 @@ def test_a_floating_pane_maximizes_on_a_double_click_away_from_its_move_handle(
     expect(panes.locator("[data-pane-zoomed]")).to_have_count(1, timeout=10_000)
     assert page.evaluate("window.__lifted") is False
     _capture_both_schemes(page, "pane-maximized")
+
+
+# Every frame, each visible pane's session against the column's: where they differ, a pane
+# painted in another session's card.
+_RECORD_PANE_SESSIONS = """() => {
+  window.__mismatchedFrames = [];
+  window.__recording = true;
+  const owner = (element) =>
+    element.closest("[data-terminal-focus-surface]")?.getAttribute("data-terminal-focus-surface")
+      .split(":").pop();
+  const sample = () => {
+    if (!window.__recording) return;
+    const column = document.querySelector("main[data-session-id]")?.dataset.sessionId;
+    for (const pane of document.querySelectorAll("[data-terminal-pane]")) {
+      if (!pane.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+      const session = owner(pane);
+      if (session && session !== column) {
+        window.__mismatchedFrames.push({ column, pane: session });
+        break;
+      }
+    }
+    requestAnimationFrame(sample);
+  };
+  requestAnimationFrame(sample);
+}"""
+
+
+def test_a_warm_switch_paints_each_split_in_its_own_sessions_column(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """Clicking between a split session in Chat and a lone one, and back, shows each session's
+    panes only in its own column, on every frame, even on a slow machine."""
+    base_url, split_id = panes_session
+    with _terminal_first_session(base_url) as lone_id:
+        _open(page, base_url, split_id, floating=True)
+        _select_view(page, "terminal")
+        panes = _main_panes(page)
+        agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+        _split_from(page, panes, agent)
+        _select_view(page, "chat")
+        expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=30_000)
+        page.locator(f'a[href$="/c/{lone_id}"]').first.click()
+        _select_view(page, "chat")
+        page.locator(f'a[href$="/c/{split_id}"]').first.click()
+        expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=30_000)
+
+        # A slower CPU stretches the switch, so a frame that pairs them wrongly lasts long enough
+        # to be seen.
+        cdp = page.context.new_cdp_session(page)
+        cdp.send("Emulation.setCPUThrottlingRate", {"rate": 4})
+        page.evaluate(_RECORD_PANE_SESSIONS)
+        for session_id in (lone_id, split_id):
+            page.locator(f'a[href$="/c/{session_id}"]').first.click()
+            expect(page).to_have_url(re.compile(f"/c/{session_id}"), timeout=30_000)
+            expect(page.locator(f'main[data-session-id="{session_id}"]')).to_have_count(
+                1, timeout=30_000
+            )
+            page.wait_for_timeout(1_500)
+        page.evaluate("window.__recording = false")
+        cdp.send("Emulation.setCPUThrottlingRate", {"rate": 1})
+        mismatched = page.evaluate("window.__mismatchedFrames")
+        assert mismatched == [], mismatched[:3]
+        expect(panes.locator("[data-chat-pane-body]")).to_be_visible()
