@@ -75,7 +75,12 @@ from omnigent.factory.signoffs import (
     pending_sign_offs,
 )
 from omnigent.factory.stages import CANCELLED, DONE, Stage, Stages, project_stages
-from omnigent.factory.ticket_outputs import OUTPUT_EVENT, linked_pull_requests, output_events
+from omnigent.factory.ticket_outputs import (
+    OUTPUT_EVENT,
+    OUTPUT_URL_MAX_CHARS,
+    linked_pull_requests,
+    output_events,
+)
 from omnigent.factory.ticket_store import (
     EVENT_PAGE_MAX,
     FILTER_COUNT_LANES_MAX,
@@ -274,6 +279,21 @@ def _scanned(
         ", ".join(rules),
     )
     return stored[:max_chars]
+
+
+def _outputs(
+    caller: FactoryCaller, outputs: Sequence[Mapping[str, Any]]
+) -> list[tuple[str, dict[str, Any]]]:
+    """The output events for *outputs*. An agent's link must pass the secret scan whole,
+    since a redacted link wouldn't open."""
+    events = output_events(outputs)
+    for index, (_, payload) in enumerate(events):
+        url = payload["url"]
+        if _scanned(caller, f"output:{index}", url, OUTPUT_URL_MAX_CHARS, []) != url:
+            raise _invalid(
+                "A pull request link cannot be stored because it matched the secret scan"
+            )
+    return events
 
 
 def _scanned_labels(
@@ -799,7 +819,7 @@ def update_ticket(
     if removed & {label["key"] for label in added}:
         raise _invalid("A label key can't be both added and removed")
     related = _related(ticket_key, related_ids) if related_ids is not None else None
-    linked = output_events(outputs)
+    linked = _outputs(caller, outputs)
     answering = comment is not None and _answers_person(factory, caller, ticket_key)
     default = (
         _agent_default(factory, caller, audience, final=final, answering=answering)
@@ -917,7 +937,7 @@ def comment_on_ticket(
     :returns: The ticket and the comment.
     """
     require_level(caller, LEVEL_EDIT)
-    linked = output_events(outputs)
+    linked = _outputs(caller, outputs)
     answering = _answers_person(factory, caller, ticket_id)
     default = _agent_default(factory, caller, audience, final=final, answering=answering)
     text = _text(text, "comment", COMMENT_MAX_CHARS)
