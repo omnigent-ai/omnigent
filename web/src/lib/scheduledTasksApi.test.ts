@@ -476,6 +476,18 @@ describe("createScheduledTask", () => {
     expect(bodies[1]).not.toHaveProperty("project_id");
   });
 
+  it("sends a state only for a draft", async () => {
+    fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
+    const base = { name: "n", prompt: "", rrule: "FREQ=DAILY", agentId: "ag_1" };
+    await createScheduledTask(base);
+    await createScheduledTask({ ...base, state: "active" });
+    await createScheduledTask({ ...base, state: "paused" });
+    const bodies = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body));
+    expect(bodies[0]).not.toHaveProperty("state");
+    expect(bodies[1]).not.toHaveProperty("state");
+    expect(bodies[2].state).toBe("paused");
+  });
+
   it("sends a saved workflow in place of a prompt, and reads it back", async () => {
     const workflowId = "0123456789abcdef0123456789abcdef";
     fetchMock.mockResolvedValue(

@@ -3,6 +3,7 @@ import { showToast } from "@/components/ui/toast";
 import { automationPagePath } from "@/lib/automationFromSession";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useNavigate } from "@/lib/routing";
+import { automationCreatedMessage } from "@/lib/scheduledTasksApi";
 import type { Space, SpaceAutomation } from "@/spaces/api/spaceApi";
 import { composeSpaceContextPrompt } from "@/spaces/host/spacePages";
 
@@ -59,7 +60,7 @@ export function CreateSpaceAutomationDialog({
         initialPrompt={draft.prompt}
         initialSchedule={draft.schedule}
         onCreated={(task) => {
-          showToast("Automation created");
+          showToast(automationCreatedMessage(task));
           navigate(automationPagePath(info, task));
         }}
       />

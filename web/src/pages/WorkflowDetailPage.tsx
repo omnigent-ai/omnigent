@@ -59,6 +59,7 @@ import { UNSHAREABLE_WORKFLOW_MESSAGE, workflowSharingAvailable } from "@/lib/pe
 import { Link, useNavigate, useParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { currentPlan, planDescription, planSteps } from "@/lib/sessionJournal";
+import { automationCreatedMessage } from "@/lib/scheduledTasksApi";
 import { ApiError } from "@/lib/sessionsApi";
 import { useChatStore } from "@/store/chatStore";
 
@@ -510,7 +511,7 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
           initialName={workflow.name}
           lockedWorkflow={summary}
           onCreated={(task) => {
-            showToast("Automation created");
+            showToast(automationCreatedMessage(task));
             navigate(automationPagePath(info, task));
           }}
         />

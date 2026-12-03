@@ -177,6 +177,8 @@ const AUTOMATION_COST_LIMIT_HELP =
   "Each run gets a fresh budget, including when continuing an existing session: its recorded spend at the start of the run plus this amount. Reaching that threshold blocks further model requests and tool calls, but an in-progress response can overshoot it. Leave blank for no automation cost limit. Changes apply to future runs.";
 const AUTOMATION_NOTIFICATIONS_HELP =
   "Turn off to mute the sessions this automation starts: no notifications or unread badges for you. Approval requests still show. A change applies to new sessions and to the session the automation continues; other existing sessions keep their setting.";
+/** The name a draft saved without one gets, so it can be found and renamed later. */
+const UNTITLED_DRAFT_NAME = "Untitled draft";
 const KEPT_SESSION_MUTE_FAILED =
   "Saved, but couldn't update the notifications of the session this automation keeps. Save again to retry.";
 // True when sending `body` would leave `task` as it is.
@@ -1181,6 +1183,11 @@ export function CreateScheduledTaskDialog({
     workflowsEnabled && info !== "loading" && info.session_create_workflow_id === true;
   // The server stores a schedule's workflow and writes its prompt, even with workflows off here.
   const scheduledWorkflowSupported = info !== "loading" && info.scheduled_task_workflow_id === true;
+  // A draft saves paused, so a new one may leave out its name and instructions, and so may an
+  // edit of a paused automation. The server refuses to run or resume one without instructions.
+  const draftsSupported = info !== "loading" && info.scheduled_task_drafts === true;
+  const offersSaveAsDraft = draftsSupported && !isEdit;
+  const editsDraft = draftsSupported && editingTask?.state === "paused";
   // The prompt when no trigger form is open: as typed, or an older trigger's instructions
   // inside its saved template text, whose creation call follows the workflow they run.
   const syncedFreeTextPrompt = syncTriggerWorkflowId(
@@ -1507,6 +1514,8 @@ export function CreateScheduledTaskDialog({
         permissionSelectValue);
   // Set across the whole submit, which may first find or create a project.
   const [submitting, setSubmitting] = useState(false);
+  // Whether the submit in flight saves a draft, so only its button shows the spinner.
+  const [savingDraft, setSavingDraft] = useState(false);
   // Changes on every open and close. A Save from an earlier opening, such as one still in
   // flight when Cancel was clicked, finishes its requests but leaves this opening's state alone.
   const openingRef = useRef(0);
@@ -1604,12 +1613,14 @@ export function CreateScheduledTaskDialog({
   const scheduleReason = hiddenTriggerScheduleNeedsReplacement
     ? "Use a supported schedule."
     : scheduleError;
-  // Why Save is off, in dialog order; the disabled button explains the first.
-  const submitBlockers = [
+  // Why Save is off, in dialog order; the disabled button explains the first. A draft may
+  // leave out its name and plain instructions, but not a trigger's required fields.
+  const blockersFor = (asDraft: boolean) => [
     curationPending && "Loading…",
-    name.trim() === "" && "Enter a name in the field at the top.",
+    !asDraft && name.trim() === "" && "Enter a name in the field at the top.",
     scheduleInTopRow && scheduleReason,
     missingInstructions &&
+      !(asDraft && trigger === null) &&
       (trigger === null
         ? "Add instructions."
         : "Fill in the trigger's required fields and instructions."),
@@ -1633,9 +1644,12 @@ export function CreateScheduledTaskDialog({
     pollingBlockedReason,
     workerSettings !== null && workerHarnessSettings.blockedReason,
   ];
-  const submitBlockedReason =
-    submitBlockers.find((reason): reason is string => Boolean(reason)) ?? null;
+  const firstBlocker = (blockers: ReturnType<typeof blockersFor>) =>
+    blockers.find((reason): reason is string => Boolean(reason)) ?? null;
+  const submitBlockedReason = firstBlocker(blockersFor(editsDraft));
   const canSubmit = !mutationPending && submitBlockedReason === null;
+  const draftBlockedReason = offersSaveAsDraft ? firstBlocker(blockersFor(true)) : null;
+  const canSaveDraft = offersSaveAsDraft && !mutationPending && draftBlockedReason === null;
   // Problems that disable Save but whose explanation or fix lives under Advanced settings.
   const advancedBlocksSubmit =
     !curationPending &&
@@ -1776,11 +1790,13 @@ export function CreateScheduledTaskDialog({
     onOpenChange(next);
   }
 
-  async function handleSubmit() {
-    if (!canSubmit) return;
+  async function handleSubmit({ asDraft = false }: { asDraft?: boolean } = {}) {
+    if (!(asDraft ? canSaveDraft : canSubmit)) return;
     if (!editingTask && effectiveAgentId === null) return;
+    const draftRules = asDraft || editsDraft;
     setError(null);
     setSubmitting(true);
+    setSavingDraft(asDraft);
     const opening = openingRef.current;
     const isCurrentOpening = () => openingRef.current === opening;
     try {
@@ -1805,7 +1821,7 @@ export function CreateScheduledTaskDialog({
         ? retriesShown && maxRetries !== (editingTask.maxRetries ?? 0)
         : retriesSupported;
       const input = {
-        name: name.trim(),
+        name: name.trim() || (draftRules ? UNTITLED_DRAFT_NAME : ""),
         prompt: systemPrompt === null ? effectivePrompt.trim() : effectivePrompt,
         // An untouched schedule keeps its stored spelling, so the pending run isn't rescheduled.
         rrule: editingTask?.rrule && scheduleUnchanged ? editingTask.rrule : buildRRule(schedule),
@@ -1896,6 +1912,7 @@ export function CreateScheduledTaskDialog({
           ...input,
           ...projectInput,
           ...(fromSession ? { sourceSessionId: fromSession.id } : {}),
+          ...(asDraft ? { state: "paused" as const } : {}),
           agentId: effectiveAgentId,
           // Include an override only when the agent supports model/effort AND the
           // user picked a non-default value; an unselected control is omitted so
@@ -3086,6 +3103,25 @@ export function CreateScheduledTaskDialog({
           >
             Cancel
           </Button>
+          {offersSaveAsDraft && (
+            <DisabledActionTooltip
+              reason={draftBlockedReason ?? undefined}
+              label="Save as draft"
+              className="flex-col sm:flex-row"
+              delayDuration={0}
+            >
+              <Button
+                variant="outline"
+                onClick={() => void handleSubmit({ asDraft: true })}
+                loading={mutationPending && savingDraft}
+                disabled={!canSaveDraft}
+                data-testid="create-scheduled-task-save-draft"
+                componentId="tasks.scheduled.save_draft"
+              >
+                Save as draft
+              </Button>
+            </DisabledActionTooltip>
+          )}
           <DisabledActionTooltip
             reason={submitBlockedReason ?? undefined}
             label={isEdit ? "Save changes" : "Create"}
@@ -3093,8 +3129,8 @@ export function CreateScheduledTaskDialog({
             delayDuration={0}
           >
             <Button
-              onClick={handleSubmit}
-              loading={mutationPending}
+              onClick={() => void handleSubmit()}
+              loading={mutationPending && !savingDraft}
               disabled={!canSubmit}
               data-testid="create-scheduled-task-submit"
               componentId="tasks.scheduled.save"

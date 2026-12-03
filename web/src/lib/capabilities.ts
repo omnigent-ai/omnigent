@@ -313,6 +313,11 @@ export interface ServerInfo {
    */
   scheduled_task_workflow_id?: boolean;
   /**
+   * Scheduled task creates accept `state: "paused"` to save a draft, which may have no
+   * instructions until it is resumed; older servers reject the field.
+   */
+  scheduled_task_drafts?: boolean;
+  /**
    * True when a session create (and so ``sys_session_create``) accepts
    * ``permission_mode``. Older servers ignore the field, so trigger templates
    * write a worker mode only here. Fails to ``false``.
@@ -640,6 +645,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   session_create_workflow_id: false,
   scheduled_task_mcp_services: false,
   scheduled_task_workflow_id: false,
+  scheduled_task_drafts: false,
   scheduled_task_source_sessions: false,
   scheduled_task_subhour: false,
   scheduled_task_subhour_new_sandbox: false,
@@ -847,6 +853,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           session_create_workflow_id: data.session_create_workflow_id === true,
           scheduled_task_mcp_services: data.scheduled_task_mcp_services === true,
           scheduled_task_workflow_id: data.scheduled_task_workflow_id === true,
+          scheduled_task_drafts: data.scheduled_task_drafts === true,
           scheduled_task_source_sessions: data.scheduled_task_source_sessions === true,
           scheduled_task_subhour: data.scheduled_task_subhour === true,
           scheduled_task_subhour_new_sandbox: data.scheduled_task_subhour_new_sandbox === true,
