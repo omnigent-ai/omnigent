@@ -24,21 +24,10 @@ vi.mock("@/lib/pullRequestRpc", () => ({
 
 import {
   GITHUB_NATIVE_STACK_SOURCE,
+  nativeStackAnswerFromWire,
   nativeStackMembers,
-  type NativeStackReadAnswer,
   readStackSource,
 } from "./nativeStackHost";
-import { memberFromWire, nativeStackFromWire } from "./nativeStackWire";
-
-/** A stack read as another member's record gives one, with its members' details. */
-function nativeStackAnswerFromWire(wire: {
-  viewer: string;
-  supported?: boolean;
-  native_stack: unknown;
-}): NativeStackReadAnswer | undefined {
-  const answer = nativeStackFromWire(wire.native_stack, memberFromWire);
-  return answer && { viewer: wire.viewer, answer };
-}
 
 // A member as the shell's stack members shaping gives it.
 const member = (number: number) => ({
