@@ -17,7 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
-import { isKeyOwningOverlayOpen } from "@/lib/hotkeys";
+import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import {
@@ -111,7 +111,12 @@ function FactoryProjectHome({
   useEffect(() => {
     if (ticketId === null) return;
     function closeOnEscape(event: KeyboardEvent) {
-      if (event.key === "Escape" && !event.defaultPrevented && !isKeyOwningOverlayOpen()) {
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        !isKeyOwningOverlayOpen() &&
+        !(event.target instanceof HTMLElement && isTextEntry(event.target))
+      ) {
         closePanel();
       }
     }
@@ -126,7 +131,7 @@ function FactoryProjectHome({
       </div>
     );
   }
-  if (settings.isError) {
+  if (settings.isError && settings.data === undefined) {
     return (
       <div role="alert" className="flex flex-1 flex-col items-center gap-3 p-6">
         <p className="text-muted-foreground">Couldn’t load this project’s board.</p>
@@ -275,7 +280,7 @@ function TicketLane({
       // Both read the same page of the stage, so each card gets its read marker.
       const [tickets, reads] = await Promise.all([
         listTickets(projectId, stage.id, pageParam),
-        getReadState(projectId, stage.id, pageParam),
+        getReadState(projectId, stage.id, pageParam).catch(() => ({ data: [], next_cursor: null })),
       ]);
       return {
         tickets: tickets.data,
@@ -294,7 +299,7 @@ function TicketLane({
           className="m-2 size-4 text-muted-foreground"
           aria-label={`Loading ${stage.name}`}
         />
-      ) : lane.isError ? (
+      ) : lane.isError && lane.data === undefined ? (
         <div role="alert" className="flex flex-col items-start gap-2 px-1.5 text-sm">
           <span className="text-muted-foreground">Couldn’t load these tickets.</span>
           <Button variant="outline" size="xs" onClick={() => void lane.refetch()}>
@@ -308,6 +313,14 @@ function TicketLane({
           selectedTicketId={selectedTicketId}
           emptyLabel="No tickets"
         />
+      )}
+      {lane.isError && lane.data !== undefined && (
+        <div role="alert" className="px-1.5 text-sm text-muted-foreground">
+          Couldn’t refresh these tickets.
+          <Button variant="ghost" size="xs" onClick={() => void lane.refetch()}>
+            Try again
+          </Button>
+        </div>
       )}
       {lane.hasNextPage && (
         <Button

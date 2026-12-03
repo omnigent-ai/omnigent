@@ -29,10 +29,11 @@ export function useFactoryProject(projectName: string): {
 } {
   const featureOn = useFactoryFeature();
   const projects = useProjects({ enabled: featureOn });
-  const ownId = featureOn
-    ? (projects.data?.find((project) => project.name === projectName)?.id ?? null)
-    : null;
-  const lookShared = featureOn && projects.isSuccess && ownId === null;
+  const ownProject = featureOn
+    ? projects.data?.find((project) => project.name === projectName)
+    : undefined;
+  const ownId = ownProject?.id ?? null;
+  const lookShared = featureOn && projects.data !== undefined && ownProject === undefined;
   const shared = useQuery({
     queryKey: ["factory-shared-project", projectName],
     queryFn: () => findSharedProject(projectName),
@@ -48,17 +49,19 @@ export function useFactoryProject(projectName: string): {
     staleTime: 30_000,
   });
   const unavailable = settings.error instanceof ApiError && settings.error.status === 404;
+  const denied =
+    settings.error instanceof ApiError && [401, 403, 404].includes(settings.error.status);
   return {
-    projectId: featureOn && settings.isSuccess ? candidateId : null,
+    projectId: featureOn && settings.data !== undefined && !denied ? candidateId : null,
     pending:
       featureOn &&
       (projects.isPending ||
         (lookShared && shared.isPending) ||
         (candidateId !== null && settings.isPending)),
     error: featureOn
-      ? (projects.error ??
-        (lookShared ? shared.error : null) ??
-        (unavailable ? null : settings.error))
+      ? ((projects.data === undefined ? projects.error : null) ??
+        (lookShared && shared.data === undefined ? shared.error : null) ??
+        (!unavailable && (settings.data === undefined || denied) ? settings.error : null))
       : null,
     retry: () => {
       if (projects.isError) void projects.refetch();

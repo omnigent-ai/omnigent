@@ -4,8 +4,10 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { factoryKeys } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
+import { eventSummary } from "./FactoryTicketPanel";
 import { useProjectBoardSearchStore } from "./ProjectHomeHeader";
 
 vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: vi.fn() }));
@@ -201,6 +203,7 @@ function renderHome(factory: boolean, entry = "/projects/Payments") {
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
+  return client;
 }
 
 function factoryRequests(recorded: Recorded[]): string[] {
@@ -511,5 +514,140 @@ describe("Factory board cursor and draft handling", () => {
     expect(recorded.map((request) => request.path)).toContain(
       `/v1/projects/${PROJECT_ID}/tickets/search?q=login+redirect&after=search-next`,
     );
+  });
+});
+
+describe("Factory board background refresh", () => {
+  it.each([
+    { resource: "settings", owned: true },
+    { resource: "projects", owned: true },
+    { resource: "settings", owned: false },
+    { resource: "projects", owned: false },
+    { resource: "shared", owned: false },
+  ])(
+    "preserves a comment draft on a transient $resource failure (owned=$owned)",
+    async ({ resource, owned }) => {
+      let unavailable = false;
+      serve({
+        owned,
+        level: LEVEL_EDIT,
+        override: (_method, path) =>
+          unavailable &&
+          path ===
+            (resource === "settings"
+              ? `/v1/projects/${PROJECT_ID}/factory`
+              : resource === "shared"
+                ? "/v1/factory/shared-projects"
+                : "/v1/sessions/projects")
+            ? [500, { error: { message: "Temporarily unavailable" } }]
+            : undefined,
+      });
+      const client = renderHome(true);
+      const panel = await openTicketCard();
+      const draft = await within(panel).findByRole("textbox", { name: "Comment" });
+      fireEvent.change(draft, { target: { value: "Keep this unsent comment" } });
+      unavailable = true;
+      await act(async () => {
+        await client.invalidateQueries({
+          queryKey:
+            resource === "settings"
+              ? factoryKeys.settings(PROJECT_ID)
+              : resource === "shared"
+                ? ["factory-shared-project"]
+                : ["projects"],
+        });
+      });
+      expect(screen.getByRole("textbox", { name: "Comment" })).toBe(draft);
+      expect(draft).toHaveValue("Keep this unsent comment");
+    },
+  );
+
+  it.each([403, 404])("removes the board when settings refetch returns %s", async (status) => {
+    let denied = false;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        denied && path.endsWith("/factory")
+          ? [status, { error: { message: "No access" } }]
+          : undefined,
+    });
+    const client = renderHome(true);
+    await openTicketCard();
+    denied = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    await waitFor(() => expect(screen.queryByTestId("factory-ticket-board")).toBeNull());
+    expect(screen.queryByRole("textbox", { name: "Comment" })).toBeNull();
+    if (status === 404) expect(screen.getByTestId("sessions-board")).toBeInTheDocument();
+    else expect(screen.getByRole("alert")).toBeInTheDocument();
+  });
+});
+
+describe("Factory board retained state", () => {
+  it("keeps a legacy own project instead of selecting a shared project with the same name", async () => {
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      override: (_method, path) =>
+        path === "/v1/sessions/projects" ? [200, [{ id: null, name: "Payments" }]] : undefined,
+    });
+    renderHome(true);
+    expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
+    expect(factoryRequests(recorded)).toEqual([]);
+  });
+
+  it("keeps ticket cards readable when read markers fail", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_method, path) => (path.endsWith("/read-state") ? [500, {}] : undefined),
+    });
+    renderHome(true);
+    expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toBeInTheDocument();
+  });
+
+  it("keeps loaded cards on a failed lane refresh", async () => {
+    let unavailable = false;
+    serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_method, path) =>
+        unavailable && path.endsWith("/tickets") ? [500, {}] : undefined,
+    });
+    const client = renderHome(true);
+    const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+    unavailable = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
+    });
+    expect(screen.getByRole("link", { name: /Fix the login redirect/ })).toBe(card);
+  });
+
+  it("keeps Escape inside a comment draft, and closes the panel when pressed outside text entry", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    const panel = await openTicketCard();
+    const draft = await within(panel).findByRole("textbox", { name: "Comment" });
+    fireEvent.change(draft, { target: { value: "Keep this draft" } });
+    fireEvent.keyDown(draft, { key: "Escape" });
+    expect(draft).toHaveValue("Keep this draft");
+    expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+  });
+});
+
+describe("ticket update activity summaries", () => {
+  it.each([
+    { payload: { stage: { name: "Done" } }, expected: "moved it to Done" },
+    {
+      payload: { changes: { title: "New title", description: "More context" } },
+      expected: "changed the title, description",
+    },
+    { payload: {}, expected: "updated the ticket" },
+  ])("describes $expected", ({ payload, expected }) => {
+    expect(eventSummary({ ...events[0], kind: "updated", payload })).toBe(expected);
   });
 });
