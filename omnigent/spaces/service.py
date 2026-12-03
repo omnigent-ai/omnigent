@@ -131,11 +131,6 @@ OPENED_REFRESH_S = 3600
 MAX_COPIED_RECORDS = 2000
 MAX_COPY_PAGES = 64
 MAX_SESSION_SPACES = 20
-# How long a deleted space stays restorable (the undo offered right after deleting). Its files
-# and sharing are kept that long, then purged by the spaces' own requests.
-SPACE_RESTORE_WINDOW_S = 60 * 60
-# Trashed spaces one request purges at most, so a request's work stays bounded.
-_PURGE_PER_CALL = 8
 # The most a space's first description may take, as JSON (a document holds 32 KiB, and JSON
 # escapes control and non-ASCII characters, so the bound is on the encoded size).
 MAX_DRAFT_DESCRIPTION_BYTES = 16 * 1024
@@ -807,10 +802,8 @@ class SpaceService:
         space = self.store.get(app_id)
         if space is None:
             # Deleting a space can't reach the folders other users keep for it; each goes
-            # the next time its user asks for the space. A trashed space keeps them for a
-            # restore, and they go when it is purged.
-            if self._gone(app_id):
-                self._forget_own(app_id)
+            # the next time its user asks for the space.
+            self._forget_own(app_id)
             raise NotFound("Space not found")
         permissions = self.access.permissions(self.viewer.user_id, space)
         if not permissions.read:
@@ -847,14 +840,6 @@ class SpaceService:
         if writing and not owned_by(space, self.viewer.user_id, self.viewer.registration):
             _mark_space_folders(files)
         return PrefixedFiles(files, f"{USER_SPACES_ROOT}/{space.id}")
-
-    def _gone(self, space_id: str) -> bool:
-        """Whether the space is neither live nor retained. Retained is read first: a restore
-        that lands between the two reads shows up as live, never as gone, and a space past its
-        window but not yet purged keeps its viewers' files until the purge."""
-        if self.store.retained(space_id):
-            return False
-        return self.store.get(space_id) is None
 
     def _forget_own(self, space_id: str) -> None:
         """Remove the viewer's folder for a space that no longer exists; best effort, and
@@ -1015,36 +1000,7 @@ class SpaceService:
                 with contextlib.suppress(Exception):
                     self.store.delete(space.id)
                 raise
-        self._purge_trash()
         return self._app(space, self.access.permissions(self.viewer.user_id, space))
-
-    def _purge_trash(self) -> None:
-        """Removes trashed spaces whose restore window has passed, with the sharing kept for
-        them. A bounded step on the spaces' own requests, as the store's other cleanups are."""
-        if not self.store.supports_restore:
-            return
-        try:
-            purged = self.store.purge_trash(
-                now=time.time(), before_purge=self.access.forget, limit=_PURGE_PER_CALL
-            )
-        except (StoreError, OSError):
-            _log.warning("could not purge trashed spaces", exc_info=True)
-            return
-        for space in purged:
-            # The owner's folder for the space and the purging viewer's go now; any other
-            # viewer's the next time they ask for it.
-            self._forget_folder_of(space.owner_id, space.owner_registration, space.id)
-            self._forget_own(space.id)
-
-    def _forget_folder_of(self, user_id: str, registration: str | None, space_id: str) -> None:
-        """Remove another user's folder for a purged space; best effort, as :meth:`_forget_own`."""
-        files = self.store.user_files(user_id, owner_registration=registration)
-        if not files.supports_delete:
-            return
-        try:
-            files.delete_tree(f"{USER_SPACES_ROOT}/{space_id}")
-        except (StoreError, OSError):
-            _log.warning("could not remove a purged space's folder", exc_info=True)
 
     def _after_owned_write(self) -> None:
         """A write for the viewer's registration that lands after that account was deleted
@@ -1072,7 +1028,6 @@ class SpaceService:
 
         :returns: ``{"items", "next_cursor"}``.
         """
-        self._purge_trash()
         owned, next_cursor = self.store.list_owned_page(
             self.viewer.user_id,
             limit=_page_limit(limit, MAX_OWNED_PAGE_SIZE),
@@ -1170,29 +1125,19 @@ class SpaceService:
             if not owned_by(space, self.viewer.user_id, self.viewer.registration)
         ]
         permissions = self.access.permissions_many(self.viewer.user_id, others)
-        # A space in its restore window is kept with its entry and the viewer's folder, so a
-        # restore finds them; it is only hidden from the list meanwhile.
-        # Looked up again before anything is forgotten: a restore may have put it back meanwhile.
-        missing = {
-            item["space_id"]
-            for item in opened
-            if item["space_id"] not in found and not self._gone(item["space_id"])
-        }
-        kept = [
+        readable = [
             item
             for item in opened
-            if item["space_id"] in missing
-            or (item["space_id"] in found and permissions.get(item["space_id"], NO_ACCESS).read)
+            if item["space_id"] in found and permissions.get(item["space_id"], NO_ACCESS).read
         ]
-        readable = [item for item in kept if item["space_id"] in found]
-        if len(kept) != len(opened):
+        if len(readable) != len(opened):
             # Revoked, deleted or now the viewer's own: forget them.
             try:
-                self._save_shelf("opened", "all", current, {"items": kept})
+                self._save_shelf("opened", "all", current, {"items": readable})
             except (StoreError, OSError):
                 _log.warning("could not prune the opened spaces", exc_info=True)
             for item in opened:
-                if item["space_id"] not in found and item["space_id"] not in missing:
+                if item["space_id"] not in found:
                     self._forget_own(item["space_id"])
         # Newest first, then by ID; a cursor names the last entry returned, so entries pruned
         # between pages never shift the next page past one the viewer can open.
@@ -1295,7 +1240,7 @@ class SpaceService:
         lifecycle lock, which publishing and adoption also take, so another tab publishing
         or adopting it meanwhile keeps it.
 
-        :returns: ``{"id", "deleted", "restorable_until"}``; ``deleted`` false when it was kept.
+        :returns: ``{"id", "deleted"}``; ``deleted`` false when it was kept.
         """
         space, permissions = self._resolve(app_id)
         self._require(permissions, "manage")
@@ -1303,57 +1248,23 @@ class SpaceService:
             viewer = self._viewer_record(space)
             adopted = viewer is not None and isinstance(viewer.value.get("session_id"), str)
             if self._publication(space) is not None or adopted:
-                return {"id": app_id, "deleted": False, "restorable_until": None}
-            return self._remove(space)
+                return {"id": app_id, "deleted": False}
+            self.access.forget(space.id)
+            self.store.delete(space.id)
+        self._forget_own(space.id)
+        return {"id": app_id, "deleted": True}
 
     def delete(self, app_id: str) -> dict:
-        """Deletes the space for everyone, with its versions, data and comments.
-
-        Where the store can restore, the space is only trashed: :meth:`restore` brings it
-        back until ``restorable_until`` (epoch seconds), with its sharing. Elsewhere it is
-        gone at once, and ``restorable_until`` is ``None``.
-        """
+        """Deletes the space for everyone, with its versions, data and comments."""
         space, permissions = self._resolve(app_id)
         self._require(permissions, "manage")
-        return self._remove(space)
-
-    def _remove(self, space: Space) -> dict:
-        """Takes the space out of the live set; see :meth:`delete`. Only the owner gets the
-        restore window: a manager who isn't the owner deletes it outright."""
-        if self.store.supports_restore and owned_by(
-            space, self.viewer.user_id, self.viewer.registration
-        ):
-            keep_until = time.time() + SPACE_RESTORE_WINDOW_S
-            # The sharing stays with the trashed space: nothing reads it while it is trashed,
-            # and purge_trash drops it with the files.
-            self.store.trash(space.id, keep_until=keep_until)
-            return {"id": space.id, "deleted": True, "restorable_until": keep_until}
         # Grants first: a failed cleanup leaves the space there to delete again, rather
         # than grant rows for a space that's already gone.
         self.access.forget(space.id)
         self.store.delete(space.id)
         # The deleter's own folder for it now; everyone else's the next time they ask for it.
         self._forget_own(space.id)
-        return {"id": space.id, "deleted": True, "restorable_until": None}
-
-    def restore(self, app_id: str) -> dict:
-        """Brings back a space its owner deleted, within its restore window, with its files,
-        sharing and the viewer's space session as they were.
-
-        :raises NotFound: When it is not restorable by the viewer: not trashed, not theirs,
-            or its window has passed.
-        """
-        if not is_space_id(app_id) or not self.store.supports_restore:
-            raise NotFound("Space not found")
-        trashed = self.store.trashed(app_id)
-        if trashed is None or not owned_by(trashed, self.viewer.user_id, self.viewer.registration):
-            raise NotFound("Space not found")
-        # Notifies a deleted account's cleanup only after the space is back in its owner's index.
-        with self._writing_own_files():
-            restored = self.store.restore(app_id)
-        if restored is None:
-            raise NotFound("Space not found")
-        return self._app(restored, self.access.permissions(self.viewer.user_id, restored))
+        return {"id": app_id, "deleted": True}
 
     def copy(self, app_id: str, body: dict) -> dict:
         """Make a copy the viewer owns: the published revision, published again in the copy,

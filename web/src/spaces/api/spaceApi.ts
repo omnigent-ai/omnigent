@@ -50,11 +50,6 @@ export interface SpaceDraft {
   description: string;
 }
 
-/** What a delete left: `restorableUntil` (epoch seconds) while Undo can bring the space back. */
-export interface SpaceDeletion {
-  restorableUntil: number | null;
-}
-
 export type SpaceShareMode = "space" | "template";
 
 export interface SpaceContent {
@@ -532,33 +527,19 @@ export async function copySpace(
   );
 }
 
-function parseDeletion(body: unknown): SpaceDeletion {
-  const until = isRecord(body) ? body.restorable_until : undefined;
-  return { restorableUntil: typeof until === "number" ? until : null };
-}
-
-/**
- * Deletes the space for everyone. Needs manage access. Where the server can restore it, the
- * result says until when (`restorableUntil`); {@link restoreSpace} brings it back until then.
- */
-export async function deleteSpace(appId: string): Promise<SpaceDeletion> {
-  return parseDeletion(await spaceRequest(appPath(appId), { method: "DELETE" }));
-}
-
-/** Brings back a space the viewer deleted, while it is restorable. */
-export async function restoreSpace(appId: string): Promise<Space> {
-  return parseSpace(await spaceRequest(`${appPath(appId)}/restore`, { method: "POST" }));
+/** Deletes the space, with its data and versions, for everyone. Needs manage access. */
+export async function deleteSpace(appId: string): Promise<void> {
+  await spaceRequest(appPath(appId), { method: "DELETE" });
 }
 
 /**
  * Deletes a space only while nothing was built from it (never published, not taken by the
- * viewer's space session), checked on the server together with the delete. Resolves what the
- * delete left, or `null` when the space was kept.
+ * viewer's space session), checked on the server together with the delete. Resolves whether
+ * it was deleted.
  */
-export async function discardUnbuiltSpace(appId: string): Promise<SpaceDeletion | null> {
+export async function discardUnbuiltSpace(appId: string): Promise<boolean> {
   const body = await spaceRequest(`${appPath(appId)}?if_unbuilt=true`, { method: "DELETE" });
-  if (!isRecord(body) || body.deleted !== true) return null;
-  return parseDeletion(body);
+  return isRecord(body) && body.deleted === true;
 }
 
 export async function createSpaceRevision(

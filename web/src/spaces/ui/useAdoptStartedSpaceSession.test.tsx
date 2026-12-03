@@ -328,7 +328,7 @@ describe("a session started beside a space", () => {
   it("doesn't take an existing session the viewer opens instead for the space's", async () => {
     vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "board", published_revision: null }));
     vi.mocked(getSpaceSession).mockResolvedValue(null);
-    vi.mocked(discardUnbuiltSpace).mockResolvedValue({ restorableUntil: null });
+    vi.mocked(discardUnbuiltSpace).mockResolvedValue(true);
     rememberUnbuiltSpace("board");
     renderShell();
     fireEvent.click(screen.getByRole("button", { name: "Existing session" }));
@@ -344,7 +344,7 @@ describe("a session started beside a space", () => {
   it("doesn't take a session this tab created before the space's New session opened", async () => {
     vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "board", published_revision: null }));
     vi.mocked(getSpaceSession).mockResolvedValue(null);
-    vi.mocked(discardUnbuiltSpace).mockResolvedValue({ restorableUntil: null });
+    vi.mocked(discardUnbuiltSpace).mockResolvedValue(true);
     noteSessionCreatedHere("conv_old", "Earlier work");
     rememberUnbuiltSpace("board");
     renderShell();
@@ -376,7 +376,7 @@ describe("a session started beside a space", () => {
   it("doesn't take a session another create makes after the space's create failed", async () => {
     vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "board", published_revision: null }));
     vi.mocked(getSpaceSession).mockResolvedValue(null);
-    vi.mocked(discardUnbuiltSpace).mockResolvedValue({ restorableUntil: null });
+    vi.mocked(discardUnbuiltSpace).mockResolvedValue(true);
     rememberUnbuiltSpace("board");
     renderShell();
     fireEvent.click(screen.getByRole("button", { name: "Creating" }));
@@ -395,7 +395,7 @@ describe("a session started beside a space", () => {
     // built here, so a failed create mustn't mark it for deletion.
     vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "board", published_revision: null }));
     vi.mocked(getSpaceSession).mockResolvedValue(null);
-    vi.mocked(discardUnbuiltSpace).mockResolvedValue({ restorableUntil: null });
+    vi.mocked(discardUnbuiltSpace).mockResolvedValue(true);
     renderShell();
     fireEvent.click(screen.getByRole("button", { name: "Creating" }));
     noteSessionCreationFailed(pendingAttempt!);
@@ -436,7 +436,7 @@ describe("a session started beside a space", () => {
   it("deletes a space Build made when New session is left without sending it", async () => {
     vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "board", published_revision: null }));
     vi.mocked(getSpaceSession).mockResolvedValue(null);
-    vi.mocked(discardUnbuiltSpace).mockResolvedValue({ restorableUntil: null });
+    vi.mocked(discardUnbuiltSpace).mockResolvedValue(true);
     rememberUnbuiltSpace("board");
     renderShell();
     fireEvent.click(screen.getByRole("button", { name: "Elsewhere" }));
@@ -451,7 +451,7 @@ describe("a session started beside a space", () => {
         answerSessionLookup = resolve;
       }),
     );
-    vi.mocked(discardUnbuiltSpace).mockResolvedValue({ restorableUntil: null });
+    vi.mocked(discardUnbuiltSpace).mockResolvedValue(true);
     rememberUnbuiltSpace("board");
     renderShell();
     fireEvent.click(screen.getByRole("button", { name: "Elsewhere" }));

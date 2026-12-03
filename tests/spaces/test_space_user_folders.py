@@ -126,13 +126,9 @@ def test_the_viewer_secret_stays_in_the_spaces_shared_bookkeeping(spaces: Fixtur
     assert list(salt.rglob("*.json"))
 
 
-def test_a_deleted_spaces_folders_wait_for_its_purge_then_go_as_their_users_ask(
-    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+def test_a_deleted_spaces_folder_goes_the_next_time_its_user_asks_for_it(
+    spaces: Fixture,
 ) -> None:
-    import omnigent.spaces.service as service_module
-
-    # The restore window has passed by the time the space is purged.
-    monkeypatch.setattr(service_module, "SPACE_RESTORE_WINDOW_S", 0)
     app = published(spaces)
     spaces.access.share(app, 2, READ)
     owner, viewer = spaces.service(1), spaces.service(2)
@@ -146,12 +142,7 @@ def test_a_deleted_spaces_folders_wait_for_its_purge_then_go_as_their_users_ask(
     assert user_folder(spaces, 2, app)
 
     owner.delete(app["id"])
-    # Kept while the space is trashed, so a restore brings it back with them.
-    assert user_folder(spaces, 1, app)
-    assert user_folder(spaces, 2, app)
-    # The purge the deleter's next request runs drops the deleter's own folder; the viewer's
-    # goes the next time they ask for the space.
-    owner.list_owned()
+    # The deleter's own folder goes with the space; the viewer's stays until they ask.
     assert not user_folder(spaces, 1, app)
     assert user_folder(spaces, 2, app)
     with pytest.raises(NotFound):
@@ -160,14 +151,10 @@ def test_a_deleted_spaces_folders_wait_for_its_purge_then_go_as_their_users_ask(
 
 
 def test_an_opened_space_deleted_since_loses_its_folder_when_the_list_prunes_it(
-    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+    spaces: Fixture,
 ) -> None:
-    import omnigent.spaces.service as service_module
     from tests.spaces.test_space_opened import UnlistedAccess
 
-    # Its restore window has passed: a space in its window keeps its folder (see
-    # test_space_opened).
-    monkeypatch.setattr(service_module, "SPACE_RESTORE_WINDOW_S", 0)
     access = UnlistedAccess(spaces.store)
     access.grants = spaces.access.grants
     spaces.access = access
@@ -183,8 +170,6 @@ def test_an_opened_space_deleted_since_loses_its_folder_when_the_list_prunes_it(
     )
     spaces.service(1).delete(app["id"])
     assert user_folder(spaces, 2, app)
-    # Past its window, the purge removes the space and the list then prunes the viewer's folder.
-    spaces.service(1).list_owned()
 
     assert viewer.shared()["items"] == []
     assert not user_folder(spaces, 2, app)
@@ -270,19 +255,3 @@ def test_a_mode_change_whose_recheck_fails_is_undone(tmp_path: Path) -> None:
     with pytest.raises(OSError):
         owner.set_share_mode(app["id"], {"mode": "template"})
     assert owner.get(app["id"])["share_mode"] == "space"
-
-
-def test_a_purge_run_by_another_user_removes_the_owners_folder(
-    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import omnigent.spaces.service as service_module
-
-    monkeypatch.setattr(service_module, "SPACE_RESTORE_WINDOW_S", 0)
-    app = published(spaces)
-    draft(spaces.service(1), app, "<main>pending</main>")
-    spaces.service(1).delete(app["id"])
-    assert user_folder(spaces, 1, app)
-
-    # Someone else's request runs the purge: the owner's folder goes with the space.
-    spaces.service(3).list_owned()
-    assert not user_folder(spaces, 1, app)

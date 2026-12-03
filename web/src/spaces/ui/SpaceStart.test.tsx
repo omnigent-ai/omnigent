@@ -138,7 +138,7 @@ describe("New space", () => {
     let finishDelete: () => void = () => {};
     vi.mocked(deleteSpace).mockReturnValue(
       new Promise((resolve) => {
-        finishDelete = () => resolve({ restorableUntil: null });
+        finishDelete = () => resolve(undefined);
       }),
     );
     const { queryClient } = renderWithSpaces(<SpaceStartDialog open onOpenChange={vi.fn()} />, {

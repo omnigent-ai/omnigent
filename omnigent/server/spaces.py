@@ -509,21 +509,13 @@ def create_spaces_router(
         },
     )
     async def delete_space(app_id: str, request: Request) -> Response:
-        """Delete a space for everyone; needs manage permission. Answers
-        ``{"id", "deleted", "restorable_until"}``: where the server can restore, the space is
-        restorable until that epoch second (``POST /v1/spaces/{id}/restore``), else null.
-        With ``?if_unbuilt=true`` only while it was never published nor taken by the caller's
-        space session: ``{"deleted": false}`` when it was kept."""
+        """Delete a space for everyone; needs manage permission. With ``?if_unbuilt=true``
+        only while it was never published nor taken by the caller's space session:
+        ``{"deleted": false}`` when it was kept."""
         require_trusted_origin(request)
         if request.query_params.get("if_unbuilt") == "true":
             return _json(await run(request, lambda service: service.discard_unbuilt(app_id)))
         return _json(await run(request, lambda service: service.delete(app_id)))
-
-    @router.post("/spaces/{app_id}/restore")
-    async def restore_space(app_id: str, request: Request) -> Response:
-        """Bring back a space its owner deleted, while it is restorable; answers the space."""
-        require_trusted_origin(request)
-        return _json(await run(request, lambda service: service.restore(app_id)))
 
     @router.post(
         "/spaces/{app_id}/copy",

@@ -445,8 +445,6 @@ export function SpaceListPage() {
         <DeleteSpaceDialog
           space={deleteTarget}
           draft={deleteTarget.draft != null}
-          // The list holds the viewer's own spaces.
-          undoable
           onClose={() => setDeleteTarget(null)}
           onCloseAutoFocus={(event) => focusRow(event, deleteTarget.id)}
         />

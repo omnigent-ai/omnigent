@@ -513,10 +513,9 @@ the header menu), and each place is a separate entry point.
   The Spaces page lists the viewer's spaces and, with sharing, a **Shared with you** section
   (where the server can't list shares, the shared spaces the viewer has opened); each
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
-  **Delete space**, as the viewer's access allows. A space nothing has built yet is a
-  **Draft** row (**Resume build** reopens its build, **Discard draft** asks first).
-  Deleting a space shows an **Undo** notice; the owner can undo for an hour, and other
-  managers' deletes are final. Closing a space's tab takes it out
+  **Delete space**, as the viewer's access allows; the confirmation says it can't be
+  undone. A space nothing has built yet is a **Draft** row (**Resume build** reopens its
+  build, **Discard draft** asks first and is also final). Closing a space's tab takes it out
   of that session's side panel for the viewer who closed it only; it stays linked for
   others who show it there.
 
@@ -1827,7 +1826,7 @@ its discoverability.
   question or an approval, answer it from **Answer**, and check the session and the Inbox;
   then answer another from the session and check **Answer** goes from the space.
 - **`spaces`:** `tests/e2e_ui/spaces/` drives Where was I, pending input, and unbuilt
-  drafts (Build, leave, reload, Discard, Undo). `web/src/shell/AppShell.test.tsx`
+  drafts (Build, leave, reload, Discard). `web/src/shell/AppShell.test.tsx`
   ("space full screen contract") renders the real shell: an in-app open keeps the
   sidebar as it was, a fresh link collapses it. `web/src/spaces/host/spaceSession.test.ts`
   (same name) covers actions staying full screen and the Create session menu;

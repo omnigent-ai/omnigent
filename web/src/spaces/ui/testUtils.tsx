@@ -33,9 +33,6 @@ export const SPACES_INFO: ServerInfo = {
   space_copy: true,
   space_templates: true,
   space_template_links: true,
-  // The local store keeps a deleted space for an undo; tests of a store that deletes outright
-  // override it.
-  space_restore: true,
   space_drafts: true,
 };
 

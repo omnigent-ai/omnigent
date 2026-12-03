@@ -154,14 +154,11 @@ def test_remap_refuses_a_user_with_spaces_and_leaves_them_reachable(db_uri: str,
 
 @pytest.mark.parametrize("left", ["pinned", "shown_beside_a_session"])
 def test_remap_goes_ahead_once_a_user_deleted_a_space_still_on_their_shelf(
-    db_uri: str, tmp_path, left: str, monkeypatch: pytest.MonkeyPatch
+    db_uri: str, tmp_path, left: str
 ) -> None:
-    """Deleting the space is enough once its restore window has passed: the shelf keeping its
-    ID strands nothing."""
-    import omnigent.spaces.service as service_module
+    """Deleting the space is enough: the shelf keeping its ID strands nothing."""
     from omnigent.stores.space_store.local import LocalSpaceStore
 
-    monkeypatch.setattr(service_module, "SPACE_RESTORE_WINDOW_S", 0)
     store = LocalSpaceStore(str(tmp_path / "spaces"))
     accounts = SqlAlchemyAccountStore(db_uri)
     accounts.create_user_with_password("alice", hash_password("password123"))
@@ -184,14 +181,12 @@ def test_remap_goes_ahead_once_a_user_deleted_a_space_still_on_their_shelf(
 
 
 def test_remap_goes_ahead_once_a_user_deleted_their_spaces_and_cleared_the_shelf(
-    db_uri: str, tmp_path, monkeypatch: pytest.MonkeyPatch
+    db_uri: str, tmp_path
 ) -> None:
     """Following the refusal's advice works: unpinned, hidden and deleted, nothing of the
     user's is left to strand, even though the shelf keeps its emptied documents."""
-    import omnigent.spaces.service as service_module
     from omnigent.stores.space_store.local import LocalSpaceStore
 
-    monkeypatch.setattr(service_module, "SPACE_RESTORE_WINDOW_S", 0)
     store = LocalSpaceStore(str(tmp_path / "spaces"))
     accounts = SqlAlchemyAccountStore(db_uri)
     accounts.create_user_with_password("alice", hash_password("password123"))
@@ -218,12 +213,10 @@ def test_remap_goes_ahead_once_a_user_deleted_their_spaces_and_cleared_the_shelf
 
 @pytest.mark.parametrize("sessions", [49, 50, 51])
 def test_remap_goes_ahead_after_spaces_were_shown_and_hidden_beside_many_sessions(
-    db_uri: str, tmp_path, sessions: int, monkeypatch: pytest.MonkeyPatch
+    db_uri: str, tmp_path, sessions: int
 ) -> None:
-    import omnigent.spaces.service as service_module
     from omnigent.stores.space_store.local import LocalSpaceStore
 
-    monkeypatch.setattr(service_module, "SPACE_RESTORE_WINDOW_S", 0)
     store = LocalSpaceStore(str(tmp_path / "spaces"))
     accounts = SqlAlchemyAccountStore(db_uri)
     accounts.create_user_with_password("alice", hash_password("password123"))
@@ -863,24 +856,3 @@ def test_remap_refuses_a_user_with_records_in_another_users_space(
 
     assert report.refused_spaces == ["alice -> alice@example.com"]
     assert not [path for path in listed if path.startswith("spaces")]
-
-
-def test_remap_waits_while_a_deleted_space_can_still_be_restored(db_uri: str, tmp_path) -> None:
-    """A space in its restore window still belongs to its owner: remapping must not strand it."""
-    from omnigent.stores.space_store.local import LocalSpaceStore
-
-    store = LocalSpaceStore(str(tmp_path / "spaces"))
-    accounts = SqlAlchemyAccountStore(db_uri)
-    accounts.create_user_with_password("alice", hash_password("password123"))
-    alice = _space_service(db_uri, store, "alice")
-    board = alice.create("Synthetic board")
-    alice.delete(board["id"])
-
-    report = remap_identities(
-        get_or_create_engine(db_uri),
-        {"alice": "alice@example.com"},
-        dry_run=False,
-        space_store=store,
-    )
-
-    assert report.refused_spaces != []

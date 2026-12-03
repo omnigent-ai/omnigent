@@ -8792,11 +8792,6 @@
             "title": "Space Drafts",
             "type": "boolean"
           },
-          "space_restore": {
-            "default": false,
-            "title": "Space Restore",
-            "type": "boolean"
-          },
           "space_shared_list": {
             "default": false,
             "title": "Space Shared List",
@@ -30260,7 +30255,7 @@
     },
     "/v1/spaces/{app_id}": {
       "delete": {
-        "description": "Delete a space for everyone; needs manage permission. Answers\n`{\"id\", \"deleted\", \"restorable_until\"}`: where the server can restore, the space is\nrestorable until that epoch second (`POST /v1/spaces/{id}/restore`), else null.\nWith `?if_unbuilt=true` only while it was never published nor taken by the caller's\nspace session: `{\"deleted\": false}` when it was kept.",
+        "description": "Delete a space for everyone; needs manage permission. With `?if_unbuilt=true`\nonly while it was never published nor taken by the caller's space session:\n`{\"deleted\": false}` when it was kept.",
         "operationId": "delete_space_v1_spaces__app_id__delete",
         "parameters": [
           {
@@ -31157,47 +31152,6 @@
           }
         },
         "summary": "Publish",
-        "tags": [
-          "spaces"
-        ]
-      }
-    },
-    "/v1/spaces/{app_id}/restore": {
-      "post": {
-        "description": "Bring back a space its owner deleted, while it is restorable; answers the space.",
-        "operationId": "restore_space_v1_spaces__app_id__restore_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "app_id",
-            "required": true,
-            "schema": {
-              "title": "App Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Restore Space",
         "tags": [
           "spaces"
         ]
