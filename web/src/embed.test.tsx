@@ -267,44 +267,24 @@ describe("mobile app embed target scope", () => {
   );
 });
 
-describe("scopeCss bare pseudo-element selectors", () => {
+describe("scopeCss highlight selectors", () => {
   function scopedSelectors(selector: string): string[] {
     return (parse(scopeCss(`${selector} { color: red; }`)).nodes[0] as Rule).selectors;
   }
 
-  it("scopes placeholders to the input and textarea elements that render them", () => {
-    expect(scopedSelectors("::placeholder")).toEqual([
-      ".omnigent-app input::placeholder",
-      ".omnigent-app textarea::placeholder",
-    ]);
-  });
-
-  it("scopes webkit form-control pseudo-elements to input", () => {
-    expect(scopedSelectors("::-webkit-inner-spin-button")).toEqual([
-      ".omnigent-app input::-webkit-inner-spin-button",
-    ]);
-    expect(scopedSelectors("::-webkit-datetime-edit-year-field")).toEqual([
-      ".omnigent-app input::-webkit-datetime-edit-year-field",
-    ]);
-  });
-
-  it("scopes file-selector-button per selector in a preflight list", () => {
-    expect(scopedSelectors("*, ::before, ::after, ::backdrop, ::file-selector-button")).toEqual([
-      ".omnigent-app *",
-      ".omnigent-app ::before",
-      ".omnigent-app ::after",
-      ".omnigent-app ::backdrop",
-      ".omnigent-app input::file-selector-button",
-    ]);
-  });
-
-  it("leaves custom highlight names unscoped", () => {
+  it("leaves the app's own highlight names unscoped", () => {
     expect(scopedSelectors("::highlight(md-preview-search)")).toEqual([
       "::highlight(md-preview-search)",
     ]);
+    expect(scopedSelectors("::highlight(diff-review-find-current)")).toEqual([
+      "::highlight(diff-review-find-current)",
+    ]);
   });
 
-  it("keeps ::selection scoped to the embed", () => {
+  it("keeps other highlight names and ::selection scoped to the embed", () => {
+    expect(scopedSelectors("::highlight(host-search)")).toEqual([
+      ".omnigent-app ::highlight(host-search)",
+    ]);
     expect(scopedSelectors("::selection")).toEqual([".omnigent-app ::selection"]);
   });
 });

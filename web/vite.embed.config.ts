@@ -52,9 +52,12 @@ function splitTopLevel(selectorList: string): string[] {
   return parts;
 }
 
-// Form-control-only pseudo-elements: scope to <input> so they aren't checked on every element.
-const INPUT_ONLY_PSEUDO_ELEMENT =
-  /^::(file-selector-button|-webkit-(datetime-edit(-[a-z]+)*|date-and-time-value|calendar-picker-indicator|inner-spin-button|outer-spin-button|search-decoration))$/;
+// The app's own `::highlight()` names (see index.css). Scoped, each element would walk its ancestors to match them.
+const APP_HIGHLIGHTS = new Set([
+  "::highlight(md-preview-search)",
+  "::highlight(md-preview-search-current)",
+  "::highlight(diff-review-find-current)",
+]);
 
 function prefixSelector(selector: string): string {
   // Tailwind's dark variants must not inherit a dark ancestor from the host.
@@ -65,10 +68,7 @@ function prefixSelector(selector: string): string {
   if (rootMatch) {
     return `${SCOPE}${rootMatch[1]}`;
   }
-  if (s === "::placeholder") return `${SCOPE} input::placeholder, ${SCOPE} textarea::placeholder`;
-  if (INPUT_ONLY_PSEUDO_ELEMENT.test(s)) return `${SCOPE} input${s}`;
-  // Highlight pseudo-elements match a named range, not an element, so no host scope applies.
-  if (s.startsWith("::highlight(")) return s;
+  if (APP_HIGHLIGHTS.has(s)) return s;
   return `${SCOPE} ${s}`;
 }
 
