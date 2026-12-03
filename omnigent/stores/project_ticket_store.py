@@ -123,6 +123,8 @@ ANSWER_RECEIPT_SECONDS = 24 * 3600
 ANSWER_SCAN = 50
 # How many of an ask raiser's newest comments to check for the question it asks.
 ASK_QUESTION_SCAN = 20
+# Open asks per prefetch query: one OR term each, kept under the databases' expression limits.
+OPEN_ASK_READ_CHUNK = 200
 # A card's latest comment reads only each ticket's newest comments, then clips it.
 LATEST_COMMENT_SCAN = 10
 LATEST_COMMENT_MAX_CHARS = 300
@@ -1633,32 +1635,33 @@ class ProjectTicketStore:
         by_person = (event.session_id.is_(None), event.agent_id.is_(None))
         person_kinds = (*NEW_UPDATE_KINDS, *NEW_COMMENT_KINDS)
         since: dict[str, builtins.list[SqlProjectTicketEvent]] = {tid: [] for tid in open_asks}
-        for row in session.scalars(
-            select(event)
-            .where(
-                *scope,
-                or_(
-                    *(
-                        and_(
-                            event.ticket_id == ticket_id,
-                            or_(
-                                event.position == asks[-1].start,
-                                and_(
-                                    event.position >= asks[-1].start,
-                                    *by_person,
-                                    event.kind.in_(person_kinds),
+        for chunk in batched(open_asks.items(), OPEN_ASK_READ_CHUNK):
+            for row in session.scalars(
+                select(event)
+                .where(
+                    *scope,
+                    or_(
+                        *(
+                            and_(
+                                event.ticket_id == ticket_id,
+                                or_(
+                                    event.position == asks[-1].start,
+                                    and_(
+                                        event.position >= asks[-1].start,
+                                        *by_person,
+                                        event.kind.in_(person_kinds),
+                                    ),
                                 ),
-                            ),
+                            )
+                            for ticket_id, asks in chunk
                         )
-                        for ticket_id, asks in open_asks.items()
-                    )
-                ),
-            )
-            .order_by(event.ticket_id, event.position)
-        ):
-            memo[("event", workspace, project_id, row.ticket_id, row.position)] = row
-            if row.session_id is None and row.agent_id is None and row.kind in person_kinds:
-                since[row.ticket_id].append(row)
+                    ),
+                )
+                .order_by(event.ticket_id, event.position)
+            ):
+                memo[("event", workspace, project_id, row.ticket_id, row.position)] = row
+                if row.session_id is None and row.agent_id is None and row.kind in person_kinds:
+                    since[row.ticket_id].append(row)
         for ticket_id, rows in since.items():
             start = open_asks[ticket_id][-1].start
             memo[("person_events_since", workspace, project_id, ticket_id, start)] = rows
@@ -1671,38 +1674,32 @@ class ProjectTicketStore:
                 scans[ticket_id] = (raiser, asks[-2].end if len(asks) > 1 else None)
         if not scans:
             return
-        newest_first = (
-            func.row_number()
-            .over(partition_by=event.ticket_id, order_by=event.position.desc())
-            .label("rank")
-        )
-        ranked = (
-            select(event, newest_first)
-            .where(
-                *scope,
-                event.kind.in_(NEW_COMMENT_KINDS),
-                or_(
-                    *(
-                        and_(
-                            event.ticket_id == ticket_id,
-                            event.session_id == raiser,
-                            *(() if previous_end is None else (event.position > previous_end,)),
-                        )
-                        for ticket_id, (raiser, previous_end) in scans.items()
-                    )
-                ),
-            )
-            .subquery()
-        )
-        recent = aliased(event, ranked)
         newest: dict[str, builtins.list[SqlProjectTicketEvent]] = {tid: [] for tid in scans}
-        for row in session.scalars(
-            select(recent)
-            .where(ranked.c.rank <= ASK_QUESTION_SCAN)
-            .order_by(recent.ticket_id, recent.position.desc())
-        ):
-            memo[("event", workspace, project_id, row.ticket_id, row.position)] = row
-            newest[row.ticket_id].append(row)
+        for chunk in batched(scans.items(), OPEN_ASK_READ_CHUNK):
+            raisers_comments = []
+            for ticket_id, (raiser, previous_end) in chunk:
+                since_previous = () if previous_end is None else (event.position > previous_end,)
+                raisers_comments.append(
+                    and_(event.ticket_id == ticket_id, event.session_id == raiser, *since_previous)
+                )
+            newest_first = (
+                func.row_number()
+                .over(partition_by=event.ticket_id, order_by=event.position.desc())
+                .label("rank")
+            )
+            ranked = (
+                select(event, newest_first)
+                .where(*scope, event.kind.in_(NEW_COMMENT_KINDS), or_(*raisers_comments))
+                .subquery()
+            )
+            recent = aliased(event, ranked)
+            for row in session.scalars(
+                select(recent)
+                .where(ranked.c.rank <= ASK_QUESTION_SCAN)
+                .order_by(recent.ticket_id, recent.position.desc())
+            ):
+                memo[("event", workspace, project_id, row.ticket_id, row.position)] = row
+                newest[row.ticket_id].append(row)
         for ticket_id, rows in newest.items():
             raiser, previous_end = scans[ticket_id]
             memo[

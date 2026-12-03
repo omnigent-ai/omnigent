@@ -113,34 +113,53 @@ def test_only_a_real_edit_or_a_note_for_people_changes_the_card_summary(board):
     )
 
 
+def _add_open_asks(tickets, project, count: int, *, mixed: bool = True) -> None:
+    """*count* tickets in Working with an open ask each: four kinds in turn, or all an agent's."""
+    person = TicketActor("alice")
+    for index in range(count):
+        worker = TicketActor("alice", uuid4().hex, uuid4().hex)
+        made = tickets.create(project.id, CreateTicket(title=f"Ask {index}"), person)
+        ticket_id = made["id"]
+
+        def edit(actor, ticket_id=ticket_id, **fields):
+            tickets.update(project.id, ticket_id, UpdateTicket(**fields), actor)
+
+        kind = index % 4 if mixed else 0
+        if kind == 0:  # An agent's question.
+            edit(worker, stage_id="in_progress", labels=[{"key": "needs-human"}], comment="Ship?")
+            continue
+        edit(worker, stage_id="in_progress", comment="Started.")
+        if kind == 1:  # A person's question for someone else.
+            edit(person, labels=[{"key": "needs-human"}], comment="@bob which region?")
+        elif kind == 2:  # Answered, then asked again from another session.
+            edit(worker, labels=[{"key": "needs-human"}], comment="Ship it?")
+            tickets.comment(project.id, ticket_id, CommentOnTicket(text="Yes."), person)
+            again = TicketActor("alice", uuid4().hex, uuid4().hex)
+            edit(again, labels=[{"key": "needs-human", "value": "docs"}], comment="Docs?")
+        else:  # The question for the human came just before the label.
+            question = CommentOnTicket(text="Which date?", audience="human")
+            tickets.comment(project.id, ticket_id, question, worker)
+            edit(worker, add_labels=[{"key": "needs-human"}])
+
+
+def _statements_for(db_uri, read) -> tuple[int, dict]:
+    """How many statements *read* runs, and what it returns."""
+    engine, statements = get_or_create_engine(db_uri), []
+
+    def capture(*_args):
+        statements.append(1)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        result = read()
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    return len(statements), result
+
+
 def test_a_lane_and_the_inbox_read_open_asks_in_a_fixed_number_of_statements(board, db_uri):
     """Each listed ask matches its ticket's own read, and more asks add no statements."""
     tickets, _, project = board
-    person = TicketActor("alice")
-
-    def add_asks(count: int) -> None:
-        for index in range(count):
-            worker = TicketActor("alice", uuid4().hex, uuid4().hex)
-            made = tickets.create(project.id, CreateTicket(title=f"Ask {index}"), person)
-            ticket_id = made["id"]
-
-            def edit(actor, ticket_id=ticket_id, **fields):
-                tickets.update(project.id, ticket_id, UpdateTicket(**fields), actor)
-
-            edit(worker, stage_id="in_progress", comment="Started.")
-            if index % 4 == 0:  # An agent's question.
-                edit(worker, labels=[{"key": "needs-human"}], comment="Ship it?")
-            elif index % 4 == 1:  # A person's question for someone else.
-                edit(person, labels=[{"key": "needs-human"}], comment="@bob which region?")
-            elif index % 4 == 2:  # Answered, then asked again from another session.
-                edit(worker, labels=[{"key": "needs-human"}], comment="Ship it?")
-                tickets.comment(project.id, ticket_id, CommentOnTicket(text="Yes."), person)
-                again = TicketActor("alice", uuid4().hex, uuid4().hex)
-                edit(again, labels=[{"key": "needs-human", "value": "docs"}], comment="Docs?")
-            else:  # The question for the human came just before the label.
-                question = CommentOnTicket(text="Which date?", audience="human")
-                tickets.comment(project.id, ticket_id, question, worker)
-                edit(worker, add_labels=[{"key": "needs-human"}])
 
     def lane():
         return tickets.list(project.id, user_id="alice", stage_id="in_progress")
@@ -148,18 +167,11 @@ def test_a_lane_and_the_inbox_read_open_asks_in_a_fixed_number_of_statements(boa
     def inbox():
         return tickets.human_requests(user_id="alice")
 
+    def add_asks(count: int) -> None:
+        _add_open_asks(tickets, project, count)
+
     def statements_for(read) -> tuple[int, dict]:
-        engine, statements = get_or_create_engine(db_uri), []
-
-        def capture(*_args):
-            statements.append(1)
-
-        event.listen(engine, "before_cursor_execute", capture)
-        try:
-            result = read()
-        finally:
-            event.remove(engine, "before_cursor_execute", capture)
-        return len(statements), result
+        return _statements_for(db_uri, read)
 
     add_asks(4)
     few, page = statements_for(lane)
@@ -175,6 +187,38 @@ def test_a_lane_and_the_inbox_read_open_asks_in_a_fixed_number_of_statements(boa
     assert len(page["data"]) == 16
     assert (many, many_inbox) == (few, few_inbox)
     assert many <= 12
+
+
+def test_open_asks_read_in_chunks_give_the_same_answers_and_one_statement_per_chunk(
+    board, db_uri, monkeypatch
+):
+    """Chunked prefetches return what one query does, one more statement per extra chunk."""
+    tickets, _, project = board
+    _add_open_asks(tickets, project, 7)
+
+    def reads() -> tuple[int, int, dict, dict]:
+        lane_statements, lane = _statements_for(
+            db_uri, lambda: tickets.list(project.id, user_id="alice", stage_id="in_progress")
+        )
+        inbox_statements, inbox = _statements_for(
+            db_uri, lambda: tickets.human_requests(user_id="alice")
+        )
+        return lane_statements, inbox_statements, lane, inbox
+
+    one_lane, one_inbox, lane, inbox = reads()
+    monkeypatch.setattr(project_ticket_store, "OPEN_ASK_READ_CHUNK", 2)
+    chunked_lane, chunked_inbox, chunked_page, chunked_requests = reads()
+    assert (chunked_page, chunked_requests) == (lane, inbox)
+    # 7 open asks make 4 chunks; 2 of the 7 were raised by a person, so 5 raisers make 3.
+    assert chunked_lane - one_lane == chunked_inbox - one_inbox == (4 - 1) + (3 - 1)
+
+
+def test_an_inbox_with_more_open_asks_than_the_expression_limit_still_reads(board):
+    """A thousand open asks in one project read in chunks rather than one huge query."""
+    tickets, _, project = board
+    _add_open_asks(tickets, project, 1000, mixed=False)
+    inbox = tickets.human_requests(user_id="alice")
+    assert len(inbox["data"]) == project_ticket_store.HUMAN_REQUEST_MAX and inbox["has_more"]
 
 
 def test_saving_unchanged_values_records_no_activity_and_keeps_the_ask(board):
