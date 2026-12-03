@@ -99,6 +99,9 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
 )
 from omnigent.server.bundles import agent_for_user
+from omnigent.server.feature_flags import Feature
+from omnigent.server.github_app_client import GitHubAppClient
+from omnigent.server.github_identity import resolve_access_token
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
     is_repo_workspace,
@@ -125,6 +128,12 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     RecoveryResult,
     StartupLease,
 )
+from omnigent.server.scheduled.github_issue_trigger import (
+    build_github_issue_worker,
+    dispatchable_github_trigger,
+    scan_github_issues,
+)
+from omnigent.server.scheduled.github_trigger_config import GitHubIssueTriggerConfig
 from omnigent.server.scheduled.harness_settings import (
     forget_unrecorded_legacy_run_session,
     inherited_approval_skipping_problem,
@@ -198,6 +207,7 @@ from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     muted_labels,
 )
+from omnigent.stores.scheduled_task_store.dispatch import GitHubIssueDispatchStore
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
@@ -894,6 +904,7 @@ async def _run_fire_for_task(
     recorder: _FireRecorder,
     *,
     authorized_session_id: str | None = None,
+    github_issue_delivery: bool = False,
 ) -> None:
     """Run a task, routed by ``execution_target``, recording progress on *recorder*.
 
@@ -908,6 +919,10 @@ async def _run_fire_for_task(
     start_fire_stage("owner_identity")
     if await _owner_is_deleted(deps, task):
         await _disable_for_deleted_owner(deps, task, recorder)
+        return
+    if task.github_poll_cursor is not None:
+        # A legacy scheduler must not launch another manager for an enrolled trigger.
+        await recorder.finish("skipped", error_code="github_trigger_requires_database_scheduler")
         return
     if is_proactive_task(task):
         skip = await asyncio.to_thread(fire_skip_reason, deps.app_state, deps.agent_store, task)
@@ -1036,7 +1051,7 @@ async def _run_fire_for_task(
     await recorder.check()
     try:
         start_fire_stage("session_create")
-        effective = await _own_task_agent(deps, effective)
+        effective = await _own_task_agent(deps, effective, persist=not github_issue_delivery)
         mcp_selection = await _run_mcp_selection(
             deps, task, effective.host_id or recorder.managed_host_id
         )
@@ -1113,18 +1128,19 @@ async def _run_fire_for_task(
         effective.user_id if effective.user_id is not None else deps.single_user_owner, conv.id
     )
 
-    # Default-public access is optional decoration on top of the owner
-    # grant, so a failure here must not cancel an otherwise-ready run — the
-    # session simply stays private.
-    try:
-        await _grant_default_public(deps, effective, conv.id)
-    except Exception:
-        _logger.exception(
-            "scheduled fire: default-public grant failed for task %s (session %s); "
-            "continuing with a private session",
-            task.id,
-            conv.id,
-        )
+    if not github_issue_delivery:
+        # Default-public access is optional decoration on top of the owner
+        # grant, so a failure here must not cancel an otherwise-ready run — the
+        # session simply stays private.
+        try:
+            await _grant_default_public(deps, effective, conv.id)
+        except Exception:
+            _logger.exception(
+                "scheduled fire: default-public grant failed for task %s (session %s); "
+                "continuing with a private session",
+                task.id,
+                conv.id,
+            )
     # Before dispatch, so recipients can follow the run from its first turn.
     start_fire_stage("session_sharing", session_id=conv.id)
     await share_new_run_session(
@@ -2104,7 +2120,7 @@ async def _presentation_labels(deps: FireDeps, task: ScheduledTask) -> dict[str,
         return {}
 
 
-async def _own_task_agent(deps: FireDeps, task: ScheduledTask) -> ScheduledTask:
+async def _own_task_agent(deps: FireDeps, task: ScheduledTask, *, persist: bool) -> ScheduledTask:
     """Move a task saved on another user's agent onto its owner's own copy, once.
 
     Tasks get the copy when created; this covers ones saved before that.
@@ -2117,6 +2133,8 @@ async def _own_task_agent(deps: FireDeps, task: ScheduledTask) -> ScheduledTask:
     )
     if bound.id == agent.id:
         return task
+    if not persist:
+        return replace(task, agent_id=bound.id)
     stored = await asyncio.to_thread(deps.scheduled_task_store.update, task.id, agent_id=bound.id)
     # The write moved updated_at; later checks of the snapshot compare against it.
     return replace(
@@ -3693,6 +3711,8 @@ class ClaimedRunExecutor:
                     self._fire_dispatch.reuse or _make_reuse_dispatch(self._deps),
                 )
                 return
+            if await self._fire_github_issue_trigger(task, lease, recorder):
+                return
             await _run_fire_for_task(
                 self._deps,
                 task,
@@ -3700,6 +3720,116 @@ class ClaimedRunExecutor:
                 recorder,
                 authorized_session_id=manual_session_id(lease.run.trigger_key),
             )
+
+    async def _fire_github_issue_trigger(
+        self, task: ScheduledTask, lease: StartupLease, recorder: _ClaimedRunRecorder
+    ) -> bool:
+        """Handle a structured poll or dispatch one issue through the standard fire path."""
+        issue = lease.run.github_issue
+        enrolled = task.github_poll_cursor is not None
+        state = self._deps.app_state
+        flags = getattr(state, "feature_flags", None)
+        enabled = flags is not None and flags.enabled(Feature.GITHUB_ISSUE_TRIGGERS)
+        if issue is None and not enabled:
+            if not enrolled:
+                return False
+            await recorder.finish("skipped", error_code="github_trigger_disabled")
+            return True
+
+        config = dispatchable_github_trigger(task)
+        if task.session_id is not None or config is None:
+            if issue is None and not enrolled:
+                return False
+            await recorder.finish(
+                "failed",
+                error_code="github_trigger_changed",
+                error="This automation no longer has supported GitHub issue trigger settings.",
+            )
+            return True
+        if issue is not None:
+            worker = build_github_issue_worker(task, config, issue)
+            await _run_fire_for_task(
+                self._deps, worker, self._fire_dispatch, recorder, github_issue_delivery=True
+            )
+            return True
+
+        if task.state == "paused":
+            await recorder.finish("skipped", error_code="task_paused")
+            return True
+
+        dispatch_store = self._deps.scheduled_task_store
+        if not isinstance(dispatch_store, GitHubIssueDispatchStore):
+            if not enrolled:
+                return False
+            await recorder.finish(
+                "failed",
+                error_code="github_trigger_store_unavailable",
+                error="The server cannot store GitHub issue deliveries.",
+            )
+            return True
+        if await _owner_is_deleted(self._deps, task):
+            await _disable_for_deleted_owner(self._deps, task, recorder)
+            return True
+        client = getattr(state, "github_client", None)
+        connection_store = getattr(state, "github_store", None)
+        token = (
+            await resolve_access_token(task.user_id, store=connection_store, client=client)
+            if client is not None and connection_store is not None and task.user_id
+            else None
+        )
+        if client is None or token is None:
+            if not enrolled:
+                return False
+            await recorder.finish(
+                "failed",
+                error_code="github_connection_unavailable",
+                error="Connect GitHub to resume this issue automation.",
+            )
+            return True
+        await self._poll_github_issues(
+            task, lease, recorder, config, client, token, dispatch_store
+        )
+        return True
+
+    async def _poll_github_issues(
+        self,
+        task: ScheduledTask,
+        lease: StartupLease,
+        recorder: _ClaimedRunRecorder,
+        config: GitHubIssueTriggerConfig,
+        client: GitHubAppClient,
+        token: str,
+        dispatch_store: GitHubIssueDispatchStore,
+    ) -> None:
+        checked_through = int(self._now())
+        if task.github_poll_cursor is not None and task.github_poll_cursor >= checked_through:
+            await recorder.finish("skipped", error_code="github_poll_superseded")
+            return
+        scan = await scan_github_issues(
+            task, config, client, token, checked_through=checked_through
+        )
+        if scan is None:
+            await recorder.finish(
+                "failed",
+                error_code="github_issue_search_incomplete",
+                error="GitHub issue search could not be completed. The checkpoint was preserved.",
+            )
+            return
+        await recorder.check()
+        enqueued = await asyncio.to_thread(
+            dispatch_store.enqueue_github_issue_runs,
+            task,
+            lease.run,
+            scan.issues,
+            checked_through=scan.checked_through,
+            now=self._now,
+        )
+        if enqueued is None:
+            await recorder.finish("skipped", error_code="github_poll_superseded")
+        elif enqueued == 0:
+            await recorder.finish("skipped", error_code="github_no_new_issues")
+        else:
+            await recorder.finish("skipped", error_code="github_issues_enqueued")
 
     async def _fail_revoked_fire(self, task: ScheduledTask, recorder: _FireRecorder) -> None:
         # A deleted owner's identity is revoked too; disable the task as the

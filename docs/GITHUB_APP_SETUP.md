@@ -100,7 +100,9 @@ Under **Repository permissions**, set only what sandboxes need:
 | **Metadata** | **Read-only** (mandatory) | Auto-selected; required by GitHub. |
 | **Pull requests** | **Read and write** | Open PRs from the sandbox and surface "PRs opened this session". **Read-only** if you never create PRs. |
 
-Leave everything else **No access**. No **Account** or **Organization**
+If you enable [server-side GitHub issue polling](AUTOMATIONS.md), also give
+**Issues** read-only access on the watched repositories. Leave everything else
+**No access**. No **Account** or **Organization**
 permissions are needed. The user-to-server token inherits exactly these scopes,
 so this list is the ceiling on what a connected sandbox can do as the user.
 

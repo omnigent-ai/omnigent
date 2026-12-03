@@ -163,11 +163,24 @@ class ScheduledTask:
     next_run_at: int | None = None
     project_id: str | None = None
     delegation_ref: str | None = None
+    github_poll_cursor: int | None = None
 
     @property
     def continues_session(self) -> bool:
         """Whether the next firing sends its prompt into an existing session."""
         return self.session_mode == "continue" and self.session_id is not None
+
+
+@dataclass(frozen=True)
+class GitHubIssueDispatch:
+    """One issue handed off from the poller to the scheduler."""
+
+    id: int
+    number: int
+    title: str
+    url: str
+    created_at: int
+    body: str = ""
 
 
 @dataclass
@@ -213,3 +226,4 @@ class ScheduledTaskRun:
     host_id: str | None = None
     lease_expires_at: int | None = None
     prompt_dispatch: str | None = None
+    github_issue: GitHubIssueDispatch | None = None

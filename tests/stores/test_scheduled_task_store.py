@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.entities.scheduled_task import GitHubIssueDispatch
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.scheduled.schedule import next_scheduled_time, timer_rule
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -1970,6 +1971,273 @@ def _due_task(store: SqlAlchemyScheduledTaskStore, seed: str = "dispatch"):
     )
     # Discovery and claiming consume DB snapshots (Uuid16 normalizes UUIDs on read).
     return store.get(task.id)
+
+
+def test_github_poll_dispatch_is_durable_and_deduplicates_overlapping_windows(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = _due_task(store)
+    now = task.next_run_at
+    poll = store.claim_scheduled_run(
+        task, now=now, next_run_at=now + 3600, host_id=task.host_id, lease_seconds=120
+    )
+    issue = GitHubIssueDispatch(
+        765, 7, "Example issue", "https://github.com/example/project/issues/7", now - 1, "Body"
+    )
+    updated_poll = store.renew_starting_run(poll.id, now=lambda: now + 1, lease_seconds=120)
+    assert updated_poll.lease_expires_at > poll.lease_expires_at
+    assert (
+        store.enqueue_github_issue_runs(
+            task, poll, [issue, issue], checked_through=now, now=lambda: now + 1
+        )
+        == 1
+    )
+    assert (
+        store.enqueue_github_issue_runs(
+            task, poll, [issue], checked_through=now + 1, now=lambda: now + 1
+        )
+        is None
+    )
+    [delivery] = store.list_pending_runs()
+    assert delivery.github_issue == issue
+    assert delivery.trigger_key == "github-issue:765"
+    assert delivery.host_id == task.host_id
+    assert store.get(task.id).github_poll_cursor == now
+
+    store.transition_starting_run(updated_poll, now=lambda: now + 1, status="skipped")
+    task = store.get(task.id)
+    next_poll = store.claim_scheduled_run(
+        task, now=now + 3600, next_run_at=now + 7200, host_id=task.host_id, lease_seconds=120
+    )
+    assert (
+        store.enqueue_github_issue_runs(
+            task, next_poll, [issue], checked_through=now + 3600, now=lambda: now + 3601
+        )
+        == 0
+    )
+    assert store.list_pending_runs() == [delivery]
+    assert store.get(task.id).github_poll_cursor == now + 3600
+
+
+@pytest.mark.parametrize("invalidated_by", ["editing", "expiry", "pause", "workspace"])
+def test_github_poll_does_not_enqueue_or_advance_when_invalidated(
+    store: SqlAlchemyScheduledTaskStore, invalidated_by: str
+) -> None:
+    task = _due_task(store)
+    now = task.next_run_at
+    poll = store.claim_scheduled_run(
+        task, now=now, next_run_at=now + 3600, host_id=task.host_id, lease_seconds=120
+    )
+    if invalidated_by == "editing":
+        store.update(task.id, prompt="watch another repository")
+    elif invalidated_by == "pause":
+        store.update(task.id, state="paused")
+    issue = GitHubIssueDispatch(
+        765, 7, "Example issue", "https://github.com/example/project/issues/7", now - 1
+    )
+    with workspace_scope(31 if invalidated_by == "workspace" else task.workspace_id):
+        assert (
+            store.enqueue_github_issue_runs(
+                task,
+                poll,
+                [issue],
+                checked_through=now,
+                now=lambda: now + (120 if invalidated_by == "expiry" else 1),
+            )
+            is None
+        )
+    assert store.list_pending_runs() == []
+    assert store.get(task.id).github_poll_cursor is None
+
+
+def test_github_issue_retries_are_independent_and_preserve_durable_payload(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = _due_task(store)
+    assert task.max_retries == 0
+    now = task.next_run_at
+    poll = store.claim_scheduled_run(
+        task, now=now, next_run_at=now + 2, host_id=task.host_id, lease_seconds=120
+    )
+    issues = [
+        GitHubIssueDispatch(
+            issue_id,
+            issue_id,
+            "Example issue",
+            f"https://github.com/example/project/issues/{issue_id}",
+            now - 1,
+        )
+        for issue_id in (7, 8)
+    ]
+    assert (
+        store.enqueue_github_issue_runs(
+            task, poll, issues, checked_through=now, now=lambda: now + 1
+        )
+        == 2
+    )
+    store.transition_starting_run(poll, now=lambda: now + 1, status="skipped")
+    for delivery in store.list_pending_runs():
+        _, starting = store.claim_pending_run(delivery, now=now + 2, lease_seconds=120)
+        store.transition_starting_run(
+            starting, now=lambda: now + 2, status="failed", retryable=True
+        )
+    pending = store.list_pending_runs()
+    assert {run.trigger_key for run in pending} == {
+        "retry:1:github-issue:7",
+        "retry:1:github-issue:8",
+    }
+
+    # A later poll doesn't execute the failed issue's work, so it keeps both retries.
+    task = store.get(task.id)
+    store.claim_scheduled_run(
+        task, now=now + 2, next_run_at=now + 3600, host_id=task.host_id, lease_seconds=120
+    )
+    assert store.list_pending_runs() == pending
+    for delay, attempt in ((60, 1), (300, 2)):
+        for delivery in pending:
+            assert delivery.trigger_key.startswith(f"retry:{attempt}:github-issue:")
+            assert delivery.scheduled_at == now + 2 + (60 if attempt == 2 else 0) + delay
+            assert (
+                store.claim_pending_run(delivery, now=delivery.scheduled_at - 1, lease_seconds=120)
+                is None
+            )
+            _, starting = store.claim_pending_run(
+                delivery, now=delivery.scheduled_at, lease_seconds=120
+            )
+            assert starting.github_issue in issues
+            store.transition_starting_run(
+                starting,
+                now=lambda at=delivery.scheduled_at: at,
+                status="failed",
+                retryable=True,
+            )
+        pending = store.list_pending_runs()
+    assert pending == []
+
+
+@pytest.mark.parametrize("change", ["pause", "edit"])
+def test_github_issue_queue_rechecks_automation_before_delivering(
+    store: SqlAlchemyScheduledTaskStore, change: str
+) -> None:
+    task = _due_task(store)
+    now = task.next_run_at
+    poll = store.claim_scheduled_run(
+        task, now=now, next_run_at=now + 3600, host_id=task.host_id, lease_seconds=120
+    )
+    issue = GitHubIssueDispatch(
+        765, 7, "Example issue", "https://github.com/example/project/issues/7", now - 1
+    )
+    assert (
+        store.enqueue_github_issue_runs(
+            task, poll, [issue], checked_through=now, now=lambda: now + 1
+        )
+        == 1
+    )
+    [delivery] = store.list_pending_runs()
+    if change == "pause":
+        store.update(task.id, state="paused")
+        assert store.claim_pending_run(delivery, now=now + 1, lease_seconds=120) is None
+        assert store.list_pending_runs() == [delivery]
+        store.update(task.id, state="active")
+        _, starting = store.claim_pending_run(delivery, now=now + 2, lease_seconds=120)
+        assert starting.github_issue == issue
+    else:
+        updated = store.update(task.id, prompt="watch another repository")
+        assert updated.github_poll_cursor == now
+        assert store.claim_pending_run(delivery, now=now + 1, lease_seconds=120) is None
+        assert store.get_run(delivery.id).error_code == "github_trigger_changed"
+        updated = store.get(task.id)
+        assert updated.github_poll_cursor == issue.created_at
+        later = updated.next_run_at
+        new_poll = store.claim_scheduled_run(
+            updated, now=later, next_run_at=later + 3600, host_id=task.host_id, lease_seconds=120
+        )
+        assert (
+            store.enqueue_github_issue_runs(
+                updated, new_poll, [issue], checked_through=later, now=lambda: later + 1
+            )
+            == 1
+        )
+        [rebound] = store.list_pending_runs()
+        assert rebound.id == delivery.id
+        assert rebound.error_code is None
+        assert rebound.github_issue == issue
+        assert store.claim_pending_run(rebound, now=later + 1, lease_seconds=120) is not None
+
+
+def test_github_poll_preserves_the_rest_of_a_full_delivery_batch(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = _due_task(store)
+    now = task.next_run_at
+    poll = store.claim_scheduled_run(
+        task, now=now, next_run_at=now + 3600, host_id=task.host_id, lease_seconds=120
+    )
+    issues = [
+        GitHubIssueDispatch(
+            number,
+            number,
+            "Example issue",
+            f"https://github.com/example/project/issues/{number}",
+            now - 100 + number,
+        )
+        for number in range(12, 0, -1)
+    ]
+    assert (
+        store.enqueue_github_issue_runs(
+            task, poll, issues, checked_through=now, now=lambda: now + 1
+        )
+        == 10
+    )
+    assert store.get(task.id).github_poll_cursor == now - 90
+    assert {run.trigger_key for run in store.list_pending_runs()} == {
+        f"github-issue:{number}" for number in range(1, 11)
+    }
+    task = store.get(task.id)
+    next_poll = store.claim_scheduled_run(
+        task, now=now + 3600, next_run_at=now + 7200, host_id=task.host_id, lease_seconds=120
+    )
+    assert (
+        store.enqueue_github_issue_runs(
+            task, next_poll, issues, checked_through=now + 3600, now=lambda: now + 3601
+        )
+        == 2
+    )
+    assert store.get(task.id).github_poll_cursor == now + 3600
+    assert len(store.list_pending_runs()) == 12
+
+
+def test_github_issue_payload_uses_configured_storage_encryption(
+    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import text
+
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _XorCipher
+
+    monkeypatch.setattr(envelope, "_cipher", _XorCipher())
+    task = _due_task(store)
+    now = task.next_run_at
+    poll = store.claim_scheduled_run(
+        task, now=now, next_run_at=now + 3600, host_id=task.host_id, lease_seconds=120
+    )
+    issue = GitHubIssueDispatch(
+        765, 7, "Example issue", "https://github.com/example/project/issues/7", now - 1
+    )
+    assert (
+        store.enqueue_github_issue_runs(
+            task, poll, [issue], checked_through=now, now=lambda: now + 1
+        )
+        == 1
+    )
+    with store._session("read_stored_github_issue") as session:
+        raw = session.execute(
+            text("SELECT github_issue FROM scheduled_task_runs WHERE trigger_key = :key"),
+            {"key": "github-issue:765"},
+        ).scalar_one()
+    assert raw[:2] == bytes((envelope.ENVELOPE_FORMAT, 1))
+    [delivery] = store.list_pending_runs()
+    assert delivery.github_issue == issue
 
 
 def test_dispatch_claim_is_atomic_across_replicas(store: SqlAlchemyScheduledTaskStore) -> None:

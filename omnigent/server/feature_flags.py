@@ -48,6 +48,7 @@ class Feature(StrEnum):
     AUTOMATIONS_V2 = "automations_v2"
     ONE_TIME_AUTOMATIONS = "one_time_automations"
     AUTOMATION_RETRIES = "automation_retries"
+    GITHUB_ISSUE_TRIGGERS = "github_issue_triggers"
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
@@ -175,6 +176,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.24.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.GITHUB_ISSUE_TRIGGERS,
+        description=(
+            "Poll supported GitHub issue automations without a model. Enable after every "
+            "scheduler replica can dispatch GitHub issue runs"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
         frontend_visible=False,
     ),
     FeatureDefinition(

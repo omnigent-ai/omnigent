@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Protocol, runtime_checkable
 
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
+from omnigent.entities.scheduled_task import GitHubIssueDispatch
 
 # Ordered exactly like the due-task and expired-startup indexes.
 DispatchCursor = tuple[int, int, str]
@@ -185,9 +186,10 @@ class ScheduledTaskDispatchStore(Protocol):
     ) -> tuple[ScheduledTask, ScheduledTaskRun] | None:
         """Start a pending run under a lease, returning the task snapshot to fire.
 
-        Returns None if another replica already claimed it. A retry is claimed
-        whatever its ``scheduled_at``, which only orders it after the run it
-        retries. A retry or queued occurrence is recorded
+        Returns None if another replica already claimed it. A periodic retry is
+        claimed whatever its ``scheduled_at``, which only orders it after the
+        run it retries. An issue delivery retry waits until its backoff ends.
+        A retry or queued occurrence is recorded
         as ``skipped`` instead when its task is paused (``task_paused``), and a
         retry when its task now allows fewer retries (``retry_cancelled``) or has
         its next occurrence due (``retry_superseded``). A run whose task was
@@ -270,5 +272,26 @@ class ScheduledTaskDispatchStore(Protocol):
         :param now: The clock the commit reads, e.g. ``time.time``.
         :param host_id: The host the timer's session moved to, e.g. ``"host_2"``.
         :returns: The finished run, or ``None`` when the run's lease no longer matches.
+        """
+        ...
+
+
+@runtime_checkable
+class GitHubIssueDispatchStore(Protocol):
+    """Optional durable issue delivery for stores with a database scheduler."""
+
+    def enqueue_github_issue_runs(
+        self,
+        task: ScheduledTask,
+        poll_run: ScheduledTaskRun,
+        issues: Sequence[GitHubIssueDispatch],
+        *,
+        checked_through: int,
+        now: Callable[[], float],
+    ) -> int | None:
+        """Commit a complete search window and its previously unseen issue runs atomically.
+
+        Return the number queued, or None if the poll lost its lease or the task's
+        search cursor or definition changed.
         """
         ...
