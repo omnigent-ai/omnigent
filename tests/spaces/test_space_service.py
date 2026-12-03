@@ -530,6 +530,10 @@ def test_mutating_returned_revision_does_not_change_published_validation(
 
     again = service._published(space, publication)
     assert again["collections"] == CARDS
+    # A hit returns its own object too: changing it leaves the next read as published.
+    again["collections"]["cards"]["required"].clear()
+    third = service._published(space, publication)
+    assert third["collections"] == CARDS
     with pytest.raises(InvalidInput):
         rpc(service, app, "create", value={"title": 7}, operation_id="create:typed")
 

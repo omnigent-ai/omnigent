@@ -1183,8 +1183,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           // idempotencyKey) and gets the first request's receipt, never a second action.
           var operationId = operationIdFrom(options);
           var submitted = call('agent.v1.request', { action: action, params: params || {}, operationId: operationId }, options, operationId);
-          // The server may have recorded the action even when its response fails, so watch either way.
-          submitted.then(wakeActionWatches, wakeActionWatches);
+          // Wake at submission: the host can hold the response until delivery, and the server may record the action even if the response fails.
+          wakeActionWatches();
           return submitted.then(function (receipt) {
             if (!receipt || typeof receipt.actionId !== 'string') {
               return receipt;

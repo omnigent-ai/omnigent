@@ -171,6 +171,25 @@ function progressRequestsOn(port: FakePort): unknown[] {
   );
 }
 
+// The ID of the latest frame request with this method, for a test that sends other frames after it.
+function requestIdOf(port: FakePort, method: string): string {
+  const sent = port.peer?.posted ?? [];
+  for (let index = sent.length - 1; index >= 0; index -= 1) {
+    const message = sent[index];
+    if (
+      typeof message === "object" &&
+      message !== null &&
+      "method" in message &&
+      message.method === method &&
+      "id" in message &&
+      typeof message.id === "string"
+    ) {
+      return message.id;
+    }
+  }
+  throw new Error(`The frame has not sent ${method}`);
+}
+
 function lastFrameMessage(hostPort: FakePort): unknown {
   const sent = hostPort.peer?.posted ?? [];
   return sent[sent.length - 1];
@@ -934,15 +953,15 @@ describe("omnigent SDK runtime", () => {
         await answer([]);
         expect(progressRequests()).toHaveLength(1);
 
+        // The watch polls while the request is still waiting for its response.
         const request = client.agent.request("run_card", {});
+        expect(progressRequests()).toHaveLength(2);
         respond(hostPort, {
-          id: lastRequestId(hostPort),
+          id: requestIdOf(hostPort, "agent.v1.request"),
           ok: true,
           result: { actionId: "a1", delivery: "sent" },
         });
         await request;
-        // The queued request's status is read at once, without waiting for the idle interval.
-        expect(progressRequests()).toHaveLength(2);
 
         await answer([RUNNING_ITEM]);
         await vi.advanceTimersByTimeAsync(3_000);
@@ -953,16 +972,15 @@ describe("omnigent SDK runtime", () => {
       it("wakes the viewer's watch when the server accepted a request whose response failed", async () => {
         const watch = client.agent.watch(() => undefined, { intervalMs: 3_000 });
         await answer([]);
-        expect(progressRequests()).toHaveLength(1);
 
         const request = client.agent.request("run_card", {});
+        expect(progressRequests()).toHaveLength(2);
         respond(hostPort, {
-          id: lastRequestId(hostPort),
+          id: requestIdOf(hostPort, "agent.v1.request"),
           ok: false,
           error: { code: "UNAVAILABLE", message: "connection lost" },
         });
         await expect(request).rejects.toMatchObject({ code: "UNAVAILABLE" });
-        expect(progressRequests()).toHaveLength(2);
 
         await answer([RUNNING_ITEM]);
         await vi.advanceTimersByTimeAsync(3_000);
@@ -975,7 +993,7 @@ describe("omnigent SDK runtime", () => {
         await answer([]);
         const request = client.agent.request("run_card", {});
         respond(hostPort, {
-          id: lastRequestId(hostPort),
+          id: requestIdOf(hostPort, "agent.v1.request"),
           ok: true,
           result: { actionId: "a1", delivery: "sent" },
         });
