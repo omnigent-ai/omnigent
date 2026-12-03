@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from omnigent.factory import inbox, tickets
-from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
+from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
 from omnigent.factory.module import gate
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, RELATED_IDS_MAX, TICKET_PAGE_MAX
 from omnigent.server.auth import LEVEL_EDIT
@@ -137,6 +137,33 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     ) -> Any:
         factory = factory_for(request, caller.project.user_id)
         return await asyncio.to_thread(action, factory, caller, *args, **kwargs)
+
+    @router.post(tickets_path + ":delete-all")
+    async def delete_all_tickets(
+        request: Request, project_id: str, dry_run: bool = False
+    ) -> dict[str, int]:
+        """Preview or delete one bounded batch, for a human owner or Manager.
+
+        Repeat until ``remaining`` is zero before DELETE of a Factory project.
+        Each write removes at most 5,000 rows; ``dry_run`` never changes data.
+        """
+        caller = await require_project(request, project_id, access, cleanup=True)
+        factory = request.app.state.factory
+
+        def clear() -> dict[str, int]:
+            if "factory" not in caller.project.config:
+                return {"deleted": 0, "removed_rows": 0, "remaining": 0}
+            if dry_run:
+                return {
+                    "deleted": 0,
+                    "removed_rows": 0,
+                    "remaining": factory.tickets.count_project_tickets(project_id),
+                }
+            if caller.is_owner:
+                factory.settings.disable_for_cleanup(project_id, actor_user_id=caller.user_id)
+            return factory.tickets.delete_project_ticket_batch(project_id)
+
+        return await asyncio.to_thread(clear)
 
     @router.get(tickets_path)
     async def list_tickets(

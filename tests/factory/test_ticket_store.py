@@ -1328,3 +1328,62 @@ def test_ticket_pages_and_multi_field_writes_use_one_cipher_batch(
     cipher.failure = "decrypt"
     with pytest.raises(envelope.EnvelopeCipherUnavailableError):
         store.list_tickets(project)
+
+
+def test_project_cleanup_bounds_rows_and_keeps_other_workspaces(
+    store: SqlAlchemyProjectTicketStore, project: str, db_uri: str
+) -> None:
+    SqlAlchemyProjectStore(db_uri).create(project, "Cleanup", PERSON.user_id)
+    ticket = _create(store, project, "Large history")
+    with store._session("seed_large_history") as session:
+        session.execute(
+            sa.insert(SqlProjectTicketEvent),
+            [
+                {
+                    "workspace_id": 0,
+                    "project_id": project,
+                    "ticket_id": ticket.id,
+                    "id": uuid.uuid4().hex,
+                    "position": index + 1,
+                    "kind": 2,
+                    "payload": {},
+                    "created_at": 0,
+                    "notification_state": 0,
+                }
+                for index in range(5000)
+            ],
+        )
+    store.link_session(project, ticket.id, uuid.uuid4().hex)
+    with workspace_scope(8):
+        SqlAlchemyProjectStore(db_uri).create(project, "Other workspace", PERSON.user_id)
+        _create(store, project, "Retained")
+    first = store.delete_project_ticket_batch(project)
+    assert first == {"deleted": 0, "removed_rows": 5000, "remaining": 1}
+    second = store.delete_project_ticket_batch(project)
+    assert second == {"deleted": 1, "removed_rows": 3, "remaining": 0}
+    assert store.list_events(project, ticket.id).items == []
+    assert store.ticket_sessions(project, ticket.id).items == []
+    assert store.delete_project_ticket_batch(project) == {
+        "deleted": 0,
+        "removed_rows": 0,
+        "remaining": 0,
+    }
+    with workspace_scope(8):
+        assert store.count_project_tickets(project) == 1
+
+
+def test_cleanup_count_is_capped_before_aggregation(
+    store: SqlAlchemyProjectTicketStore, project: str
+) -> None:
+    for index in range(3):
+        _create(store, project, f"Ticket {index}")
+    with _statements(store) as statements:
+        assert store.count_project_tickets(project, limit=1) == 1
+        assert store.count_project_tickets(project, limit=2) == 2
+        assert store.count_project_tickets(project) == 3
+    counts = [statement for statement in statements if statement.startswith("SELECT")]
+    assert len(counts) == 3
+    assert all("LIMIT" in statement.upper() for statement in counts)
+    for invalid in (0, 5_001):
+        with pytest.raises(ValueError, match="limit"):
+            store.count_project_tickets(project, limit=invalid)

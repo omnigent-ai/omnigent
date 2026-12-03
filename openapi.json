@@ -8353,6 +8353,11 @@
             "title": "Factory Available",
             "type": "boolean"
           },
+          "factory_ticket_cleanup": {
+            "default": true,
+            "title": "Factory Ticket Cleanup",
+            "type": "boolean"
+          },
           "factory_ticket_events_newest_first": {
             "default": false,
             "title": "Factory Ticket Events Newest First",
@@ -21645,7 +21650,7 @@
     },
     "/v1/projects/{project_id}": {
       "delete": {
-        "description": "Delete one of the caller's projects.\n\nMember sessions are not deleted; they are left for the caller to\nunfile (clearing their `project_id`).\n\n**Returns:** `{\"id\": ..., \"object\": \"project.deleted\", \"deleted\": True}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated, 404 if not found / not owned by the caller.",
+        "description": "Delete one of the caller's projects.\n\nMember sessions are not deleted; they are left for the caller to\nunfile (clearing their `project_id`). Factory tickets must first be\nexplicitly removed through POST `/projects/{project_id}/tickets:delete-all`\nuntil its `remaining` count is zero; this DELETE never removes tickets.\n\n**Returns:** `{\"id\": ..., \"object\": \"project.deleted\", \"deleted\": True}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated, 404 if not found / not owned by the caller; 409 if tickets remain or another bounded share-cleanup batch requires retrying DELETE.",
         "operationId": "delete_project_v1_projects__project_id__delete",
         "parameters": [
           {

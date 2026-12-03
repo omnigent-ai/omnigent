@@ -98,6 +98,7 @@ async def require_project(
     human_only: bool = False,
     owner_only: bool = False,
     active: bool = True,
+    cleanup: bool = False,
 ) -> FactoryCaller:
     """Pass the Factory gate for *project_id*, or raise.
 
@@ -107,12 +108,20 @@ async def require_project(
         Manager can't.
     :param active: Require the project to have turned Factory on; only the opt-in
         itself is reachable without it.
+    :param cleanup: Allow human Manager cleanup even when feature flags are disabled.
     :raises OmnigentError: ``NOT_FOUND`` while Factory is off for the project owner or the
         project, or without access; ``FORBIDDEN`` for a caller who can see the
         project but lacks the level, or an agent on a route for people.
     """
+    if cleanup:
+        min_level = max(min_level, LEVEL_MANAGE)
+        human_only = True
     user_id = require_user(request, access.auth_provider)
-    factory = available_factory(request)
+    factory = (
+        getattr(request.app.state, "factory", None) if cleanup else available_factory(request)
+    )
+    if factory is None:
+        raise not_found()
 
     def resolve() -> FactoryCaller:
         caller = project_access(
@@ -122,6 +131,7 @@ async def require_project(
             min_level=min_level,
             owner_only=owner_only,
             active=active,
+            cleanup=cleanup,
         )
         from_agent = request_from_agent(request)
         if human_only and from_agent:
@@ -155,21 +165,26 @@ def project_access(
     min_level: int = LEVEL_READ,
     owner_only: bool = False,
     active: bool = True,
+    cleanup: bool = False,
 ) -> FactoryCaller:
     """Resolve project access for HTTP and browser updates, without caching grants."""
-    if not factory.may_be_enabled():
+    if not cleanup and not factory.may_be_enabled():
         raise not_found()
-    project = factory.project(project_id)
+    project = factory.project(project_id, refresh_gate=not cleanup)
     if (
         project is None
-        or not factory.enabled_for(project.user_id)
-        or (active and not factory.project_active(project))
+        or (not cleanup and not factory.enabled_for(project.user_id))
+        or (not cleanup and active and not factory.project_active(project))
     ):
         raise not_found()
     if owner_only:
         level = LEVEL_MANAGE if project.user_id == user_id else None
     else:
-        level = factory.project_level(project, user_id)
+        level = (
+            factory.project_cleanup_level(project, user_id)
+            if cleanup
+            else factory.project_level(project, user_id)
+        )
     if level is None:
         raise not_found()
     if level < min_level:
