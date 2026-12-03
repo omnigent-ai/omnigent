@@ -4,8 +4,55 @@ import * as HoverCardPrimitive from "radix-ui/hover-card";
 import { getEmbedRoot } from "@/lib/host";
 import { cn } from "@/lib/utils";
 
-function HoverCard({ ...props }: React.ComponentProps<typeof HoverCardPrimitive.Root>) {
-  return <HoverCardPrimitive.Root data-slot="hover-card" {...props} />;
+/** Closes the hover card that's open now, if any. */
+let closeOpenHoverCard: (() => void) | null = null;
+
+/**
+ * Makes `close` the open card's, closing the one open before it, so moving between triggers
+ * never stacks cards. Radix keeps a card open past pointer leave while the page has a text
+ * selection. Returns a release for when this card closes.
+ */
+function claimOpenHoverCard(close: () => void): () => void {
+  const previous = closeOpenHoverCard;
+  closeOpenHoverCard = close;
+  previous?.();
+  return () => {
+    if (closeOpenHoverCard === close) closeOpenHoverCard = null;
+  };
+}
+
+/** A hover card; opening one closes any other, so at most one shows at a time. */
+function HoverCard({
+  open: openProp,
+  defaultOpen = false,
+  onOpenChange,
+  ...props
+}: React.ComponentProps<typeof HoverCardPrimitive.Root>) {
+  const [uncontrolledOpen, setUncontrolledOpen] = React.useState(defaultOpen);
+  const open = openProp ?? uncontrolledOpen;
+  const controlled = openProp !== undefined;
+  const changeOpen = React.useCallback(
+    (next: boolean) => {
+      if (!controlled) setUncontrolledOpen(next);
+      onOpenChange?.(next);
+    },
+    [controlled, onOpenChange],
+  );
+  const latestChangeOpen = React.useRef(changeOpen);
+  latestChangeOpen.current = changeOpen;
+  // Before paint, so the card it replaces never shows beside it.
+  React.useLayoutEffect(() => {
+    if (!open) return;
+    return claimOpenHoverCard(() => latestChangeOpen.current(false));
+  }, [open]);
+  return (
+    <HoverCardPrimitive.Root
+      data-slot="hover-card"
+      open={open}
+      onOpenChange={changeOpen}
+      {...props}
+    />
+  );
 }
 
 function HoverCardTrigger({ ...props }: React.ComponentProps<typeof HoverCardPrimitive.Trigger>) {

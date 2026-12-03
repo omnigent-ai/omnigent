@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps, ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -100,6 +100,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  document.getSelection()?.removeAllRanges();
   cleanup();
   // Every lookup the shared queue sent settles, so the next case starts with all its slots.
   await act(async () => {
@@ -214,6 +215,39 @@ describe("PR references in PR Markdown", () => {
     const card = await screen.findByTestId("pull-request-reference-card");
     expect(within(card).getByText("Add the parser")).toBeInTheDocument();
     expect(within(card).getByLabelText("Pull request status: Open")).toBeInTheDocument();
+  });
+
+  it("shows one card at a time as the pointer moves between references, with text selected", async () => {
+    const user = userEvent.setup();
+    render(<Page body="See #12 and #13." />);
+    await waitFor(() => expect(host.lookups).toHaveLength(2));
+    await answer(
+      "https://github.com/acme/app/pull/12",
+      pr("https://github.com/acme/app/pull/12", "OPEN", "Add the parser"),
+    );
+    await answer(
+      "https://github.com/acme/app/pull/13",
+      pr("https://github.com/acme/app/pull/13", "MERGED", "Ship the lexer"),
+    );
+    const first = await screen.findByRole("link", { name: "#12, Open: Add the parser" });
+    const second = await screen.findByRole("link", { name: "#13, Merged: Ship the lexer" });
+    await user.hover(first);
+    expect(await screen.findByText("Add the parser")).toBeInTheDocument();
+    // Selected text, as when copying from the page, holds Radix's card open past pointer leave.
+    const range = document.createRange();
+    range.selectNodeContents(first.parentElement!);
+    document.getSelection()!.addRange(range);
+    fireEvent.pointerUp(document);
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 10);
+      });
+    });
+    await user.unhover(first);
+    await user.hover(second);
+
+    expect(await screen.findByText("Ship the lexer")).toBeInTheDocument();
+    expect(screen.getAllByTestId("pull-request-reference-card")).toHaveLength(1);
   });
 
   it.each([

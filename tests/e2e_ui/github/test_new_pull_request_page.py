@@ -95,6 +95,7 @@ def _pull_request_stack(
     features: str = _FEATURES,
     others: dict[int, str] | None = None,
     stats: dict[int, dict[str, Any]] | None = None,
+    **extra_config: Any,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
@@ -103,6 +104,7 @@ def _pull_request_stack(
     :param features: The server's ``OMNIGENT_FEATURES``.
     :param others: Titles by number of more open PRs in the repository, linked too.
     :param stats: What the list's stats read answers, by PR number.
+    :param extra_config: More of the PR's ``pull_request_config``, such as its body.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -132,6 +134,7 @@ def _pull_request_stack(
         draft=draft,
         others=others,
         stats=stats,
+        **extra_config,
     )
     write_fake_gh(binary, {**config, "revisions": _REVISIONS})
     server_env = {
@@ -188,6 +191,33 @@ def unlinked_pull_request_session(built_spa: None, tmp_path: Path) -> Iterator[P
         yield session
 
 
+_REFERENCED = {
+    number: {
+        "url": f"https://github.com/{_REPO}/pull/{number}",
+        "number": number,
+        "title": title,
+        "state": state,
+        "isDraft": False,
+        "updatedAt": "2026-01-02T03:04:05Z",
+    }
+    for number, title, state in [
+        (8, "Split words on any whitespace", "OPEN"),
+        (9, "Trim tabs as well as spaces", "MERGED"),
+    ]
+}
+
+
+@pytest.fixture
+def referencing_pull_request_session(
+    built_spa: None, tmp_path: Path
+) -> Iterator[PullRequestSession]:
+    """The linked PR, whose description refers to two other PRs the host can look up."""
+    with _pull_request_stack(
+        tmp_path, body="Builds on #8 and #9.", references=_REFERENCED
+    ) as session:
+        yield session
+
+
 def _open_pull_requests_app(page: Page) -> Locator:
     """Open the Pull Requests app in a new tab of the session's sidebar; return the sidebar."""
     open_right_rail(page)
@@ -225,6 +255,16 @@ def _open_chat_pull_request_link(page: Page, session: PullRequestSession) -> Loc
     link = page.get_by_role("link", name="the fix")
     expect(link).to_be_visible(timeout=60_000)
     return link
+
+
+def _open_pull_request_page(page: Page, session: PullRequestSession) -> Locator:
+    """Open the PR's page in the workspace sidebar from the chat's link; return the sidebar."""
+    _open_chat_pull_request_link(page, session).click(button="right")
+    menu = page.get_by_test_id("chat-pull-request-link-menu")
+    menu.get_by_role("menuitem", name="Open in workspace sidebar", exact=True).click()
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.locator(".pr-page-header[data-sections]")).to_be_visible(timeout=60_000)
+    return sidebar
 
 
 def _row_in_group(sidebar: Locator, group: str) -> Locator:
@@ -483,6 +523,30 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     expect(sidebar.get_by_text("Updating to the latest push…")).to_have_count(0)
     page.screenshot(path=str(tmp_path / "changes-latest-push.png"), animations="disabled")
     _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_pr_references_show_one_hover_card_at_a_time(
+    page: Page, referencing_pull_request_session: PullRequestSession
+) -> None:
+    """Moving from one PR reference to the next swaps their cards, even with text selected."""
+    session = referencing_pull_request_session
+    sidebar = _open_pull_request_page(page, session)
+    first = sidebar.get_by_role("link", name="#8, Open: Split words on any whitespace")
+    second = sidebar.get_by_role("link", name="#9, Merged: Trim tabs as well as spaces")
+    expect(first).to_be_visible(timeout=60_000)
+    expect(second).to_be_visible(timeout=60_000)
+    cards = page.get_by_test_id("pull-request-reference-card")
+    first.hover()
+    expect(cards).to_have_text([re.compile("Split words on any whitespace")], timeout=10_000)
+    # Selecting the card's title, as to copy it, holds the card open past pointer leave.
+    page.get_by_test_id("pull-request-reference-card-title").click(click_count=3)
+    page.mouse.move(0, 0)
+    second.hover()
+    expect(cards.last).to_contain_text("Trim tabs as well as spaces", timeout=10_000)
+    capture = os.environ.get("HOVER_CARD_CAPTURE")
+    if capture:
+        page.screenshot(path=capture)
+    expect(cards).to_have_count(1)
 
 
 def test_the_classic_page_shows_with_pull_requests_v2_off(

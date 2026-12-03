@@ -159,6 +159,11 @@ if args[:1] == ["api"] and "graphql" in args:
     if "states: [PENDING]" in query:
         answer({"data": {"repository": {"pullRequest": {
             "id": "PR_kwDOAAAA", **heads, "reviews": {"nodes": []}}}}})
+    # A PR that Markdown refers to, looked up by number for its hover card.
+    if "updatedAt" in query and "pullRequest(number: $number)" in query:
+        variables = json.loads(Path(args[args.index("--input") + 1]).read_text())["variables"]
+        referenced = config.get("references", {}).get(str(variables["number"]))
+        answer({"data": {"repository": {"pullRequest": referenced}}})
     if "timelineItems(" in query:
         answer({"data": {"repository": {"pullRequest": {
             "comments": {"nodes": []},
@@ -207,6 +212,8 @@ def pull_request_config(
     draft: bool = False,
     others: dict[int, str] | None = None,
     stats: dict[int, dict[str, Any]] | None = None,
+    body: str = "Strips input before splitting it into words.",
+    references: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """One open PR on the checkout's ``feature`` branch, signed in as ``login``.
 
@@ -214,11 +221,14 @@ def pull_request_config(
     :param others: Titles by number of more open PRs in ``repo``, each on a branch of its own.
     :param stats: By number, the ``additions``, ``deletions`` and ``updatedAt`` the list's
         stats read answers; a PR without an entry is one GitHub doesn't answer for.
+    :param body: The PR's description.
+    :param references: Other PRs in ``repo`` that a lookup answers for, by number.
     """
-    pr = _overview(repo, number, title, draft=draft, branch="feature")
+    pr = {**_overview(repo, number, title, draft=draft, branch="feature"), "body": body}
     return {
         "repo": repo,
         "login": login,
+        "references": {str(key): value for key, value in (references or {}).items()},
         "pr": pr,
         "others": [
             _overview(repo, other, other_title, draft=False, branch=f"topic-{other}")
