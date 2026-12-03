@@ -1310,4 +1310,42 @@ def test_ticket_views_batch_fields_role_names_and_latest_ask(
             ("decrypt", 0)
         ]
         if "ask" in view:
-            assert view["ask"] is not None
+            assert view["ask"]["question"] == "Proceed?"
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+def test_damaged_ask_only_blocks_a_ticket_with_an_open_ask(
+    factory: FactoryRuntime,
+    project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+    resolved: bool,
+) -> None:
+    from sqlalchemy import LargeBinary, literal, update
+
+    from omnigent.db import envelope
+    from omnigent.db.db_models import SqlProjectTicketEvent
+    from tests.db.test_envelope import _BatchCipher
+
+    monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+    caller = _as(project)
+    filed = tickets.create_ticket(
+        factory, caller, title="Question", labels=[{"key": "needs-human", "value": "Proceed?"}]
+    )
+    if resolved:
+        tickets.update_ticket(factory, caller, filed["id"], remove_labels=["needs-human"])
+    with factory.tickets._session("damage_ask_payload") as session:
+        result = session.execute(
+            update(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.ticket_id == filed["id"],
+                SqlProjectTicketEvent.kind == ticket_store.EVENT_KINDS["ask"],
+            )
+            .values(payload=literal(b"invalid-envelope", type_=LargeBinary))
+        )
+        assert result.rowcount == 1
+    if resolved:
+        view = tickets.get_ticket(factory, caller, filed["id"])
+        assert view["title"] == "Question" and view["ask"] is None
+    else:
+        with pytest.raises(envelope.EnvelopeDecodeError):
+            tickets.get_ticket(factory, caller, filed["id"])

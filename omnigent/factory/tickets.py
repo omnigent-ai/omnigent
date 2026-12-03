@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
-from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, get_envelope_cipher
+from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopeDecodeError, get_envelope_cipher
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import redaction
@@ -1093,6 +1093,10 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
     ticket, names, latest = factory.tickets.get_ticket_with_context(caller.project.id, ticket_id)
     if ticket is None:
         raise _ticket_not_found()
+    if isinstance(latest, EnvelopeDecodeError):
+        if needs_human(ticket.labels) is not None:
+            raise latest
+        latest = None
     ask = (
         open_ask(
             ticket.labels,

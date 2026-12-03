@@ -506,7 +506,7 @@ class SqlAlchemyProjectTicketStore:
         self,
         project_id: str,
         ticket_id: str,
-    ) -> tuple[Ticket | None, dict[str, str], TicketEvent | None]:
+    ) -> tuple[Ticket | None, dict[str, str], TicketEvent | EnvelopeDecodeError | None]:
         """Read a ticket, role names and its latest ask through one cipher batch."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
@@ -527,7 +527,7 @@ class SqlAlchemyProjectTicketStore:
         project_id: str,
         *,
         ask_key: tuple[int, str, str] | None = None,
-    ) -> tuple[list[SqlProjectTicket], dict[str, str], TicketEvent | None]:
+    ) -> tuple[list[SqlProjectTicket], dict[str, str], TicketEvent | EnvelopeDecodeError | None]:
         from omnigent.factory.identity_store import IDENTITY_MAX_COUNT
 
         raw = list(session.execute(envelope_row_query(query, SqlProjectTicket)))
@@ -565,24 +565,20 @@ class SqlAlchemyProjectTicketStore:
         )
         extras.extend((row[1], payload_type) for row in ask_rows)
         rows, opened = open_envelope_rows_with_values(raw, SqlProjectTicket, extras)
-        for index, value in enumerate(opened):
+        for row, value in zip(names, opened[: len(names)], strict=True):
             if isinstance(value, EnvelopeDecodeError):
-                table, row_id = (
-                    (identity.__tablename__, names[index][0])
-                    if index < len(names)
-                    else (
-                        SqlProjectTicketEvent.__tablename__,
-                        ask_rows[index - len(names)][0].id,
-                    )
+                _logger.error(
+                    "Unreadable stored content in %s at %s", identity.__tablename__, row[0]
                 )
-                _logger.error("Unreadable stored content in %s at %s", table, row_id)
                 raise value
         role_names: dict[str, str] = {}
         for row, name in zip(names, opened[: len(names)], strict=True):
             assert isinstance(name, str)
             role_names[row[0]] = name
-        latest = None
-        if ask_rows:
+        latest: TicketEvent | EnvelopeDecodeError | None = None
+        if ask_rows and isinstance(opened[-1], EnvelopeDecodeError):
+            latest = opened[-1]
+        elif ask_rows:
             event = ask_rows[0][0]
             set_committed_value(event, "payload", opened[-1])
             latest = _event(event, self._session_ids)
