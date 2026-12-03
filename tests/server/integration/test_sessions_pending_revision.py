@@ -14,7 +14,6 @@ import asyncio
 import httpx
 import pytest
 
-from omnigent.runtime import pending_elicitations
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_sessions_elicitation_resolve_url import (
     _create_session,
@@ -33,12 +32,11 @@ async def _list_row(client: httpx.AsyncClient, session_id: str) -> dict:
 
 
 async def _release(tasks: list[asyncio.Task]) -> None:
-    """Cancel and await hook tasks a failed assertion left parked, then clear the index."""
+    """Cancel and await hook tasks a failed assertion left parked."""
     for task in tasks:
         if not task.done():
             task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
-    pending_elicitations.reset_for_tests()
 
 
 async def _snapshot_prompt_ids(client: httpx.AsyncClient, session_id: str) -> list[str]:
