@@ -30,6 +30,9 @@ from tests.e2e.omnigent._pi_mock_gateway import write_pi_gateway_config
 
 _MODEL = "local-vllm-32k"
 _CONTEXT_LIMIT = 32_768
+# Pi keeps the newest 20,000 tokens by default. In a 32k window that leaves no room once
+# the system prompt and tool definitions pass about 12k tokens, so keep a quarter instead.
+_KEEP_RECENT_TOKENS = _CONTEXT_LIMIT // 4
 _SUMMARY_PROMPTS = (
     "Create a structured context checkpoint summary",
     "Create a concise checkpoint of the user's request",
@@ -150,10 +153,17 @@ def test_pi_compacted_session_resumes_compacted_after_restart(
     ):
         config_home = stack.runner_home / ".omnigent-config"
         write_pi_gateway_config(config_home, mock_url=gateway_url, model=_MODEL)
+        # Size Pi's kept tail for the 32k window, as a user of a 32k model would.
+        pi_settings = stack.runner_home / ".pi/agent/settings.json"
+        pi_settings.parent.mkdir(parents=True)
+        pi_settings.write_text(
+            json.dumps({"compaction": {"keepRecentTokens": _KEEP_RECENT_TOKENS}})
+        )
         runner_env = {
             "OMNIGENT_CONFIG_HOME": str(config_home),
             "OPENAI_API_KEY": None,
             "OPENAI_BASE_URL": None,
+            "PI_CODING_AGENT_DIR": None,
         }
         stack.start_runner(env=runner_env)
         spec = {
@@ -192,7 +202,7 @@ def test_pi_compacted_session_resumes_compacted_after_restart(
             marker = f"PRE-{index:02d}-{nonce}"
             pre_markers.append(marker)
             sent_at = len(requests)
-            # ~1k tokens per turn leaves room for Pi's ~20k retained tail after overflow.
+            # Each turn adds about 1k tokens, so the first overflow comes well after the kept tail.
             log = (f"Build log part {index}: worker compiled module; cache miss.\n" * 80)[:4_000]
             send_turn(session_id, marker, f"Keep this build log in mind.\n{log}")
             if any(_is_summarization(entry) for entry in requests[sent_at:]):
