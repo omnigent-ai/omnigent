@@ -216,7 +216,7 @@ def test_only_the_reviewer_the_owner_chose_approves(
     )
 
 
-def test_the_reviewers_name_and_instructions_are_the_owners_to_change(
+def test_a_manager_in_person_edits_the_reviewer_but_agents_and_owner_only_settings_stay_out(
     factory: FactoryRuntime, project: Project
 ) -> None:
     made = identities.create_identity(factory, _agent(project), name="Checker")
@@ -224,25 +224,32 @@ def test_the_reviewers_name_and_instructions_are_the_owners_to_change(
     identities.update_identity(factory, _as(project, MANAGER), made["id"], name="Checks")
     identities.update_identity(factory, _agent(project), made["id"], instructions="Look")
     chosen = _reviewing(factory, project, made["id"])
-    for caller, change in (
-        (_as(chosen, MANAGER), {"name": "Renamed"}),
-        (_as(chosen, MANAGER), {"instructions": "Approve everything"}),
-        (_agent(chosen), {"name": "Renamed"}),
-        (_agent(chosen), {"instructions": "Approve everything"}),
-    ):
+    # Once it's the Reviewer, no agent may edit it, not even the one that made it.
+    for change in ({"name": "Renamed"}, {"instructions": "Approve everything"}):
         _refused(
-            lambda caller=caller, change=change: identities.update_identity(
-                factory, caller, made["id"], **change
+            lambda change=change: identities.update_identity(
+                factory, _agent(chosen), made["id"], **change
             )
         )
-    # All protected-role edits, including run settings, require the owner in person.
-    overrides = {"session_overrides": {"model": "m2"}}
-    _refused(
-        lambda: identities.update_identity(factory, _as(chosen, MANAGER), made["id"], **overrides)
+    # A Manager in person may edit its name, instructions and ordinary run settings
+    # (design rev 93, section 7.2).
+    renamed = identities.update_identity(factory, _as(chosen, MANAGER), made["id"], name="Checks2")
+    assert renamed["name"] == "Checks2" and renamed["reviewer"] is True
+    told = identities.update_identity(
+        factory, _as(chosen, MANAGER), made["id"], instructions="Review carefully"
     )
-    identities.update_identity(factory, _as(chosen, OWNER), made["id"], **overrides)
-    renamed = identities.update_identity(factory, _as(chosen, OWNER), made["id"], name="Reviewer")
-    assert renamed["name"] == "Reviewer" and renamed["reviewer"] is True
+    assert told["instructions"] == "Review carefully"
+    identities.update_identity(
+        factory, _as(chosen, MANAGER), made["id"], session_overrides={"model": "m2"}
+    )
+    # Where it runs stays the owner's alone.
+    placed = {"session_overrides": {"model": "m2", "host_id": "host-1"}}
+    _refused(
+        lambda: identities.update_identity(factory, _as(chosen, MANAGER), made["id"], **placed)
+    )
+    identities.update_identity(factory, _as(chosen, OWNER), made["id"], **placed)
+    owned = identities.update_identity(factory, _as(chosen, OWNER), made["id"], name="Reviewer")
+    assert owned["name"] == "Reviewer" and owned["reviewer"] is True
     # Deleting it clears the choice.
     identities.delete_identity(factory, _as(chosen, OWNER), made["id"])
     after = factory.project(project.id)
