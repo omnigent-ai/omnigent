@@ -25,7 +25,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, TypedDict
@@ -679,6 +679,10 @@ class HostRegistry:
         # server re-learns it from the reconnect handshake.
         self._gateway_inference: dict[str, dict[str, bool]] = {}
         self._interactive_shells: dict[str, list[str]] = {}
+        # Callers waiting for a host to register on this replica, woken by register().
+        self._registration_waiters: dict[
+            tuple[int, str], list[tuple[asyncio.AbstractEventLoop, asyncio.Event]]
+        ] = {}
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
         ) = None
@@ -814,7 +818,43 @@ class HostRegistry:
                 )
             else:
                 self._interactive_shells.pop(host_id, None)
+            waiters = self._registration_waiters.pop(key, [])
+        for loop, registered in waiters:
+            with suppress(RuntimeError):  # the waiter's loop already closed
+                loop.call_soon_threadsafe(registered.set)
         return conn
+
+    async def wait_for_registration(
+        self, host_id: str, timeout_s: float, workspace_id: int | None = None
+    ) -> bool:
+        """Wait until *host_id* registers on this replica, up to *timeout_s*.
+
+        A host whose tunnel lands on another replica never wakes this wait, so
+        callers keep their persisted-state check and use this as a bounded sleep.
+
+        :param host_id: Host identifier to wait for.
+        :param timeout_s: Longest wait in seconds, e.g. ``1.0``.
+        :param workspace_id: Tenant partition; defaults to the request-bound one.
+        :returns: ``True`` when the host registered during the wait.
+        """
+        ws_id = current_workspace_id() if workspace_id is None else workspace_id
+        key = (ws_id, _canonical_host_id(host_id))
+        waiter = (asyncio.get_running_loop(), asyncio.Event())
+        with self._lock:
+            self._registration_waiters.setdefault(key, []).append(waiter)
+        try:
+            async with asyncio.timeout(timeout_s):
+                await waiter[1].wait()
+            return True
+        except TimeoutError:
+            return False
+        finally:
+            with self._lock:
+                remaining = self._registration_waiters.get(key)
+                if remaining is not None and waiter in remaining:
+                    remaining.remove(waiter)
+                    if not remaining:
+                        del self._registration_waiters[key]
 
     def deregister(
         self,

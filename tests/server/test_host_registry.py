@@ -736,3 +736,27 @@ def test_mcp_launch_activation_defaults_closed_and_reads_gate_per_launch():
     assert registry.mcp_disabled_servers_active_harnesses() is None
     # Exhausting the callable also fails closed.
     assert registry.mcp_disabled_servers_active_harnesses() is None
+
+
+async def test_wait_for_registration_wakes_when_the_host_registers() -> None:
+    """A waiter returns on registration instead of sleeping out its timeout."""
+    registry = HostRegistry()
+    waiter = asyncio.create_task(registry.wait_for_registration("host_wait", timeout_s=30.0))
+    await asyncio.sleep(0)
+
+    registry.register("host_wait", FakeWebSocket(), _make_hello(), owner="alice")
+
+    assert await asyncio.wait_for(waiter, timeout=1.0) is True
+    assert registry._registration_waiters == {}
+
+
+async def test_wait_for_registration_times_out_for_other_hosts() -> None:
+    """Another host's registration does not wake the wait, and the waiter is released."""
+    registry = HostRegistry()
+    waiter = asyncio.create_task(registry.wait_for_registration("host_wait", timeout_s=0.05))
+    await asyncio.sleep(0)
+
+    registry.register("host_other", FakeWebSocket(), _make_hello(), owner="alice")
+
+    assert await waiter is False
+    assert registry._registration_waiters == {}
