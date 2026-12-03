@@ -1513,6 +1513,9 @@ _APPROVAL_SKIPPING_LAUNCH_ARGS: tuple[tuple[str, ...], ...] = (
     ("--dangerously-bypass-approvals-and-sandbox",),
     ("--ask-for-approval", "never"),
 )
+_APPROVAL_SKIPPING_VALUE_OPTIONS = frozenset(
+    arg for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS for arg in needle[:-1] if arg.startswith("--")
+)
 
 
 def launch_args_skip_approval(launch_args: Sequence[str]) -> bool:
@@ -1533,21 +1536,21 @@ def session_approval_skipping_mode(conv: Conversation) -> str | None:
         return claude_mode if claude_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
     if conv.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
         return "bypass"
-    from omnigent.harnesses.claude_native.bridge import _arg_value
-
-    options = tuple(getattr(conv, "terminal_launch_args", None) or ())
+    options = list(getattr(conv, "terminal_launch_args", None) or ())
     if "--" in options:
         options = options[: options.index("--")]
+    # Check every skipping value because CLI precedence is not verified for every harness.
+    launch_args = [
+        part
+        for arg in options
+        for part in (
+            arg.split("=", 1)
+            if arg.partition("=")[0] in _APPROVAL_SKIPPING_VALUE_OPTIONS
+            else [arg]
+        )
+    ]
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
-        if len(needle) == 1:
-            matches = needle[0] in options
-        else:
-            # Read each permission option with the CLI's last-value rules.
-            matches = all(
-                _arg_value(options, option) == value
-                for option, value in zip(needle[::2], needle[1::2], strict=True)
-            )
-        if matches:
+        if launch_args_contain(launch_args, needle):
             return " ".join(needle)
     return None
 

@@ -4832,22 +4832,22 @@ async def test_sdk_agent_default_mode_gates_a_continued_session(
         ),
         ({}, ["--permission-mode=auto"], None),
         ({}, ["--sandbox=read-only", "--ask-for-approval=on-request"], None),
-        # Positional text and overridden options do not select a bypass mode.
+        # Positional text does not select a bypass mode; repeated options stay refused.
         *(
-            ({}, launch_args, None)
+            ({}, launch_args, expected)
             for option, bypass, safe in (
                 ("--permission-mode", "bypassPermissions", "auto"),
                 ("--permission-mode", "dontAsk", "auto"),
-                ("--permission-mode", "dangerous", "smart"),
+                ("--permission-mode", "dangerous", "auto"),
                 ("--ask-for-approval", "never", "on-request"),
             )
-            for launch_args in (
-                ["--", f"{option}={bypass}"],
-                ["--", option, bypass],
-                [f"{option}={bypass}", f"{option}={safe}"],
-                [option, bypass, option, safe],
-                [f"{option}={bypass}", option, safe],
-                [option, bypass, f"{option}={safe}"],
+            for launch_args, expected in (
+                (["--", f"{option}={bypass}"], None),
+                (["--", option, bypass], None),
+                ([f"{option}={bypass}", f"{option}={safe}"], f"{option} {bypass}"),
+                ([option, bypass, option, safe], f"{option} {bypass}"),
+                ([f"{option}={bypass}", option, safe], f"{option} {bypass}"),
+                ([option, bypass, f"{option}={safe}"], f"{option} {bypass}"),
             )
         ),
         *(
@@ -4861,7 +4861,7 @@ async def test_sdk_agent_default_mode_gates_a_continued_session(
         (
             {},
             ["--sandbox=danger-full-access", "--ask-for-approval=never", "--sandbox=read-only"],
-            "--ask-for-approval never",
+            "--sandbox danger-full-access --ask-for-approval never",
         ),
         (
             {},
@@ -4873,7 +4873,7 @@ async def test_sdk_agent_default_mode_gates_a_continued_session(
                 "--sandbox",
                 "read-only",
             ],
-            "--ask-for-approval never",
+            "--sandbox danger-full-access --ask-for-approval never",
         ),
         # Other options keep their values intact, even when they look like flags.
         ({}, ["--append-system-prompt=--dangerously-skip-permissions"], None),
