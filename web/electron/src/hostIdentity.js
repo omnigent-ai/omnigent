@@ -15,6 +15,14 @@ function hasHostLocalAccess(context) {
   );
 }
 
+/**
+ * A file path resolves on this computer's disk. A tunneled localhost preview (SSH or
+ * trusted remote) reaches its own host's localhost, so it doesn't reach this disk.
+ */
+function hasThisMachineFileAccess(context) {
+  return context?.hostIsThisMachine === true;
+}
+
 /** Return whether the host is this machine and its live daemon serves the server.
  * Records without host_id are accepted; host-ID equality routes, enrollment authenticates. */
 function isHostThisMachine({ hostId, serverUrl }, cli = require("./omnigent_cli")) {
@@ -45,6 +53,7 @@ function createHostThisMachineChecker({ cli, now = () => performance.now() } = {
 
 module.exports = {
   createHostThisMachineChecker,
+  hasThisMachineFileAccess,
   isHostThisMachine,
   SESSION_HOST_PROTOCOL,
   SSH_PREVIEW_PROTOCOL,

@@ -1914,6 +1914,16 @@ describe("browserViewRegistry — local files", () => {
       (await registry.checkAgentNavigation("conv", url, movedAgent)).error,
       /can't show files from this computer/,
     );
+    // A tunneled localhost preview doesn't reach this computer's files either.
+    for (const tunneled of [
+      { agentRequested: true, hostIsSshPreview: true, sourceHostId: "host-1" },
+      { agentRequested: true, hostIsTrustedRemotePreview: true },
+    ]) {
+      assert.match(
+        (await registry.checkAgentNavigation("conv", url, tunneled)).error,
+        /can't show files from this computer/,
+      );
+    }
     assert.deepEqual(
       await registry.checkAgentNavigation("conv", url, movedAgent, { requestedBy: "user" }),
       { ok: true },

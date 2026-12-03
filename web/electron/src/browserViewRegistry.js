@@ -30,7 +30,7 @@ const {
 const { isDesktopOpenRequest } = require("./desktopOpenServer");
 const { createLocalFileGrants, isLocalPageUrl } = require("./browserLocalFiles");
 const { createAgentNavigation } = require("./agentNavigation");
-const { hasHostLocalAccess } = require("./hostIdentity");
+const { hasHostLocalAccess, hasThisMachineFileAccess } = require("./hostIdentity");
 const { agentInputInFlight } = require("./browserInput");
 const {
   forwardedKeydown,
@@ -602,8 +602,9 @@ function createBrowserViewRegistry({
   }
 
   // The IPC first hop uses the same partition resolver as network preflight. A grant
-  // outlives the session's host, so an agent's local page needs host-local access, as
-  // localhost does; the user's own tabs keep their grants.
+  // outlives the session's host, and its file resolves on this computer, so an agent's
+  // local page needs a session on this machine; tunneled localhost doesn't count. The
+  // user's own tabs keep their grants.
   async function checkAgentNavigationFor(
     conversationId,
     url,
@@ -611,7 +612,10 @@ function createBrowserViewRegistry({
     { requestedBy = "agent" } = {},
   ) {
     if (isLocalPageUrl(url)) {
-      if (requestedBy === "agent" && (agentContext?.revoked || !hasHostLocalAccess(agentContext))) {
+      if (
+        requestedBy === "agent" &&
+        (agentContext?.revoked || !hasThisMachineFileAccess(agentContext))
+      ) {
         return { ok: false, error: LOCAL_FILE_HOST_ERROR };
       }
       return navigationVerdict(conversationId, url, { allowLocalhost: false });

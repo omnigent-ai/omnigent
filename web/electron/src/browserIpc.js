@@ -7,7 +7,7 @@
 
 "use strict";
 
-const { hasHostLocalAccess } = require("./hostIdentity");
+const { hasHostLocalAccess, hasThisMachineFileAccess } = require("./hostIdentity");
 
 const crypto = require("node:crypto");
 const { buildBrowserActionScript } = require("./browserActionScript.mjs");
@@ -140,7 +140,7 @@ const AGENT_LOCAL_FILE_ERROR = "The local file couldn't be opened in the Browser
 async function askToOpenLocalFile({ parentWindow, ...grant }) {
   const { dialog } = require("electron");
   if (!dialog || typeof dialog.showMessageBox !== "function") return false;
-  // Enter declines, as on the other consent prompts: opening a file is the choice to make.
+  // Cancel is the safe default (Enter and Esc both decline), as on the other consent prompts.
   const options = {
     type: "warning",
     buttons: ["Cancel", "Open"],
@@ -549,8 +549,9 @@ function registerBrowserIpc({
     const isCurrent = () => isUnsuperseded() && !pastAgentDeadline(opts);
     if (!isCurrent()) return cancelled;
     if (isFileUrl(url)) {
-      // Like localhost, this computer's files reach an agent only from a session on this computer.
-      if (purpose === "agent" && !hasHostLocalAccess(getAgentContextForEvent(event, opts))) {
+      // A file path resolves on this computer, so only a session on this machine reaches one.
+      // Tunneled localhost (SSH or trusted remote) doesn't extend to this disk.
+      if (purpose === "agent" && !hasThisMachineFileAccess(getAgentContextForEvent(event, opts))) {
         return { ok: false, created: false, error: AGENT_LOCAL_FILE_ERROR };
       }
       // Main asks the user; a renderer's request alone never opens a file. The

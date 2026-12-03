@@ -804,6 +804,27 @@ describe("browser IPC local files", () => {
     assert.deepEqual(ctx.navigated, []);
   });
 
+  // A tunneled localhost preview reaches its own host, not this disk, so its agent gets no file.
+  for (const [label, agentContext] of [
+    ["an SSH preview", { hostIsSshPreview: true }],
+    ["a trusted remote host", { hostIsTrustedRemotePreview: true }],
+  ]) {
+    it(`refuses an agent's file from ${label}, without asking`, async () => {
+      const ctx = localSetup({
+        agentContext,
+        openLocalFile: async () =>
+          assert.fail("a tunneled session's agent must not reach the file check"),
+        confirmLocalFile: async () => assert.fail("a tunneled session's agent must not prompt"),
+      });
+      assert.deepEqual(await ctx.navigate(FILE, { agent: true }), {
+        ok: false,
+        created: false,
+        error: "The local file couldn't be opened in the Browser pane.",
+      });
+      assert.deepEqual(ctx.navigated, []);
+    });
+  }
+
   it("still lets the user open a file from a session on another host", async () => {
     const ctx = localSetup({
       agentContext: { hostIsThisMachine: false },
