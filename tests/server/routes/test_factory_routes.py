@@ -526,6 +526,25 @@ async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
     created = await client.post(ticket_url, json={"title": "Shared work"}, headers=AS_BOB)
     assert created.status_code == 200, created.text
     ticket_id = created.json()["id"]
+    asked = await client.patch(
+        f"{ticket_url}/{ticket_id}",
+        json={
+            "add_labels": [{"key": "needs-human", "value": "Please confirm the expected result."}]
+        },
+        headers=AS_ALICE,
+    )
+    assert asked.status_code == 200, asked.text
+    assert asked.json()["ask"]["reason"] == "question"
+    assert asked.json()["ask"]["responders"] == [BOB]
+    assert asked.json()["ask"]["question"] == "Please confirm the expected result."
+    assert any(label["key"] == "needs-human" for label in asked.json()["labels"])
+    answered = await client.post(
+        f"{ticket_url}/{ticket_id}/comments",
+        json={"text": "The expected result is confirmed."},
+        headers=AS_BOB,
+    )
+    assert answered.status_code == 200, answered.text
+    assert not any(label["key"] == "needs-human" for label in answered.json()["ticket"]["labels"])
     for path in (
         ticket_url,
         f"{ticket_url}/{ticket_id}",
