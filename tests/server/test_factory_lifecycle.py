@@ -649,3 +649,57 @@ async def test_project_delete_rechecks_tickets_before_removing_other_data(
     assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
     assert (await client.post(f"/v1/projects/{project_id}/tickets:delete-all")).status_code == 200
     assert (await client.delete(f"/v1/projects/{project_id}")).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["seen", "provider"])
+async def test_post_delete_failure_keeps_success_and_removes_sql_read_markers(
+    client_for: Any,
+    db_uri: str,
+    beta_doc_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+) -> None:
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.routes import projects as routes
+
+    app, client = client_for("factory")
+    project_id = await _create_project(client)
+    _seed(db_uri, project_id, namespace="on")
+    for user in (RESERVED_USER_LOCAL, "member@example.com"):
+        app.state.factory.seen.update(
+            user, project_id, lambda state, now: state.mark("ticket", 1, now)
+        )
+    assert (await client.post(f"/v1/projects/{project_id}/tickets:delete-all")).status_code == 200
+    called: list[str] = []
+    announced: list[str | None] = []
+
+    def unavailable(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("private failure details")
+
+    def provider_deleted(project: Project) -> None:
+        assert SqlAlchemyProjectStore(db_uri).get(project.id, user_id=None) is None
+        called.append(project.id)
+        if failure == "provider":
+            unavailable()
+
+    monkeypatch.setattr(app.state.factory._access_provider, "on_project_deleted", provider_deleted)
+    monkeypatch.setattr(routes, "announce_projects_changed", announced.append)
+    if failure == "seen":
+        monkeypatch.setattr(app.state.factory.seen, "delete_project", unavailable)
+    response = await client.delete(f"/v1/projects/{project_id}")
+    assert response.status_code == 200
+    assert called == [project_id] and announced == [None]
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert (
+            connection.execute(
+                sa.select(SqlPreference.key).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.key == seen_key(project_id),
+                )
+            ).first()
+            is None
+        )
+    assert "Post-delete Factory cleanup failed" in caplog.text
+    assert "private failure details" not in caplog.text

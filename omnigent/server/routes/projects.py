@@ -15,6 +15,7 @@ projects share that scope.
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from typing import Any
 
@@ -37,6 +38,7 @@ from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectOrderPreference, ProjectStore, apply_project_order
 
+_logger = logging.getLogger(__name__)
 _DEFAULT_PROJECT_PAGE = 50
 _MAX_PROJECT_PAGE = 200
 
@@ -294,6 +296,7 @@ def create_projects_router(
         await _require_private_source(request, user_id)
         factory = getattr(request.app.state, "factory", None)
         project = None
+        cleanup_users = None
         if factory is not None:
             project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
             if project is not None and "factory" in project.config:
@@ -305,11 +308,22 @@ def create_projects_router(
                         f"Delete this project's tickets first ({remaining} remaining)",
                         code=ErrorCode.CONFLICT,
                     )
+                cleanup_users = await asyncio.to_thread(factory.project_cleanup_users, project)
         deleted = await asyncio.to_thread(project_store.delete, project_id, user_id=user_id)
         if not deleted:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if factory is not None and project is not None:
-            await asyncio.to_thread(factory.delete_project_data, project)
+            # The project is committed; collect cleanup failures without leaking their content.
+            (cleanup,) = await asyncio.gather(
+                asyncio.to_thread(factory.delete_project_data, project, user_ids=cleanup_users),
+                return_exceptions=True,
+            )
+            if isinstance(cleanup, Exception):
+                _logger.warning(
+                    "Post-delete Factory cleanup failed for project %s (%s)",
+                    project_id,
+                    type(cleanup).__name__,
+                )
         # Drop the folder from the owner's other connected clients live.
         announce_projects_changed(user_id)
         return {"id": project_id, "object": "project.deleted", "deleted": True}

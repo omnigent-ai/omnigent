@@ -1171,7 +1171,9 @@ class FactoryRuntime:
         if self._stop_beta_hooks is None:
             self._stop_beta_hooks = hooks.register(self)
 
-    def delete_project_data(self, project: Project) -> bool:
+    def delete_project_data(
+        self, project: Project, *, user_ids: Sequence[str] | None = None
+    ) -> bool:
         """Remove *project*'s non-ticket Factory data only after all tickets are gone.
 
         It runs for any project with a Factory namespace, even after the feature
@@ -1186,12 +1188,17 @@ class FactoryRuntime:
             return True
         if self.tickets.count_project_tickets(project.id):
             return False
-        self.identities.delete_project_identities(project.id)
-        self.seen.delete_project(project.id, self._grantees(project))
-        self._remember(project.id, None)
+        try:
+            self.identities.delete_project_identities(project.id)
+            self.seen.delete_project(
+                project.id, self.project_cleanup_users(project) if user_ids is None else user_ids
+            )
+        finally:
+            self._remember(project.id, None)
+            self._access_provider.on_project_deleted(project)
         return True
 
-    def _grantees(self, project: Project) -> list[str]:
+    def project_cleanup_users(self, project: Project) -> list[str]:
         """The project's owner and grantees, at most ``PROJECT_DELETE_MAX_BATCHES``
         pages of grants, whose read state goes with it."""
         users = [project.user_id or RESERVED_USER_LOCAL]

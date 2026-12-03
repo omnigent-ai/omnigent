@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import zstandard
-from sqlalchemy import LargeBinary, asc, select, tuple_, type_coerce, update
+from sqlalchemy import LargeBinary, asc, delete, select, tuple_, type_coerce, update
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
@@ -369,6 +369,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 return False
             if FACTORY_CONFIG_KEY in decode_config(row.config):
                 from omnigent.factory.identity_store import delete_project_identities_batch
+                from omnigent.factory.seen import seen_key
                 from omnigent.factory.share_provider import delete_project_shares_batch
                 from omnigent.factory.ticket_store import DELETE_BATCH, count_project_tickets
 
@@ -387,6 +388,13 @@ class SqlAlchemyProjectStore(ProjectStore):
                 if delete_project_shares_batch(session, project_id) == DELETE_BATCH:
                     # Commit this batch even when an external provider left core SQL grants.
                     return None
+                session.execute(
+                    delete(SqlPreference).where(
+                        SqlPreference.workspace_id == current_workspace_id(),
+                        SqlPreference.user_id == (user_id or RESERVED_USER_LOCAL),
+                        SqlPreference.key == seen_key(project_id),
+                    )
+                )
             session.delete(row)
             return True
 

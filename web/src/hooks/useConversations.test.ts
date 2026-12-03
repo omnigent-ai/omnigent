@@ -4364,6 +4364,7 @@ describe("useDeleteProject", () => {
       mockResponse({ data: [{ id: "busy", status: "running" }], has_more: false }),
     );
     const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client: queryClient }, children);
     const { result } = renderHook(() => useDeleteProject(), { wrapper });
@@ -4386,6 +4387,12 @@ describe("useDeleteProject", () => {
       .spyOn(projectsApi, "clearProjectTickets")
       .mockRejectedValue(new Error("Cleanup offline"));
     onTestFinished(() => clear.mockRestore());
+    fetchMock
+      .mockReset()
+      .mockResolvedValueOnce(
+        mockResponse({ data: [{ id: "busy", status: "running" }], has_more: false }),
+      )
+      .mockResolvedValueOnce(archivedConv("busy"));
     await act(async () => {
       await expect(
         result.current.mutateAsync({
@@ -4396,9 +4403,9 @@ describe("useDeleteProject", () => {
         }),
       ).rejects.toThrow("Cleanup offline");
     });
-    expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(
-      true,
-    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][1].method).toBe("PATCH");
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["factory", "p_1"] });
   });
   function archivedConv(id: string) {
     return mockResponse({
