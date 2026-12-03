@@ -986,11 +986,31 @@ def _module_part(import_path: str) -> str:
     return import_path.split(":", 1)[0]
 
 
+_NATIVE_PROVIDER_REQUIRED_HOOKS = (
+    "run_native",
+    "auto_create_terminal",
+    "input_ready_probe",
+)
+_NATIVE_PROVIDER_IMPORT_HOOKS = (
+    *_NATIVE_PROVIDER_REQUIRED_HOOKS,
+    "spawn_env_builder",
+    "interrupt_handler",
+    "stop_handler",
+    "materialize_agent_spec",
+    "bridge_dir",
+)
+
+
 def _community_paths(contribution: HarnessContribution) -> list[str]:
     paths: list[str] = []
     paths.extend(contribution.harness_modules.values())
     paths.extend(contribution.spawn_env_builders.values())
     paths.extend(spec.generator for spec in contribution.background_title_generators.values())
+    for provider in contribution.native_providers:
+        for hook in _NATIVE_PROVIDER_IMPORT_HOOKS:
+            import_path = getattr(provider, hook)
+            if import_path is not None:
+                paths.append(import_path)
     return paths
 
 
@@ -1008,6 +1028,16 @@ def _harness_spellings(contribution: HarnessContribution) -> set[str]:
         | set(contribution.harness_labels)
         | set(contribution.capabilities)
     )
+
+
+def _duplicate_values(values: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for value in values:
+        if value in seen:
+            duplicates.add(value)
+        seen.add(value)
+    return sorted(duplicates)
 
 
 def _native_agent_identity_values(contribution: HarnessContribution) -> set[str]:
@@ -1036,18 +1066,67 @@ def _validate_community_contribution(
     if not contribution.name:
         return "plugin contribution must set name"
 
+    agent_keys = [agent.key for agent in contribution.native_agents]
+    provider_key_list = [provider.key for provider in contribution.native_providers]
+    duplicate_agent_keys = _duplicate_values(agent_keys)
+    if duplicate_agent_keys:
+        return (
+            f"community harness plugin {entry_point_name!r} has duplicate native-agent "
+            f"keys: {duplicate_agent_keys}"
+        )
+    duplicate_provider_keys = _duplicate_values(provider_key_list)
+    if duplicate_provider_keys:
+        return (
+            f"community harness plugin {entry_point_name!r} has duplicate native-provider "
+            f"keys: {duplicate_provider_keys}"
+        )
+
+    identity_owner: dict[str, str] = {}
+    duplicate_identity_values: set[str] = set()
+    for agent in contribution.native_agents:
+        values = {agent.key, agent.agent_name, agent.wrapper_label, agent.terminal_name}
+        if agent.subagent_wrapper_label:
+            values.add(agent.subagent_wrapper_label)
+        for value in values:
+            owner = identity_owner.get(value)
+            if owner is not None and owner != agent.key:
+                duplicate_identity_values.add(value)
+            else:
+                identity_owner[value] = agent.key
+    if duplicate_identity_values:
+        return (
+            f"community harness plugin {entry_point_name!r} has duplicate native-agent "
+            f"identity values: {sorted(duplicate_identity_values)}"
+        )
+
+    provider_keys = set(provider_key_list)
+    agent_key_set = set(agent_keys)
+    missing_providers = sorted(agent_key_set - provider_keys)
+    missing_agents = sorted(provider_keys - agent_key_set)
+    if missing_providers or missing_agents:
+        mismatches: list[str] = []
+        if missing_providers:
+            mismatches.append(f"native agents lack matching providers: {missing_providers}")
+        if missing_agents:
+            mismatches.append(f"native providers lack matching agents: {missing_agents}")
+        return f"community harness plugin {entry_point_name!r} " + "; ".join(mismatches)
+
+    for provider in contribution.native_providers:
+        missing_hooks = [
+            hook for hook in _NATIVE_PROVIDER_REQUIRED_HOOKS if not getattr(provider, hook)
+        ]
+        if missing_hooks:
+            return (
+                f"community harness plugin {entry_point_name!r} native provider "
+                f"{provider.key!r} missing required hooks: {missing_hooks}"
+            )
+
     for path in _community_paths(contribution):
         if not _module_part(path).startswith(COMMUNITY_MODULE_PREFIX):
             return (
                 f"community harness plugin {entry_point_name!r} uses import path "
                 f"{path!r}; expected {COMMUNITY_MODULE_PREFIX}*"
             )
-
-    if contribution.native_harnesses or contribution.native_agents:
-        return (
-            f"community harness plugin {entry_point_name!r} registers native terminal "
-            "metadata, but community native terminal harnesses are not supported yet"
-        )
 
     existing_harness_spellings: set[str] = set()
     existing_install_keys: set[str] = set()
