@@ -286,13 +286,15 @@ class _SignInHold:
 @dataclasses.dataclass
 class _NativeControlHold:
     """
-    A Claude turn whose end waits for the result of a native interrupt or stop.
+    A Claude turn whose end waits for the native interrupts and stops running against it.
 
-    :param turn: The runner Task delivering the turn when the control began.
+    :param turn: The runner Task delivering the turn when the first control began.
+    :param pending_controls: How many of those controls have not returned yet.
     :param turn_end: The turn's deferred end-of-turn handling, once the turn ended.
     """
 
     turn: asyncio.Task[None]
+    pending_controls: int = 0
     turn_end: Callable[[], None] | None = None
 
 
@@ -5198,35 +5200,38 @@ def create_runner_app(
 
         A live claude-native runner Task is still delivering its message (a routed
         ``/model`` switch, then the prompt): Escape does not stop it, and killing
-        the pane fails it. Its end waits for the control's result, so only a
-        successful control ends it interrupted, and a later message keeps its turn.
+        the pane fails it. Its end waits for every control running against it, so
+        it ends interrupted only if one succeeds, and a later message keeps its turn.
 
         :param conv_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
         :param harness: The session's harness name, e.g. ``"claude-native"``.
         :param control: ``NativeInterruptRunner.interrupt`` or ``NativeInterruptRunner.stop``.
         :returns: The control's response, or ``None`` when no native control owns it.
         """
-        turn = _active_turns.get(conv_id)
-        if (
-            harness != "claude-native"
-            or not isinstance(turn, asyncio.Task)
-            or conv_id in _native_control_holds
-        ):
-            return await control(harness, conv_id)
-        hold = _NativeControlHold(turn)
-        _native_control_holds[conv_id] = hold
+        hold = _native_control_holds.get(conv_id)
+        if hold is None or _active_turns.get(conv_id) is not hold.turn:
+            turn = _active_turns.get(conv_id)
+            if harness != "claude-native" or not isinstance(turn, asyncio.Task):
+                return await control(harness, conv_id)
+            hold = _NativeControlHold(turn)
+            _native_control_holds[conv_id] = hold
+        hold.pending_controls += 1
         succeeded = False
         try:
             response = await control(harness, conv_id)
             succeeded = response is not None and response.status_code == 204
         finally:
-            _native_control_holds.pop(conv_id, None)
-            if hold.turn_end is not None and _active_turns.get(conv_id) is turn:
-                if succeeded:
-                    _interrupted_sessions.add(conv_id)
-                hold.turn_end()
+            hold.pending_controls -= 1
+            # The first control to succeed, or the last to return, settles the turn.
+            settles = succeeded or hold.pending_controls == 0
+            if settles and _native_control_holds.get(conv_id) is hold:
+                del _native_control_holds[conv_id]
+                if hold.turn_end is not None and _active_turns.get(conv_id) is hold.turn:
+                    if succeeded:
+                        _interrupted_sessions.add(conv_id)
+                    hold.turn_end()
         if succeeded:
-            await _cancel_inprocess_turn(conv_id, expected_task=turn)
+            await _cancel_inprocess_turn(conv_id, expected_task=hold.turn)
         return response
 
     async def _resync_turn_state(
