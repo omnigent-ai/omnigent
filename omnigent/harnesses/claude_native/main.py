@@ -131,7 +131,7 @@ from omnigent.host.daemon_launch import (
 from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import (
     await_cleanup_task,
-    close_subprocess_transport,
+    communicate_isolated_process,
     terminate_direct_subprocess,
 )
 from omnigent.models import model_catalog
@@ -1135,39 +1135,41 @@ async def _resolve_claude_model_alias(
     :returns: Whichever of ``{"model": …, "label": …}`` resolved; empty on
         any failure (the alias keeps its bare row).
     """
+    deadline = asyncio.get_running_loop().time() + _CLAUDE_MODEL_PROBE_TIMEOUT_S
     command, launch_args, env = _claude_model_probe_invocation(
         claude_config,
         ("--model", alias),
     )
-    try:
-        process = await asyncio.create_subprocess_exec(
-            *_proc.pipe_supervised_command(command, *launch_args),
-            cwd=str(Path.home()),
-            env=env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            **_proc.spawn_kwargs(),
-        )
-    except OSError:
-        _logger.debug("Claude alias resolution could not launch for %r", alias, exc_info=True)
-        return {}
-    _proc.remember_process_group(process)
-    try:
-        async with asyncio.timeout(_CLAUDE_MODEL_PROBE_TIMEOUT_S):
-            stdout, _stderr = await process.communicate()
-    except (TimeoutError, asyncio.CancelledError) as exc:
-        _proc.kill_tree(process)
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(process.wait(), timeout=1.0)
-        if isinstance(exc, asyncio.CancelledError):
+    launch_failed = False
+
+    async def spawn() -> asyncio.subprocess.Process:
+        nonlocal launch_failed
+        try:
+            return await asyncio.create_subprocess_exec(
+                *_proc.pipe_supervised_command(command, *launch_args),
+                cwd=str(Path.home()),
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **_proc.spawn_kwargs(),
+            )
+        except OSError:
+            launch_failed = True
             raise
-        _logger.debug("Claude alias resolution timed out for %r", alias)
+
+    try:
+        returncode, stdout, _stderr = await communicate_isolated_process(spawn, deadline=deadline)
+    except OSError as exc:
+        if launch_failed:
+            _logger.debug("Claude alias resolution could not launch for %r", alias, exc_info=True)
+        elif isinstance(exc, TimeoutError):
+            _logger.debug("Claude alias resolution timed out for %r", alias)
+        else:
+            raise
         return {}
-    finally:
-        close_subprocess_transport(process)
-    if process.returncode != 0:
-        _logger.debug("Claude alias resolution exited %s for %r", process.returncode, alias)
+    if returncode != 0:
+        _logger.debug("Claude alias resolution exited %s for %r", returncode, alias)
         return {}
     return _parse_claude_current_model(stdout.decode(errors="replace"))
 
@@ -1179,9 +1181,9 @@ async def _resolve_claude_model_aliases(
     """
     Resolve every printed alias concurrently, best-effort.
 
-    Bounded fan-out under one overall budget: whatever resolved in time is
-    kept and the rest stay bare, so a hung harness cannot stretch the
-    probe indefinitely.
+    Bounded fan-out under one active budget keeps completed resolutions and
+    leaves the rest bare. Joined OS census and cleanup can exceed that budget
+    while the event loop remains responsive.
 
     :param claude_config: The resolved native launch config, or ``None``.
     :param aliases: The harness-printed aliases.
@@ -1291,6 +1293,7 @@ async def _run_claude_model_probe(
     stream_input: bool,
 ) -> str | None:
     """Run a bounded client-side probe, with or without control initialization."""
+    deadline = asyncio.get_running_loop().time() + _CLAUDE_MODEL_PROBE_TIMEOUT_S
     command, launch_args, env = _claude_model_probe_invocation(
         claude_config, stream_input=stream_input
     )
@@ -1312,38 +1315,41 @@ async def _run_claude_model_probe(
         if stream_input
         else None
     )
-    try:
-        process = await asyncio.create_subprocess_exec(
-            *_proc.pipe_supervised_command(command, *launch_args),
-            cwd=str(Path.home()),
-            env=env,
-            stdin=asyncio.subprocess.PIPE if stream_input else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            **_proc.spawn_kwargs(),
-        )
-    except OSError:
-        _logger.warning("Claude model probe could not launch the claude CLI", exc_info=True)
-        return None
-    _proc.remember_process_group(process)
-    try:
-        async with asyncio.timeout(_CLAUDE_MODEL_PROBE_TIMEOUT_S):
-            stdout, stderr = await process.communicate(probe_input)
-    except (TimeoutError, asyncio.CancelledError) as exc:
-        _proc.kill_tree(process)
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(process.wait(), timeout=1.0)
-        if isinstance(exc, asyncio.CancelledError):
+    launch_failed = False
+
+    async def spawn() -> asyncio.subprocess.Process:
+        nonlocal launch_failed
+        try:
+            return await asyncio.create_subprocess_exec(
+                *_proc.pipe_supervised_command(command, *launch_args),
+                cwd=str(Path.home()),
+                env=env,
+                stdin=asyncio.subprocess.PIPE if stream_input else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **_proc.spawn_kwargs(),
+            )
+        except OSError:
+            launch_failed = True
             raise
-        _logger.warning("Claude model probe timed out")
+
+    try:
+        returncode, stdout, stderr = await communicate_isolated_process(
+            spawn, deadline=deadline, input=probe_input
+        )
+    except OSError as exc:
+        if launch_failed:
+            _logger.warning("Claude model probe could not launch the claude CLI", exc_info=True)
+        elif isinstance(exc, TimeoutError):
+            _logger.warning("Claude model probe timed out")
+        else:
+            raise
         return None
-    finally:
-        close_subprocess_transport(process)
     text = stdout.decode(errors="replace")
-    if process.returncode != 0:
+    if returncode != 0:
         _logger.warning(
             "Claude model probe exited %s: %s",
-            process.returncode,
+            returncode,
             stderr.decode(errors="replace").strip()[-500:],
         )
         if not stream_input or _parse_claude_picker_models(text) is None:

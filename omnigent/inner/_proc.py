@@ -31,6 +31,7 @@ import time
 import weakref
 from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypedDict
 
@@ -96,6 +97,9 @@ _owned_process_identities: weakref.WeakKeyDictionary[object, dict[int, float]] =
 _CENSUS_MAX_ITERATIONS = 3
 _CENSUS_MAX_SECONDS = 0.05
 _RUN_ISOLATED_REAP_TIMEOUT_S = 2.0
+_process_tree_owners: weakref.WeakKeyDictionary[object, ProcessTreeOwner] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 class SpawnKwargs(TypedDict, total=False):
@@ -121,6 +125,166 @@ class _ProcessLike(Protocol):
 
     def kill(self) -> None:
         pass
+
+
+@dataclass(frozen=True)
+class ProcessTreeSnapshot:
+    """A read-only observation, not proof that an entire process tree is gone."""
+
+    pid: int
+    root_birth: float | None
+    identities: tuple[tuple[int, float], ...]
+    root_unchanged: bool
+    complete: bool
+
+
+@dataclass(eq=False)
+class ProcessTreeOwner:
+    """One lifecycle generation; the registry must not retain its process handle."""
+
+    pid: int | None
+    root_birth: float | None
+    pgid: int | None
+    identities: dict[int, float] = field(default_factory=dict)
+    closing: bool = False
+    closed: bool = False
+    tracked: bool = False
+    census_complete: bool = False
+    lifecycle_owned: bool = False
+    identity_seeded: bool = False
+
+
+def process_tree_owner_current(
+    process: _ProcessLike, owner: ProcessTreeOwner, *, allow_untracked: bool = False
+) -> bool:
+    """Reject a late observation or cleanup for an invalidated generation."""
+    if owner.closed or process.pid != owner.pid:
+        return False
+    if not owner.tracked:
+        return allow_untracked
+    with suppress(TypeError):
+        return _process_tree_owners.get(process) is owner
+    return False
+
+
+def claim_process_tree(process: _ProcessLike, *, lifecycle: bool = False) -> ProcessTreeOwner:
+    """Claim without process-table reads; active lifecycles cannot be replaced."""
+    pid = process.pid
+    with suppress(TypeError):
+        previous = _process_tree_owners.get(process)
+        if previous is not None and not previous.closed:
+            if previous.pid != pid:
+                raise RuntimeError("An owned subprocess handle changed PID")
+            if lifecycle and previous.lifecycle_owned:
+                raise RuntimeError("Subprocess lifecycle is already owned")
+            previous.lifecycle_owned |= lifecycle
+            return previous
+    identities = _remember_identities(process, {})
+    root_birth = identities.get(pid) if pid is not None else None
+    pgid = _owned_process_group(process)
+    valid_pid = pid is None or (pid > 1 and pid != os.getpid())
+    owner = ProcessTreeOwner(
+        pid, root_birth, pgid, identities, closed=not valid_pid, lifecycle_owned=lifecycle
+    )
+    if not owner.closed:
+        with suppress(TypeError):
+            _process_tree_owners[process] = owner
+            owner.tracked = True
+    return owner
+
+
+def seed_process_tree(process: _ProcessLike, owner: ProcessTreeOwner) -> None:
+    """Seed original birth/group on the loop before the first census await."""
+    if not process_tree_owner_current(process, owner, allow_untracked=True):
+        return
+    if owner.identity_seeded:
+        return
+    # A failed initial read must not adopt an unknown root after a later await.
+    owner.identity_seeded = True
+    pid = owner.pid
+    if pid is not None and process.returncode is None:
+        if owner.root_birth is None:
+            owner.root_birth = process_create_time(pid)
+        if owner.root_birth is not None:
+            owner.identities[pid] = owner.root_birth
+        if owner.pgid is None and IS_POSIX and _getpgid_fn is not None:
+            with suppress(ProcessLookupError, PermissionError, OSError, TypeError):
+                candidate = _getpgid_fn(pid)
+                if candidate == pid and candidate > 1 and candidate != _getpgid_fn(0):
+                    owner.pgid = candidate
+    with suppress(TypeError):
+        if owner.pgid is not None:
+            _owned_process_groups[process] = owner.pgid
+        if owner.identities and not owner.closing:
+            _remember_identities(process, owner.identities)
+
+
+def begin_process_tree(process: _ProcessLike) -> ProcessTreeOwner:
+    """Reuse active ownership and seed identity before any census await."""
+    owner = claim_process_tree(process)
+    seed_process_tree(process, owner)
+    return owner
+
+
+def apply_process_tree_snapshot(
+    process: _ProcessLike,
+    owner: ProcessTreeOwner,
+    snapshot: ProcessTreeSnapshot,
+    *,
+    allow_root_adoption: bool = False,
+    allow_untracked: bool = False,
+) -> bool:
+    """Merge only observations of this generation's original root identity."""
+    if (
+        not process_tree_owner_current(process, owner, allow_untracked=allow_untracked)
+        or snapshot.pid != owner.pid
+    ):
+        return False
+    if (
+        owner.root_birth is None
+        and allow_root_adoption
+        and not owner.lifecycle_owned
+        and snapshot.root_unchanged
+    ):
+        owner.root_birth = snapshot.root_birth
+    if (
+        owner.root_birth is None
+        or snapshot.root_birth != owner.root_birth
+        or not snapshot.root_unchanged
+        or process_create_time(snapshot.pid) not in (None, owner.root_birth)
+    ):
+        owner.census_complete = False
+        return False
+    owner.identities.update(snapshot.identities)
+    owner.census_complete = snapshot.complete
+    if not owner.closing:
+        _remember_identities(process, owner.identities)
+    return True
+
+
+def finish_process_tree(
+    process: _ProcessLike, owner: ProcessTreeOwner, *, release_lifecycle: bool = False
+) -> None:
+    """Disown only this generation after all observation and teardown have joined."""
+    if owner.lifecycle_owned and not release_lifecycle:
+        return
+    with suppress(TypeError):
+        if _process_tree_owners.get(process) is owner:
+            _process_tree_owners.pop(process, None)
+            _owned_process_groups.pop(process, None)
+            _owned_process_identities.pop(process, None)
+    owner.lifecycle_owned = False
+    owner.closed = True
+
+
+def process_handle_identity_current(process: _ProcessLike, owner: ProcessTreeOwner) -> bool:
+    """Reject detected reuse without granting unknown births tree authority."""
+    if not owner.lifecycle_owned or owner.closed or process.pid != owner.pid:
+        return False
+    if owner.pid is None:
+        return True
+    current_birth = process_create_time(owner.pid)
+    return owner.root_birth is None or current_birth in (None, owner.root_birth)
 
 
 def spawn_kwargs() -> SpawnKwargs:
@@ -164,29 +328,30 @@ def remember_process_group(process: _ProcessLike) -> None:
     pid = process.pid
     if not IS_POSIX or pid is None or pid <= 1 or _getpgid_fn is None:
         return
-    try:
-        pgid = _getpgid_fn(pid)
-        if pgid == pid and pgid != _getpgid_fn(0):
-            _owned_process_groups[process] = pgid
-    except (ProcessLookupError, PermissionError, OSError, TypeError):
+    owner = begin_process_tree(process)
+    if owner.closed or owner.pid is None:
         return
-    identities = _snapshot_identities(pid)
-    if identities:
-        with suppress(TypeError):
-            _owned_process_identities[process] = identities
+    apply_process_tree_snapshot(
+        process,
+        owner,
+        capture_process_tree(owner.pid, owner.root_birth),
+        allow_root_adoption=True,
+        allow_untracked=True,
+    )
 
 
 def refresh_process_tree(process: _ProcessLike | None) -> None:
     """Add currently observable descendants without adopting a reused root PID."""
     if process is None or process.pid is None or process.returncode is not None:
         return
-    pid = process.pid
-    remembered = _remember_identities(process, {})
-    current = _snapshot_identities(pid)
-    expected_root = remembered.get(pid)
-    if expected_root is not None and current.get(pid) != expected_root:
-        return
-    _remember_identities(process, current)
+    owner = begin_process_tree(process)
+    apply_process_tree_snapshot(
+        process,
+        owner,
+        capture_process_tree(process.pid, owner.root_birth),
+        allow_root_adoption=True,
+        allow_untracked=True,
+    )
 
 
 def _owned_process_group(process: _ProcessLike, *, remove: bool = False) -> int | None:
@@ -236,14 +401,22 @@ def _killpg(pid: int, sig: int, *, owned_pgid: int | None = None) -> bool:
 
 def _walk_descendants(pid: int) -> list[psutil.Process]:
     """Return the process plus all live descendants, innermost-last is not guaranteed."""
+    processes, _complete = _read_process_tree(pid)
+    return processes
+
+
+def _read_process_tree(pid: int) -> tuple[list[psutil.Process], bool]:
+    """Read the process table without changing ownership or sending signals."""
     try:
         root = psutil.Process(pid)
-    except psutil.NoSuchProcess:
-        return []
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return [], False
     procs = [root]
-    with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+    try:
         procs.extend(root.children(recursive=True))
-    return procs
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return procs, False
+    return procs, True
 
 
 def process_create_time(pid: int) -> float | None:
@@ -274,13 +447,37 @@ def _process_start_stamp(proc: psutil.Process) -> float:
 
 def _snapshot_identities(pid: int) -> dict[int, float]:
     """Snapshot a process tree using PID plus creation time identity."""
+    snapshot = capture_process_tree(pid)
+    return dict(snapshot.identities) if snapshot.root_unchanged else {}
+
+
+def capture_process_tree(
+    pid: int, expected_root: float | None = None, *, deadline: float | None = None
+) -> ProcessTreeSnapshot:
+    """Return immutable census data; safe to run in an observation-only worker."""
+    root_birth = process_create_time(pid)
+    if (
+        pid <= 1
+        or pid == os.getpid()
+        or root_birth is None
+        or (expected_root is not None and root_birth != expected_root)
+    ):
+        return ProcessTreeSnapshot(pid, root_birth, (), False, False)
+    processes, complete = _read_process_tree(pid)
     identities: dict[int, float] = {}
-    for proc in _walk_descendants(pid):
+    for proc in processes:
         if proc.pid <= 1 or proc.pid == os.getpid():
             continue
-        with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+        try:
             identities[proc.pid] = _process_start_stamp(proc)
-    return identities
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            complete = False
+    root_unchanged = identities.get(pid) == root_birth and process_create_time(pid) == root_birth
+    if deadline is not None and time.monotonic() >= deadline:
+        complete = False
+    return ProcessTreeSnapshot(
+        pid, root_birth, tuple(identities.items()), root_unchanged, complete and root_unchanged
+    )
 
 
 def _remember_identities(
@@ -333,6 +530,80 @@ def _identity_in_group(identities: dict[int, float], pgid: int) -> bool:
     return False
 
 
+def signal_process_tree_group(
+    process: _ProcessLike,
+    owner: ProcessTreeOwner,
+    *,
+    force: bool,
+    allow_untracked: bool = False,
+    identities: Sequence[tuple[int, float]] | None = None,
+) -> int | None:
+    """Signal an observed live group before individually checking known PIDs."""
+    if not process_tree_owner_current(process, owner, allow_untracked=allow_untracked):
+        return None
+    pid = owner.pid
+    if pid is None or not IS_POSIX or _getpgid_fn is None:
+        return None
+    pgid = owner.pgid
+    if pgid is None and owner.root_birth is not None:
+        if process_create_time(pid) == owner.root_birth:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                pgid = _getpgid_fn(pid)
+    candidates = (
+        owner.identities
+        if identities is None
+        else {pid: birth for pid, birth in identities if owner.identities.get(pid) == birth}
+    )
+    if pgid is None or not _identity_in_group(candidates, pgid):
+        return None
+    # No await separates the fresh live-identity check from the group signal.
+    if _killpg(pid, _SIGKILL if force else signal.SIGTERM, owned_pgid=pgid):
+        return pgid
+    return None
+
+
+def signal_process_tree_identities(
+    process: _ProcessLike,
+    owner: ProcessTreeOwner,
+    identities: Sequence[tuple[int, float]],
+    *,
+    force: bool,
+    allow_untracked: bool = False,
+) -> None:
+    """Apply one loop-owned batch with adjacent PID-birth checks and signals."""
+    if process_tree_owner_current(process, owner, allow_untracked=allow_untracked):
+        _signal_identities(
+            {pid: birth for pid, birth in identities if owner.identities.get(pid) == birth},
+            force=force,
+        )
+
+
+def signal_process_tree_fallback(
+    process: _ProcessLike,
+    owner: ProcessTreeOwner,
+    *,
+    force: bool,
+    allow_untracked: bool = False,
+    allow_unknown_root: bool = False,
+) -> None:
+    """Retain direct-handle fallback without acting on a replaced root PID."""
+    if not process_tree_owner_current(process, owner, allow_untracked=allow_untracked):
+        return
+    if owner.pid is not None:
+        if process.returncode is not None:
+            return
+        if owner.root_birth is None:
+            if not allow_unknown_root:
+                return
+        elif process_create_time(owner.pid) != owner.root_birth:
+            return
+    with suppress(Exception):
+        if force:
+            process.kill()
+        else:
+            process.terminate()
+
+
 def _signal_tree_census(
     process: _ProcessLike,
     pid: int,
@@ -342,30 +613,45 @@ def _signal_tree_census(
     snapshot_root: bool,
 ) -> dict[int, float]:
     """Signal a bounded union of remembered and currently observable descendants."""
-    remembered = _remember_identities(process, {}, remove=False)
-    current = _snapshot_identities(pid) if snapshot_root else {}
-    expected_root = remembered.get(pid)
-    if expected_root is not None and current.get(pid) != expected_root:
-        # The direct child was already reaped and its PID was reused. Never
-        # adopt the replacement process or its descendants into this tree.
-        current = {}
-        snapshot_root = False
-    identities = _remember_identities(process, current, remove=remove)
     deadline = time.monotonic() + _CENSUS_MAX_SECONDS
-    for _ in range(_CENSUS_MAX_ITERATIONS):
-        current = _snapshot_identities(pid) if snapshot_root else {}
-        if expected_root is not None and current.get(pid) != expected_root:
-            current = {}
-            snapshot_root = False
-        before = len(identities)
-        identities.update(current)
-        _signal_identities(identities, force=force)
-        if len(identities) == before or time.monotonic() >= deadline:
-            break
-        time.sleep(0.01)
-    if not remove:
-        _remember_identities(process, identities)
-    return identities
+    owner = begin_process_tree(process)
+    owner.closing |= remove
+    try:
+        for iteration in range(_CENSUS_MAX_ITERATIONS):
+            if iteration and time.monotonic() >= deadline:
+                break
+            before = len(owner.identities)
+            if snapshot_root:
+                apply_process_tree_snapshot(
+                    process,
+                    owner,
+                    capture_process_tree(pid, owner.root_birth, deadline=deadline),
+                    allow_root_adoption=True,
+                    allow_untracked=True,
+                )
+            group = signal_process_tree_group(process, owner, force=force, allow_untracked=True)
+            signal_process_tree_identities(
+                process,
+                owner,
+                tuple(owner.identities.items()),
+                force=force,
+                allow_untracked=True,
+            )
+            if group is None and not owner.identities:
+                signal_process_tree_fallback(
+                    process,
+                    owner,
+                    force=force,
+                    allow_untracked=True,
+                    allow_unknown_root=True,
+                )
+            if len(owner.identities) == before or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        return dict(owner.identities)
+    finally:
+        if remove:
+            finish_process_tree(process, owner)
 
 
 def terminate_tree(process: _ProcessLike | None, *, grace: float = 0.0) -> None:
@@ -392,25 +678,13 @@ def terminate_tree(process: _ProcessLike | None, *, grace: float = 0.0) -> None:
     owned_pgid = _owned_process_group(process)
     if process.returncode is not None and owned_pgid is None:
         return
-    leader_live = process.returncode is None
-    observed = _remember_identities(process, {})
-    current = _snapshot_identities(pid) if leader_live else {}
-    if observed.get(pid) is not None and current.get(pid) != observed[pid]:
-        current = {}
-        leader_live = False
-    observed = _remember_identities(process, current)
-    group_is_owned = owned_pgid is None or _identity_in_group(observed, owned_pgid)
-    identities = _signal_tree_census(
+    _signal_tree_census(
         process,
         pid,
         force=False,
         remove=False,
-        snapshot_root=leader_live,
+        snapshot_root=process.returncode is None,
     )
-    group_signaled = group_is_owned and _killpg(pid, signal.SIGTERM, owned_pgid=owned_pgid)
-    if not group_signaled and not identities:
-        with suppress(Exception):
-            process.terminate()
     if grace:
         _wait_gone(pid, grace)
 
@@ -434,28 +708,16 @@ def kill_tree(process: _ProcessLike | None) -> None:
             process.kill()
         return
 
-    owned_pgid = _owned_process_group(process, remove=True)
+    owned_pgid = _owned_process_group(process)
     if process.returncode is not None and owned_pgid is None:
         return
-    leader_live = process.returncode is None
-    observed = _remember_identities(process, {})
-    current = _snapshot_identities(pid) if leader_live else {}
-    if observed.get(pid) is not None and current.get(pid) != observed[pid]:
-        current = {}
-        leader_live = False
-    observed = _remember_identities(process, current)
-    group_is_owned = owned_pgid is None or _identity_in_group(observed, owned_pgid)
-    identities = _signal_tree_census(
+    _signal_tree_census(
         process,
         pid,
         force=True,
         remove=True,
-        snapshot_root=leader_live,
+        snapshot_root=process.returncode is None,
     )
-    group_signaled = group_is_owned and _killpg(pid, _SIGKILL, owned_pgid=owned_pgid)
-    if not group_signaled and not identities:
-        with suppress(Exception):
-            process.kill()
 
 
 def _kill_surviving_leader(process: subprocess.Popen[Any]) -> None:
