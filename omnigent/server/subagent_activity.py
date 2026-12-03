@@ -95,13 +95,7 @@ def _completion_marker(kind: str, native_id: str, status: str) -> NewConversatio
     )
 
 
-def _completion_status(
-    parent_id: str,
-    kind: str,
-    native_id: str,
-    store: ConversationStore,
-) -> str | None:
-    marker = store.get_item(parent_id, _completion_marker_id(kind, native_id))
+def _marker_status(marker: ConversationItem | None, kind: str, native_id: str) -> str | None:
     if marker is None or not isinstance(marker.data, ResourceEventData):
         return None
     resource = marker.data.resource
@@ -119,21 +113,48 @@ def _completion_status(
     return status
 
 
-async def _recorded_completion_status(
-    parent_id: str,
-    child: Conversation,
-    store: ConversationStore,
-) -> str | None:
-    for kind, label in (
-        ("task", "omnigent.claude_native.subagent_id"),
-        ("call", "omnigent.claude_native.tool_use_id"),
-    ):
-        native_id = child.labels.get(label)
-        if native_id:
-            status = await asyncio.to_thread(_completion_status, parent_id, kind, native_id, store)
-            if status:
-                return status
-    return None
+def _claude_native_ids(child: Conversation) -> list[tuple[str, str]]:
+    return [
+        (kind, native_id)
+        for kind, label in (
+            ("task", "omnigent.claude_native.subagent_id"),
+            ("call", "omnigent.claude_native.tool_use_id"),
+        )
+        if (native_id := child.labels.get(label))
+    ]
+
+
+def claude_subagent_completion_statuses(
+    children: list[Conversation], store: ConversationStore
+) -> dict[str, str]:
+    """Recorded terminal statuses by child id, reading markers once per parent."""
+    siblings_by_parent: dict[str, list[Conversation]] = {}
+    for child in children:
+        if child.parent_conversation_id is not None:
+            siblings_by_parent.setdefault(child.parent_conversation_id, []).append(child)
+    statuses: dict[str, str] = {}
+    for parent_id, siblings in siblings_by_parent.items():
+        markers = store.get_items(
+            parent_id,
+            [
+                _completion_marker_id(kind, native_id)
+                for child in siblings
+                for kind, native_id in _claude_native_ids(child)
+            ],
+        )
+        for child in siblings:
+            for kind, native_id in _claude_native_ids(child):
+                marker = markers.get(_completion_marker_id(kind, native_id))
+                status = _marker_status(marker, kind, native_id)
+                if status:
+                    statuses[child.id] = status
+                    break
+    return statuses
+
+
+def claude_subagent_completion_status(child: Conversation, store: ConversationStore) -> str | None:
+    """The terminal status the parent's transcript recorded for a Claude sub-agent, if any."""
+    return claude_subagent_completion_statuses([child], store).get(child.id)
 
 
 def _native_request_id(child_id: str, turn_id: str, store: ConversationStore) -> str | None:
@@ -243,15 +264,23 @@ async def record_subagent_activity(
                 type="response.output_item.done", item=persisted.to_api_dict()
             )
             session_stream.publish(parent_id, event.model_dump())
-        if phase == "delegated" and any(
+        claude_child = any(
             child.labels.get(label)
             for label in (
                 "omnigent.claude_native.subagent_id",
                 "omnigent.claude_native.tool_use_id",
             )
-        ):
+        )
+        if phase == "returned" and claude_child and not persisted.deduplicated:
+            from omnigent.server.routes._sessions.helpers import _publish_child_status_to_parent
+
+            # The parent's result can land after the child's quiet row was published.
+            _publish_child_status_to_parent(child.id, None)
+        if phase == "delegated" and claude_child:
             # A quick result may reach the parent before child discovery runs.
-            completion_status = await _recorded_completion_status(parent_id, child, store)
+            completion_status = await asyncio.to_thread(
+                claude_subagent_completion_status, child, store
+            )
             if completion_status:
                 await record_subagent_activity(
                     child.id,

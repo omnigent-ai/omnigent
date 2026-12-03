@@ -22,8 +22,9 @@ from omnigent.runtime import session_stream
 from omnigent.server import session_live_state, session_metadata_logging
 from omnigent.server.routes import sessions
 from omnigent.server.routes._sessions import common
+from omnigent.server.routes._sessions.orchestration import _persist_external_conversation_item
 from omnigent.server.routes.sessions import routes_events
-from omnigent.server.schemas import BackgroundTaskInfo, ErrorDetail
+from omnigent.server.schemas import BackgroundTaskInfo, ErrorDetail, SessionEventInput
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -260,6 +261,62 @@ async def test_subagent_idle_publishes_status_without_completion(
         assert len(events) == 1
     assert route.forwarded == []
     route.telemetry.assert_not_called()
+
+
+async def test_claude_subagent_idle_is_not_completed_until_its_parent_records_the_result(
+    status_route: _StatusRoute,
+) -> None:
+    route = status_route
+    route.store.set_labels(
+        route.child_id,
+        {
+            "omnigent.wrapper": "claude-code-native-ui-subagent",
+            "omnigent.claude_native.subagent_id": "agent-1",
+            "omnigent.claude_native.tool_use_id": "tool-1",
+        },
+    )
+
+    async def published_and_listed_row() -> dict[str, Any]:
+        await _flush_live_state()
+        [published] = [
+            call.args[1]["child"]
+            for call in route.published.call_args_list
+            if call.args[0] == route.parent_id
+            and call.args[1]["type"] == "session.child_session.updated"
+        ]
+        route.published.reset_mock()
+        listed = await route.client.get(f"/v1/sessions/{route.parent_id}/child_sessions")
+        assert listed.status_code == 200, listed.text
+        [row] = listed.json()["data"]
+        assert row["current_task_status"] == published["current_task_status"]
+        assert row["busy"] is published["busy"] is False
+        return row
+
+    response = await route.client.post(
+        f"/v1/sessions/{route.child_id}/events",
+        json={"type": "subagent.status", "data": {"idle": True}},
+    )
+    assert response.status_code == 202, response.text
+    assert (await published_and_listed_row())["current_task_status"] is None
+
+    parent = route.store.get_conversation(route.parent_id)
+    assert parent is not None
+    await _persist_external_conversation_item(
+        route.parent_id,
+        parent,
+        SessionEventInput(
+            type="external_conversation_item",
+            data={
+                "source_id": "result",
+                "response_id": "parent-turn",
+                "item_type": "function_call_output",
+                "item_data": {"call_id": "tool-1", "output": "Done"},
+                "subagent_return_id": "agent-1",
+            },
+        ),
+        route.store,
+    )
+    assert (await published_and_listed_row())["current_task_status"] == "completed"
 
 
 @pytest.mark.parametrize("fail_idle_top_level", [False, True])
