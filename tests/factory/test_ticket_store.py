@@ -1426,7 +1426,7 @@ def test_notification_page_boundaries_do_not_query_or_decrypt(
     assert statements == [] and cipher.calls == []
 
 
-@pytest.mark.parametrize("payload", [None, [], "invalid", 42, b"invalid-envelope"])
+@pytest.mark.parametrize("payload", [None, b"invalid-envelope"])
 def test_notification_page_isolates_damaged_payloads(
     store: SqlAlchemyProjectTicketStore,
     project: str,

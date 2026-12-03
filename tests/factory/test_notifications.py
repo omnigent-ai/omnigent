@@ -986,7 +986,7 @@ async def test_background_recovery_reads_nothing_while_disabled(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["create", "enter", "storage"])
+@pytest.mark.parametrize("phase", ["create", "enter", "storage", "query"])
 async def test_background_provider_outage_isolated_and_aged_events_expire(
     board: _Board,
     monkeypatch: pytest.MonkeyPatch,
@@ -1032,12 +1032,32 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
 
     def storage(events):
         assert principal.get() == current_workspace_id()
-        if unavailable and phase == "storage" and current_workspace_id() == 7:
-            raise envelope.EnvelopeCipherUnavailableError("private storage details")
+        if unavailable and current_workspace_id() == 7:
+            if phase == "storage":
+                raise envelope.EnvelopeCipherUnavailableError("private storage details")
+            if phase == "query":
+                raise OperationalError("SELECT", {}, Exception("private storage details"))
         return read_events(events)
 
     monkeypatch.setattr(board.factory.tickets, "notification_events", storage)
+    if phase == "query":
+        pending_page = board.factory.tickets.pending_notifications
+        page_size = sum(
+            event.workspace_id in {0, 7} for event in pending_page([NOTIFICATION_PENDING]).items
+        )
+        expected_cursor = pending_page([NOTIFICATION_PENDING], limit=page_size).next_cursor
+        assert expected_cursor is not None
+        monkeypatch.setattr(notifications, "PAGES_PER_PASS", 1)
+        monkeypatch.setattr(
+            board.factory.tickets,
+            "pending_notifications",
+            lambda states, *, after=None: pending_page(states, after=after, limit=page_size),
+        )
     assert await board.worker.run_pass()
+    if phase == "query":
+        assert board.worker._cursor == expected_cursor
+        assert {turn.workspace_id for turn in board.sent.turns} == {0}
+        assert not await board.worker.run_pass()
     assert principal.get() is None
     assert {turn.workspace_id for turn in board.sent.turns} == {0, 9}
     assert set(visited) == {0, 7, 9}
@@ -1061,7 +1081,9 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
         assert board.states(project, ticket) == [NOTIFICATION_DIGEST]
     assert "private principal details" not in caplog.text
     assert "private storage details" not in caplog.text
-    assert ("storage unavailable" if phase == "storage" else "workspace 7") in caplog.text
+    assert (
+        "storage unavailable" if phase in {"storage", "query"} else "workspace 7"
+    ) in caplog.text
     monkeypatch.setattr(board.worker, "_clock", clock)
     with workspace_scope(7):
         board.comment(project, ticket, "Deliver after principal recovery")

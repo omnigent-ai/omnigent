@@ -37,6 +37,8 @@ from dataclasses import dataclass, field
 from itertools import chain, groupby
 from typing import TYPE_CHECKING, Protocol
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.envelope import (
@@ -297,7 +299,13 @@ class FactoryNotifications:
             if not await asyncio.to_thread(self._runtime.project_active, project):
                 await self._settle_all(events, NOTIFICATION_SKIPPED)
                 return False
-            decoded = await asyncio.to_thread(self._runtime.tickets.notification_events, events)
+            try:
+                decoded = await asyncio.to_thread(
+                    self._runtime.tickets.notification_events, events
+                )
+            except SQLAlchemyError:
+                _logger.warning("Notification storage unavailable for project %s", project_id)
+                return await self._expire_unopened(events)
             again = False
             for event in events:
                 opened = decoded.get(event.id)
