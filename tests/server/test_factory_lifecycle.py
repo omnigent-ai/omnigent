@@ -440,3 +440,101 @@ async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
             )
         finally:
             app.state.factory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["clear", "rewind", "native"])
+@pytest.mark.parametrize(
+    "identity_state", ["live", "deleted_identity", "deleted_project", "stale", "pending"]
+)
+async def test_role_continuations_detach_only_deleted_identities(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    identity_state: str,
+) -> None:
+    from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    )
+    from tests.server.integration._session_continuation import (
+        continue_session,
+        create_placed_session,
+        install_live_runner,
+        message_texts,
+    )
+
+    app, client = client_for("factory")
+    project_id = await _create_project(client)
+    app.state.factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
+    identities = app.state.factory.identities
+    identity = identities.create_identity(project_id, actor_user_id=None, name="Reviewer")
+    store = SqlAlchemyConversationStore(db_uri)
+    source_id = await create_placed_session(client, store, host=False)
+    store.set_conversation_project(source_id, project_id)
+    store.update_conversation(
+        source_id,
+        harness_override="claude-native" if command == "native" else "claude-sdk",
+        terminal_launch_args=[],
+    )
+    store.set_labels(source_id, {PROJECT_IDENTITY_LABEL_KEY: identity.id})
+    assert identities.set_active_session(project_id, identity.id, source_id)
+    winner = uuid.uuid4().hex
+    if identity_state == "deleted_identity":
+        assert identities.delete_identity(project_id, identity.id, actor_user_id=None)
+    elif identity_state == "deleted_project":
+        deleted = await client.delete(f"/v1/projects/{project_id}")
+        assert deleted.status_code == 200, deleted.text
+    elif identity_state == "stale":
+        assert identities.set_active_session(project_id, identity.id, winner, expected=source_id)
+    elif identity_state == "pending":
+        store.set_labels(source_id, {PROJECT_IDENTITY_PENDING_LABEL_KEY: "1"})
+    source = store.get_conversation(source_id)
+    assert source is not None
+
+    async with install_live_runner(app, monkeypatch):
+        if command == "native":
+            token = f"runner-{uuid.uuid4().hex}"
+            store.replace_runner_id(source_id, token_bound_runner_id(token))
+            response = await client.post(
+                "/v1/sessions",
+                json={
+                    "agent_id": source.agent_id,
+                    "labels": {ROLE_CONTINUATION_SOURCE_LABEL_KEY: source_id, **source.labels},
+                },
+                headers={RUNNER_TUNNEL_TOKEN_HEADER: token},
+            )
+        else:
+            response = await continue_session(client, store, source_id, command)
+    active = identities.get_identity(project_id, identity.id)
+    if identity_state in ("stale", "pending"):
+        expected = 400 if command == "native" and identity_state == "pending" else 409
+        assert response.status_code == expected, response.text
+        assert active is not None and active.active_session_id == (
+            winner if identity_state == "stale" else source_id
+        )
+        return
+    assert response.is_success, response.text
+    successor = store.get_conversation(
+        response.json()["id" if command == "native" else "session_id"]
+    )
+    assert successor is not None
+    assert successor.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+    assert successor.project_id == (None if identity_state == "deleted_project" else project_id)
+    if identity_state == "live":
+        assert active is not None and active.active_session_id == successor.id
+        assert successor.labels[PROJECT_IDENTITY_LABEL_KEY] == identity.id
+    else:
+        assert active is None
+        assert PROJECT_IDENTITY_LABEL_KEY not in successor.labels
+        assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in successor.labels
+    if command != "native":
+        assert message_texts(store, successor.id) == ([] if command == "clear" else ["Q1", "A1"])
+    refused = await client.patch(
+        f"/v1/sessions/{successor.id}", json={"permission_mode": "bypassPermissions"}
+    )
+    assert refused.status_code == 400, refused.text
