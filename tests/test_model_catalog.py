@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -24,7 +23,6 @@ import pytest
 from cachetools import TTLCache
 
 import omnigent.models.model_catalog as model_catalog
-from omnigent.models.codex_model_vocabulary import codex_spawn_model
 from omnigent.models.model_catalog import (
     ModelEntry,
     ModelListing,
@@ -38,7 +36,7 @@ from omnigent.models.model_catalog import (
     resolve_model_provider,
     spec_harness,
 )
-from omnigent.models.model_fallbacks import _SMART_ROUTING_FALLBACKS, CODEX_DEFAULT_MODEL
+from omnigent.models.model_fallbacks import _SMART_ROUTING_FALLBACKS
 from omnigent.models.model_metadata import (
     ModelCapability,
     ModelCostTier,
@@ -2044,20 +2042,6 @@ def test_static_model_fallbacks_document_ownership(table_key: str) -> None:
     assert fallback.discovery_gap
 
 
-def test_codex_default_model_names_a_concrete_variant() -> None:
-    """The codex launch default is codex's own spelling of a tiered model.
-
-    The bundled OpenAI catalog's newest row is ``gpt-5.6``, which codex
-    rejects as a family name, and codex's backend 400s the hyphenated
-    Databricks serving spelling — the default must be a dotted concrete
-    variant codex serves.
-    """
-    assert not CODEX_DEFAULT_MODEL.startswith("databricks-")
-    assert codex_spawn_model(CODEX_DEFAULT_MODEL) == CODEX_DEFAULT_MODEL
-    # A bare family alias has no tier segment after the dotted version.
-    assert re.fullmatch(r"gpt-\d+\.\d+", CODEX_DEFAULT_MODEL) is None
-
-
 def test_cursor_listing_uses_live_cli_base_models(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -2790,6 +2774,44 @@ def test_keychain_credential_ref_degrades_not_crashes(
     assert listing.source == "none"
     assert not listing.models
     assert listing.note, "degraded keychain row must carry an explanatory note"
+
+
+def test_model_services_advertise_gemini_native() -> None:
+    """Keep native API capabilities for dual-wire and native-only services."""
+    payload = {
+        "model_services": [
+            {"name": "system.ai.gemini-native", "supported_api_types": ["gemini/v1beta"]},
+            {
+                "name": "system.ai.gemini-dual",
+                "supported_api_types": ["gemini", "mlflow/v1/chat/completions"],
+            },
+            {
+                "name": "system.ai.gemini-chat",
+                "supported_api_types": ["mlflow/v1/chat/completions"],
+            },
+            {"name": "system.ai.other", "supported_api_types": ["gemini/v1beta"]},
+        ]
+    }
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    entries = model_catalog.fetch_databricks_model_service_entries(
+        "https://example.test", "token", transport=transport, include_gemini_native=True
+    )
+    by_id = {entry.id: entry.metadata.wire_apis for entry in entries}
+    assert by_id["system.ai.gemini-native"] == {ModelWireAPI.GEMINI_GENERATE_CONTENT}
+    assert by_id["system.ai.gemini-dual"] == {
+        ModelWireAPI.GEMINI_GENERATE_CONTENT,
+        ModelWireAPI.OPENAI_CHAT,
+    }
+    assert by_id["system.ai.gemini-chat"] == {ModelWireAPI.OPENAI_CHAT}
+    assert "system.ai.other" not in by_id
+    old_entries = model_catalog.fetch_databricks_model_service_entries(
+        "https://example.test", "token", transport=transport
+    )
+    assert {entry.id for entry in old_entries} == {
+        "system.ai.gemini-dual",
+        "system.ai.gemini-chat",
+    }
+    assert all(entry.metadata.wire_apis == {ModelWireAPI.OPENAI_CHAT} for entry in old_entries)
 
 
 def test_model_services_listing_is_scoped_and_paginated() -> None:

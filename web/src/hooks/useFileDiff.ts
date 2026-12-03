@@ -31,17 +31,33 @@ export interface FileDiffResponse {
   baseline_state?: "unknown";
   /** Current file content, or null for deleted files. */
   after: string | null;
+  /**
+   * Client-side: when this request started (`Date.now()`). The content is at
+   * least as new as this moment, unlike the cache's response-arrival time.
+   */
+  requestedAt?: number;
 }
 
-async function fetchFileDiff(conversationId: string, path: string): Promise<FileDiffResponse> {
+/** Fetch one file's before/after content. Throws with the server's reason on failure. */
+export async function fetchFileDiff(
+  conversationId: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<FileDiffResponse> {
   // Encode each path segment individually so slashes remain structural.
   const encodedPath = path.split("/").map(encodeURIComponent).join("/");
   const url =
     `/v1/sessions/${encodeURIComponent(conversationId)}` +
     `/resources/environments/${DEFAULT_ENVIRONMENT_ID}/diff/${encodedPath}`;
-  const res = await authenticatedFetch(url);
+  const requestedAt = Date.now();
+  const res = await authenticatedFetch(url, signal ? { signal } : undefined);
   if (!res.ok) throw await apiErrorFromResponse(res);
-  return (await res.json()) as FileDiffResponse;
+  return { ...((await res.json()) as FileDiffResponse), requestedAt };
+}
+
+/** The query key a file's diff is cached under, shared by every diff surface. */
+export function fileDiffQueryKey(conversationId: string | undefined, path: string | null) {
+  return ["file-diff", conversationId, path] as const;
 }
 
 /**
@@ -67,7 +83,7 @@ export function useFileDiff(
     previousUpdate.current = changedFiles.dataUpdatedAt;
     if (refreshed && changedFiles.isSuccess && path) {
       void queryClient.invalidateQueries({
-        queryKey: ["file-diff", conversationId, path],
+        queryKey: fileDiffQueryKey(conversationId, path),
         exact: true,
       });
     }
@@ -79,7 +95,7 @@ export function useFileDiff(
     options.requested && changedFiles.data === undefined && !changedFiles.isError;
 
   return useQuery({
-    queryKey: ["file-diff", conversationId, path],
+    queryKey: fileDiffQueryKey(conversationId, path),
     queryFn: () => fetchFileDiff(conversationId!, path!),
     enabled:
       !!conversationId &&
