@@ -770,18 +770,25 @@ class SqlAlchemyProjectTicketStore:
             SqlProjectTicketEvent.project_id == project,
             SqlProjectTicketEvent.ticket_id == ticket,
         )
-        if since_position is not None:
-            stmt = stmt.where(SqlProjectTicketEvent.position > since_position)
+        cursor = None
         if after is not None:
             position, last_id = _split_cursor(after, 2)
+            cursor = (_cursor_int(position, bits=32), _require_id(last_id, "cursor"))
+        # Ascending pages use the stronger lower bound; reverse pages need both bounds.
+        use_cursor = cursor is not None and (
+            newest_first or since_position is None or since_position < cursor[0]
+        )
+        if use_cursor and cursor is not None:
             stmt = stmt.where(
                 keyset_after(
                     self._dialect,
                     (SqlProjectTicketEvent.position, SqlProjectTicketEvent.id),
-                    (_cursor_int(position, bits=32), _require_id(last_id, "cursor")),
+                    cursor,
                     descending=newest_first,
                 )
             )
+        if since_position is not None and (newest_first or not use_cursor):
+            stmt = stmt.where(SqlProjectTicketEvent.position > since_position)
         order = (SqlProjectTicketEvent.position, SqlProjectTicketEvent.id)
         stmt = stmt.order_by(
             *(column.desc() if newest_first else column for column in order)

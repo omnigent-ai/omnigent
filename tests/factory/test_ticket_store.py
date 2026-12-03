@@ -347,7 +347,7 @@ def test_events_take_consecutive_positions_and_count_comments(
     )
     cursor = store.list_events(project, ticket.id, limit=2).next_cursor
     assert cursor is not None
-    for boundary in (0, 2, 5, 6):
+    for boundary in (0, 1, 2, 5, 6):
         for start_after, cursor_position in ((None, -1), (cursor, 1)):
             caught_up = _pages(
                 lambda after, start_after=start_after, boundary=boundary: store.list_events(
@@ -365,6 +365,80 @@ def test_events_take_consecutive_positions_and_count_comments(
     assert latest is not None and latest.payload == {"text": "note 4"}
     with pytest.raises(TicketStoreError):
         store.append_event(project, ticket.id, kind="nonsense", payload={}, actor=PERSON)
+
+    with pytest.raises(TicketStoreError, match="cursor"):
+        store.list_events(project, ticket.id, since_position=6, after="invalid")
+    if store._dialect == "sqlite":
+        with store._engine.begin() as connection:
+            template = dict(
+                connection.execute(
+                    sa.select(SqlProjectTicketEvent.__table__)
+                    .where(SqlProjectTicketEvent.ticket_id == ticket.id)
+                    .limit(1)
+                )
+                .mappings()
+                .one()
+            )
+            connection.execute(
+                sa.insert(SqlProjectTicketEvent.__table__),
+                [
+                    dict(template, id=uuid.uuid4().hex, position=position)
+                    for position in range(6, 1901)
+                ],
+            )
+        deep = store.list_events(project, ticket.id, since_position=1799, limit=1)
+        assert deep.items[0].position == 1800 and deep.next_cursor is not None
+        instructions: list[int] = []
+        connections: set[Any] = set()
+        reads: list[tuple[str, Any]] = []
+
+        def capture(
+            connection: Any, cursor: Any, statement: str, parameters: Any, *args: Any
+        ) -> None:
+            if (
+                statement.lstrip().upper().startswith("SELECT")
+                and "project_ticket_events" in statement
+            ):
+                reads.append((statement, parameters))
+                raw = connection.connection.driver_connection
+                connections.add(raw)
+                raw.set_progress_handler(lambda: instructions.append(1) or 0, 1)
+
+        def measured_page(boundary: int | None) -> tuple[list[int], int, str]:
+            instructions.clear()
+            reads.clear()
+            sa.event.listen(store._engine, "before_cursor_execute", capture)
+            try:
+                page = store.list_events(
+                    project, ticket.id, after=deep.next_cursor, since_position=boundary, limit=3
+                )
+                assert instructions, "Instrument the connection used by the store"
+                positions = [item.position for item in page.items]
+                steps = len(instructions)
+            finally:
+                sa.event.remove(store._engine, "before_cursor_execute", capture)
+                for raw in connections:
+                    raw.set_progress_handler(None, 0)
+            with store._engine.connect() as connection:
+                plan = str(
+                    connection.exec_driver_sql(
+                        "EXPLAIN QUERY PLAN " + reads[0][0], reads[0][1]
+                    ).all()
+                )
+            return positions, steps, plan
+
+        baseline, baseline_steps, _ = measured_page(None)
+        continued, continued_steps, continued_plan = measured_page(0)
+        equal, equal_steps, equal_plan = measured_page(1800)
+        assert baseline == continued == equal == [1801, 1802, 1803]
+        assert "ix_project_ticket_events_position" in continued_plan
+        assert "ix_project_ticket_events_position" in equal_plan
+        assert continued_steps <= baseline_steps * 2 + 200, (
+            baseline_steps,
+            continued_steps,
+            continued_plan,
+        )
+        assert equal_steps <= baseline_steps * 2 + 200, (baseline_steps, equal_steps, equal_plan)
 
 
 def test_concurrent_appends_keep_positions_and_comment_counts(
