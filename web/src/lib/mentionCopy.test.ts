@@ -1,6 +1,8 @@
+import { fireEvent } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   matchMentionCopy,
+  recordTranscriptMentionCopy,
   rememberMentionCopy,
   transcriptMentionCopy,
   type MentionCopyRecord,
@@ -47,34 +49,46 @@ describe("transcriptMentionCopy", () => {
     ]);
   });
 
-  it("drops a line break that sits beside an inline element", () => {
-    const { container, range } = message(
+  it.each([
+    [
+      "an inline element",
       `<em style="display: inline">Read</em>${pill(README, "@README.md")}`,
-    );
-
-    const record = transcriptMentionCopy("Read\n@README.md", range, container);
-
-    expect(record?.text).toBe("Read@README.md");
-  });
-
-  it("keeps a line break that sits beside a block sibling", () => {
-    const { container, range } = message(
+      "Read\n@README.md",
+      "Read@README.md",
+      [{ start: 4, end: 14, marker: README }],
+    ],
+    [
+      "a block sibling",
       `<div style="display: block">Intro</div>${pill(README, "@README.md")}`,
-    );
+      "Intro\n@README.md",
+      "Intro\n@README.md",
+      [{ start: 6, end: 16, marker: README }],
+    ],
+    [
+      "a <br> and the newline the renderer puts after it, before the pill",
+      `Hello<br>\n${pill(README, "@README.md")}`,
+      "Hello\n@README.md",
+      "Hello\n@README.md",
+      [{ start: 6, end: 16, marker: README }],
+    ],
+    [
+      "the newline the renderer puts before a <br>, after the pill",
+      `${pill(README, "@README.md")}\n<br>Hello`,
+      "@README.md\nHello",
+      "@README.md\nHello",
+      [{ start: 0, end: 10, marker: README }],
+    ],
+  ])(
+    "keeps or drops the line break beside %s by its layout",
+    (_neighbour, markup, browserText, text, chips) => {
+      const { container, range } = message(markup);
 
-    const record = transcriptMentionCopy("Intro\n@README.md", range, container);
+      const record = transcriptMentionCopy(browserText, range, container);
 
-    expect(record?.text).toBe("Intro\n@README.md");
-    expect(record?.chips).toEqual([{ start: 6, end: 16, marker: README }]);
-  });
-
-  it("keeps a line break that sits beside a <br>", () => {
-    const { container, range } = message(`Hello<br>${pill(README, "@README.md")}`);
-
-    const record = transcriptMentionCopy("Hello\n@README.md", range, container);
-
-    expect(record?.text).toBe("Hello\n@README.md");
-  });
+      expect(record?.text).toBe(text);
+      expect(record?.chips).toEqual(chips);
+    },
+  );
 
   it("records only the pills a selection covers whole", () => {
     const { container, range } = message(
@@ -179,6 +193,35 @@ describe("transcriptMentionCopy", () => {
     const record = transcriptMentionCopy("Ask \n@Planning session\n@README.md", range, container);
 
     expect(record?.chips.map((chip) => chip.marker)).toEqual([PLANNING]);
+  });
+});
+
+describe("copy events", () => {
+  /** A sent message whose own copy records its pill, as the bubble's copy handler does. */
+  function sentMessageCopied() {
+    const { container, range } = message(`Ask ${pill(README, "@README.md")}`);
+    container.addEventListener("copy", () => recordTranscriptMentionCopy(container));
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return container;
+  }
+
+  it("keeps a recorded copy through its own event", () => {
+    fireEvent.copy(sentMessageCopied());
+
+    expect(matchMentionCopy("Ask @README.md")).not.toBeNull();
+  });
+
+  it("clears the record when a later copy of the same text records nothing", () => {
+    fireEvent.copy(sentMessageCopied());
+    const elsewhere = document.createElement("p");
+    elsewhere.textContent = "Ask @README.md";
+    document.body.append(elsewhere);
+
+    fireEvent.copy(elsewhere);
+
+    expect(matchMentionCopy("Ask @README.md")).toBeNull();
   });
 });
 

@@ -936,4 +936,31 @@ describe("mention copy", () => {
 
     expect(matchMentionCopy(draft)).toBeNull();
   });
+
+  it("does not duplicate a tag when two copies restore before a render", () => {
+    rememberMentionCopy({
+      copiedText: "@Fix CI ",
+      text: "@Fix CI ",
+      chips: [{ start: 0, end: 7, marker: '[Session: "Fix CI" id=sess_fix subagent=no]' }],
+    });
+    const { input, result } = destination();
+
+    act(() => {
+      result.current.mentionCopy.restorePaste(clipboardOf("@Fix CI "), input);
+      result.current.mentionCopy.restorePaste(clipboardOf("@Fix CI "), input);
+    });
+
+    expect(input.value).toBe("@Fix CI @Fix CI ");
+    expect(result.current.mentionedSessions).toEqual([fixSession]);
+  });
+
+  it("keeps a chip for the session the composer sends to as its copied label", () => {
+    copyDraft({ files: [readme], sessions: [fixSession] });
+    const { input, result } = destination("", { currentSessionId: fixSession.id });
+
+    act(() => void result.current.mentionCopy.restorePaste(clipboardOf(draft), input));
+
+    expect(input.value).toBe(draft);
+    expect(result.current.mentionTokens).toEqual(["@readme.md"]);
+  });
 });

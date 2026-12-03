@@ -3738,7 +3738,7 @@ describe("grid cell @-mention picker", () => {
 
   it("pastes a copied prompt back in a grid cell with its session tag as a chip, and sends its marker", async () => {
     resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
-    // A prompt copied from a composer: its session tag, then the space after it.
+    // The copied text's chip covers "@Fix CI"; the space after it stays plain text.
     const copied = "@Fix CI ";
     rememberMentionCopy({
       copiedText: copied,

@@ -22,10 +22,30 @@ const MENTION_MARKER_ATTRIBUTE = "data-omnigent-mention";
 
 // shortcut: the record lives in this tab's memory, so a copy pasted in another tab is plain text.
 let latestCopy: MentionCopyRecord | null = null;
+// Set by a recorder during a copy or cut, and read and reset by the document listener.
+let recordedThisCopy = false;
+let copyListening = false;
 
 /** Keep `record` as the latest copy, or clear the copy with null. Every copy overwrites the last. */
 export function rememberMentionCopy(record: MentionCopyRecord | null): void {
+  listenForCopies();
+  recordedThisCopy = true;
   latestCopy = record;
+}
+
+/**
+ * Clears the record on a copy or cut that no recorder handled. The recorders run first, since React's
+ * root and CodeMirror's content handlers fire before the document does. Installed once, on first use.
+ */
+function listenForCopies(): void {
+  if (copyListening || typeof document === "undefined") return;
+  copyListening = true;
+  const clearUnlessRecorded = () => {
+    if (!recordedThisCopy) latestCopy = null;
+    recordedThisCopy = false;
+  };
+  document.addEventListener("copy", clearUnlessRecorded);
+  document.addEventListener("cut", clearUnlessRecorded);
 }
 
 // \s covers CRLF and NBSP, so both are ignored when a paste is compared with its copy.
@@ -59,6 +79,20 @@ function rendersInline(node: Node | null | undefined): boolean {
   if (node.nodeType === Node.TEXT_NODE) return true;
   if (!(node instanceof HTMLElement) || node.tagName === "BR") return false;
   return getComputedStyle(node).display.startsWith("inline");
+}
+
+/**
+ * `node`, or the first node past it in `step`'s direction once whitespace-only text is skipped. The
+ * renderer puts "\n" text after a `<br>`, and that text would hide the `<br>` beside a pill.
+ */
+function skipBlankText(
+  node: Node | null | undefined,
+  step: "previousSibling" | "nextSibling",
+): Node | null {
+  if (node?.nodeType === Node.TEXT_NODE && !node.textContent?.trim()) {
+    return skipBlankText(node[step], step);
+  }
+  return node ?? null;
 }
 
 /** `gap` without the line breaks at an edge that touches an inline neighbour. */
@@ -122,8 +156,8 @@ export function transcriptMentionCopy(
   for (const { pill, start, end } of spans) {
     text += joinGap(
       browserText.slice(cursor, start),
-      rendersInline(previous?.nextSibling),
-      rendersInline(pill.previousSibling),
+      rendersInline(skipBlankText(previous?.nextSibling, "nextSibling")),
+      rendersInline(skipBlankText(pill.previousSibling, "previousSibling")),
     );
     const label = pill.textContent ?? "";
     const marker = pill.getAttribute(MENTION_MARKER_ATTRIBUTE) ?? "";
@@ -132,7 +166,11 @@ export function transcriptMentionCopy(
     cursor = end;
     previous = pill;
   }
-  text += joinGap(browserText.slice(cursor), rendersInline(previous?.nextSibling), false);
+  text += joinGap(
+    browserText.slice(cursor),
+    rendersInline(skipBlankText(previous?.nextSibling, "nextSibling")),
+    false,
+  );
   return { copiedText: browserText, text, chips };
 }
 

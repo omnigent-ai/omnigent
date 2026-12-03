@@ -3536,6 +3536,7 @@ function ComposerImpl(
     fileMentionsEnabled: mentionEnabled,
     sessionMentionsEnabled: true,
     hasReplyQuotes: draft.quotes.length > 0,
+    currentSessionId: conversationId ?? undefined,
   });
 
   // Depends on mentionedItems (from the hook above), so it's computed here.

@@ -1270,6 +1270,7 @@ function SideChatComposer({
     // Only a grid cell's composer tags sessions; a plain side chat stays plain.
     sessionMentionsEnabled: gridCell,
     hasReplyQuotes: quotes.length > 0,
+    currentSessionId: childId,
   });
   const mentionMenuOpen = mentionOpen || mentionListingPending;
   const {

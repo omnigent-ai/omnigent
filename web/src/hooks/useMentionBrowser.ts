@@ -143,6 +143,8 @@ export interface MentionBrowserParams {
   sessionMentionsEnabled?: boolean;
   /** Quote drafts neither record nor restore copies, since their copied text is rewritten. */
   hasReplyQuotes?: boolean;
+  /** The session this composer sends to; a pasted chip for it stays a plain label, as the @ menu leaves it out. */
+  currentSessionId?: string;
 }
 
 function resolveUpdate<T>(update: React.SetStateAction<T>, current: T): T {
@@ -243,6 +245,7 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     fileMentionsEnabled = false,
     sessionMentionsEnabled = false,
     hasReplyQuotes = false,
+    currentSessionId,
   } = params;
   const [mentionIndex, setMentionIndex] = useState(-1);
   const [localItems, setLocalItems] = useState<MentionItem[]>(() => initialMentions?.files ?? []);
@@ -626,7 +629,7 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
       const { file, session } = recalledTag(chip.marker);
       return {
         file: fileMentionsEnabled ? file : undefined,
-        session: sessionMentionsEnabled ? session : undefined,
+        session: sessionMentionsEnabled && session?.id !== currentSessionId ? session : undefined,
       };
     });
     const incoming: TaggedMentions = {
@@ -634,11 +637,13 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
       sessions: chipTags.flatMap(({ session }) => (session ? [session] : [])),
     };
     if (incoming.files.length === 0 && incoming.sessions.length === 0) return false;
+    // The live tags are read from the ref, which already holds any tag restored in this same tick.
+    const live = activeRef.current;
     const released = releasedRef.current;
     const settled = mergeTaggedDrafts(
       {
-        files: [...mentionedItems, ...released.files],
-        sessions: [...mentionedSessions, ...released.sessions],
+        files: [...live.files, ...released.files],
+        sessions: [...live.sessions, ...released.sessions],
       },
       { text: "", mentions: incoming },
       ownedChipTokens(),
@@ -683,12 +688,12 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     if (!readsBack || !insertComposerText(target, restoredText)) return false;
     setMention(null);
     setMentionIndex(-1);
-    // Released tags the chips use come back, and new ones join the draft.
+    // Live tags already hold their token; only released or new ones are added.
     const usedFiles = new Set(incoming.files.map(composerAttachmentKey));
     const usedSessions = new Set(incoming.sessions.map((session) => session.id));
-    const liveFiles = new Set(mentionedItems.map(composerAttachmentKey));
-    const liveSessions = new Set(mentionedSessions.map((session) => session.id));
-    reclaim({
+    const liveFiles = new Set(live.files.map(composerAttachmentKey));
+    const liveSessions = new Set(live.sessions.map((session) => session.id));
+    const restored = {
       files: settled.files.filter(
         (item) =>
           usedFiles.has(composerAttachmentKey(item)) && !liveFiles.has(composerAttachmentKey(item)),
@@ -696,7 +701,14 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
       sessions: settled.sessions.filter(
         (session) => usedSessions.has(session.id) && !liveSessions.has(session.id),
       ),
-    });
+    };
+    reclaim(restored);
+    // As attachPastedFiles does, the ref takes the tags now, so a second restore this tick sees them.
+    activeRef.current = {
+      ...activeRef.current,
+      files: [...activeRef.current.files, ...restored.files],
+      sessions: [...activeRef.current.sessions, ...restored.sessions],
+    };
     return true;
   };
   const mentionCopy: MentionCopyCapability = { recordCopy, restorePaste };

@@ -1,4 +1,4 @@
-import { sessionMentionMarker, type SentMention } from "@/lib/composerMentions";
+import { mentionMarkerFor, sessionMentionMarker, type SentMention } from "@/lib/composerMentions";
 
 // A markdown link whose title starts with this renders as a mention pill.
 const MENTION_TITLE_PREFIX = "omnigent-mention:";
@@ -77,8 +77,8 @@ function decodedSessionTitle(encoded: string | undefined): { title?: string } {
  */
 export function mentionPillMarker(target: MentionPillTarget): string | undefined {
   if (target.kind === "file") {
-    if (target.lineSpan) return `[Attached: ${target.path}:${target.lineSpan}]`;
-    return `[Attached: ${target.path}${target.isDir ? "/" : ""}]`;
+    if (target.lineSpan) return mentionMarkerFor(null, `${target.path}:${target.lineSpan}`);
+    return mentionMarkerFor(null, `${target.path}${target.isDir ? "/" : ""}`);
   }
   if (target.title === undefined) return undefined;
   return sessionMentionMarker({
