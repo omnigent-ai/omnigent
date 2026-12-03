@@ -188,7 +188,7 @@ test("the panel fades while another app has the focus and is solid again on rega
   assert.deepEqual(panel.calls, ["setOpacity:1"]);
 });
 
-test("a click inside the unfocused panel restores full opacity, as regaining focus does", () => {
+test("a click inside the unfocused panel restores opacity and keys it, so a later app switch fades", () => {
   const { controller, created } = setup();
   controller.show("https://a.example");
   const [panel] = created;
@@ -197,6 +197,21 @@ test("a click inside the unfocused panel restores full opacity, as regaining foc
   // No focus event comes for a click in the content, so the press itself must restore it.
   panel.webContents.emit("input-event", {}, { type: "mouseMove" });
   assert.deepEqual(panel.calls, [], "a pointer move alone doesn't restore it");
+  panel.webContents.emit("input-event", {}, { type: "mouseDown" });
+  assert.deepEqual(panel.calls, ["setOpacity:1", "focus"]);
+  // Keyed now, so the next app switch fires blur and the panel fades again.
+  panel.focused = true;
+  panel.calls.length = 0;
+  panel.emit("blur");
+  assert.deepEqual(panel.calls, [`setOpacity:${FLOATING_COMPOSER_UNFOCUSED_OPACITY}`]);
+});
+
+test("a click inside an already keyed panel doesn't focus it again", () => {
+  const { controller, created } = setup();
+  controller.show("https://a.example");
+  const [panel] = created;
+  panel.focused = true;
+  panel.calls.length = 0;
   panel.webContents.emit("input-event", {}, { type: "mouseDown" });
   assert.deepEqual(panel.calls, ["setOpacity:1"]);
 });

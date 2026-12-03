@@ -335,9 +335,12 @@ function createFloatingComposerController(deps) {
     };
     panel.on("focus", restoreOpacity);
     // A click in the content of this non-activating panel doesn't make its window key, so no
-    // focus event comes; the press is the user taking the panel back.
+    // focus event comes; the press is the user taking the panel back, so key it, and a later
+    // app switch then fires blur.
     panel.webContents.on("input-event", (_event, input) => {
-      if (input.type === "mouseDown") restoreOpacity();
+      if (input.type !== "mouseDown") return;
+      restoreOpacity();
+      if (!panel.isFocused()) panel.focus();
     });
     // A new document, or a renderer that went away, can't still have the picker open or be ready.
     const endDocument = () => {
