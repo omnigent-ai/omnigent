@@ -450,7 +450,8 @@ async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["clear", "rewind", "native"])
 @pytest.mark.parametrize(
-    "identity_state", ["live", "deleted_identity", "deleted_project", "stale", "pending"]
+    "identity_state",
+    ["live", "deleted_identity", "deleted_project", "globally_disabled", "stale", "pending"],
 )
 async def test_role_continuations_detach_only_deleted_identities(
     client_for: Any,
@@ -494,6 +495,8 @@ async def test_role_continuations_detach_only_deleted_identities(
     elif identity_state == "deleted_project":
         deleted = await client.delete(f"/v1/projects/{project_id}")
         assert deleted.status_code == 200, deleted.text
+    elif identity_state == "globally_disabled":
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     elif identity_state == "stale":
         assert identities.set_active_session(project_id, identity.id, winner, expected=source_id)
     elif identity_state == "pending":
@@ -501,20 +504,23 @@ async def test_role_continuations_detach_only_deleted_identities(
     source = store.get_conversation(source_id)
     assert source is not None
 
-    async with install_live_runner(app, monkeypatch):
-        if command == "native":
-            token = f"runner-{uuid.uuid4().hex}"
-            store.replace_runner_id(source_id, token_bound_runner_id(token))
-            response = await client.post(
-                "/v1/sessions",
-                json={
-                    "agent_id": source.agent_id,
-                    "labels": {ROLE_CONTINUATION_SOURCE_LABEL_KEY: source_id, **source.labels},
-                },
-                headers={RUNNER_TUNNEL_TOKEN_HEADER: token},
-            )
-        else:
-            response = await continue_session(client, store, source_id, command)
+    with recorded_statements(db_uri) as statements:
+        async with install_live_runner(app, monkeypatch):
+            if command == "native":
+                token = f"runner-{uuid.uuid4().hex}"
+                store.replace_runner_id(source_id, token_bound_runner_id(token))
+                response = await client.post(
+                    "/v1/sessions",
+                    json={
+                        "agent_id": source.agent_id,
+                        "labels": {ROLE_CONTINUATION_SOURCE_LABEL_KEY: source_id, **source.labels},
+                    },
+                    headers={RUNNER_TUNNEL_TOKEN_HEADER: token},
+                )
+            else:
+                response = await continue_session(client, store, source_id, command)
+    if identity_state == "globally_disabled":
+        assert not any("project_identities" in statement for statement in statements)
     active = identities.get_identity(project_id, identity.id)
     if identity_state in ("stale", "pending"):
         expected = 400 if command == "native" and identity_state == "pending" else 409
@@ -534,7 +540,10 @@ async def test_role_continuations_detach_only_deleted_identities(
         assert active is not None and active.active_session_id == successor.id
         assert successor.labels[PROJECT_IDENTITY_LABEL_KEY] == identity.id
     else:
-        assert active is None
+        if identity_state == "globally_disabled":
+            assert active is not None and active.active_session_id == source_id
+        else:
+            assert active is None
         assert PROJECT_IDENTITY_LABEL_KEY not in successor.labels
         assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in successor.labels
     if command != "native":

@@ -13361,7 +13361,12 @@ async def _create_session_from_existing_agent(
     project_id = project_resolution.project_id
     project_identity_id = project_resolution.project_identity_id
     identity_expected = project_resolution.project_identity_active_session_id
-    if continuation is not None and project_id is not None and factory is not None:
+    if (
+        continuation is not None
+        and project_id is not None
+        and factory is not None
+        and factory.may_be_enabled()
+    ):
         project_identity_id = continuation.labels.get(PROJECT_IDENTITY_LABEL_KEY)
         identity_expected = continuation.id
         if project_identity_id is not None:
