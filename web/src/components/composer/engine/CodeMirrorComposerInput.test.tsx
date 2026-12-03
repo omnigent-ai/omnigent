@@ -452,6 +452,24 @@ describe("COMPOSER_EDITING_KEYMAP", () => {
   });
 });
 
+describe("CodeMirrorComposerInput find", () => {
+  it("opens the find panel on Mod-F, and Enter in its field does not send", () => {
+    const onKeyDown = vi.fn();
+    const { content, container } = mount({ value: "alpha beta", onKeyDown });
+
+    fireEvent.keyDown(content, { key: "f", code: "KeyF", ctrlKey: true });
+    const field = container.querySelector<HTMLInputElement>(".cm-search input[name=search]");
+    expect(field).not.toBeNull();
+    onKeyDown.mockClear();
+
+    fireEvent.keyDown(field!, { key: "Enter", code: "Enter" });
+    expect(onKeyDown).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(content, { key: "Enter", code: "Enter" });
+    expect(onKeyDown).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("CodeMirrorComposerInput readline keys off macOS", () => {
   it("leaves ⌃W unclaimed, so the caret and draft stay put", () => {
     const { content, target } = mount({ value: "git push origin" });
