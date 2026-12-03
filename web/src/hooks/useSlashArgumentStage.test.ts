@@ -1,0 +1,166 @@
+import { act, renderHook } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
+import type { ModelPickerRow } from "@/lib/modelPickerRows";
+import { useSlashArgumentStage, type UseSlashArgumentStageOptions } from "./useSlashArgumentStage";
+
+type CatalogRow = Extract<ModelPickerRow, { kind: "catalog" }>;
+const row = (id: string, fields: Partial<CatalogRow> = {}): CatalogRow => ({
+  key: id,
+  kind: "catalog",
+  id,
+  value: id,
+  label: id,
+  checked: false,
+  disabled: false,
+  ...fields,
+});
+const intent = { shouldPreferSendOverCompletion: false };
+const key = (name: string, extra = {}) => ({
+  key: name,
+  shiftKey: false,
+  preventDefault: vi.fn(),
+  ...extra,
+});
+function stage(overrides: Partial<UseSlashArgumentStageOptions> = {}) {
+  return renderHook(
+    ({ text, draftKey }) =>
+      useSlashArgumentStage({
+        text,
+        draftKey,
+        rows: [row("one"), row("two", { checked: true })],
+        status: "ready",
+        allowOpen: true,
+        targetRef: { current: null },
+        onChoose: vi.fn(),
+        setText: vi.fn(),
+        ...overrides,
+      }),
+    { initialProps: { text: "/model ", draftKey: "a" } },
+  );
+}
+it("auto-highlights only the checked usable row on an empty filter, never a disabled or Retry row", () => {
+  expect(stage().result.current.index).toBe(1);
+  expect(
+    stage({ rows: [row("one"), row("old", { checked: true, disabled: true })] }).result.current
+      .index,
+  ).toBe(-1);
+  expect(stage({ rows: [row("one"), row("two")] }).result.current.index).toBe(-1);
+  expect(stage({ rows: [], status: "error", retry: vi.fn() }).result.current.index).toBe(-1);
+});
+it("auto-highlights only an enabled exact ID or label, not a prefix", () => {
+  const view = stage({
+    rows: [row("one", { disabled: true }), row("one-more", { label: "Complete" })],
+  });
+  view.rerender({ text: "/model one", draftKey: "a" });
+  expect(view.result.current.index).toBe(-1);
+  view.rerender({ text: "/model one-more", draftKey: "a" });
+  expect(view.result.current.index).toBe(0);
+  view.rerender({ text: "/model COMPLETE", draftKey: "a" });
+  expect(view.result.current.index).toBe(0);
+});
+it("resets navigation on draft edits even when the normalized filter stays the same", () => {
+  const view = stage({ rows: [row("one"), row("one-more")] });
+  view.rerender({ text: "/model one", draftKey: "a" });
+  act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
+  expect(view.result.current.index).toBe(1);
+  view.rerender({ text: "/model one ", draftKey: "a" });
+  expect(view.result.current.index).toBe(0);
+});
+it("stays closed while the input's selection spans a range", () => {
+  const target = (start: number, end: number) =>
+    ({
+      value: "/model one",
+      selectionStart: start,
+      selectionEnd: end,
+      focus: vi.fn(),
+      setSelectionRange: vi.fn(),
+    }) as unknown as ComposerTextTarget;
+  const view = stage({ targetRef: { current: target(10, 10) } });
+  view.rerender({ text: "/model one", draftKey: "a" });
+  act(() => view.result.current.onSelectionChange(target(7, 10)));
+  expect(view.result.current.open).toBe(false);
+  act(() => view.result.current.onSelectionChange(target(10, 10)));
+  expect(view.result.current.open).toBe(true);
+});
+it("disabled and absent selections let Enter submit; Retry runs only after navigation", () => {
+  const retry = vi.fn();
+  const choose = vi.fn();
+  const view = stage({
+    rows: [row("old", { checked: true, disabled: true })],
+    status: "error",
+    retry,
+    onChoose: choose,
+  });
+  expect(view.result.current.handleKey(key("Enter"), intent)).toBe(false);
+  act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
+  expect(view.result.current.handleKey(key("Enter"), intent)).toBe(false);
+  act(() => void view.result.current.handleKey(key("Tab"), intent));
+  act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
+  expect(view.result.current.handleKey(key("Tab"), intent)).toBe(true);
+  expect(retry).not.toHaveBeenCalled();
+  act(() => void view.result.current.handleKey(key("Enter"), intent));
+  expect(retry).toHaveBeenCalledOnce();
+  expect(choose).not.toHaveBeenCalled();
+});
+it("only plain arrows and Ctrl-N/P navigate; send chord bypasses selection", () => {
+  const view = stage();
+  for (const modifier of [
+    { shiftKey: true },
+    { metaKey: true },
+    { altKey: true },
+    { ctrlKey: true },
+  ])
+    expect(view.result.current.handleKey(key("ArrowDown", modifier), intent)).toBe(false);
+  act(() => void view.result.current.handleKey(key("n", { ctrlKey: true }), intent));
+  expect(view.result.current.index).toBe(0);
+  act(() => void view.result.current.handleKey(key("p", { ctrlKey: true }), intent));
+  expect(view.result.current.index).toBe(1);
+  expect(
+    view.result.current.handleKey(key("Enter"), { shouldPreferSendOverCompletion: true }),
+  ).toBe(false);
+});
+it("Tab fills only a catalog id Enter would apply unchanged, moves the caret and skips an unchanged completion", () => {
+  const target = { value: "/model one", focus: vi.fn(), setSelectionRange: vi.fn() };
+  const setText = vi.fn();
+  const onChoose = vi.fn();
+  const view = stage({
+    rows: [row("one")],
+    onChoose,
+    targetRef: { current: target as unknown as ComposerTextTarget },
+    setText,
+  });
+  view.rerender({ text: "/model on", draftKey: "a" });
+  act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
+  act(() => void view.result.current.handleKey(key("Tab"), intent));
+  expect(setText).toHaveBeenCalledWith("/model one");
+  view.rerender({ text: "/model one", draftKey: "a" });
+  expect(target.setSelectionRange).toHaveBeenCalledWith(10, 10);
+  setText.mockClear();
+  act(() => void view.result.current.handleKey(key("Tab"), intent));
+  expect(setText).not.toHaveBeenCalled();
+  expect(target.setSelectionRange).toHaveBeenCalledTimes(2);
+  expect(onChoose).not.toHaveBeenCalled();
+});
+it("Tab is a consumed no-op on a row whose applied value differs from its id", () => {
+  const setText = vi.fn();
+  const view = stage({ rows: [row("primary", { value: null })], setText });
+  expect(view.result.current.handleKey(key("Tab"), intent)).toBe(true);
+  expect(setText).not.toHaveBeenCalled();
+});
+it("Default Tab is a consumed no-op; Escape lasts only until draft or session changes", () => {
+  const setText = vi.fn();
+  const view = stage({
+    rows: [{ ...row("default", { value: null, checked: true }), kind: "default", id: null }],
+    setText,
+  });
+  expect(view.result.current.handleKey(key("Tab"), intent)).toBe(true);
+  expect(setText).not.toHaveBeenCalled();
+  act(() => void view.result.current.handleKey(key("Escape"), intent));
+  expect(view.result.current.open).toBe(false);
+  view.rerender({ text: "/model o", draftKey: "a" });
+  expect(view.result.current.open).toBe(true);
+  act(() => void view.result.current.handleKey(key("Escape"), intent));
+  view.rerender({ text: "/model o", draftKey: "b" });
+  expect(view.result.current.open).toBe(true);
+});

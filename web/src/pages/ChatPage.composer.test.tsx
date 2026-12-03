@@ -32,7 +32,10 @@ import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 import type { ChildSessionInfo } from "@/hooks/useChildSessions";
 import type * as FileViewerContextModule from "@/shell/FileViewerContext";
 import * as CodeMirrorModule from "@/components/composer/engine/CodeMirrorComposerInput";
-import { resetCodeMirrorComposerLoadForTests } from "@/components/composer/engine/codeMirrorComposerLoader";
+import {
+  codeMirrorComposerLoad,
+  resetCodeMirrorComposerLoadForTests,
+} from "@/components/composer/engine/codeMirrorComposerLoader";
 import { composerTargetOf } from "@/components/composer/engine/composerInput";
 import { insertComposerText } from "@/lib/composerText";
 import { quoteLine } from "@/lib/replyDraftDocument";
@@ -131,11 +134,12 @@ vi.mock("@/components/composer/composerSectionSettings", async (importOriginal) 
     },
   };
 });
+const workspaceFilesFixture = vi.hoisted(() => ({ isLoading: false }));
 vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => {
   const actual = await importOriginal<typeof UseWorkspaceChangedFilesModule>();
   return {
     ...actual,
-    useWorkspaceAllFiles: () => ({ data: undefined }),
+    useWorkspaceAllFiles: () => ({ data: undefined, isLoading: workspaceFilesFixture.isLoading }),
     useWorkspaceDirectory: () => ({ data: undefined }),
     useWorkspaceFileSearch: () => ({ data: undefined }),
   };
@@ -7244,6 +7248,33 @@ describe("Composer pending elicitation", () => {
     expect(screen.getByRole("button", { name: "Interrupt" })).toBeEnabled();
   });
 
+  it("does not offer model choices while an elicitation is pending", async () => {
+    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
+    onTestFinished(() => {
+      cleanup();
+      resetCodeMirrorComposerLoadForTests();
+    });
+    clearSessionDrafts();
+    onTestFinished(clearSessionDrafts);
+    useChatStore.setState({ blocks: [elicitationBlock()] });
+    renderComposerWith(
+      composerProps({
+        showModels: true,
+        modelPickerKind: "codex",
+        codexModelOptions: [{ id: "one" }],
+      }),
+      codeMirrorServerInfo,
+    );
+    const editor = await editorReady();
+    act(() => {
+      composerTargetOf(editor)!.focus();
+      insertComposerText(composerTargetOf(editor)!, "/model ");
+    });
+    expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(composerTargetOf(editor)!.value).toBe("/model ");
+  });
+
   it("unlocks once the elicitation is responded", () => {
     useChatStore.setState({
       blocks: [elicitationBlock({ status: "responded", response: { action: "accept" } })],
@@ -11329,6 +11360,429 @@ describe("Composer with the CodeMirror release flag on", () => {
   const codeMirrorInfo = codeMirrorServerInfo;
   beforeEach(() => resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule));
   afterEach(() => resetCodeMirrorComposerLoadForTests());
+
+  describe("inline model choices", () => {
+    const models = [
+      { id: "one", displayName: "One" },
+      { id: "default", displayName: "Catalog default" },
+    ];
+    let previousState: ChatState;
+    beforeEach(() => {
+      previousState = useChatStore.getState();
+      clearSessionDrafts();
+      setComposerState({
+        conversationId: "model-session",
+        sessionHarness: "codex-native",
+        llmModel: "one",
+        sessionModelOverride: null,
+        pendingModelChange: null,
+        sessionReasoningEffort: null,
+        costControlModeOverride: "off",
+        blocks: [],
+        setModel: vi.fn().mockResolvedValue(undefined),
+        setCostControlMode: vi.fn().mockResolvedValue(undefined),
+        skills: [],
+      });
+    });
+    afterEach(() => {
+      cleanup();
+      clearSessionDrafts();
+      useChatStore.setState(previousState, true);
+    });
+    async function modelComposer(overrides: Partial<Parameters<typeof Composer>[0]> = {}) {
+      const props = composerProps({
+        showModels: true,
+        modelPickerKind: "codex",
+        codexModelOptions: models,
+        ...overrides,
+      });
+      const view = renderComposerWith(props, codeMirrorInfo);
+      const editor = await editorReady();
+      act(() => composerTargetOf(editor)!.focus());
+      return { editor, props, ...view };
+    }
+    const type = (editor: HTMLElement, text: string) =>
+      act(() => insertComposerText(composerTargetOf(editor)!, text));
+
+    it("opens while typing with the checked row highlighted and applies it directly", async () => {
+      const { editor } = await modelComposer();
+      type(editor, "/model ");
+      expect(editor).toHaveAttribute("role", "combobox");
+      expect(document.getElementById(editor.getAttribute("aria-controls")!)).toHaveAttribute(
+        "role",
+        "listbox",
+      );
+      expect(editor).toHaveAttribute(
+        "aria-activedescendant",
+        screen.getByTestId("slash-argument-option-one").id,
+      );
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("one", {
+          expectConfirmation: true,
+        }),
+      );
+      await waitFor(() => expect(composerTargetOf(editor)!.value).toBe(""));
+    });
+    it("applies configured reset and Fusion rows as their resolved values", async () => {
+      const { editor, unmount } = await modelComposer({
+        modelPickerKind: "configured",
+        inferenceConfigured: true,
+        codexModelOptions: [{ id: "primary", displayName: "Primary", isDefault: true }],
+      });
+      type(editor, "/model primary");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith(null, {
+          expectConfirmation: false,
+        }),
+      );
+      unmount();
+      const fusion = {
+        id: "fusion",
+        displayName: "Fusion",
+        fusion: { default: "fusion-a-sidekick-b", combos: [] },
+      };
+      const next = await modelComposer({ modelPickerKind: "devin", codexModelOptions: [fusion] });
+      type(next.editor, "/model fusion");
+      fireEvent.keyDown(next.editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("fusion-a-sidekick-b", {
+          expectConfirmation: false,
+        }),
+      );
+    });
+    it("empties the draft on choose so a second Enter does not apply again", async () => {
+      const { editor } = await modelComposer();
+      type(editor, "/model one");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(useChatStore.getState().setModel).toHaveBeenCalledOnce();
+      expect(composerTargetOf(editor)!.value).toBe("");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      fireEvent.submit(editor.closest("form")!);
+      expect(useChatStore.getState().setModel).toHaveBeenCalledOnce();
+    });
+    it("waits for an in-flight change instead of applying a retyped /model argument", async () => {
+      let finish!: () => void;
+      const setModel = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      setComposerState({ setModel });
+      const { editor, props } = await modelComposer();
+      type(editor, "/model one");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(setModel).toHaveBeenCalledOnce();
+      // A filter with no exact row falls through to submit, which waits
+      // rather than racing the change with the builtin "/model <name>" path.
+      type(editor, "/model tw");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      fireEvent.submit(editor.closest("form")!);
+      expect(setModel).toHaveBeenCalledOnce();
+      expect(props.onSend).not.toHaveBeenCalled();
+      await act(async () => finish());
+    });
+    it("leaves modified arrows to the editor without recalling history while the list is open", async () => {
+      const historyKey = "omnigent:prompt-history:model-session";
+      localStorage.setItem(historyKey, JSON.stringify(["/model one"]));
+      onTestFinished(() => localStorage.removeItem(historyKey));
+      const { editor } = await modelComposer();
+      fireEvent.keyDown(editor, { key: "ArrowUp" });
+      await waitFor(() => expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(composerTargetOf(editor)!.selectionStart).toBe("/model one".length),
+      );
+      fireEvent.keyDown(editor, { key: "ArrowDown", shiftKey: true });
+      expect(composerTargetOf(editor)!.value).toBe("/model one");
+    });
+    it("opens the list when Enter completes bare /model", async () => {
+      const { editor } = await modelComposer();
+      type(editor, "/model");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(composerTargetOf(editor)!.value).toBe("/model ");
+      expect(composerTargetOf(editor)!.selectionStart).toBe("/model ".length);
+      expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
+    });
+    it("intercepts bare submit after blur, restores focus and emits no send telemetry", async () => {
+      const analytics = vi.fn();
+      setOmnigentHostConfig({ analytics });
+      onTestFinished(() => setOmnigentHostConfig({}));
+      const { editor } = await modelComposer();
+      type(editor, "/model");
+      act(() => composerTargetOf(editor)!.blur());
+      fireEvent.submit(editor.closest("form")!);
+      expect(composerTargetOf(editor)!.value).toBe("/model ");
+      expect(composerTargetOf(editor)!.selectionStart).toBe("/model ".length);
+      expect(editor).toHaveFocus();
+      expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
+      expect(
+        analytics.mock.calls.filter(([event]) => event.componentId === "chat.composer.send"),
+      ).toHaveLength(0);
+    });
+    it("submits a typed prefix as the model argument instead of choosing a longer row", async () => {
+      const { editor } = await modelComposer({ codexModelOptions: [{ id: "gpt-5-codex" }] });
+      type(editor, "/model gpt-5");
+      const menu = screen.getByTestId("slash-argument-menu");
+      expect(editor).not.toHaveAttribute("aria-activedescendant");
+      expect(within(menu).getByRole("status")).toHaveTextContent("uses “gpt-5” as typed");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("gpt-5", {
+          expectConfirmation: true,
+        }),
+      );
+    });
+    it("submits a typed unlisted model rather than the disabled current row", async () => {
+      useChatStore.setState({ llmModel: "retired" });
+      const { editor } = await modelComposer();
+      type(editor, "/model retired");
+      expect(editor).not.toHaveAttribute("aria-activedescendant");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("retired", {
+          expectConfirmation: true,
+        }),
+      );
+    });
+    it("leaves an empty-filter Enter unconsumed when no usable row is checked", async () => {
+      useChatStore.setState({ llmModel: "retired" });
+      const { editor } = await modelComposer();
+      type(editor, "/model ");
+      expect(editor).not.toHaveAttribute("aria-activedescendant");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(screen.getByTestId("composer-agent-config-menu")).toBeInTheDocument(),
+      );
+      expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
+    });
+    it("restores the draft and reports a failed change inline in its session", async () => {
+      let reject!: (error: Error) => void;
+      const setModel = vi.fn().mockImplementationOnce(
+        () =>
+          new Promise<void>((_, rejectPromise) => {
+            reject = rejectPromise;
+          }),
+      );
+      setComposerState({ setModel });
+      const { editor } = await modelComposer();
+      type(editor, "/model one");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(setModel).toHaveBeenCalledOnce();
+      expect(composerTargetOf(editor)!.value).toBe("");
+      await act(async () => reject(new Error("Model refused")));
+      expect(screen.getByText("Model refused")).toBeVisible();
+      await waitFor(() => expect(composerTargetOf(editor)!.value).toBe("/model one"));
+    });
+    it("keeps a newer draft when the change fails after new typing", async () => {
+      let reject!: (error: Error) => void;
+      const setModel = vi.fn().mockImplementationOnce(
+        () =>
+          new Promise<void>((_, rejectPromise) => {
+            reject = rejectPromise;
+          }),
+      );
+      setComposerState({ setModel });
+      const { editor } = await modelComposer();
+      type(editor, "/model one");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      type(editor, "a newer message");
+      await act(async () => reject(new Error("Model refused")));
+      expect(screen.getByText("Model refused")).toBeVisible();
+      expect(composerTargetOf(editor)!.value).toBe("a newer message");
+    });
+    it("reports a failure after a session switch as a toast and restores that session's draft", async () => {
+      let reject!: (error: Error) => void;
+      const setModel = vi.fn().mockImplementationOnce(
+        () =>
+          new Promise<void>((_, rejectPromise) => {
+            reject = rejectPromise;
+          }),
+      );
+      setComposerState({ setModel });
+      const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
+      onTestFinished(() => toastError.mockRestore());
+      const { editor } = await modelComposer();
+      type(editor, "/model one");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() => expect(setModel).toHaveBeenCalledOnce());
+      act(() => useChatStore.setState({ conversationId: "another-session" }));
+      await waitFor(() => expect(composerTargetOf(editor)!.value).toBe(""));
+      await act(async () => reject(new Error("Model refused")));
+      expect(toastError).toHaveBeenCalledWith("Model refused");
+      act(() => useChatStore.setState({ conversationId: "model-session" }));
+      await waitFor(() => expect(composerTargetOf(editor)!.value).toBe("/model one"));
+    });
+    it("keeps the list closed and submits the skill when a longer skill matches /model's first words", async () => {
+      const onSend = vi.fn();
+      const onSendSlashCommand = vi.fn();
+      setComposerState({
+        sessionHarness: "claude-sdk",
+        skills: [{ name: "model one", description: "Custom model command" }],
+      });
+      const first = await modelComposer({
+        onSend,
+        onSendSlashCommand,
+        modelPickerKind: "configured",
+        codexModelOptions: [{ id: "one" }],
+      });
+      type(first.editor, "/model one");
+      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+      fireEvent.keyDown(first.editor, { key: "Enter" });
+      expect(onSendSlashCommand).toHaveBeenCalledExactlyOnceWith("model one", "");
+      expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
+      expect(onSend).not.toHaveBeenCalled();
+      first.unmount();
+      setComposerState({ skills: [] });
+      const second = await modelComposer({
+        onSend,
+        onSendSlashCommand,
+        modelPickerKind: "configured",
+        codexModelOptions: [{ id: "one" }],
+      });
+      type(second.editor, "/model one");
+      expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
+      fireEvent.keyDown(second.editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("one", {
+          expectConfirmation: false,
+        }),
+      );
+      expect(onSendSlashCommand).toHaveBeenCalledTimes(1);
+    });
+    it("offers no list for an unsaved chat and falls back to the settings modal", async () => {
+      setComposerState({ conversationId: null });
+      const { editor } = await modelComposer();
+      type(editor, "/model ");
+      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
+      expect(await screen.findByTestId("composer-agent-config-menu")).toBeInTheDocument();
+    });
+    it("keeps the bare /model settings modal on the textarea engine", async () => {
+      const props = composerProps({
+        showModels: true,
+        modelPickerKind: "claude",
+        codexModelOptions: models,
+      });
+      renderComposerWith(props, FALLBACK_SERVER_INFO);
+      const ta = textarea();
+      fireEvent.change(ta, { target: { value: "/model " } });
+      fireEvent.keyDown(ta, { key: "Enter" });
+      expect(ta.value).toBe("");
+      expect(await screen.findByTestId("composer-agent-config-menu")).toBeInTheDocument();
+      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+    });
+    it.each([
+      { readOnlyReason: "Read-only access" },
+      { sendDisabledReason: "Starting the session…" },
+      { unreachable: true },
+    ])("keeps the list closed when the composer cannot send (%o)", async (gate) => {
+      const { editor } = await modelComposer(gate);
+      type(editor, "/model ");
+      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+    });
+    it("closes choices while an @-mention listing is pending", async () => {
+      workspaceFilesFixture.isLoading = true;
+      onTestFinished(() => {
+        workspaceFilesFixture.isLoading = false;
+      });
+      useChatStore.setState({ sessionHarness: "claude-native" });
+      const { editor, props } = await modelComposer();
+      type(editor, "/model ");
+      expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
+      type(editor, "@");
+      expect(screen.getByTestId("file-mention-menu")).toHaveTextContent("Loading…");
+      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(props.onSend).not.toHaveBeenCalled();
+      expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
+    });
+    it("closes choices when an attachment is added", async () => {
+      const { editor } = await modelComposer();
+      type(editor, "/model ");
+      expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
+      fireEvent.change(document.querySelector('input[type="file"]')!, {
+        target: { files: [new File(["text"], "note.txt", { type: "text/plain" })] },
+      });
+      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+    });
+    it("does not offer choices for a quoted document", async () => {
+      const { editor, ref, props } = await modelComposer();
+      act(() => ref.current!.appendReplyQuote("A quote"));
+      type(editor, "/model ");
+      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(props.onSend).toHaveBeenCalledWith(
+        expect.stringContaining("A quote"),
+        undefined,
+        expect.anything(),
+      );
+    });
+    it("shows the announced error alongside disabled rows when no retry applies", async () => {
+      const { editor } = await modelComposer({
+        modelPickerKind: "configured",
+        inferenceConfigured: true,
+        inferenceError: "Unavailable",
+        codexModelOptions: [{ id: "one" }],
+      });
+      type(editor, "/model ");
+      const menu = screen.getByTestId("slash-argument-menu");
+      expect(within(menu).getByRole("status")).toHaveTextContent("Couldn’t load the choices.");
+      expect(
+        within(menu).getByRole("option", { name: "Couldn’t load the choices." }),
+      ).toBeVisible();
+      expect(screen.queryByTestId("slash-argument-retry")).toBeNull();
+    });
+    it("shows loading and an explicitly navigated Retry", async () => {
+      const retry = vi.fn();
+      useChatStore.setState({ llmModel: null });
+      const { editor, props, rerender } = await modelComposer({
+        codexModelOptions: [],
+        modelCatalogStatus: "loading",
+      });
+      type(editor, "/model ");
+      const loadingMenu = screen.getByTestId("slash-argument-menu");
+      expect(within(loadingMenu).getByRole("status")).toHaveTextContent("Loading choices…");
+      expect(within(loadingMenu).getByRole("option", { name: "Loading choices…" })).toBeVisible();
+      props.modelCatalogStatus = "error";
+      props.onRetryModelCatalog = retry;
+      rerender(
+        <CapabilitiesProvider info={codeMirrorInfo}>
+          <TooltipProvider>
+            <Composer {...props} />
+          </TooltipProvider>
+        </CapabilitiesProvider>,
+      );
+      expect(editor).not.toHaveAttribute("aria-activedescendant");
+      const retryRow = screen.getByTestId("slash-argument-retry");
+      expect(
+        within(screen.getByTestId("slash-argument-menu")).getByRole("status"),
+      ).toHaveTextContent(retryRow.textContent ?? "");
+      fireEvent.keyDown(editor, { key: "ArrowDown" });
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(retry).toHaveBeenCalledOnce();
+    });
+    it("waits for the rendered engine when a composition delays handoff", async () => {
+      const props = composerProps({
+        showModels: true,
+        modelPickerKind: "codex",
+        codexModelOptions: models,
+      });
+      const view = renderComposerWith(props, FALLBACK_SERVER_INFO);
+      const input = textarea();
+      fireEvent.focus(input);
+      fireEvent.compositionStart(input);
+      view.switchTo(codeMirrorInfo);
+      await waitFor(() => expect(codeMirrorComposerLoad().status).toBe("ready"));
+      fireEvent.change(input, { target: { value: "/model one" } });
+      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+      fireEvent.compositionEnd(input);
+      await editorReady();
+      await waitFor(() => expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument());
+    });
+  });
 
   it("keeps the CodeMirror draft and its quote card moving into a space's popover and back", async () => {
     const popover = document.createElement("div");

@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import { agentDisplayLabel } from "@/components/AgentInfo";
 import { isCostRoutingSession } from "@/components/CostRoutingControl";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
@@ -186,10 +186,24 @@ export interface SessionPickerInputs {
   effortLevels: readonly string[];
   showEffort: boolean;
   codexModelOptions: readonly NativeModelOption[];
+  modelCatalogStatus?: "loading" | "error" | "ready";
+  onRetryModelCatalog?: () => void;
   modelLabelOptions: readonly NativeModelOption[];
   modelsFromLaunchPreview: boolean;
   inferenceConfigured: boolean | undefined;
   inferenceError: string | null | undefined;
+}
+
+function modelCatalogStatus(
+  hasAvailableRows: boolean,
+  probeApplies: boolean,
+  probe: { isError: boolean; isFetched: boolean; data: readonly NativeModelOption[] | undefined },
+): "loading" | "error" | "ready" {
+  if (hasAvailableRows || !probeApplies) return "ready";
+  if (probe.isError) return "error";
+  if (probe.data !== undefined) return "ready";
+  if (probe.isFetched) return "error";
+  return "loading";
 }
 
 /** The catalog harness a pre-launch host probe reads, per native picker family. */
@@ -231,11 +245,16 @@ export function useSessionPickerInputs(
   });
   const hostProbeHarness =
     fallbackPickerKind === null ? null : (HOST_PROBE_HARNESS[fallbackPickerKind] ?? null);
-  const { data: hostProbeOptions } = useHostModelOptions(
+  const probeEnabled =
+    !session?.inferenceConfigured && hostProbeHarness !== null && sessionModelOptions.length === 0;
+  const hostProbe = useHostModelOptions(
     session?.hostId ?? null,
     hostProbeHarness ?? "",
-    !session?.inferenceConfigured && hostProbeHarness !== null && sessionModelOptions.length === 0,
+    probeEnabled,
   );
+  const hostProbeOptions = hostProbe.data;
+  const retryProbe = hostProbe.refetch;
+  const retryCatalog = useCallback(() => void retryProbe(), [retryProbe]);
   const preLaunchOptions =
     hostProbeOptions != null && hostProbeOptions.length > 0
       ? hostProbeOptions
@@ -279,6 +298,12 @@ export function useSessionPickerInputs(
     effortLevels,
     showEffort,
     codexModelOptions,
+    modelCatalogStatus: modelCatalogStatus(
+      codexModelOptions.length > 0,
+      probeEnabled && !!session?.hostId,
+      hostProbe,
+    ),
+    onRetryModelCatalog: probeEnabled && session?.hostId ? retryCatalog : undefined,
     modelLabelOptions: sessionModelOptions,
     modelsFromLaunchPreview,
     inferenceConfigured: session?.inferenceConfigured,

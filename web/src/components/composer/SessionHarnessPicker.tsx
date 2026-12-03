@@ -16,10 +16,10 @@ import { codexEffortLevelsForModel, findNativeModelOption } from "@/lib/codexNat
 import { modelConfigurationSourceRows } from "@/lib/modelConfigurationSource";
 import { useChatStore } from "@/store/chatStore";
 import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
-import { nativeModelLabel } from "@/components/HarnessConfigControls";
 import {
   ComposerConfigSections,
   type ComposerConfigSection,
+  type ComposerConfigChoice,
 } from "@/components/composer/ComposerConfigSections";
 import {
   ComposerPaletteSettings,
@@ -28,17 +28,11 @@ import {
 import { useComposerConfigCycleHotkeys } from "@/hooks/useComposerConfigCycleHotkeys";
 import { buildFusionSections } from "@/components/composer/fusionSections";
 import { fusionOption, isFusionModelUid } from "@/lib/devinFusion";
-import {
-  compactModelTriggerLabel,
-  formatStatusEffortLabel,
-  nativeModelTooltip,
-} from "@/lib/composerModelLabel";
+import { compactModelTriggerLabel, formatStatusEffortLabel } from "@/lib/composerModelLabel";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
-import {
-  effortAfterModelChange,
-  selectedModelForPicker,
-  type NativeModelPickerKind,
-} from "@/lib/composerCapabilities";
+import { selectedModelForPicker, type NativeModelPickerKind } from "@/lib/composerCapabilities";
+import { modelPickerRows, type ModelPickerRow } from "@/lib/modelPickerRows";
+import { changeSessionModel } from "@/components/composer/changeSessionModel";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useSessionField } from "@/components/composer/sessionPickerInputs";
 
@@ -157,25 +151,14 @@ export function SessionHarnessPicker({
     (state) => state.costControlModeOverride,
   );
   const routingOn = costRoutingEligible && costControlModeOverride === "on";
-  const {
-    effectiveModel,
-    modelLabel,
-    modelLabelLoading,
-    modelLabelUnavailable,
-    modelOptions,
-    pickerSelectedModel,
-  } = useResolvedComposerModel(
-    sessionId,
-    modelPickerKind,
-    codexModelOptions,
-    modelLabelOptions,
-    modelLabelHostId,
-  );
-  const modelSummary = modelLabelLoading
-    ? "Loading model…"
-    : modelLabelUnavailable
-      ? "Model name unavailable"
-      : modelLabel;
+  const { effectiveModel, modelSummary, modelLabelLoading, modelOptions, pickerSelectedModel } =
+    useResolvedComposerModel(
+      sessionId,
+      modelPickerKind,
+      codexModelOptions,
+      modelLabelOptions,
+      modelLabelHostId,
+    );
   const nativeAgent =
     nativeCodingAgentForHarness(sessionHarness) ??
     (modelPickerKind ? nativeCodingAgentForHarness(modelPickerKind + "-native") : undefined);
@@ -238,29 +221,17 @@ export function SessionHarnessPicker({
       setStartingSession(false);
     }
   };
-  const changeModel = async (modelId: string | null, nextEffort?: string) => {
-    const store = useChatStore.getState();
-    const sourceSessionId = currentConversationId();
-    await store.setModel(modelId, {
-      expectConfirmation:
-        (modelPickerKind === "claude" || modelPickerKind === "codex") && !modelsFromLaunchPreview,
-      ...(sessionId === undefined ? {} : { sessionId }),
+  const changeModel = (modelId: string | null, nextEffort?: string) =>
+    changeSessionModel(modelId, {
+      sessionId,
+      modelPickerKind,
+      modelsFromLaunchPreview,
+      selectedEffort,
+      codexModelOptions,
+      costRoutingEligible,
+      routingOn,
+      nextEffort,
     });
-    if (currentConversationId() !== sourceSessionId) return;
-    if (
-      selectedEffort !== null &&
-      (isFusionModelUid(modelId) ||
-        (nextEffort === undefined &&
-          modelPickerKind === "codex" &&
-          effortAfterModelChange(
-            selectedEffort,
-            codexEffortLevelsForModel(codexModelOptions, modelId),
-          ) === null))
-    )
-      await store.setEffort(null, ...target);
-    if (costRoutingEligible && routingOn && currentConversationId() === sourceSessionId)
-      await store.setCostControlMode("off", ...target);
-  };
   const selectModel = (modelId: string | null) => {
     cancelCycle();
     void apply(() => changeModel(modelId), modelPickWakesSession);
@@ -274,11 +245,55 @@ export function SessionHarnessPicker({
   const composerFusionOption = fusionOption(modelOptions);
   const composerFusion = composerFusionOption?.fusion;
   const fusionSelected = composerFusion !== undefined && isFusionModelUid(pickerSelectedModel);
+  const modelRows = modelPickerRows({
+    options: modelOptions,
+    selected: pickerSelectedModel,
+    summary: modelSummary,
+    supportsModelReset,
+    inferenceConfigured,
+    routingOn,
+    disabled: busy || pendingModelChange !== null || !!inferenceError,
+  });
   const modelValueForKey = (key: string): string | null => {
-    const option = modelOptions.find((model) => model.id === key);
-    if (composerFusion !== undefined && key === composerFusionOption?.id)
-      return composerFusion.default;
-    return key === "__default__" || (supportsModelReset && option?.isDefault) ? null : key;
+    const row = modelRows.find((candidate) => candidate.kind === "catalog" && candidate.id === key);
+    if (row) return row.value;
+    if (key === "__default__") return null;
+    return key;
+  };
+  const modelChoiceForRow = (row: ModelPickerRow): ComposerConfigChoice => {
+    switch (row.kind) {
+      case "default":
+        return {
+          key: "__default__",
+          label: row.label,
+          checked: row.checked,
+          disabled: row.disabled,
+          onSelect: () => selectModel(row.value),
+          testId: "composer-agent-model-default",
+        };
+      case "current":
+        return {
+          key: "__current__",
+          label: row.label,
+          checked: row.checked,
+          disabled: true,
+          className: "whitespace-normal break-words",
+          data: { "data-model-id": row.id },
+        };
+      case "catalog":
+        return {
+          key: row.id,
+          label: row.label,
+          checked: row.checked,
+          disabled: row.disabled,
+          onSelect: () => selectModel(row.value),
+          testId: `composer-agent-model-${row.id}`,
+          title: row.detail,
+          className: "whitespace-normal break-words",
+          data: { "data-model-id": row.id },
+          modelOption: row.option,
+        };
+    }
   };
   const modelSection: ComposerConfigSection | undefined = showModels
     ? {
@@ -290,52 +305,7 @@ export function SessionHarnessPicker({
               {inferenceError ?? "No usable models are available for this session."}
             </div>
           ) : undefined,
-        choices: [
-          ...(supportsModelReset &&
-          !inferenceConfigured &&
-          !modelOptions.some((model) => model.isDefault)
-            ? [
-                {
-                  key: "__default__",
-                  label: "Default",
-                  checked: !routingOn && pickerSelectedModel === null,
-                  disabled: busy || pendingModelChange !== null || !!inferenceError,
-                  onSelect: () => selectModel(null),
-                  testId: "composer-agent-model-default",
-                },
-              ]
-            : []),
-          ...modelOptions.map((model) => ({
-            key: model.id,
-            label: nativeModelLabel(model),
-            checked:
-              !routingOn &&
-              (composerFusion !== undefined && model.id === composerFusionOption?.id
-                ? isFusionModelUid(pickerSelectedModel)
-                : model.id === pickerSelectedModel),
-            disabled: busy || pendingModelChange !== null || !!inferenceError,
-            onSelect: () => selectModel(modelValueForKey(model.id)),
-            testId: `composer-agent-model-${model.id}`,
-            title: nativeModelTooltip(model),
-            className: "whitespace-normal break-words",
-            data: { "data-model-id": model.id },
-            modelOption: model,
-          })),
-          ...(pickerSelectedModel &&
-          !isFusionModelUid(pickerSelectedModel) &&
-          !modelOptions.some((model) => model.id === pickerSelectedModel)
-            ? [
-                {
-                  key: "__current__",
-                  label: `${modelSummary ?? "Default"} (current)`,
-                  checked: !routingOn,
-                  disabled: true,
-                  className: "whitespace-normal break-words",
-                  data: { "data-model-id": pickerSelectedModel },
-                },
-              ]
-            : []),
-        ],
+        choices: modelRows.map(modelChoiceForRow),
       }
     : undefined;
   const buildEffortSection = (
@@ -693,7 +663,7 @@ function useSessionEffort(sessionId: string | undefined): string | null {
  * @param modelPickerKind Native picker family, or ``null`` for SDK/bundle.
  * @param codexModelOptions Server-provided model options (codex/cursor/…).
  */
-function useResolvedComposerModel(
+export function useResolvedComposerModel(
   targetSessionId: string | undefined,
   modelPickerKind: NativeModelPickerKind | null,
   codexModelOptions: readonly NativeModelOption[],
@@ -721,13 +691,9 @@ function useResolvedComposerModel(
     modelPickerKind === "devin" ||
     modelPickerKind === "acp" ||
     modelPickerKind === "configured";
-  const modelOptions: readonly {
-    id: string;
-    model?: string;
-    label?: string;
-    displayName?: string;
-    isDefault?: boolean;
-  }[] = usesServerModelOptions ? codexModelOptions : [];
+  const modelOptions: readonly NativeModelOption[] = usesServerModelOptions
+    ? codexModelOptions
+    : [];
   const isNativeModelPicker = modelPickerKind !== null;
 
   // The harness's own report is the display authority for claude-/codex-
@@ -768,6 +734,9 @@ function useResolvedComposerModel(
       (!isReportedModelPicker || effectiveModel === llmModel),
     codexModelOptions,
   );
+  let modelSummary = modelLabel;
+  if (modelLabelLoading) modelSummary = "Loading model…";
+  else if (modelLabelUnavailable) modelSummary = "Model name unavailable";
   return {
     llmModel,
     usesServerModelOptions,
@@ -775,8 +744,7 @@ function useResolvedComposerModel(
     isNativeModelPicker,
     pickerSelectedModel,
     effectiveModel,
-    modelLabel,
+    modelSummary,
     modelLabelLoading,
-    modelLabelUnavailable,
   };
 }

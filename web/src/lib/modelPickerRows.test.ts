@@ -1,0 +1,84 @@
+import { describe, expect, it } from "vitest";
+import { modelPickerRows } from "./modelPickerRows";
+
+const makeRows = (overrides: Partial<Parameters<typeof modelPickerRows>[0]> = {}) =>
+  modelPickerRows({
+    options: [{ id: "one", displayName: "One" }],
+    selected: null,
+    summary: null,
+    supportsModelReset: true,
+    routingOn: false,
+    disabled: false,
+    ...overrides,
+  });
+
+describe("model picker row projection", () => {
+  it("offers and checks Default only for an unconfigured resettable catalog without its own default", () => {
+    expect(makeRows().map(({ kind, checked, value }) => [kind, checked, value])).toEqual([
+      ["default", true, null],
+      ["catalog", false, "one"],
+    ]);
+    expect(makeRows({ inferenceConfigured: true }).map((row) => row.kind)).toEqual(["catalog"]);
+    expect(makeRows({ supportsModelReset: false }).map((row) => row.kind)).toEqual(["catalog"]);
+    expect(
+      makeRows({ options: [{ id: "primary", isDefault: true }] }).map(({ kind, value }) => [
+        kind,
+        value,
+      ]),
+    ).toEqual([["catalog", null]]);
+    expect(
+      makeRows({ options: [{ id: "primary", isDefault: true }], supportsModelReset: false })[0]
+        .value,
+    ).toBe("primary");
+  });
+  it("preserves Fusion's default and both checks when a combo also has a row", () => {
+    const options = [
+      { id: "fusion", fusion: { default: "fusion-a-sidekick-b", combos: [] } },
+      { id: "fusion-a-sidekick-b" },
+    ];
+    const rows = makeRows({ options, selected: "fusion-a-sidekick-b" });
+    expect(rows.map(({ kind, value, checked }) => [kind, value, checked])).toEqual([
+      ["default", null, false],
+      ["catalog", "fusion-a-sidekick-b", true],
+      ["catalog", "fusion-a-sidekick-b", true],
+    ]);
+    expect(
+      makeRows({ options, selected: "fusion-a-sidekick-b", routingOn: true }).every(
+        (row) => !row.checked,
+      ),
+    ).toBe(true);
+  });
+  it("adds a disabled checked unlisted selection and gives synthetic rows unique keys", () => {
+    const rows = makeRows({
+      options: [{ id: "default" }, { id: "current" }],
+      selected: "retired",
+      summary: "Retired",
+    });
+    expect(rows.at(-1)).toMatchObject({
+      kind: "current",
+      id: "retired",
+      label: "Retired (current)",
+      checked: true,
+      disabled: true,
+    });
+    expect(new Set(rows.map((row) => row.key)).size).toBe(rows.length);
+    expect(rows.find((row) => row.id === "default")?.value).toBe("default");
+    const duplicates = makeRows({ options: [{ id: "same" }, { id: "same", isDefault: true }] });
+    expect(new Set(duplicates.map((row) => row.key)).size).toBe(duplicates.length);
+    expect(duplicates.map((row) => row.value)).toEqual(["same", "same"]);
+    expect(makeRows({ selected: "retired", routingOn: true }).at(-1)?.checked).toBe(false);
+  });
+  it("propagates disabled status and detail without changing catalog application ids", () => {
+    const rows = makeRows({
+      options: [{ id: "off", displayName: "Fast", model: "provider/model" }],
+      disabled: true,
+    });
+    expect(rows.every((row) => row.disabled)).toBe(true);
+    expect(rows[1]).toMatchObject({
+      id: "off",
+      value: "off",
+      label: "Fast",
+      detail: "provider/model",
+    });
+  });
+});

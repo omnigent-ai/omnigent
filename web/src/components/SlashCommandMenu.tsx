@@ -15,6 +15,9 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { MobileMenuGlassSurface } from "./MobileMenuGlassSurface";
 
+export const COMPOSER_MENU_SURFACE_CLASS =
+  "menu-surface mobile-menu-glass absolute right-0 left-0 z-30 w-full rounded-[16px] border border-border bg-popover p-2 shadow-menu";
+
 /**
  * Built-in slash commands the web UI recognises directly. Each entry
  * maps a command name (lower-case, with leading slash) to a
@@ -820,7 +823,7 @@ export function SlashCommandMenu({
       <div
         data-testid="slash-command-menu"
         className={cn(
-          "menu-surface mobile-menu-glass absolute right-0 left-0 z-30 w-full rounded-[16px] border border-border bg-popover p-2 shadow-menu",
+          COMPOSER_MENU_SURFACE_CLASS,
           placement === "above"
             ? "bottom-full mb-2 overflow-hidden"
             : "top-11 flex max-h-[calc(100%-2.75rem)] flex-col overflow-hidden",
