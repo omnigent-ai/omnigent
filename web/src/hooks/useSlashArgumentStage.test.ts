@@ -145,6 +145,8 @@ it("Tab fills only a catalog id Enter would apply unchanged, moves the caret and
 it("Tab is a consumed no-op on a row whose applied value differs from its id", () => {
   const setText = vi.fn();
   const view = stage({ rows: [row("primary", { value: null })], setText });
+  act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
+  expect(view.result.current.index).toBe(0);
   expect(view.result.current.handleKey(key("Tab"), intent)).toBe(true);
   expect(setText).not.toHaveBeenCalled();
 });

@@ -11447,7 +11447,12 @@ describe("Composer with the CodeMirror release flag on", () => {
           expectConfirmation: true,
         }),
       );
+      // The choice clears the draft like a sent command, so a repeated Enter
+      // or a Send click has nothing left to re-apply.
       await waitFor(() => expect(targetOf(editor).value).toBe(""));
+      fireEvent.keyDown(editor, { key: "Enter" });
+      submitComposerForm(editor);
+      expect(useChatStore.getState().setModel).toHaveBeenCalledOnce();
     });
     it("applies nothing when Enter confirms the already-checked Fusion row", async () => {
       const setEffort = vi.fn().mockResolvedValue(undefined);
@@ -11503,16 +11508,6 @@ describe("Composer with the CodeMirror release flag on", () => {
           { expectConfirmation: false },
         ),
       );
-    });
-    it("empties the draft on choose so a second Enter does not apply again", async () => {
-      const { editor } = await modelComposer();
-      type(editor, "/model two");
-      fireEvent.keyDown(editor, { key: "Enter" });
-      expect(useChatStore.getState().setModel).toHaveBeenCalledOnce();
-      expect(targetOf(editor).value).toBe("");
-      fireEvent.keyDown(editor, { key: "Enter" });
-      submitComposerForm(editor);
-      expect(useChatStore.getState().setModel).toHaveBeenCalledOnce();
     });
     it("opens the disabled list with its pending note for bare /model while a change is in flight", async () => {
       const { setModel, settle } = pendingSetModel();
@@ -11587,6 +11582,20 @@ describe("Composer with the CodeMirror release flag on", () => {
       type(editor, "/model gpt-5");
       const menu = screen.getByTestId("slash-argument-menu");
       expect(within(menu).getByRole("status")).toHaveTextContent("uses “gpt-5” as typed");
+      // With nothing highlighted the footer matches the hint: ↵ uses the text.
+      const footer = within(menu).getByTestId("slash-argument-footer");
+      expect(within(footer).getByText(/use as typed/)).toBeInTheDocument();
+      expect(within(footer).queryByText(/^apply$/)).toBeNull();
+      // Navigating onto the row makes ↵ apply it instead.
+      fireEvent.keyDown(editor, { key: "ArrowDown" });
+      expect(within(footer).getByText(/^apply$/)).toBeVisible();
+      // Esc and any edit reopen the list unhighlighted, so ↵ submits as typed.
+      fireEvent.keyDown(editor, { key: "Escape" });
+      type(editor, " ");
+      const reopened = within(screen.getByTestId("slash-argument-menu")).getByTestId(
+        "slash-argument-footer",
+      );
+      expect(within(reopened).queryByText(/^apply$/)).toBeNull();
       fireEvent.keyDown(editor, { key: "Enter" });
       await waitFor(() =>
         expect(useChatStore.getState().setModel).toHaveBeenCalledWith("gpt-5", {

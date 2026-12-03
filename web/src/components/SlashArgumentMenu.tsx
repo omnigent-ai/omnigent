@@ -49,6 +49,18 @@ function emptyLine(
     : `None listed for this session. Type ${stage.command} and a name, then press Enter.`;
 }
 
+/** What the footer's ↵ says, so it matches what ↵ does with the key. */
+function enterFooterHint(
+  active: ModelPickerRow | undefined,
+  onRetryRow: boolean,
+  filter: string,
+): string | null {
+  if (onRetryRow) return "retry";
+  if (active !== undefined && !active.disabled) return "apply";
+  if (filter !== "") return "use as typed";
+  return null;
+}
+
 export function SlashArgumentMenu({
   listId,
   stage,
@@ -83,6 +95,10 @@ export function SlashArgumentMenu({
   const showRetryRow = status === "error" && !!stage.retry;
   const showPlaceholderRow =
     status === "loading" || (status === "error" && !stage.retry) || (!showRows && !showRetryRow);
+  const onRetryRow = showRetryRow && activeIndex === options.length;
+  const enterAction = pending
+    ? null
+    : enterFooterHint(options[activeIndex], onRetryRow, stage.filter);
   let hint: string | null = null;
   if (pending && (status !== "ready" || showRows)) hint = PENDING_TEXT;
   else if (!pending && stage.filter && activeIndex < 0 && showRows)
@@ -181,13 +197,18 @@ export function SlashArgumentMenu({
           </div>
         )}
       </div>
-      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border px-2 pt-1.5 text-xs text-muted-foreground">
+      <div
+        data-testid="slash-argument-footer"
+        className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border px-2 pt-1.5 text-xs text-muted-foreground"
+      >
         <span className="flex items-center gap-1">
           <CompactShortcutKeys keys={["↑", "↓"]} /> choose
         </span>
-        <span className="flex items-center gap-1">
-          <CompactShortcutKeys keys={["↵"]} /> apply
-        </span>
+        {enterAction !== null && (
+          <span className="flex items-center gap-1">
+            <CompactShortcutKeys keys={["↵"]} /> {enterAction}
+          </span>
+        )}
         <span className="flex items-center gap-1">
           <CompactShortcutKeys keys={["⇥"]} /> complete
         </span>

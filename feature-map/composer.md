@@ -185,14 +185,16 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   harness as text. A claude-sdk `/clear` continues in a new, empty session on
   the same machine and the view follows it. States: loading, error/retry,
   unavailable while disconnected, and an incomplete catalog.
-- `inline-model-menu`: in the main chat's CodeMirror editor, `/model ` filters
-  the same rows as the settings picker; submitting bare `/model` opens the list.
-  The list appears only for sessions whose settings picker has a model section.
-  Enter applies a highlighted choice, and Enter on the current choice just
-  closes the list; Tab fills its catalog ID without applying, except the
-  `default`/`off`/`reset` ids the built-in handler reads as resets.
-  Escape closes the list until the draft changes. A failed catalog load offers Retry.
-  The textarea keeps the existing bare `/model` settings modal.
+- `inline-model-menu`: rides on `codemirror-input` in the main chat. To drive
+  it, enable `chat_composer_codemirror` (see `codemirror-input`), open a
+  session whose settings picker has a model section, type `/model ` to filter
+  the picker's rows in place, or submit bare `/model` to open the list in the
+  editor. Enter applies a highlighted choice — Enter on the current choice
+  just clears the command draft and closes the list — and Tab fills a catalog
+  ID without applying, except the `default`/`off`/`reset` ids the built-in
+  handler reads as resets. Escape closes the list until the draft changes.
+  A failed catalog load offers Retry. Without the flag (or on the textarea
+  that mobile widths use), the existing bare `/model` settings modal stays.
 - `command-and-shell-tint`: in the main chat, side chats, Canvas grid cells
   and the new-session composer (textarea or CodeMirror), a leading known
   command or skill is tinted (the main chat's built-ins in any case, as they

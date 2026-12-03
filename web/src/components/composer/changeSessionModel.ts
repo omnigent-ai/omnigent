@@ -5,9 +5,9 @@ import type { NativeModelOption } from "@/lib/types";
 import { useChatStore } from "@/store/chatStore";
 
 /**
- * Applies the model and its follow-ups, resolving to whether the follow-ups
- * (effort reset, routing off) landed — a refusal leaves the model applied but
- * tells the caller to skip its own follow-ups, as the picker's apply did.
+ * Applies the model and its follow-ups (effort reset, routing off). Returns
+ * false when a follow-up is refused or the session changes; the model remains
+ * applied.
  */
 export async function changeSessionModel(
   modelId: string | null,
@@ -53,8 +53,10 @@ export async function changeSessionModel(
           ) === null))
     )
       await store.setEffort(null, ...target);
-    if (costRoutingEligible && routingOn && currentConversationId() === sourceSessionId)
+    if (costRoutingEligible && routingOn) {
+      if (currentConversationId() !== sourceSessionId) return false;
       await store.setCostControlMode("off", ...target);
+    }
   } catch {
     // The model itself applied; a refused follow-up is the picker's silent
     // no-op too, so neither surface may read the pick as a total failure.
