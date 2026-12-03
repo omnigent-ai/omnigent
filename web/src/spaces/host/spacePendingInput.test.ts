@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import { collectInboxItems, type InboxSource } from "@/lib/inbox";
 
-import { spacePendingInputItems } from "./spacePendingInput";
+import { pendingInputTargets, spacePendingInputItems } from "./spacePendingInput";
 
 const row = (id: string, count: number, updatedAt: number, extra: Partial<Conversation> = {}) =>
   ({ id, pending_elicitations_count: count, updated_at: updatedAt, ...extra }) as Conversation;
@@ -70,6 +70,38 @@ describe("spacePendingInputItems", () => {
     expect(spacePendingInputItems([signIn, row("s_loading", 1, 5)], items)).toEqual([
       { sessionId: "s_url", kind: "other", count: 1, since: 10 },
       { sessionId: "s_loading", kind: "other", count: 1, since: 5 },
+    ]);
+  });
+
+  it("lists a child session whose prompts only its parent's row mirrors, and keeps a child's own row", () => {
+    const parent = row("parent", 3, 40);
+    const ownRow = row("own_child", 1, 10);
+    const prompt = (id: string, target?: string) => ({
+      elicitation_id: id,
+      params: {
+        message: "Run it?",
+        mode: "form",
+        ...(target ? { target_session_id: target } : {}),
+      },
+    });
+    const items = bySession([
+      {
+        row: parent,
+        pendingElicitations: [prompt("e1"), prompt("e2", "child"), prompt("e3", "child")],
+      },
+      { row: ownRow, pendingElicitations: [prompt("e4")] },
+    ]);
+    const targets = pendingInputTargets([parent, ownRow], items);
+    expect(targets.get("child")?.rowId).toBe("parent");
+    expect(targets.get("child")?.items.map((item) => item.elicitation.elicitationId)).toEqual([
+      "e2",
+      "e3",
+    ]);
+    expect(targets.get("own_child")?.rowId).toBe("own_child");
+    expect(spacePendingInputItems([parent, ownRow], items)).toEqual([
+      { sessionId: "parent", kind: "permission", count: 3, since: 40 },
+      { sessionId: "child", kind: "permission", count: 2, since: 40 },
+      { sessionId: "own_child", kind: "permission", count: 1, since: 10 },
     ]);
   });
 });

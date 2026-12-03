@@ -52,7 +52,11 @@ import {
   spaceSessionUrl,
 } from "./spacePages";
 import { createPreviewRpc } from "./previewRpc";
-import { spacePendingInputItems } from "./spacePendingInput";
+import {
+  pendingInputTargets,
+  spacePendingInputItems,
+  type PendingInputTarget,
+} from "./spacePendingInput";
 import { SpacePendingInputPopover } from "./SpacePendingInputPopover";
 import { SpaceComposerPopover } from "./SpaceComposerPopover";
 import {
@@ -525,6 +529,7 @@ export function SpaceFrame({
     rows: pendingRows,
     serverRows: serverPendingRows,
     sidebar,
+    bySession: pendingApprovals.bySession,
     kindsReady: pendingInputActive && !pendingKindsLoading,
   };
   const pendingLatestRef = useRef(pendingLatest);
@@ -543,12 +548,24 @@ export function SpaceFrame({
   // Whether a session waits, with answers in flight subtracted or (`confirmed`) by the server's
   // count: `unknown` when the session isn't among the loaded rows (for example, pushed out of the
   // sidebar's window), which is not an answer.
+  // A child session has no row: it waits while a row mirrors its prompts, and is answered once
+  // the row it was last mirrored under no longer does.
+  const mirroredUnderRef = useRef(new Map<string, string>());
   const sessionState = useCallback(
     (waitingSessionId: string, { confirmed = false } = {}): "waiting" | "answered" | "unknown" => {
-      const rows = confirmed ? pendingLatestRef.current.serverRows : pendingLatestRef.current.rows;
+      const latest = pendingLatestRef.current;
+      const rows = confirmed ? latest.serverRows : latest.rows;
       const row = rows.find((candidate) => candidate.id === waitingSessionId);
-      if (!row) return "unknown";
-      return (row.pending_elicitations_count ?? 0) > 0 ? "waiting" : "answered";
+      if (row) return (row.pending_elicitations_count ?? 0) > 0 ? "waiting" : "answered";
+      const target = pendingInputTargets(rows, latest.bySession).get(waitingSessionId);
+      if (target) {
+        mirroredUnderRef.current.set(waitingSessionId, target.rowId);
+        return "waiting";
+      }
+      const parentId = mirroredUnderRef.current.get(waitingSessionId);
+      return parentId !== undefined && rows.some((candidate) => candidate.id === parentId)
+        ? "answered"
+        : "unknown";
     },
     [],
   );
@@ -852,8 +869,10 @@ export function SpaceFrame({
         <ShownPendingInputPopover
           shown={shownPendingInput}
           rows={pendingRows}
-          items={pendingApprovals.bySession[shownPendingInput.sessionId] ?? []}
-          failed={pendingApprovals.failed.includes(shownPendingInput.sessionId)}
+          target={pendingInputTargets(pendingRows, pendingApprovals.bySession).get(
+            shownPendingInput.sessionId,
+          )}
+          failed={pendingApprovals.failed}
           snapshotVersionKey={snapshotVersionKey}
           areaRef={frameHostRef}
           onClose={closePendingInput}
@@ -968,7 +987,7 @@ export function SpaceFrame({
 function ShownPendingInputPopover({
   shown,
   rows,
-  items,
+  target,
   failed,
   snapshotVersionKey,
   areaRef,
@@ -976,21 +995,24 @@ function ShownPendingInputPopover({
 }: {
   shown: ShownPendingInput;
   rows: Conversation[];
-  /** The session's own waiting prompts. */
-  items: InboxItem[];
-  /** Whether the session's snapshot failed to load. */
-  failed: boolean;
+  /** Where the session's own waiting prompts are: its row, or the parent row mirroring them. */
+  target: PendingInputTarget | undefined;
+  /** The rows whose snapshots failed to load. */
+  failed: readonly string[];
   snapshotVersionKey: string;
   areaRef: RefObject<HTMLElement | null>;
   onClose: () => void;
 }) {
-  const row = rows.find((candidate) => candidate.id === shown.sessionId);
+  // A child session is titled by the row that mirrors its prompts.
+  const row =
+    rows.find((candidate) => candidate.id === shown.sessionId) ??
+    rows.find((candidate) => candidate.id === target?.rowId);
   return (
     <SpacePendingInputPopover
       key={shown.token}
       title={row ? conversationDisplayLabel(row) : "Session"}
-      items={items}
-      failed={failed}
+      items={[...(target?.items ?? [])]}
+      failed={failed.includes(target?.rowId ?? shown.sessionId)}
       snapshotVersionKey={snapshotVersionKey}
       anchor={shown.rect}
       areaRef={areaRef}

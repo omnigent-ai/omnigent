@@ -14,28 +14,58 @@ export function pendingInputKind(elicitation: ElicitationRequest): SpacePendingI
   return "permission";
 }
 
+/** Where a session's waiting prompts are shown: its own row, or the parent row mirroring them. */
+export interface PendingInputTarget {
+  /** The sidebar row whose snapshot carries the prompts. */
+  rowId: string;
+  /** The session's own prompts there. */
+  items: readonly InboxItem[];
+}
+
 /**
- * The sessions of `rows` that wait for the viewer, newest first. `rows` carry the counts with
- * answers in flight already subtracted, so an answer given anywhere drops its session at once;
- * `itemsBySession` are each session's prompts from its own snapshot (a prompt mirrored into a
- * parent under both), which name each session's kind once they've loaded.
+ * Each waiting session's prompts by session ID. A child (sub-agent) session is not a sidebar
+ * row: its prompts are mirrored into its parent's, so it is found there by the session that
+ * owns each prompt. A session with its own row keeps that row.
+ */
+export function pendingInputTargets(
+  rows: readonly Conversation[],
+  itemsBySession: Readonly<Record<string, readonly InboxItem[]>>,
+): Map<string, PendingInputTarget> {
+  const targets = new Map<string, PendingInputTarget>();
+  const rowIds = new Set(rows.map((row) => row.id));
+  for (const row of rows) {
+    if (row.archived || (row.pending_elicitations_count ?? 0) <= 0) continue;
+    const items = itemsBySession[row.id] ?? [];
+    targets.set(row.id, { rowId: row.id, items });
+    for (const item of items) {
+      const child = item.resolveSessionId;
+      if (child === row.id || rowIds.has(child)) continue;
+      const target = targets.get(child);
+      if (target && target.rowId !== row.id) continue;
+      targets.set(child, { rowId: row.id, items: [...(target?.items ?? []), item] });
+    }
+  }
+  return targets;
+}
+
+/**
+ * The sessions of `rows` that wait for the viewer, newest first, and the child sessions whose
+ * prompts those rows mirror. `rows` carry the counts with answers in flight already subtracted,
+ * so an answer given anywhere drops its session at once; `itemsBySession` are each row's prompts
+ * from its own snapshot, which name each session's kind once they've loaded.
  */
 export function spacePendingInputItems(
   rows: readonly Conversation[],
   itemsBySession: Readonly<Record<string, readonly InboxItem[]>>,
 ): SpacePendingInputItem[] {
-  const kindBySession = new Map<string, SpacePendingInputKind>();
-  for (const [sessionId, items] of Object.entries(itemsBySession)) {
-    const oldest = items[0];
-    if (oldest) kindBySession.set(sessionId, pendingInputKind(oldest.elicitation));
-  }
-  return rows
-    .filter((row) => !row.archived && (row.pending_elicitations_count ?? 0) > 0)
-    .sort((a, b) => b.updated_at - a.updated_at)
-    .map((row) => ({
-      sessionId: row.id,
-      kind: kindBySession.get(row.id) ?? "other",
-      count: row.pending_elicitations_count ?? 0,
-      since: row.updated_at,
-    }));
+  const since = new Map(rows.map((row) => [row.id, row.updated_at]));
+  const counts = new Map(rows.map((row) => [row.id, row.pending_elicitations_count ?? 0]));
+  return [...pendingInputTargets(rows, itemsBySession)]
+    .map(([sessionId, target]) => ({
+      sessionId,
+      kind: target.items[0] ? pendingInputKind(target.items[0].elicitation) : "other",
+      count: sessionId === target.rowId ? (counts.get(sessionId) ?? 0) : target.items.length,
+      since: since.get(target.rowId) ?? 0,
+    }))
+    .sort((a, b) => b.since - a.since);
 }
