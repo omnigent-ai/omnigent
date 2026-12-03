@@ -93,11 +93,13 @@ function PublishedSpace({
     if (!pageUsed) onReloadSpace();
   }, [onReloadSpace, pageUsed]);
   const pageFrameRef = useRef<HTMLDivElement>(null);
+  // The revision the frame is running: while the next one loads, that is the previous content.
+  const displayedRevision = content.data?.revision_id ?? revision;
   const markPageUsed = useCallback(() => {
     if (pageUsed) return;
-    setUsedRevision(revision);
+    setUsedRevision(displayedRevision);
     setPageUsed(true);
-  }, [pageUsed, revision]);
+  }, [displayedRevision, pageUsed]);
   // Focus moving into the sandboxed frame blurs this window and leaves the frame as the active
   // element; focus events don't cross into this document, so that is how the page is seen used.
   useEffect(() => {
@@ -170,7 +172,7 @@ function PublishedSpace({
           </Button>
         </div>
       )}
-      {revisionChanged && pageUsed && (
+      {pageUsed && (revisionChanged || revision !== usedRevision) && (
         <div
           role="status"
           className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/40 px-3 py-2 text-ui"

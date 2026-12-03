@@ -38,6 +38,19 @@ vi.mock("@/spaces/host/SpaceFrame", () => ({
 
 const BOARD = spaceFixture({ id: "board" });
 
+/** Focus moves into the frame, as a click in the sandboxed frame does; the host sees the blur. */
+async function useFrame(): Promise<HTMLElement> {
+  const input = screen.getByLabelText("Frame input");
+  input.focus();
+  await act(async () => {
+    window.dispatchEvent(new Event("blur"));
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+  });
+  return input;
+}
+
 function renderView(space = BOARD, onReloadSpace = vi.fn()) {
   renderWithSpaces(
     <SpaceView
@@ -97,14 +110,7 @@ describe("a space beside a session", () => {
     );
     const { rerender } = renderWithSpaces(view(BOARD));
     await screen.findByTestId("space-frame");
-    // Focus moving into the frame blurs the window; the page is then in use.
-    screen.getByLabelText("Frame input").focus();
-    await act(async () => {
-      window.dispatchEvent(new Event("blur"));
-      await new Promise((resolve) => {
-        setTimeout(resolve, 0);
-      });
-    });
+    await useFrame();
     act(() => frameProps?.onRevisionChanged());
     expect(onReload).not.toHaveBeenCalled();
     expect(screen.getByText(/New version available\./)).toBeVisible();
@@ -117,6 +123,66 @@ describe("a space beside a session", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Reload" }));
     expect(onReload).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells a used page about a newer version the space names, without any notice from the page", async () => {
+    const onReload = vi.fn();
+    const view = (space: Space) => (
+      <SpaceView
+        space={space}
+        sessionId="conv_1"
+        onReloadSpace={onReload}
+        toolbarTarget={null}
+        renderToolbar={(commentsButton) => commentsButton}
+      />
+    );
+    const { rerender } = renderWithSpaces(view(BOARD));
+    await screen.findByTestId("space-frame");
+    await useFrame();
+    rerender(view({ ...BOARD, published_revision: "rev-2" }));
+    expect(screen.getByText(/New version available\./)).toBeVisible();
+    expect(screen.getByTestId("space-frame")).toHaveTextContent("<p>board</p>");
+  });
+
+  it("keeps the version on screen when the viewer uses the page while a newer one loads", async () => {
+    const view = (space: Space) => (
+      <SpaceView
+        space={space}
+        sessionId="conv_1"
+        onReloadSpace={vi.fn()}
+        toolbarTarget={null}
+        renderToolbar={(commentsButton) => commentsButton}
+      />
+    );
+    const { rerender } = renderWithSpaces(view(BOARD));
+    await screen.findByTestId("space-frame");
+    let finish: (content: Awaited<ReturnType<typeof getSpaceContent>>) => void = () => {};
+    vi.mocked(getSpaceContent).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    rerender(view({ ...BOARD, published_revision: "rev-2" }));
+    // The viewer types into the old page while the new one is still loading.
+    const input = await useFrame();
+    expect(screen.getByTestId("space-frame")).toHaveTextContent("<p>board</p>");
+    await act(async () => {
+      finish({
+        revision_id: "rev-2",
+        html: "<p>new look</p>",
+        sdk_version: SPACE_SDK_VERSION,
+        capabilities: ["data.read"],
+      });
+    });
+    // Query updates are delivered on a timer: let them run before the page is checked.
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
+    expect(screen.getByTestId("space-frame")).toHaveTextContent("<p>board</p>");
+    expect(screen.getByLabelText("Frame input")).toBe(input);
+    expect(frameProps?.content.revision_id).toBe("rev-1");
   });
 
   it("keeps the previous version running while a newly published one loads", async () => {
