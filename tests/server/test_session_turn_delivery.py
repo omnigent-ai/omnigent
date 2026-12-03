@@ -36,7 +36,10 @@ async def _settled(inputs: ManagedStartupInputs) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recovery", ["reconnect", "restart", "restart-no-receipt"])
+@pytest.mark.parametrize(
+    "recovery",
+    ["reconnect", "restart", "restart-no-receipt", "stop-restart-no-receipt"],
+)
 @pytest.mark.parametrize("host_id", [None, "e" * 32], ids=["no-host", "reconnecting-host"])
 async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
     db_uri: str,
@@ -44,6 +47,8 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
     recovery: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    stopped = recovery.startswith("stop")
+    managed_recovery = stopped and host_id is not None
     conversations = SqlAlchemyConversationStore(db_uri)
     session = conversations.create_conversation(
         agent_id=uuid.uuid4().hex,
@@ -146,16 +151,18 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             here, inputs, session, "Before disconnect", user_id=None, stable_id="3" * 32
         )
         await asyncio.wait_for(submitted.wait(), timeout=5)
+        if stopped:
+            await inputs.cancel(session.id)
         assert await deliver_turn(
             here, inputs, session, "After reconnect", user_id=None, stable_id="4" * 32
         )
         here.state.tunnel_registry.pop(RUNNER)
         await _settled(inputs)
-        if recovery != "reconnect":
+        if "restart" in recovery:
             await inputs.shutdown()
             inputs = ManagedStartupInputs(conversations, HostRegistry())
         expire_receipt = asyncio.Event()
-        if recovery == "restart-no-receipt":
+        if recovery.endswith("no-receipt"):
             expire = inputs._expire_unconfirmed
 
             async def expire_after_signal(session_id: str, item_id: str, pending_id: str) -> None:
@@ -169,12 +176,16 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
         inputs.runner_changed(here, RUNNER)
         assert not inputs._runner_workers
         here.state.tunnel_registry[RUNNER] = object()
-        inputs.runner_changed(here, RUNNER)
-        await poll_until_async(lambda: bool(inputs._drains), timeout_s=5)
-        assert sent[-1] == "Before disconnect"
-        if recovery == "restart-no-receipt":
-            await poll_until_async(lambda: bool(inputs._receipt_watches), timeout_s=5)
+        if managed_recovery:
+            await inputs._recover_session(here, session.id, SimpleNamespace(host_id=host_id))
+        else:
             inputs.runner_changed(here, RUNNER)
+            await poll_until_async(lambda: bool(inputs._drains), timeout_s=5)
+        assert sent[-1] == "Before disconnect"
+        if recovery.endswith("no-receipt"):
+            await poll_until_async(lambda: bool(inputs._receipt_watches), timeout_s=5)
+            if not managed_recovery:
+                inputs.runner_changed(here, RUNNER)
             inputs._watch_receipt(session.id, "3" * 32)
             assert len(inputs._receipt_watches) == 1
             expire_receipt.set()
@@ -194,7 +205,16 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
                     )
                 ],
             )
-        await poll_until_async(lambda: sent[-1] == "After reconnect", timeout_s=5)
+        if managed_recovery:
+            async with asyncio.timeout(5):
+                while sent[-1] != "After reconnect":
+                    await inputs._recover_session(
+                        here, session.id, SimpleNamespace(host_id=host_id)
+                    )
+                    await asyncio.sleep(0.01)
+        else:
+            await poll_until_async(lambda: sent[-1] == "After reconnect", timeout_s=5)
+        await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
         await _settled(inputs)
     finally:
         await inputs.shutdown()

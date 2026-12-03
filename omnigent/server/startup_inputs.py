@@ -693,8 +693,10 @@ class ManagedStartupInputs:
                         self.conversations.list_pending_inputs, session_id
                     )
                     if conv.labels.get(STARTUP_LABEL) == "cancelled":
-                        if any(item.status == "incomplete" for item in items):
-                            # An interrupted submitted turn must settle before later inputs run.
+                        interrupted = [item for item in items if item.status == "incomplete"]
+                        if interrupted:
+                            for item in interrupted:
+                                self._watch_receipt(session_id, item.id)
                             with contextlib.suppress(TimeoutError):
                                 await asyncio.wait_for(wake.wait(), timeout=0.25)
                             continue
@@ -746,9 +748,12 @@ class ManagedStartupInputs:
             return False
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
         if state == "cancelled":
-            if not items:
-                await self._finish(session_id)
-            return False
+            interrupted = [item for item in items if item.status == "incomplete"]
+            if interrupted:
+                for item in interrupted:
+                    self._watch_receipt(session_id, item.id)
+                return False
+            await self._finish(session_id)
         # A refused input waits for an explicit retry without holding back the
         # ones behind it. One submitted to a native harness and awaiting its
         # transcript receipt still does: it may already have run.
@@ -1003,22 +1008,24 @@ class ManagedStartupInputs:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
         await asyncio.sleep(_RECEIPT_TIMEOUT_S)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-        if conv is None or conv.labels.get(STARTUP_LABEL) == "cancelled":
+        if conv is None:
             return
+        cancelled = conv.labels.get(STARTUP_LABEL) == "cancelled"
         # The echo replaces the row, so only an input still awaiting it changes here.
         if not await asyncio.to_thread(
             self.conversations.transition_pending_input,
             session_id,
             item_id,
             expected="incomplete",
-            status="failed",
+            status=None if cancelled else "failed",
         ):
             return
         # Its queued bubble now renders from the failed row instead.
         pending_inputs.resolve(session_id, pending_id)
-        await self._report_failure(
-            session_id, f"unconfirmed_{item_id}", _UNCONFIRMED_INPUT_NOTE, publish_status=False
-        )
+        if not cancelled:
+            await self._report_failure(
+                session_id, f"unconfirmed_{item_id}", _UNCONFIRMED_INPUT_NOTE, publish_status=False
+            )
         if conv.host_id is not None:
             wake_startup_worker(conv.host_id)
         if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
