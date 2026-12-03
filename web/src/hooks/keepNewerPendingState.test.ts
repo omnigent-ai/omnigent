@@ -96,6 +96,8 @@ describe("keepNewerPendingState", () => {
     );
     const request = fetchConversationsPage({
       queryClient: new QueryClient(),
+      searchQuery: "",
+      includeArchived: false,
       visibility: "mine",
       limit: 10,
     });
