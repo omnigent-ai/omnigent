@@ -8,6 +8,7 @@ from sqlalchemy import event
 
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.server.routes._sessions.orchestration import (
+    _child_session_summaries_from_conversations,
     _persist_external_conversation_item,
     _persist_external_conversation_items,
 )
@@ -140,11 +141,14 @@ async def test_claude_completion_survives_retries_and_late_child_discovery(
         store.set_labels(
             child.id,
             {
+                "omnigent.wrapper": "claude-code-native-ui-subagent",
                 "omnigent.claude_native.subagent_id": "agent-1",
                 "omnigent.claude_native.tool_use_id": "tool-1",
                 "omnigent.claude_native.description": "Inspect authentication",
             },
         )
+        # The child's transcript has gone quiet, which only the forwarder observed.
+        store.set_session_live_status(child.id, "idle")
         await record_subagent_activity(child.id, "delegated", store)
         return child.id
 
@@ -219,3 +223,8 @@ async def test_claude_completion_survives_retries_and_late_child_discovery(
         "title": "Inspect authentication",
         **({"status": expected} if expected else {}),
     }
+    child = store.get_conversation(child_id)
+    assert child is not None
+    [summary] = await _child_session_summaries_from_conversations([child], parent.id, store)
+    assert summary.busy is False
+    assert summary.current_task_status == expected

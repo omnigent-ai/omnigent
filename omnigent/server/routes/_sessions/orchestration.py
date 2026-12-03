@@ -312,6 +312,7 @@ from omnigent.server.routes._sessions.helpers import (
     _HostRunnerStopAttempt,
     _inherited_parent_permission_launch_args,
     _invalidate_runner_backed_snapshot_state,
+    _is_claude_native_subagent,
     _is_codex_native_subagent,
     _is_kiro_native_session,
     _is_native_interrupt_record,
@@ -446,6 +447,7 @@ from omnigent.server.startup_inputs import (
 )
 from omnigent.server.subagent_activity import (
     claude_subagent_completion_markers,
+    claude_subagent_completion_status,
     record_claude_subagent_return,
     record_subagent_activity,
 )
@@ -14753,9 +14755,9 @@ async def _child_session_summaries_from_conversations(
     ``ChildSessionSummary.last_message_preview`` needs the latest visible
     message per child. Loading those by calling ``list_items`` once per
     child blocks the event loop and creates N+1 database traffic. This
-    helper reads newest message items for all child ids in a worker
-    thread, computes previews in memory, then builds summaries without
-    further store access.
+    helper reads newest message items for all child ids, plus the results
+    recorded for Claude Code sub-agents, in one worker thread, computes
+    previews in memory, then builds summaries without further store access.
 
     :param children: Child conversation rows from
         ``list_conversations(kind="sub_agent")``.
@@ -14770,11 +14772,17 @@ async def _child_session_summaries_from_conversations(
     if not children:
         return []
     child_ids = [child.id for child in children]
-    message_items_by_child = await asyncio.to_thread(
-        conv_store.list_latest_message_items_for_conversations,
-        child_ids,
-        10,
-    )
+
+    def _read_child_state() -> tuple[dict[str, list[ConversationItem]], dict[str, str | None]]:
+        message_items = conv_store.list_latest_message_items_for_conversations(child_ids, 10)
+        claude_completions = {
+            child.id: claude_subagent_completion_status(child, conv_store)
+            for child in children
+            if _is_claude_native_subagent(child)
+        }
+        return message_items, claude_completions
+
+    message_items_by_child, claude_completions = await asyncio.to_thread(_read_child_state)
     previews = {
         child_id: _latest_message_preview(message_items)
         for child_id, message_items in message_items_by_child.items()
@@ -14784,6 +14792,7 @@ async def _child_session_summaries_from_conversations(
             child,
             (parent_ids or {}).get(child.id, parent_session_id),
             previews.get(child.id),
+            claude_completion_status=claude_completions.get(child.id),
         )
         for child in children
     ]

@@ -119,18 +119,17 @@ def _completion_status(
     return status
 
 
-async def _recorded_completion_status(
-    parent_id: str,
-    child: Conversation,
-    store: ConversationStore,
-) -> str | None:
+def claude_subagent_completion_status(child: Conversation, store: ConversationStore) -> str | None:
+    """The terminal status the parent's transcript recorded for a Claude sub-agent, if any."""
+    if child.parent_conversation_id is None:
+        return None
     for kind, label in (
         ("task", "omnigent.claude_native.subagent_id"),
         ("call", "omnigent.claude_native.tool_use_id"),
     ):
         native_id = child.labels.get(label)
         if native_id:
-            status = await asyncio.to_thread(_completion_status, parent_id, kind, native_id, store)
+            status = _completion_status(child.parent_conversation_id, kind, native_id, store)
             if status:
                 return status
     return None
@@ -243,15 +242,23 @@ async def record_subagent_activity(
                 type="response.output_item.done", item=persisted.to_api_dict()
             )
             session_stream.publish(parent_id, event.model_dump())
-        if phase == "delegated" and any(
+        claude_child = any(
             child.labels.get(label)
             for label in (
                 "omnigent.claude_native.subagent_id",
                 "omnigent.claude_native.tool_use_id",
             )
-        ):
+        )
+        if phase == "returned" and claude_child and not persisted.deduplicated:
+            from omnigent.server.routes._sessions.helpers import _publish_child_status_to_parent
+
+            # The parent's result can land after the child's quiet row was published.
+            _publish_child_status_to_parent(child.id, None)
+        if phase == "delegated" and claude_child:
             # A quick result may reach the parent before child discovery runs.
-            completion_status = await _recorded_completion_status(parent_id, child, store)
+            completion_status = await asyncio.to_thread(
+                claude_subagent_completion_status, child, store
+            )
             if completion_status:
                 await record_subagent_activity(
                     child.id,

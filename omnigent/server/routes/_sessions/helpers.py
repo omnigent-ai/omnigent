@@ -337,6 +337,7 @@ from omnigent.server.schemas import (
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
+from omnigent.server.subagent_activity import claude_subagent_completion_status
 from omnigent.spec.types import (
     AgentSpec,
     Phase,
@@ -5292,7 +5293,7 @@ def _require_permission_mode_forward(
     return settled if isinstance(settled, str) and settled else mode
 
 
-def _publish_child_status_to_parent(session_id: str, status: str) -> None:
+def _publish_child_status_to_parent(session_id: str, status: str | None) -> None:
     """
     Mirror a status transition onto the session's parent stream.
 
@@ -5313,6 +5314,7 @@ def _publish_child_status_to_parent(session_id: str, status: str) -> None:
         e.g. ``"conv_child123"``.
     :param status: The new status, e.g. ``"running"``. Captured here rather
         than re-read on the worker so each edge fans out its own value.
+        ``None`` republishes the current status, e.g. once a sub-agent's result lands.
     """
     store = session_live_state.conversation_store()
     if store is None:
@@ -5339,6 +5341,11 @@ def _publish_child_status_to_parent(session_id: str, status: str) -> None:
             parent_id,
             _latest_message_preview(items_by_child.get(conv.id, [])),
             cached_status=status,
+            claude_completion_status=(
+                claude_subagent_completion_status(conv, store)
+                if _is_claude_native_subagent(conv)
+                else None
+            ),
         )
         event = SessionChildSessionUpdatedEvent(
             type="session.child_session.updated",
@@ -12472,6 +12479,7 @@ def _child_session_summary_from_conversation(
     last_message_preview: str | None,
     *,
     cached_status: str | None = None,
+    claude_completion_status: str | None = None,
 ) -> ChildSessionSummary:
     """
     Build a :class:`ChildSessionSummary` from a child conversation.
@@ -12510,6 +12518,10 @@ def _child_session_summary_from_conversation(
         status-edge publisher passes the edge's own value so a burst of
         transitions fans out one summary per edge instead of the latest status
         repeated.
+    :param claude_completion_status: For a Claude Code sub-agent, the terminal
+        status its parent recorded, e.g. ``"completed"``. Its idle status only
+        means the transcript went quiet, so it is not reported as completed
+        without this.
     :returns: A populated :class:`ChildSessionSummary`.
     """
     display_title = title_without_closed_marker(conv.title)
@@ -12572,6 +12584,8 @@ def _child_session_summary_from_conversation(
         busy = False
     last_task_error = _last_task_error_from_labels(labels)
     current_task_status = _child_session_current_task_status_from_cached_status(cached_status)
+    if current_task_status == "completed" and _is_claude_native_subagent(conv):
+        current_task_status = claude_completion_status
     if last_task_error is not None:
         current_task_status = "failed"
 

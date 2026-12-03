@@ -1,9 +1,10 @@
-"""A transcript pause must not produce a false sub-agent completion notice.
+"""A transcript pause must not mark an unfinished sub-agent as completed.
 
 Drive the real forwarder/server/runner/UI chain using Claude-shaped transcript
 files. A child with an intermediate message and no completion record stays
-unfinished after the five-second idle observation. The parent must not receive
-a "finished (completed)" inbox notification.
+unfinished after the five-second idle observation. The Agents panel must not
+show it as Done, and the parent must not receive a "finished (completed)" inbox
+notification.
 
 Run: pytest tests/e2e_ui/agents/test_subagent_inactivity.py
 """
@@ -26,7 +27,8 @@ from omnigent.harnesses.claude_native.forwarder import (
     _read_subagent_forward_state,
 )
 from tests._helpers.polling import poll_until
-from tests.e2e_ui.conftest import open_right_rail, set_fallback_mock_llm
+from tests.e2e_ui.agents.test_subagent_transcript_stale_revisit import _open_agents_rail
+from tests.e2e_ui.conftest import set_fallback_mock_llm
 
 # Claude-side sub-agent identity, shaped like the real meta files
 # (``agent-<hex>.meta.json`` + ``toolu_…`` spawn tool-use id).
@@ -57,6 +59,7 @@ _TICK_INTERVAL_S = 1.0
 _NUDGE_REPLY_TIMEOUT_S = 90.0
 _WAKE_LANDING_S = 15.0
 _NUDGE_TEXT = "Still working — any update from the background sub-agent?"
+_ROW_STATUS_HOLD_S = 5.0
 
 
 def _write_claude_task_spawn_on_disk(root: Path) -> Path:
@@ -384,9 +387,11 @@ def test_midtask_lull_must_not_deliver_false_completion(
             f"sub-agent's intermediate message never mirrored to child {child_id!r}"
         )
 
-    # Show the sub-agent in the rail so the recording carries the live
-    # "sub-agent exists and is running" state alongside the chat.
-    open_right_rail(page)
+    rail = _open_agents_rail(page)
+    child_status = rail.locator(
+        f'[data-testid="subagent-row"][data-child-session-id="{child_id}"]'
+    ).get_by_test_id("subagent-status-avatar")
+    expect(child_status).to_have_attribute("aria-label", "Working", timeout=30_000)
 
     # 5. No new transcript records or completion record: the child is still
     # in a long tool call. Tick past five seconds to publish its idle observation.
@@ -406,6 +411,23 @@ def test_midtask_lull_must_not_deliver_false_completion(
         "forwarder did not report idle over the lull; "
         f"last_status={idle_entry.last_status if idle_entry else None!r}"
     )
+
+    child_summary = next(
+        row
+        for row in httpx.get(
+            f"{base_url}/v1/sessions/{session_id}/child_sessions", timeout=15.0
+        ).json()["data"]
+        if row["id"] == child_id
+    )
+    # The quiet child settles without claiming a result its parent never received.
+    expect(child_status).to_have_attribute("aria-label", "Idle", timeout=30_000)
+    hold_until = time.monotonic() + _ROW_STATUS_HOLD_S
+    while time.monotonic() < hold_until:
+        assert child_status.get_attribute("aria-label") != "Done", (
+            "Agents panel shows the unfinished sub-agent as Done after a transcript lull; "
+            f"child summary={child_summary!r}"
+        )
+        page.wait_for_timeout(200)
 
     # 6. Keep the parent working, exactly as the reported orchestrators were:
     # drive a follow-up turn through the composer. The runner hands over any
