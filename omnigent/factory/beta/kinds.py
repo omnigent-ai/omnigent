@@ -42,8 +42,12 @@ class KeyPart:
 ID = KeyPart("id", "[0-9a-f]{32}", "6f1c0b8e2d4a4f0e9b7a3c5d1e2f4a6b")
 #: A sha256 hex digest, cut to its first 32 characters.
 HASH = KeyPart("hash", "[0-9a-f]{32}", "9f86d081884c7d659a2feaa0c55ad015")
-#: A non-negative integer, such as a revision, a position or a day.
+#: A non-negative integer, such as a revision or a position. Its width varies, so keys
+#: don't sort by its value.
 REVISION = KeyPart("revision", "0|[1-9][0-9]{0,17}", "1")
+#: A UTC day, counted in days since the Unix epoch and padded with zeros to six digits,
+#: so keys sort by day.
+DAY = KeyPart("day", "[0-9]{6}", "020790")
 
 
 def external_id(name: str, pattern: str, example: str) -> KeyPart:
@@ -202,8 +206,9 @@ DOC_KINDS: dict[str, DocKind] = {
     "mandate_proposal": DocKind(code=108, cap=50, key=key_format(ID)),
     # Keyed by the sha256 of the memory's path; the path is in the payload.
     "memory": DocKind(code=110, cap=1_000, key=key_format(HASH)),
-    # Day, then root session.
-    "cost_day": DocKind(code=111, cap=20_000, key=key_format(REVISION, SESSION_ID), ttl_days=400),
+    # Day, then root session. Each holds that session tree's integer micro-dollar
+    # total for the day, which ``omnigent.factory.beta.cost`` adds to in place.
+    "cost_day": DocKind(code=111, cap=20_000, key=key_format(DAY, SESSION_ID), ttl_days=400),
     # The current KPI revision: the project's, or an identity's.
     "kpi_head": DocKind(
         code=112, cap=50, key=one_of(key_format(literal("project")), key_format(ID))
@@ -211,11 +216,10 @@ DOC_KINDS: dict[str, DocKind] = {
     "merged_prs_refresh": DocKind(code=113, cap=1, key=key_format(literal("refresh"))),
 }
 
-#: Feature event streams by name.
+#: Feature event streams by name. Code 101 stays reserved: it held cost deltas, before
+#: ``cost_day`` documents kept the totals in place. Never give it to another stream.
 EVENT_STREAMS: dict[str, EventStream] = {
     "usage": EventStream(code=100, ttl_days=30),
-    # Integer micro-dollar deltas, folded into ``cost_day`` documents.
-    "cost": EventStream(code=101, ttl_days=30),
     "slack_audit": EventStream(code=102, ttl_days=90),
 }
 

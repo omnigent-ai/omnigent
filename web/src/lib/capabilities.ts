@@ -16,7 +16,11 @@
  */
 
 import { hostFetch } from "./host";
-import { effectiveQuickPickEnabled, readUiFeatureOverrides } from "./uiFeatureOverrides";
+import {
+  effectiveQuickPickEnabled,
+  followedUiFeatureOverride,
+  readUiFeatureOverrides,
+} from "./uiFeatureOverrides";
 
 /**
  * Server session-sharing policy (mirrors the backend ``SharingMode``):
@@ -684,7 +688,7 @@ export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureK
   if (info.features && Object.hasOwn(info.features, feature)) {
     const overrides = readUiFeatureOverrides();
     if (feature === "quick_pick_palette" || effectiveQuickPickEnabled(info, overrides)) {
-      const override = overrides[feature];
+      const override = overrides[feature] ?? followedUiFeatureOverride(info, feature, overrides);
       if (override !== undefined) return override;
     }
   }

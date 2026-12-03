@@ -78,6 +78,11 @@ the header menu), and each place is a separate entry point.
   removes all choices for this server and reloads. In the old palette, search
   **Enable feature preview: new QuickPick command palette** to opt in.
   An amber header flag shows active overrides and opens the picker.
+  **Workspace sidebar v2** also turns floating panes on or off where the server
+  reports both flags with equal values; unequal server values stand (**Pane
+  corners** still turns the floating off on a device). On touch devices, and for
+  **Pull Requests v2** without sidebar v2, with Spaces on, or with the server's
+  workspace API off, the picker says why the page won't show.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
@@ -525,10 +530,11 @@ the header menu), and each place is a separate entry point.
   a separately scrolling column; narrower panels and phones use one column.
   The **Board** breadcrumb returns to the board. Editors can **Reopen** a ticket
   in any end stage to move it to the first active stage; the stage picker lists
-  end stages under **Finish as**. Several end stages fold into one **Finished**
-  strip that opens them together, cards in a cancelled stage are muted, and
-  Editors change stages, end stages and their Done or Cancelled outcomes from the
-  project menu's **Edit stages**.
+  end stages under **Finish as**. A finished ticket's properties show when it
+  entered its end stages, and reopening clears that. Several end stages fold
+  into one **Finished** strip that opens them together, cards in a cancelled
+  stage are muted, and Editors change stages, end stages and their Done or
+  Cancelled outcomes from the project menu's **Edit stages**.
   On desktop personal project boards, dismiss the
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the

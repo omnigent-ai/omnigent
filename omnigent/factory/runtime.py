@@ -281,6 +281,8 @@ class FactoryRuntime:
             OrderedDict()
         )
         self._stop_beta_hooks: Callable[[], None] | None = None
+        # Set while the server shuts down, so a late cost callback can't start a new buffer.
+        self._cost_buffer_closed = False
 
     @property
     def conversation_store(self) -> ConversationStore | None:
@@ -1162,6 +1164,8 @@ class FactoryRuntime:
         from omnigent.factory.beta import hooks
 
         if self._stop_beta_hooks is None:
+            with self._lock:
+                self._cost_buffer_closed = False
             self._stop_beta_hooks = hooks.register(self)
 
     def delete_project_data(
@@ -1246,14 +1250,20 @@ class FactoryRuntime:
             _logger.exception("Factory beta retention run failed")
 
     def close(self) -> None:
-        """Leave the server's session hooks and release the beta store's pool, if opened."""
+        """Leave the server's session hooks, write the buffered cost totals and release
+        the beta store's pool, if opened."""
         stop_beta, self._stop_beta_hooks = self._stop_beta_hooks, None
         if stop_beta is not None:
             stop_beta()
         with self._lock:
+            self._cost_buffer_closed = True
             unregister, self._unregister_hooks = self._unregister_hooks, None
+            cost_buffer = self._stores.pop("cost_buffer", None)
         if unregister is not None:
             unregister()
+        # After the hook worker has stopped, and before the beta pool closes.
+        if cost_buffer is not None:
+            cost_buffer.close()
         beta = self._stores.get("beta")
         if beta is not None:
             beta.close()

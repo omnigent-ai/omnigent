@@ -1431,6 +1431,14 @@ aside[aria-label="Workspace"][data-maximized] {
   .app-shell[data-floating-panes] [data-main-view] .chat-conversation-content.pt-20 {
     padding-top: 1.5rem;
   }
+  /* A terminal-first chat's switch floats over the transcript; at the top, the first message
+   * starts clear of it. */
+  .app-shell[data-floating-panes]
+    [data-main-view="chat"]
+    > main[data-chat-pane-strip-over-chat]
+    .chat-conversation-content.pt-20 {
+    padding-top: 2rem;
+  }
   .app-shell[data-floating-panes] [data-main-view="chat"] .main-terminal-view,
   .app-shell[data-floating-panes] [data-main-view="chat"] .split-panes-main-view {
     padding-top: 0;
