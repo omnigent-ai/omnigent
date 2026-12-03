@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -25,6 +25,7 @@ BOARD_READ_NOTICE = (
     "Do not share it with people without access unless your owner authorized that."
 )
 AUDIT_STREAM = "board_reads"
+ReadAction = Literal["list", "get", "comments", "stages"]
 
 
 class BoardRead(BaseModel):
@@ -33,7 +34,7 @@ class BoardRead(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     project_id: str = Field(min_length=1, max_length=64)
-    action: Literal["list", "get", "comments", "stages"] = "list"
+    action: ReadAction = "list"
     ticket_id: str | None = Field(default=None, max_length=64)
     stage_id: str | None = Field(default=None, max_length=64)
     after: str | None = Field(default=None, max_length=200)
@@ -217,6 +218,27 @@ def read_board(
     return {"object": "project.board_read", "project_id": target.id, "content": _framed(data)}
 
 
+def _audit_source(payload: dict[str, Any]) -> str | None:
+    """Read the source only from a complete, supported audit payload."""
+    source_id = payload.get("source_project_id")
+    session_id = payload.get("source_session_id")
+    action = payload.get("action")
+    user_id = payload.get("user_id")
+    if (
+        type(payload.get("v")) is not int
+        or payload["v"] != 1
+        or not isinstance(source_id, str)
+        or not isinstance(session_id, str)
+        or not session_id.strip()
+        or not isinstance(action, str)
+        or action not in get_args(ReadAction)
+        or "user_id" not in payload
+        or (user_id is not None and (not isinstance(user_id, str) or not user_id.strip()))
+    ):
+        return None
+    return parse_id(source_id)
+
+
 def read_audit(
     factory: FactoryRuntime, target: Project, user_id: str | None, *, after: str | None, limit: int
 ) -> dict[str, Any]:
@@ -239,8 +261,10 @@ def read_audit(
     for event in page.items:
         if event.created_at < now - 86_400:
             continue
-        source_id = parse_id(event.payload.get("source_project_id"))
-        source = factory.project(source_id, refresh_gate=False) if source_id else None
+        source_id = _audit_source(event.payload)
+        if source_id is None:
+            continue
+        source = factory.project(source_id, refresh_gate=False)
         visible = (
             source is not None and (factory.project_level(source, user_id) or 0) >= LEVEL_READ
         )
@@ -248,7 +272,7 @@ def read_audit(
             {
                 "source_project_id": source_id,
                 "source_project_name": source.name if visible else None,
-                "action": event.payload.get("action"),
+                "action": event.payload["action"],
                 "created_at": event.created_at,
             }
         )

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
@@ -89,7 +91,12 @@ def _data(response: dict[str, Any]) -> dict[str, Any]:
 
 
 @pytest_asyncio.fixture
-async def board(client_for: Any, db_uri: str) -> AsyncIterator[Board]:  # noqa: F811
+async def board(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[Board]:
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "0")
     client = client_for("factory")
     app = client._transport.app
     ids = []
@@ -545,3 +552,114 @@ async def test_a_present_source_cap_label_refuses_foreign_reads(
         )
         assert failed and "active Lead" in problem, problem
     assert "beta" not in board.factory._stores
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("v", 2),
+        ("source_project_id", ["invalid"]),
+        ("source_project_id", "invalid"),
+        ("action", ["list"]),
+        ("action", "unknown"),
+        ("source_session_id", []),
+        ("source_session_id", ""),
+        ("user_id", []),
+        ("source_session_id", None),
+        ("user_id", None),
+    ],
+)
+async def test_audit_skips_invalid_payloads_before_source_lookup(
+    board: Board, field: str, value: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = {
+        "v": 1,
+        "source_project_id": board.source,
+        "source_session_id": board.session_id,
+        "user_id": ALICE,
+        "action": "list",
+        field: value,
+    }
+    if value is None:
+        payload.pop(field)
+    assert board.factory.beta.append_events(board.target, "board_reads", [payload]) == 1
+    project = board.factory.project
+
+    def no_invalid_source(project_id: str, **kwargs: Any) -> Any:
+        if project_id == board.source:
+            pytest.fail("invalid audit payload reached the source project lookup")
+        return project(project_id, **kwargs)
+
+    monkeypatch.setattr(board.factory, "project", no_invalid_source)
+    response = await board.client.get(
+        f"/v1/projects/{board.target}/board-reads/audit", headers=AS_BOB
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == []
+
+
+async def test_audit_filtered_pages_keep_the_store_cursor(board: Board) -> None:
+    from tests.factory._beta_helpers import FakeClock
+
+    beta = board.factory.beta
+    clock = FakeClock()
+    clock.now = time.time() - 100
+    beta._clock = clock
+    valid = {
+        "v": 1,
+        "source_project_id": board.source,
+        "source_session_id": board.session_id,
+        "user_id": None,
+        "action": "list",
+    }
+    for payload in (
+        {**valid, "v": 2},
+        {"v": 1, "source_project_id": ["invalid"], "action": "list"},
+        valid,
+    ):
+        assert beta.append_events(board.target, "board_reads", [payload]) == 1
+        clock.now += 1
+    url = f"/v1/projects/{board.target}/board-reads/audit"
+    after = None
+    for _ in range(2):
+        params = {"limit": 1, **({"after": after} if after else {})}
+        response = await board.client.get(url, headers=AS_BOB, params=params)
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert page["data"] == []
+        assert page["next_cursor"] and page["next_cursor"] != after
+        after = page["next_cursor"]
+    response = await board.client.get(url, headers=AS_BOB, params={"limit": 1, "after": after})
+    assert response.status_code == 200, response.text
+    page = response.json()
+    assert [entry["source_project_id"] for entry in page["data"]] == [board.source]
+    assert page["next_cursor"] is None
+
+
+@pytest.mark.parametrize("surface", ["list", "audit"])
+async def test_project_authentication_hides_project_state(
+    board: Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, surface: str
+) -> None:
+    _grant(db_uri, board.target, BOB, ALICE, None)
+    created = await board.client.post(
+        "/v1/projects", headers=AS_BOB, json={"name": "Disabled board"}
+    )
+    assert created.status_code == 200, created.text
+    projects = [board.target, uuid.uuid4().hex, created.json()["id"]]
+    urls = [
+        f"/v1/projects/{project_id}/board-reads/audit"
+        if surface == "audit"
+        else board.url("list", target=project_id)
+        for project_id in projects
+    ]
+    for headers, expected in (({}, 401), (AS_ALICE, 404)):
+        for url in urls:
+            response = await board.client.get(url, headers=headers)
+            assert response.status_code == expected, response.text
+    monkeypatch.setattr(board.factory, "_may_be_enabled", lambda: False)
+    with recorded_statements(db_uri) as statements:
+        for headers in ({}, AS_ALICE):
+            for url in urls:
+                response = await board.client.get(url, headers=headers)
+                assert response.status_code == 404, response.text
+    assert statements == []
