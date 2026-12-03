@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { factoryKeys } from "@/lib/factoryApi";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 
@@ -11,6 +13,7 @@ interface PushState {
 
 /** A socket is healthy for a ticket only after that ticket's watch is acknowledged. */
 export function useTicketActivityPush(projectId: string, ticketId: string, enabled: boolean) {
+  const client = useQueryClient();
   const key = `${projectId}:${ticketId}`;
   const [generation, retry] = useState(0);
   const [state, setState] = useState<PushState>({
@@ -36,6 +39,7 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
           frame.ticket_id === ticketId
         ) {
           if (frame.type === "ticket_removed") {
+            client.removeQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
             setState((current) => ({ ...current, live: false, removed: true }));
           } else if (Number.isSafeInteger(frame.position) && frame.position >= 0) {
             setState((current) => ({
@@ -52,7 +56,7 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
       stopWatch();
       stopStatus();
     };
-  }, [projectId, ticketId, key, enabled, generation]);
+  }, [projectId, ticketId, key, enabled, generation, client]);
   return {
     ...(state.key === key ? state : { key, position: null, live: false, removed: false }),
     retry: () => retry((current) => current + 1),

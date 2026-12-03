@@ -92,4 +92,67 @@ describe("incremental ticket activity", () => {
     });
     expect(page).toBe(cached.pages[0]);
   });
+  it("bounds older-server polling to the newest end while retaining older loaded pages", async () => {
+    const cached = cache();
+    const readPage = vi
+      .fn()
+      .mockResolvedValue({ data: [event(6), event(5)], next_cursor: "overlap" });
+    const page = await readActivityPage({ cached, pageParam: null, loadsOlder: true, readPage });
+    expect(page.data.map((item) => item.position)).toEqual([6, 5, 4]);
+    expect(page.next_cursor).toBe("older");
+    expect(await readActivityPage({ cached, pageParam: "older", loadsOlder: true, readPage })).toBe(
+      cached.pages[1],
+    );
+    expect(readPage).toHaveBeenCalledTimes(1);
+  });
+
+  it("stages a large older-server gap across bounded ticks before displaying new history", async () => {
+    const cached = cache();
+    const readPage = vi.fn(async (after: string | null) => {
+      const position = after === null ? 10 : Number(after);
+      return { data: [event(position)], next_cursor: String(position - 1) };
+    });
+    const pending = await readActivityPage({ cached, pageParam: null, loadsOlder: true, readPage });
+    expect(readPage).toHaveBeenCalledTimes(4);
+    expect(pending.data).toBe(cached.pages[0].data);
+    expect(pending.pendingNewer?.after).toBe("6");
+    const complete = await readActivityPage({
+      cached: { ...cached, pages: [pending, ...cached.pages.slice(1)] },
+      pageParam: null,
+      loadsOlder: true,
+      readPage,
+    });
+    expect(readPage).toHaveBeenCalledTimes(6);
+    expect(complete.data.map((item) => item.position)).toEqual([10, 9, 8, 7, 6, 5, 4]);
+    expect(complete.next_cursor).toBe("older");
+    expect(complete.pendingNewer).toBeUndefined();
+  });
+
+  it("resumes legacy forward fallback at the last bounded batch", async () => {
+    const cached: ActivityData = {
+      pages: [{ data: [event(0)], next_cursor: null }],
+      pageParams: [null],
+    };
+    const readPage = vi.fn(async (after: string | null) => {
+      const position = after === null ? 0 : Number(after);
+      return { data: [event(position)], next_cursor: String(position + 1) };
+    });
+    const partial = await readActivityPage({
+      cached,
+      pageParam: null,
+      loadsOlder: false,
+      readPage,
+    });
+    expect(partial.data.map((item) => item.position)).toEqual([0, 1, 2, 3]);
+    expect(partial.fallbackAfter).toBe("4");
+    const nextRead = vi.fn().mockResolvedValue({ data: [event(4)], next_cursor: null });
+    const complete = await readActivityPage({
+      cached: { ...cached, pages: [partial] },
+      pageParam: null,
+      loadsOlder: false,
+      readPage: nextRead,
+    });
+    expect(nextRead).toHaveBeenCalledWith("4");
+    expect(complete.data.map((item) => item.position)).toEqual([0, 1, 2, 3, 4]);
+  });
 });

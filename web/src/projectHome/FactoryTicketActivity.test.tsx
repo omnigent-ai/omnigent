@@ -40,8 +40,14 @@ function entry(position: number): TicketEvent {
   };
 }
 
-function open({ newest = true, search = "", push = false, lastPosition = 10 } = {}) {
-  const client = new QueryClient({
+function open({
+  newest = true,
+  search = "",
+  push = false,
+  lastPosition = 10,
+  queryClient,
+}: { newest?: boolean; search?: string; push?: boolean; lastPosition?: number; queryClient?: QueryClient } = {}) {
+  const client = queryClient ?? new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity } },
   });
   clients.push(client);
@@ -222,6 +228,34 @@ describe("Factory activity paging", () => {
       await vi.advanceTimersByTimeAsync(15000);
     });
     expect(fetchEvents).toHaveBeenCalledTimes(2);
+  });
+
+  it("purges revoked content before a disconnected reopen", async () => {
+    vi.useFakeTimers();
+    fetchEvents.mockResolvedValue({ data: [entry(1)], next_cursor: null });
+    const first = open({ push: true });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(screen.getByText("Comment 1")).toBeInTheDocument();
+    act(() => pushFrame?.({ type: "ticket_removed", project_id: "project", ticket_id: "ticket" }));
+    expect(
+      first.client.getQueryData([...factoryKeys.ticket("project", "ticket"), "events", true]),
+    ).toBeUndefined();
+    first.unmount();
+    let finish!: (value: { data: TicketEvent[]; next_cursor: null }) => void;
+    fetchEvents.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    open({ push: true, queryClient: first.client });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(screen.queryByText("Comment 1")).not.toBeInTheDocument();
+    await act(async () => finish({ data: [], next_cursor: null }));
   });
 
   it("marks only rendered events read and retains unread dots beyond a partial legacy page", async () => {

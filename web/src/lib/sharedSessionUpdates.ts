@@ -5,6 +5,7 @@ import type { SessionUpdatesFrame } from "./sessionUpdatesSocket";
 
 /** The server truncates a watch-set past this many ids. */
 export const SERVER_MAX_WATCHED = 500;
+export const SERVER_MAX_WATCHED_TICKETS = 10;
 /** How long a starting tab waits for a leader before opening its own socket. */
 export const JOIN_TIMEOUT_MS = 3_000;
 // The server heartbeats every 30 s and the leader relays every frame, so a
@@ -674,7 +675,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     for (const [key, ticket] of desired) if (!ordered.has(key)) ordered.set(key, ticket);
     this.ticketUnion = [...ordered.values()];
     // Overflow tabs keep their HTTP fallback until a ticket receives an acknowledgement.
-    this.transport.setWatchedTickets?.(this.ticketUnion.slice(0, 10));
+    this.transport.setWatchedTickets?.(this.ticketUnion.slice(0, SERVER_MAX_WATCHED_TICKETS));
     this.transport.setWatched([...union], { force });
   }
 

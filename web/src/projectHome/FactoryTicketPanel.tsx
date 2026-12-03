@@ -70,6 +70,7 @@ export function FactoryTicketPanel({
   const ticketQuery = useQuery({
     queryKey: factoryKeys.ticket(projectId, ticketId),
     queryFn: () => getTicket(projectId, ticketId),
+    enabled: !unavailable,
   });
   const ticket = unavailable ? undefined : ticketQuery.data;
   const editor = useTicketEditor(projectId, ticketId);

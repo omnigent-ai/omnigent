@@ -25,6 +25,7 @@ import { updatesRoutingKey } from "@/lib/sessionHost";
 import type { SessionListWireItem } from "@/lib/sessionListCache";
 import {
   SharedSessionUpdates,
+  SERVER_MAX_WATCHED_TICKETS,
   type SharedUpdatesEnvironment,
   type TabChannel,
   type UpdatesTransport,
@@ -211,7 +212,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     const key = tickets.map(ticketWatchKey).sort().join(",");
     if (key === this.ticketsKey && options?.force !== true) return;
     if (tickets.length > 0) this.ticketsEnabled = true;
-    this.tickets = tickets;
+    this.tickets = tickets.slice(0, SERVER_MAX_WATCHED_TICKETS);
     this.ticketsKey = key;
     this.sendWatch();
   }

@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys } from "@/lib/factoryApi";
+import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
+import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import { eventSummary } from "./FactoryTicketPanel";
@@ -25,6 +27,8 @@ vi.mock("@/shell/NewChatDialog", () => ({
 vi.mock("@/projectHome/ProjectKanbanBoard", () => ({
   ProjectKanbanBoard: () => <p data-testid="sessions-board">Sessions</p>,
 }));
+
+vi.mock("@/lib/ticketActivityUpdates", () => ({ watchTicketActivity: vi.fn() }));
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
@@ -215,6 +219,7 @@ function renderHome(
   options: {
     client?: QueryClient;
     factoryAvailable?: boolean;
+    push?: boolean;
   } = {},
 ) {
   const client =
@@ -225,6 +230,7 @@ function renderHome(
         info={{
           ...FALLBACK_SERVER_INFO,
           features: { factory },
+          ticket_activity_push: options.push === true,
           factory_available: "factoryAvailable" in options ? options.factoryAvailable : factory,
         }}
       >
@@ -264,6 +270,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("Expanded Factory ticket", () => {
@@ -536,6 +543,42 @@ describe("Factory project home gate", () => {
 });
 
 describe("Factory ticket board levels", () => {
+  it("hides revoked details and re-subscribes activity only after Try again succeeds", async () => {
+    const listeners = new Set<(frame: SessionUpdatesFrame) => void>();
+    vi.spyOn(sessionUpdatesSocket, "subscribe").mockImplementation((listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    });
+    let activity: ((frame: SessionUpdatesFrame) => void) | undefined;
+    vi.mocked(watchTicketActivity).mockImplementation((_ticket, listener) => {
+      activity = listener;
+      return () => {
+        activity = undefined;
+      };
+    });
+    serve({ owned: true, level: LEVEL_READ });
+    const client = renderHome(true, "/projects/Payments", { push: true });
+    const panel = await openTicketCard();
+    await within(panel).findByText("Seen on staging too.");
+    act(() => {
+      const frame = {
+        type: "ticket_removed" as const,
+        project_id: PROJECT_ID,
+        ticket_id: TICKET_ID,
+      };
+      activity?.(frame);
+      for (const listener of listeners) listener(frame);
+    });
+    expect(within(panel).queryByText("It loops after sign-in.")).not.toBeInTheDocument();
+    expect(client.getQueryData(factoryKeys.ticket(PROJECT_ID, TICKET_ID))).toBeUndefined();
+    expect(activity).toBeUndefined();
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    await within(panel).findByText("Seen on staging too.");
+    expect(activity).toBeDefined();
+  });
+
   it("shows a Viewer the board and the ticket read-only, and marks what they read", async () => {
     const recorded = serve({ owned: false, level: LEVEL_READ });
     renderHome(true);

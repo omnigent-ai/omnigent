@@ -24,16 +24,15 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
   const query = useInfiniteQuery({
     queryKey,
     queryFn: ({ pageParam }) =>
-      incremental
-        ? readActivityPage({
-            cached: client.getQueryData<ActivityData>(queryKey),
-            pageParam,
-            loadsOlder,
-            readPage: () => listTicketEvents(projectId, ticketId, pageParam, loadsOlder),
-            readAfter: (position, after) =>
-              listTicketEvents(projectId, ticketId, after, false, position),
-          })
-        : listTicketEvents(projectId, ticketId, pageParam, loadsOlder),
+      readActivityPage({
+        cached: client.getQueryData<ActivityData>(queryKey),
+        pageParam,
+        loadsOlder,
+        readPage: (after) => listTicketEvents(projectId, ticketId, after, loadsOlder),
+        readAfter: incremental
+          ? (position, after) => listTicketEvents(projectId, ticketId, after, false, position)
+          : undefined,
+      }),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
     enabled: info !== "loading" && !push.removed,
