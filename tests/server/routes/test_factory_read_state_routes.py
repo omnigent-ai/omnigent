@@ -124,6 +124,12 @@ async def test_deleting_the_project_removes_everyones_read_state(
             return conn.execute(count).scalar_one()
 
     assert rows() == 3
+    # Each full share batch commits its cleanup but keeps the project for a retry.
+    for remaining in (1, 0):
+        partial = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
+        assert partial.status_code == 409, partial.text
+        assert rows() == remaining
+        assert SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE) is not None
     deleted = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
     assert deleted.status_code in (200, 204), deleted.text
     assert rows() == 0
