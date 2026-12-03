@@ -292,6 +292,23 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
         project, identity.id, actor_user_id=MANAGER, session_overrides={"model": "m2"}
     )
     assert preserved is not None and preserved.session_overrides == {**kept, "model": "m2"}
+    large = store.update_identity(
+        project,
+        identity.id,
+        actor_user_id=OWNER,
+        session_overrides={"mcp_services": "x" * 4096},
+    )
+    assert large is not None
+    _refused(
+        ErrorCode.INVALID_INPUT,
+        store.update_identity,
+        project,
+        identity.id,
+        actor_user_id=MANAGER,
+        name="Changed",
+        session_overrides={"model": "m" * 4096},
+    )
+    assert store.get_identity(project, identity.id) == large
     cleared = store.update_identity(
         project, identity.id, actor_user_id=OWNER, session_overrides={}
     )

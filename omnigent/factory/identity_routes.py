@@ -34,7 +34,7 @@ _INSTRUCTIONS = (
 )
 _OVERRIDES = (
     "Sparse overlay on the project's session defaults, in their key vocabulary; "
-    "it replaces editable keys. Omitted owner-only keys are preserved "
+    "on update, it replaces editable keys. Omitted owner-only keys are preserved "
     "unless the owner edits in person."
 )
 
