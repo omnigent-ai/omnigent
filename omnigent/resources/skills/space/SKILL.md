@@ -83,7 +83,7 @@ reuse it when you retry, so the change applies once; a `create` without `id`
 gets an ID derived from it.
 
 - `CONFLICT`: the record changed since you read it. Read it again and retry.
-- `NOT_FOUND`: no live record has that ID, whatever `if_version` you sent.
+- `NOT_FOUND`: no live record has that ID. A bad `if_version` on such a record also gets `NOT_FOUND`.
 - `INVALID_ARGUMENT` about `if_version`: the token is malformed, or it belongs to another record. Take
   it from the `version` field of this record as you read it.
 - `CONSTRAINT_VIOLATION`: the write would break a rule; `details.constraint`

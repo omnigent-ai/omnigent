@@ -58,9 +58,19 @@
     return open;
   }
 
-  // With no actionIds this follows the viewer's recent actions, so a reloaded page
-  // shows the last summary again.
+  // The one status source. Without actionIds the watch follows the viewer's recent
+  // actions, so a reloaded page shows the last summary again. While a request is in
+  // flight, or until the requested action appears, it keeps the current status.
+  let requested = null; // the action this page asked for, until it ends
+  let requesting = false; // a request is in flight; its ID is not known yet
   client.agent.watch((snapshot) => {
+    if (requesting) return;
+    if (requested) {
+      const progress = snapshot.items.find((item) => item.id === requested);
+      if (!progress) return;
+      if (!showStatus(progress)) requested = null;
+      return;
+    }
     const latest = snapshot.items
       .filter((item) => item.action === "summarize")
       .sort((a, b) => (b.requestedAt ?? "").localeCompare(a.requestedAt ?? ""))[0];
@@ -89,21 +99,18 @@
     if (event.key === "Enter") add();
   });
 
-  let following = null;
   $("summarize").addEventListener("click", async () => {
+    requesting = true;
     $("summarize").disabled = true;
     $("status").textContent = "Requesting…";
     try {
       const { actionId } = await client.agent.request("summarize", {});
-      if (following) following.dispose();
-      following = client.agent.watch((snapshot) => {
-        const progress = snapshot.items.find((item) => item.id === actionId);
-        if (!progress) return;
-        if (!showStatus(progress)) following.dispose();
-      }, { actionIds: [actionId] });
+      requested = actionId;
     } catch (error) {
       $("status").textContent = "Could not request it: " + error.message;
       $("summarize").disabled = false;
+    } finally {
+      requesting = false;
     }
   });
 })();

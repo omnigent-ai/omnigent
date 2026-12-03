@@ -249,6 +249,59 @@ export interface OmnigentSdk {
 }
 ```
 
+### Protocol types
+
+The SDK imports these from the space protocol; they are declared here so the reference is complete.
+
+```ts
+export type SpaceCapability = "data.read" | "data.write" | "sessions.read";
+
+export const SPACE_NAVIGATION_DISPLAYS = ["tab", "panel", "page"] as const;
+
+export type SpaceNavigationDisplay = (typeof SPACE_NAVIGATION_DISPLAYS)[number];
+
+export type SpacePendingInputKind = "question" | "permission" | "other";
+
+export interface SpacePendingInputItem {
+  sessionId: string;
+  kind: SpacePendingInputKind;
+  count: number;
+  since: number;
+}
+
+export interface SpaceViewerSession {
+  id: string;
+  title: string;
+  status: string;
+  harness: string | null;
+  agentName: string | null;
+  createdAt: number | null;
+  updatedAt: number | null;
+  unread: boolean;
+  needsInput: boolean;
+  backgroundWork: boolean;
+}
+
+export type SpaceErrorCode =
+  | "INVALID_ARGUMENT"
+  | "NOT_FOUND"
+  | "CONFLICT"
+  | "PERMISSION_DENIED"
+  | "UNAUTHENTICATED"
+  | "UNSUPPORTED"
+  | "UNAVAILABLE"
+  | "DEADLINE_EXCEEDED"
+  | "CANCELLED"
+  | "RESOURCE_EXHAUSTED"
+  | "REVISION_CHANGED"
+  | "DATA_LOSS"
+  | "CONSTRAINT_VIOLATION"
+  | "DISPOSED"
+  | "INTERNAL";
+
+export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>);
+```
+
 ## Behaviour
 
 - **Watching a collection.** `watch` polls the first page every `intervalMs` (default 2000, at least 1000) and

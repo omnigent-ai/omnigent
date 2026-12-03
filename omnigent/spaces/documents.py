@@ -1852,14 +1852,24 @@ class ImmutableDocumentStore:
         return _VERSION_PREFIX + _b64encode(body)
 
     def _validate_existing_version(self, token: Any, ref: _Ref) -> None:
-        """Check *token* for a write to a record: a record that does not exist is NOT_FOUND first.
+        """Check *token* for a write to a record that may be missing or deleted.
 
-        A write to a missing record gets NOT_FOUND whatever token it sent, so the caller
-        learns the record is gone rather than that its token is wrong.
+        A token that is malformed or names another record is NOT_FOUND for a missing or
+        deleted record. A valid token is left to the write, so a retry of an earlier
+        delete still gets its original answer.
         """
-        if self._load_head(ref) is None:
+        head = self._load_head(ref)
+        gone = head is None or head.latest.kind in _GONE
+        try:
+            self._validate_version(token, ref)
+        except InvalidInput:
+            if gone:
+                raise NotFound(
+                    "document does not exist" if head is None else "document was deleted"
+                ) from None
+            raise
+        if head is None:
             raise NotFound("document does not exist")
-        self._validate_version(token, ref)
 
     def _validate_version(self, token: Any, ref: _Ref) -> int:
         """Reject malformed tokens and tokens issued for another record or store."""

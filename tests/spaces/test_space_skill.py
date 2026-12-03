@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from omnigent.automations_availability import without_space_tools
 from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR, framework_skills
@@ -17,6 +21,7 @@ SDK_REFERENCE = SKILL_DIR / "references" / "sdk.md"
 EXAMPLE_PAGE = SKILL_DIR / "references" / "example-page.html"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SDK_TYPES = REPO_ROOT / "web" / "src" / "spaces" / "sdk" / "omnigentSdkTypes.ts"
+SPACE_PROTOCOL = SDK_TYPES.with_name("spaceProtocol.ts")
 
 
 def _skills(spec: AgentSpec, *, workflows: bool) -> set[str]:
@@ -50,9 +55,6 @@ def test_the_skill_names_only_tools_that_exist_and_the_exact_watch_signatures() 
     named = set(re.findall(r"sys_space_[a-z_]+", text))
     assert named <= SPACE_TOOL_NAMES, named - SPACE_TOOL_NAMES
     assert {"sys_space_describe", "sys_space_action_update", "sys_space_records"} <= named
-    # The listener comes first, the action IDs go in options, and snapshots list items.
-    assert "{ actionIds: [actionId] }" in EXAMPLE_PAGE.read_text()
-    assert "snapshot.items.find((item) => item.id === actionId)" in EXAMPLE_PAGE.read_text()
     assert "watch: OmnigentWatch;" in SDK_REFERENCE.read_text()
 
 
@@ -67,15 +69,110 @@ def test_every_reference_the_skill_names_exists() -> None:
         assert (SKILL_DIR / name).is_file(), name
 
 
-def test_the_example_page_follows_recent_actions_on_load() -> None:
-    script = EXAMPLE_PAGE.read_text()
-    watches = [
-        script[start : start + 400]
-        for start in [m.start() for m in re.finditer(r"client\.agent\.watch\(", script)]
-    ]
-    # One watch runs on load without actionIds, so a reloaded page shows the last outcome.
-    assert any("actionIds" not in window for window in watches), watches
-    assert script.index("client.agent.watch(") < script.index("client.agent.request(")
+_EXAMPLE_HARNESS = """
+const fs = require("node:fs");
+const vm = require("node:vm");
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const elements = {};
+const element = (id) =>
+  (elements[id] ??= {
+    id, textContent: "", disabled: false, value: "", className: "", dataset: {},
+    listeners: {},
+    addEventListener(type, listener) { this.listeners[type] = listener; },
+    replaceChildren(...children) { this.children = children; },
+  });
+const document = {
+  getElementById: element,
+  createElement: (tag) => ({ tagName: tag, textContent: "", className: "", dataset: {} }),
+};
+const agentWatches = [];
+const requests = [];
+const client = {
+  data: { collection: () => ({ watch: () => ({ dispose() {} }), create: async () => ({}) }) },
+  agent: {
+    watch: (listener) => { agentWatches.push(listener); return { dispose() {} }; },
+    request: () => new Promise((resolve) => requests.push(resolve)),
+  },
+};
+const sandbox = {
+  document,
+  window: { omnigent: { connect: async () => client, isOmnigentError: () => false } },
+  console,
+};
+const observed = [];
+const record = (step) => observed.push({
+  step, status: element("status").textContent, disabled: element("summarize").disabled,
+});
+const deliver = (items) =>
+  agentWatches[0]({ status: "live", items, updatedAt: null, error: null, action: null });
+const action = (id, status, requestedAt, summary = null) => ({
+  id, status, action: "summarize", requestedAt, summary, reason: null, params: null,
+  sessionId: null, sessionIds: [],
+});
+(async () => {
+  vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
+  await flush();
+  const old = action("a1", "done", "2026-01-01T00:00:00Z", "Old");
+  deliver([old]);
+  record("loaded");
+  element("summarize").listeners.click();
+  await flush();
+  record("requesting");
+  deliver([old]);
+  record("stale snapshot while requesting");
+  requests[0]({ actionId: "a2" });
+  await flush();
+  deliver([old]);
+  record("requested action not listed yet");
+  deliver([old, action("a2", "running", "2026-01-02T00:00:00Z")]);
+  record("requested action running");
+  deliver([old, action("a2", "done", "2026-01-02T00:00:00Z", "S")]);
+  record("requested action done");
+  deliver([old, action("a2", "done", "2026-01-02T00:00:00Z", "S")]);
+  record("later snapshot keeps the newest result");
+  console.log(JSON.stringify(observed));
+})().catch((error) => { console.error(error); process.exit(1); });
+"""
+
+
+def test_the_example_page_has_one_status_source_while_following_a_request(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is needed to run the example page's script")
+    script = re.search(r"<script>(.*)</script>", EXAMPLE_PAGE.read_text(), re.DOTALL)
+    assert script is not None
+    (tmp_path / "example.js").write_text(script.group(1))
+    (tmp_path / "harness.js").write_text(_EXAMPLE_HARNESS)
+    result = subprocess.run(
+        [node, "harness.js", "example.js"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    observed = {step["step"]: step for step in json.loads(result.stdout)}
+    # Older snapshots never replace the status of the request in flight.
+    assert observed["loaded"] == {
+        "step": "loaded",
+        "status": "done: Old",
+        "disabled": False,
+    }
+    for step in (
+        "requesting",
+        "stale snapshot while requesting",
+        "requested action not listed yet",
+    ):
+        assert observed[step]["status"] == "Requesting…", step
+        assert observed[step]["disabled"] is True, step
+    assert observed["requested action running"] == {
+        "step": "requested action running",
+        "status": "running…",
+        "disabled": True,
+    }
+    assert observed["requested action done"]["status"] == "done: S"
+    assert observed["requested action done"]["disabled"] is False
+    assert observed["later snapshot keeps the newest result"]["status"] == "done: S"
 
 
 def test_the_skill_stays_a_short_first_build_guide() -> None:
@@ -99,7 +196,7 @@ def test_the_tool_schemas_stay_small_and_point_to_the_skill() -> None:
 
 # -- SDK reference parity with web/src/spaces/sdk/omnigentSdkTypes.ts ---------------------------
 
-_DECLARATION = re.compile(r"^(export )?(interface|type) (\w+)", re.MULTILINE)
+_DECLARATION = re.compile(r"^(export )?(interface|type|const) (\w+)", re.MULTILINE)
 
 
 def _without_comments(text: str) -> str:
@@ -158,13 +255,33 @@ def _declarations(source: str) -> dict[str, dict]:
             end = clean.index(";", equals)
             header = clean[match.start() : equals]
             members = [("value", _norm(clean[equals + 1 : end]))]
+            index = end
         found[name] = {
             "exported": match.group(1) is not None,
             "kind": kind,
             "header": _norm(header),
             "members": members,
+            "source": clean[match.start() : index + 1],
         }
     return found
+
+
+def _protocol_closure(sdk_source: str, protocol: dict[str, dict]) -> set[str]:
+    """The protocol declarations the SDK types import, and those they refer to in turn."""
+    imported: set[str] = set()
+    for block in re.findall(r"\{([^}]*)\}\s*from\s*\"\./spaceProtocol\"", sdk_source):
+        imported.update(part.strip() for part in block.split(",") if part.strip())
+    closure: set[str] = set()
+    pending = [name for name in imported if name in protocol]
+    while pending:
+        name = pending.pop()
+        if name in closure:
+            continue
+        closure.add(name)
+        for word in re.findall(r"[A-Za-z_]\w*", protocol[name]["source"]):
+            if word in protocol and word not in closure:
+                pending.append(word)
+    return closure
 
 
 def _member(text: str) -> tuple[str, str]:
@@ -175,6 +292,8 @@ def _member(text: str) -> tuple[str, str]:
 
 def test_the_sdk_reference_matches_the_sdk_types_exactly() -> None:
     types = _declarations(SDK_TYPES.read_text())
+    protocol = _declarations(SPACE_PROTOCOL.read_text())
+    referenced = _protocol_closure(SDK_TYPES.read_text(), protocol)
     reference_blocks = re.findall(r"```ts\n(.*?)```", SDK_REFERENCE.read_text(), flags=re.DOTALL)
     documented: dict[str, dict] = {}
     for block in reference_blocks:
@@ -184,10 +303,13 @@ def test_the_sdk_reference_matches_the_sdk_types_exactly() -> None:
 
     exported = {name for name, declaration in types.items() if declaration["exported"]}
     assert exported <= set(documented), f"not documented: {sorted(exported - set(documented))}"
-    extra = sorted(set(documented) - set(types))
+    missing = referenced - set(documented)
+    assert not missing, f"referenced protocol types not documented: {sorted(missing)}"
+    known = {**{name: protocol[name] for name in referenced}, **types}
+    extra = sorted(set(documented) - set(known))
     assert not extra, f"not in SDK types: {extra}"
     for name, declaration in documented.items():
-        expected = types[name]
+        expected = known[name]
         assert declaration["kind"] == expected["kind"], name
         assert declaration["header"] == expected["header"], f"{name}: header differs"
         assert sorted(declaration["members"]) == sorted(expected["members"]), (

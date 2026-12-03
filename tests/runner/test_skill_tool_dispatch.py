@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from omnigent.runner.tool_dispatch import _execute_skill_tool, execute_tool
+from omnigent.runner.tool_dispatch import _execute_skill_tool, _granted_tool_names, execute_tool
 from omnigent.spec.types import AgentSpec, ToolGroupsConfig
 
 SKILL_MD = (
@@ -100,6 +100,31 @@ def test_the_space_skill_loads_exactly_when_the_space_tools_are_offered(
         assert "# Spaces" in loaded and "client.agent.watch" in loaded
     else:
         assert "not found" in loaded
+
+
+async def test_a_framework_skill_reference_is_granted_and_readable_without_bundled_skills(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """A framework skill's references are granted and readable without any bundled skill."""
+    spec = AgentSpec(spec_version=1, skills_filter="none")
+    assert "read_skill_file" in _granted_tool_names(spec)
+
+    loaded = await execute_tool(
+        tool_name="load_skill",
+        arguments=json.dumps({"name": "space"}),
+        agent_spec=spec,
+        runner_workspace=tmp_path,
+    )
+    assert "# Spaces" in loaded
+    for path in ("references/sdk.md", "references/revisions.md"):
+        read = await execute_tool(
+            tool_name="read_skill_file",
+            arguments=json.dumps({"skill_name": "space", "path": path}),
+            agent_spec=spec,
+            runner_workspace=tmp_path,
+        )
+        assert "not enabled" not in read, read
+        assert read.strip(), path
 
 
 @pytest.mark.parametrize("workflows_enabled", [False, True])

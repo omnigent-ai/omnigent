@@ -215,6 +215,19 @@ def test_a_write_to_a_missing_record_is_not_found_whatever_token_it_sent(env: En
         env.docs.delete("cards", "ghost", "not-a-token", "op-ghost-3", ACTOR)
 
 
+def test_a_deleted_record_refuses_a_bad_token_but_still_answers_a_retried_delete(env: Env) -> None:
+    created = env.docs.create("cards", "c1", {"n": 1}, "op-1", ACTOR)
+    other = env.docs.create("cards", "c2", {"n": 1}, "op-2", ACTOR)
+    removed = env.docs.delete("cards", "c1", created.version, "op-del", ACTOR)
+    # The tombstone is retained, so the record is still known to the store.
+    with pytest.raises(NotFound):
+        env.docs.replace("cards", "c1", {"n": 2}, "not-a-token", "op-late", ACTOR)
+    with pytest.raises(NotFound):
+        env.docs.delete("cards", "c1", other.version, "op-late-2", ACTOR)
+    # A retry with the valid token gets the first delete's receipt.
+    assert env.docs.delete("cards", "c1", created.version, "op-del", ACTOR) == removed
+
+
 def test_a_malformed_version_token_says_where_to_read_one(env: Env) -> None:
     env.docs.create("cards", "c1", {"n": 1}, "op-1", ACTOR)
     with pytest.raises(InvalidInput, match="pass the version field the record was read with"):
