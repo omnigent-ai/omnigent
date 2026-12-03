@@ -336,23 +336,15 @@ describe("Factory project home gate", () => {
     expect(factoryRequests(recorded)).toEqual([]);
   });
 
-  it("honors an unavailable runtime even if an old feature value was on", async () => {
-    const recorded = serve({ owned: true, level: LEVEL_MANAGE });
-    renderHome(true, undefined, { factoryAvailable: false });
-    expect(screen.getByTestId("sessions-board")).toBeInTheDocument();
-    expect(factoryRequests(recorded)).toEqual([]);
-  });
-
-  it("keeps sessions on an older Factory server without ticket-service availability", async () => {
-    const recorded = serve({
-      owned: true,
-      level: LEVEL_EDIT,
-      override: (_method, path) => (path.includes("/tickets") ? [404, {}] : undefined),
-    });
-    renderHome(true, undefined, { factoryAvailable: undefined });
-    expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
-    expect(recorded.some(({ path }) => path.includes("/tickets"))).toBe(false);
-  });
+  it.each([false, undefined])(
+    "keeps sessions without Factory requests when runtime availability is %s",
+    async (factoryAvailable) => {
+      const recorded = serve({ owned: true, level: LEVEL_MANAGE });
+      renderHome(true, undefined, { factoryAvailable });
+      expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
+      expect(factoryRequests(recorded)).toEqual([]);
+    },
+  );
 
   it("keeps the sessions board when the project hasn't turned Factory on", async () => {
     const recorded = serve({ owned: true, optedIn: false, level: LEVEL_MANAGE });
@@ -407,7 +399,36 @@ describe("Factory ticket board levels", () => {
     { name: "Manager", owned: false, level: LEVEL_MANAGE },
     { name: "owner", owned: true, level: LEVEL_MANAGE },
   ])("lets the $name file a ticket and comment on it", async ({ owned, level }) => {
-    const recorded = serve({ owned, level });
+    let postedComment: string | null = null;
+    const recorded = serve({
+      owned,
+      level,
+      override: (method, path, body) => {
+        if (method === "POST" && path.endsWith("/comments"))
+          postedComment = (body as { text: string }).text;
+        if (
+          method === "GET" &&
+          path === `/v1/projects/${PROJECT_ID}/tickets/${NEW_TICKET_ID}/events`
+        )
+          return [
+            200,
+            {
+              data:
+                postedComment === null
+                  ? []
+                  : [
+                      {
+                        ...events[1],
+                        ticket_id: NEW_TICKET_ID,
+                        payload: { text: postedComment, audience: "human" },
+                      },
+                    ],
+              next_cursor: null,
+            },
+          ];
+        return undefined;
+      },
+    });
     renderHome(true);
     fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
     fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
@@ -441,6 +462,7 @@ describe("Factory ticket board levels", () => {
     await waitFor(() =>
       expect(within(panel).getByRole("textbox", { name: "Comment" })).toHaveValue(""),
     );
+    expect(await within(panel).findByText("Starting on this.")).toBeInTheDocument();
     expect(within(panel).queryByRole("alert")).toBeNull();
   });
 
@@ -713,6 +735,35 @@ describe("Factory board cursor and draft handling", () => {
     expect(recorded.map((request) => request.path)).toContain(
       "/v1/factory/shared-projects?after=shared-next&limit=200",
     );
+  });
+
+  it("restores ticket detail controls after an initial request failure and retry", async () => {
+    let unavailable = true;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        method === "GET" &&
+        path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}` &&
+        unavailable
+          ? [500, {}]
+          : undefined,
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("Couldn’t load this ticket.");
+    expect(within(panel).queryByRole("button", { name: "Edit" })).toBeNull();
+    unavailable = false;
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    expect(await within(panel).findByRole("button", { name: "Edit" })).toBeEnabled();
+    expect(within(panel).getByRole("combobox", { name: "Stage" })).toHaveTextContent("Open");
+    expect(within(panel).getByRole("textbox", { name: "Comment" })).toBeInTheDocument();
+    expect(
+      recorded.filter(
+        ({ method, path }) =>
+          method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+      ),
+    ).toHaveLength(2);
   });
 
   it("shows settings failures with retry instead of the sessions fallback", async () => {
@@ -1072,6 +1123,7 @@ describe("Factory board retained state", () => {
   });
 
   it("pages lane tickets and markers with their shared cursor and retains both pages", async () => {
+    let nextPageUnavailable = true;
     const recorded = serve({
       owned: true,
       level: LEVEL_READ,
@@ -1079,6 +1131,7 @@ describe("Factory board retained state", () => {
         if (url.searchParams.get("stage_id") !== "open") return undefined;
         const more = url.searchParams.has("after");
         const id = more ? NEW_TICKET_ID : TICKET_ID;
+        if (path.endsWith("/tickets") && more && nextPageUnavailable) return [500, {}];
         if (path.endsWith("/tickets"))
           return [
             200,
@@ -1100,11 +1153,21 @@ describe("Factory board retained state", () => {
     const first = await within(lane).findByRole("link", { name: /First card/ });
     expect(first).not.toHaveTextContent("Unread");
     fireEvent.click(within(lane).getByRole("button", { name: "Load more" }));
+    expect(await within(lane).findByRole("alert")).toHaveTextContent("Couldn’t load more tickets.");
+    expect(within(lane).getByRole("link", { name: /First card/ })).toBe(first);
+    nextPageUnavailable = false;
+    fireEvent.click(within(lane).getByRole("button", { name: "Try again" }));
     expect(await within(lane).findByRole("link", { name: /Second card/ })).toHaveTextContent(
       "Unread",
     );
     expect(within(lane).getByRole("link", { name: /First card/ })).toBe(first);
     expect(within(lane).queryByRole("button", { name: "Load more" })).toBeNull();
+    expect(
+      recorded.filter(
+        ({ path }) =>
+          path === `/v1/projects/${PROJECT_ID}/tickets?stage_id=open&after=lane-next&limit=50`,
+      ),
+    ).toHaveLength(2);
     for (const resource of ["tickets", "read-state"])
       expect(recorded.map(({ path }) => path)).toContain(
         `/v1/projects/${PROJECT_ID}/${resource}?stage_id=open&after=lane-next&limit=50`,

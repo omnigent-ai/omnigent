@@ -377,8 +377,14 @@ function TicketLane({
       {content}
       {lane.isError && lane.data !== undefined && (
         <div role="alert" className="px-1.5 text-sm text-muted-foreground">
-          Couldn’t refresh these tickets.
-          <Button variant="ghost" size="xs" onClick={() => void lane.refetch()}>
+          {lane.isFetchNextPageError
+            ? "Couldn’t load more tickets."
+            : "Couldn’t refresh these tickets."}
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={() => void (lane.isFetchNextPageError ? lane.fetchNextPage() : lane.refetch())}
+          >
             Try again
           </Button>
         </div>
