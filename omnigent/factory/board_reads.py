@@ -11,7 +11,6 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import not_found
-from omnigent.factory.beta.store import BetaRateLimitError, BetaStoreError, day_of
 from omnigent.factory.identities import router_identity
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
@@ -141,6 +140,8 @@ def read_board(
 ) -> dict[str, Any]:
     """Authorize, audit and return one allowlisted page of foreign board data."""
     own, target, user_id = _authorize(factory, source, actor, arguments.project_id)
+    from omnigent.factory.beta.store import BetaRateLimitError
+
     try:
         recorded = factory.beta.record_board_read(
             target.id,
@@ -220,6 +221,8 @@ def read_audit(
     factory: FactoryRuntime, target: Project, user_id: str | None, *, after: str | None, limit: int
 ) -> dict[str, Any]:
     """One bounded audit page; foreign names appear only to people who can read them."""
+    from omnigent.factory.beta.store import BetaStoreError, day_of
+
     now = int(time.time())
     try:
         page = factory.beta.read_events(

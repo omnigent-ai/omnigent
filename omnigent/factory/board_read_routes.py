@@ -15,7 +15,6 @@ from omnigent.factory.access import (
     not_found,
     require_project,
 )
-from omnigent.factory.beta.routes import BetaRoute
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.mcp_identity import mcp_policy_actor
 from omnigent.server.routes._agent_origin import require_agent_origin
@@ -23,6 +22,8 @@ from omnigent.server.routes._auth_helpers import require_user
 
 
 def create_board_read_router(access: FactoryAccess) -> APIRouter:
+    from omnigent.factory.beta.routes import BetaRoute
+
     router = APIRouter(route_class=BetaRoute, include_in_schema=False)
     path = "/projects/{project_id}/board-reads"
 

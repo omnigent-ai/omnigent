@@ -32,7 +32,6 @@ from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identities, tickets
 from omnigent.factory.access import FactoryCaller, not_found
-from omnigent.factory.beta.store import BetaRateLimitError
 from omnigent.factory.board_reads import BoardRead, read_board
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import start_identity_session
@@ -456,15 +455,18 @@ class FactoryTools:
             return _error(f"Invalid arguments: {problems}")
         try:
             if isinstance(parsed, BoardRead):
-                payload = await asyncio.to_thread(
-                    read_board, self._factory, conversation, actor, parsed
-                )
+                from omnigent.factory.beta.store import BetaRateLimitError
+
+                try:
+                    payload = await asyncio.to_thread(
+                        read_board, self._factory, conversation, actor, parsed
+                    )
+                except BetaRateLimitError as exc:
+                    return _error(str(exc))
                 return _result(payload)
             caller = await asyncio.to_thread(self._caller, conversation, actor)
             assert tool.run is not None
             payload = await tool.run(_Call(self._factory, caller, conversation, request), parsed)
-        except BetaRateLimitError as exc:
-            return _error(str(exc))
         except OmnigentError as exc:
             return _error(exc.message)
         except Exception:
