@@ -879,6 +879,7 @@ async def test_memory_tools_own_project_role_areas_fences_and_argument_validatio
     ProjectMemory(app.state.factory.beta, other).write("/project/foreign", "foreign private text")
     listed = (await _rpc(client, session_id, "tools/list")).json()["result"]["tools"]
     assert {tool["name"] for tool in listed} == {
+        "line_stats_record",
         "mandate_propose",
         "memory_read",
         "memory_write",
