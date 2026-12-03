@@ -427,37 +427,27 @@ async def test_identity_tool_accepts_agent_field_but_never_changes_it_as_an_agen
     store.update_identity(
         project_id, role["id"], actor_user_id=ALICE, session_overrides={"permission_mode": "plan"}
     )
+    failed, page = await _call(client, agent, "identity_list")
+    assert not failed, page
+    owned = next(item for item in page["data"] if item["id"] == role["id"])
+    assert owned["session_overrides"] == {"permission_mode": "plan"}
+    assert "agent_id" in owned and owned["owner_set"] == ["permission_mode"]
     _share(db_uri, project_id, LEVEL_MANAGE)
     _as(db_uri, agent, BOB)
-    for redact in (False, True):
-        option = {"redact_owner_settings": True} if redact else {}
-        failed, page = await _call(client, agent, "identity_list", **option)
-        assert not failed, page
-        viewed = next(item for item in page["data"] if item["id"] == role["id"])
-        assert viewed["session_overrides"] == ({} if redact else {"permission_mode": "plan"})
-        assert ("agent_id" in viewed) is not redact
-        assert viewed["owner_set"] == ["permission_mode"]
-        failed, edited = await _call(
-            client,
-            agent,
-            "identity_update",
-            identity_id=role["id"],
-            session_overrides={"model": "m1"},
-            **option,
-        )
-        assert not failed, edited
-        assert edited["session_overrides"] == (
-            {"model": "m1"} if redact else {"model": "m1", "permission_mode": "plan"}
-        )
-        store.update_identity(
-            project_id,
-            role["id"],
-            actor_user_id=ALICE,
-            session_overrides={"permission_mode": "plan"},
-        )
-    failed, created = await _call(
-        client, agent, "identity_create", name="Redacted", redact_owner_settings=True
+    failed, page = await _call(client, agent, "identity_list")
+    assert not failed, page
+    viewed = next(item for item in page["data"] if item["id"] == role["id"])
+    assert viewed["session_overrides"] == {} and "agent_id" not in viewed
+    assert viewed["owner_set"] == ["permission_mode"]
+    failed, edited = await _call(
+        client, agent, "identity_update", identity_id=role["id"], session_overrides={"model": "m1"}
     )
+    assert not failed, edited
+    assert edited["session_overrides"] == {"model": "m1"} and "agent_id" not in edited
+    stored = store.get_identity(project_id, role["id"])
+    assert stored is not None
+    assert stored.session_overrides == {"model": "m1", "permission_mode": "plan"}
+    failed, created = await _call(client, agent, "identity_create", name="Hidden")
     assert not failed and "agent_id" not in created, created
     _as(db_uri, agent, ALICE)
     for reference in (IDENTITY_AGENT_ID, None):
