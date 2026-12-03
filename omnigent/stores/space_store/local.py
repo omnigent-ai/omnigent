@@ -913,14 +913,8 @@ class LocalSpaceStore(SpaceStore):
                 except CorruptData:
                     # Unreadable metadata: its files still go, with nothing to report.
                     record = None
-                # Claimed out of the trash area first, so no restore can bring it back while its
-                # sharing is dropped; a refused claim goes back as it was.
-                claimed = self._root / ".trash" / f"{space_id}-{uuid.uuid4().hex}"
-                claimed.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    os.replace(retained, claimed)
-                except FileNotFoundError:
-                    continue
+                # Sharing is dropped while the space stays in .retained, under the lock, so a
+                # refusal leaves it there to retry; only then does it go to the disposable trash.
                 if before_purge is not None:
                     try:
                         before_purge(space_id)
@@ -928,9 +922,13 @@ class LocalSpaceStore(SpaceStore):
                         _log.warning(
                             "could not drop a trashed space's sharing; keeping it", exc_info=True
                         )
-                        with contextlib.suppress(OSError):
-                            os.replace(claimed, retained)
                         continue
+                trash = self._root / ".trash" / f"{space_id}-{uuid.uuid4().hex}"
+                trash.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.replace(retained, trash)
+                except FileNotFoundError:
+                    continue
                 if record is not None:
                     purged.append(record[0])
         self._empty_trash()

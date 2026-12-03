@@ -984,3 +984,29 @@ def test_a_second_restore_in_another_instance_leaves_the_first_restore_listed(
         restore.join(timeout=30)
     assert results == [None]
     assert [item.id for item in first.iter_owned(ALICE)] == [space.id]
+
+
+def test_a_refused_purge_keeps_its_space_retryable_past_an_ordinary_trash_drain(
+    store: LocalSpaceStore,
+) -> None:
+    import time
+
+    expired = store.create(ALICE, "Expired")
+    store.trash(expired.id, keep_until=time.time() - 1)
+    retained = Path(store.storage_location) / ".retained" / expired.id
+    asked: list[str] = []
+
+    def refuse_then_drain(space_id: str) -> None:
+        asked.append(space_id)
+        # An ordinary trash drain runs meanwhile; it must not take a space awaiting its retry.
+        store._empty_trash()
+        if len(asked) == 1:
+            raise OSError("grant store unavailable")
+
+    assert store.purge_trash(now=time.time(), before_purge=refuse_then_drain) == []
+    assert retained.is_dir()
+    assert [
+        item.id for item in store.purge_trash(now=time.time(), before_purge=refuse_then_drain)
+    ] == [expired.id]
+    assert asked == [expired.id, expired.id]
+    assert not retained.exists()
