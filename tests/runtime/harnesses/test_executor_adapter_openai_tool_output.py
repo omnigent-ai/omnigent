@@ -1,28 +1,17 @@
-"""Tool results reach the model as JSON text on the openai-agents harness.
-
-The Agents SDK passes a non-string tool return value through ``str()``, so a
-result dict used to reach the model as a Python repr (single quotes, ``True``,
-``None``). These tests drive a tool call through the adapter's real tool bridge
-(``ExecutorAdapter._stable_tool_executor``) into the real SDK ``FunctionTool``,
-then through the SDK's own function-call-output conversion, and assert the exact
-text the model receives.
-"""
+"""Exercise JSON tool outputs through the adapter and SDK conversion."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 from typing import Any
 
+import pytest
+
+from omnigent.inner.executor import ToolCallStatus, classify_tool_result
 from omnigent.inner.openai_agents_sdk_executor import OpenAIAgentsSDKExecutor
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result
-
-# A 1x1 PNG; the adapter does not validate image bytes, but a real image keeps the fixture honest.
-_PNG_B64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kg"
-    "AAAABJRU5ErkJggg=="
-)
+from tests._image_fixtures import _TINY_PNG_BASE64
 
 
 class _DispatchCtx:
@@ -44,15 +33,13 @@ class _DispatchCtx:
         return self._output
 
 
-async def _model_text(ctx: _DispatchCtx, *, tool_name: str = "sys_space_read") -> str:
-    """Return the text the model receives for one tool call on the openai-agents path.
+async def _callback_output(ctx: _DispatchCtx, *, tool_name: str = "sys_space_read") -> Any:
+    """Return what the SDK's FunctionTool callback hands back for one tool call.
 
+    The SDK keeps this value on the tool-output item for result classification.
     Wiring mirrors ``ExecutorAdapter.run_turn``: the adapter's stable bridge is installed
     on the executor and reads the current turn's ctx at call time.
     """
-    from agents.items import ItemHelpers
-    from openai.types.responses import ResponseFunctionToolCall
-
     from omnigent.inner.openai_agents_sdk_executor import _ensure_agents_sdk
 
     executor = OpenAIAgentsSDKExecutor(client=object())
@@ -72,7 +59,15 @@ async def _model_text(ctx: _DispatchCtx, *, tool_name: str = "sys_space_read") -
         ],
     )
     # The bridge ignores the SDK's ToolContext, so None stands in for it.
-    output = await tools[0].on_invoke_tool(None, "{}")  # type: ignore[arg-type]
+    return await tools[0].on_invoke_tool(None, "{}")  # type: ignore[arg-type]
+
+
+async def _model_text(ctx: _DispatchCtx, *, tool_name: str = "sys_space_read") -> str:
+    """Return the text the model receives: the callback value after the SDK's conversion."""
+    from agents.items import ItemHelpers
+    from openai.types.responses import ResponseFunctionToolCall
+
+    output = await _callback_output(ctx, tool_name=tool_name)
     call = ResponseFunctionToolCall(
         arguments="{}", call_id="call_model_text", name=tool_name, type="function_call"
     )
@@ -95,12 +90,15 @@ def test_dict_result_reaches_model_as_json() -> None:
     assert text == '{"space": {"read": true, "title": null}, "next_cursor": null}'
 
 
-def test_error_result_reaches_model_as_json() -> None:
+def test_error_result_reaches_model_as_json_and_classifies_as_error() -> None:
     ctx = _DispatchCtx(error=RuntimeError("space is locked"))
 
     text = _run(_model_text(ctx))
+    classification = classify_tool_result(_run(_callback_output(ctx)))
 
     assert text == '{"error": "space is locked"}'
+    assert classification.status == ToolCallStatus.ERROR
+    assert classification.error == "space is locked"
 
 
 def test_non_json_output_is_wrapped_as_json_result() -> None:
@@ -130,52 +128,48 @@ def test_dict_with_type_key_stays_json_text() -> None:
     assert text == '{"type": "text", "text": "hi"}'
 
 
-def test_image_result_reaches_model_as_mcp_shaped_json() -> None:
-    # The internal image envelope is unwrapped to MCP shape; the envelope key is not leaked.
+@pytest.mark.parametrize(
+    ("is_error", "text", "expected_status", "expected_error"),
+    [
+        pytest.param(
+            True,
+            "capture failed",
+            ToolCallStatus.ERROR,
+            "capture failed",
+            id="error-flag",
+        ),
+        pytest.param(
+            False,
+            '{"error": "example"}',
+            ToolCallStatus.SUCCESS,
+            "",
+            id="success-with-error-looking-text",
+        ),
+    ],
+)
+def test_image_result_reaches_model_as_json_and_keeps_its_classification(
+    is_error: bool,
+    text: str,
+    expected_status: ToolCallStatus,
+    expected_error: str,
+) -> None:
+    # The envelope marker stays in the model text: the classifier parses that JSON and
+    # needs the marker to read the error flag. The model saw this marker before too.
     output = encode_mcp_image_result(
         [
-            {"type": "text", "text": "screenshot"},
-            {"type": "image", "data": _PNG_B64, "mimeType": "image/png"},
+            {"type": "text", "text": text},
+            {"type": "image", "data": _TINY_PNG_BASE64, "mimeType": "image/png"},
         ],
-        is_error=False,
+        is_error=is_error,
     )
     ctx = _DispatchCtx(output=output)
 
-    text = _run(_model_text(ctx))
+    model_text = _run(_model_text(ctx))
+    classification = classify_tool_result(_run(_callback_output(ctx)))
 
-    assert text == json.dumps(
-        {
-            "content": [
-                {"type": "text", "text": "screenshot"},
-                {"type": "image", "data": _PNG_B64, "mimeType": "image/png"},
-            ],
-            "isError": False,
-        }
-    )
-
-
-def test_image_error_result_reaches_model_with_error_flag() -> None:
-    # An envelope needs an image block to be recognized, so the error result carries one.
-    output = encode_mcp_image_result(
-        [
-            {"type": "text", "text": "capture failed"},
-            {"type": "image", "data": _PNG_B64, "mimeType": "image/png"},
-        ],
-        is_error=True,
-    )
-    ctx = _DispatchCtx(output=output)
-
-    text = _run(_model_text(ctx))
-
-    assert text == json.dumps(
-        {
-            "content": [
-                {"type": "text", "text": "capture failed"},
-                {"type": "image", "data": _PNG_B64, "mimeType": "image/png"},
-            ],
-            "isError": True,
-        }
-    )
+    assert model_text == output
+    assert classification.status == expected_status
+    assert classification.error == expected_error
 
 
 def test_missing_tool_executor_reaches_model_as_json() -> None:
