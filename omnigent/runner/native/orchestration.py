@@ -5593,6 +5593,7 @@ async def _auto_create_codex_terminal(
         CodexAppServerResponseError,
         apply_codex_thread_effort,
         build_codex_native_server,
+        codex_bypass_launch_args,
         codex_remote_resume_omits_permission_args,
         codex_session_meta_model_provider,
         fresh_codex_launch_catalog,
@@ -6222,6 +6223,10 @@ async def _auto_create_codex_terminal(
             terminal_cli = await _resolve_codex_terminal_cli(
                 workspace=workspace, app_server=app_server, resume=True
             )
+            resume_launch_args = [
+                *terminal_cli.codex_args,
+                *(launch_config.terminal_launch_args or ()),
+            ]
             # The rollout was written above, so a missing one is codex still
             # indexing it or skipping a file it cannot read: retry, then reset.
             for retry_delay_s in (*_CODEX_MISSING_ROLLOUT_RETRY_DELAYS_S, None):
@@ -6229,10 +6234,13 @@ async def _auto_create_codex_terminal(
                     retained_resume_client = await preload_codex_thread_for_resume(
                         codex_ws_url,
                         launch_config.external_session_id,
-                        terminal_launch_args=[
-                            *terminal_cli.codex_args,
-                            *(launch_config.terminal_launch_args or ()),
-                        ],
+                        # Codex 0.154+ resumed TUIs carry no permission flags, so the
+                        # bypass label must reach the thread through this preload.
+                        terminal_launch_args=(
+                            codex_bypass_launch_args(resume_launch_args)
+                            if launch_config.bypass_sandbox
+                            else resume_launch_args
+                        ),
                         cwd=Path(workspace),
                         model_provider=(
                             _session_meta_provider

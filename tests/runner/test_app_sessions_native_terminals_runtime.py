@@ -52,7 +52,10 @@ from omnigent.runner.session_init_protocol import (
 )
 from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
 from omnigent.spec.types import AgentSpec, ExecutorSpec
-from omnigent.stores.conversation_store import CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY,
+)
 from omnigent.terminals import TerminalRegistry
 from tests.budgets import budget
 from tests.runner.conftest import (
@@ -497,6 +500,7 @@ _FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "n
         "provider_profile",
         "codex_args_only",
         "app_server_version",
+        "bypass_label",
     ),
     [
         pytest.param(
@@ -508,6 +512,7 @@ _FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "n
             None,
             False,
             version if version is None else (0, 153, 1),
+            False,
             id=f"{version}-{'cancel' if cancel_launch else 'launch'}-"
             f"{'envelope' if use_envelope else 'legacy'}",
         )
@@ -529,10 +534,20 @@ _FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "n
             "configured-workspace",
             False,
             (0, 153, 1),
+            False,
             id="configured-provider",
         ),
         pytest.param(
-            (0, 154, 0), [], True, False, True, None, True, (0, 154, 0), id="configured-codex-args"
+            (0, 154, 0),
+            [],
+            True,
+            False,
+            True,
+            None,
+            True,
+            (0, 154, 0),
+            False,
+            id="configured-codex-args",
         ),
         pytest.param(
             (0, 153, 1),
@@ -543,7 +558,11 @@ _FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "n
             None,
             False,
             (0, 154, 0),
+            False,
             id="older-wrapper-newer-app-server",
+        ),
+        pytest.param(
+            (0, 154, 0), [], True, False, True, None, False, (0, 153, 1), True, id="bypass-label"
         ),
     ],
 )
@@ -560,6 +579,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     provider_profile: str | None,
     codex_args_only: bool,
     app_server_version: tuple[int, int, int] | None,
+    bypass_label: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
@@ -606,6 +626,8 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     session_labels: dict[str, str] = (
         {codex_native_bridge.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: bridge_id} if rotated else {}
     )
+    if bypass_label:
+        session_labels[CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY] = "1"
     plan_mode = provider_profile is not None
     plan_rejected = plan_mode and rotated
     if plan_mode:
@@ -1054,11 +1076,13 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     from omnigent.harnesses.codex_native.app_server import _format_codex_version
 
     assert launch_events[0].attributes["codex_cli_version"] == _format_codex_version(version)
+    # The resumed TUI carries no bypass flag, so the preload must apply the label's bypass.
     assert preload_calls == [
         (
             app_server.listen_url,
             thread_id,
             [
+                *(["--dangerously-bypass-approvals-and-sandbox"] if bypass_label else []),
                 *(_FULL_ACCESS_ARGS if codex_args_only else []),
                 "--config",
                 "approval_policy=on-request",
