@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { factoryKeys } from "@/lib/factoryApi";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import type * as ConversationsModule from "@/hooks/useConversations";
 import {
@@ -18,6 +19,7 @@ import {
 
 const mocks = vi.hoisted(() => ({
   isMobile: false,
+  projects: [{ id: "project-1", name: "Payments" }] as { id: string; name: string }[],
   menuArgs: [] as unknown[],
   actions: {
     openRename: vi.fn(),
@@ -37,7 +39,7 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => {
   const actual = await importOriginal<typeof ConversationsModule>();
   return {
     ...actual,
-    useProjects: () => ({ data: [{ id: "project-1", name: "Payments" }], isLoading: false }),
+    useProjects: () => ({ data: mocks.projects, isLoading: false, isSuccess: true }),
     useProjectConfig: () => ({ data: { icon: "💸" } }),
   };
 });
@@ -59,13 +61,14 @@ function LocationProbe() {
 function renderButton() {
   return render(
     <MemoryRouter>
-      <ProjectNewSessionButton projectName="Payments" />
+      <ProjectNewSessionButton projectName="Payments" canCreateSession />
     </MemoryRouter>,
   );
 }
 
 beforeEach(() => {
   mocks.isMobile = false;
+  mocks.projects = [{ id: "project-1", name: "Payments" }];
   useProjectComposerStore.setState({ open: false });
   useProjectBoardSearchStore.setState({ query: "" });
   vi.clearAllMocks();
@@ -76,12 +79,16 @@ afterEach(cleanup);
 describe("ProjectHomeTitle", () => {
   function renderTitle() {
     render(
-      <MemoryRouter initialEntries={["/projects/Payments"]}>
-        <TooltipProvider>
-          <ProjectHomeTitle projectName="Payments" />
-        </TooltipProvider>
-        <LocationProbe />
-      </MemoryRouter>,
+      <QueryClientProvider client={new QueryClient()}>
+        <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
+          <MemoryRouter initialEntries={["/projects/Payments"]}>
+            <TooltipProvider>
+              <ProjectHomeTitle projectName="Payments" />
+            </TooltipProvider>
+            <LocationProbe />
+          </MemoryRouter>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
     );
   }
 
@@ -122,16 +129,18 @@ describe("ProjectHomeTitle", () => {
     mocks.isMobile = true;
     render(
       <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter initialEntries={["/projects/Payments"]}>
-          <TooltipProvider>
-            <header>
-              <ProjectHomeTitle projectName="Payments" />
-            </header>
-            <nav aria-label="Header actions">
-              <ProjectHomeHeaderActions projectName="Payments" />
-            </nav>
-          </TooltipProvider>
-        </MemoryRouter>
+        <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
+          <MemoryRouter initialEntries={["/projects/Payments"]}>
+            <TooltipProvider>
+              <header>
+                <ProjectHomeTitle projectName="Payments" />
+              </header>
+              <nav aria-label="Header actions">
+                <ProjectHomeHeaderActions projectName="Payments" />
+              </nav>
+            </TooltipProvider>
+          </MemoryRouter>
+        </CapabilitiesProvider>
       </QueryClientProvider>,
     );
     expect(screen.getByRole("heading", { name: "Payments" })).toHaveClass("sr-only");
@@ -179,7 +188,7 @@ describe("ProjectNewSessionButton", () => {
     mocks.isMobile = true;
     render(
       <MemoryRouter initialEntries={["/projects/Payments"]}>
-        <ProjectNewSessionButton projectName="Payments" />
+        <ProjectNewSessionButton projectName="Payments" canCreateSession />
         <LocationProbe />
       </MemoryRouter>,
     );
@@ -212,10 +221,20 @@ it("keeps search focus and text when server capabilities finish loading", async 
 });
 
 describe("the project's ⌘K commands", () => {
-  function renderTitle(flag: boolean) {
-    const info = { ...FALLBACK_SERVER_INFO, features: { quick_pick_palette: flag } };
+  function renderTitle(flag: boolean, shared = false) {
+    const client = new QueryClient();
+    if (shared) {
+      mocks.projects = [];
+      client.setQueryData(["factory-shared-project", "Payments"], "shared-project");
+      client.setQueryData(factoryKeys.settings("shared-project"), { permission_level: 1 });
+    }
+    const info = {
+      ...FALLBACK_SERVER_INFO,
+      factory_available: shared,
+      features: { quick_pick_palette: flag },
+    };
     render(
-      <QueryClientProvider client={new QueryClient()}>
+      <QueryClientProvider client={client}>
         <CapabilitiesProvider info={info}>
           <MemoryRouter initialEntries={["/projects/Payments"]}>
             <TooltipProvider>
@@ -266,6 +285,15 @@ describe("the project's ⌘K commands", () => {
     renderTitle(true);
     run("New session in this project");
     expect(screen.getByTestId("location")).toHaveTextContent("/?project=Payments");
+    expect(useProjectComposerStore.getState().open).toBe(false);
+  });
+
+  it("omits session creation from a shared project's mobile palette", () => {
+    mocks.isMobile = true;
+    renderTitle(true, true);
+    expect(commands().map((command) => command.label)).not.toContain("New session in this project");
+    expect(screen.queryByRole("button", { name: "New session" })).toBeNull();
+    expect(screen.getByTestId("location")).toHaveTextContent("/projects/Payments");
     expect(useProjectComposerStore.getState().open).toBe(false);
   });
 

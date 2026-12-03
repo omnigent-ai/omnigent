@@ -46,11 +46,14 @@ export const useProjectComposerStore = create<ProjectComposerState>((set) => ({
   setOpen: (open) => set({ open }),
 }));
 
-function useOpenProjectComposer(projectName: string) {
+function useOpenProjectComposer(projectName: string, canCreateSession: boolean) {
   const isMobile = useIsMobileViewport();
   const navigate = useNavigate();
   const setOpen = useProjectComposerStore((state) => state.setOpen);
+  const allowed = useRef(canCreateSession);
+  allowed.current = canCreateSession;
   return useCallback(() => {
+    if (!allowed.current) return;
     if (isMobile) void navigate(`/?project=${encodeURIComponent(projectName)}`);
     else setOpen(true);
   }, [isMobile, navigate, projectName, setOpen]);
@@ -103,18 +106,28 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
 /** The header's right-hand actions; phones add the project actions as the session page's icon buttons. */
 export function ProjectHomeHeaderActions({ projectName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
-  const openComposer = useOpenProjectComposer(projectName);
-  const { projectId, pending, error, canEdit } = useFactoryProject(projectName);
+  const { projectId, pending, error, canEdit, canCreateSession } = useFactoryProject(projectName);
+  const openComposer = useOpenProjectComposer(projectName, canCreateSession);
   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
   if (pending || error) searchLabel = "Search project";
+  let createAction = null;
+  if (projectId !== null && canEdit) {
+    createAction = (
+      <FactoryProjectActions
+        key={projectId}
+        projectId={projectId}
+        onNewSession={canCreateSession ? openComposer : undefined}
+      />
+    );
+  } else if (canCreateSession) {
+    createAction = (
+      <ProjectNewSessionButton projectName={projectName} canCreateSession={canCreateSession} />
+    );
+  }
   return (
     <>
       <ProjectBoardSearch label={searchLabel} />
-      {projectId !== null && canEdit ? (
-        <FactoryProjectActions key={projectId} projectId={projectId} onNewSession={openComposer} />
-      ) : (
-        <ProjectNewSessionButton projectName={projectName} />
-      )}
+      {createAction}
       {isMobile && <ProjectHomeActions projectName={projectName} />}
     </>
   );
@@ -132,8 +145,9 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
     (_oldName, newName) => navigate(projectHomePath(newName), { replace: true }),
     () => navigate("/", { replace: true }),
   );
-  const openComposer = useOpenProjectComposer(projectName);
-  useProjectHomePaletteCommands(projectName, actions, openComposer);
+  const { canCreateSession } = useFactoryProject(projectName);
+  const openComposer = useOpenProjectComposer(projectName, canCreateSession);
+  useProjectHomePaletteCommands(projectName, actions, canCreateSession ? openComposer : null);
   const buttonClass = cn("text-muted-foreground", isMobile && "mobile-touch-target");
   const iconClass = isMobile ? "size-5" : undefined;
   const itemClass = cn("mobile-touch-target", isMobile && "gap-2.5 px-2.5 py-2");
@@ -265,11 +279,18 @@ export function ProjectBoardSearch({ label = "Filter sessions" }: { label?: stri
  * full-screen project composer instead, since it moves its pickers into the
  * header.
  */
-export function ProjectNewSessionButton({ projectName }: { projectName: string }) {
+export function ProjectNewSessionButton({
+  projectName,
+  canCreateSession,
+}: {
+  projectName: string;
+  canCreateSession: boolean;
+}) {
   const isMobile = useIsMobileViewport();
-  const openComposer = useOpenProjectComposer(projectName);
+  const openComposer = useOpenProjectComposer(projectName, canCreateSession);
   const open = useProjectComposerStore((state) => state.open);
   const setOpen = useProjectComposerStore((state) => state.setOpen);
+  if (!canCreateSession) return null;
   if (isMobile) {
     // A button, not a link: the phone header's button group hides itself when it holds no button.
     return (

@@ -29,7 +29,7 @@ export function FactoryProjectActions({
   onNewSession,
 }: {
   projectId: string;
-  onNewSession: () => void;
+  onNewSession?: () => void;
 }) {
   const openingSession = useRef(false);
   const formId = useId();
@@ -88,39 +88,43 @@ export function FactoryProjectActions({
               <PlusIcon /> New ticket
             </Button>
           </DialogTrigger>
-          <DropdownMenuTrigger asChild>
-            <Button
-              size="icon"
-              aria-label="More create options"
-              className="w-8 border-l! border-primary-cta-foreground/25!"
-            >
-              <ChevronDownIcon />
-            </Button>
-          </DropdownMenuTrigger>
+          {onNewSession && (
+            <DropdownMenuTrigger asChild>
+              <Button
+                size="icon"
+                aria-label="More create options"
+                className="w-8 border-l! border-primary-cta-foreground/25!"
+              >
+                <ChevronDownIcon />
+              </Button>
+            </DropdownMenuTrigger>
+          )}
         </ButtonGroup>
-        <DropdownMenuContent
-          align="end"
-          className="min-w-0 rounded-lg border-0! bg-transparent! p-0 shadow-none"
-          onCloseAutoFocus={(event) => {
-            if (openingSession.current) {
-              event.preventDefault();
-              openingSession.current = false;
-              onNewSession();
-            }
-          }}
-        >
-          <DropdownMenuItem
-            className={cn(
-              buttonVariants(),
-              "w-full justify-start text-primary-cta-foreground hover:bg-primary-cta/80 focus:bg-primary-cta/80 focus:text-primary-cta-foreground dark:focus:bg-primary-cta/80 [&_svg]:text-current",
-            )}
-            onSelect={() => {
-              openingSession.current = true;
+        {onNewSession && (
+          <DropdownMenuContent
+            align="end"
+            className="min-w-0 rounded-lg border-0! bg-transparent! p-0 shadow-none"
+            onCloseAutoFocus={(event) => {
+              if (openingSession.current) {
+                event.preventDefault();
+                openingSession.current = false;
+                onNewSession();
+              }
             }}
           >
-            <MessageCirclePlusIcon /> New session
-          </DropdownMenuItem>
-        </DropdownMenuContent>
+            <DropdownMenuItem
+              className={cn(
+                buttonVariants(),
+                "w-full justify-start text-primary-cta-foreground hover:bg-primary-cta/80 focus:bg-primary-cta/80 focus:text-primary-cta-foreground dark:focus:bg-primary-cta/80 [&_svg]:text-current",
+              )}
+              onSelect={() => {
+                openingSession.current = true;
+              }}
+            >
+              <MessageCirclePlusIcon /> New session
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        )}
       </DropdownMenu>
       <DialogContent>
         <form onSubmit={submit} className="flex flex-col gap-3">

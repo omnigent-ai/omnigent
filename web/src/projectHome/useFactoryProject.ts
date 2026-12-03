@@ -48,6 +48,7 @@ async function findSharedProject(
 export function useFactoryProject(projectName: string): {
   projectId: string | null;
   canEdit: boolean;
+  canCreateSession: boolean;
   pending: boolean;
   error: Error | null;
   retry: () => void;
@@ -82,6 +83,16 @@ export function useFactoryProject(projectName: string): {
     settings.error instanceof ApiError && [401, 403, 404].includes(settings.error.status);
   return {
     projectId: featureOn && settings.data !== undefined && !denied ? candidateId : null,
+    // Session filing resolves personal project names, independently of ticket permissions.
+    canCreateSession:
+      serverInfo !== "loading" &&
+      (!featureOn ||
+        ownProject !== undefined ||
+        (lookShared &&
+          projects.isSuccess &&
+          shared.isSuccess &&
+          !shared.isFetching &&
+          shared.data === null)),
     canEdit:
       featureOn &&
       !denied &&

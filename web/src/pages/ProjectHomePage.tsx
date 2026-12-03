@@ -13,6 +13,7 @@ import {
   projectSessionPanelSearch,
 } from "@/projectHome/projectHomeNavigation";
 import { FactoryProjectGate } from "@/projectHome/FactoryTicketBoard";
+import { useFactoryProject } from "@/projectHome/useFactoryProject";
 import { ProjectKanbanBoard } from "@/projectHome/ProjectKanbanBoard";
 import { ProjectSessionPanel } from "@/projectHome/ProjectSessionPanel";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
@@ -28,7 +29,9 @@ const SESSION_PANEL_MIN_WIDTH_PX = 360;
 export function ProjectHomePage() {
   const { projectName = "" } = useParams<{ projectName: string }>();
   const isMobile = useIsMobileViewport();
-  const composerOpen = useProjectComposerStore((state) => state.open) && !isMobile;
+  const { canCreateSession } = useFactoryProject(projectName);
+  const composerOpen =
+    useProjectComposerStore((state) => state.open) && !isMobile && canCreateSession;
   const setComposerOpen = useProjectComposerStore((state) => state.setOpen);
   useEffect(() => () => setComposerOpen(false), [setComposerOpen]);
   const searchQuery = useProjectBoardSearchStore((state) => state.query);

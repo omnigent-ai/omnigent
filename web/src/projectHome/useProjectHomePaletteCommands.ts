@@ -28,16 +28,10 @@ interface ProjectHomeCommand {
 export function useProjectHomePaletteCommands(
   projectName: string,
   actions: Pick<ProjectFolderMenuActions, "openSettings" | "openRename" | "openDelete">,
-  startSession: () => void,
+  startSession: (() => void) | null,
 ): void {
   const commands = useMemo<PaletteCommand[]>(() => {
     const entries: ProjectHomeCommand[] = [
-      {
-        id: "new-session",
-        label: "New session in this project",
-        icon: MessageCirclePlusIcon,
-        run: startSession,
-      },
       {
         id: "settings",
         label: "Project settings…",
@@ -53,6 +47,13 @@ export function useProjectHomePaletteCommands(
         run: actions.openDelete,
       },
     ];
+    if (startSession)
+      entries.unshift({
+        id: "new-session",
+        label: "New session in this project",
+        icon: MessageCirclePlusIcon,
+        run: startSession,
+      });
     // Each opens a composer or dialog, so it runs once the palette has closed.
     return entries.map(({ id, ...command }) => ({
       ...command,
