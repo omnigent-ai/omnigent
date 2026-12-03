@@ -962,6 +962,12 @@ _LOGIN_REDIRECT_FATAL_ATTEMPTS = 3
 _UPGRADE_BODY_MAX_CHARS = 300
 
 
+def _log_capability_discovery_failure(task: asyncio.Task[None]) -> None:
+    """Log an unexpected startup discovery error; the next connection retries it."""
+    if not task.cancelled() and (error := task.exception()) is not None:
+        _logger.error("Host startup capability discovery failed", exc_info=error)
+
+
 class HostConnectError(Exception):
     """A non-retryable failure while opening the host tunnel.
 
@@ -5147,6 +5153,7 @@ class HostProcess:
                 self._initialize_capabilities(),
                 name="host-capability-discovery",
             )
+            self._capability_init_task.add_done_callback(_log_capability_discovery_failure)
 
     async def _lifecycle_monitor_loop(self) -> None:
         """Self-terminate once this daemon no longer owns its registry record.

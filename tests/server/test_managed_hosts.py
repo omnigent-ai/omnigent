@@ -7577,8 +7577,13 @@ async def test_wait_for_host_online_wakes_on_local_registration(
     set_server_host_registry(registry)
     try:
         wait = asyncio.create_task(_wait_for_host_online(host_store, "host_sandbox"))  # type: ignore[arg-type]
-        while not registry._registration_waiters:
-            await asyncio.sleep(0)
+
+        async def _waiter_registered() -> None:
+            while not registry._registration_waiters:
+                assert not wait.done(), wait
+                await asyncio.sleep(0)
+
+        await asyncio.wait_for(_waiter_registered(), timeout=1.0)
         online.set()
         registry.register(
             "host_sandbox",

@@ -4181,6 +4181,7 @@ async def test_capability_result_publishes_without_full_refresh(
 
 async def test_failed_startup_discovery_retries_on_the_next_connection(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """An unexpected discovery failure registers as unknown and retries on reconnect."""
     host = _make_host_process()
@@ -4206,6 +4207,7 @@ async def test_failed_startup_discovery_retries_on_the_next_connection(
     assert failed is not None
     with pytest.raises(RuntimeError, match="probe exploded"):
         await failed
+    assert "Host startup capability discovery failed" in caplog.text
 
     second = _FakeTunnel()
     with pytest.raises(ConnectionError, match="test disconnect"):
