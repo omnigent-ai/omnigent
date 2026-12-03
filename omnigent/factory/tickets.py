@@ -710,6 +710,7 @@ def update_ticket(
             payload=payload,
             comment=comment_payload,
             comment_with_move=final and moved_to is not None,
+            settles_handoffs_for=_settles_handoffs(caller, comment_payload, answering),
             events=_ask_events(settled),
         )
 
@@ -725,15 +726,6 @@ def update_ticket(
     if written is None:
         raise _ticket_not_found()
     ticket, events = written
-    commented = next((event for event in events if event.kind == "comment"), None)
-    if answering and commented is not None and commented.payload.get("audience") == "human":
-        assert caller.source_session_id is not None
-        factory.tickets.settle_awaiting(
-            caller.project.id,
-            ticket.id,
-            session_id=caller.source_session_id,
-            before=commented.position,
-        )
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
     factory.ticket_events_written()
     return _with_ask(factory, caller, ticket, asked)
@@ -773,13 +765,19 @@ def comment_on_ticket(
             explicit=False,
         )
         comment_payload = _marked(posted, settled, audience, caller)
+        settles = _settles_handoffs(caller, comment_payload, answering)
         if settled.cleared_by is None:
-            return TicketChange(latest_update=_summary(comment_payload), comment=comment_payload)
+            return TicketChange(
+                latest_update=_summary(comment_payload),
+                comment=comment_payload,
+                settles_handoffs_for=settles,
+            )
         return TicketChange(
             labels=settled.labels,
             payload={"changes": {"labels": settled.labels}, "cleared_by": settled.cleared_by},
             latest_update=_summary(comment_payload),
             comment=comment_payload,
+            settles_handoffs_for=settles,
         )
 
     hint = "; post the final update with the move into the completed stage" if final else ""
@@ -796,17 +794,19 @@ def comment_on_ticket(
         raise _ticket_not_found()
     ticket, events = written
     [event] = [event for event in events if event.kind == "comment"]
-    if answering and event.payload.get("audience") == "human":
-        assert caller.source_session_id is not None
-        factory.tickets.settle_awaiting(
-            caller.project.id,
-            ticket.id,
-            session_id=caller.source_session_id,
-            before=event.position,
-        )
     factory.ticket_events_written()
     roles = _roles_for(factory, caller.project, [ticket.labels])
     return {"ticket": _with_ask(factory, caller, ticket), "comment": event_view(event, roles)}
+
+
+def _settles_handoffs(
+    caller: FactoryCaller, comment: dict[str, Any] | None, answering: bool
+) -> str | None:
+    """The session whose earlier handoffs *comment* settles, in the same write as the
+    comment: a worker's reply for the human to a person's comment handed to it."""
+    if answering and comment is not None and comment.get("audience") == "human":
+        return caller.source_session_id
+    return None
 
 
 def _answerable(

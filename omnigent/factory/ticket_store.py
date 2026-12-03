@@ -179,7 +179,9 @@ class TicketChange:
     *latest_update* replaces the ticket's summary when any event is recorded.
     *comment_with_move* marks a comment that belongs to a lone stage move, such as a
     final update posted with the move into the completed stage, so it may use the
-    events kept for moves too.
+    events kept for moves too. *settles_handoffs_for* names the session whose reply
+    *comment* is: the earlier comments handed to that session are marked answered in
+    the same write, so the reply and those marks are saved or fail together.
     """
 
     title: str | None = None
@@ -191,6 +193,7 @@ class TicketChange:
     payload: dict[str, Any] = field(default_factory=dict)
     comment: dict[str, Any] | None = None
     comment_with_move: bool = False
+    settles_handoffs_for: str | None = None
     events: Sequence[tuple[str, dict[str, Any]]] = ()
 
 
@@ -567,6 +570,7 @@ class SqlAlchemyProjectTicketStore:
         until this commits. With *latest_kind*, the ticket's latest event of that kind
         is read under the ticket's lock and passed too. A stage move on its own, and a
         comment that belongs to it, may use the events :data:`STAGE_MOVE_RESERVE` keeps.
+        A comment that settles a session's handoffs settles them in this transaction.
 
         :returns: The ticket and the events recorded, or ``None`` when the ticket (or,
             with *lock_project*, its project) is missing.
@@ -604,9 +608,17 @@ class SqlAlchemyProjectTicketStore:
                 )
             if change.comment is not None:
                 with_move = stage_move and change.comment_with_move
-                events.append(
-                    _append(session, row, "comment", change.comment, actor, stage_move=with_move)
+                comment = _append(
+                    session, row, "comment", change.comment, actor, stage_move=with_move
                 )
+                events.append(comment)
+                if change.settles_handoffs_for is not None:
+                    _settle_handoffs(
+                        session,
+                        key,
+                        session_id=change.settles_handoffs_for,
+                        before=comment.position,
+                    )
             events += [
                 _append(session, row, kind, payload, actor) for kind, payload in change.events
             ]
@@ -734,36 +746,6 @@ class SqlAlchemyProjectTicketStore:
                 or session_id in row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("pending", [])
                 for row in _awaiting_events(session, key)
             )
-
-    def settle_awaiting(
-        self, project_id: str, ticket_id: str, *, session_id: str, before: int
-    ) -> int:
-        """A responder's human-facing reply settles only its earlier handoffs."""
-        key = self._ticket_key(project_id, ticket_id)
-        if key is None:
-            return 0
-
-        def write(session: Session) -> int:
-            settled = 0
-            for row in _awaiting_events(session, key, before=before, lock=True):
-                recipients = row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("pending", [])
-                if session_id not in recipients:
-                    continue
-                remaining = [recipient for recipient in recipients if recipient != session_id]
-                answered = row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("answered", [])
-                row.payload = {
-                    **row.payload,
-                    HANDOFF_PAYLOAD_KEY: {
-                        "pending": remaining,
-                        "answered": [*answered, session_id],
-                    },
-                }
-                if not remaining:
-                    row.notification_state = NOTIFICATION_QUEUED
-                settled += 1
-            return settled
-
-        return run_write_transaction(self._session_immediate, "settle_ticket_awaiting", write)
 
     def pending_notifications(
         self,
@@ -1180,6 +1162,26 @@ def _awaiting_events(
             if len(rows) < EVENT_PAGE_MAX:
                 break
             after = rows[-1].position
+
+
+def _settle_handoffs(
+    session: Session, key: tuple[int, str, str], *, session_id: str, before: int
+) -> None:
+    """Mark the ticket's comments before position *before* that wait on *session_id*
+    as answered by it, in the caller's transaction. A comment that no other session
+    still needs to answer stops waiting and is marked queued."""
+    for row in _awaiting_events(session, key, before=before, lock=True):
+        recipients = row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("pending", [])
+        if session_id not in recipients:
+            continue
+        remaining = [recipient for recipient in recipients if recipient != session_id]
+        answered = row.payload.get(HANDOFF_PAYLOAD_KEY, {}).get("answered", [])
+        row.payload = {
+            **row.payload,
+            HANDOFF_PAYLOAD_KEY: {"pending": remaining, "answered": [*answered, session_id]},
+        }
+        if not remaining:
+            row.notification_state = NOTIFICATION_QUEUED
 
 
 def _awaiting_filter(key: tuple[int, str, str]) -> tuple[Any, ...]:

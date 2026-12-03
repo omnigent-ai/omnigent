@@ -13,6 +13,7 @@ from typing import Any, cast
 
 import pytest
 from sqlalchemy import delete
+from sqlalchemy.exc import OperationalError
 
 from omnigent.db.account_authority import current_account_user
 from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id, workspace_scope
@@ -512,6 +513,71 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
     assert board.states(project, ticket)[-2] == NOTIFICATION_QUEUED
     assert not board.factory.tickets.awaiting_worker(project.id, ticket)
     assert audience(worker) == "agents"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["comment_on_ticket", "update_ticket"])
+async def test_a_reply_and_the_handoff_it_settles_are_saved_together(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    project = board.project()
+    board.lead(project)
+    worker = board.session(project)
+    ticket = board.ticket(project, worker)
+    board.comment(project, ticket, "Why is it slow?")
+    await board.worker.run_pass()
+    assert board.sent.to() == [worker]
+    assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER]
+    written: list[None] = []
+    board.factory.on_ticket_events(lambda: written.append(None))
+
+    def reply() -> None:
+        caller = board.agent(project, worker)
+        if entry == "comment_on_ticket":
+            tickets.comment_on_ticket(board.factory, caller, ticket, text="The cache was cold.")
+        else:
+            tickets.update_ticket(board.factory, caller, ticket, comment="The cache was cold.")
+
+    # Settling starts with a locked read of the waiting handoffs; make that read fail
+    # the way a contended write can.
+    awaiting = ticket_store._awaiting_events
+
+    def contended(session: Any, key: Any, *, before: int | None = None, lock: bool = False) -> Any:
+        if lock:
+            raise OperationalError("SELECT", {}, Exception("database is locked"))
+        return awaiting(session, key, before=before, lock=lock)
+
+    monkeypatch.setattr(ticket_store, "_awaiting_events", contended)
+    with pytest.raises(OperationalError):
+        reply()
+    # The failed request saved nothing, so the handoff still waits on the worker.
+    events = board.factory.tickets.list_events(project.id, ticket, limit=100).items
+    assert [event.payload["text"] for event in events if event.kind == "comment"] == [
+        "Why is it slow?"
+    ]
+    assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER]
+    assert board.factory.tickets.awaiting_worker(project.id, ticket, session_id=worker)
+    assert written == []
+
+    # The retry saves the reply once and settles the handoff with it.
+    monkeypatch.setattr(ticket_store, "_awaiting_events", awaiting)
+    reply()
+    events = board.factory.tickets.list_events(project.id, ticket, limit=100).items
+    comments = [event for event in events if event.kind == "comment"]
+    assert [event.payload["text"] for event in comments] == [
+        "Why is it slow?",
+        "The cache was cold.",
+    ]
+    assert comments[1].payload["audience"] == "human"
+    assert comments[0].payload[ticket_store.HANDOFF_PAYLOAD_KEY] == {
+        "pending": [],
+        "answered": [worker],
+    }
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED, NOTIFICATION_PENDING]
+    assert not board.factory.tickets.awaiting_worker(project.id, ticket)
+    stored = board.factory.tickets.get_ticket(project.id, ticket)
+    assert stored is not None and stored.comment_count == 2
+    assert written == [None]
 
 
 @pytest.mark.asyncio
