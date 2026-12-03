@@ -204,6 +204,7 @@ export function FactoryTeamDialog({
                 identities={all}
                 access={access}
                 reviewerSupported={reviewerSupported}
+                reviewerIdentityId={identities.data?.reviewer_identity_id ?? null}
               />
               {pane === MANDATE && (
                 <MandateEditor projectId={projectId} settings={settings} access={access} />
@@ -895,11 +896,13 @@ function RoutingChoices({
   identities,
   access,
   reviewerSupported,
+  reviewerIdentityId,
 }: {
   projectId: string;
   identities: ProjectIdentity[];
   access: TeamAccess;
   reviewerSupported: boolean;
+  reviewerIdentityId: string | null;
 }) {
   const { refresh, cacheAssignment } = useTeamCache(projectId);
   const router = useMutation({
@@ -942,7 +945,7 @@ function RoutingChoices({
           <select
             aria-label="Reviews changes"
             className="rounded-md border bg-background p-2"
-            value={identities.find((identity) => identity.reviewer)?.id ?? ""}
+            value={reviewerIdentityId ?? ""}
             disabled={!access.owner || reviewer.isPending}
             onChange={(event) => reviewer.mutate(event.target.value)}
           >

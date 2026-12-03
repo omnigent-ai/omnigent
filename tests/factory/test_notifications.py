@@ -774,30 +774,6 @@ async def test_without_a_review_stage_a_move_isnt_handed_off(board: _Board) -> N
 
 
 @pytest.mark.asyncio
-async def test_with_several_reviewers_review_goes_to_the_first_one_only(board: _Board) -> None:
-    project = board.project()
-    board.lead(project)
-    first = board.role(project, "First reviewer")
-    second = board.role(project, "Second reviewer")
-    worker = board.session(project)
-    board.factory.settings.update(
-        project.id, actor_user_id=OWNER, changes=reviewer_settings([first.id, second.id])
-    )
-    project = board.factory.project(project.id)
-    assert project is not None
-    reviewing, also_listed = first.active_session_id, second.active_session_id
-    assert reviewing is not None and also_listed is not None
-    ticket = board.ticket(project, worker, reviewing, also_listed)
-    tickets.update_ticket(board.factory, board.agent(project, worker), ticket, stage_id="review")
-    board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
-    await board.worker.run_pass()
-    handoff, relayed = board.sent.turns
-    assert (handoff.session_id, handoff.automatic) == (reviewing, "ticket_update")
-    assert relayed.session_id == reviewing and "Ready: commit abc1234." in relayed.text
-    assert also_listed not in board.sent.to()
-
-
-@pytest.mark.asyncio
 async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) -> None:
     project = board.project()
     board.lead(project)
@@ -814,7 +790,8 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     ticket = board.ticket(project, worker, reviewing, also_listed)
     tickets.update_ticket(board.factory, board.agent(project, worker), ticket, stage_id="review")
     await board.worker.run_pass()
-    assert board.sent.to() == [reviewing]
+    [handoff] = board.sent.turns
+    assert (handoff.session_id, handoff.automatic) == (reviewing, "ticket_update")
     # A worker's comment still goes to the first reviewer, but the second reviewer's
     # doesn't, just as the first reviewer's own comments don't.
     board.comment(project, ticket, "Ready: commit abc1234.", by=worker)

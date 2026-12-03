@@ -1556,6 +1556,19 @@ describe("Factory routing and opt-in", () => {
       const recorded = serve({
         owned: true,
         override: (method, path) => {
+          if (method === "GET" && path === `${PROJECT}/identities` && !written) {
+            return [
+              200,
+              {
+                object: "list",
+                data: [LEAD, { ...DESIGNER, reviewer: true }, REVIEWER],
+                next_cursor: null,
+                router_identity_id: "orchestrator",
+                reviewer_identity_id: REVIEWER_ID,
+                reviewer_identity_ids: [REVIEWER_ID, DESIGNER_ID],
+              },
+            ];
+          }
           if (method === "PUT") written = true;
           return failRefresh && written && method === "GET" && path === `${PROJECT}/identities`
             ? [503, { error: { message: "Team unavailable" } }]
@@ -1564,6 +1577,9 @@ describe("Factory routing and opt-in", () => {
       });
       renderHome();
       const dialog = await openTeam();
+      expect(within(dialog).getByRole("combobox", { name: "Reviews changes" })).toHaveValue(
+        REVIEWER_ID,
+      );
       fireEvent.change(within(dialog).getByRole("combobox", { name: "Reviews changes" }), {
         target: { value: DESIGNER_ID },
       });

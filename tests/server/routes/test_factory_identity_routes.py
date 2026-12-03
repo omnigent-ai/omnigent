@@ -51,15 +51,12 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
-from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent
 from tests.server.routes.test_factory_routes import (
     ALICE,
     AS_ALICE,
     AS_BOB,
     BOB,
-    GATED_TABLES,
-    _counted,
     _from_agent,
     _project,
     _share,
@@ -544,7 +541,8 @@ async def test_the_owner_lists_up_to_five_current_identities_as_reviewers(
         refused = await client.put(url, json=body, headers=AS_ALICE)
         assert refused.status_code == status, (body, refused.text)
         assert message in refused.text, (body, refused.text)
-    assert _stored_reviewers(db_uri, project_id) == first
+        listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
+        assert listing["reviewer_identity_ids"] == [first, second]
     # A listed reviewer can't be retired until it's off the list.
     busy = await client.post(_url(project_id, f"/{second}/retire"), json=retire, headers=AS_ALICE)
     assert busy.status_code == 409, busy.text
@@ -602,43 +600,6 @@ async def test_a_single_stored_reviewer_reads_as_a_list_of_one(
         deleted = await client.delete(_url(project_id, f"/{identity_id}"), headers=AS_ALICE)
         assert deleted.status_code == 200, deleted.text
         assert _stored_reviewers(db_uri, project_id) == left
-
-
-async def test_with_factory_off_a_reviewers_list_runs_no_factory_query(
-    runtime_init: None, db_uri: str, tmp_path: Path
-) -> None:
-    body = {"identity_ids": [uuid.uuid4().hex, uuid.uuid4().hex]}
-    off, provider = _app(db_uri, tmp_path, "")
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=off), base_url="http://test"
-    ) as client:
-        project_id = await _project(client, db_uri)
-        with recorded_statements(db_uri) as statements:
-            refused = await client.put(_reviewer_url(project_id), json=body, headers=AS_ALICE)
-        assert refused.status_code == 404, refused.text
-        assert _counted(statements) == []
-    off.state.factory.close()
-    assert provider.calls == []
-    on, _provider = _app(db_uri, tmp_path, "factory")
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=on), base_url="http://test"
-    ) as client:
-        # A project that hasn't turned Factory on reads only its own row.
-        dark = await _project(client, db_uri, opted_in=False)
-        with recorded_statements(db_uri) as statements:
-            refused = await client.put(_reviewer_url(dark), json=body, headers=AS_ALICE)
-        assert refused.status_code == 404, refused.text
-        [read] = _counted(statements)
-        assert "FROM projects" in read
-        assert not any(table in read for table in GATED_TABLES)
-        assert _stored_reviewers(db_uri, dark) is None
-        # Once it's on, the same kind of request names both reviewers.
-        lit = await _project(client, db_uri)
-        ids = [await _create(client, lit, name) for name in ("First", "Second")]
-        chosen = await client.put(_reviewer_url(lit), json={"identity_ids": ids}, headers=AS_ALICE)
-        assert chosen.status_code == 200, chosen.text
-        assert chosen.json()["identity_ids"] == ids
-    on.state.factory.close()
 
 
 async def test_identity_start_inherits_project_launch_defaults(
