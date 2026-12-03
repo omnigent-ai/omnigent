@@ -94,7 +94,7 @@ def test_a_record_written_through_the_api_reaches_an_open_space_within_seconds(
     base = spaces_server
     space_id, revision_id = _publish_notes_space(base)
     page.goto(f"{base}/space/{space_id}")
-    frame = page.frame_locator("iframe[sandbox]")
+    frame = page.frame_locator("iframe[sandbox]").frame_locator("iframe[sandbox]")
     expect(frame.locator("#status")).to_have_text("Live", timeout=_UI_MS)
 
     for text in ("first note", "second note"):
