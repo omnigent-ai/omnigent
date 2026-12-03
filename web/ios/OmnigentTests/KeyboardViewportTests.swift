@@ -94,6 +94,7 @@ final class KeyboardViewportTests: XCTestCase {
       coordinator.detach()
       content.removeScriptMessageHandler(forName: "omnigentNative")
       content.removeScriptMessageHandler(forName: "viewportTest")
+      content.removeScriptMessageHandler(forName: "safeAreaTest")
       webView.removeFromSuperview()
     }
     let published = expectation(description: "geometry in each new document")
@@ -112,10 +113,26 @@ final class KeyboardViewportTests: XCTestCase {
       }
     }
     content.add(receiver, name: "viewportTest")
+    let safeArea = expectation(description: "safe area in the new document")
+    safeArea.assertForOverFulfill = false
+    let safeAreaReceiver = ViewportMessageReceiver { message in
+      guard let body = message.body as? [String: Any], let page = body["page"] as? String else {
+        XCTFail("Missing native safe area")
+        return
+      }
+      let insets = webView.safeAreaInsets
+      XCTAssertEqual(body["top"] as? Double, Double(insets.top))
+      XCTAssertEqual(body["right"] as? Double, Double(insets.right))
+      XCTAssertEqual(body["bottom"] as? Double, Double(insets.bottom))
+      XCTAssertEqual(body["left"] as? Double, Double(insets.left))
+      XCTAssertEqual(body["covered"] as? [Bool], [true, true], "Every viewport tag needs cover")
+      if page.hasSuffix("/next") { safeArea.fulfill() }
+    }
+    content.add(safeAreaReceiver, name: "safeAreaTest")
     // Prime the native cache before either document has a bridge.
     webView.emitKeyboardViewport()
     coordinator.load(url, in: webView)
-    await fulfillment(of: [published], timeout: 30)
+    await fulfillment(of: [published, safeArea], timeout: 30)
   }
 
   func testNativePanLockLeavesInnerScrollersAndOtherDocumentsScrollable() {
@@ -174,7 +191,10 @@ private final class PendingViewportResources: NSObject, WKURLSchemeHandler {
     guard !url.path.hasSuffix("slow.png") else { return }
     pages += 1
     let html = """
-      <!doctype html><html><head></head><body>
+      <!doctype html><html><head>
+      <meta name="viewport" content="width=device-width">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      </head><body>
       <img src="/slow.png">
       <script>
         const publish = () => {
@@ -183,6 +203,14 @@ private final class PendingViewportResources: NSObject, WKURLSchemeHandler {
         };
         window.omnigentNative.onKeyboardViewportChanged(publish);
         publish();
+        document.addEventListener("DOMContentLoaded", () => {
+          window.omnigentNative.onSafeAreaInsets((insets) => {
+            const covered = Array.from(document.querySelectorAll('meta[name="viewport"]'),
+              (meta) => meta.content.includes("viewport-fit=cover"));
+            window.webkit.messageHandlers.safeAreaTest.postMessage(
+              { ...insets, covered, page: location.pathname });
+          });
+        });
       </script></body></html>
       """
     urlSchemeTask.didReceive(

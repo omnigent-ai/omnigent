@@ -9,9 +9,7 @@
 // into `--omnigent-inset-top` / `--omnigent-inset-bottom`, which `<PageScroll>`
 // and the scoped iOS rules read.
 //
-// It also mirrors the shell's UIKit safe area onto `--omnigent-ios-safe-area-*`,
-// which index.css folds into `--omnigent-safe-*` with `max()`. That keeps the
-// insets when the page loses `viewport-fit=cover` and `env()` reads 0.
+// It also mirrors UIKit's safe area onto `--omnigent-ios-safe-area-*` (max()ed with env()).
 //
 // No-op off the iOS shell: the size vars keep their `0px` defaults, so the same
 // inset variables resolve to plain `env(safe-area-*)` (browser, Electron).

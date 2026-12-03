@@ -88,10 +88,6 @@ const queryClient = new QueryClient({
   },
 });
 
-// A hosting page may drop `viewport-fit=cover`, so the iOS shell's measured safe
-// area must reach the embed too. The scope root inherits it from <html>.
-initNativeInsets();
-
 export type { SidebarConfig } from "./appConfig";
 
 export interface OmnigentAppProps extends OmnigentHostConfig {
@@ -184,6 +180,10 @@ function OmnigentProviders({
     void resolveIdentity();
     return null;
   });
+
+  // A hosting page may drop `viewport-fit=cover`, so the iOS shell's measured safe
+  // area must reach the embed too. The scope root inherits it from <html>.
+  useEffect(() => initNativeInsets(), []);
 
   // Register the theme wrapper as the Radix portal container so overlays land
   // inside the themed subtree (and clear it on unmount). It's the inner div —

@@ -166,12 +166,8 @@ struct OmnigentWebView: UIViewRepresentable {
         }
         metas.forEach(coverViewport);
       };
-      // A workspace-hosted page reassigns the whole `content` attribute after it
-      // mounts, dropping `viewport-fit=cover` — and with it every
-      // `env(safe-area-inset-*)` the web layer pads with, so content lands under the
-      // status bar. One-shot injection isn't enough: the host rewrites again on its
-      // own re-renders, so re-assert whenever the token goes missing. WebKit applies
-      // the most recently processed viewport tag, so every tag must carry it.
+      // Host pages rewrite or add viewport tags on re-render, dropping `viewport-fit=cover`
+      // and zeroing env() insets. Re-assert it on every tag; WebKit applies the last one.
       const hasViewportFitCover = (meta) => {
         const content = (meta.getAttribute("content") || "").toLowerCase();
         return content.split(" ").join("").includes("viewport-fit=cover");
