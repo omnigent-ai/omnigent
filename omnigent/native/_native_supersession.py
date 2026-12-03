@@ -8,6 +8,7 @@ viewers need an explicit notice and redirect.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import urllib.parse
 from collections.abc import Mapping
@@ -19,6 +20,10 @@ from omnigent.entities.conversation import USER_SESSION_TITLE_MAX_CHARS
 _logger = logging.getLogger(__name__)
 
 _PROJECT_CREATE_FIELDS = ("project_id", "workspace", "git")
+
+# A few tries ride out transient server errors while reporting the completed move.
+_REDIRECT_POST_ATTEMPTS = 3
+_REDIRECT_RETRY_SECONDS = 1.0
 
 
 def clear_replacement_create_body(
@@ -76,6 +81,26 @@ def unfiled_clear_replacement_body(
     return {key: value for key, value in create_body.items() if key not in _PROJECT_CREATE_FIELDS}
 
 
+def supersession_notice_text(
+    new_session_id: str,
+    *,
+    outcome: str = "This conversation was ended by `/clear`.",
+    link_text: str = "the new chat",
+) -> str:
+    """
+    Return the notice a superseded session keeps, linking to its successor.
+
+    :param new_session_id: Conversation the work moved to, e.g. ``"conv_new"``.
+    :param outcome: Sentence saying what happened to this conversation.
+    :param link_text: Text of the link to the successor.
+    :returns: Markdown notice text.
+    """
+    return (
+        f"{outcome} Continue in [{link_text}](/c/{new_session_id}). "
+        "You can also send a message here to resume this conversation."
+    )
+
+
 async def post_clear_supersession(
     client: httpx.AsyncClient,
     *,
@@ -98,7 +123,10 @@ async def post_clear_supersession(
        the durable record — it survives reconnects.
     3. A transient ``external_session_superseded`` event the server
        republishes as ``session.superseded``, so a client *actively*
-       viewing the old conversation auto-redirects to the new one.
+       viewing the old conversation auto-redirects to the new one. It
+       also attempts to end the old session's ``/loop`` timers. A server error
+       (a 5xx reply) is retried up to ``_REDIRECT_POST_ATTEMPTS`` times;
+       loop cleanup failures are logged server-side and do not refuse the redirect.
 
     Each failure is logged and swallowed: the rotation has already
     completed and reset forwarder state, and a notification error must
@@ -135,11 +163,7 @@ async def post_clear_supersession(
             exc_info=True,
             extra={"session_id": old_session_id},
         )
-    notice = (
-        "This conversation was ended by `/clear`. "
-        f"Continue in [the new chat](/c/{new_session_id}). "
-        "You can also send a message here to resume this conversation."
-    )
+    notice = supersession_notice_text(new_session_id)
     try:
         item_resp = await client.post(
             events_path,
@@ -164,20 +188,30 @@ async def post_clear_supersession(
             exc_info=True,
             extra={"session_id": old_session_id},
         )
-    try:
-        event_resp = await client.post(
-            events_path,
-            json={
-                "type": "external_session_superseded",
-                "data": {"target_conversation_id": new_session_id},
-            },
-        )
-        event_resp.raise_for_status()
-    except httpx.HTTPError:
-        _logger.warning(
-            "Failed to post /clear supersession redirect event; old_session=%s new_session=%s",
-            old_session_id,
-            new_session_id,
-            exc_info=True,
-            extra={"session_id": old_session_id},
-        )
+    for attempt in range(1, _REDIRECT_POST_ATTEMPTS + 1):
+        try:
+            event_resp = await client.post(
+                events_path,
+                json={
+                    "type": "external_session_superseded",
+                    "data": {"target_conversation_id": new_session_id},
+                },
+            )
+            event_resp.raise_for_status()
+            return
+        except httpx.HTTPError as exc:
+            _logger.warning(
+                "Failed to post /clear supersession redirect event; old_session=%s new_session=%s",
+                old_session_id,
+                new_session_id,
+                exc_info=True,
+                extra={"session_id": old_session_id},
+            )
+            # Only a server error may clear up: a refusal won't, and an unreachable
+            # server would hold the bridge's poll loop for a timeout on every try.
+            server_error = (
+                isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500
+            )
+            if not server_error or attempt == _REDIRECT_POST_ATTEMPTS:
+                return
+        await asyncio.sleep(_REDIRECT_RETRY_SECONDS)

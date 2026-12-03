@@ -1,0 +1,392 @@
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  createSpaceComment,
+  getSpace,
+  getSpaceContent,
+  getSpaceSessionStatus,
+  listSpaceComments,
+} from "@/spaces/api/spaceApi";
+import type { SpaceFrameProps } from "@/spaces/host/SpaceFrame";
+import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
+import { SpaceView } from "./SpaceView";
+import { renderWithSpaces, spaceFixture } from "./testUtils";
+import type * as SpaceApiModule from "@/spaces/api/spaceApi";
+
+vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SpaceApiModule>()),
+  getSpace: vi.fn(),
+  getSpaceContent: vi.fn(),
+  getSpaceSessionStatus: vi.fn(),
+  listSpaceComments: vi.fn(),
+  createSpaceComment: vi.fn(),
+}));
+let frameProps: SpaceFrameProps | null = null;
+vi.mock("@/spaces/host/SpaceFrame", () => ({
+  SpaceFrame: (props: SpaceFrameProps) => {
+    frameProps = props;
+    return <div data-testid="space-frame">{props.content.html}</div>;
+  },
+}));
+
+const BOARD = spaceFixture({ id: "board" });
+
+function renderView(space = BOARD, onReloadSpace = vi.fn()) {
+  renderWithSpaces(
+    <SpaceView
+      space={space}
+      sessionId="conv_1"
+      onReloadSpace={onReloadSpace}
+      toolbarTarget={null}
+      renderToolbar={(commentsButton) => commentsButton}
+    />,
+  );
+  return onReloadSpace;
+}
+
+beforeEach(() => {
+  frameProps = null;
+  vi.mocked(getSpaceContent).mockResolvedValue({
+    revision_id: "rev-1",
+    html: "<p>board</p>",
+    sdk_version: SPACE_SDK_VERSION,
+    capabilities: ["data.read"],
+  });
+  vi.mocked(listSpaceComments).mockResolvedValue({ items: [], canComment: true });
+});
+afterEach(() => vi.clearAllMocks());
+
+describe("a space beside a session", () => {
+  it("runs its published page, sending its work to the session beside it", async () => {
+    renderView();
+    expect(await screen.findByTestId("space-frame")).toHaveTextContent("<p>board</p>");
+    expect(frameProps?.sessionId).toBe("conv_1");
+    await waitFor(() => expect(frameProps?.onAddComment).toBeDefined());
+  });
+
+  it("loads the newer version as soon as the page learns one is published", async () => {
+    const onReload = renderView();
+    await screen.findByTestId("space-frame");
+    act(() => frameProps?.onRevisionChanged());
+    expect(onReload).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByText(/A newer version of this space was published\. Loading it…/),
+    ).toBeVisible();
+    // The button stays for a reload that did not bring the new version.
+    fireEvent.click(screen.getByRole("button", { name: "Load new version" }));
+    expect(onReload).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the previous version running while a newly published one loads", async () => {
+    const { rerender } = renderWithSpaces(
+      <SpaceView
+        space={BOARD}
+        sessionId="conv_1"
+        onReloadSpace={vi.fn()}
+        toolbarTarget={null}
+        renderToolbar={(commentsButton) => commentsButton}
+      />,
+    );
+    expect(await screen.findByTestId("space-frame")).toHaveTextContent("<p>board</p>");
+    let finish: (content: Awaited<ReturnType<typeof getSpaceContent>>) => void = () => {};
+    vi.mocked(getSpaceContent).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    rerender(
+      <SpaceView
+        space={{ ...BOARD, published_revision: "rev-2" }}
+        sessionId="conv_1"
+        onReloadSpace={vi.fn()}
+        toolbarTarget={null}
+        renderToolbar={(commentsButton) => commentsButton}
+      />,
+    );
+    // No "Loading space…" in between: the old page stays, with a quiet note.
+    expect(screen.queryByText("Loading space…")).toBeNull();
+    expect(screen.getByTestId("space-frame")).toHaveTextContent("<p>board</p>");
+    expect(screen.getByText("Updating to the new version…")).toBeVisible();
+    await act(async () => {
+      finish({
+        revision_id: "rev-2",
+        html: "<p>new look</p>",
+        sdk_version: SPACE_SDK_VERSION,
+        capabilities: ["data.read"],
+      });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("space-frame")).toHaveTextContent("<p>new look</p>"),
+    );
+    expect(screen.queryByText("Updating to the new version…")).toBeNull();
+  });
+
+  it("waits for another space's own page instead of showing the previous space's", async () => {
+    const { rerender } = renderWithSpaces(
+      <SpaceView
+        space={BOARD}
+        sessionId="conv_1"
+        onReloadSpace={vi.fn()}
+        toolbarTarget={null}
+        renderToolbar={(commentsButton) => commentsButton}
+      />,
+    );
+    await screen.findByTestId("space-frame");
+    vi.mocked(getSpaceContent).mockReturnValueOnce(new Promise(() => {}));
+    rerender(
+      <SpaceView
+        space={spaceFixture({ id: "other" })}
+        sessionId="conv_1"
+        onReloadSpace={vi.fn()}
+        toolbarTarget={null}
+        renderToolbar={(commentsButton) => commentsButton}
+      />,
+    );
+    expect(screen.getByText("Loading space…")).toBeVisible();
+    expect(screen.queryByTestId("space-frame")).toBeNull();
+  });
+
+  it("opens the comments beside it, starting from a selection", async () => {
+    renderView();
+    await waitFor(() => expect(frameProps?.onAddComment).toBeDefined());
+    act(() =>
+      frameProps?.onAddComment?.({
+        text: "Ship it",
+        occurrence: 1,
+        rect: { x: 0, y: 0, width: 1, height: 1 },
+      }),
+    );
+    expect(screen.getByRole("button", { name: "Comments" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByPlaceholderText("Add a comment…")).toBeInTheDocument();
+  });
+
+  it("keeps a comment whose save failed in the panel, with its selection, to try again", async () => {
+    vi.mocked(createSpaceComment).mockRejectedValueOnce(new Error("The server is unreachable"));
+    renderView();
+    await waitFor(() => expect(frameProps?.onAddComment).toBeDefined());
+    act(() =>
+      frameProps?.onAddComment?.({
+        text: "Ship it",
+        occurrence: 1,
+        rect: { x: 0, y: 0, width: 1, height: 1 },
+      }),
+    );
+    const field = screen.getByPlaceholderText("Add a comment…");
+    fireEvent.change(field, { target: { value: "Move it to Done" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add Comment" }));
+
+    await waitFor(() => expect(createSpaceComment).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByText(/The server is unreachable/)).toBeInTheDocument());
+    // The text and the selection it was on are still there.
+    expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Move it to Done");
+    expect(screen.getByText("Ship it")).toBeInTheDocument();
+
+    vi.mocked(createSpaceComment).mockResolvedValueOnce({
+      id: "c1",
+      body: "Move it to Done",
+      status: "draft",
+      anchor: { text: "Ship it", label: null, ref: null, occurrence: 1 },
+      createdBy: BOARD.viewer_id,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add Comment" }));
+    await waitFor(() => expect(createSpaceComment).toHaveBeenCalledTimes(2));
+    const [first, retry] = vi.mocked(createSpaceComment).mock.calls;
+    expect(retry).toEqual(first);
+  });
+
+  it.each([
+    ["other text", "Launch date", 1],
+    ["the same text elsewhere", "Ship it", 2],
+  ])(
+    "leaves a newer draft on %s alone when an earlier comment finishes saving",
+    async (_case, nextText, nextOccurrence) => {
+      let finish: (() => void) | undefined;
+      vi.mocked(createSpaceComment).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () =>
+              resolve({
+                id: "c1",
+                body: "Move it to Done",
+                status: "draft",
+                anchor: { text: "Ship it", label: null, ref: null, occurrence: 1 },
+                createdBy: BOARD.viewer_id,
+                createdAt: 1,
+                updatedAt: 1,
+              });
+          }),
+      );
+      renderView();
+      await waitFor(() => expect(frameProps?.onAddComment).toBeDefined());
+      const select = (text: string, occurrence = 1) =>
+        act(() =>
+          frameProps?.onAddComment?.({
+            text,
+            occurrence,
+            rect: { x: 0, y: 0, width: 1, height: 1 },
+          }),
+        );
+      select("Ship it");
+      fireEvent.change(screen.getByPlaceholderText("Add a comment…"), {
+        target: { value: "Move it to Done" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Add Comment" }));
+      await waitFor(() => expect(createSpaceComment).toHaveBeenCalledTimes(1));
+
+      // While it saves, the viewer selects other text and starts the next comment.
+      select(nextText, nextOccurrence);
+      fireEvent.change(screen.getByPlaceholderText("Add a comment…"), {
+        target: { value: "Check this" },
+      });
+      await act(async () => finish?.());
+
+      expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Check this");
+    },
+  );
+
+  it("keeps the draft read-only while its comment saves, so finishing can't erase newer text", async () => {
+    let finish: ((saved: boolean) => void) | undefined;
+    vi.mocked(createSpaceComment).mockImplementationOnce(
+      () =>
+        new Promise((resolve, reject) => {
+          finish = (saved) =>
+            saved
+              ? resolve({
+                  id: "c1",
+                  body: "Move it to Done",
+                  status: "draft",
+                  anchor: { text: "Ship it", label: null, ref: null, occurrence: 1 },
+                  createdBy: BOARD.viewer_id,
+                  createdAt: 1,
+                  updatedAt: 1,
+                })
+              : reject(new Error("offline"));
+        }),
+    );
+    renderView();
+    await waitFor(() => expect(frameProps?.onAddComment).toBeDefined());
+    act(() =>
+      frameProps?.onAddComment?.({
+        text: "Ship it",
+        occurrence: 1,
+        rect: { x: 0, y: 0, width: 1, height: 1 },
+      }),
+    );
+    const box = screen.getByPlaceholderText("Add a comment…");
+    fireEvent.change(box, { target: { value: "Move it to Done" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add Comment" }));
+    await waitFor(() => expect(createSpaceComment).toHaveBeenCalledTimes(1));
+
+    // Same selection: the text can't change and a second Add can't be sent while it saves.
+    expect(box).toHaveAttribute("readonly");
+    expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(createSpaceComment).toHaveBeenCalledTimes(1);
+
+    await act(async () => finish?.(false));
+    // A failed save gives the text back to edit.
+    expect(box).not.toHaveAttribute("readonly");
+    expect(box).toHaveValue("Move it to Done");
+  });
+
+  it("loads the page again with what the viewer may do after their access changes", async () => {
+    const reader = spaceFixture({
+      id: "board",
+      permissions: { read: true, write_data: false, publish: false, manage: false },
+    });
+    vi.mocked(getSpaceContent)
+      .mockResolvedValueOnce({
+        revision_id: "rev-1",
+        html: "<p>board</p>",
+        sdk_version: SPACE_SDK_VERSION,
+        capabilities: ["data.read"],
+      })
+      .mockResolvedValueOnce({
+        revision_id: "rev-1",
+        html: "<p>board</p>",
+        sdk_version: SPACE_SDK_VERSION,
+        capabilities: ["data.read", "data.write"],
+      });
+    const view = renderWithSpaces(
+      <SpaceView
+        space={reader}
+        sessionId="conv_1"
+        onReloadSpace={vi.fn()}
+        toolbarTarget={null}
+        renderToolbar={(commentsButton) => commentsButton}
+      />,
+    );
+    await waitFor(() => expect(frameProps?.content.capabilities).toEqual(["data.read"]));
+
+    view.rerender(
+      <SpaceView
+        space={{ ...reader, permissions: { ...reader.permissions, write_data: true } }}
+        sessionId="conv_1"
+        onReloadSpace={vi.fn()}
+        toolbarTarget={null}
+        renderToolbar={(commentsButton) => commentsButton}
+      />,
+    );
+    await waitFor(() =>
+      expect(frameProps?.content.capabilities).toEqual(["data.read", "data.write"]),
+    );
+    expect(getSpaceContent).toHaveBeenCalledTimes(2);
+  });
+
+  it("explains a page written for a newer SDK", async () => {
+    vi.mocked(getSpaceContent).mockResolvedValue({
+      revision_id: "rev-1",
+      html: "",
+      sdk_version: SPACE_SDK_VERSION + 1,
+      capabilities: [],
+    });
+    renderView();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "This space needs a newer version of Omnigent",
+    );
+    expect(screen.queryByTestId("space-frame")).toBeNull();
+  });
+});
+
+describe("a space with nothing published", () => {
+  const draft = spaceFixture({ id: "draft", published_revision: null });
+
+  it.each([
+    ["running", "Building your space…"],
+    ["needs_input", "Your space session is waiting for you."],
+    ["unknown", /may still be working on it; not all of its sessions could be checked/],
+    ["interrupted", "Your space session stopped"],
+    ["idle", "Tell this session what it should build."],
+  ])("shows a %s space session's state", async (status, text) => {
+    vi.mocked(getSpaceSessionStatus).mockResolvedValue({ sessionId: "conv_1", status });
+    vi.mocked(getSpace).mockResolvedValue(draft);
+    renderView(draft);
+    expect(await screen.findByText(text)).toBeInTheDocument();
+  });
+
+  it("tells viewers who can't edit that the owner hasn't published it", async () => {
+    vi.mocked(getSpaceSessionStatus).mockResolvedValue({ sessionId: null, status: "none" });
+    const viewOnly = { ...draft, permissions: { ...draft.permissions, publish: false } };
+    vi.mocked(getSpace).mockResolvedValue(viewOnly);
+    renderView(viewOnly);
+    expect(
+      await screen.findByText("The space’s owner hasn’t published a version yet."),
+    ).toBeInTheDocument();
+  });
+
+  it("reloads the space once a version is published", async () => {
+    vi.mocked(getSpaceSessionStatus).mockResolvedValue({
+      sessionId: "conv_1",
+      status: "running",
+    });
+    vi.mocked(getSpace).mockResolvedValue({ ...draft, published_revision: "rev-2" });
+    const onReload = renderView(draft);
+    await waitFor(() => expect(onReload).toHaveBeenCalled());
+  });
+});
