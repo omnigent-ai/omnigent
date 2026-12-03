@@ -19,8 +19,14 @@ SLOW_REQUEST_ENV = "OMNIGENT_SLOW_REQUEST_LOG_S"
 DEFAULT_SLOW_REQUEST_S = 5.0
 # At most one line per route in this window; the next line counts the rest.
 _PER_ROUTE_INTERVAL_S = 60.0
-# Routes that wait on purpose: a policy check can park until a person approves.
-_LONG_POLL_ROUTE_SUFFIXES = ("/policies/evaluate",)
+# Routes that wait on purpose until a person answers: a parked policy check, a
+# harness's permission or elicitation request, and a Pi extension's dialog.
+_LONG_POLL_ROUTE_SUFFIXES = (
+    "/policies/evaluate",
+    "permission-request",
+    "elicitation-request",
+    "/pi-extension-ui",
+)
 
 
 def slow_request_threshold_s() -> float:

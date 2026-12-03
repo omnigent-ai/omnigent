@@ -54,11 +54,26 @@ def test_each_route_reports_at_most_once_a_minute_and_counts_the_rest(
     )
 
 
-def test_a_policy_check_waiting_for_a_person_is_not_slow() -> None:
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/v1/sessions/{session_id}/policies/evaluate",
+        "/v1/sessions/{session_id}/hooks/permission-request",
+        "/v1/sessions/{session_id}/hooks/native-permission-request",
+        "/v1/sessions/{session_id}/hooks/cursor-permission-request",
+        "/v1/sessions/{session_id}/hooks/codex-elicitation-request",
+        "/v1/sessions/{session_id}/hooks/antigravity-elicitation-request",
+        "/v1/sessions/{session_id}/hooks/pi-extension-ui",
+    ],
+)
+def test_a_request_waiting_for_a_person_is_not_slow(route: str) -> None:
     log = SlowRequestLog(5.0, clock=_Clock())
-    assert not log.observe(
-        "POST", "/v1/sessions/{session_id}/policies/evaluate", 300.0, 200, in_flight=1
-    )
+    assert not log.observe("POST", route, 300.0, 200, in_flight=1)
+
+
+def test_a_hook_that_does_not_wait_for_a_person_is_still_reported() -> None:
+    log = SlowRequestLog(5.0, clock=_Clock())
+    assert log.observe("POST", "/v1/sessions/{session_id}/hooks/route-turn", 9.0, 200, in_flight=1)
 
 
 @pytest.mark.parametrize(("raw", "expected"), [(None, 5.0), ("2.5", 2.5), ("0", 0.0), ("x", 5.0)])
