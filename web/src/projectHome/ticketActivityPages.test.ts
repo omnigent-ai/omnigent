@@ -56,10 +56,22 @@ describe("incremental ticket activity", () => {
 
   it("limits each catch-up batch to four reads without skipping a large backlog", async () => {
     const cached = cache();
+    const original = structuredClone(cached);
+    let fail = true;
     const readAfter = vi.fn(async (_position: number, after: string | null) => {
+      if (after !== null && fail) {
+        fail = false;
+        throw new Error("Temporary read failure");
+      }
       const position = after === null ? 6 : Number(after) + 1;
       return { data: [event(position)], next_cursor: String(position) };
     });
+    await expect(
+      readActivityPage({ cached, pageParam: null, loadsOlder: true, readPage: vi.fn(), readAfter }),
+    ).rejects.toThrow("Temporary read failure");
+    expect(readAfter).toHaveBeenCalledTimes(2);
+    expect(cached).toEqual(original);
+    readAfter.mockClear();
     const updated = await readActivityPage({
       cached,
       pageParam: null,

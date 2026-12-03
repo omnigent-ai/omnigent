@@ -289,6 +289,10 @@ describe("SharedSessionUpdates", () => {
     const leaderBefore = first.transport.watches.length;
     first.updates.setWatchedTickets([ticket], { force: true });
     expect(first.transport.watches).toHaveLength(leaderBefore + 1);
+    const beforeRemoval = first.transport.watches.length;
+    second.updates.setWatchedTickets([]);
+    expect(first.transport.watches).toHaveLength(beforeRemoval);
+    expect(first.transport.tickets).toEqual([ticket]);
   });
 
   it("merges ticket watches without evicting a previously acknowledged ticket at the cap", async () => {

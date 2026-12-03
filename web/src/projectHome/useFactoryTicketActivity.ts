@@ -38,7 +38,7 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
     enabled: info !== "loading" && !push.removed,
     refetchInterval: caughtUp ? false : 5000,
     refetchOnWindowFocus: false,
-    refetchOnMount: !incremental || !push.live,
+    refetchOnMount: true,
   });
   const catchUpAttempt = useRef<string | null>(null);
   const { refetch, isFetching } = query;

@@ -276,11 +276,9 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
   const queryClient = useQueryClient();
   useEffect(() => {
     if (lastPosition === undefined) return;
-    let cancelled = false;
     const laneKey = [...factoryKeys.board(projectId), "lane"];
     markTicketSeen(projectId, ticketId, lastPosition)
       .then(async ({ seen_position }) => {
-        if (cancelled) return;
         // A stale lane response must not restore a marker the server acknowledged.
         const interrupted = queryClient
           .getQueryCache()
@@ -291,25 +289,23 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
           queryKey: laneKey,
           predicate: (query) => interruptedKeys.has(query.queryHash),
         });
-        if (!cancelled) {
-          queryClient.setQueriesData<InfiniteData<LanePage>>(
-            { queryKey: laneKey },
-            (data) =>
-              data && {
-                ...data,
-                pages: data.pages.map((page) => ({
-                  ...page,
-                  unread: page.unread.filter(
-                    (id) =>
-                      id !== ticketId ||
-                      page.tickets.some(
-                        (ticket) => ticket.id === id && ticket.last_position > seen_position,
-                      ),
-                  ),
-                })),
-              },
-          );
-        }
+        queryClient.setQueriesData<InfiniteData<LanePage>>(
+          { queryKey: laneKey },
+          (data) =>
+            data && {
+              ...data,
+              pages: data.pages.map((page) => ({
+                ...page,
+                unread: page.unread.filter(
+                  (id) =>
+                    id !== ticketId ||
+                    page.tickets.some(
+                      (ticket) => ticket.id === id && ticket.last_position > seen_position,
+                    ),
+                ),
+              })),
+            },
+        );
         for (const { query, meta } of interrupted) {
           if (query.isActive()) {
             void query
@@ -317,16 +313,8 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
               .catch(() => undefined);
           }
         }
-        void queryClient.invalidateQueries({
-          queryKey: laneKey,
-          predicate: (query) =>
-            query.state.data === undefined && !interruptedKeys.has(query.queryHash),
-        });
       })
       // A read marker that doesn't stick leaves the dot; the ticket still reads fine.
       .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
   }, [projectId, ticketId, lastPosition, queryClient]);
 }

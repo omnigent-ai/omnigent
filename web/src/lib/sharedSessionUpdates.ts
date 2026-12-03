@@ -63,7 +63,9 @@ export interface UpdatesTransport {
   stop: () => void;
   isConnected: () => boolean;
   subscribeStatus: (listener: () => void) => () => void;
-  /** `force` re-sends an unchanged set, so the server restates it in a snapshot. */
+  /** Update sessions and tickets (capped at SERVER_MAX_WATCHED_TICKETS) atomically.
+   * `force` restates sessions; `forceTickets` re-acknowledges unchanged tickets.
+   */
   setWatched: (ids: string[], options?: WatchOptions) => void;
   /**
    * Whether the server was watching `id` when it sent the frame now being
@@ -712,7 +714,10 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     const previous = new Set(this.members.get(message.from) ?? []);
     const previousTickets = this.memberTickets.get(message.from) ?? [];
     const nextTickets = message.tickets ?? [];
-    const ticketChange = ticketWatchesKey(previousTickets) !== ticketWatchesKey(nextTickets);
+    const previousTicketKeys = new Set(previousTickets.map(ticketWatchKey));
+    const ticketAdded = nextTickets.some(
+      (ticket) => !previousTicketKeys.has(ticketWatchKey(ticket)),
+    );
     // Re-inserted last, so a set that no longer fits turns away its own tab.
     this.members.delete(message.from);
     this.members.set(message.from, message.ids);
@@ -721,7 +726,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     // socket's would, and every id of a tab that is only now joining.
     this.watchUnion(
       message.join === true || message.ids.some((id) => !previous.has(id)),
-      ticketChange || message.forceTickets === true,
+      ticketAdded || message.forceTickets === true,
     );
     if (!this.members.has(message.from)) return;
     this.post({

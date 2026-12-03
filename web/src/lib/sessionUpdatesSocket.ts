@@ -201,7 +201,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
    *
    * @param ids - Conversation ids currently displayed.
    * @param options - `force` re-sends an unchanged set, which makes the server
-   *   restate it in a snapshot.
+   *   restate it in a snapshot. `tickets` is capped at SERVER_MAX_WATCHED_TICKETS
+   *   and updates in the same message; `forceTickets` re-acknowledges unchanged ticket interests.
    */
   setWatched(ids: string[], options?: WatchOptions): void {
     const key = [...ids].sort().join(",");

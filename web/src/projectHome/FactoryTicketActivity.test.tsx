@@ -24,6 +24,10 @@ vi.mock("@/lib/factoryApi", async (original) => ({
 vi.mock("@/lib/ticketActivityUpdates", () => ({ watchTicketActivity: vi.fn() }));
 let pushFrame: ((frame: SessionUpdatesFrame) => void) | undefined;
 
+function acknowledge(position: number) {
+  pushFrame?.({ type: "ticket_activity", project_id: "project", ticket_id: "ticket", position });
+}
+
 const fetchEvents = vi.mocked(listTicketEvents);
 const observers: {
   callback: IntersectionObserverCallback;
@@ -184,26 +188,12 @@ describe("Factory activity paging", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10);
     });
-    act(() =>
-      pushFrame?.({
-        type: "ticket_activity",
-        project_id: "project",
-        ticket_id: "ticket",
-        position: 1,
-      }),
-    );
+    act(() => acknowledge(1));
     let refresh!: Promise<void>;
     act(() => {
       refresh = client.invalidateQueries({ queryKey: factoryKeys.ticket("project", "ticket") });
     });
-    act(() =>
-      pushFrame?.({
-        type: "ticket_activity",
-        project_id: "project",
-        ticket_id: "ticket",
-        position: 2,
-      }),
-    );
+    act(() => acknowledge(2));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(100);
     });
@@ -220,14 +210,7 @@ describe("Factory activity paging", () => {
     });
     expect(screen.getByText("Comment 2")).toBeInTheDocument();
     expect(fetchEvents).toHaveBeenCalledTimes(3);
-    act(() =>
-      pushFrame?.({
-        type: "ticket_activity",
-        project_id: "project",
-        ticket_id: "ticket",
-        position: 3,
-      }),
-    );
+    act(() => acknowledge(3));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);
     });
@@ -248,14 +231,7 @@ describe("Factory activity paging", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10);
     });
-    const ack = () =>
-      pushFrame?.({
-        type: "ticket_activity",
-        project_id: "project",
-        ticket_id: "ticket",
-        position: 1,
-      });
-    act(ack);
+    act(() => acknowledge(1));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15000);
     });
@@ -277,7 +253,7 @@ describe("Factory activity paging", () => {
       await vi.advanceTimersByTimeAsync(5100);
     });
     expect(fetchEvents).toHaveBeenCalledTimes(3);
-    act(ack);
+    act(() => acknowledge(1));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5100);
     });
@@ -287,7 +263,7 @@ describe("Factory activity paging", () => {
       await vi.advanceTimersByTimeAsync(5100);
     });
     expect(fetchEvents).toHaveBeenCalledTimes(4);
-    act(ack);
+    act(() => acknowledge(1));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5100);
     });
@@ -430,14 +406,7 @@ describe("Factory activity paging", () => {
       await vi.advanceTimersByTimeAsync(5100);
     });
     expect(fetchEvents).toHaveBeenCalledTimes(2);
-    act(() =>
-      pushFrame?.({
-        type: "ticket_activity",
-        project_id: "project",
-        ticket_id: "ticket",
-        position: 2,
-      }),
-    );
+    act(() => acknowledge(2));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15000);
     });
@@ -532,29 +501,47 @@ describe("Factory activity paging", () => {
     }
   });
 
-  it("does not patch lane caches from a marker response after the ticket closes", async () => {
-    let finishSeen!: (value: { ticket_id: string; seen_position: number }) => void;
-    vi.mocked(markTicketSeen).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finishSeen = resolve;
-        }),
-    );
-    fetchEvents.mockResolvedValue({ data: [entry(1)], next_cursor: null });
-    const { client, unmount } = open();
-    await screen.findByText("Comment 1");
-    const laneKey = [...factoryKeys.board("project"), "lane", "open"];
-    const stale = {
-      pages: [
-        { tickets: [{ id: "ticket", last_position: 1 }], unread: ["ticket"], next_cursor: null },
-      ],
-      pageParams: [null],
-    };
-    client.setQueryData(laneKey, stale);
-    unmount();
-    await act(async () => finishSeen({ ticket_id: "ticket", seen_position: 1 }));
-    expect(client.getQueryData(laneKey)).toBe(stale);
-  });
+  it.each([1, 2])(
+    "applies a late acknowledged marker after close while retaining newer activity (%s)",
+    async (lanePosition) => {
+      let finishSeen!: (value: { ticket_id: string; seen_position: number }) => void;
+      vi.mocked(markTicketSeen).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishSeen = resolve;
+          }),
+      );
+      fetchEvents.mockResolvedValue({ data: [entry(1)], next_cursor: null });
+      const { client, unmount } = open();
+      await screen.findByText("Comment 1");
+      const laneKey = [...factoryKeys.board("project"), "lane", "open"];
+      const stale = {
+        pages: [
+          {
+            tickets: [
+              { id: "ticket", last_position: lanePosition },
+              { id: "other", last_position: 1 },
+            ],
+            unread: ["ticket", "other"],
+            next_cursor: null,
+          },
+        ],
+        pageParams: [null],
+      };
+      client.setQueryData(laneKey, stale);
+      const updatesBefore = client.getQueryState(laneKey)?.dataUpdateCount ?? 0;
+      unmount();
+      await act(async () => finishSeen({ ticket_id: "ticket", seen_position: 1 }));
+      await waitFor(() =>
+        expect(client.getQueryState(laneKey)?.dataUpdateCount).toBeGreaterThan(updatesBefore),
+      );
+      await waitFor(() =>
+        expect(client.getQueryData<typeof stale>(laneKey)?.pages[0].unread).toEqual(
+          lanePosition > 1 ? ["ticket", "other"] : ["other"],
+        ),
+      );
+    },
+  );
 
   it("marks only rendered events read and retains unread dots beyond a partial legacy page", async () => {
     let resolvePage!: (page: { data: TicketEvent[]; next_cursor: string | null }) => void;

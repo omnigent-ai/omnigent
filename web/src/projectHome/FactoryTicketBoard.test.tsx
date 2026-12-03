@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys } from "@/lib/factoryApi";
@@ -265,6 +265,25 @@ async function openTicketCard() {
   fireEvent.click(card);
   return screen.findByTestId("factory-ticket-panel");
 }
+
+function captureSessionFrames() {
+  const listeners = new Set<(frame: SessionUpdatesFrame) => void>();
+  vi.spyOn(sessionUpdatesSocket, "subscribe").mockImplementation((listener) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  });
+  return (frame: SessionUpdatesFrame) => {
+    for (const listener of listeners) listener(frame);
+  };
+}
+
+beforeEach(() => {
+  vi.mocked(watchTicketActivity)
+    .mockReset()
+    .mockReturnValue(() => {});
+});
 
 afterEach(() => {
   cleanup();
@@ -544,13 +563,7 @@ describe("Factory project home gate", () => {
 
 describe("Factory ticket board levels", () => {
   it("hides revoked details and re-subscribes activity only after Try again succeeds", async () => {
-    const listeners = new Set<(frame: SessionUpdatesFrame) => void>();
-    vi.spyOn(sessionUpdatesSocket, "subscribe").mockImplementation((listener) => {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    });
+    const emitFrame = captureSessionFrames();
     let activity: ((frame: SessionUpdatesFrame) => void) | undefined;
     vi.mocked(watchTicketActivity).mockImplementation((_ticket, listener) => {
       activity = listener;
@@ -591,7 +604,7 @@ describe("Factory ticket board levels", () => {
         ticket_id: TICKET_ID,
       };
       activity?.(frame);
-      for (const listener of listeners) listener(frame);
+      emitFrame(frame);
     };
     act(removeTicket);
     expect(within(panel).queryByText("It loops after sign-in.")).not.toBeInTheDocument();
@@ -631,13 +644,7 @@ describe("Factory ticket board levels", () => {
   });
 
   it("purges a revoked ticket whose first detail read is still pending", async () => {
-    const listeners = new Set<(frame: SessionUpdatesFrame) => void>();
-    vi.spyOn(sessionUpdatesSocket, "subscribe").mockImplementation((listener) => {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    });
+    const emitFrame = captureSessionFrames();
     let finishDetail!: (reply: Reply) => void;
     let reads = 0;
     serve({
@@ -658,12 +665,11 @@ describe("Factory ticket board levels", () => {
     await waitFor(() => expect(reads).toBe(1));
     expect(within(panel).getByLabelText("Loading ticket")).toBeInTheDocument();
     act(() => {
-      for (const listener of listeners)
-        listener({
-          type: "ticket_removed",
-          project_id: PROJECT_ID,
-          ticket_id: TICKET_ID,
-        });
+      emitFrame({
+        type: "ticket_removed",
+        project_id: PROJECT_ID,
+        ticket_id: TICKET_ID,
+      });
     });
     await within(panel).findByRole("alert");
     await act(async () => {
