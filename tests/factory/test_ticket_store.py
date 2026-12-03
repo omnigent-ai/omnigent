@@ -1370,3 +1370,16 @@ def test_project_cleanup_bounds_rows_and_keeps_other_workspaces(
     }
     with workspace_scope(8):
         assert store.count_project_tickets(project) == 1
+
+
+def test_cleanup_count_is_capped_before_aggregation(
+    store: SqlAlchemyProjectTicketStore, project: str
+) -> None:
+    for index in range(3):
+        _create(store, project, f"Ticket {index}")
+    assert store.count_project_tickets(project, limit=1) == 1
+    assert store.count_project_tickets(project, limit=2) == 2
+    assert store.count_project_tickets(project) == 3
+    for invalid in (0, 5_001):
+        with pytest.raises(ValueError, match="limit"):
+            store.count_project_tickets(project, limit=invalid)

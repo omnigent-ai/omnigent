@@ -182,7 +182,6 @@ async def test_factory_project_deletion_requires_explicit_ticket_cleanup(
     db_uri: str,
     beta_doc_kind: str,
     namespace: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app, client = client_for("factory")
     project_id, other_id = await _create_project(client), await _create_project(client)
@@ -214,7 +213,7 @@ async def test_factory_project_deletion_requires_explicit_ticket_cleanup(
     before = _factory_rows(db_uri, project_id)
     response = await client.delete(f"/v1/projects/{project_id}")
     assert response.status_code == 409
-    assert "tickets first (1 remaining)" in response.text
+    assert "tickets first" in response.text
     assert _factory_rows(db_uri, project_id) == before
     preview = await client.post(f"/v1/projects/{project_id}/tickets:delete-all?dry_run=true")
     assert preview.status_code == 200 and preview.json()["remaining"] == 1
@@ -314,12 +313,17 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
             project_id, title=f"t{index}", description="", stage_id="open", actor=EventActor()
         )
 
-    # One batch can't clear 151 tickets, so the project stays and the client retries.
+    # DELETE cannot clear tickets; explicit cleanup precedes share-cleanup retries.
     first = await client.delete(f"/v1/projects/{project_id}")
     assert first.status_code == 409
     assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
+    progress = {"remaining": 151}
+    while progress["remaining"]:
+        cleared = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
+        assert cleared.status_code == 200, cleared.text
+        progress = cleared.json()
     second = await client.delete(f"/v1/projects/{project_id}")
-    if residual_shares:
+    if residual_shares >= 200:
         assert second.status_code == 409, second.text
         assert _factory_rows(db_uri, project_id)["project_shares"] == residual_shares - 200
         assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
@@ -468,6 +472,15 @@ async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
                     project_id, actor_user_id=OWNER, changes={"enabled": False}
                 )
                 app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+            from omnigent.server.auth import SharingMode
+
+            for mode in (SharingMode.OFF, SharingMode.READ_ONLY):
+                app.state.factory_sharing_mode = lambda mode=mode: mode
+                before = _factory_rows(db_uri, project_id)
+                refused = await client.post(cleanup_path, headers=manager)
+                assert refused.status_code in (403, 404)
+                assert _factory_rows(db_uri, project_id) == before
+            app.state.factory_sharing_mode = lambda: SharingMode.ON
             cleared = await client.post(cleanup_path, headers=manager)
             assert cleared.status_code == 200 and cleared.json()["remaining"] == 0
             assert app.state.factory.project(project_id).config["factory"]["enabled"] is (
@@ -631,8 +644,8 @@ async def test_project_delete_rechecks_tickets_before_removing_other_data(
     before = _factory_rows(db_uri, project_id)
     count = app.state.factory.tickets.count_project_tickets
 
-    def insert_after_count(target: str) -> int:
-        remaining = count(target)
+    def insert_after_count(target: str, *, limit: int = 5_000) -> int:
+        remaining = count(target, limit=limit)
         app.state.factory.tickets.create_ticket(
             target, title="Concurrent ticket", description="", stage_id="open", actor=EventActor()
         )

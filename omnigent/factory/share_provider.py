@@ -129,6 +129,14 @@ class SqlProjectShareProvider:
             return LEVEL_MANAGE
         if user_id is None or not factory_turned_on(self._settings.snapshot(project)):
             return None
+        return self.cleanup_level(project, user_id)
+
+    def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
+        """Read an existing grant for cleanup without opening encrypted role data."""
+        if project.user_id == user_id:
+            return LEVEL_MANAGE
+        if user_id is None:
+            return None
         with self._session("select_project_share") as session:
             row = session.get(SqlProjectShare, (current_workspace_id(), project.id, user_id))
             return row.level if row is not None and row.level in GRANTABLE_LEVELS else None

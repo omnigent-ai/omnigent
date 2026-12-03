@@ -301,11 +301,11 @@ def create_projects_router(
             project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
             if project is not None and "factory" in project.config:
                 remaining = await asyncio.to_thread(
-                    factory.tickets.count_project_tickets, project.id
+                    factory.tickets.count_project_tickets, project.id, limit=1
                 )
                 if remaining:
                     raise OmnigentError(
-                        f"Delete this project's tickets first ({remaining} remaining)",
+                        "Delete this project's tickets first",
                         code=ErrorCode.CONFLICT,
                     )
                 cleanup_users = await asyncio.to_thread(factory.project_cleanup_users, project)

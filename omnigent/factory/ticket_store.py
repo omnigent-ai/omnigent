@@ -1255,10 +1255,10 @@ class SqlAlchemyProjectTicketStore:
             deleted += self.delete_ticket(project_id, ticket.id)
         return DeleteProgress(deleted=deleted, has_more=page.next_cursor is not None)
 
-    def count_project_tickets(self, project_id: str) -> int:
-        """Count every ticket without opening any customer payload."""
+    def count_project_tickets(self, project_id: str, *, limit: int = 5_000) -> int:
+        """Count at most *limit* tickets without opening customer payloads."""
         with self._session("count_project_tickets") as session:
-            return count_project_tickets(session, project_id)
+            return count_project_tickets(session, project_id, limit=limit)
 
     def delete_project_ticket_batch(self, project_id: str) -> dict[str, int]:
         """Remove at most 5,000 rows, including activity, without decrypting them."""
@@ -1331,19 +1331,20 @@ class SqlAlchemyProjectTicketStore:
                 return
 
 
-def count_project_tickets(session: Session, project_id: str) -> int:
-    """Count tickets in the current workspace without decoding their fields."""
-    return (
-        session.scalar(
-            select(func.count())
-            .select_from(SqlProjectTicket)
-            .where(
-                SqlProjectTicket.workspace_id == current_workspace_id(),
-                SqlProjectTicket.project_id == project_id,
-            )
+def count_project_tickets(session: Session, project_id: str, *, limit: int = 5_000) -> int:
+    """Count a bounded page; *limit* is a lower bound when the page is full."""
+    if not 1 <= limit <= 5_000:
+        raise ValueError("ticket count limit must be between 1 and 5000")
+    page = (
+        select(SqlProjectTicket.id)
+        .where(
+            SqlProjectTicket.workspace_id == current_workspace_id(),
+            SqlProjectTicket.project_id == project_id,
         )
-        or 0
+        .limit(limit)
+        .subquery()
     )
+    return session.scalar(select(func.count()).select_from(page)) or 0
 
 
 _CHILDREN = (

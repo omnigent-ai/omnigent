@@ -927,16 +927,9 @@ class FactoryRuntime:
             return LEVEL_MANAGE
         if user_id is None or FACTORY_CONFIG_KEY not in project.config:
             return None
-        after: str | None = None
-        for _ in range(PROJECT_DELETE_MAX_BATCHES):
-            page = self.project_grants(project, after=after, limit=SHARED_PROJECT_PAGE)
-            for grant in page.items:
-                if grant.user_id == user_id:
-                    return grant.level if grant.level in GRANTABLE_LEVELS else None
-            if page.next_cursor is None or page.next_cursor == after:
-                break
-            after = page.next_cursor
-        return None
+        reader = getattr(self._access_provider, "cleanup_level", self._access_provider.level)
+        level = reader(project, user_id)
+        return level if level in GRANTABLE_LEVELS else None
 
     def project_members(self, project: Project, *, limit: int) -> dict[str, int]:
         """The people who can see *project*: its owner, at MANAGE, and up to *limit* grantees.
@@ -1186,7 +1179,7 @@ class FactoryRuntime:
         """
         if FACTORY_CONFIG_KEY not in project.config:
             return True
-        if self.tickets.count_project_tickets(project.id):
+        if self.tickets.count_project_tickets(project.id, limit=1):
             return False
         try:
             self.identities.delete_project_identities(project.id)
