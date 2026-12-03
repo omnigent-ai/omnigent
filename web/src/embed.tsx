@@ -61,6 +61,7 @@ import {
   reactRouterRouting,
 } from "./lib/routing";
 import { initChatStore } from "./store/chatStore";
+import { initNativeInsets } from "./lib/nativeInsets";
 import { cn } from "./lib/utils";
 import "katex/dist/katex.min.css";
 import "streamdown/styles.css";
@@ -86,6 +87,10 @@ const queryClient = new QueryClient({
     queries: APP_QUERY_DEFAULTS,
   },
 });
+
+// A hosting page may drop `viewport-fit=cover`, so the iOS shell's measured safe
+// area must reach the embed too. The scope root inherits it from <html>.
+initNativeInsets();
 
 export type { SidebarConfig } from "./appConfig";
 

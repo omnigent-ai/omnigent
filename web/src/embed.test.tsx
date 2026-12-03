@@ -267,6 +267,27 @@ describe("mobile app embed target scope", () => {
   );
 });
 
+describe("iOS shell safe area", () => {
+  it("mirrors the measured safe area onto the host document at load", async () => {
+    vi.stubGlobal("omnigentNative", {
+      kind: "ios",
+      onSafeAreaInsets: (callback: (insets: Record<string, number>) => void) => {
+        callback({ top: 50, right: 0, bottom: 34, left: 0 });
+        return () => {};
+      },
+    });
+    vi.resetModules();
+    await import("./embed");
+    const style = document.documentElement.style;
+    try {
+      expect(style.getPropertyValue("--omnigent-ios-safe-area-top")).toBe("50px");
+      expect(style.getPropertyValue("--omnigent-ios-safe-area-bottom")).toBe("34px");
+    } finally {
+      document.documentElement.removeAttribute("style");
+    }
+  });
+});
+
 describe("scopeCss highlight selectors", () => {
   function scopedSelectors(selector: string): string[] {
     return (parse(scopeCss(`${selector} { color: red; }`)).nodes[0] as Rule).selectors;

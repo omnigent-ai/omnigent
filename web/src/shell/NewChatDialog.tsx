@@ -7676,7 +7676,7 @@ function NewChatLandingContent({
           floating
             ? "flex-1"
             : !onProjectHome &&
-                "max-w-[800px] items-center px-4 pt-8 pb-[max(16px,env(safe-area-inset-bottom))] md:pb-16",
+                "max-w-[800px] items-center px-4 pt-8 pb-[max(16px,var(--omnigent-safe-bottom))] md:pb-16",
         )}
       >
         {/* The panel has its own header, so it shows no heading. */}

@@ -578,6 +578,19 @@ describe("index.css native safe-area layout", () => {
     });
   });
 
+  it("folds the iOS shell's measured safe area into every edge", () => {
+    withStyle(rootSafeAreaRule, () => {
+      const computed = getComputedStyle(document.documentElement);
+      for (const side of ["top", "right", "bottom", "left"]) {
+        expect(computed.getPropertyValue(`--omnigent-safe-${side}`)).toContain(
+          `--omnigent-ios-safe-area-${side}`,
+        );
+      }
+    });
+    // A declared default would shadow the <html> value inside the embed scope root.
+    expect(cssSource).not.toMatch(/--omnigent-ios-safe-area-[a-z]+\s*:/);
+  });
+
   it("has the unified native panel rule this suite asserts against", () => {
     expect(nativePanelRule, "the native full-height panel rule is gone").not.toBe("");
     expect(cssPanelTestIds.length).toBeGreaterThan(0);

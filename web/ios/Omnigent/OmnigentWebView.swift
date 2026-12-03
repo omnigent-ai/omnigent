@@ -125,13 +125,8 @@ struct OmnigentWebView: UIViewRepresentable {
     """
     (() => {
       if (window.omnigentNative && window.omnigentNative.kind === "ios") return;
-      const ensureViewportFit = () => {
-        let meta = document.querySelector('meta[name="viewport"]');
-        if (!meta) {
-          meta = document.createElement("meta");
-          meta.name = "viewport";
-          (document.head || document.documentElement).appendChild(meta);
-        }
+      const viewportMetas = () => Array.from(document.querySelectorAll('meta[name="viewport"]'));
+      const coverViewport = (meta) => {
         const content = meta.getAttribute("content") || "width=device-width, initial-scale=1.0";
         const managedKeys = new Set([
           "width",
@@ -161,14 +156,23 @@ struct OmnigentWebView: UIViewRepresentable {
           ].join(", ")
         );
       };
+      const ensureViewportFit = () => {
+        const metas = viewportMetas();
+        if (!metas.length) {
+          const meta = document.createElement("meta");
+          meta.name = "viewport";
+          (document.head || document.documentElement).appendChild(meta);
+          metas.push(meta);
+        }
+        metas.forEach(coverViewport);
+      };
       // A workspace-hosted page reassigns the whole `content` attribute after it
       // mounts, dropping `viewport-fit=cover` — and with it every
       // `env(safe-area-inset-*)` the web layer pads with, so content lands under the
       // status bar. One-shot injection isn't enough: the host rewrites again on its
-      // own re-renders, so re-assert whenever the token goes missing.
-      const hasViewportFitCover = () => {
-        const meta = document.querySelector('meta[name="viewport"]');
-        if (!meta) return false;
+      // own re-renders, so re-assert whenever the token goes missing. WebKit applies
+      // the most recently processed viewport tag, so every tag must carry it.
+      const hasViewportFitCover = (meta) => {
         const content = (meta.getAttribute("content") || "").toLowerCase();
         return content.split(" ").join("").includes("viewport-fit=cover");
       };
@@ -177,7 +181,8 @@ struct OmnigentWebView: UIViewRepresentable {
         // `ensureViewportFit` writes the attribute we're observing; the guard turns
         // that re-entry into a no-op rather than a loop.
         new MutationObserver(() => {
-          if (!hasViewportFitCover()) ensureViewportFit();
+          const metas = viewportMetas();
+          if (!metas.length || !metas.every(hasViewportFitCover)) ensureViewportFit();
         }).observe(document.head, {
           childList: true, // the host may replace the tag instead of editing it
           subtree: true,
@@ -271,6 +276,16 @@ struct OmnigentWebView: UIViewRepresentable {
           try { callback(insets); } catch {}
         }
       });
+      const safeAreaCallbacks = new Set();
+      let lastSafeArea = null;
+      defineEmit("__omnigentNativeEmitSafeArea", (top, right, bottom, left) => {
+        const edges = [top, right, bottom, left];
+        if (!edges.every((edge) => typeof edge === "number" && Number.isFinite(edge) && edge >= 0)) return;
+        lastSafeArea = { top, right, bottom, left };
+        for (const callback of safeAreaCallbacks) {
+          try { callback(lastSafeArea); } catch {}
+        }
+      });
       const sidebarDragCallbacks = new Set();
       Object.defineProperty(window, "__omnigentNativeEmitSidebarDrag", {
         configurable: false,
@@ -362,6 +377,12 @@ struct OmnigentWebView: UIViewRepresentable {
           if (lastInsets) { try { callback(lastInsets); } catch {} }
           return () => insetCallbacks.delete(callback);
         },
+        onSafeAreaInsets(callback) {
+          if (typeof callback !== "function") return () => {};
+          safeAreaCallbacks.add(callback);
+          if (lastSafeArea) { try { callback(lastSafeArea); } catch {} }
+          return () => safeAreaCallbacks.delete(callback);
+        },
         setDocumentScrollEnabled(enabled) {
           window.webkit.messageHandlers.omnigentNative.postMessage({
             method: "setDocumentScrollEnabled", enabled: !!enabled,
@@ -409,7 +430,7 @@ struct OmnigentWebView: UIViewRepresentable {
         },
       });
       window.webkit.messageHandlers.omnigentNative.postMessage({
-        method: "requestKeyboardViewport",
+        method: "requestViewportGeometry",
       });
     })();
     """
@@ -1293,8 +1314,8 @@ struct OmnigentWebView: UIViewRepresentable {
       else { return }
       // Document-start geometry must not wait for slow subresources or count
       // as proof that the web app has mounted for the switcher watchdog.
-      if method == "requestKeyboardViewport" {
-        (webView as? AccessoryFreeWebView)?.emitKeyboardViewport(force: true)
+      if method == "requestViewportGeometry" {
+        (webView as? AccessoryFreeWebView)?.emitViewportGeometry()
         return
       }
       // Any trusted message proves the page is alive and driving the bridge, so
@@ -1455,7 +1476,7 @@ struct OmnigentWebView: UIViewRepresentable {
       // SPA's client-side routing keeps the same document, so the injected
       // stylesheet persists across in-app navigation.
       if pinnedOrigin != nil, webView.url?.omnigentOrigin == pinnedOrigin {
-        (webView as? AccessoryFreeWebView)?.emitKeyboardViewport(force: true)
+        (webView as? AccessoryFreeWebView)?.emitViewportGeometry()
         webView.evaluateJavaScript(WorkspaceChromeScript.source)
         parent.loadSucceeded()
       }
@@ -1877,6 +1898,7 @@ final class AccessoryFreeWebView: WKWebView {
   var onWindowAvailable: ((UIWindow) -> Void)?
   private let keyboardViewport = KeyboardViewportProbe()
   private var lastKeyboardViewportSize: CGSize?
+  private var lastSafeAreaInsets: UIEdgeInsets?
 
   override init(frame: CGRect, configuration: WKWebViewConfiguration) {
     super.init(frame: frame, configuration: configuration)
@@ -1916,6 +1938,28 @@ final class AccessoryFreeWebView: WKWebView {
 
   @objc private func hardwareKeyboardChanged() {
     emitKeyboardViewport(force: true)
+  }
+
+  override func safeAreaInsetsDidChange() {
+    super.safeAreaInsetsDidChange()
+    emitSafeAreaInsets()
+  }
+
+  /// Re-sends both geometry values to a new document's bridge.
+  func emitViewportGeometry() {
+    emitKeyboardViewport(force: true)
+    emitSafeAreaInsets(force: true)
+  }
+
+  /// Mirrors UIKit's safe area so page insets don't depend on the page keeping
+  /// `viewport-fit=cover`, which `env(safe-area-inset-*)` needs.
+  func emitSafeAreaInsets(force: Bool = false) {
+    let insets = safeAreaInsets
+    guard force || insets != lastSafeAreaInsets else { return }
+    lastSafeAreaInsets = insets
+    evaluateJavaScript(
+      "window.__omnigentNativeEmitSafeArea?.(\(insets.top), \(insets.right), \(insets.bottom), \(insets.left));"
+    )
   }
 
   func emitKeyboardViewport(force: Bool = false) {

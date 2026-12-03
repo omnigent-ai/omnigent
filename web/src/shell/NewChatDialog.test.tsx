@@ -4130,7 +4130,7 @@ describe("NewChatLandingScreen", () => {
       "min-h-0",
       "max-w-[800px]",
       "px-4",
-      "pb-[max(16px,env(safe-area-inset-bottom))]",
+      "pb-[max(16px,var(--omnigent-safe-bottom))]",
       "md:pb-16",
     );
     expect(landingContent?.firstElementChild).toHaveClass("flex-1", "md:flex-none");

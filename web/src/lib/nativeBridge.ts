@@ -200,6 +200,11 @@ interface NativeShellApi {
    * hardcoding them. Absent on older shells. Returns an unsubscribe.
    */
   onNativeInsets?: (callback: (insets: NativeInsets) => void) => () => void;
+  /**
+   * Subscribe to the web view's UIKit safe area. Replays the last value on
+   * subscribe. Absent on older shells. Returns an unsubscribe.
+   */
+  onSafeAreaInsets?: (callback: (insets: NativeSafeAreaInsets) => void) => () => void;
   /** Area above the docked iOS keyboard; floating keyboard controls do not shrink it. */
   getKeyboardViewport?: () => { width: number; height: number } | null;
   onKeyboardViewportChanged?: (callback: () => void) => () => void;
@@ -213,6 +218,14 @@ export interface NativeInsets {
   topBar: number;
   /** Chat/Terminal bar capsule height + its bottom padding. */
   bottomBar: number;
+}
+
+/** The iOS web view's safe-area insets in CSS px, measured by UIKit. */
+export interface NativeSafeAreaInsets {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
 }
 
 export type NativeViewMode = "chat" | "terminal";
@@ -1569,6 +1582,23 @@ export function onNativeInsets(callback: (insets: NativeInsets) => void): () => 
     return native.onNativeInsets(callback);
   } catch (err) {
     console.warn("[nativeBridge] native onNativeInsets failed:", err);
+    return () => {};
+  }
+}
+
+/**
+ * Subscribe to the iOS shell's measured safe area. A no-op outside shells that
+ * report it, where `env(safe-area-inset-*)` remains the only source.
+ */
+export function onNativeSafeAreaInsets(
+  callback: (insets: NativeSafeAreaInsets) => void,
+): () => void {
+  const native = nativeApi();
+  if (!native?.onSafeAreaInsets) return () => {};
+  try {
+    return native.onSafeAreaInsets(callback);
+  } catch (err) {
+    console.warn("[nativeBridge] native onSafeAreaInsets failed:", err);
     return () => {};
   }
 }

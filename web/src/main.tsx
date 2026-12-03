@@ -83,8 +83,8 @@ setSessionHostResolver((sessionId, options) =>
 // than chaining a second round-trip onto first paint.
 const bootIdentity = resolveIdentity();
 
-// Mirror the iOS shell's native bar footprints into the inset CSS variables.
-// No-op off the iOS shell (the inset vars stay at their env()-only defaults).
+// Mirror the iOS shell's native bar footprints and safe area into the inset CSS
+// variables. No-op off the iOS shell (the inset vars stay at their env()-only defaults).
 initNativeInsets();
 
 // Scope the macOS frameless-window CSS from <html> before first paint.

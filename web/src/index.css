@@ -222,6 +222,9 @@
    *      versions / nav modes), so it also injects measured insets as
    *      `--omnigent-android-safe-area-*`; we fold those in with `max()` so the
    *      var stays universal and contributes nothing off the Android shell.
+   *      The iOS shell likewise reports its UIKit safe area as
+   *      `--omnigent-ios-safe-area-*`, so a host page that drops
+   *      `viewport-fit=cover` doesn't zero the insets.
    *   2. Native bar footprint — the pixel height of the iOS shell's floating
    *      server switcher (top) and chat/terminal bar (bottom). The native
    *      layer owns these dimensions and pushes them over the bridge (see
@@ -239,19 +242,23 @@
   --omnigent-header-height: 3.5rem; /* Default content clearance. */
   --omnigent-safe-top: max(
     env(safe-area-inset-top, 0px),
-    var(--omnigent-android-safe-area-top, 0px)
+    var(--omnigent-android-safe-area-top, 0px),
+    var(--omnigent-ios-safe-area-top, 0px)
   );
   --omnigent-safe-bottom: max(
     env(safe-area-inset-bottom, 0px),
-    var(--omnigent-android-safe-area-bottom, 0px)
+    var(--omnigent-android-safe-area-bottom, 0px),
+    var(--omnigent-ios-safe-area-bottom, 0px)
   );
   --omnigent-safe-left: max(
     env(safe-area-inset-left, 0px),
-    var(--omnigent-android-safe-area-left, 0px)
+    var(--omnigent-android-safe-area-left, 0px),
+    var(--omnigent-ios-safe-area-left, 0px)
   );
   --omnigent-safe-right: max(
     env(safe-area-inset-right, 0px),
-    var(--omnigent-android-safe-area-right, 0px)
+    var(--omnigent-android-safe-area-right, 0px),
+    var(--omnigent-ios-safe-area-right, 0px)
   );
   --omnigent-native-top-bar: 0px; /* set by native bridge (px) */
   --omnigent-native-bottom-bar: 0px; /* set by native bridge (px) */
