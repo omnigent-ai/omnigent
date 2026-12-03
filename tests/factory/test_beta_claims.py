@@ -289,6 +289,7 @@ def test_a_claim_that_doesn_t_say_who_holds_it_is_refused_until_it_expires(
 
     clock.now += CLAIM_TTL_DAYS * 86_400
     assert run_purge(store, holder="worker") == 1
+    assert run_purge(store, holder="worker") == 2
     assert _counted(db_uri, WORKSPACE_SCOPE, CLAIM) == 0
     assert _link(store, taker, uuid.uuid4().hex, "C0DAMAGED") == Claimed(took_over=False)
 
@@ -581,6 +582,9 @@ def test_the_sweep_renews_held_claims_and_releases_those_whose_holder_is_gone(
     clock.now += 86_400
     assert _sweep(store) == 0
     assert _expiry(db_uri, "C0LIVE") == written + 1 and _expiry(db_uri, "C0VAGUE") == written
+    counters = _docs(db_uri, WORKSPACE_SCOPE, COUNTER_KIND_CODE)
+    assert len(counters) == 2
+    assert all(row == ({"v": 1, "n": 2}, written + 1) for row in counters.values())
     clock.now += (CLAIM_TTL_DAYS + 5) * 86_400
     assert _sweep(store) == 0 and run_purge(store, holder="worker") == 1
     assert list(_claims(store)) == ["C0LIVE"]
@@ -588,7 +592,23 @@ def test_the_sweep_renews_held_claims_and_releases_those_whose_holder_is_gone(
     # Without the sweep, a claim expires 30 days after its last renewal.
     clock.now += (CLAIM_TTL_DAYS + 1) * 86_400
     assert run_purge(store, holder="worker") == 1
+    assert run_purge(store, holder="worker") == 2
     assert _claims(store) == {} and _counted(db_uri, WORKSPACE_SCOPE, CLAIM) == 0
+
+
+def test_workspace_counters_expire_after_the_last_claim(
+    db_uri: str, store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+) -> None:
+    _link(store, project, uuid.uuid4().hex, "C0EXPIRES")
+    expiry = day_of(clock.now) + CLAIM_TTL_DAYS
+    counters = _docs(db_uri, WORKSPACE_SCOPE, COUNTER_KIND_CODE)
+    assert len(counters) == 2
+    assert all(row == ({"v": 1, "n": 1}, expiry) for row in counters.values())
+    clock.now += (CLAIM_TTL_DAYS + 1) * 86_400
+    while store.purge_steps()[0]().deleted:
+        pass
+    assert _claims(store) == {}
+    assert _docs(db_uri, WORKSPACE_SCOPE, COUNTER_KIND_CODE) == {}
 
 
 def test_the_sweep_walks_each_workspace_s_claims_in_pages_and_resumes(

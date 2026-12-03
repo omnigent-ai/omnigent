@@ -162,7 +162,7 @@ SWEEP_PAGE_MAX = 100
 _HINT = "/*+ MAX_EXECUTION_TIME(1000) */"
 _TOTAL_KEY = b"total"
 _USER_SCOPE_KEY = "factory_user_scope"
-_USER_SCOPE_TTL_DAYS = 30
+_RESERVED_SCOPE_TTL_DAYS = 30
 _DAY_SECONDS = 86_400
 # Damage is permanent; outages propagate or retry within the queue retention bound.
 _UNREADABLE = (ValueError, zstandard.ZstdError, RecursionError)
@@ -2058,6 +2058,7 @@ class SqlAlchemyBetaFactoryStore:
                     continue
                 released += 1
             if renew:
+                self._count(session, workspace, WORKSPACE_SCOPE, claim, 0, now)
                 session.execute(
                     update(docs).where(*scope, docs.doc_key.in_(renew)).values(expires_day=renewed)
                 )
@@ -2234,7 +2235,7 @@ class SqlAlchemyBetaFactoryStore:
         expires = None if spec.ttl_days is None else day_of(now) + spec.ttl_days
         values = {"payload": payload, "updated_at": now, "expires_day": expires}
         if exists:
-            if spec.scope is Scope.USER:
+            if is_reserved_scope(project):
                 self._count(session, workspace, project, spec, 0, now)
             session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))
             return
@@ -2301,8 +2302,8 @@ class SqlAlchemyBetaFactoryStore:
             .where(*pk)
             .with_for_update()
         ).first()
-        user = scope_of(project) is Scope.USER
-        if user and found is None and delta < 0:
+        reserved = is_reserved_scope(project)
+        if reserved and found is None and delta < 0:
             return
         count = (
             _counter_value(None if found is None else found[0], workspace, project, key) + delta
@@ -2311,9 +2312,9 @@ class SqlAlchemyBetaFactoryStore:
             limit = "total" if key == _TOTAL_KEY else _limit_name(int.from_bytes(key, "big"))
             raise BetaCapError(limit, cap)
         expires = None
-        if user:
+        if reserved:
             if delta >= 0:
-                expires = day_of(now) + _USER_SCOPE_TTL_DAYS
+                expires = day_of(now) + _RESERVED_SCOPE_TTL_DAYS
             elif found is not None:
                 expires = found.expires_day
         values = {
