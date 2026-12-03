@@ -770,12 +770,14 @@ _DATABASE_STORE_CACHE_MODULES = (
 )
 
 
-def _clear_cached_database_stores(database_uri: str) -> None:
+def _clear_cached_database_stores(
+    database_uri: str, *, predicate: Callable[[object], bool] | None = None
+) -> None:
     """Release store references before the test database's engine is disposed."""
     for name in _DATABASE_STORE_CACHE_MODULES:
         module = sys.modules.get(name)
         if module is not None:
-            module.clear_store_cache(database_uri)
+            module.clear_store_cache(database_uri, predicate=predicate)
 
 
 def _cached_database_uris() -> set[str]:
@@ -837,9 +839,9 @@ def _release_test_databases(test_dir: Path) -> None:
 
     root = test_dir.resolve()
     with _relative_sqlite_paths_lock:
-        relative_paths = {str(engine.url): path for engine, path in _relative_sqlite_paths.items()}
+        relative_paths = dict(_relative_sqlite_paths)
 
-    def in_test_dir(database_uri: str) -> bool:
+    def in_test_dir(database_uri: str, engines: list[Engine]) -> bool:
         try:
             url = make_url(database_uri)
         except ArgumentError:
@@ -847,15 +849,37 @@ def _release_test_databases(test_dir: Path) -> None:
         database = url.database
         if url.get_backend_name() != "sqlite" or not database or database == ":memory:":
             return False
-        path = relative_paths.get(str(url), Path(database).resolve())
+        if Path(database).is_absolute():
+            return Path(database).resolve().is_relative_to(root)
+        matching_engines = [engine for engine in engines if engine.url == url]
+        if matching_engines:
+            return all(
+                (path := relative_paths.get(engine)) is not None and path.is_relative_to(root)
+                for engine in matching_engines
+            )
+        paths = {path for engine, path in relative_paths.items() if engine.url == url}
+        if len(paths) > 1:
+            return False
+        path = next(iter(paths), Path(database).resolve())
         return path.is_relative_to(root)
 
-    for database_uri in sorted(filter(in_test_dir, _cached_database_uris())):
-        _clear_cached_database_stores(database_uri)
+    def store_engines(store: object) -> list[Engine]:
+        candidates = [getattr(store, "engine", None), getattr(store, "_engine", None)]
+        for name in ("_session", "_label_session"):
+            candidates.append(getattr(getattr(store, name, None), "engine", None))
+        return [engine for engine in candidates if isinstance(engine, Engine)]
+
+    for database_uri in sorted(_cached_database_uris()):
+        _clear_cached_database_stores(
+            database_uri,
+            predicate=lambda store, uri=database_uri: in_test_dir(uri, store_engines(store)),
+        )
         with _engine_lock:
-            engine = _engine_cache.pop(database_uri, None)
-        if engine is not None:
-            engine.dispose()
+            engine = _engine_cache.get(database_uri)
+            if engine is None or not in_test_dir(database_uri, [engine]):
+                continue
+            _engine_cache.pop(database_uri)
+        engine.dispose()
 
 
 @pytest.hookimpl(wrapper=True, specname="pytest_runtest_teardown")

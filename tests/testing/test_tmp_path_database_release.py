@@ -100,6 +100,8 @@ def test_cached_database_urls_returns_a_snapshot(
     "database_uri",
     ["sqlite:///relative.db", "sqlite:///relative.db?timeout=20&check_same_thread=false"],
 )
+@pytest.mark.parametrize("other_first", [False, True])
+@pytest.mark.parametrize("identifiable_store", [False, True])
 @pytest.mark.parametrize("store_only", [False, True])
 @pytest.mark.parametrize("inside", [False, True])
 def test_release_matches_relative_databases_after_changing_directory(
@@ -110,29 +112,102 @@ def test_release_matches_relative_databases_after_changing_directory(
     store_only: bool,
     inside: bool,
     database_uri: str,
+    other_first: bool,
+    identifiable_store: bool,
 ) -> None:
     database_dir = tmp_path if inside else tmp_path_factory.mktemp("outside")
-    with monkeypatch.context() as changed_directory:
-        changed_directory.chdir(database_dir)
-        engine = sa.create_engine(database_uri)
-        with engine.connect() as connection:
-            connection.exec_driver_sql("SELECT 1")
-    pool = engine.pool
-    if not store_only:
-        monkeypatch.setitem(db_utils._engine_cache, database_uri, engine)
-    monkeypatch.setitem(workflows._stores, database_uri, SimpleNamespace(engine=engine))
-
+    other_dir = tmp_path_factory.mktemp("other") if inside else tmp_path
+    engines = []
+    directories = [other_dir, database_dir] if other_first else [database_dir, other_dir]
     try:
+        for directory in directories:
+            with monkeypatch.context() as changed_directory:
+                changed_directory.chdir(directory)
+                opened_engine = sa.create_engine(database_uri)
+                engines.append(opened_engine)
+                with opened_engine.connect() as connection:
+                    connection.exec_driver_sql("SELECT 1")
+        engine = engines[1 if other_first else 0]
+        pool = engine.pool
+        store = SimpleNamespace(engine=engine) if identifiable_store else object()
+        if not store_only:
+            monkeypatch.setitem(db_utils._engine_cache, database_uri, engine)
+        monkeypatch.setitem(workflows._stores, database_uri, store)
+
         if not inside:
             monkeypatch.chdir(tmp_path)
         root_conftest._release_test_databases(tmp_path)
 
-        assert (database_uri in workflows._stores) is not inside
+        assert (database_uri in workflows._stores) is not (inside and identifiable_store)
         if not store_only:
             assert (database_uri in db_utils._engine_cache) is not inside
             assert (engine.pool is not pool) is inside
     finally:
-        engine.dispose()
+        for opened_engine in engines:
+            opened_engine.dispose()
+
+
+@pytest.mark.parametrize("inside_first", [False, True])
+def test_release_classifies_stores_separately_from_the_cached_engine(
+    root_conftest: ModuleType,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    inside_first: bool,
+) -> None:
+    database_uri = "sqlite:///shared.db"
+    outside_dir = tmp_path_factory.mktemp("outside")
+    engines = {}
+    try:
+        for directory in [tmp_path, outside_dir] if inside_first else [outside_dir, tmp_path]:
+            with monkeypatch.context() as changed_directory:
+                changed_directory.chdir(directory)
+                engine = sa.create_engine(database_uri)
+                engines[directory] = engine
+                with engine.connect() as connection:
+                    connection.exec_driver_sql("SELECT 1")
+        inside_engine, outside_engine = engines[tmp_path], engines[outside_dir]
+        outside_pool = outside_engine.pool
+        monkeypatch.setitem(db_utils._engine_cache, database_uri, outside_engine)
+        monkeypatch.setitem(
+            workflows._stores,
+            database_uri,
+            SimpleNamespace(_session=SimpleNamespace(engine=inside_engine)),
+        )
+        monkeypatch.setitem(
+            session_journal._stores,
+            database_uri,
+            SimpleNamespace(_session=SimpleNamespace(engine=outside_engine)),
+        )
+        monkeypatch.setitem(
+            user_settings_store._stores, database_uri, SimpleNamespace(_engine=inside_engine)
+        )
+        monkeypatch.setitem(
+            session_pull_requests._stores,
+            (database_uri, None),
+            SimpleNamespace(_session=SimpleNamespace(engine=outside_engine)),
+        )
+        # Distinct PR cache entries can retain different engines for the same URL.
+        inside_pr_key = (database_uri, "sqlite:///labels.db")
+        monkeypatch.setitem(
+            session_pull_requests._stores,
+            inside_pr_key,
+            SimpleNamespace(_session=SimpleNamespace(engine=inside_engine)),
+        )
+        monkeypatch.chdir(outside_dir)
+
+        root_conftest._release_test_databases(tmp_path)
+
+        assert db_utils._engine_cache[database_uri] is outside_engine
+        assert outside_engine.pool is outside_pool
+        assert database_uri not in workflows._stores
+        assert database_uri in session_journal._stores
+        assert database_uri not in user_settings_store._stores
+        assert (database_uri, None) in session_pull_requests._stores
+        assert inside_pr_key not in session_pull_requests._stores
+    finally:
+        for engine in engines.values():
+            engine.dispose()
 
 
 def test_pytest_registers_the_teardown_wrapper(
