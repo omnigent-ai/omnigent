@@ -584,6 +584,14 @@ describe("omnigent SDK runtime", () => {
   });
 
   describe("watch", () => {
+    const RUNNING_ITEM = {
+      id: "a1",
+      status: "running",
+      reason: null,
+      action: "run_card",
+      params: {},
+      summary: null,
+    };
     let client: OmnigentClient;
     let hostPort: FakePort;
     const snapshots: OmnigentWatchSnapshot[] = [];
@@ -859,17 +867,124 @@ describe("omnigent SDK runtime", () => {
         },
         { intervalMs: 3_000 },
       );
-      respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [] } });
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: true,
+        result: { items: [RUNNING_ITEM] },
+      });
       await vi.advanceTimersByTimeAsync(0);
       // The listener's refresh asked again; that answer is still on its way.
       expect(progressRequests()).toHaveLength(2);
       await vi.advanceTimersByTimeAsync(10_000);
       expect(progressRequests()).toHaveLength(2);
 
-      respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [] } });
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: true,
+        result: { items: [RUNNING_ITEM] },
+      });
       await vi.advanceTimersByTimeAsync(3_000);
       expect(progressRequests()).toHaveLength(3);
       watch.dispose();
+    });
+
+    describe("cadence while no action is open", () => {
+      const progressRequests = () =>
+        (hostPort.peer?.posted ?? []).filter(
+          (message) =>
+            typeof message === "object" &&
+            message !== null &&
+            "method" in message &&
+            message.method === "agent.v1.progress",
+        );
+      const answer = async (items: unknown[]) => {
+        respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items } });
+        await vi.advanceTimersByTimeAsync(0);
+      };
+
+      it("checks the viewer's progress every 30 s while none is open, and at the requested cadence once one is", async () => {
+        const watch = client.agent.watch(() => undefined, { intervalMs: 3_000 });
+        await answer([]);
+        expect(progressRequests()).toHaveLength(1);
+
+        await vi.advanceTimersByTimeAsync(29_000);
+        expect(progressRequests()).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(progressRequests()).toHaveLength(2);
+
+        // An action seen open brings the requested cadence back.
+        await answer([RUNNING_ITEM]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(3);
+
+        // Once it has finished, the watch goes back to the idle cadence.
+        await answer([{ ...RUNNING_ITEM, status: "done" }]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(3);
+        await vi.advanceTimersByTimeAsync(27_000);
+        expect(progressRequests()).toHaveLength(4);
+        watch.dispose();
+      });
+
+      it("brings the requested cadence back at once when this page queues an action", async () => {
+        const watch = client.agent.watch(() => undefined, { intervalMs: 3_000 });
+        await answer([]);
+        expect(progressRequests()).toHaveLength(1);
+
+        const request = client.agent.request("run_card", {});
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: true,
+          result: { actionId: "a1", delivery: "sent" },
+        });
+        await request;
+        // The queued request's status is read at once, without waiting for the idle interval.
+        expect(progressRequests()).toHaveLength(2);
+
+        await answer([RUNNING_ITEM]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(3);
+        watch.dispose();
+      });
+
+      it("keeps the requested cadence for an action watched by id until that action settles", async () => {
+        const watch = client.agent.watch(() => undefined, { actionIds: ["a1"], intervalMs: 3_000 });
+        // An action the answer does not name yet counts as open.
+        await answer([]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(2);
+
+        await answer([{ ...RUNNING_ITEM, status: "failed" }]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(2);
+        await vi.advanceTimersByTimeAsync(27_000);
+        expect(progressRequests()).toHaveLength(3);
+        watch.dispose();
+      });
+
+      it("keeps the hidden-tab backoff on the idle cadence", async () => {
+        const hidden = loadRuntime({
+          document: { visibilityState: "hidden" } as unknown as Document,
+        });
+        const { client: hiddenClient, hostPort: hiddenPort } = await connected(hidden);
+        const watch = hiddenClient.agent.watch(() => undefined, { intervalMs: 3_000 });
+        const hiddenProgress = () =>
+          (hiddenPort.peer?.posted ?? []).filter(
+            (message) =>
+              typeof message === "object" &&
+              message !== null &&
+              "method" in message &&
+              message.method === "agent.v1.progress",
+          );
+        respond(hiddenPort, { id: lastRequestId(hiddenPort), ok: true, result: { items: [] } });
+        await vi.advanceTimersByTimeAsync(0);
+        // Idle 30 s, multiplied by the hidden-tab factor of 5.
+        await vi.advanceTimersByTimeAsync(149_000);
+        expect(hiddenProgress()).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(hiddenProgress()).toHaveLength(2);
+        watch.dispose();
+      });
     });
 
     interface WatchedAction {

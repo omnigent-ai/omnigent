@@ -59,6 +59,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var disposed = false;
   var pending = new Map();
   var watches = new Set();
+  // Viewer-wide action watches; a request queued from this page wakes each one.
+  var actionWakers = new Set();
   var requestCounter = 0;
   // Pages an earlier frame read, each used by at most one watch and dropped by any write.
   var seeds = [];
@@ -676,6 +678,27 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return { listener: listener, options: { actionIds: ids, intervalMs: options.intervalMs } };
   }
 
+  // Action progress is polled at the requested interval only while an action is open. Otherwise it
+  // is checked this often, and a request queued from this page brings the fast cadence back at once.
+  var IDLE_ACTION_POLL_MS = 30000;
+  var TERMINAL_ACTION_STATUSES = ['done', 'failed', 'cancelled', 'finished_unreported', 'interrupted'];
+  function actionIsSettled(items, actionIds) {
+    function settled(item) {
+      return item !== undefined && item !== null && TERMINAL_ACTION_STATUSES.indexOf(item.status) !== -1;
+    }
+    if (actionIds.length === 0) {
+      return items.every(settled);
+    }
+    // An action the answer does not name yet counts as open, so a new one is never left on the idle cadence.
+    return actionIds.every(function (id) {
+      return settled(
+        items.find(function (item) {
+          return item && item.id === id;
+        }),
+      );
+    });
+  }
+
   // Polls action progress, which Omnigent derives from the sessions doing the work.
   function watchActions(listener, options) {
     var intervalMs = clamp(options.intervalMs, 3000, LIMITS.minWatchIntervalMs, LIMITS.maxWatchIntervalMs);
@@ -684,7 +707,12 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     var failures = 0;
     var timer = null;
     var controller = null;
+    // Starts fast: the first answer says whether an action is open.
+    var openAction = true;
     var snapshot = { status: 'loading', items: [], updatedAt: null, error: null };
+    function cadence() {
+      return openAction ? intervalMs : Math.max(intervalMs, IDLE_ACTION_POLL_MS);
+    }
     function watchedAction(items) {
       if (actionIds.length !== 1) {
         return null;
@@ -729,10 +757,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             return;
           }
           failures = 0;
+          openAction = !actionIsSettled(result.items, actionIds);
           snapshot = { status: 'live', items: result.items, updatedAt: new Date().toISOString(), error: null };
           emit();
           if (mine === generation) {
-            schedule(intervalMs);
+            schedule(cadence());
           }
         },
         function (error) {
@@ -749,7 +778,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           };
           emit();
           if (!terminal && mine === generation) {
-            schedule(Math.min(intervalMs * Math.pow(2, failures), LIMITS.maxWatchBackoffMs));
+            schedule(Math.min(cadence() * Math.pow(2, failures), LIMITS.maxWatchBackoffMs));
           }
         }
       );
@@ -776,8 +805,21 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           controller.abort();
         }
         watches.delete(handle);
+        actionWakers.delete(wake);
       },
     };
+    // A request queued from this page: the viewer's own actions may now be open, so poll at the
+    // requested cadence and check now.
+    function wake() {
+      if (!active) {
+        return;
+      }
+      openAction = true;
+      handle.refresh();
+    }
+    if (actionIds.length === 0) {
+      actionWakers.add(wake);
+    }
     watches.add(handle);
     emit();
     poll();
@@ -1136,6 +1178,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               return receipt;
             }
             var actionId = receipt.actionId;
+            Array.from(actionWakers).forEach(function (wake) {
+              wake();
+            });
             // The receipt can follow its own action: receipt.watch(listener).
             return Object.freeze(Object.assign({}, receipt, {
               id: actionId,
