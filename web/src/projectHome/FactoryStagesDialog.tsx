@@ -160,6 +160,13 @@ export function FactoryStagesDialog({
   );
 }
 
+/** What a removed stage's destination picker says before one is chosen. */
+function movePlaceholder(failed: boolean, known: boolean, holdsTickets: boolean): string {
+  if (failed) return "Couldn’t check its tickets";
+  if (!known) return "Checking its tickets…";
+  return holdsTickets ? "Choose a stage…" : "It has no tickets";
+}
+
 /** Which stages hold tickets: the board summary's counts, once freshly read. */
 interface Occupancy {
   counts?: { id: string; count: number; more: boolean }[];
@@ -343,15 +350,11 @@ function StageEditor({
           >
             <SelectTrigger aria-label={`Move tickets from ${stage.name} to`} className="w-full">
               <SelectValue
-                placeholder={
-                  occupancy.failed
-                    ? "Couldn’t check its tickets"
-                    : counts === undefined
-                      ? "Checking its tickets…"
-                      : occupied.has(stage.id)
-                        ? "Choose a stage…"
-                        : "It has no tickets"
-                }
+                placeholder={movePlaceholder(
+                  occupancy.failed,
+                  counts !== undefined,
+                  occupied.has(stage.id),
+                )}
               />
             </SelectTrigger>
             <SelectContent position="popper">

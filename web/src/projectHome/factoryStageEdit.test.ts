@@ -83,6 +83,15 @@ describe("the stage editor's rows", () => {
       "qa",
       "done",
     ]);
+    // A middle stage restored after the last one went stays before the current last one.
+    const four: FactoryStage[] = [...OLDER.slice(0, 2), { id: "qa", name: "QA" }, OLDER[2]];
+    const left = editedStages(four).filter((stage) => !["qa", "done"].includes(stage.id));
+    const qa = editedStages(four)[2];
+    const qaBack = restoreStage(left, qa, four, false);
+    expect(qaBack.map((stage) => stage.id)).toEqual(["open", "qa", "review"]);
+    // Undoing the last one too brings back the original order.
+    const doneBack = restoreStage(qaBack, editedStages(four)[3], four, false);
+    expect(doneBack.map((stage) => stage.id)).toEqual(["open", "review", "qa", "done"]);
     // The last stage removed and restored after an addition is last again.
     const withoutLast = editedStages(OLDER).filter((stage) => stage.id !== "done");
     const added = addStage(withoutLast, row("qa"), false);
@@ -95,17 +104,25 @@ describe("the stage editor's rows", () => {
     ]);
   });
 
-  it("need names, unique as the server compares them, and both kinds of stage", () => {
+  it("need names, unique ignoring case, and both kinds of stage", () => {
     expect(stageProblem([row("a"), row("b", true)])).toBeNull();
     expect(stageProblem([{ ...row("a"), name: " " }, row("b", true)])).toBe(
       "Give every stage a name.",
     );
     expect(
       stageProblem([
-        { ...row("a"), name: "Straße" },
-        { ...row("b", true), name: "STRASSE" },
+        { ...row("a"), name: "Review " },
+        { ...row("b", true), name: "REVIEW" },
       ]),
     ).toBe("Stage names must be unique.");
+    // Names only the server's comparison tells apart, or joins, are left to it.
+    const named = (a: string, b: string) =>
+      stageProblem([
+        { ...row("a"), name: a },
+        { ...row("b", true), name: b },
+      ]);
+    expect(named("Fix", "Fıx")).toBeNull();
+    expect(named("Straße", "STRASSE")).toBeNull();
     expect(stageProblem([row("a"), row("b")])).toBe("Keep at least one end stage.");
     expect(stageProblem([row("b", true)])).toBe(
       "Keep at least one stage before the end stages: tickets start in the first.",

@@ -264,6 +264,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  useProjectBoardSearchStore.setState({ query: "" });
 });
 
 describe("Expanded Factory ticket", () => {
@@ -1516,7 +1517,6 @@ describe("Factory end stages", () => {
     expect(await screen.findByRole("region", { name: "Merged" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Cancelled" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^Finished:/ })).toBeNull();
-    act(() => useProjectBoardSearchStore.setState({ query: "" }));
   });
 
   it("lists end stages under Finish as and reopens a cancelled ticket", async () => {

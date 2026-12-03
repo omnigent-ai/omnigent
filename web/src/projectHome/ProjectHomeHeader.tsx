@@ -209,7 +209,10 @@ function ProjectHomeActionsMenu({
   const factory = useFactoryProject(projectName);
   const { canCreateSession } = factory;
   const stagesProjectId = factory.canEdit ? factory.projectId : null;
-  const [editingStages, setEditingStages] = useState(false);
+  // The project the stage dialog opened for; losing access to it, or another project,
+  // closes the dialog for good rather than until the access comes back.
+  const [editingStages, setEditingStages] = useState<string | null>(null);
+  if (editingStages !== null && editingStages !== stagesProjectId) setEditingStages(null);
   // Set as the menu closes, so its focus return doesn't pull focus out of the dialog.
   const openingStages = useRef(false);
   const openComposer = useOpenProjectComposer(projectName, canCreateSession);
@@ -246,7 +249,14 @@ function ProjectHomeActionsMenu({
       {/* Non-modal on phones, as in the session header: a modal menu leaves itself the only touch target. */}
       <DropdownMenu
         modal={!isMobile}
-        onOpenChange={(open) => (open ? actions.onMenuOpen() : actions.onMenuClose())}
+        onOpenChange={(open) => {
+          if (open) {
+            openingStages.current = false;
+            actions.onMenuOpen();
+          } else {
+            actions.onMenuClose();
+          }
+        }}
       >
         <DropdownMenuTrigger asChild>
           <MobileHeaderButton
@@ -275,7 +285,7 @@ function ProjectHomeActionsMenu({
             }
             event.preventDefault();
             openingStages.current = false;
-            setEditingStages(true);
+            setEditingStages(stagesProjectId);
           }}
         >
           {isMobile && <SessionMenuHeader title={projectName} />}
@@ -327,8 +337,8 @@ function ProjectHomeActionsMenu({
         </DropdownMenuContent>
       </DropdownMenu>
       {dialogs}
-      {editingStages && stagesProjectId !== null && (
-        <FactoryStagesDialog projectId={stagesProjectId} onClose={() => setEditingStages(false)} />
+      {editingStages !== null && editingStages === stagesProjectId && (
+        <FactoryStagesDialog projectId={editingStages} onClose={() => setEditingStages(null)} />
       )}
     </div>
   );

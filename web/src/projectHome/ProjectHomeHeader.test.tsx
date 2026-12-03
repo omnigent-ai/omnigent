@@ -207,8 +207,9 @@ describe("ProjectHomeTitle", () => {
     expect(
       Object.values(usePaletteCommandsStore.getState().groups).flatMap((group) => group.commands),
     ).toEqual([]);
-    const actions = screen.queryByRole("button", { name: "Project actions for Payments" });
-    if (actions) fireEvent.pointerDown(actions, { button: 0 });
+    const actions = screen.queryAllByRole("button", { name: "Project actions for Payments" });
+    expect(actions).toHaveLength(menu.length > 0 ? 1 : 0);
+    for (const button of actions) fireEvent.pointerDown(button, { button: 0 });
     expect(screen.queryAllByRole("menuitem").map((item) => item.textContent)).toEqual(menu);
   });
 

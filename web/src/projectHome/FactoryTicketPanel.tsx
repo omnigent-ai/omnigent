@@ -109,6 +109,8 @@ export function FactoryTicketPanel({
     );
   }
   const stage = stages.find((candidate) => candidate.id === ticket.stage_id);
+  // Reopen moves a finished ticket to the first active stage, where tickets start.
+  const reopenTo = activeStages(stages)[0];
   function save(event: FormEvent) {
     event.preventDefault();
     if (canEdit && title.trim() && !writePending) edit.mutate({ title: title.trim(), description });
@@ -137,27 +139,29 @@ export function FactoryTicketPanel({
                     ))}
                   </SelectGroup>
                 )}
-                <SelectGroup>
-                  <SelectLabel>Finish as</SelectLabel>
-                  {endStages(stages).map((candidate) => (
-                    <SelectItem key={candidate.id} value={candidate.id}>
-                      {candidate.name}
-                    </SelectItem>
-                  ))}
-                </SelectGroup>
+                {endStages(stages).length > 0 && (
+                  <SelectGroup>
+                    <SelectLabel>Finish as</SelectLabel>
+                    {endStages(stages).map((candidate) => (
+                      <SelectItem key={candidate.id} value={candidate.id}>
+                        {candidate.name}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                )}
               </SelectContent>
             </Select>
           ) : (
             <Badge variant="outline">{stage?.name ?? ticket.stage_id}</Badge>
           )}
-          {canEdit && stages.length > 1 && isEndStage(stages, stage) && (
+          {canEdit && reopenTo !== undefined && isEndStage(stages, stage) && (
             <Button
               size="sm"
               variant="outline"
               className="shrink-0"
               disabled={writePending}
-              title={`Move back to ${stages[0].name}`}
-              onClick={() => changeStage.mutate(stages[0].id)}
+              title={`Move back to ${reopenTo.name}`}
+              onClick={() => changeStage.mutate(reopenTo.id)}
             >
               <RotateCcwIcon aria-hidden /> Reopen
             </Button>

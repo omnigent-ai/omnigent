@@ -67,8 +67,9 @@ export function moveStage(
 
 /**
  * *rows* with *restored*, an original stage, back at its original place among the
- * stages that came before it. Without outcomes, a stage never takes the last place
- * from the one that ends tickets unless it was the last.
+ * stages that came before it. Without outcomes the last stage ends tickets, so any
+ * other stage stays before the current last one. The original last stage goes back
+ * last, with the other original stages back in their order and new ones in place.
  */
 export function restoreStage(
   rows: EditedStage[],
@@ -78,11 +79,19 @@ export function restoreStage(
 ): EditedStage[] {
   const order = new Map(original.map((stage, index) => [stage.id, index]));
   const at = order.get(restored.id) ?? original.length;
-  // Without outcomes, the original last stage ends tickets, so it goes back last.
-  if (!severalEnds && at === original.length - 1) return [...rows, restored];
+  if (!severalEnds && at === original.length - 1) {
+    // The original stages fill their own places in their original order; new ones stay.
+    const known = rows.filter((row) => order.has(row.id));
+    known.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+    let next = 0;
+    const placed = rows.map((row) => (order.has(row.id) ? known[next++] : row));
+    return [...placed, restored];
+  }
   const after = rows.findIndex((row) => (order.get(row.id) ?? Infinity) > at);
+  let index = after < 0 ? rows.length : after;
+  if (!severalEnds && rows.length > 0) index = Math.min(index, rows.length - 1);
   const placed = [...rows];
-  placed.splice(after < 0 ? rows.length : after, 0, restored);
+  placed.splice(index, 0, restored);
   return severalEnds ? grouped(placed) : placed;
 }
 
@@ -98,9 +107,12 @@ export function addStage(
     : [...rows.slice(0, -1), { ...row, isEnd: false }, rows[rows.length - 1]];
 }
 
-/** Why *rows* can't be saved, or `null`. Names compare as the server does. */
+/**
+ * Why *rows* can't be saved, or `null`. Names compare ignoring case; the server's
+ * stricter comparison refuses the rest, so nothing it accepts is refused here.
+ */
 export function stageProblem(rows: EditedStage[]): string | null {
-  const names = rows.map((row) => row.name.trim().toUpperCase().toLowerCase());
+  const names = rows.map((row) => row.name.trim().toLowerCase());
   if (names.some((name) => !name)) return "Give every stage a name.";
   if (new Set(names).size !== names.length) return "Stage names must be unique.";
   if (!rows.some((row) => row.isEnd)) return "Keep at least one end stage.";
