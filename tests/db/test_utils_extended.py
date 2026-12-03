@@ -14,6 +14,7 @@ Covers public utilities NOT already tested in test_utils.py:
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from collections.abc import Callable, Iterator
@@ -962,6 +963,33 @@ class TestSlowStatementLog:
             and "omnigent.test.broken_query" in r.getMessage()
             for r in caplog.records
         )
+
+    async def test_a_tally_counts_statements_in_worker_threads_and_nothing_outside(
+        self, slow_log: Engine
+    ) -> None:
+        from omnigent.db.utils import tally_statements
+
+        managed = make_named_managed_session_maker(slow_log, query_name_prefix="omnigent.test")
+
+        def read() -> None:
+            with managed("find_user") as session:
+                session.execute(select(SqlUser).where(SqlUser.id == "someone")).all()
+
+        with tally_statements() as one:
+            read()
+        read()  # outside any tally
+        with tally_statements() as both:
+            read()
+            await asyncio.to_thread(read)
+        assert one is not None and both is not None and one.statements > 0
+        assert both.statements == 2 * one.statements and both.seconds > 0
+
+    def test_no_tally_when_statements_are_not_timed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from omnigent.db import utils
+
+        monkeypatch.setattr(utils, "_slow_statement_s", 0.0)
+        with utils.tally_statements() as tally:
+            assert tally is None
 
     @pytest.mark.parametrize(
         ("raw", "expected"), [(None, 1.0), ("2.5", 2.5), ("0", 0.0), ("x", 1.0)]

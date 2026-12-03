@@ -36,6 +36,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from omnigent._platform import resolve_repo_symlink
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.db_models import InvalidUuidError
+from omnigent.db.utils import StatementTally, tally_statements
 from omnigent.debug_logging import (
     add_audit_attrs,
     audit_event_logger,
@@ -3301,9 +3302,12 @@ def create_app(
 
         failed = False
         status_code: int | None = None
+        statement_tally: StatementTally | None = None
         started_at = server_metrics.request_started()
         try:
-            response = await call_next(request)
+            # The handler runs in a child context, which inherits the tally.
+            with tally_statements() as statement_tally:
+                response = await call_next(request)
             status_code = response.status_code
             response.headers["X-Request-Id"] = request_id
             return response
@@ -3345,6 +3349,7 @@ def create_app(
                 duration_seconds,
                 status_code,
                 in_flight=server_metrics.in_flight,
+                statements=statement_tally,
             )
             # Handler-attached attributes ride the end event. A handler that
             # learns the session id mid-request (create_session, launch_runner —

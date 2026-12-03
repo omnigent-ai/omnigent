@@ -12,6 +12,10 @@ import os
 import threading
 import time
 from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from omnigent.db.utils import StatementTally
 
 _logger = logging.getLogger(__name__)
 
@@ -67,6 +71,7 @@ class SlowRequestLog:
         status_code: int | None,
         *,
         in_flight: int,
+        statements: StatementTally | None = None,
     ) -> bool:
         """Log the request if it was slow and its route wasn't logged lately.
 
@@ -75,6 +80,7 @@ class SlowRequestLog:
         :param duration_s: How long the server took to respond.
         :param status_code: The response status, or ``None`` when none was sent.
         :param in_flight: Requests the server was handling when this one finished.
+        :param statements: The SQL statements the request ran, when they were timed.
         :returns: Whether a line was written.
         """
         if not self._threshold_s or duration_s < self._threshold_s:
@@ -89,13 +95,20 @@ class SlowRequestLog:
                 self._routes[key] = (last, suppressed + 1)
                 return False
             self._routes[key] = (now, 0)
+        # The SQL share tells a slow database apart from a wait elsewhere.
+        sql = (
+            f", {statements.statements} SQL statements taking {statements.seconds:.1f} s"
+            if statements is not None
+            else ""
+        )
         _logger.warning(
-            "Slow request: %s %s took %.1f s (status %s, %d in flight)%s",
+            "Slow request: %s %s took %.1f s (status %s, %d in flight%s)%s",
             method,
             route,
             duration_s,
             status_code if status_code is not None else "none",
             in_flight,
+            sql,
             f"; {suppressed} more over {self._threshold_s:g} s since the last report"
             if suppressed
             else "",

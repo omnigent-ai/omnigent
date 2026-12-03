@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import re
+
+import httpx
 import pytest
 
-from omnigent.server.slow_requests import SlowRequestLog, slow_request_threshold_s
+from omnigent.db.utils import StatementTally
+from omnigent.server.slow_requests import (
+    SLOW_REQUEST_ENV,
+    SlowRequestLog,
+    slow_request_threshold_s,
+)
 
 
 class _Clock:
@@ -30,6 +38,39 @@ def test_a_slow_request_is_logged_with_its_route_status_and_load(
     assert _slow_lines(caplog) == [
         "Slow request: PATCH /v1/sessions/{session_id} took 12.3 s (status 200, 41 in flight)"
     ]
+
+
+def test_a_slow_request_shows_how_much_of_it_was_sql(caplog: pytest.LogCaptureFixture) -> None:
+    tally = StatementTally()
+    for _ in range(16):
+        tally.add(0.35)
+    log = SlowRequestLog(5.0, clock=_Clock())
+    with caplog.at_level("WARNING", logger="omnigent.server.slow_requests"):
+        route = "/v1/sessions/{session_id}/events"
+        assert log.observe("POST", route, 6.7, 202, in_flight=5, statements=tally)
+
+    assert _slow_lines(caplog) == [
+        "Slow request: POST /v1/sessions/{session_id}/events took 6.7 s "
+        "(status 202, 5 in flight, 16 SQL statements taking 5.6 s)"
+    ]
+
+
+@pytest.fixture()
+def every_request_is_slow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report every request; the app reads the threshold when it is built."""
+    monkeypatch.setenv(SLOW_REQUEST_ENV, "0.000001")
+
+
+async def test_the_server_counts_the_sql_a_request_ran(
+    every_request_is_slow: None, client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Requested first, so the app below is built with the tiny threshold.
+    with caplog.at_level("WARNING", logger="omnigent.server.slow_requests"):
+        response = await client.get("/v1/sessions")
+    assert response.status_code == 200
+    line = next(line for line in _slow_lines(caplog) if "GET /v1/sessions " in line)
+    counted = re.search(r", (\d+) SQL statements taking [\d.]+ s\)", line)
+    assert counted is not None and int(counted.group(1)) > 0, line
 
 
 def test_each_route_reports_at_most_once_a_minute_and_counts_the_rest(

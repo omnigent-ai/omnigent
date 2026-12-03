@@ -968,6 +968,45 @@ def _slow_statement_threshold_s() -> float:
 _slow_statement_s = _slow_statement_threshold_s()
 
 
+class StatementTally:
+    """How many SQL statements one request ran, and how long they took.
+
+    Statements run in worker threads the request starts with ``asyncio.to_thread``
+    count too, since those threads inherit the request's context.
+    """
+
+    __slots__ = ("_lock", "seconds", "statements")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.statements = 0
+        self.seconds = 0.0
+
+    def add(self, elapsed_s: float) -> None:
+        with self._lock:
+            self.statements += 1
+            self.seconds += elapsed_s
+
+
+_statement_tally: ContextVar[StatementTally | None] = ContextVar(
+    "omnigent_statement_tally", default=None
+)
+
+
+@contextmanager
+def tally_statements() -> Iterator[StatementTally | None]:
+    """Count the statements run in this context; ``None`` when statements aren't timed."""
+    if not _slow_statement_s:
+        yield None
+        return
+    tally = StatementTally()
+    token = _statement_tally.set(tally)
+    try:
+        yield tally
+    finally:
+        _statement_tally.reset(token)
+
+
 def _note_statement_start(
     _connection: Connection,
     _cursor: DBAPICursor,
@@ -992,14 +1031,21 @@ def _note_statement_end(
 ) -> None:
     started = getattr(context, _STATEMENT_STARTED_ATTR, None)
     if started is not None:
-        _report_if_slow(statement, time.perf_counter() - started, failed=False)
+        _statement_finished(statement, time.perf_counter() - started, failed=False)
 
 
 def _note_statement_failure(context: ExceptionContext) -> None:
     started = getattr(context.execution_context, _STATEMENT_STARTED_ATTR, None)
     if started is not None:
         # A lock or statement timeout fails slowly, and that is what this log is for.
-        _report_if_slow(context.statement or "", time.perf_counter() - started, failed=True)
+        _statement_finished(context.statement or "", time.perf_counter() - started, failed=True)
+
+
+def _statement_finished(statement: str, elapsed_s: float, *, failed: bool) -> None:
+    tally = _statement_tally.get()
+    if tally is not None:
+        tally.add(elapsed_s)
+    _report_if_slow(statement, elapsed_s, failed=failed)
 
 
 def _report_if_slow(statement: str, elapsed_s: float, *, failed: bool) -> None:
