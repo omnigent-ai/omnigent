@@ -2624,11 +2624,29 @@ async def _persist_external_session_usage(
         label_updates[_LAST_CONTEXT_TOKENS_LABEL_KEY] = str(raw_tokens)
     if raw_window is not None:
         label_updates[_LAST_CONTEXT_WINDOW_LABEL_KEY] = str(raw_window)
-    await asyncio.to_thread(
-        conversation_store.set_labels,
-        session_id,
-        label_updates,
-    )
+    # The access check's row already holds the labels; a repeat value needs no write.
+    if conv is None or any(conv.labels.get(key) != value for key, value in label_updates.items()):
+        await asyncio.to_thread(
+            conversation_store.set_labels,
+            session_id,
+            label_updates,
+        )
+    event_payload: dict[str, Any] = {
+        "type": "session.usage",
+        "conversation_id": session_id,
+    }
+    if raw_tokens is not None:
+        event_payload["context_tokens"] = raw_tokens
+    if raw_window is not None:
+        event_payload["context_window"] = raw_window
+    if not has_cumulative:
+        # Nothing was persisted, so no cost in this session's tree moved. Every usage
+        # write republishes the totals it moves, so the badges already show them, and
+        # a client keeps the fields an event leaves out.
+        session_stream.publish(
+            session_id, SessionUsageEvent(**event_payload).model_dump(exclude_none=True)
+        )
+        return raw_tokens
     # The displayed cost is this session's SUBTREE total (itself + its
     # sub-agents), matching the GET snapshot. A sub-agent persists its spend on
     # its own child conversation, so broadcasting only this session's own cost
@@ -2650,14 +2668,6 @@ async def _persist_external_session_usage(
     # ``total_cost_usd`` is included only when the subtree is priced
     # (``exclude_none`` strips it otherwise) — an unpriced session keeps
     # showing "—" from the snapshot rather than a misleading $0.00.
-    event_payload: dict[str, Any] = {
-        "type": "session.usage",
-        "conversation_id": session_id,
-    }
-    if raw_tokens is not None:
-        event_payload["context_tokens"] = raw_tokens
-    if raw_window is not None:
-        event_payload["context_window"] = raw_window
     if subtree_cost is not None:
         event_payload["total_cost_usd"] = subtree_cost
     if usage_by_model is not None:
