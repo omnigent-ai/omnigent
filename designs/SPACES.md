@@ -244,8 +244,8 @@ owner can.
 
 When the frame loads a second document, the web app closes its port at once, stops the frame
 and tells the viewer, who can reload it; it does not reload it on its own. A space is written by
-an agent working for someone who can publish it, so the risk is a page that an agent was
-manipulated into writing; review a space before granting it session access.
+an agent working for someone who can publish it, so the risk is a page that an agent wrote
+in error or from untrusted input; review a space before granting it session access.
 
 ## Actions need a gesture
 

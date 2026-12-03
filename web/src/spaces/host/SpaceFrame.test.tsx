@@ -1256,7 +1256,7 @@ describe("SpaceFrame", () => {
     ).toBeInTheDocument();
   });
 
-  // Teardown after the navigation, not prevention: its request has already left by then.
+  // Fallback for a document that loads without the leave notice: stopped on its second load.
   it("tears down a frame that navigated and says so, then reloads it on request", () => {
     const { frame } = renderFrame();
     const first = mountOf(frame());
