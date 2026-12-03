@@ -4,10 +4,20 @@ import { isFusionModelUid } from "@/lib/devinFusion";
 import type { NativeModelOption } from "@/lib/types";
 import { useChatStore } from "@/store/chatStore";
 
+/** The model applied, but a follow-up (effort reset, routing off) was refused. */
+export class ModelFollowUpError extends Error {
+  override readonly cause: unknown;
+  constructor(message: string, cause: unknown) {
+    super(message);
+    this.name = "ModelFollowUpError";
+    this.cause = cause;
+  }
+}
+
 /**
- * Applies the model and its follow-ups (effort reset, routing off). Returns
- * false when a follow-up is refused or the session changes; the model remains
- * applied.
+ * Applies the model and its follow-ups (effort reset, routing off). Resolves
+ * without them when the session changes first; a refused follow-up throws
+ * ModelFollowUpError — the model remains applied either way.
  */
 export async function changeSessionModel(
   modelId: string | null,
@@ -30,7 +40,7 @@ export async function changeSessionModel(
     routingOn: boolean;
     nextEffort?: string;
   },
-): Promise<boolean> {
+): Promise<void> {
   const currentConversationId = () => sessionId ?? useChatStore.getState().conversationId;
   const sourceSessionId = currentConversationId();
   const store = useChatStore.getState();
@@ -40,7 +50,7 @@ export async function changeSessionModel(
       (modelPickerKind === "claude" || modelPickerKind === "codex") && !modelsFromLaunchPreview,
     ...(sessionId === undefined ? {} : { sessionId }),
   });
-  if (currentConversationId() !== sourceSessionId) return false;
+  if (currentConversationId() !== sourceSessionId) return;
   try {
     if (
       selectedEffort !== null &&
@@ -53,13 +63,15 @@ export async function changeSessionModel(
           ) === null))
     )
       await store.setEffort(null, ...target);
-    if (costRoutingEligible && routingOn) {
-      if (currentConversationId() !== sourceSessionId) return false;
-      await store.setCostControlMode("off", ...target);
-    }
-  } catch {
-    // Model already applied; a refused follow-up reports false instead of throwing.
-    return false;
+  } catch (cause) {
+    throw new ModelFollowUpError("The model applied, but clearing the effort failed.", cause);
   }
-  return true;
+  if (costRoutingEligible && routingOn) {
+    if (currentConversationId() !== sourceSessionId) return;
+    try {
+      await store.setCostControlMode("off", ...target);
+    } catch (cause) {
+      throw new ModelFollowUpError("The model applied, but turning routing off failed.", cause);
+    }
+  }
 }

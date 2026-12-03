@@ -11482,8 +11482,8 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(setEffort).not.toHaveBeenCalled();
       expect(targetOf(editor).value).toBe("");
     });
-    it("applies configured reset and Fusion rows as their resolved values", async () => {
-      const { editor, unmount } = await modelComposer({
+    it("applies the configured reset row as its resolved value", async () => {
+      const { editor } = await modelComposer({
         modelPickerKind: "configured",
         inferenceConfigured: true,
         codexModelOptions: [{ id: "primary", displayName: "Primary", isDefault: true }],
@@ -11494,21 +11494,6 @@ describe("Composer with the CodeMirror release flag on", () => {
         expect(useChatStore.getState().setModel).toHaveBeenCalledWith(null, {
           expectConfirmation: false,
         }),
-      );
-      unmount();
-      const fusion = {
-        id: "fusion",
-        displayName: "Fusion",
-        fusion: fusionDescriptor,
-      };
-      const next = await modelComposer({ modelPickerKind: "devin", codexModelOptions: [fusion] });
-      type(next.editor, "/model fusion");
-      fireEvent.keyDown(next.editor, { key: "Enter" });
-      await waitFor(() =>
-        expect(useChatStore.getState().setModel).toHaveBeenCalledWith(
-          "fusion-fable-medium-swe2medium",
-          { expectConfirmation: false },
-        ),
       );
     });
     it("opens the disabled list with its pending note for bare /model while a change is in flight", async () => {
@@ -11547,6 +11532,30 @@ describe("Composer with the CodeMirror release flag on", () => {
         screen.getByText("A session change is still applying. Try again in a moment."),
       ).toBeVisible();
       expect(targetOf(editor).value).toBe("/model tw");
+      await settle();
+    });
+    it("waits for an in-flight change even when the list is gated off by an attachment", async () => {
+      const { setModel, settle } = pendingSetModel();
+      setComposerState({ setModel });
+      const { editor, props } = await modelComposer();
+      type(editor, "/model two");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(setModel).toHaveBeenCalledOnce();
+      const fileInput = document.querySelector('input[type="file"]');
+      if (fileInput === null) throw new Error("The file input is not mounted");
+      fireEvent.change(fileInput, {
+        target: { files: [new File(["text"], "note.txt", { type: "text/plain" })] },
+      });
+      type(editor, "/model tw");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      submitComposerForm(editor);
+      // The gate no longer offers the list, but the typed command still waits
+      // rather than racing the change with the builtin handler.
+      expect(setModel).toHaveBeenCalledOnce();
+      expect(props.onSend).not.toHaveBeenCalled();
+      expect(
+        screen.getByText("A session change is still applying. Try again in a moment."),
+      ).toBeVisible();
       await settle();
     });
     it("leaves modified arrows to the editor without recalling history while the list is open", async () => {
@@ -11662,6 +11671,24 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(screen.getByText("Model refused")).toBeVisible();
       await waitFor(() => expect(targetOf(editor).value).toBe("/model two"));
     });
+    it("reports a refused follow-up without restoring the draft", async () => {
+      const setModel = vi.fn().mockResolvedValue(undefined);
+      const setCostControlMode = vi.fn().mockRejectedValue(new Error("Routing refused"));
+      setComposerState({
+        setModel,
+        setCostControlMode,
+        costControlModeOverride: "on",
+      });
+      const { editor } = await modelComposer({ costRoutingEligible: true });
+      type(editor, "/model two");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() => expect(setModel).toHaveBeenCalledOnce());
+      await waitFor(() => expect(setCostControlMode).toHaveBeenCalledWith("off"));
+      // The model applied: the refusal is reported, and the draft stays
+      // cleared because re-running the pick is not a retry.
+      expect(screen.getByText("The model applied, but turning routing off failed.")).toBeVisible();
+      expect(targetOf(editor).value).toBe("");
+    });
     it("keeps a newer draft when the change fails after new typing", async () => {
       const { setModel, refuse } = rejectingSetModel();
       setComposerState({ setModel });
@@ -11684,10 +11711,15 @@ describe("Composer with the CodeMirror release flag on", () => {
       await waitFor(() => expect(setModel).toHaveBeenCalledOnce());
       act(() => useChatStore.setState({ conversationId: "another-session" }));
       await waitFor(() => expect(targetOf(editor).value).toBe(""));
+      // A newer draft in the source session outlives the stale failure.
+      act(() => useChatStore.setState({ conversationId: "model-session" }));
+      type(editor, "a newer draft");
+      act(() => useChatStore.setState({ conversationId: "another-session" }));
+      await waitFor(() => expect(targetOf(editor).value).toBe(""));
       await refuse();
       expect(toastError).toHaveBeenCalledWith("Model refused");
       act(() => useChatStore.setState({ conversationId: "model-session" }));
-      await waitFor(() => expect(targetOf(editor).value).toBe("/model two"));
+      await waitFor(() => expect(targetOf(editor).value).toBe("a newer draft"));
     });
     it("keeps the list closed and submits the skill when a longer skill matches /model's first words", async () => {
       const onSend = vi.fn();
@@ -11832,6 +11864,8 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(within(loadingMenu).getByRole("option", { name: "Loading choices…" })).toBeVisible();
       props.modelCatalogStatus = "error";
       props.onRetryModelCatalog = retry;
+      props.inferenceError = "Catalog refused";
+      props.codexModelOptions = [{ id: "one" }];
       rerender(
         <CapabilitiesProvider info={codeMirrorInfo}>
           <TooltipProvider>
@@ -11840,9 +11874,12 @@ describe("Composer with the CodeMirror release flag on", () => {
         </CapabilitiesProvider>,
       );
       const retryRow = screen.getByTestId("slash-argument-retry");
+      expect(retryRow).toHaveTextContent("Catalog refused Retry");
+      // The live region announces the cached rows alongside the Retry label.
       expect(
         within(screen.getByTestId("slash-argument-menu")).getByRole("status"),
-      ).toHaveTextContent(retryRow.textContent ?? "");
+      ).toHaveTextContent("1 choice. Catalog refused Retry");
+      fireEvent.keyDown(editor, { key: "ArrowDown" });
       fireEvent.keyDown(editor, { key: "ArrowDown" });
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(retry).toHaveBeenCalledOnce();

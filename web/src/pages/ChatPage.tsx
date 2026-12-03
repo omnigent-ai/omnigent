@@ -272,7 +272,7 @@ import {
   modelPickerRows,
   resetArgumentHint,
 } from "@/lib/modelPickerRows";
-import { changeSessionModel } from "@/components/composer/changeSessionModel";
+import { ModelFollowUpError, changeSessionModel } from "@/components/composer/changeSessionModel";
 import {
   INVENTORY_HARNESS_IDS,
   isBrandHarness,
@@ -4302,6 +4302,14 @@ function ComposerImpl(
         routingOn,
       })
         .catch((error: unknown) => {
+          // The model applied but a follow-up was refused: report it and keep
+          // the draft cleared, since re-running the pick is not a retry.
+          if (error instanceof ModelFollowUpError) {
+            if (useChatStore.getState().conversationId !== sourceSessionId)
+              toast.error(error.message);
+            else setCommandError(error.message);
+            return;
+          }
           const message = error instanceof Error ? error.message : "Failed to set model";
           if (useChatStore.getState().conversationId !== sourceSessionId) {
             // The user moved on: a toast survives the switch, and the draft
@@ -4610,11 +4618,11 @@ function ComposerImpl(
       return;
     }
     // An inline model change in flight: "/model <name>" waits rather than
-    // racing it with the builtin handler below, and says so instead of
-    // dropping the send silently. Anything else still sends, on any engine.
+    // racing it with the builtin handler below — whatever state the composer
+    // is in, on either engine — and says so instead of dropping the send.
     if (
-      canOfferModelChoices &&
       cmd === "/model" &&
+      parts.length > 1 &&
       (skill === null || skill.command === parts[0]) &&
       (configBusyRef.current || useChatStore.getState().pendingModelChange !== null)
     ) {
@@ -5320,6 +5328,7 @@ function ComposerImpl(
                   typedHint={argumentTypedHint}
                   errorText={inferenceError}
                   onChoose={argumentStage.choose}
+                  onRetry={argumentStage.retry}
                 />
               )}
               {/* Slash-command suggestions — floats above the composer box */}

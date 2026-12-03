@@ -263,13 +263,16 @@ export function useSessionPickerInputs(
   );
   const hostProbeOptions = hostProbe.data;
   const retryProbe = hostProbe.refetch;
-  // Set only by the Retry affordance, so a user-initiated retry reads as
-  // loading while the probe runs; background polls never do.
-  const [retryingCatalog, setRetryingCatalog] = useState(false);
+  // True only while a user-initiated Retry is in flight, for the probe it started.
+  const probeKey = `${session?.hostId ?? ""}:${hostProbeHarness ?? ""}`;
+  const [retryingProbeKey, setRetryingProbeKey] = useState<string | null>(null);
   const retryCatalog = useCallback(() => {
-    setRetryingCatalog(true);
-    void Promise.resolve(retryProbe()).finally(() => setRetryingCatalog(false));
-  }, [retryProbe]);
+    setRetryingProbeKey(probeKey);
+    void Promise.resolve(retryProbe()).finally(() => {
+      setRetryingProbeKey((current) => (current === probeKey ? null : current));
+    });
+  }, [retryProbe, probeKey]);
+  const retryingCatalog = retryingProbeKey === probeKey;
   const preLaunchOptions =
     hostProbeOptions != null && hostProbeOptions.length > 0
       ? hostProbeOptions

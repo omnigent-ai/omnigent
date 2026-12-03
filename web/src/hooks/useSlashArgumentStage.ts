@@ -53,6 +53,8 @@ export interface UseSlashArgumentStageResult {
   /** Handles one keydown, returning true when the stage consumed it. */
   handleKey: (event: ArgumentKeyEvent, intent: SlashCompletionKeyIntent) => boolean;
   choose: (option: ModelPickerRow) => void;
+  /** Runs the Retry row's refetch, only while the stage still allows it. */
+  retry: () => void;
   complete: (command: string, value: string) => void;
   /** Report the input's selection, as its change and select events do. */
   onSelectionChange: (target: ComposerTextTarget) => void;
@@ -141,6 +143,9 @@ export function useSlashArgumentStage({
   const choose = (option: ModelPickerRow) => {
     if (stage && allowRef.current && !option.disabled) onChoose(option);
   };
+  const runRetry = () => {
+    if (stage && allowRef.current) stage.retry?.();
+  };
 
   // A completed draft puts the caret after the completion once React has committed it.
   const pendingCaret = useRef<{ text: string; caret: number } | null>(null);
@@ -202,7 +207,7 @@ export function useSlashArgumentStage({
     if (index >= 0 && index === retryIndex && !event.shiftKey) {
       if (event.key === "Enter") {
         event.preventDefault();
-        stage.retry?.();
+        runRetry();
         return true;
       }
       if (event.key === "Tab") {
@@ -244,6 +249,7 @@ export function useSlashArgumentStage({
     index: open ? index : -1,
     handleKey,
     choose,
+    retry: runRetry,
     complete,
     onSelectionChange,
   };

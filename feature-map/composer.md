@@ -510,6 +510,13 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   dial, distinct from the new-session composer's effort choice.
 - Press Ctrl+Shift+M (Ctrl on every platform) to open the model picker without
   the gear; press Ctrl+Shift+L to focus the message box.
+- With `chat_composer_codemirror` on in a session whose picker has a model
+  section, type `/model ` to filter the picker's rows in place; Enter applies
+  the highlighted choice (on the current choice it just clears the command
+  draft) and Tab fills its catalog ID. Submitting bare `/model` opens the same
+  list in the editor. While a change is still applying, submitting
+  `/model <name>` shows "A session change is still applying. Try again in a
+  moment." and keeps the draft.
 - In a new native session on a managed sandbox, open the model picker while it
   shows **Provisioning sandbox…**: it lists the provider's default catalog, the
   rows the new-session picker offered, until the session's host or its own
@@ -859,6 +866,16 @@ composer with its prompt`).
   covers direct and inherited hosts, concurrent reads and refresh publication.
   Direct-host browser evidence is in the PR Demo; inherited-host browser and
   live-provider resume checks remain manual gaps.
+- **`inline-model-menu`:** component coverage, run with vitest from `web/`:
+  `web/src/hooks/useSlashArgumentStage.test.ts`, `web/src/lib/slashArgumentStage.test.ts`,
+  `web/src/lib/modelPickerRows.test.ts` and `web/src/pages/ChatPage.composer.test.tsx`
+  ("inline model choices"). Manually, with `chat_composer_codemirror` on in a
+  session whose picker has a model section: type `/model ` and see the picker's
+  rows filter in place, or submit bare `/model` and see the list open in the
+  editor; Enter applies a highlighted choice (on the current choice it just
+  clears the command draft) and Tab fills a catalog ID without applying.
+  Submitting `/model <name>` while a change is still applying shows "A session
+  change is still applying. Try again in a moment." and keeps the draft.
 - **`model-picker`, row hover (both composers):** no browser-level coverage;
   `web/src/lib/composerModelLabel.test.ts`. Manually: hover a row labeled with
   a family name and expect its full model ID; the Fusion row shows none.

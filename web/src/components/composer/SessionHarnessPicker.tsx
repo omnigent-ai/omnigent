@@ -254,17 +254,17 @@ export function SessionHarnessPicker({
     routingOn,
     disabled: busy || pendingModelChange !== null || !!inferenceError,
   });
+  // Choice keys are the rows' unique keys, so duplicate catalog ids cannot collide.
   const modelValueForKey = (key: string): string | null => {
-    const row = modelRows.find((candidate) => candidate.kind === "catalog" && candidate.id === key);
+    const row = modelRows.find((candidate) => candidate.key === key);
     if (row) return row.value;
-    if (key === "__default__") return null;
     return key;
   };
   const modelChoiceForRow = (row: ModelPickerRow): ComposerConfigChoice => {
     switch (row.kind) {
       case "default":
         return {
-          key: "__default__",
+          key: row.key,
           label: row.label,
           checked: row.checked,
           disabled: row.disabled,
@@ -273,7 +273,7 @@ export function SessionHarnessPicker({
         };
       case "current":
         return {
-          key: "__current__",
+          key: row.key,
           label: row.label,
           checked: row.checked,
           disabled: true,
@@ -282,7 +282,7 @@ export function SessionHarnessPicker({
         };
       case "catalog":
         return {
-          key: row.id,
+          key: row.key,
           label: row.label,
           checked: row.checked,
           disabled: row.disabled,
@@ -394,7 +394,12 @@ export function SessionHarnessPicker({
           descriptor: composerFusion,
           modelUid: cycleModel ?? composerFusion.default,
           testIdPrefix: "composer-agent",
-          onChange: (modelUid) => stageModel(composerFusionOption!.id, modelUid),
+          onChange: (modelUid) =>
+            stageModel(
+              modelRows.find((row) => row.id === composerFusionOption?.id)?.key ??
+                composerFusionOption!.id,
+              modelUid,
+            ),
           disabled: busy || pendingModelChange !== null,
         })[1]
       : (showEffort || modelPickerKind === "codex" || modelPickerKind === "devin") &&
@@ -435,10 +440,7 @@ export function SessionHarnessPicker({
     }
     cancelCycle();
     void apply(async () => {
-      if (modelChanged) {
-        const followUpsLanded = await changeModel(draft.model!.id, effort);
-        if (!followUpsLanded) return;
-      }
+      if (modelChanged) await changeModel(draft.model!.id, effort);
       if (draft.sessionId !== currentConversationId()) return;
       if (effortChanged) await useChatStore.getState().setEffort(effort, ...target);
     }, modelChanged && modelPickWakesSession);

@@ -28,7 +28,12 @@ function statusLine(
   errorText: string | null | undefined,
   typedHint: string | null | undefined,
 ): string {
-  if (stage.status === "error" && stage.retry) return retryLabel(errorText);
+  if (stage.status === "error" && stage.retry) {
+    const retry = retryLabel(errorText);
+    if (stage.options.length === 0) return retry;
+    const count = stage.options.length === 1 ? "1 choice" : `${stage.options.length} choices`;
+    return `${count}. ${retry}`;
+  }
   if (stage.status !== "ready" || stage.options.length === 0)
     return emptyLine(stage, pending, errorText, typedHint);
   return stage.options.length === 1 ? "1 choice" : `${stage.options.length} choices`;
@@ -74,6 +79,7 @@ export function SlashArgumentMenu({
   typedHint,
   errorText,
   onChoose,
+  onRetry,
 }: {
   listId: string;
   stage: SlashArgumentStage;
@@ -86,6 +92,8 @@ export function SlashArgumentMenu({
   /** The failure to report, when the caller knows more than the list does. */
   errorText?: string | null;
   onChoose: (option: ModelPickerRow) => void;
+  /** Runs the Retry row's refetch, guarded by the caller's stage. */
+  onRetry?: () => void;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
   const rowsKey = JSON.stringify(stage.options.map((option) => option.key));
@@ -181,7 +189,7 @@ export function SlashArgumentMenu({
               activeIndex === options.length && ACTIVE_ROW_CLASS,
             )}
             onMouseDown={(event) => event.preventDefault()}
-            onClick={stage.retry}
+            onClick={() => onRetry?.()}
           >
             <RotateCwIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
             <span>{retryLabel(errorText)}</span>
