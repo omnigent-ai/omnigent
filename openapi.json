@@ -9482,7 +9482,7 @@
             "type": "integer"
           },
           "tickets_finished": {
-            "description": "Distinct tickets moved into a completed stage.",
+            "description": "Distinct tickets moved into a done end stage; cancelled ones don't count.",
             "format": "int64",
             "title": "Tickets Finished",
             "type": "integer"
@@ -19265,7 +19265,7 @@
                 "type": "null"
               }
             ],
-            "description": "Moves into a review stage per shipped ticket. A review stage is one whose ID or name contains 'review'; null when the project has none.",
+            "description": "Moves into a review stage per shipped ticket (one moved into a done end stage). A review stage is one whose ID or name contains 'review'; null when the project has none.",
             "title": "Review Rounds Per Shipped Ticket"
           },
           "rework_reopened_tickets": {
@@ -19278,7 +19278,7 @@
                 "type": "null"
               }
             ],
-            "description": "Of those, tickets moved out of a completed stage.",
+            "description": "Of those, tickets moved out of a done end stage.",
             "title": "Rework Reopened Tickets"
           },
           "rework_sent_back_tickets": {
@@ -19304,7 +19304,7 @@
                 "type": "null"
               }
             ],
-            "description": "Tickets reopened after finishing or sent back from review, in the window.",
+            "description": "Tickets reopened after delivery or sent back from review, in the window.",
             "title": "Rework Tickets"
           },
           "spend_per_finished_ticket_usd": {

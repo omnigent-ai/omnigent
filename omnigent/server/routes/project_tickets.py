@@ -77,7 +77,7 @@ from omnigent.server.project_kpis import (
     day_of,
     day_start,
     landed_commit,
-    landed_stage_index,
+    landed_stage_ids,
     ticket_times,
 )
 from omnigent.server.project_landing import RISK_OK_LABEL, could_supersede, is_pure_rebase
@@ -1463,18 +1463,17 @@ def create_project_tickets_router(
             )
 
     def landed_shas(project: Any, user_id: str | None) -> list[str]:
-        """Landed SHAs of tickets now at or past the landed stage, newest stage order kept."""
+        """Landed SHAs of tickets now at or past the landed stage, not in a cancelled one."""
         stages = store.stages(project.id, user_id=user_id)["stages"]
-        start = landed_stage_index(project.config or {}, stages)
-        if start is None:
+        landed = landed_stage_ids(project.config or {}, stages)
+        if not landed:
             return []
-        rank = {str(stage["id"]): index for index, stage in enumerate(stages)}
         found = []
         for stage_id, values in store.label_values(
             project.id, LANDED_COMMIT_LABELS, user_id=user_id
         ).values():
             commit = landed_commit(values)
-            if commit and rank.get(stage_id or "", -1) >= start:
+            if commit and stage_id in landed:
                 found.append(commit)
         return sorted(set(found))
 

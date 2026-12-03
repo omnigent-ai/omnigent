@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type * as identity from "@/lib/identity";
 import type { ProjectTicket, TicketStage } from "@/lib/projectTicketsApi";
-import { milestoneToShow } from "./ProjectMilestoneNote";
+import { milestoneStage, milestoneToShow } from "./ProjectMilestoneNote";
 import { DONE_MARK_MS, emptyLaneLine, isRecentlyFinishedForViewer } from "./ProjectTicketBoard";
 
 vi.mock("@/lib/identity", async (importOriginal) => ({
@@ -23,6 +23,32 @@ describe("milestoneToShow", () => {
 
   it("stays hidden while the count is unknown", () => {
     expect(milestoneToShow(null, 0)).toBeNull();
+  });
+});
+
+describe("milestoneStage", () => {
+  const boardStage = (id: string, outcome: TicketStage["outcome"]): TicketStage => ({
+    id,
+    name: id,
+    instructions: "",
+    is_complete: outcome !== null,
+    outcome,
+  });
+
+  it("counts the first done end stage, skipping a cancelled one before it", () => {
+    const stages = [
+      boardStage("open", null),
+      boardStage("cancelled", "cancelled"),
+      boardStage("done", "done"),
+    ];
+    expect(milestoneStage(stages)?.id).toBe("done");
+  });
+
+  it("treats an end stage without an outcome, from an older server, as done", () => {
+    expect(milestoneStage([boardStage("open", null), boardStage("done", undefined)])?.id).toBe(
+      "done",
+    );
+    expect(milestoneStage(undefined)).toBeUndefined();
   });
 });
 

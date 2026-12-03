@@ -61,6 +61,7 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.entities.project_ticket import done_stage_ids
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.project_status import (
     LEAD_MEMBER_KEY,
@@ -131,7 +132,7 @@ class SessionMergedPr:
 
 @dataclass(frozen=True)
 class MergedTicket:
-    """A ticket in the completed stage with its PR outputs."""
+    """A ticket in a done end stage with its PR outputs."""
 
     ticket_id: str
     merged_at: int
@@ -440,16 +441,31 @@ class ProjectPrsMergedSource:
                     )
         return merged
 
+    def _latest_moves_into(
+        self, project: Project, stage_ids: Iterable[str]
+    ) -> dict[str, int] | None:
+        """Each ticket's latest move into any of *stage_ids*; ``None`` without the move table."""
+        latest: dict[str, int] = {}
+        for stage_id in stage_ids:
+            moves = self._tickets.latest_moves_into(project.id, stage_id, user_id=project.user_id)
+            if moves is None:
+                return None
+            for ticket_id, moved_at in moves.items():
+                latest[ticket_id] = max(moved_at, latest.get(ticket_id, moved_at))
+        return latest
+
     def _merged_tickets(self, project: Project) -> list[MergedTicket]:
+        """Tickets now in a done end stage, with their PRs, linked sessions and move dates.
+
+        Every done end stage counts; cancelled ones don't.
+        """
         stages = self._tickets.stages(project.id, user_id=project.user_id)["stages"]
-        completed = next((stage for stage in reversed(stages) if stage.get("is_complete")), None)
-        if completed is None:
+        done = done_stage_ids(stages, project.config)
+        if not done:
             return []
         project_hex = _hex(project.id)
         # Move dates from the indexed stage-move table, so only PR outputs need decoding.
-        latest_moves = self._tickets.latest_moves_into(
-            project.id, completed["id"], user_id=project.user_id
-        )
+        latest_moves = self._latest_moves_into(project, done)
         event_kinds = (
             (EVENT_CODES["output"],)
             if latest_moves is not None
@@ -461,7 +477,7 @@ class ProjectPrsMergedSource:
                     select(SqlProjectTicket.id).where(
                         SqlProjectTicket.workspace_id == current_workspace_id(),
                         SqlProjectTicket.project_id == project_hex,
-                        SqlProjectTicket.stage_id == completed["id"],
+                        SqlProjectTicket.stage_id.in_(done),
                     )
                 ).all()
             )
@@ -512,7 +528,7 @@ class ProjectPrsMergedSource:
                     pr_urls.setdefault(event.ticket_id, []).append(payload["url"])
                 continue
             changes = payload.get("changes")
-            if isinstance(changes, dict) and changes.get("stage_id") == completed["id"]:
+            if isinstance(changes, dict) and changes.get("stage_id") in done:
                 moved_at[event.ticket_id] = event.created_at
         linked: dict[str, list[str]] = {}
         for ticket_id, session_id in links:

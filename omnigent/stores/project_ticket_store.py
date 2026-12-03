@@ -939,9 +939,9 @@ class ProjectTicketStore:
     ) -> builtins.list[dict[str, Any]]:
         """Every move of a ticket into a completed stage since *since_epoch* (inclusive).
 
-        Readable by any project member. Each row is ``{"ticket_id", "user_id",
-        "session_id", "created_at"}``: who moved it, for per-member counts. With a
-        move resolver set, rows come from the stage-move table and add ``member_key``.
+        Readable by any project member. Each row is ``{"ticket_id", "stage_id", "user_id",
+        "session_id", "created_at"}``: which stage, and who moved it, for per-member counts.
+        With a move resolver set, rows come from the stage-move table and add ``member_key``.
         """
         if self._ensure_moves_built(project_id, user_id):
             with self._session("list_ticket_completed_stage_moves") as session:
@@ -958,6 +958,7 @@ class ProjectTicketStore:
                 return [
                     {
                         "ticket_id": row.ticket_id,
+                        "stage_id": row.stage_id,
                         "user_id": row.user_id,
                         "session_id": row.session_id,
                         "created_at": row.moved_at,
@@ -989,6 +990,7 @@ class ProjectTicketStore:
                 moves.append(
                     {
                         "ticket_id": row.ticket_id,
+                        "stage_id": changes["stage_id"],
                         "user_id": row.user_id,
                         "session_id": row.session_id,
                         "created_at": row.created_at,

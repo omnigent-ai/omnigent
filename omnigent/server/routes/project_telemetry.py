@@ -168,10 +168,10 @@ class Throughput(BaseModel):
         description="Distinct commits landed in the window; null if the project never landed one.",
     )
     rework_tickets: float | None = Field(
-        description="Tickets reopened after finishing or sent back from review, in the window."
+        description="Tickets reopened after delivery or sent back from review, in the window."
     )
     rework_reopened_tickets: int | None = Field(
-        default=None, description="Of those, tickets moved out of a completed stage."
+        default=None, description="Of those, tickets moved out of a done end stage."
     )
     rework_sent_back_tickets: int | None = Field(
         default=None, description="Of those, tickets sent from review to an earlier stage."
@@ -180,8 +180,9 @@ class Throughput(BaseModel):
     spend_usd: float | None
     review_rounds_per_shipped_ticket: float | None = Field(
         description=(
-            "Moves into a review stage per shipped ticket. A review stage is one whose ID or "
-            "name contains 'review'; null when the project has none."
+            "Moves into a review stage per shipped ticket (one moved into a done end stage). "
+            "A review stage is one whose ID or name contains 'review'; null when the project "
+            "has none."
         )
     )
     stalled_tickets: int = Field(

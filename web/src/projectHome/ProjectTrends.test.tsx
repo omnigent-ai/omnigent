@@ -28,7 +28,7 @@ describe("trendCharts", () => {
   it("charts changes landed instead of PRs once the project lands commits", () => {
     expect(trendCharts(trends()).map((chart) => chart.title)).toEqual([
       "Tickets filed",
-      "Tickets finished",
+      "Tickets shipped",
       "Open tickets",
       "PRs merged",
       "Spend",
@@ -42,6 +42,6 @@ describe("trendCharts", () => {
     const titles = trendCharts(trends({ spend_usd: null, prs_merged: null })).map(
       (chart) => chart.title,
     );
-    expect(titles).toEqual(["Tickets filed", "Tickets finished", "Open tickets"]);
+    expect(titles).toEqual(["Tickets filed", "Tickets shipped", "Open tickets"]);
   });
 });

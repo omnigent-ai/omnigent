@@ -333,6 +333,39 @@ def test_merged_tickets_read_move_dates_from_the_stage_move_table(setup, monkeyp
     assert source._merged_tickets(project) == replayed
 
 
+def test_merged_tickets_count_every_done_end_stage_but_not_cancelled_ones(setup) -> None:
+    project, tickets, _conversations, state, _db_uri = setup
+    actor = TicketActor("alice")
+    current = tickets.stages(project.id, user_id="alice")["stages"]
+    stages = [
+        *({"id": stage["id"], "name": stage["name"]} for stage in current[:-1]),
+        {"id": "released", "name": "Released", "is_complete": True},
+        {"id": "cancelled", "name": "Cancelled", "is_complete": True, "outcome": "cancelled"},
+        {"id": "merged", "name": "Merged", "is_complete": True},
+    ]
+    tickets.update_stages(project.id, UpdateTicketStages(stages=stages), actor)
+
+    def finish(stage_id: str) -> str:
+        ticket = tickets.create(project.id, CreateTicket(title=stage_id), actor)["id"]
+        url = f"https://github.com/example/repo/pull/{next(_pr_numbers)}"
+        outputs = [{"type": "pull_request", "url": url}]
+        tickets.comment(project.id, ticket, CommentOnTicket(text="PR", outputs=outputs), actor)
+        tickets.update(project.id, ticket, UpdateTicket(stage_id=stage_id), actor)
+        return ticket
+
+    def by_ticket(ticket: MergedTicket) -> str:
+        return ticket.ticket_id
+
+    finished = {stage_id: finish(stage_id) for stage_id in ("released", "cancelled", "merged")}
+    source = build_source(state)
+    replayed = source._merged_tickets(project)
+    assert {ticket.ticket_id for ticket in replayed} == {finished["released"], finished["merged"]}
+    # The stage-move table gives the same tickets and dates as the event replay.
+    tickets.set_move_member_resolver(lambda _project: lambda _actor: user_member_key("alice"))
+    from_table = source._merged_tickets(project)
+    assert sorted(from_table, key=by_ticket) == sorted(replayed, key=by_ticket)
+
+
 def test_the_background_refresher_recomputes_a_stale_project(setup, monkeypatch) -> None:
     project, tickets, _conversations, state, db_uri = setup
     monkeypatch.setattr(project_status_prs, "_REFRESH_COALESCE_S", 0.05)

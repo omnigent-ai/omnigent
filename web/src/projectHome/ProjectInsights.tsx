@@ -310,7 +310,7 @@ export function InsightsPanels({ numbers }: { numbers: InsightsNumbers }) {
                 shipping.spend_per_finished_ticket_usd != null
                   ? {
                       value: `$${shipping.spend_per_finished_ticket_usd.toFixed(2)}`,
-                      label: "Spend per finished ticket",
+                      label: "Spend per shipped ticket",
                     }
                   : null,
                 {

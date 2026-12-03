@@ -33,6 +33,7 @@ from omnigent.db.db_models import (
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
 from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.project_kpis import cancelled_stage_ids, is_delivery, review_stage_ids
 from omnigent.server.project_status import (
     MemberKey,
     StatusPeriod,
@@ -284,20 +285,22 @@ def review_rounds_and_stalled(
     stage_ages: Iterable[tuple[str, str | None, int]],
     period: StatusPeriod,
 ) -> dict[str, Any]:
-    """Moves into a review stage per shipped ticket, and tickets stalled in a working stage."""
-    review_ids = {
-        str(stage["id"])
-        for stage in stages
-        if "review" in str(stage["id"]).lower() or "review" in str(stage.get("name", "")).lower()
-    }
+    """Moves into a review stage per shipped ticket, and tickets stalled in a working stage.
+
+    A ticket ships when it moves into a done end stage; *stages* carry each one's outcome.
+    """
+    review_ids = review_stage_ids(stages)
     complete_ids = {str(stage["id"]) for stage in stages if stage.get("is_complete")}
+    cancelled = cancelled_stage_ids(stages)
     first_stage = str(stages[0]["id"]) if stages else None
     rounds: list[int] = []
     for history in histories.values():
         shipped = [
             entry
             for entry in history
-            if entry["is_complete"] and not entry.get("created") and period.contains(entry["at"])
+            if is_delivery(entry, cancelled)
+            and not entry.get("created")
+            and period.contains(entry["at"])
         ]
         if shipped:
             rounds.append(

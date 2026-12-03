@@ -5,14 +5,15 @@ status window, each day of the trend, and the 7 full days ending yesterday that
 the on-target check uses (today is still in progress, so it's left out).
 
 - ``merged_prs`` and ``spend_usd`` are the Summary's PRs-merged and spend sources.
-- ``tickets_shipped`` counts distinct tickets moved into a completed stage, like
-  the Summary's tickets done.
-- ``rework_tickets`` counts distinct tickets reopened after finishing (moved out of a
-  completed stage) or sent back from review (from a review stage to an earlier working
-  stage). Moves back into review or verification, such as after a rebase, don't count.
-- ``time_to_merged_*`` use tickets now in the final completed stage, dated by
-  their latest move there: hours from creation to that move. The median is the
-  usual middle value; p90 is nearest-rank.
+- ``tickets_shipped`` counts distinct tickets moved into a done end stage, like the
+  Summary's tickets done. A cancelled end stage finishes a ticket without delivering it.
+- ``rework_tickets`` counts distinct tickets reopened after delivery (moved out of a
+  done end stage) or sent back from review (from a review stage to an earlier working
+  stage). Moves back into review or verification, such as after a rebase, don't count,
+  and neither does reviving a cancelled ticket.
+- ``time_to_merged_*`` use tickets now in a done end stage, dated by their latest move
+  there: hours from creation to that move. The median is the usual middle value; p90 is
+  nearest-rank.
 - ``daily_active_humans`` is the mean, over the range's weekdays (UTC Monday to Friday,
   days with nobody active counting as 0), of distinct people active that day: anyone who
   filed, commented on, moved or labeled a ticket by hand, or sent a message in a project
@@ -20,11 +21,15 @@ the on-target check uses (today is still in progress, so it's left out).
   Only days from the project's creation day count, each day in full, and a range ending
   partway through a day leaves that unfinished day out (unless it's the only day).
 - ``spend_per_finished_ticket_usd`` is the range's spend divided by distinct tickets
-  moved into a completed stage in it; no spend is counted twice (see the spend source).
+  moved into a done end stage in it; no spend is counted twice (see the spend source).
   Spend is per UTC day, so a rolling 24h range takes the spend of both days it touches.
 - ``changes_landed`` counts distinct commits: each ticket now at or past the landed
   stage contributes its ``verified`` (else ``approved``) SHA once, dated by its latest
   move from before that stage to it or later. Tickets sharing a SHA count once.
+  Cancelled end stages are never part of the landed range.
+
+Stage history records only whether each stage was complete. Its outcome comes from the
+project's current stages, so a stage that no longer exists counts as done.
 """
 
 from __future__ import annotations
@@ -44,6 +49,7 @@ from omnigent.entities.project_kpi import (
     UNMEASURED_METRIC,
     ProjectKpi,
 )
+from omnigent.entities.project_ticket import done_stage_ids, end_stage_ids
 from omnigent.server.project_status import (
     MemberKey,
     MemberTotals,
@@ -316,6 +322,21 @@ def _no_member(entry: dict[str, Any]) -> MemberKey | None:
     return None
 
 
+def cancelled_stage_ids(
+    stages: list[dict[str, Any]], config: dict[str, Any] | None = None
+) -> frozenset[str]:
+    """End stages whose tickets are finished but not delivered.
+
+    Stages read from the store carry their outcome; *config* covers stages that don't.
+    """
+    return frozenset(end_stage_ids(stages)) - frozenset(done_stage_ids(stages, config))
+
+
+def is_delivery(entry: dict[str, Any], cancelled: Collection[str]) -> bool:
+    """Whether a stage-history entry is a move into a done end stage."""
+    return bool(entry["is_complete"]) and entry["stage_id"] not in cancelled
+
+
 def review_stage_ids(stages: list[dict[str, Any]]) -> set[str]:
     """Stages whose ID or name contains "review", as for review rounds."""
     return {
@@ -326,20 +347,25 @@ def review_stage_ids(stages: list[dict[str, Any]]) -> set[str]:
 
 
 def rework_items(
-    histories: StageHistories, stages: list[dict[str, Any]], member_of: MemberOfMove = _no_member
+    histories: StageHistories,
+    stages: list[dict[str, Any]],
+    member_of: MemberOfMove = _no_member,
+    *,
+    cancelled: Collection[str] = frozenset(),
 ) -> list[SeriesItem]:
     """Each rework move (see the module docstring), credited to whoever made it.
 
-    ``detail["reason"]`` is ``reopened`` (out of a completed stage) or ``sent_back`` (from
-    a review stage to an earlier stage that isn't a review or completed one). Other
-    backward moves, like re-verifying or re-reviewing after a rebase, aren't rework.
+    ``detail["reason"]`` is ``reopened`` (out of a done end stage) or ``sent_back`` (from
+    a review stage to an earlier stage that isn't a review or end one). Other backward
+    moves, like re-verifying or re-reviewing after a rebase or reviving a ticket from a
+    *cancelled* stage, aren't rework.
     """
     rank = {str(stage["id"]): index for index, stage in enumerate(stages)}
     review = review_stage_ids(stages)
     items: list[SeriesItem] = []
     for ticket_id, history in histories.items():
         for before, after in itertools.pairwise(history):
-            if before["is_complete"] and not after["is_complete"]:
+            if is_delivery(before, cancelled) and not after["is_complete"]:
                 reason = "reopened"
             elif (
                 before["stage_id"] in review
@@ -367,14 +393,20 @@ def rework_items(
 
 
 def shipped_items(
-    histories: StageHistories, member_of: MemberOfMove = _no_member
+    histories: StageHistories,
+    member_of: MemberOfMove = _no_member,
+    *,
+    cancelled: Collection[str] = frozenset(),
 ) -> tuple[list[SeriesItem], list[ExcludedItem]]:
-    """Each move into a completed stage; tickets created already complete are left out."""
+    """Each move into a done end stage; tickets created already complete are left out.
+
+    Moves into a *cancelled* stage finish a ticket without shipping it.
+    """
     items: list[SeriesItem] = []
     excluded: list[ExcludedItem] = []
     for ticket_id, history in histories.items():
         for entry in history:
-            if not entry["is_complete"]:
+            if not is_delivery(entry, cancelled):
                 continue
             item = SeriesItem(
                 entry["at"],
@@ -392,29 +424,28 @@ def shipped_items(
     return items, excluded
 
 
-def hours_to_final_stage(
-    histories: StageHistories, final_stage_id: str | None, member_of: MemberOfMove = _no_member
+def hours_to_done(
+    histories: StageHistories, done_ids: Collection[str], member_of: MemberOfMove = _no_member
 ) -> tuple[list[SeriesItem], list[ExcludedItem]]:
-    """Hours from creation to the latest move into *final_stage_id*, per ticket now there.
+    """Hours from creation to the latest move into a done end stage, per ticket now in one.
 
-    Tickets that left the final stage, or have no recorded creation, are left out.
+    *done_ids* are the done end stages. Tickets that left them, for example to a cancelled
+    stage, or that have no recorded creation, are left out.
     """
-    if final_stage_id is None:
-        return [], []
     items: list[SeriesItem] = []
     excluded: list[ExcludedItem] = []
     for ticket_id, history in histories.items():
-        reached = [entry for entry in history[1:] if entry["stage_id"] == final_stage_id]
+        reached = [entry for entry in history[1:] if entry["stage_id"] in done_ids]
         if not reached:
             continue
         last = history[-1]
-        if last["stage_id"] != final_stage_id:
+        if last["stage_id"] not in done_ids:
             excluded.append(
                 ExcludedItem(
                     SeriesItem(
                         reached[-1]["at"], ticket_id, "ticket", member=member_of(reached[-1])
                     ),
-                    "Left the final stage after reaching it",
+                    "Left the done stages after reaching one",
                 )
             )
             continue
@@ -437,7 +468,7 @@ def landed_stage_index(config: dict[str, Any], stages: list[dict[str, Any]]) -> 
     """Where landed work starts in the stage order.
 
     The configured ``landing.landed_stage``, an ``implemented`` stage or one named
-    Implemented or Landed; without one, the first completed stage.
+    Implemented or Landed; without one, the first done end stage.
     """
     ids = [str(stage["id"]) for stage in stages]
     raw = config.get("landing")
@@ -449,7 +480,32 @@ def landed_stage_index(config: dict[str, Any], stages: list[dict[str, Any]]) -> 
     for index, stage in enumerate(stages):
         if str(stage.get("name") or "").strip().casefold() in _LANDED_STAGE_NAMES:
             return index
-    return next((index for index, stage in enumerate(stages) if stage.get("is_complete")), None)
+    done = set(done_stage_ids(stages, config))
+    return next((index for index, stage in enumerate(stages) if str(stage["id"]) in done), None)
+
+
+def landed_stage_ids(config: dict[str, Any], stages: list[dict[str, Any]]) -> frozenset[str]:
+    """Stages that mean a ticket's work has landed: the landed stage and later ones.
+
+    Cancelled end stages are left out, so moving a ticket to one is never a landing.
+    """
+    start = landed_stage_index(config, stages)
+    if start is None:
+        return frozenset()
+    return frozenset(str(stage["id"]) for stage in stages[start:]) - cancelled_stage_ids(
+        stages, config
+    )
+
+
+def landed_crossings(
+    history: list[dict[str, Any]], landed: Collection[str]
+) -> list[dict[str, Any]]:
+    """The entries of *history* that moved the ticket into the *landed* stages from outside."""
+    return [
+        after
+        for before, after in itertools.pairwise(history)
+        if before["stage_id"] not in landed and after["stage_id"] in landed
+    ]
 
 
 def ticket_times(
@@ -457,12 +513,12 @@ def ticket_times(
 ) -> dict[str, dict[str, int | None]]:
     """Each ticket's ``completed_at`` and ``landed_at`` from its stage history.
 
-    ``completed_at`` is its latest move into a completed stage, while it's still in one.
-    ``landed_at`` is its latest move from before the landed stage to it or later, while
-    it's still at or past it. Either is ``None`` otherwise.
+    ``completed_at`` is its latest move into an end stage, done or cancelled, while it's
+    still in one. ``landed_at`` is its latest move from before the landed stage to it or
+    later, while it's still at or past it; cancelled stages don't count as landed. Either
+    is ``None`` otherwise.
     """
-    start = landed_stage_index(config, stages)
-    rank = {str(stage["id"]): index for index, stage in enumerate(stages)}
+    landed_ids = landed_stage_ids(config, stages)
     times: dict[str, dict[str, int | None]] = {}
     for ticket_id, history in histories.items():
         last = history[-1] if history else None
@@ -470,13 +526,9 @@ def ticket_times(
             last["at"] if last and last["is_complete"] and not last.get("created") else None
         )
         landed = None
-        if start is not None and last and rank.get(last["stage_id"], -1) >= start:
-            crossings = [
-                after["at"]
-                for before, after in itertools.pairwise(history)
-                if rank.get(before["stage_id"], -1) < start <= rank.get(after["stage_id"], -1)
-            ]
-            landed = crossings[-1] if crossings else None
+        if last and last["stage_id"] in landed_ids:
+            crossings = landed_crossings(history, landed_ids)
+            landed = crossings[-1]["at"] if crossings else None
         times[ticket_id] = {"completed_at": completed, "landed_at": landed}
     return times
 
@@ -498,22 +550,17 @@ def landed_items(
     member_of: MemberOfMove = _no_member,
 ) -> tuple[list[SeriesItem], list[ExcludedItem]]:
     """Each distinct landed commit (see the module docstring), as the ticket that landed it."""
-    start = landed_stage_index(config, stages)
-    if start is None:
+    landed_ids = landed_stage_ids(config, stages)
+    if not landed_ids:
         return [], []
-    rank = {str(stage["id"]): index for index, stage in enumerate(stages)}
     landed: list[SeriesItem] = []
     excluded: list[ExcludedItem] = []
     for ticket_id, (stage_id, labels) in ticket_labels.items():
         commit = landed_commit(labels)
         history = histories.get(ticket_id)
-        if commit is None or rank.get(stage_id or "", -1) < start or not history:
+        if commit is None or stage_id not in landed_ids or not history:
             continue
-        crossings = [
-            after
-            for before, after in itertools.pairwise(history)
-            if rank.get(before["stage_id"], -1) < start <= rank.get(after["stage_id"], -1)
-        ]
+        crossings = landed_crossings(history, landed_ids)
         detail = {"commit": commit}
         if not crossings:
             item = SeriesItem(history[-1]["at"], ticket_id, "ticket", detail=detail)
@@ -538,11 +585,9 @@ def has_landed_commits(inputs: KpiInputs) -> bool:
     """Whether any ticket is at or past the landed stage with a landed commit."""
     if inputs.ticket_labels is None:
         return False
-    stages = inputs.stages()
-    start = landed_stage_index(inputs.project.config or {}, stages)
-    rank = {str(stage["id"]): index for index, stage in enumerate(stages)}
-    return start is not None and any(
-        landed_commit(labels) and rank.get(stage_id or "", -1) >= start
+    landed_ids = landed_stage_ids(inputs.project.config or {}, inputs.stages())
+    return any(
+        landed_commit(labels) and stage_id in landed_ids
         for stage_id, labels in inputs.ticket_labels().values()
     )
 
@@ -770,20 +815,20 @@ def load_series(
     }
     if ticket_metrics:
         histories = inputs.stage_histories()
+        # The store fills in each stage's outcome, so no project config is needed.
+        stages = inputs.stages()
+        cancelled = cancelled_stage_ids(stages)
         if "tickets_shipped" in ticket_metrics:
-            items, excluded = shipped_items(histories, member_of)
+            items, excluded = shipped_items(histories, member_of, cancelled=cancelled)
             series["tickets_shipped"] = MetricSeries("distinct", items=items, excluded=excluded)
         if ticket_metrics - {"tickets_shipped"}:
-            stages = inputs.stages()
             if "rework_tickets" in ticket_metrics:
                 series["rework_tickets"] = MetricSeries(
-                    "distinct", items=rework_items(histories, stages, member_of)
+                    "distinct",
+                    items=rework_items(histories, stages, member_of, cancelled=cancelled),
                 )
-            final = next(
-                (str(stage["id"]) for stage in reversed(stages) if stage.get("is_complete")),
-                None,
-            )
-            items, excluded = hours_to_final_stage(histories, final, member_of)
+            done = frozenset(done_stage_ids(stages))
+            items, excluded = hours_to_done(histories, done, member_of)
             for metric_id, kind in (
                 ("time_to_merged_median_hours", "median"),
                 ("time_to_merged_p90_hours", "p90"),

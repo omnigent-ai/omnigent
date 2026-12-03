@@ -241,7 +241,9 @@ class ProjectStatusTrendDay(BaseModel):
 
     day_utc: str = Field(description="The bucket's first UTC day.")
     tickets_filed: int = Field(description="Tickets created in the bucket.")
-    tickets_finished: int = Field(description="Distinct tickets moved into a completed stage.")
+    tickets_finished: int = Field(
+        description="Distinct tickets moved into a done end stage; cancelled ones don't count."
+    )
     open_tickets: int = Field(description="Tickets not in a completed stage at the bucket's end.")
     changes_landed: int | None = Field(
         description="Distinct commits landed; null when the project never landed one."

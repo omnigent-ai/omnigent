@@ -33,7 +33,7 @@ export function trendCharts(trends: ProjectStatusTrends): TrendChart[] {
     },
     {
       field: "tickets_finished",
-      title: "Tickets finished",
+      title: "Tickets shipped",
       headline: "sum",
       metric: "tickets_shipped",
     },

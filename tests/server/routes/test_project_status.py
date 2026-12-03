@@ -145,6 +145,39 @@ async def test_summary_counts_completed_moves_and_reports_missing_sources(
     assert (await project_client.get(f"{project}/status/summary?window=1d")).status_code == 422
 
 
+async def test_cancelled_tickets_are_finished_but_not_counted_as_done_or_shipped(
+    project_client: httpx.AsyncClient,  # noqa: F811 - imported fixture
+) -> None:
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    project = f"/v1/projects/{created['id']}"
+    stages = [
+        {"id": "open", "name": "Open"},
+        {"id": "review", "name": "Review"},
+        {"id": "cancelled", "name": "Cancelled", "is_complete": True, "outcome": "cancelled"},
+        {"id": "merged", "name": "Merged", "is_complete": True},
+    ]
+    saved = await project_client.put(f"{project}/tickets/stages", json={"stages": stages})
+    assert saved.status_code == 200, saved.text
+    for title, end in (("Shipped", "merged"), ("Dropped", "cancelled")):
+        ticket = (await project_client.post(f"{project}/tickets", json={"title": title})).json()
+        for stage_id in ("review", end):
+            moved = await project_client.patch(
+                f"{project}/tickets/{ticket['id']}", json={"stage_id": stage_id}
+            )
+            assert moved.status_code == 200, moved.text
+    summary = await project_client.get(f"{project}/status/summary", params={"window": "30d"})
+    assert summary.json()["totals"]["tickets_done"] == 1
+    shipped = await project_client.get(
+        f"{project}/status/items", params={"metric": "tickets_shipped", "range": "30d"}
+    )
+    assert shipped.json()["total"] == 1
+    assert [item["title"] for item in shipped.json()["items"]] == ["Shipped"]
+    telemetry = (await project_client.get(f"{project}/telemetry", params={"window": "30d"})).json()
+    # Both moved through review, but only the shipped one counts toward review rounds.
+    assert telemetry["throughput"]["tickets_shipped"] == 1
+    assert telemetry["throughput"]["review_rounds_per_shipped_ticket"] == 1.0
+
+
 async def test_any_project_member_reads_the_summary(
     multi_user_client: httpx.AsyncClient,  # noqa: F811 - imported fixture
 ) -> None:

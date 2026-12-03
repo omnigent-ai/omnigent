@@ -61,16 +61,19 @@ KPI_METRICS: tuple[KpiMetric, ...] = (
         id="tickets_shipped",
         label="Tickets shipped",
         unit="count",
-        description="Distinct tickets that reached a completed stage in the window.",
+        description=(
+            "Distinct tickets that reached a done end stage in the window. Cancelled "
+            "tickets are finished but not shipped, so they don't count."
+        ),
     ),
     KpiMetric(
         id="rework_tickets",
         label="Rework (reopened or sent back)",
         unit="count",
         description=(
-            "Distinct tickets in the window reopened after finishing, or sent back from "
-            "review to an earlier working stage. Re-review or re-verify moves after a "
-            "rebase don't count."
+            "Distinct tickets in the window reopened from a done end stage, or sent back "
+            "from review to an earlier working stage. Re-review or re-verify moves after a "
+            "rebase don't count, and neither does reviving a cancelled ticket."
         ),
     ),
     KpiMetric(
@@ -78,8 +81,8 @@ KPI_METRICS: tuple[KpiMetric, ...] = (
         label="Time to merged (median)",
         unit="hours",
         description=(
-            "Median hours from a ticket's creation to its move into the final stage, "
-            "over tickets that reached it in the window."
+            "Median hours from a ticket's creation to its latest move into a done end "
+            "stage, over tickets that reached one in the window and are still there."
         ),
     ),
     KpiMetric(
@@ -87,8 +90,9 @@ KPI_METRICS: tuple[KpiMetric, ...] = (
         label="Time to merged (p90)",
         unit="hours",
         description=(
-            "90th-percentile (nearest-rank) hours from a ticket's creation to its move "
-            "into the final stage, over tickets that reached it in the window."
+            "90th-percentile (nearest-rank) hours from a ticket's creation to its latest "
+            "move into a done end stage, over tickets that reached one in the window and "
+            "are still there."
         ),
     ),
     KpiMetric(
@@ -97,7 +101,8 @@ KPI_METRICS: tuple[KpiMetric, ...] = (
         unit="count",
         description=(
             "Distinct commits landed in the window: each ticket now at or past the landed "
-            "stage counts its verified (else approved) commit once, dated by its move there."
+            "stage, and not cancelled, counts its verified (else approved) commit once, "
+            "dated by its move there."
         ),
     ),
     KpiMetric(
@@ -112,11 +117,11 @@ KPI_METRICS: tuple[KpiMetric, ...] = (
     ),
     KpiMetric(
         id="spend_per_finished_ticket_usd",
-        label="Spend per finished ticket",
+        label="Spend per shipped ticket",
         unit="usd",
         description=(
-            "Agent spend in the window divided by the tickets that reached a completed "
-            "stage in it, in US dollars."
+            "Agent spend in the window divided by the tickets shipped in it (moved into a "
+            "done end stage), in US dollars. Spend on cancelled tickets still counts."
         ),
     ),
 )

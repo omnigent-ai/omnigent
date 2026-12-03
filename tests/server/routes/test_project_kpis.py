@@ -17,20 +17,26 @@ from omnigent.server.project_kpis import (
     MetricSeries,
     MetricValue,
     SeriesItem,
+    cancelled_stage_ids,
     compute_metrics,
-    hours_to_final_stage,
+    hours_to_done,
     kpi_rows,
     kpi_status,
     kpi_window,
     landed_items,
+    landed_stage_ids,
     landed_stage_index,
     load_series,
     nearest_rank,
     rework_items,
     series_value,
+    shipped_items,
+    ticket_times,
 )
 from omnigent.server.project_status import MemberTotals, StatusSources, status_period
 from omnigent.server.project_status_items import drilldown
+from omnigent.server.project_telemetry import review_rounds_and_stalled
+from omnigent.server.routes.project_status import tickets_done_by_member
 from tests.server.routes.test_projects_crud import (  # noqa: F401 - pytest fixtures
     _as_user,
     _bind_runner,
@@ -301,14 +307,14 @@ def test_time_to_merged_uses_tickets_now_in_the_final_stage() -> None:
         # No recorded creation: its age is unknown.
         "legacy": [_entry("open", created), _entry("merged", created + HOUR)],
     }
-    samples, excluded = hours_to_final_stage(histories, "merged")
+    samples, excluded = hours_to_done(histories, {"merged"})
     median = series_value(MetricSeries("median", items=samples), period.since_epoch, NOW + 1)
     assert (median.value, median.sample_size) == (5.0, 2)
     assert sorted(entry.reason for entry in excluded) == [
-        "Left the final stage after reaching it",
+        "Left the done stages after reaching one",
         "No recorded creation time",
     ]
-    assert hours_to_final_stage(histories, None) == ([], [])
+    assert hours_to_done(histories, ()) == ([], [])
     assert nearest_rank([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0.9) == 9
     assert nearest_rank([4], 0.9) == 4
 
@@ -362,6 +368,105 @@ def test_changes_landed_counts_each_commit_once_when_it_reached_the_landed_stage
     assert landed_stage_index({}, default) == 2
     configured = {"landing": {"landed_stage": "code_review"}}
     assert landed_stage_index(configured, stages) == 1
+
+
+END_STAGES = ["open", "code_review", "implemented", "cancelled", "merged"]
+
+
+def _end_stages() -> list[dict]:
+    """A board with two end stages, as the store returns it: Cancelled, then Merged."""
+    outcomes = {"cancelled": "cancelled", "merged": "done"}
+    return [
+        {"id": stage_id, "is_complete": stage_id in outcomes, "outcome": outcomes.get(stage_id)}
+        for stage_id in END_STAGES
+    ]
+
+
+def test_a_cancelled_end_stage_finishes_tickets_without_delivering_them() -> None:
+    stages = _end_stages()
+    cancelled = cancelled_stage_ids(stages)
+    assert cancelled == {"cancelled"}
+    created, recent = NOW - 10 * HOUR, NOW - HOUR
+    histories = {
+        "merged": [
+            _entry("open", created, created=True),
+            _entry("implemented", created + HOUR),
+            _entry("merged", created + 2 * HOUR, complete=True),
+        ],
+        "dropped": [
+            _entry("open", created, created=True),
+            _entry("code_review", created + 600),
+            _entry("cancelled", created + HOUR, complete=True),
+        ],
+        # Picked back up after being cancelled: reviving it isn't rework.
+        "revived": [
+            _entry("open", created, created=True),
+            _entry("cancelled", created + HOUR, complete=True),
+            _entry("open", created + 2 * HOUR),
+            _entry("implemented", created + 3 * HOUR),
+            _entry("merged", created + 4 * HOUR, complete=True),
+        ],
+        # Merged, then cancelled (say, reverted): it shipped once, but isn't merged now.
+        "merged-then-cancelled": [
+            _entry("open", created, created=True),
+            _entry("implemented", created + HOUR),
+            _entry("merged", created + 2 * HOUR, complete=True),
+            _entry("cancelled", recent, complete=True),
+        ],
+        "reopened": [
+            _entry("open", created, created=True),
+            _entry("merged", created + HOUR, complete=True),
+            _entry("code_review", created + 2 * HOUR),
+        ],
+        # An end stage that no longer exists counts as done.
+        "legacy": [
+            _entry("open", created, created=True),
+            _entry("done", created + HOUR, complete=True),
+        ],
+    }
+    shipped, _ = shipped_items(histories, cancelled=cancelled)
+    assert {item.key for item in shipped} == set(histories) - {"dropped"}
+    rework = rework_items(histories, stages, cancelled=cancelled)
+    assert [(item.key, item.detail["reason"]) for item in rework] == [("reopened", "reopened")]
+
+    samples, excluded = hours_to_done(histories, {"merged"})
+    assert sorted((item.key, item.value) for item in samples) == [
+        ("merged", 2.0),
+        ("revived", 4.0),
+    ]
+    assert sorted((entry.item.key, entry.reason) for entry in excluded) == [
+        ("merged-then-cancelled", "Left the done stages after reaching one"),
+        ("reopened", "Left the done stages after reaching one"),
+    ]
+
+    # Landed work never includes a cancelled stage, even one placed before Merged.
+    assert landed_stage_ids({}, stages) == {"implemented", "merged"}
+    assert landed_stage_index({}, [stage for stage in stages if stage["id"] != "implemented"]) == 3
+    labels = {
+        "merged": ("merged", {"verified": SHA_A}),
+        "merged-then-cancelled": ("cancelled", {"verified": SHA_B}),
+        "dropped": ("cancelled", {"approved": "c" * 40}),
+    }
+    assert [item.key for item in landed_items(histories, stages, {}, labels)[0]] == ["merged"]
+    times = ticket_times(histories, stages, {})
+    assert times["dropped"] == {"completed_at": created + HOUR, "landed_at": None}
+    assert times["merged-then-cancelled"] == {"completed_at": recent, "landed_at": None}
+    assert times["revived"] == {
+        "completed_at": created + 4 * HOUR,
+        "landed_at": created + 3 * HOUR,
+    }
+
+    # Review rounds average over shipped tickets only: one round across five of them.
+    period = status_period("7d", NOW)
+    rounds = review_rounds_and_stalled(histories, stages, [], period)
+    assert rounds["review_rounds_per_shipped_ticket"] == 0.2
+    # The Summary's tickets done leaves out moves into a cancelled stage.
+    moves = [
+        {"ticket_id": ticket_id, "stage_id": stage_id, "member_key": "user:a@example.com"}
+        for ticket_id, stage_id in (("merged", "merged"), ("dropped", "cancelled"))
+    ]
+    done = tickets_done_by_member(SimpleNamespace(id="p"), moves, None, cancelled)
+    assert (done.total, done.by_member) == (1, {"user:a@example.com": 1})
 
 
 def _inputs(spend, prs, histories, stages=None) -> KpiInputs:

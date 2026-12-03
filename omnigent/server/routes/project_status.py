@@ -6,7 +6,7 @@ import asyncio
 import functools
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING, Annotated, Any, Literal, ParamSpec, TypeVar
 
 from fastapi import APIRouter, Query, Request
@@ -14,7 +14,12 @@ from pydantic import BaseModel, Field
 
 from omnigent.db.utils import now_epoch
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.project_kpis import LANDED_COMMIT_LABELS, KpiInputs, landed_line_totals
+from omnigent.server.project_kpis import (
+    LANDED_COMMIT_LABELS,
+    KpiInputs,
+    cancelled_stage_ids,
+    landed_line_totals,
+)
 from omnigent.server.project_status import (
     UNAVAILABLE,
     MemberKey,
@@ -168,14 +173,16 @@ def tickets_done_by_member(
     project: Project,
     moves: list[dict[str, Any]],
     conversations: ConversationStore | None,
+    cancelled: Collection[str] = frozenset(),
 ) -> MemberTotals:
-    """Count distinct tickets completed per member: the session's, else the person's.
+    """Count distinct tickets delivered per member: the session's, else the person's.
 
-    A ticket reopened and completed again in the window counts once, for whoever
-    made its latest completing move (*moves* are in time order).
+    Moves into a *cancelled* end stage finish a ticket without delivering it, so they
+    don't count. A ticket reopened and delivered again in the window counts once, for
+    whoever made its latest delivering move (*moves* are in time order).
     """
     member_of = move_member_resolver(project, conversations)
-    latest = {move["ticket_id"]: move for move in moves}
+    latest = {move["ticket_id"]: move for move in moves if move.get("stage_id") not in cancelled}
     by_member: dict[MemberKey, int] = {}
     for move in latest.values():
         key = move.get("member_key") or member_of(move)
@@ -234,7 +241,12 @@ def create_project_status_router(
             moves = ticket_store.completed_moves(
                 project.id, user_id=user_id, since_epoch=period.since_epoch
             )
-            return tickets_done_by_member(project, moves, conversation_store)
+            cancelled = (
+                cancelled_stage_ids(ticket_store.stages(project.id, user_id=user_id)["stages"])
+                if moves
+                else frozenset()
+            )
+            return tickets_done_by_member(project, moves, conversation_store, cancelled)
 
         def count_tickets_submitted() -> MemberTotals:
             rows = ticket_store.requested_tickets(
