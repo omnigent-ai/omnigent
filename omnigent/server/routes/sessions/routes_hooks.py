@@ -176,7 +176,10 @@ async def _build_policy_engine_serialized(
 
 
 def _no_policy_allow_body(
-    caps: RuntimeCaps, session_id: str, policy_store: PolicyStore | None
+    caps: RuntimeCaps,
+    session_id: str,
+    policy_store: PolicyStore | None,
+    root_session_id: str | None = None,
 ) -> dict[str, object]:
     """Build the ALLOW body for an evaluation where no policies apply.
 
@@ -188,6 +191,8 @@ def _no_policy_allow_body(
     :param caps: The server's runtime caps.
     :param session_id: The evaluated session, e.g. ``"conv_abc123"``.
     :param policy_store: The policy store the no-policy answer read.
+    :param root_session_id: The session's tree root, e.g. ``"conv_root"``,
+        whose inherited policy list the answer also read.
     :returns: The response body, e.g.
         ``{"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 42.5}``.
     """
@@ -204,7 +209,7 @@ def _no_policy_allow_body(
         _logger.warning("native hook allow-cache window %r is not finite; not caching", seconds)
         return body
     seconds = min(seconds, MAX_ALLOW_CACHE_SECONDS)
-    seconds -= policy_specs_cache_age(session_id, policy_store)
+    seconds -= policy_specs_cache_age(session_id, policy_store, root_session_id)
     if seconds > 0:
         body[ALLOW_CACHE_FIELD] = seconds
     return body
@@ -995,13 +1000,14 @@ def register_hooks_routes(
         # Fast path: if no policies would fire (no agent guardrails, no
         # session policies, no server-wide defaults), skip the engine build
         # entirely. This avoids conversation-store reads for labels/state/usage
-        # on every tool call for the common no-policy case. Session policies are
-        # LRU-cached so this check is cheap after the first call per session.
-        # Mutations invalidate that cache, so a newly added policy applies on
-        # the next call, or once a native hook's allow window (see
-        # _no_policy_allow_body) expires.
+        # on every tool call for the common no-policy case. Mutations invalidate
+        # the policy caches, so a newly added policy applies on the next call,
+        # or once a native hook's allow window (see _no_policy_allow_body)
+        # expires. The caches expire every 30 s and start empty after a restart,
+        # and a miss reads the policy store, so run the check off the event loop.
         policy_store = get_policy_store()
-        if not any_policies_apply(
+        if not await asyncio.to_thread(
+            any_policies_apply,
             spec=loaded.spec,
             conversation_id=session_id,
             default_policies=_caps.default_policies,
@@ -1014,7 +1020,11 @@ def register_hooks_routes(
             conversation=conv,
         ):
             return Response(
-                content=json.dumps(_no_policy_allow_body(_caps, session_id, policy_store)),
+                content=json.dumps(
+                    _no_policy_allow_body(
+                        _caps, session_id, policy_store, conv.root_conversation_id
+                    )
+                ),
                 media_type="application/json",
             )
 
@@ -1326,7 +1336,7 @@ def register_hooks_routes(
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
-        if result.action == "decline":
+        if result.action == "decline" and codex_request.interrupts_on_decline:
             # Explicit user decline: interrupt Codex before returning the
             # deny response, same as the Claude-native path. The await
             # ensures the abort signal reaches Codex before it processes
