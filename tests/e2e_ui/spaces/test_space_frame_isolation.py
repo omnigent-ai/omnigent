@@ -139,20 +139,11 @@ def _space_page(script: str) -> str:
     )
 
 
-def test_space_frame_has_no_peer_connection(page: Page, spaces_server: str) -> None:
-    """The space's own script has no peer connection constructor."""
-    script = "log('peer connection: ' + typeof RTCPeerConnection);"
-    space_id = _make_space(spaces_server, "no peer connection", _space_page(script))
-    _open(page, spaces_server, space_id)
-    poll_until(lambda: "peer connection:" in _frame_text(page), timeout_s=60.0)
-
-    assert "peer connection: undefined" in _frame_text(page)
-
-
 @pytest.mark.timeout(180)
 def test_space_frame_still_runs_its_own_script(page: Page, spaces_server: str) -> None:
-    """Ordinary markup, DOM writes and the space's own script keep working in the frame."""
+    """The space's script runs in the frame, and its window has no peer connection constructor."""
     script = (
+        "log('peer connection: ' + typeof RTCPeerConnection);"
         "const box = document.createElement('p'); box.id = 'made';"
         "box.innerHTML = '<b>bold</b> text'; document.body.appendChild(box);"
         "document.write('<span id=written>written</span>');"
@@ -161,7 +152,10 @@ def test_space_frame_still_runs_its_own_script(page: Page, spaces_server: str) -
     space_id = _make_space(spaces_server, "still runs", _space_page(script))
     _open(page, spaces_server, space_id)
     poll_until(lambda: "ready" in _frame_text(page), timeout_s=60.0)
-    assert "ready bold text" in _frame_text(page)
+
+    text = _frame_text(page)
+    assert "ready bold text" in text, "the space's own script or DOM writes did not run"
+    assert "peer connection: undefined" in text, "the space's script sees a peer connection"
 
 
 NAVIGATION_CASES = {
@@ -192,7 +186,7 @@ def test_space_frame_navigation_is_blocked(
 
 @pytest.mark.timeout(180)
 def test_space_frame_reload_stops_the_frame(page: Page, spaces_server: str) -> None:
-    """A space whose document is replaced without a leave notice is still stopped by the host."""
+    """A space whose document reloads is stopped by the host, with or without a leave notice."""
     space_id = _make_space(
         spaces_server,
         "reload",

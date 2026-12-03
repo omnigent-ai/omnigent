@@ -142,6 +142,40 @@ describe("buildSpaceHostDocument", () => {
     expect(hostDocument).toContain('sandbox="allow-scripts"');
     expect(hostDocument).toContain('srcdoc="&lt;p&gt;Hi&lt;/p&gt;"');
   });
+
+  it("reports a second load of the space frame as leaving, and nothing on the first", () => {
+    const hostDocument = buildSpaceHostDocument("<p>Hi</p>", { frameId: "frame-1", nonce: "n-1" });
+    const relayScript = /<script>([\s\S]*?)<\/script>/.exec(hostDocument)?.[1] ?? "";
+    const spaceLoadListeners: (() => void)[] = [];
+    const spaceWindow = { postMessage: vi.fn() };
+    const space = {
+      contentWindow: spaceWindow,
+      addEventListener: (type: string, listener: () => void) => {
+        if (type === "load") spaceLoadListeners.push(listener);
+      },
+    };
+    const sentToHost: unknown[] = [];
+    const parentWindow = { postMessage: (data: unknown) => sentToHost.push(data) };
+    const attributes: Record<string, string> = { "data-frame-id": "frame-1", "data-nonce": "n-1" };
+    const fakeDocument = {
+      getElementById: (id: string) => (id === "space" ? space : null),
+      body: { getAttribute: (name: string) => attributes[name] ?? null },
+    };
+    const fakeWindow = { parent: parentWindow, addEventListener: vi.fn() };
+    const runRelay = new Function("window", "document", relayScript) as (
+      window: unknown,
+      document: unknown,
+    ) => void;
+
+    runRelay(fakeWindow, fakeDocument);
+    spaceLoadListeners.forEach((listener) => listener());
+    expect(sentToHost).toEqual([]);
+
+    spaceLoadListeners.forEach((listener) => listener());
+    expect(sentToHost).toEqual([
+      { type: SPACE_LEAVING_MESSAGE_TYPE, frameId: "frame-1", nonce: "n-1" },
+    ]);
+  });
 });
 
 describe("buildSpaceFrameDocument", () => {

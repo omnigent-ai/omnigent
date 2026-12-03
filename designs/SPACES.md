@@ -221,9 +221,11 @@ WebSockets, scripts, styles, fonts, images, and forms. The tests check the polic
 sets, not a browser enforcing it, so this rests on the browser's CSP and sandbox support.
 
 The host document that embeds a space's frame (`buildSpaceHostDocument`) sets `frame-src 'none'`,
-so the frame cannot navigate itself to another page. That policy covers space frames only; the
-app's other frames are unchanged. If a frame starts to leave its page anyway, it reports that
-before its document goes, and the host stops the frame and says so.
+so the frame cannot navigate itself to another page. That policy applies to the default frame
+only: a host-provided `HostFrame` receives the unwrapped space HTML and does not get it. It covers
+space frames only; the app's other frames are unchanged. If a frame starts to leave its page
+anyway, it sends a leave notice before its document goes, on a best-effort basis. The host also
+stops the frame when a second document loads, and says so.
 
 Two things are not enforced. A frame's script can create a nested document, which runs with its
 own window where the frame's removals of browser APIs do not apply. Browsers offer no policy that
