@@ -150,27 +150,39 @@ _SAME_CLAUSE = r"[^.,;:!?\n]{0,40}?"
 
 
 def _sign_off_request(name: str) -> re.Pattern[str]:
-    """Asking for the sign-off, not mentioning it: "add `product-ok`", "your risk-ok",
-    "product-ok, please" or "product-ok from you"."""
+    """Asking for the sign-off, not mentioning it: "add `product-ok`", "requesting risk-ok",
+    "sign off on product-ok", "your risk-ok", "product-ok, please", "product-ok from you"
+    or "can you risk-ok this"."""
     return re.compile(
-        rf"\b(?:add|give|grant|set|apply|provide)\b{_SAME_CLAUSE}(?:{name})"
+        rf"\b(?:add|give|grant|set|apply|provide|requesting|request|sign\W*off\s+on)\b"
+        rf"{_SAME_CLAUSE}(?:{name})"
         rf"|\byour\W{_SAME_CLAUSE}(?:{name})"
-        rf"|(?:{name})[^.;:!?\n]{{0,20}}?\b(?:please|from\s+(?:you|one\s+of\s+you))\b",
+        rf"|(?:{name})[^.;:!?\n]{{0,20}}?\b(?:please|from\s+(?:you|one\s+of\s+you))\b"
+        rf"|\b(?:you|please)\W+(?:{name})\W+(?:this|it|these|them)\b",
+        re.I,
+    )
+
+
+def _sign_off_marker(name: str) -> re.Pattern[str]:
+    """A ``needs-human`` value about the sign-off: "product-ok for X", "Needs product-ok",
+    "Awaiting risk-ok" or "Aaron: waiting on product-ok", optionally after a "Name:" prefix."""
+    return re.compile(
+        r"^\W*(?:[^:\n]{1,40}:\s*)?"
+        r"(?:(?:needs?|awaiting|waiting\s+(?:on|for)|requesting|request)\W+)?"
+        rf"(?:{name})\b",
         re.I,
     )
 
 
 _SIGN_OFF_REQUESTS = {key: _sign_off_request(name) for key, name in _SIGN_OFF_NAMES.items()}
-_SIGN_OFF_MARKERS = {
-    key: re.compile(rf"^\W*(?:{name})\b", re.I) for key, name in _SIGN_OFF_NAMES.items()
-}
+_SIGN_OFF_MARKERS = {key: _sign_off_marker(name) for key, name in _SIGN_OFF_NAMES.items()}
 
 
 def asks_for_sign_off(sign_offs: list[str], question: str | None, label: str | None) -> bool:
     """Whether an ask requests one of *sign_offs*, rather than mentioning it in passing.
 
     It does when its question or ``needs-human`` value asks someone to add the sign-off,
-    or when the ``needs-human`` value starts with the sign-off's name.
+    or when the ``needs-human`` value is about the sign-off (:func:`_sign_off_marker`).
     """
     for key in sign_offs:
         request = _SIGN_OFF_REQUESTS.get(key)

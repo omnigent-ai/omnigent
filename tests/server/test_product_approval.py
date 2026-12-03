@@ -108,9 +108,16 @@ BOTH_OWED = ["risk-ok", "product-ok"]
         ("product-ok, please: it's verified.", None, True),
         ("risk-ok from one of you would unblock it.", None, True),
         ("Please give this product approval.", None, True),
-        # A marker: the needs-human value starts with, or requests, the sign-off.
+        ("Could you sign off on product-ok for this?", None, True),
+        ("Requesting product-ok.", None, True),
+        ("Can you risk-ok this?", None, True),
+        # A marker: the needs-human value is about, or requests, the sign-off.
         ("Details are above.", "product-ok for the export", True),
         ("Details are above.", "Product approvers: add product-ok and risk-ok", True),
+        ("This feature is verified and ready.", "needs product-ok", True),
+        ("This feature is verified and ready.", "Needs product-ok", True),
+        ("This feature is verified and ready.", "Awaiting product-ok", True),
+        ("Ready.", "Aaron: waiting on risk-ok", True),
         # Passing mentions of a sign-off, in a question about something else.
         (
             "Should we build on main or the branch? Each one still needs product-ok from a "
@@ -123,6 +130,7 @@ BOTH_OWED = ["risk-ok", "product-ok"]
         ("Set the kind to feature, which needs product-ok. OK?", None, False),
         ("Which option?", "Owner: main vs branch (features still need product-ok)", False),
         ("It needs a product approver to look. CSV or JSON?", None, False),
+        ("Once it has product-ok it lands. CSV or JSON?", None, False),
     ],
 )
 def test_an_ask_requests_a_sign_off_only_by_asking_for_it(
