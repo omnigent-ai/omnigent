@@ -23,7 +23,7 @@ const mocks = vi.hoisted(() => ({
     mutate: vi.fn(),
     isPending: false,
     isError: false,
-    error: null,
+    error: null as Error | null,
   },
   updateProjectConfig: {
     mutate: vi.fn(),
@@ -144,6 +144,9 @@ function expectProjectMenuActions() {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.projectConfig = { host_id: "h1" };
+  mocks.deleteProject.isPending = false;
+  mocks.deleteProject.isError = false;
+  mocks.deleteProject.error = null;
   useConversationsMock.mockReset();
   localStorage.clear();
   mockConversations([FILED_CONVERSATION]);
@@ -325,6 +328,24 @@ describe("project folder header context menu", () => {
       },
       expect.anything(),
     );
+    const onProgress = mocks.deleteProject.mutate.mock.calls.at(-1)![0].onTicketProgress;
+    act(() => {
+      mocks.deleteProject.isPending = true;
+      onProgress(2);
+    });
+    expect(screen.getByText("2 tickets remaining")).toHaveTextContent("2 tickets remaining");
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    act(() => {
+      mocks.deleteProject.isPending = false;
+      mocks.deleteProject.isError = true;
+      mocks.deleteProject.error = new Error("Cleanup offline");
+      onProgress(1);
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Cleanup offline");
+    fireEvent.click(screen.getByRole("button", { name: "Delete tickets and project" }));
+    expect(screen.queryByText(/tickets remaining/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.contextMenu(folderHeader());
     fireEvent.click(screen.getByTestId("delete-project"));

@@ -4383,6 +4383,7 @@ describe("useDeleteProject", () => {
     expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(
       true,
     );
+    expect(projectsApi.deleteProjectTickets).toHaveBeenCalledWith("p_1", true);
     const clear = vi
       .spyOn(projectsApi, "clearProjectTickets")
       .mockRejectedValue(new Error("Cleanup offline"));
@@ -4406,6 +4407,30 @@ describe("useDeleteProject", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls[1][1].method).toBe("PATCH");
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["factory", "p_1"] });
+    const order: string[] = [];
+    fetchMock.mockImplementation(async (_url, init) => {
+      if (init?.method === "PATCH") {
+        order.push("archive");
+        return archivedConv("busy");
+      }
+      if (init?.method === "DELETE") {
+        order.push("delete");
+        return mockResponse({ deleted: true });
+      }
+      return mockResponse({ data: [{ id: "busy", status: "running" }], has_more: false });
+    });
+    clear.mockImplementation(async () => {
+      order.push("tickets");
+    });
+    await act(async () => {
+      await result.current.mutateAsync({
+        id: "p_1",
+        name: "Board",
+        stopRunning: true,
+        deleteTickets: true,
+      });
+    });
+    expect(order).toEqual(["archive", "tickets", "delete"]);
   });
   function archivedConv(id: string) {
     return mockResponse({

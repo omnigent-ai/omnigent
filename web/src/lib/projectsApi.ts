@@ -182,6 +182,16 @@ export async function deleteProjectTickets(
     `/v1/projects/${encodeURIComponent(id)}/tickets:delete-all${dryRun ? "?dry_run=true" : ""}`,
     { method: "POST" },
   );
+  if (dryRun && res.status === 404) {
+    const body = await res
+      .clone()
+      .json()
+      .catch(() => null);
+    // Only the framework's missing-route response identifies an older server.
+    if (body?.detail === "Not Found" && !body.error) {
+      return { deleted: 0, removed_rows: 0, remaining: 0 };
+    }
+  }
   if (!res.ok) throw new Error(await readError(res));
   const progress = (await res.json()) as TicketDeletionProgress;
   if (

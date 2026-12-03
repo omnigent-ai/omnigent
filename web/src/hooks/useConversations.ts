@@ -3131,9 +3131,9 @@ export function useDeleteProject() {
         const runningCount = members.filter(isSessionWorking).length;
         if (runningCount > 0) return { status: "needs_running_confirmation", runningCount };
       }
-      if (id !== null) {
+      if (id !== null && !deleteTickets) {
         const preview = await deleteProjectTickets(id, true);
-        if (preview.remaining > 0 && !deleteTickets) {
+        if (preview.remaining > 0) {
           return { status: "needs_ticket_confirmation", ticketCount: preview.remaining };
         }
       }
