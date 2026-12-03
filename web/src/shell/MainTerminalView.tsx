@@ -230,10 +230,7 @@ export function MainTerminalView({
     if (!stillValid) setActiveKey(agentTerminal ? terminalTabKey(agentTerminal) : "");
   }, [terminals, agentTerminal, activeKey]);
 
-  // While hidden, drop a user-shell selection back to the agent terminal.
-  // The surface used to unmount on close (forgetting the selection), so
-  // reopening always showed the agent pane; the persistent mount must
-  // reproduce that.
+  // While hidden, reset a user-shell selection so the next open shows the agent pane.
   useEffect(() => {
     if (visible || terminals.length === 0) return;
     setActiveKey(agentTerminal ? terminalTabKey(agentTerminal) : "");

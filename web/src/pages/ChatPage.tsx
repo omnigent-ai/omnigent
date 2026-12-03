@@ -1825,8 +1825,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   }, [scroller]);
 
   // Keep terminal surfaces mounted across Chat/Terminal flips and session switches.
-  // Hidden overlays retain layout so FitAddon geometry stays stable; the chat
-  // surface unmounts while Terminal is shown.
+  // Hidden overlays keep layout so a hidden panes view's terminals keep their size;
+  // the chat surface unmounts while Terminal is shown.
   const mountTerminal = shouldMountTerminalSurface(conversationId, terminalFirst);
   // As MainTerminalSurface reads it: floating panes leave a hidden split's tab drop preview here.
   const floatingPanesShown = useFloatingPanesShown();
