@@ -534,6 +534,10 @@ async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
         headers=AS_ALICE,
     )
     assert asked.status_code == 200, asked.text
+    assert asked.json()["ask"]["reason"] == "question"
+    assert asked.json()["ask"]["responders"] == [BOB]
+    assert asked.json()["ask"]["question"] == "Please confirm the expected result."
+    assert any(label["key"] == "needs-human" for label in asked.json()["labels"])
     answered = await client.post(
         f"{ticket_url}/{ticket_id}/comments",
         json={"text": "The expected result is confirmed."},
