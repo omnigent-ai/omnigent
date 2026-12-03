@@ -43,6 +43,7 @@ from omnigent.host.connect import (
 )
 from omnigent.host.frames import (
     CAP_WORKTREE_CREATE_BUDGET,
+    CAP_WORKTREE_REMOVE_UNFORCED,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
@@ -87,6 +88,8 @@ from omnigent.host.frames import (
     HostProbeAccountsResultFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
+    HostRemoveWorktreeFrame,
+    HostRemoveWorktreeResultFrame,
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
@@ -5057,6 +5060,29 @@ async def test_handle_create_worktree_uses_server_budget_or_legacy_bound(
     assert captured["timeout_s"] == expected_timeout_s
     # The server outwaits the budget only for hosts that advertise honouring it.
     assert CAP_WORKTREE_CREATE_BUDGET in HOST_CAPABILITIES
+
+
+@pytest.mark.parametrize("force", [True, False])
+async def test_handle_remove_worktree_forwards_force(
+    monkeypatch: pytest.MonkeyPatch, force: bool
+) -> None:
+    """The host removes without ``--force`` when the server asks it to keep changed files."""
+    host = _make_host_process()
+    captured: dict[str, object] = {}
+
+    def _fake_remove_worktree(**kwargs: object) -> None:
+        captured.update(kwargs)
+
+    monkeypatch.setattr("omnigent.host.connect.remove_worktree", _fake_remove_worktree)
+
+    result = await host._handle_remove_worktree(
+        HostRemoveWorktreeFrame(request_id="r1", worktree_path="/wt", force=force)
+    )
+
+    assert isinstance(result, HostRemoveWorktreeResultFrame)
+    assert result.status == "ok"
+    assert captured["force"] is force
+    assert CAP_WORKTREE_REMOVE_UNFORCED in HOST_CAPABILITIES
 
 
 @pytest.mark.parametrize(

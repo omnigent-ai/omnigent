@@ -2209,6 +2209,17 @@ def test_remove_worktree_frame_without_force_field_forces() -> None:
     assert decoded.force is True
 
 
+@pytest.mark.parametrize("value", ['"false"', "0", "null"])
+def test_remove_worktree_frame_non_bool_force_raises(value: str) -> None:
+    """A malformed ``force`` is rejected rather than read as a forced removal."""
+    bad = (
+        '{"kind": "host.remove_worktree", "request_id": "r", '
+        f'"worktree_path": "/x", "force": {value}}}'
+    )
+    with pytest.raises(ValueError, match="force"):
+        decode_host_frame(bad)
+
+
 def test_remove_worktree_frame_non_bool_delete_branch_raises() -> None:
     """Verify a non-bool delete_branch is rejected, not coerced.
 

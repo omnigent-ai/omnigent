@@ -118,6 +118,7 @@ class _HostCapture:
         list proves the rollback path fired).
     :param worktrees: Linked worktrees the host currently has, as listed
         by ``host.list_worktrees``.
+    :param listed: ``host.list_worktrees`` frames received.
     :param modified: Worktree roots holding files that git keeps unless the
         removal is forced.
     """
@@ -126,6 +127,7 @@ class _HostCapture:
     launch: list[HostLaunchRunnerFrame] = field(default_factory=list)
     remove: list[HostRemoveWorktreeFrame] = field(default_factory=list)
     worktrees: list[dict[str, object]] = field(default_factory=list)
+    listed: list[HostListWorktreesFrame] = field(default_factory=list)
     modified: set[str] = field(default_factory=set)
     create_started: asyncio.Event = field(default_factory=asyncio.Event)
     remove_started: asyncio.Event = field(default_factory=asyncio.Event)
@@ -277,6 +279,7 @@ async def register_host(
                     if fut is not None and not fut.done() and launch_status != "silent":
                         resolver_tasks.append(asyncio.create_task(_resolve_launch(fut)))
                 elif isinstance(frame, HostListWorktreesFrame):
+                    cap.listed.append(frame)
                     fut = conn.pending_list_worktrees.pop(frame.request_id, None)
                     if fut is not None and not fut.done():
                         main = {"path": _SOURCE_REPO, "branch": "main", "is_main": True}
@@ -882,6 +885,8 @@ async def test_inline_create_refused_launch_unbinds_removed_worktree(
     assert cap.remove[0].delete_branch is not existing_branch
     assert cap.remove[0].force is False
     assert cap.worktrees == []
+    # Some hosts never answer a worktree listing, so the rollback must not need one.
+    assert cap.listed == []
     body = resp.json()
     assert (body["host_id"], body["runner_id"], body["workspace"], body["git_branch"]) == (
         None,

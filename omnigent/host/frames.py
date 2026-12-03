@@ -97,6 +97,8 @@ CAP_MCP_REGISTRY = "mcp_registry"
 CAP_TCP_EGRESS = "tcp_egress"
 # The host bounds a whole worktree create by ``HostCreateWorktreeFrame.timeout_s``:
 CAP_WORKTREE_CREATE_BUDGET = "worktree_create_budget"
+# The host honours ``HostRemoveWorktreeFrame.force=False``:
+CAP_WORKTREE_REMOVE_UNFORCED = "worktree_remove_unforced"
 # The host clones a git repository into a new directory (``host.clone_repository``):
 CAP_CLONE_REPOSITORY = "clone_repository"
 # The host answers ``host.workspace_call`` (the workspace API through the server).
@@ -126,6 +128,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_HARNESS_STARTUP,
     CAP_REFRESH_HARNESSES,
     CAP_WORKTREE_CREATE_BUDGET,
+    CAP_WORKTREE_REMOVE_UNFORCED,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_CLONE_REPOSITORY,
@@ -818,7 +821,8 @@ class HostRemoveWorktreeFrame:
         removing the directory; when ``False``, remove only the
         directory.
     :param force: When ``False``, git keeps a worktree that has modified or
-        untracked files. Older hosts ignore it and always force.
+        untracked files. Hosts without :data:`CAP_WORKTREE_REMOVE_UNFORCED`
+        ignore it and always force.
     """
 
     request_id: str
@@ -3368,12 +3372,15 @@ def _decode_remove_worktree(msg: _JsonObject) -> HostRemoveWorktreeFrame:
     delete_branch = msg.get("delete_branch", False)
     if not isinstance(delete_branch, bool):
         raise ValueError("frame field must be a bool: 'delete_branch'")
+    force = msg.get("force", True)
+    if not isinstance(force, bool):
+        raise ValueError("frame field must be a bool: 'force'")
     return HostRemoveWorktreeFrame(
         request_id=_required_str(msg, "request_id"),
         worktree_path=_required_str(msg, "worktree_path"),
         branch=_optional_nullable_str(msg, "branch"),
         delete_branch=delete_branch,
-        force=msg.get("force") is not False,
+        force=force,
     )
 
 
