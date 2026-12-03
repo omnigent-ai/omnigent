@@ -10,6 +10,10 @@ Shutdown runs a last flush. The spend view reads only ``cost_day`` documents.
 The totals are approximate while Factory is in beta, and the spend view says so:
 
 - A crash loses what the server hadn't flushed yet, about the last 30 seconds.
+- A normal shutdown can lose totals too. Its last flush writes what the store's write
+  rate allows, and drops the totals the rate defers, because no flush comes after it.
+  A server whose projects are busier than the write rate can build up a backlog of
+  deferred totals, so this can be more than one flush's worth of spend.
 - In the rare case that the database applies a commit but reports it as failed, and
   the transaction is retried, its amounts count twice.
 - Only each day's totals are kept; there is no record of each turn's cost.
@@ -58,7 +62,8 @@ _logger = logging.getLogger(__name__)
 
 #: Seconds between two flushes of a server's buffered totals.
 FLUSH_SECONDS = 30.0
-#: Most totals one server buffers; a cost for a further total is dropped.
+#: Most totals one server holds, counting those a running flush is writing; a cost
+#: for a further total is dropped.
 BUFFER_MAX = 10_000
 #: Least time between two warnings about dropped amounts.
 DROP_LOG_SECONDS = 60.0
@@ -96,11 +101,13 @@ class CostBuffer:
     """This server's cost totals that aren't written yet, flushed every :data:`FLUSH_SECONDS`.
 
     A flush takes everything in the buffer at once, so two flushes never write the same
-    amount, and flushes run one at a time. :meth:`close` stops the timer and runs a
-    last flush.
+    amount, and flushes run one at a time. The totals a running flush took still count
+    toward the buffer's capacity until it ends, so costs that arrive during a flush
+    can't take the buffer past its limit. :meth:`close` stops the timer and runs a last
+    flush.
 
     :param runtime: The runtime whose beta store and gates the flushes use.
-    :param capacity: Most totals the buffer holds.
+    :param capacity: Most totals the buffer holds, counting those a running flush took.
     :param clock: Seconds since the epoch. A cost is dated when it's added.
     :param start: Whether to start the flush timer now.
     """
@@ -115,6 +122,10 @@ class CostBuffer:
     ) -> None:
         self._runtime, self._capacity, self._clock = runtime, capacity, clock
         self._totals: dict[_Total, int] = {}
+        #: The totals a running flush took. They count toward the capacity until it ends.
+        self._in_flight: dict[_Total, int] = {}
+        #: How many different totals are buffered or in flight, at most the capacity.
+        self._held = 0
         self._lock = threading.Lock()
         self._flush_lock = threading.Lock()
         self._stop = threading.Event()
@@ -144,10 +155,13 @@ class CostBuffer:
             return
         total = _Total(current_workspace_id(), project, day, root)
         with self._lock:
-            accepted = not self._closed and (
-                total in self._totals or len(self._totals) < self._capacity
-            )
+            # A cost for a total the buffer or a running flush already holds is always
+            # added. A cost for a new total needs room under the capacity.
+            held = total in self._totals or total in self._in_flight
+            accepted = not self._closed and (held or self._held < self._capacity)
             if accepted:
+                if not held:
+                    self._held += 1
                 self._totals[total] = self._totals.get(total, 0) + micros
         if not accepted:
             self._drop(1)
@@ -161,40 +175,61 @@ class CostBuffer:
         with self._flush_lock:
             with self._lock:
                 taken, self._totals = self._totals, {}
+                self._in_flight = taken
                 final = self._closed
             groups: dict[tuple[int, str], list[_Total]] = {}
             for total in taken:
                 groups.setdefault((total.workspace, total.project), []).append(total)
             written, retry = 0, dict[_Total, int]()
-            for (workspace, project), totals in groups.items():
-                for start in range(0, len(totals), ADD_MAX):
-                    chunk = {total.key: total for total in totals[start : start + ADD_MAX]}
-                    result = self._write(
-                        workspace, project, {key: taken[t] for key, t in chunk.items()}
-                    )
-                    if result is None:
-                        self._drop(len(chunk))
-                        continue
-                    written += len(result.added)
-                    self.unreadable += len(result.unreadable)
-                    if result.refused:
-                        from omnigent.factory.beta import hooks
+            try:
+                for (workspace, project), totals in groups.items():
+                    for start in range(0, len(totals), ADD_MAX):
+                        chunk = {total.key: total for total in totals[start : start + ADD_MAX]}
+                        result = self._write(
+                            workspace, project, {key: taken[t] for key, t in chunk.items()}
+                        )
+                        if result is None:
+                            self._drop(len(chunk))
+                            continue
+                        written += len(result.added)
+                        self.unreadable += len(result.unreadable)
+                        if result.refused:
+                            from omnigent.factory.beta import hooks
 
-                        hooks.count_refused("BetaCapError", len(result.refused))
-                    lost = len(result.unreadable) + len(result.refused)
-                    if final:
-                        lost += len(result.deferred)
-                    else:
-                        retry.update((chunk[key], taken[chunk[key]]) for key in result.deferred)
-                    if lost:
-                        self._drop(lost)
-            if retry:
-                with self._lock:
-                    # The deferred totals go first, since they are the oldest.
-                    newer, self._totals = self._totals, retry
-                    for total, micros in newer.items():
-                        self._totals[total] = self._totals.get(total, 0) + micros
+                            hooks.count_refused("BetaCapError", len(result.refused))
+                        lost = len(result.unreadable) + len(result.refused)
+                        if final:
+                            lost += len(result.deferred)
+                        else:
+                            retry.update(
+                                (chunk[key], taken[chunk[key]]) for key in result.deferred
+                            )
+                        if lost:
+                            self._drop(lost)
+            finally:
+                self._put_back(retry)
             return written
+
+    def _put_back(self, retry: dict[_Total, int]) -> None:
+        """End a flush: put the totals it deferred back into the buffer.
+
+        The deferred totals go first, since they are the oldest. Then the costs that
+        arrived during the flush are added, within the capacity: a cost for a total
+        already kept is always added to it, and a new total past the capacity is
+        dropped and counted.
+        """
+        lost = 0
+        with self._lock:
+            newer, self._totals = self._totals, retry
+            for total, micros in newer.items():
+                if total in self._totals or len(self._totals) < self._capacity:
+                    self._totals[total] = self._totals.get(total, 0) + micros
+                else:
+                    lost += 1
+            self._in_flight = {}
+            self._held = len(self._totals)
+        if lost:
+            self._drop(lost)
 
     def _write(self, workspace: int, project: str, amounts: dict[str, int]) -> Additions | None:
         """Add one project's amounts to their totals.

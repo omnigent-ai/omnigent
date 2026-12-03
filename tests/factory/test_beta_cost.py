@@ -17,6 +17,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Conversation
 from omnigent.factory.beta import cost, hooks, kinds
+from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.cost import CostBuffer, spend, total_key
 from omnigent.factory.beta.store import (
     ADD_MAX,
@@ -90,8 +91,11 @@ def _raw(db_uri: str, project: str, key: str) -> bytes | None:
         ).scalar_one_or_none()
 
 
-def _counter(db_uri: str, project: str) -> int:
-    """The project's count of cost_day documents, as the cap counter holds it."""
+def _counter(db_uri: str, project: str, key: bytes = COST_DAY.code.to_bytes(2, "big")) -> int:
+    """A count the project's cap counters hold: by default, its cost_day documents.
+
+    The key ``b"total"`` gives the count of all the project's documents.
+    """
     docs = SqlBetaFactoryDoc
     with get_or_create_engine(db_uri).connect() as connection:
         payload = connection.execute(
@@ -99,7 +103,7 @@ def _counter(db_uri: str, project: str) -> int:
                 docs.workspace_id == 0,
                 docs.project_id == project,
                 docs.kind == kinds.COUNTER_KIND_CODE,
-                docs.doc_key == COST_DAY.code.to_bytes(2, "big"),
+                docs.doc_key == key,
             )
         ).scalar_one()
     return payload["n"]
@@ -279,6 +283,64 @@ def test_totals_past_the_write_rate_wait_for_the_next_flush(
     clock.now += 10
     buffer.close()
     assert buffer.dropped == 1
+
+
+def test_costs_that_arrive_during_a_flush_keep_the_buffer_within_its_limit(
+    runtime: FactoryRuntime,
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The write rate allows two totals, and two other totals use it up. The clock stays
+    # still until the end, so each flush until then defers every total it takes.
+    slow = replace(COST_DAY, writes_per_second=1.0, burst=2)
+    monkeypatch.setitem(kinds.DOC_KINDS, "cost_day", slow)
+    day = day_of(clock.now)
+    store.add_to_totals(project, "cost_day", {total_key(day, r): 1 for r in "xy"}, field="micros")
+    buffer = CostBuffer(runtime, capacity=2, clock=clock, start=False)
+    add_to_totals = store.add_to_totals
+
+    def flush_while_costs_arrive(*roots: str) -> int:
+        """Flush, and add a cost of one micro-dollar for each root while the write waits."""
+        entered, release = threading.Event(), threading.Event()
+
+        def blocked(project_id: str, kind: str, amounts: Any, *, field: str) -> Any:
+            entered.set()
+            assert release.wait(10)
+            return add_to_totals(project_id, kind, amounts, field=field)
+
+        monkeypatch.setattr(store, "add_to_totals", blocked)
+        written: list[int] = []
+        running = threading.Thread(target=lambda: written.append(buffer.flush()))
+        running.start()
+        try:
+            assert entered.wait(10)
+            for root in roots:
+                buffer.add(_delta(project, 0.000001, root=root))
+        finally:
+            release.set()
+            running.join(timeout=10)
+            monkeypatch.setattr(store, "add_to_totals", add_to_totals)
+        assert not running.is_alive()
+        return written[0]
+
+    def held() -> dict[str, int]:
+        return {total.root: micros for total, micros in buffer._totals.items()}
+
+    buffer.add(_delta(project, 0.000001, root="a"))
+    buffer.add(_delta(project, 0.000001, root="b"))
+    # The flush holds both totals, so the two new totals that arrive meanwhile don't fit
+    # and are counted. A cost for a total the flush holds is still added.
+    assert flush_while_costs_arrive("c", "d", "a") == 0
+    assert held() == {"a": 2, "b": 1} and buffer.dropped == 2
+    # Doing it again doesn't grow the buffer either.
+    assert flush_while_costs_arrive("e", "f") == 0
+    assert held() == {"a": 2, "b": 1} and buffer.dropped == 4
+    clock.now += 2
+    assert buffer.flush() == 2 and held() == {}
+    micros = [_micros(store, project, total_key(day, root)) for root in "abcdef"]
+    assert micros == [2, 1, None, None, None, None]
 
 
 def test_the_registered_callback_buffers_integer_micros_for_the_flush(
@@ -490,6 +552,7 @@ def test_an_unreadable_total_is_kept_its_amount_dropped_and_spend_says_so(
     assert result["approximation_reasons"] == ["lossy_collection", "unreadable_totals"]
 
 
+@pytest.mark.parametrize("cap", ["kind", "project"])
 def test_new_totals_past_the_cap_are_refused_and_counted(
     runtime: FactoryRuntime,
     store: SqlAlchemyBetaFactoryStore,
@@ -498,9 +561,17 @@ def test_new_totals_past_the_cap_are_refused_and_counted(
     db_uri: str,
     _refusals: Counter[str],
     monkeypatch: pytest.MonkeyPatch,
+    cap: str,
 ) -> None:
-    monkeypatch.setitem(kinds.DOC_KINDS, "cost_day", replace(COST_DAY, cap=2))
     day = day_of(clock.now)
+    if cap == "kind":
+        monkeypatch.setitem(kinds.DOC_KINDS, "cost_day", replace(COST_DAY, cap=2))
+    else:
+        # The cost_day cap has room to spare. The project's cap on all its documents is
+        # three, and a document of another kind counts toward it too.
+        monkeypatch.setitem(kinds.DOC_KINDS, "other_totals", replace(COST_DAY, code=905))
+        monkeypatch.setattr(beta_store, "PROJECT_DOC_CAP", 3)
+        assert store.put_doc(project, "other_totals", total_key(day, "x"), {"v": 1}) is True
     store.add_to_totals(project, "cost_day", {total_key(day, "a"): 1}, field="micros")
     buffer = CostBuffer(runtime, clock=clock, start=False)
     for root in ("a", "b", "c", "d"):
@@ -510,6 +581,7 @@ def test_new_totals_past_the_cap_are_refused_and_counted(
     assert [_micros(store, project, total_key(day, root)) for root in "abcd"] == [2, 1, None, None]
     assert _refusals == Counter({"BetaCapError": 2}) and buffer.dropped == 2
     assert _counter(db_uri, project) == 2
+    assert _counter(db_uri, project, b"total") == (2 if cap == "kind" else 3)
 
 
 def test_the_store_checks_amounts_and_runs_nothing_gated_off(
@@ -652,7 +724,7 @@ def test_days_of_different_lengths_keep_their_order(
 # ── Gate-off ───────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("closing", ["flag", "opt-in", "readiness"])
+@pytest.mark.parametrize("closing", ["flag", "opt-in", "readiness", "server-off"])
 def test_gated_off_no_cost_is_buffered_written_or_read(
     runtime: FactoryRuntime,
     store: SqlAlchemyBetaFactoryStore,
@@ -661,22 +733,37 @@ def test_gated_off_no_cost_is_buffered_written_or_read(
     closing: str,
 ) -> None:
     asked: list[str | None] = []
-    if closing == "flag":
-        runtime._enabled_for = lambda owner: asked.append(owner) or False
-    elif closing == "readiness":
-        runtime._beta_ready = lambda: False
-    else:
+    runtime._enabled_for = lambda owner: asked.append(owner) or closing != "flag"
+    if closing == "opt-in":
         SqlAlchemyFactorySettingsStore(db_uri).update(
             project, actor_user_id=OWNER, changes={"enabled": False}
         )
+    elif closing == "readiness":
+        runtime._beta_ready = lambda: False
+    elif closing == "server-off":
+        runtime._may_be_enabled = lambda: False
     runtime.start_beta_hooks()
     conversation = _delta(project).conversation
     with recorded_statements(db_uri, engines=[store._engine]) as statements:
         runtime.cost_delta(conversation, "session-owner", 0.5)
     assert not any("beta_factory_" in statement for statement in statements)
     assert "cost_buffer" not in runtime._stores
-    if closing == "flag":
-        # The session owner's flag is asked before anything is read.
-        assert asked == ["session-owner"] and statements == []
+    # Leave out the settings a database runs on a new connection, such as SQLite's PRAGMAs.
+    queries = [
+        statement
+        for statement in statements
+        if statement.lstrip().upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE"))
+    ]
+    if closing == "server-off":
+        # With Factory off on the whole server, nothing is read and nobody is asked.
+        assert statements == [] and asked == []
+    else:
+        # The gate reads the project by its key and asks the project owner's flag. The
+        # session's own owner is never asked.
+        assert set(asked) == {OWNER}
+        assert "FROM projects" in queries[0]
+    if closing in ("flag", "opt-in"):
+        # With the owner's flag or the opt-in off, that project read is the only query.
+        assert len(queries) == 1
     runtime.close()
     assert _micros(store, project, total_key(day_of(time.time()), "root")) is None
