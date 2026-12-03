@@ -754,3 +754,71 @@ def test_native_resolution_evidence_is_bounded_and_eviction_is_unknown(
         )
     assert pending_elicitations.native_resolution_for("session", "old") is None
     assert pending_elicitations.native_resolution_for("session", "new") == "confirmed"
+
+
+def test_revision_changes_on_park_and_resolve_even_when_count_reads_the_same() -> None:
+    """
+    A prompt answered and re-asked with no read in between keeps the count at 1,
+    but the revision moves on each park and each resolve, so a client keyed on it
+    refetches the re-asked prompt instead of keeping the answered one.
+    """
+    pending_elicitations.record_publish("conv_r", _elicit_event("elicit_q1"))
+    first = pending_elicitations.revision_for("conv_r")
+    pending_elicitations.record_publish(
+        "conv_r", {"type": "response.elicitation_resolved", "elicitation_id": "elicit_q1"}
+    )
+    drained = pending_elicitations.revision_for("conv_r")
+    pending_elicitations.record_publish("conv_r", _elicit_event("elicit_q2"))
+    reasked = pending_elicitations.revision_for("conv_r")
+
+    assert pending_elicitations.count_for("conv_r") == 1
+    assert 0 < first < drained < reasked
+
+
+def test_revision_is_kept_after_the_last_prompt_resolves() -> None:
+    """
+    A drop to zero is itself a change, so the revision survives the count reaching zero.
+    """
+    pending_elicitations.record_publish("conv_k", _elicit_event("elicit_k"))
+    parked = pending_elicitations.revision_for("conv_k")
+    pending_elicitations.resolve("conv_k", "elicit_k")
+
+    assert pending_elicitations.count_for("conv_k") == 0
+    assert pending_elicitations.revision_for("conv_k") > parked
+    assert pending_elicitations.revisions_for(["conv_k", "conv_untracked"]) == {
+        "conv_k": pending_elicitations.revision_for("conv_k"),
+        "conv_untracked": 0,
+    }
+
+
+def test_revision_does_not_move_for_an_unknown_resolve() -> None:
+    """
+    Resolving an id the index never tracked changes nothing a client could see.
+    """
+    pending_elicitations.record_publish("conv_u", _elicit_event("elicit_u"))
+    before = pending_elicitations.revision_for("conv_u")
+    pending_elicitations.resolve("conv_u", "elicit_other")
+    assert pending_elicitations.revision_for("conv_u") == before
+
+
+def test_was_resolved_is_positive_evidence_cleared_by_a_repark() -> None:
+    """
+    Only a prompt seen resolved reads as resolved, and a re-park of the same id clears that.
+    """
+    assert not pending_elicitations.was_resolved("conv_w", "elicit_w")
+    pending_elicitations.record_publish("conv_w", _elicit_event("elicit_w"))
+    assert not pending_elicitations.was_resolved("conv_w", "elicit_w")
+    pending_elicitations.resolve("conv_w", "elicit_w")
+    assert pending_elicitations.was_resolved("conv_w", "elicit_w")
+    assert not pending_elicitations.was_resolved("conv_other", "elicit_w")
+
+    pending_elicitations.record_publish("conv_w", _elicit_event("elicit_w"))
+    assert not pending_elicitations.was_resolved("conv_w", "elicit_w")
+
+
+def test_reset_for_tests_clears_revisions_and_resolution_evidence() -> None:
+    pending_elicitations.record_publish("conv_z", _elicit_event("elicit_z"))
+    pending_elicitations.resolve("conv_z", "elicit_z")
+    pending_elicitations.reset_for_tests()
+    assert pending_elicitations.revision_for("conv_z") == 0
+    assert not pending_elicitations.was_resolved("conv_z", "elicit_z")

@@ -14,7 +14,7 @@ import {
   resetLocalElicitationResolutionsForTests,
 } from "./localElicitationResolutions";
 
-function row(id: string, pendingCount: number | undefined): Conversation {
+function row(id: string, pendingCount: number | undefined, pendingRevision?: number): Conversation {
   return {
     id,
     object: "conversation",
@@ -24,6 +24,7 @@ function row(id: string, pendingCount: number | undefined): Conversation {
     labels: {},
     permission_level: 4,
     pending_elicitations_count: pendingCount,
+    ...(pendingRevision === undefined ? {} : { pending_elicitations_revision: pendingRevision }),
   };
 }
 
@@ -126,6 +127,38 @@ describe("local elicitation resolutions", () => {
     expect(adjusted).not.toBe(rows);
     expect(adjusted[0]).not.toBe(rows[0]);
     expect(adjusted[1]).toBe(rows[1]);
+  });
+
+  it("releases the answered prompt's hold when the count reads the same but the revision moved", () => {
+    // Answered and re-asked between two reads: the count stays at 1 and the Inbox must not
+    // keep subtracting the answer that is gone.
+    observeSessionPendingCounts([row("sess_1", 1, 10)]);
+    beginLocalElicitationResolution("elicit_q1", ["sess_1"], { nativeDelivery: false });
+    expect(displayedCounts([row("sess_1", 1, 10)])).toEqual({ sess_1: 0 });
+
+    observeSessionPendingCounts([row("sess_1", 1, 12)]);
+
+    expect(displayedCounts([row("sess_1", 1, 12)])).toEqual({ sess_1: 1 });
+    expect(currentResolutions().answeredElicitationIds.size).toBe(0);
+  });
+
+  it("keeps a hold when the count rises for a new prompt and the revision moves", () => {
+    // A prompt that arrives while an answer is still being delivered must not release it.
+    observeSessionPendingCounts([row("sess_1", 1, 10)]);
+    beginLocalElicitationResolution("elicit_q1", ["sess_1"], { nativeDelivery: false });
+
+    observeSessionPendingCounts([row("sess_1", 2, 11)]);
+
+    expect(currentResolutions().answeredElicitationIds.has("elicit_q1")).toBe(true);
+  });
+
+  it("does not treat a missing revision as a change", () => {
+    observeSessionPendingCounts([row("sess_1", 1)]);
+    beginLocalElicitationResolution("elicit_q1", ["sess_1"], { nativeDelivery: false });
+
+    observeSessionPendingCounts([row("sess_1", 1, 12)]);
+
+    expect(currentResolutions().answeredElicitationIds.has("elicit_q1")).toBe(true);
   });
 
   it("releases a hold at once when the POST fails", () => {

@@ -219,6 +219,11 @@ export interface Conversation {
   /** Outstanding approval prompts — powers the sidebar "needs attention" badge. */
   pending_elicitations_count?: number;
   /**
+   * Changes on every park and resolve of the session's prompts, even when the
+   * count reads the same. Absent from servers that predate it.
+   */
+  pending_elicitations_revision?: number;
+  /**
    * Work outlives the session's ended turn, such as a background shell or a
    * Codex goal. The sidebar shows the session as working; `status` stays as
    * reported.
@@ -729,6 +734,55 @@ export async function fetchConversationsPage({
 // exactly one fetch regardless of observer count, then stays latched.
 let initialListLoadTimed = false;
 
+/**
+ * Keep the newer pending state of any row a list read returns.
+ *
+ * A list read that started before a stream frame can finish after it. Its
+ * rows then carry the count the frame superseded, and the re-asked prompt stays
+ * hidden until the next reconcile. A row whose pending revision is older than
+ * the one already cached keeps the cached count and revision. Revisions only
+ * grow, so an older one is always the stale one.
+ *
+ * @param queryClient - The app QueryClient, whose cached list pages are the newer source.
+ * @param page - The page a list read just returned.
+ * @returns The page, with stale pending fields replaced where the cache is newer.
+ */
+export function keepNewerPendingState(
+  queryClient: QueryClient,
+  page: ConversationsPage,
+): ConversationsPage {
+  const newest = new Map<string, Conversation>();
+  for (const [, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
+    queryKey: ["conversations"],
+  })) {
+    for (const cached of data?.pages.flatMap((p) => p.data) ?? []) {
+      const revision = cached.pending_elicitations_revision;
+      if (revision === undefined) continue;
+      const seen = newest.get(cached.id)?.pending_elicitations_revision;
+      if (seen === undefined || revision > seen) newest.set(cached.id, cached);
+    }
+  }
+  if (newest.size === 0) return page;
+  let changed = false;
+  const data = page.data.map((row) => {
+    const cached = newest.get(row.id);
+    const fetchedRevision = row.pending_elicitations_revision;
+    if (
+      cached === undefined ||
+      fetchedRevision === undefined ||
+      (cached.pending_elicitations_revision ?? 0) <= fetchedRevision
+    )
+      return row;
+    changed = true;
+    return {
+      ...row,
+      pending_elicitations_count: cached.pending_elicitations_count,
+      pending_elicitations_revision: cached.pending_elicitations_revision,
+    };
+  });
+  return changed ? { ...page, data } : page;
+}
+
 export async function timeInitialConversationLoad(
   pageParam: unknown,
   visibility: "mine" | "shared" | "archived" | undefined,
@@ -800,7 +854,10 @@ export function useConversations(
           sortBy,
           signal,
         });
-      return timeInitialConversationLoad(pageParam, visibility, fetchPage);
+      return keepNewerPendingState(
+        queryClient,
+        await timeInitialConversationLoad(pageParam, visibility, fetchPage),
+      );
     },
 
     initialPageParam: undefined as string | undefined,

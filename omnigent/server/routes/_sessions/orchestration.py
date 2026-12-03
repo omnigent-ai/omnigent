@@ -1392,6 +1392,7 @@ def _build_session_list_item(
     pull_request: SessionPullRequestSummary | None = None,
     pull_requests_synced: bool | None = None,
     project_level: int | None = None,
+    pending_revision: int = 0,
 ) -> SessionListItem:
     """
     Assemble one :class:`SessionListItem` from a conversation row and
@@ -1423,6 +1424,10 @@ def _build_session_list_item(
         wired; gates owner/level population to mirror ``list_sessions``.
     :param pending_count: Number of outstanding elicitations for this
         conversation, from ``pending_elicitations.counts_for()``.
+    :param pending_revision: The conversation's pending revision, from
+        ``pending_elicitations.revisions_for()``. It changes on every park
+        and resolve, so a client can tell a re-asked prompt from the one it
+        already has even when the count reads the same.
     :param child_session_ids: Direct sub-agent children for this
         conversation, as returned by
         ``conversation_store.list_child_conversation_ids_by_parent()``.
@@ -1497,6 +1502,7 @@ def _build_session_list_item(
             if conv.runner_id is not None
             else pending_count
         ),
+        pending_elicitations_revision=pending_revision,
         background_work_running=conv.background_work_running is True,
         blocked_on=_blocked_on_for(conv.id, conv.blocked_on),
         workspace=conv.workspace,
@@ -2862,6 +2868,36 @@ async def _resolve_native_delivery(
     return True
 
 
+def _refuse_if_resolved(session_id: str, elicitation_id: object) -> None:
+    """
+    Reject a verdict for a prompt this process has seen resolved.
+
+    A client holds a card from an earlier snapshot, so its verdict can name a
+    prompt that was answered, timed out, or cancelled since. Recording that
+    verdict would answer nothing, and the card would read "Submitted" while
+    the question the session is waiting on stays unanswered. Only a prompt
+    seen resolved here and not parked again is refused. A prompt that is still
+    pending, or never reached this process, keeps the accept-and-tombstone
+    path, so a verdict that arrives before its re-park is still adopted.
+
+    :param session_id: Session that owns the prompt, e.g. ``"conv_abc123"``.
+    :param elicitation_id: Elicitation correlation id from the verdict body.
+    :raises OmnigentError: 409 ``CONFLICT`` when the prompt is no longer pending.
+    """
+    if not isinstance(elicitation_id, str) or not elicitation_id:
+        return
+    if pending_elicitations.lookup(elicitation_id, conversation_id=session_id) is not None:
+        return
+    future = _harness_elicitation_registry.get(elicitation_id)
+    if future is not None and not future.done():
+        return
+    if pending_elicitations.was_resolved(session_id, elicitation_id):
+        raise OmnigentError(
+            "This prompt was already answered or is no longer pending.",
+            code=ErrorCode.CONFLICT,
+        )
+
+
 async def _resolve_elicitation(
     session_id: str,
     data: dict[str, Any],
@@ -2919,6 +2955,7 @@ async def _resolve_elicitation(
     # matches, no resolved event published) rather than 500-ing the
     # client — the runner forward still fires so the runner can reject.
     elicitation_id = data.get("elicitation_id", "")
+    _refuse_if_resolved(session_id, elicitation_id)
     content = data.get("content")
     if (
         isinstance(elicitation_id, str)

@@ -171,10 +171,11 @@ async def test_post_resolve_already_resolved_is_idempotent(
     client: httpx.AsyncClient,
 ) -> None:
     """
-    Resolving an already-resolved elicitation returns 202 (no-op).
+    Resolving an already-resolved elicitation returns 409 CONFLICT.
 
-    The ``_resolve_elicitation`` helper skips a done Future gracefully,
-    so a double-submit from the UI must not error.
+    A stale card can submit an answer for a prompt that was answered in
+    another tab or has since been re-asked. The server must not report that
+    verdict as recorded, so the client can roll the card back and refetch.
     """
     from omnigent.runtime import pending_elicitations
 
@@ -192,13 +193,14 @@ async def test_post_resolve_already_resolved_is_idempotent(
         async with asyncio.timeout(5):
             _ = await hook_task
 
-        # Second resolve — the Future is already done; should still 202.
+        # Second resolve — the prompt is already answered, so a verdict for it
+        # is refused rather than reported as recorded.
         second = await client.post(
             f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
             json={"action": "decline"},
         )
-        assert second.status_code == 202, second.text
-        assert second.json() == {"queued": False}
+        assert second.status_code == 409, second.text
+        assert second.json()["error"]["code"] == "conflict", second.text
     finally:
         if not hook_task.done():
             hook_task.cancel()

@@ -40,6 +40,9 @@ _PERMISSION_TITLE = "Push the release branch"
 _FORMAT_QUESTION = "Which format should the export use?"
 _FLAG_QUESTION = "Ship it behind a flag?"
 _UI_MS = 20_000
+# A re-asked question must reach the space within a few stream ticks; the minute-long
+# reconcile that used to recover it is well past this bound.
+_REASK_SHOW_TIMEOUT_MS = 15_000
 
 
 @pytest.fixture(scope="module")
@@ -276,3 +279,55 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
     assert again_verdict["behavior"] == "allow", again_verdict
     assert again_verdict["updatedInput"]["answers"] == {_FLAG_QUESTION: "CSV"}, again_verdict
     expect(question_card.get_by_role("button", name="Answer")).to_have_count(0, timeout=10_000)
+
+
+@pytest.mark.timeout(400)
+def test_space_card_follows_a_question_asked_again_within_one_tick(
+    page: Page, spaces_server: str
+) -> None:
+    """A question answered from the space, then asked again at once: the space offers the new one.
+
+    The session's count reads 1 before the answer and 1 after the re-ask, so the space's
+    card has to be keyed on the pending revision. Otherwise the card keeps the answered
+    question, or offers nothing for the new one until the minute-long reconcile.
+    """
+    base = spaces_server
+    question_id = _session(base)
+    other_id = _session(base)
+    space_id = _create_where_was_i(page, base)
+    _seed_scan(base, space_id, question_id, other_id)
+    page.goto(f"{base}/space/{space_id}")
+    frame = page.frame_locator("iframe[sandbox]")
+    expect(frame.get_by_text(_QUESTION_TITLE).first).to_be_visible(timeout=_UI_MS)
+
+    frame.get_by_role("button", name="Show live status").click()
+    page.get_by_role("button", name="Allow", exact=True).click()
+    expect(frame.get_by_role("button", name="Live status on")).to_be_visible(timeout=_UI_MS)
+
+    question, question_sink = _park(base, question_id, _question(_FORMAT_QUESTION, "call_q1"))
+    card = _card(frame, _QUESTION_TITLE)
+    expect(card.get_by_role("button", name="Answer")).to_be_visible(timeout=_UI_MS)
+    card.get_by_role("button", name="Answer").click()
+    popover = page.locator(_POPOVER)
+    form = popover.locator(_FORM)
+    expect(form.get_by_text(_FORMAT_QUESTION)).to_be_visible(timeout=_UI_MS)
+    _when_armed(popover)
+    form.get_by_role("radio", name="Parquet").check()
+    _when_armed(popover)
+    form.locator(_SUBMIT).click()
+    first = _answered(question, question_sink)["hookSpecificOutput"]["decision"]
+    assert first["behavior"] == "allow", first
+
+    # Ask again at once: no settle, so the drain and the new prompt share one stream tick.
+    again, again_sink = _park(base, question_id, _question(_FLAG_QUESTION, "call_q2"))
+    expect(card.get_by_role("button", name="Answer")).to_be_visible(timeout=_REASK_SHOW_TIMEOUT_MS)
+    card.get_by_role("button", name="Answer").click()
+    expect(form.get_by_text(_FLAG_QUESTION)).to_be_visible(timeout=_UI_MS)
+    expect(form.get_by_text(_FORMAT_QUESTION)).to_have_count(0)
+    _when_armed(popover)
+    form.get_by_role("radio", name="CSV").check()
+    _when_armed(popover)
+    form.locator(_SUBMIT).click()
+    verdict = _answered(again, again_sink)["hookSpecificOutput"]["decision"]
+    assert verdict["behavior"] == "allow", verdict
+    assert verdict["updatedInput"]["answers"] == {_FLAG_QUESTION: "CSV"}, verdict
