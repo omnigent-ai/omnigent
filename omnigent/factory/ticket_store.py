@@ -14,11 +14,12 @@ import re
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar, cast
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import StatementError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from omnigent.db.db_models import (
     SqlProject,
@@ -166,6 +167,21 @@ class TicketEvent:
     kind: str
     actor: EventActor
     payload: dict[str, Any]
+    created_at: int
+    notification_state: int
+
+
+@dataclass(frozen=True)
+class PendingNotification:
+    """Routing metadata safe to read before entering the event's workspace."""
+
+    workspace_id: int
+    project_id: str
+    ticket_id: str
+    id: str
+    position: int
+    kind: str
+    actor: EventActor
     created_at: int
     notification_state: int
 
@@ -797,8 +813,8 @@ class SqlAlchemyProjectTicketStore:
         *,
         after: str | None = None,
         limit: int = OUTBOX_PAGE_MAX,
-    ) -> Page[TicketEvent]:
-        """Events in *states*, across workspaces, for the privileged delivery worker.
+    ) -> Page[PendingNotification]:
+        """Payload-free events in *states*, across workspaces, for the delivery worker.
 
         Each state is one bounded range scan of ``ix_project_ticket_events_notification``
         in index order; the scans merge into one page ordered by
@@ -828,8 +844,10 @@ class SqlAlchemyProjectTicketStore:
         per_state: list[list[SqlProjectTicketEvent]] = []
         with self._session("list_pending_ticket_notifications") as session:
             for state in wanted:
-                stmt = select(SqlProjectTicketEvent).where(
-                    SqlProjectTicketEvent.notification_state == state
+                stmt = (
+                    select(SqlProjectTicketEvent)
+                    .options(defer(SqlProjectTicketEvent.payload, raiseload=True))
+                    .where(SqlProjectTicketEvent.notification_state == state)
                 )
                 if cursor is not None:
                     stmt = stmt.where(keyset_after(self._dialect, order, cursor))
@@ -867,11 +885,42 @@ class SqlAlchemyProjectTicketStore:
             next_cursor = (
                 f"{last.workspace_id}:{last.project_id}:{last.ticket_id}:{last.position}:{last.id}"
             )
-        return Page([_event(row, self._session_ids) for row in page], next_cursor)
+        return Page(
+            [
+                PendingNotification(
+                    workspace_id=row.workspace_id,
+                    project_id=row.project_id,
+                    ticket_id=row.ticket_id,
+                    id=row.id,
+                    position=row.position,
+                    kind=_EVENT_KIND_NAMES.get(row.kind, "unknown"),
+                    actor=EventActor(
+                        user_id=row.user_id,
+                        session_id=public_session_id(self._session_ids, row.session_id),
+                        agent_id=row.agent_id,
+                    ),
+                    created_at=row.created_at,
+                    notification_state=row.notification_state,
+                )
+                for row in page
+            ],
+            next_cursor,
+        )
+
+    def notification_event(self, event: PendingNotification) -> TicketEvent | None:
+        """Load an outbox event only after its workspace and project gates pass."""
+        if current_workspace_id() != event.workspace_id:
+            raise TicketStoreError("notification payload requires its workspace scope")
+        with self._session("select_ticket_notification_event") as session:
+            row = session.get(
+                SqlProjectTicketEvent,
+                (event.workspace_id, event.project_id, event.ticket_id, event.id),
+            )
+            return _event(row, self._session_ids) if row is not None else None
 
     def set_notification_state(
         self,
-        event: TicketEvent,
+        event: TicketEvent | PendingNotification,
         state: int,
         *,
         expected: int | tuple[int, ...] | None = None,
@@ -879,8 +928,8 @@ class SqlAlchemyProjectTicketStore:
     ) -> bool:
         """Move *event* to *state* from any *expected* state; return whether it moved.
 
-        Addresses the event by its full key, including its workspace, so the
-        cross-workspace worker can call it.
+        Ordinary state changes are payload-free compare-and-set updates. Handoff
+        changes also inspect recipients and require the event's workspace scope.
 
         :raises TicketStoreError: When *state* or *expected* is not in :data:`NOTIFICATION_STATES`.
         """
@@ -889,6 +938,43 @@ class SqlAlchemyProjectTicketStore:
         if expected_states is not None:
             for expected_state in expected_states:
                 _require_state(expected_state)
+
+        if worker_session_ids is not None or state == NOTIFICATION_AWAITING_WORKER:
+            return self._set_notification_handoff(
+                event,
+                state,
+                expected_states=expected_states,
+                worker_session_ids=worker_session_ids,
+            )
+
+        def write(session: Session) -> bool:
+            statement = update(SqlProjectTicketEvent).where(
+                SqlProjectTicketEvent.workspace_id == event.workspace_id,
+                SqlProjectTicketEvent.project_id == event.project_id,
+                SqlProjectTicketEvent.ticket_id == event.ticket_id,
+                SqlProjectTicketEvent.id == event.id,
+            )
+            if expected_states is not None:
+                statement = statement.where(
+                    SqlProjectTicketEvent.notification_state.in_(expected_states)
+                )
+            result = session.execute(statement.values(notification_state=state))
+            return cast(CursorResult, result).rowcount > 0
+
+        return run_write_transaction(
+            self._session_immediate, "update_ticket_notification_state", write
+        )
+
+    def _set_notification_handoff(
+        self,
+        event: TicketEvent | PendingNotification,
+        state: int,
+        *,
+        expected_states: tuple[int, ...] | None,
+        worker_session_ids: Sequence[str] | None,
+    ) -> bool:
+        if current_workspace_id() != event.workspace_id:
+            raise TicketStoreError("notification handoff requires its workspace scope")
 
         def write(session: Session) -> bool:
             row = session.get(
@@ -922,7 +1008,7 @@ class SqlAlchemyProjectTicketStore:
             return True
 
         return run_write_transaction(
-            self._session_immediate, "update_ticket_notification_state", write
+            self._session_immediate, "update_ticket_notification_handoff", write
         )
 
     # ── Linked sessions ─────────────────────────────────────────────────────

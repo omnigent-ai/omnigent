@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy import delete
 from sqlalchemy.exc import OperationalError
 
+from omnigent.db import envelope
 from omnigent.db.account_authority import current_account_user
 from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id, workspace_scope
 from omnigent.entities import Project
@@ -50,6 +51,7 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.db.test_envelope import _XorCipher
 
 OWNER = "owner@example.com"
 EDITOR = "editor@example.com"
@@ -451,7 +453,9 @@ async def test_an_event_leaves_pending_once_and_a_retry_saves_the_same_turn(
         if event.kind == "comment"
     ]
     # A crash after the turn was saved, before the event moved, repeats the same turn.
-    assert await board.worker._event(project, event) == NOTIFICATION_QUEUED
+    decoded = board.factory.tickets.notification_event(event)
+    assert decoded is not None
+    assert await board.worker._event(project, decoded) == NOTIFICATION_QUEUED
     await board.worker.run_pass()
     assert board.sent.to() == [lead, lead]
     assert len({turn.stable_id for turn in board.sent.turns}) == 1
@@ -776,7 +780,24 @@ async def test_linked_sessions_outside_the_project_or_its_owner_are_skipped(
 @pytest.mark.asyncio
 async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
     board: _Board,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    decoded_workspaces: list[int] = []
+
+    class WorkspaceCipher(_XorCipher):
+        def encrypt(self, plaintext: bytes) -> tuple[dict[str, str], bytes]:
+            metadata, ciphertext = super().encrypt(plaintext)
+            return {**metadata, "workspace": str(current_workspace_id())}, ciphertext
+
+        def decrypt(self, metadata: dict[str, str], ciphertext: bytes) -> bytes:
+            workspace = int(metadata["workspace"])
+            assert current_workspace_id() == workspace
+            decoded_workspaces.append(workspace)
+            return super().decrypt(
+                {key: value for key, value in metadata.items() if key != "workspace"}, ciphertext
+            )
+
+    monkeypatch.setattr(envelope, "_cipher", WorkspaceCipher())
     home = board.project()
     home_lead = board.lead(home)
     board.comment(home, board.ticket(home), "Here.")
@@ -788,7 +809,18 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
         ticket = tickets.create_ticket(board.factory, caller, title="Over there")
         tickets.comment_on_ticket(board.factory, caller, ticket["id"], text="There.")
     board.flag_reads.clear()
+    decoded_workspaces.clear()
+    pending = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING])
+    assert {event.workspace_id for event in pending.items} == {0, 7}
+    assert decoded_workspaces == []
+    away_event = next(event for event in pending.items if event.workspace_id == 7)
+    with pytest.raises(ticket_store.TicketStoreError, match="workspace scope"):
+        board.factory.tickets.notification_event(away_event)
+    with pytest.raises(ticket_store.TicketStoreError, match="workspace scope"):
+        board.factory.tickets.set_notification_state(away_event, NOTIFICATION_AWAITING_WORKER)
+    assert decoded_workspaces == []
     await board.worker.run_pass()
+    assert set(decoded_workspaces) == {0, 7}
     delivered = {(turn.session_id, turn.workspace_id, turn.account) for turn in board.sent.turns}
     assert delivered == {(home_lead, 0, OWNER), (away_lead, 7, "away@example.com")}
     # The initial project lookup warms the beta gate before owner-scoped delivery checks.
