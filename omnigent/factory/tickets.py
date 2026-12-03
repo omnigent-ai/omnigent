@@ -252,15 +252,13 @@ def _scanned(
 def _scanned_labels(
     caller: FactoryCaller, labels: list[dict[str, str]], found: list[dict[str, Any]]
 ) -> list[dict[str, str]]:
-    return [
-        {
-            **label,
-            "value": _scanned(
-                caller, f"label:{index}", label["value"], LABEL_VALUE_MAX_CHARS, found
-            ),
-        }
-        for index, label in enumerate(labels)
-    ]
+    stored = []
+    for index, label in enumerate(labels):
+        value = _scanned(caller, f"label:{index}", label["value"], LABEL_VALUE_MAX_CHARS, found)
+        if label["key"] == ASSIGNEE_LABEL and value != label["value"]:
+            raise _invalid("The assignee cannot be stored because it matched the secret scan")
+        stored.append({**label, "value": value})
+    return stored
 
 
 def _redacted_writes(

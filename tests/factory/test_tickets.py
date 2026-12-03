@@ -823,6 +823,27 @@ def test_an_agents_label_values_are_stored_redacted_and_audited(
     assert new_events[0]["payload"]["redacted"] == _audit("label:0", rule="sk_api_key")
     assert next_secret not in _stored(factory, project, filed["id"])
 
+    clean_assignment = {"key": "assignee", "value": "reviewer@example.test"}
+    assigned = tickets.update_ticket(factory, agent, filed["id"], add_labels=[clean_assignment])
+    assert clean_assignment in assigned["labels"]
+
+    email = "CaseMix1234567890" * 2 + "@example.test"
+    assignee_label = [{"key": "assignee", "value": email}]
+    before = tickets.list_tickets(factory, agent)
+    before_stored = _stored(factory, project, filed["id"])
+    for action in (
+        lambda: tickets.create_ticket(factory, agent, title="Assigned", labels=assignee_label),
+        lambda: tickets.update_ticket(
+            factory, agent, filed["id"], title="Changed", add_labels=assignee_label
+        ),
+    ):
+        with pytest.raises(OmnigentError) as refused:
+            action()
+        assert refused.value.code == ErrorCode.INVALID_INPUT
+        assert email not in str(refused.value)
+        assert tickets.list_tickets(factory, agent) == before
+        assert _stored(factory, project, filed["id"]) == before_stored
+
     keyed = tickets.update_ticket(
         factory, agent, filed["id"], add_labels=[{"key": SECRET, "value": SECRET}]
     )
