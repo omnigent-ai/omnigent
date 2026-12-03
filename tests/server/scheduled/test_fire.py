@@ -3343,7 +3343,7 @@ async def test_new_session_mode_never_keeps_the_session() -> None:
             {"permission_mode": "auto"},
             "permission_mode_not_allowed",
         ),
-        # Launch flags that skip approval, as separate items and as ``--option=value``.
+        # Launch flags that skip approval, written as ``--option=value``.
         *(
             (
                 _continued_session(terminal_launch_args=launch_args),
@@ -3351,9 +3351,7 @@ async def test_new_session_mode_never_keeps_the_session() -> None:
                 "permission_mode_not_allowed",
             )
             for launch_args in (
-                ["--permission-mode", "bypassPermissions"],
                 ["--permission-mode=bypassPermissions"],
-                ["--ask-for-approval", "never"],
                 ["--ask-for-approval=never"],
             )
         ),
@@ -4834,6 +4832,49 @@ async def test_sdk_agent_default_mode_gates_a_continued_session(
         ),
         ({}, ["--permission-mode=auto"], None),
         ({}, ["--sandbox=read-only", "--ask-for-approval=on-request"], None),
+        # Positional text and overridden options do not select a bypass mode.
+        *(
+            ({}, launch_args, None)
+            for option, bypass, safe in (
+                ("--permission-mode", "bypassPermissions", "auto"),
+                ("--permission-mode", "dontAsk", "auto"),
+                ("--permission-mode", "dangerous", "smart"),
+                ("--ask-for-approval", "never", "on-request"),
+            )
+            for launch_args in (
+                ["--", f"{option}={bypass}"],
+                ["--", option, bypass],
+                [f"{option}={bypass}", f"{option}={safe}"],
+                [option, bypass, option, safe],
+                [f"{option}={bypass}", option, safe],
+                [option, bypass, f"{option}={safe}"],
+            )
+        ),
+        *(
+            ({}, ["--", flag], None)
+            for flag in (
+                "--dangerously-skip-permissions",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--yolo",
+            )
+        ),
+        (
+            {},
+            ["--sandbox=danger-full-access", "--ask-for-approval=never", "--sandbox=read-only"],
+            "--ask-for-approval never",
+        ),
+        (
+            {},
+            [
+                "--sandbox",
+                "danger-full-access",
+                "--ask-for-approval",
+                "never",
+                "--sandbox",
+                "read-only",
+            ],
+            "--ask-for-approval never",
+        ),
         # Other options keep their values intact, even when they look like flags.
         ({}, ["--append-system-prompt=--dangerously-skip-permissions"], None),
         ({}, ["--system-prompt=--yolo"], None),
