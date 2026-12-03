@@ -20,6 +20,20 @@ function contentTop(item: Element, scroller: HTMLElement): number {
   );
 }
 
+function shouldKeepPlace(
+  scroller: HTMLElement,
+  region: HTMLElement,
+  lastScroll: LastScroll | null,
+) {
+  const previous = lastScroll?.scroller === scroller ? lastScroll : null;
+  const top = scroller.scrollTop;
+  // Scroll position can change before its event is delivered.
+  const scrollingUp =
+    previous && top !== previous.top ? top < previous.top : (previous?.up ?? false);
+  const regionTop = region.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+  return top > 0 && (scrollingUp || regionTop < scroller.clientHeight / 3);
+}
+
 /** Preserve an item inside an element scroll container; call before fetching earlier items. */
 export function useKeepPlaceWhenEarlierLoads(
   listRef: RefObject<HTMLElement | null>,
@@ -50,11 +64,9 @@ export function useKeepPlaceWhenEarlierLoads(
     const list = listRef.current;
     const region = regionRef.current ?? list;
     const scroller = list && nearestScrollParent(list);
-    if (!list || !region || !scroller || scroller.scrollTop <= 0) return;
+    if (!list || !region || !scroller || !shouldKeepPlace(scroller, region, lastScroll.current))
+      return;
     const viewTop = scroller.getBoundingClientRect().top;
-    const scrollingUp = lastScroll.current?.scroller === scroller && lastScroll.current.up;
-    const regionTop = region.getBoundingClientRect().top - viewTop;
-    if (!scrollingUp && regionTop >= scroller.clientHeight / 3) return;
     const item = [...list.children].find((child) => child.getBoundingClientRect().bottom > viewTop);
     // Only an item on screen marks the reader's place.
     if (!item || item.getBoundingClientRect().top >= viewTop + scroller.clientHeight) return;
@@ -66,10 +78,12 @@ export function useKeepPlaceWhenEarlierLoads(
     // A regrouped item, such as a fold of agent notes, is a new element; leave the scroll alone.
     if (!place || !place.item.isConnected) return;
     const list = listRef.current;
+    const region = regionRef.current ?? list;
     // The reader may have moved back to the ticket details while the page was pending.
     if (
-      place.scroller.scrollTop <= 0 ||
       !list ||
+      !region ||
+      !shouldKeepPlace(place.scroller, region, lastScroll.current) ||
       list.getBoundingClientRect().top - place.scroller.getBoundingClientRect().top >=
         place.scroller.clientHeight
     )
@@ -77,7 +91,7 @@ export function useKeepPlaceWhenEarlierLoads(
     const previousTop = place.scroller.scrollTop;
     place.scroller.scrollTop += contentTop(place.item, place.scroller) - place.contentTop;
     if (place.scroller.scrollTop !== previousTop) onAdjusted?.(place.scroller);
-  }, [oldestKey, onAdjusted, listRef]);
+  }, [oldestKey, onAdjusted, listRef, regionRef]);
   useEffect(() => {
     // A successful prepend restores in the layout effect before a settled request clears it.
     if (requestPending === false) saved.current = null;

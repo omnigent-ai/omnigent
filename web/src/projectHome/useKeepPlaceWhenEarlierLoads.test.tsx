@@ -84,14 +84,21 @@ function readerScrollsTo(top: number) {
 }
 
 describe("useKeepPlaceWhenEarlierLoads", () => {
-  it.each([0, 100, 150])(
-    "leaves readers above activity alone when a pending prepend arrives at scroll %s",
-    (top) => {
+  it.each([
+    { scrolls: [0], top: 0 },
+    { scrolls: [100], top: 100 },
+    { scrolls: [150], top: 150 },
+    { scrolls: [100, 300], top: 300 },
+    { scrolls: [100], top: 300 },
+  ])(
+    "leaves readers above activity alone when a pending prepend arrives after $scrolls at $top",
+    ({ scrolls, top }) => {
       listTop = 700;
       const view = render(<List heading items={["d", "e", "f", "g", "h", "i", "j"]} />);
       readerScrollsTo(900);
       keepPlace();
-      readerScrollsTo(top);
+      scrolls.forEach(readerScrollsTo);
+      scrollTo(top);
       view.rerender(<List heading items={["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]} />);
       expect(scroller().scrollTop).toBe(top);
     },
@@ -143,16 +150,20 @@ describe("useKeepPlaceWhenEarlierLoads", () => {
     expect(scroller().scrollTop).toBe(20);
   });
 
-  it("keeps the place of a reader scrolling up, wherever the list's top is", () => {
-    const view = render(<List items={["d", "e", "f", "g", "h", "i", "j"]} />);
-    readerScrollsTo(400);
-    // One long step up leaves the list's top 180 px down a 500 px view, below its upper third.
-    readerScrollsTo(20);
-    keepPlace();
-    view.rerender(<List items={["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]} />);
-    expect(scroller().scrollTop).toBe(170);
-    expect(screen.getByText("d").getBoundingClientRect().top).toBe(180);
-  });
+  it.each([false, true])(
+    "keeps the place while scrolling up (capture before scroll=%s)",
+    (captureBeforeScroll) => {
+      const view = render(<List items={["d", "e", "f", "g", "h", "i", "j"]} />);
+      readerScrollsTo(400);
+      if (captureBeforeScroll) keepPlace();
+      // One long step up leaves the list's top 180 px down a 500 px view, below its upper third.
+      readerScrollsTo(20);
+      if (!captureBeforeScroll) keepPlace();
+      view.rerender(<List items={["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]} />);
+      expect(scroller().scrollTop).toBe(170);
+      expect(screen.getByText("d").getBoundingClientRect().top).toBe(180);
+    },
+  );
 
   it("leaves the scroll alone while the list is still below the view", () => {
     listTop = 700;
