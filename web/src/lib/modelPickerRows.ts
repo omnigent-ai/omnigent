@@ -87,7 +87,7 @@ export function modelPickerRows({
     const isFusionRow = descriptor !== undefined && model.id === fusion?.id;
     let value: string | null = model.id;
     if (isFusionRow) value = descriptor.default;
-    else if (model.id === "__default__" || (supportsModelReset && first?.isDefault)) value = null;
+    else if (supportsModelReset && first?.isDefault) value = null;
     let checked: boolean;
     if (isFusionRow) checked = !routingOn && isFusionModelUid(selected);
     else checked = !routingOn && model.id === selected;

@@ -29,8 +29,8 @@ export interface UseSlashArgumentStageOptions {
   allowOpen: boolean;
   /** The input, so a completed draft puts its caret after the completion. */
   targetRef: RefObject<ComposerTextTarget | null>;
-  /** Apply the selected picker row. */
-  onChoose: (row: ModelPickerRow) => void;
+  /** Apply the selected picker row; the filter it was chosen under. */
+  onChoose: (row: ModelPickerRow, filter: string) => void;
   /** Replace the draft with `text`, as a completion does. */
   setText: (text: string) => void;
 }
@@ -141,7 +141,7 @@ export function useSlashArgumentStage({
 
   // A row clicked, or a key pressed, after the draft locked does nothing.
   const choose = (option: ModelPickerRow) => {
-    if (stage && allowRef.current && !option.disabled) onChoose(option);
+    if (stage && allowRef.current && !option.disabled) onChoose(option, stage.filter);
   };
   const runRetry = () => {
     if (stage && allowRef.current) stage.retry?.();

@@ -154,6 +154,15 @@ it.each([
   expect(view.result.current.handleKey(key("Tab"), intent)).toBe(true);
   expect(setText).not.toHaveBeenCalled();
 });
+it("Enter consumes and reports the checked row so the app can complete it as current", () => {
+  const onChoose = vi.fn();
+  const view = stage({ onChoose });
+  expect(view.result.current.handleKey(key("Enter"), intent)).toBe(true);
+  expect(onChoose).toHaveBeenCalledWith(
+    expect.objectContaining({ kind: "catalog", id: "two", checked: true }),
+    "",
+  );
+});
 it("leaves composing and already-handled keys to the input method", () => {
   const onChoose = vi.fn();
   const view = stage({ onChoose });
@@ -176,7 +185,7 @@ it("leaves a reset-keyword filter to the handler until the user navigates onto a
   act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
   expect(view.result.current.index).toBe(0);
   expect(view.result.current.handleKey(key("Enter"), intent)).toBe(true);
-  expect(onChoose).toHaveBeenCalledWith(expect.objectContaining({ id: "default" }));
+  expect(onChoose).toHaveBeenCalledWith(expect.objectContaining({ id: "default" }), "default");
 });
 it("Default Tab is a consumed no-op; Escape lasts only until draft or session changes", () => {
   const setText = vi.fn();

@@ -4274,13 +4274,13 @@ function ComposerImpl(
     retry: onRetryModelCatalog,
     allowOpen: canOfferModelChoices && inputFocused,
     targetRef: textareaRef,
-    onChoose: (row) => {
+    onChoose: (row, argumentFilter) => {
       // Re-check busy state here, as the picker's apply does.
       if (configBusyRef.current || useChatStore.getState().pendingModelChange !== null) return;
       setCommandError(null);
-      // The checked row is the model already applied: completing it empties
-      // the draft like a sent command without touching the session again.
-      if (row.checked) {
+      // Confirming the current choice with nothing typed completes like a sent
+      // command; a typed exact id re-applies it, as /model <id> would.
+      if (row.checked && argumentFilter === "") {
         dirtyRef.current = true;
         clearComposerAfterSend(false);
         return;
@@ -4302,31 +4302,25 @@ function ComposerImpl(
         routingOn,
       })
         .catch((error: unknown) => {
-          // The model applied but a follow-up was refused: report it and keep
-          // the draft cleared, since re-running the pick is not a retry.
-          if (error instanceof ModelFollowUpError) {
-            if (useChatStore.getState().conversationId !== sourceSessionId)
-              toast.error(error.message);
-            else setCommandError(error.message);
-            return;
-          }
           const message = error instanceof Error ? error.message : "Failed to set model";
-          if (useChatStore.getState().conversationId !== sourceSessionId) {
-            // The user moved on: a toast survives the switch, and the draft
-            // goes back to its session when it still holds nothing.
-            toast.error(message);
-            if (sourceSessionId !== null) {
-              const stored = getSessionDraft(sourceSessionId);
-              if (stored === undefined || (stored.text === "" && stored.files.length === 0))
-                setSessionDraft(sourceSessionId, { text: sourceText, files: [] });
-            }
-            return;
+          // The recovery is keyed to the session, not to this composer
+          // instance: whichever composer next shows the session surfaces the
+          // failure and restores the draft, as the /loop recovery does. The
+          // typed draft persists for the session, only into input it does not
+          // already hold; a refused follow-up leaves the draft cleared, since
+          // re-running the pick is not a retry.
+          const followUp = error instanceof ModelFollowUpError;
+          if (!followUp && sourceSessionId !== null) {
+            const stored = getSessionDraft(sourceSessionId);
+            if (stored === undefined || (stored.text === "" && stored.files.length === 0))
+              setSessionDraft(sourceSessionId, { text: sourceText, files: [] });
           }
-          setCommandError(message);
-          if (valueRef.current === "" && filesRef.current.length === 0) {
-            dirtyRef.current = true;
-            setValue(sourceText);
-          }
+          const feedback =
+            followUp || sourceSessionId === null
+              ? { hint: message }
+              : { hint: message, restoreDraft: sourceText };
+          if (sourceSessionId !== null) setLoopCommandFeedback(sourceSessionId, feedback);
+          if (useChatStore.getState().conversationId !== sourceSessionId) toast.error(message);
         })
         .finally(() => {
           configBusyRef.current = false;

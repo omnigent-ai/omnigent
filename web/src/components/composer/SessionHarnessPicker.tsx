@@ -254,11 +254,10 @@ export function SessionHarnessPicker({
     routingOn,
     disabled: busy || pendingModelChange !== null || !!inferenceError,
   });
-  // Choice keys are the rows' unique keys, so duplicate catalog ids cannot collide.
-  const modelValueForKey = (key: string): string | null => {
-    const row = modelRows.find((candidate) => candidate.key === key);
-    if (row) return row.value;
-    return key;
+  // Choice keys are the rows' unique keys, so duplicate catalog ids cannot
+  // collide; an unknown key resolves to nothing rather than to itself.
+  const modelValueForKey = (key: string): string | null | undefined => {
+    return modelRows.find((candidate) => candidate.key === key)?.value;
   };
   const modelChoiceForRow = (row: ModelPickerRow): ComposerConfigChoice => {
     switch (row.kind) {
@@ -352,10 +351,14 @@ export function SessionHarnessPicker({
     modelPickerKind === "codex" || modelPickerKind === "devin"
       ? codexEffortLevelsForModel(codexModelOptions, cycleModel)
       : availableEfforts;
-  const stageModel = (
-    key: string,
-    id = key === appliedModelKey ? appliedModelId : modelValueForKey(key),
-  ) => {
+  const stageModel = (key: string, applied?: string | null) => {
+    let id = applied;
+    if (id === undefined) {
+      if (key === appliedModelKey) id = appliedModelId;
+      else id = modelValueForKey(key);
+    }
+    // An unknown key names no model; staging it would apply a row key as an id.
+    if (id === undefined) return;
     const previous = cycleDraftRef.current;
     const levels =
       modelPickerKind === "codex" || modelPickerKind === "devin"
