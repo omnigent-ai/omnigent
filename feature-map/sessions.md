@@ -176,6 +176,9 @@ the header menu), and each place is a separate entry point.
   The board’s **Team** button opens the mandate, roles and role-session controls.
   The owner’s **Factory** switch in Project settings enables or disables the board
   (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
+  Managers, the owner included, also get **Share** to list, grant and revoke
+  Viewer, Editor and Manager access; the server refuses levels its sharing mode
+  disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
 - `archive`: archived sessions leave the main list and appear in the archived
   view (Settings › Archived), which can be searched by title or message text,
   filtered by project, and paged. A search with no match names the query;

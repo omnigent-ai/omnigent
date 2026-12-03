@@ -518,6 +518,7 @@ describe("Factory project home gate", () => {
     });
     expect(factoryRequests(recorded)).toEqual([]);
     expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
   });
 
   it("lets a shared grantee enter when only the owner has the personal Factory flag", async () => {
@@ -753,6 +754,25 @@ describe("Factory ticket board levels", () => {
         within(lane).getByRole("link", { name: /Fix the login redirect/ }),
       ).not.toHaveTextContent("Unread"),
     );
+  });
+
+  it.each([
+    { name: "owner", owned: true, level: LEVEL_MANAGE, ownFlag: true, shown: true },
+    {
+      name: "Manager without their own flag",
+      owned: false,
+      level: LEVEL_MANAGE,
+      ownFlag: false,
+      shown: true,
+    },
+    { name: "Editor", owned: false, level: LEVEL_EDIT, ownFlag: true, shown: false },
+  ])("offers the $name Share beside Team only to manage access", async (access) => {
+    const recorded = serve({ owned: access.owned, level: access.level });
+    renderHome(access.ownFlag, undefined, { factoryAvailable: true });
+    expect(await screen.findByRole("button", { name: "Team" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Share" }) !== null).toBe(access.shown);
+    // The share list is read only once the dialog opens.
+    expect(recorded.some((request) => request.path.includes("/factory/shares"))).toBe(false);
   });
 
   it.each([
