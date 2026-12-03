@@ -5053,6 +5053,7 @@ _FRAMEWORK_PROMPT = "Keep framework metadata separate."
         ),
         (("--", "--append-system-prompt=Positional."), None),
         (("--", "--append-system-prompt-file=missing.md"), None),
+        (("--", "--resume", "session-id"), None),
     ],
     ids=[
         "no-user-prompt",
@@ -5063,6 +5064,7 @@ _FRAMEWORK_PROMPT = "Keep framework metadata separate."
         "final-empty-joined-value-clears",
         "after-end-of-options",
         "file-after-end-of-options",
+        "resume-after-end-of-options",
     ],
 )
 def test_augment_claude_args_appends_caller_system_prompt(
@@ -5097,6 +5099,54 @@ def test_augment_claude_args_appends_caller_system_prompt(
         # The caller's prompt is sent once, so the launch command does not grow by its size.
         del omnigent_args[prompt_index : prompt_index + 2]
         assert args == [*merged_args, *omnigent_args]
+
+
+@pytest.mark.parametrize(
+    "user_args",
+    [
+        ("--resume", "session-id"),
+        ("--resume=session-id",),
+        ("-r", "session-id"),
+        ("--continue",),
+        ("-c",),
+        ("--from-pr", "123"),
+        ("--teleport",),
+        ("--resume", "session-id", "--append-system-prompt", "Review carefully."),
+        ("--append-system-prompt=Review carefully.", "--continue", "--fork-session"),
+    ],
+    ids=[
+        "resume-separate-value",
+        "resume-joined-value",
+        "resume-short",
+        "continue",
+        "continue-short",
+        "from-pr",
+        "teleport",
+        "resume-with-user-prompt",
+        "continue-fork-with-user-prompt",
+    ],
+)
+def test_augment_claude_args_sends_resumed_launch_prompt_through_session_start(
+    tmp_path: Path, user_args: tuple[str, ...]
+) -> None:
+    """
+    A resumed conversation can replay the system prompt recorded when it began,
+    so Omnigent's prompt rides SessionStart and the caller's flags pass through.
+    """
+    omnigent_args = augment_claude_args(
+        (), bridge_dir=tmp_path, python_executable="/venv/bin/python"
+    )
+
+    args = augment_claude_args(
+        user_args,
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+        append_system_prompt=_FRAMEWORK_PROMPT,
+    )
+
+    assert args == [*user_args, *omnigent_args]
+    startup_context = tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    assert startup_context.read_text(encoding="utf-8") == _FRAMEWORK_PROMPT
 
 
 @pytest.mark.parametrize(
