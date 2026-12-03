@@ -943,6 +943,11 @@ def test_an_agents_pull_request_link_must_pass_the_secret_scan_whole(
 ) -> None:
     ticket = _file(factory, project)
     leaky = [{"type": "pull_request", "url": f"https://git.example.com/group/{SECRET}/pull/7"}]
+    # Canonicalizing lower-cases this path, which alone would hide the mixed-case value.
+    mixed = "Ab" * 12 + "0123456789"
+    hidden = [{"type": "pull_request", "url": f"https://git.example.com/group/{mixed}/pull/8"}]
+    with pytest.raises(OmnigentError, match="secret scan"):
+        tickets.update_ticket(factory, writer, ticket, outputs=hidden)
     for write in (
         lambda caller: tickets.comment_on_ticket(
             factory, caller, ticket, text="Opened", outputs=leaky
@@ -952,6 +957,7 @@ def test_an_agents_pull_request_link_must_pass_the_secret_scan_whole(
         with pytest.raises(OmnigentError, match="secret scan"):
             write(writer)
     assert SECRET not in _stored(factory, project, ticket)
+    assert mixed.lower() not in _stored(factory, project, ticket)
     # A person's link isn't scanned, like the rest of a person's text; it's only canonicalized.
     tickets.update_ticket(factory, _as(project), ticket, outputs=leaky)
     stored = _events(factory, project, ticket)[-1]["payload"]["url"]

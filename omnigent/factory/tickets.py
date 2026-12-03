@@ -287,8 +287,10 @@ def _outputs(
     """The output events for *outputs*. An agent's link must pass the secret scan whole,
     since a redacted link wouldn't open."""
     events = output_events(outputs)
-    for index, (_, payload) in enumerate(events):
-        url = payload["url"]
+    # Canonical links may lower-case the path, which hides a mixed-case secret: scan both.
+    written = [str(output.get("url", "")) for output in outputs]
+    stored = [payload["url"] for _, payload in events]
+    for index, url in [*enumerate(written), *enumerate(stored)]:
         if _scanned(caller, f"output:{index}", url, OUTPUT_URL_MAX_CHARS, []) != url:
             raise _invalid(
                 "A pull request link cannot be stored because it matched the secret scan"
