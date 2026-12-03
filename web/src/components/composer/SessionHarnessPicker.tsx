@@ -19,6 +19,7 @@ import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
 import {
   ComposerConfigSections,
   type ComposerConfigSection,
+  type ComposerConfigChoice,
 } from "@/components/composer/ComposerConfigSections";
 import {
   ComposerPaletteSettings,
@@ -30,7 +31,7 @@ import { fusionOption, isFusionModelUid } from "@/lib/devinFusion";
 import { compactModelTriggerLabel, formatStatusEffortLabel } from "@/lib/composerModelLabel";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { selectedModelForPicker, type NativeModelPickerKind } from "@/lib/composerCapabilities";
-import { modelPickerRows } from "@/lib/modelPickerRows";
+import { modelPickerRows, type ModelPickerRow } from "@/lib/modelPickerRows";
 import { changeSessionModel } from "@/components/composer/changeSessionModel";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useSessionField } from "@/components/composer/sessionPickerInputs";
@@ -150,25 +151,14 @@ export function SessionHarnessPicker({
     (state) => state.costControlModeOverride,
   );
   const routingOn = costRoutingEligible && costControlModeOverride === "on";
-  const {
-    effectiveModel,
-    modelLabel,
-    modelLabelLoading,
-    modelLabelUnavailable,
-    modelOptions,
-    pickerSelectedModel,
-  } = useResolvedComposerModel(
-    sessionId,
-    modelPickerKind,
-    codexModelOptions,
-    modelLabelOptions,
-    modelLabelHostId,
-  );
-  const modelSummary = modelLabelLoading
-    ? "Loading model…"
-    : modelLabelUnavailable
-      ? "Model name unavailable"
-      : modelLabel;
+  const { effectiveModel, modelSummary, modelLabelLoading, modelOptions, pickerSelectedModel } =
+    useResolvedComposerModel(
+      sessionId,
+      modelPickerKind,
+      codexModelOptions,
+      modelLabelOptions,
+      modelLabelHostId,
+    );
   const nativeAgent =
     nativeCodingAgentForHarness(sessionHarness) ??
     (modelPickerKind ? nativeCodingAgentForHarness(modelPickerKind + "-native") : undefined);
@@ -266,7 +256,44 @@ export function SessionHarnessPicker({
   });
   const modelValueForKey = (key: string): string | null => {
     const row = modelRows.find((candidate) => candidate.kind === "catalog" && candidate.id === key);
-    return row ? row.value : key === "__default__" ? null : key;
+    if (row) return row.value;
+    if (key === "__default__") return null;
+    return key;
+  };
+  const modelChoiceForRow = (row: ModelPickerRow): ComposerConfigChoice => {
+    switch (row.kind) {
+      case "default":
+        return {
+          key: "__default__",
+          label: row.label,
+          checked: row.checked,
+          disabled: row.disabled,
+          onSelect: () => selectModel(row.value),
+          testId: "composer-agent-model-default",
+        };
+      case "current":
+        return {
+          key: "__current__",
+          label: row.label,
+          checked: row.checked,
+          disabled: true,
+          className: "whitespace-normal break-words",
+          data: { "data-model-id": row.id },
+        };
+      case "catalog":
+        return {
+          key: row.id,
+          label: row.label,
+          checked: row.checked,
+          disabled: row.disabled,
+          onSelect: () => selectModel(row.value),
+          testId: `composer-agent-model-${row.id}`,
+          title: row.detail,
+          className: "whitespace-normal break-words",
+          data: { "data-model-id": row.id },
+          modelOption: row.option,
+        };
+    }
   };
   const modelSection: ComposerConfigSection | undefined = showModels
     ? {
@@ -278,38 +305,7 @@ export function SessionHarnessPicker({
               {inferenceError ?? "No usable models are available for this session."}
             </div>
           ) : undefined,
-        choices: modelRows.map((row) =>
-          row.kind === "default"
-            ? {
-                key: "__default__",
-                label: row.label,
-                checked: row.checked,
-                disabled: row.disabled,
-                onSelect: () => selectModel(row.value),
-                testId: "composer-agent-model-default",
-              }
-            : row.kind === "current"
-              ? {
-                  key: "__current__",
-                  label: row.label,
-                  checked: row.checked,
-                  disabled: true,
-                  className: "whitespace-normal break-words",
-                  data: { "data-model-id": row.id! },
-                }
-              : {
-                  key: row.id!,
-                  label: row.label,
-                  checked: row.checked,
-                  disabled: row.disabled,
-                  onSelect: () => selectModel(row.value),
-                  testId: `composer-agent-model-${row.id}`,
-                  title: row.detail,
-                  className: "whitespace-normal break-words",
-                  data: { "data-model-id": row.id! },
-                  modelOption: row.option,
-                },
-        ),
+        choices: modelRows.map(modelChoiceForRow),
       }
     : undefined;
   const buildEffortSection = (
@@ -738,6 +734,9 @@ export function useResolvedComposerModel(
       (!isReportedModelPicker || effectiveModel === llmModel),
     codexModelOptions,
   );
+  let modelSummary = modelLabel;
+  if (modelLabelLoading) modelSummary = "Loading model…";
+  else if (modelLabelUnavailable) modelSummary = "Model name unavailable";
   return {
     llmModel,
     usesServerModelOptions,
@@ -745,8 +744,7 @@ export function useResolvedComposerModel(
     isNativeModelPicker,
     pickerSelectedModel,
     effectiveModel,
-    modelLabel,
+    modelSummary,
     modelLabelLoading,
-    modelLabelUnavailable,
   };
 }

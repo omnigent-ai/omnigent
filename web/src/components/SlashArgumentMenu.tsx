@@ -18,7 +18,7 @@ function statusLine(stage: SlashArgumentStage): string {
   if (stage.status === "loading") return "Loading choices…";
   if (stage.status === "error")
     return stage.retry ? "Couldn’t load the choices. Retry" : "Couldn’t load the choices.";
-  if (stage.empty || stage.options.length === 0) return emptyLine(stage);
+  if (stage.options.length === 0) return emptyLine(stage);
   return stage.options.length === 1 ? "1 choice" : `${stage.options.length} choices`;
 }
 
@@ -57,6 +57,10 @@ export function SlashArgumentMenu({
   }, [activeIndex, rowsKey]);
   const { options, status } = stage;
   const showRows = options.length > 0;
+  const typedHint =
+    stage.filter && activeIndex < 0 && showRows
+      ? `↵ uses “${stage.filter}” as typed · ↓ to choose`
+      : null;
   return (
     <div
       data-testid="slash-argument-menu"
@@ -69,8 +73,14 @@ export function SlashArgumentMenu({
         {/* How many choices match, or what the list is doing, for screen readers. */}
         <span role="status" className="sr-only">
           {statusLine(stage)}
+          {typedHint ? ` ${typedHint}` : ""}
         </span>
       </div>
+      {typedHint && (
+        <div aria-hidden="true" className="px-2 py-1 text-xs text-muted-foreground">
+          {typedHint}
+        </div>
+      )}
       {/* Always shown, so the input's aria-controls names a real popup in every state; when
           there's nothing to choose, its row says why (or is Retry, which ↵ runs). */}
       <div
@@ -129,10 +139,8 @@ export function SlashArgumentMenu({
             <span>Couldn’t load the choices. Retry</span>
           </div>
         )}
-        {/* Show status after any choices. */}
         {(status === "loading" ||
           (status === "error" && !stage.retry) ||
-          (status === "ready" && stage.empty) ||
           (!showRows && !(status === "error" && stage.retry))) && (
           <div
             role="option"

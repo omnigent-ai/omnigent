@@ -2,10 +2,8 @@ import { fusionOption, isFusionModelUid } from "@/lib/devinFusion";
 import { nativeModelLabel, nativeModelTooltip } from "@/lib/composerModelLabel";
 import type { NativeModelOption } from "@/lib/types";
 
-export interface ModelPickerRow {
+interface ModelPickerRowBase {
   key: string;
-  kind: "default" | "catalog" | "current";
-  id: string | null;
   label: string;
   detail?: string;
   value: string | null;
@@ -13,6 +11,13 @@ export interface ModelPickerRow {
   disabled: boolean;
   option?: NativeModelOption;
 }
+
+export type ModelPickerRow = ModelPickerRowBase &
+  (
+    | { kind: "default"; id: null }
+    | { kind: "catalog"; id: string }
+    | { kind: "current"; id: string }
+  );
 
 export function modelPickerRows({
   options,
@@ -46,23 +51,22 @@ export function modelPickerRows({
   }
   for (const [index, model] of options.entries()) {
     const first = options.find((option) => option.id === model.id);
+    const descriptor = fusion?.fusion;
+    const isFusionRow = descriptor !== undefined && model.id === fusion?.id;
+    let value: string | null = model.id;
+    if (isFusionRow) value = descriptor.default;
+    else if (model.id === "__default__" || (supportsModelReset && first?.isDefault)) value = null;
+    let checked: boolean;
+    if (isFusionRow) checked = !routingOn && isFusionModelUid(selected);
+    else checked = !routingOn && model.id === selected;
     rows.push({
       key: `catalog:${index}:${model.id}`,
       kind: "catalog",
       id: model.id,
       label: nativeModelLabel(model),
       detail: nativeModelTooltip(model),
-      value:
-        fusion?.fusion !== undefined && model.id === fusion.id
-          ? fusion.fusion.default
-          : model.id === "__default__" || (supportsModelReset && first?.isDefault)
-            ? null
-            : model.id,
-      checked:
-        !routingOn &&
-        (fusion?.fusion !== undefined && model.id === fusion.id
-          ? isFusionModelUid(selected)
-          : model.id === selected),
+      value,
+      checked,
       disabled,
       option: model,
     });

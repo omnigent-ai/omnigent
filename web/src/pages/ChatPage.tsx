@@ -175,7 +175,12 @@ import {
 import { useChildSessions } from "@/hooks/useChildSessions";
 import { useMentionListings } from "@/hooks/useMentionListings";
 import { useMentionBrowser } from "@/hooks/useMentionBrowser";
-import { getSessionDraft, promoteSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
+import {
+  getSessionDraft,
+  promoteSessionDraft,
+  sessionDraftRevision,
+  setSessionDraft,
+} from "@/lib/sessionDrafts";
 import { quoteTextStart, settleQuoteLines } from "@/lib/replyDraftDocument";
 import {
   appendReplyDraft,
@@ -2635,7 +2640,12 @@ function ComposerImpl(
     removeQuote,
   } = useReplyDraft(composerEngine === "codemirror");
   const [submitWithModEnter] = useState(() => readSubmitWithModEnter());
-  const [commandError, setCommandError] = useState<string | null>(null);
+  const [commandError, setCommandErrorState] = useState<string | null>(null);
+  const inlineModelErrorRef = useRef<{ sessionId: string | null; message: string } | null>(null);
+  const setCommandError = useCallback((message: string | null) => {
+    inlineModelErrorRef.current = null;
+    setCommandErrorState(message);
+  }, []);
   useDismissOnEscape(commandError !== null, () => setCommandError(null));
   const pendingSideChatSessionsRef = useRef(new Set<string>());
   const [planModeBusy, setPlanModeBusy] = useState(false);
@@ -2788,6 +2798,12 @@ function ComposerImpl(
   // tabs and coming back restores the draft. The shared draft store also lets
   // the sidebar surface which sessions have unfinished composer content.
   const conversationId = useChatStore((s) => s.conversationId);
+  useLayoutEffect(() => {
+    const error = inlineModelErrorRef.current;
+    if (error === null || error.sessionId === conversationId) return;
+    inlineModelErrorRef.current = null;
+    setCommandErrorState((current) => (current === error.message ? null : current));
+  }, [conversationId]);
   const localReviewComments = usePendingLocalReviewContexts(conversationId);
   const queuedMessages = useChatStore((s) => s.queuedMessages);
   const sessionStatus = useChatStore((s) => s.sessionStatus);
@@ -3329,7 +3345,7 @@ function ComposerImpl(
       dirtyRef.current = true;
       setValue(loopFeedback.restoreDraft);
     }
-  }, [loopFeedback, composerSessionId, settledConversationId, setValue]);
+  }, [loopFeedback, composerSessionId, settledConversationId, setValue, setCommandError]);
   const [rewindPickerOpen, setRewindPickerOpen] = useState(false);
   // /btw is a Claude Code CLI built-in (side chat), so offer it only on
   // claude-native sessions. Selected/typed, it sends as plaintext to the
@@ -4213,13 +4229,7 @@ function ComposerImpl(
     ? { "/mcp": BUILTIN_SLASH_COMMANDS["/mcp"]! }
     : slashCommands;
 
-  const {
-    modelOptions,
-    pickerSelectedModel,
-    modelLabel,
-    modelLabelLoading,
-    modelLabelUnavailable,
-  } = useResolvedComposerModel(
+  const { modelOptions, pickerSelectedModel, modelSummary } = useResolvedComposerModel(
     undefined,
     modelPickerKind,
     codexModelOptions,
@@ -4230,11 +4240,6 @@ function ComposerImpl(
   const pendingModelChange = useChatStore((state) => state.pendingModelChange);
   const costControlModeOverride = useChatStore((state) => state.costControlModeOverride);
   const routingOn = costRoutingEligible && costControlModeOverride === "on";
-  const modelSummary = modelLabelLoading
-    ? "Loading model…"
-    : modelLabelUnavailable
-      ? "Model name unavailable"
-      : modelLabel;
   const modelRows = modelPickerRows({
     options: modelOptions,
     selected: pickerSelectedModel,
@@ -4275,10 +4280,11 @@ function ComposerImpl(
         return;
       configBusyRef.current = true;
       setConfigBusy(true);
-      dirtyRef.current = true;
-      clearComposerAfterSend(false);
       setCommandError(null);
       const sourceSessionId = conversationId;
+      const sourceText = fullText;
+      const sourceRevision =
+        sourceSessionId === null ? null : sessionDraftRevision(sourceSessionId);
       void changeSessionModel(row.value, {
         modelPickerKind,
         modelsFromLaunchPreview,
@@ -4287,9 +4293,25 @@ function ComposerImpl(
         costRoutingEligible,
         routingOn,
       })
+        .then(() => {
+          if (
+            useChatStore.getState().conversationId !== sourceSessionId ||
+            draftConversationIdRef.current !== sourceSessionId ||
+            valueRef.current !== sourceText ||
+            tailTextareaRef.current?.value !== sourceText ||
+            filesRef.current.length > 0 ||
+            (sourceSessionId !== null && sessionDraftRevision(sourceSessionId) !== sourceRevision)
+          )
+            return;
+          dirtyRef.current = true;
+          clearComposerAfterSend(false);
+        })
         .catch((error: unknown) => {
-          if (useChatStore.getState().conversationId === sourceSessionId)
-            setCommandError(error instanceof Error ? error.message : "Failed to set model");
+          if (useChatStore.getState().conversationId === sourceSessionId) {
+            const message = error instanceof Error ? error.message : "Failed to set model";
+            inlineModelErrorRef.current = { sessionId: sourceSessionId, message };
+            setCommandErrorState(message);
+          }
         })
         .finally(() => {
           configBusyRef.current = false;

@@ -11406,7 +11406,7 @@ describe("Composer with the CodeMirror release flag on", () => {
     it("opens after typing and applies a catalog id directly through picker confirmation and routing", async () => {
       useChatStore.setState({ costControlModeOverride: "on" });
       const { editor } = await modelComposer({ costRoutingEligible: true });
-      type(editor, "/model default");
+      type(editor, "/model Catalog default");
       const row = screen.getByTestId("slash-argument-option-default");
       expect(editor).toHaveAttribute("role", "combobox");
       expect(document.getElementById(editor.getAttribute("aria-controls")!)).toHaveAttribute(
@@ -11437,17 +11437,6 @@ describe("Composer with the CodeMirror release flag on", () => {
       );
       fireEvent.keyDown(editor, { key: "ArrowDown", shiftKey: true });
       expect(composerTargetOf(editor)!.value).toBe("/model one");
-    });
-    it("filters and applies a multiword display label", async () => {
-      const { editor } = await modelComposer();
-      type(editor, "/model Catalog default");
-      expect(screen.getByTestId("slash-argument-option-default")).toBeInTheDocument();
-      fireEvent.keyDown(editor, { key: "Enter" });
-      await waitFor(() =>
-        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("default", {
-          expectConfirmation: true,
-        }),
-      );
     });
     it("applies configured reset and Fusion rows as their resolved values", async () => {
       const { editor, unmount } = await modelComposer({
@@ -11501,6 +11490,108 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(
         analytics.mock.calls.filter(([event]) => event.componentId === "chat.composer.send"),
       ).toHaveLength(0);
+    });
+    it("submits a typed prefix unless the user explicitly selects the longer model", async () => {
+      const { editor } = await modelComposer({ codexModelOptions: [{ id: "gpt-5-codex" }] });
+      type(editor, "/model gpt-5");
+      const menu = screen.getByTestId("slash-argument-menu");
+      expect(editor).not.toHaveAttribute("aria-activedescendant");
+      expect(menu).toHaveTextContent("uses “gpt-5” as typed");
+      expect(within(menu).getByRole("status")).toHaveTextContent("uses “gpt-5” as typed");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("gpt-5", {
+          expectConfirmation: true,
+        }),
+      );
+      type(editor, "/model gpt-5");
+      fireEvent.keyDown(editor, { key: "ArrowDown" });
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("gpt-5-codex", {
+          expectConfirmation: true,
+        }),
+      );
+    });
+    it.each([false, true])(
+      "reports a rejected inline model change only in its originating session (switch: %s)",
+      async (switchSession) => {
+        let reject!: (error: Error) => void;
+        const setModel = vi
+          .fn()
+          .mockImplementationOnce(
+            () =>
+              new Promise<void>((_, rejectPromise) => {
+                reject = rejectPromise;
+              }),
+          )
+          .mockResolvedValue(undefined);
+        useChatStore.setState({ setModel, costControlModeOverride: "on" });
+        const { editor } = await modelComposer({ costRoutingEligible: true });
+        type(editor, "/model one");
+        fireEvent.keyDown(editor, { key: "Enter" });
+        expect(setModel).toHaveBeenCalledOnce();
+        expect(composerTargetOf(editor)!.value).toBe("/model one");
+        expect(screen.getByTestId("slash-argument-option-one")).toHaveAttribute(
+          "aria-disabled",
+          "true",
+        );
+        if (switchSession) {
+          act(() => useChatStore.setState({ conversationId: "another-session" }));
+          await waitFor(() => expect(composerTargetOf(editor)!.value).toBe(""));
+          type(editor, "Another draft");
+        }
+        await act(async () => reject(new Error("Model refused")));
+        expect(useChatStore.getState().setCostControlMode).not.toHaveBeenCalled();
+        if (switchSession) {
+          expect(screen.queryByText("Model refused")).toBeNull();
+          expect(composerTargetOf(editor)!.value).toBe("Another draft");
+          act(() => useChatStore.setState({ conversationId: "model-session" }));
+          await waitFor(() => expect(composerTargetOf(editor)!.value).toBe("/model one"));
+        } else {
+          expect(screen.getByText("Model refused")).toBeVisible();
+          expect(composerTargetOf(editor)!.value).toBe("/model one");
+          act(() => useChatStore.setState({ conversationId: "another-session" }));
+          await waitFor(() => expect(composerTargetOf(editor)!.value).toBe(""));
+          expect(screen.queryByText("Model refused")).toBeNull();
+          act(() => useChatStore.setState({ conversationId: "model-session" }));
+          await waitFor(() => expect(composerTargetOf(editor)!.value).toBe("/model one"));
+        }
+        await waitFor(() =>
+          expect(screen.getByTestId("slash-argument-option-one")).not.toHaveAttribute(
+            "aria-disabled",
+            "true",
+          ),
+        );
+        fireEvent.keyDown(editor, { key: "Enter" });
+        await waitFor(() => expect(setModel).toHaveBeenCalledTimes(2));
+        await waitFor(() => expect(composerTargetOf(editor)!.value).toBe(""));
+      },
+    );
+    it("keeps a newer edit even if it returns to the selected text before success", async () => {
+      let resolve!: () => void;
+      const setModel = vi.fn(
+        () =>
+          new Promise<void>((resolvePromise) => {
+            resolve = resolvePromise;
+          }),
+      );
+      useChatStore.setState({ setModel });
+      const { editor } = await modelComposer();
+      type(editor, "/model one");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      type(editor, " extra");
+      act(() =>
+        insertComposerText(
+          composerTargetOf(editor)!,
+          "",
+          "/model one".length,
+          composerTargetOf(editor)!.value.length,
+        ),
+      );
+      expect(composerTargetOf(editor)!.value).toBe("/model one");
+      await act(async () => resolve());
+      expect(composerTargetOf(editor)!.value).toBe("/model one");
     });
     it("lets a typed unlisted model submit rather than choosing the disabled current row", async () => {
       useChatStore.setState({ llmModel: "retired" });

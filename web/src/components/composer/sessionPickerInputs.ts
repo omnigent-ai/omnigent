@@ -194,6 +194,18 @@ export interface SessionPickerInputs {
   inferenceError: string | null | undefined;
 }
 
+function modelCatalogStatus(
+  hasAvailableRows: boolean,
+  probeApplies: boolean,
+  probe: { isError: boolean; isFetched: boolean; data: readonly NativeModelOption[] | undefined },
+): "loading" | "error" | "ready" {
+  if (hasAvailableRows || !probeApplies) return "ready";
+  if (probe.isError) return "error";
+  if (probe.data !== undefined) return "ready";
+  if (probe.isFetched) return "error";
+  return "loading";
+}
+
 /** The catalog harness a pre-launch host probe reads, per native picker family. */
 const HOST_PROBE_HARNESS: Partial<Record<NativeModelPickerKind, string>> = {
   codex: "codex-native",
@@ -286,16 +298,11 @@ export function useSessionPickerInputs(
     effortLevels,
     showEffort,
     codexModelOptions,
-    modelCatalogStatus:
-      codexModelOptions.length > 0 || !probeEnabled || !session?.hostId
-        ? "ready"
-        : hostProbe.isError
-          ? "error"
-          : hostProbeOptions !== undefined
-            ? "ready"
-            : hostProbe.isFetched
-              ? "error"
-              : "loading",
+    modelCatalogStatus: modelCatalogStatus(
+      codexModelOptions.length > 0,
+      probeEnabled && !!session?.hostId,
+      hostProbe,
+    ),
     onRetryModelCatalog: probeEnabled && session?.hostId ? retryCatalog : undefined,
     modelLabelOptions: sessionModelOptions,
     modelsFromLaunchPreview,

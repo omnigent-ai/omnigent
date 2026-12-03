@@ -4,7 +4,8 @@ import type { ComposerTextTarget } from "@/components/composer/engine/composerIn
 import type { ModelPickerRow } from "@/lib/modelPickerRows";
 import { useSlashArgumentStage, type UseSlashArgumentStageOptions } from "./useSlashArgumentStage";
 
-const row = (id: string, fields: Partial<ModelPickerRow> = {}): ModelPickerRow => ({
+type CatalogRow = Extract<ModelPickerRow, { kind: "catalog" }>;
+const row = (id: string, fields: Partial<CatalogRow> = {}): CatalogRow => ({
   key: id,
   kind: "catalog",
   id,
@@ -49,11 +50,16 @@ it("auto-highlights checked or first enabled rows, but never an unlisted checked
   );
   expect(stage({ rows: [], status: "error", retry: vi.fn() }).result.current.index).toBe(-1);
 });
-it("filtering chooses best enabled match and changing filter resets explicit navigation", () => {
-  const view = stage({ rows: [row("one", { disabled: true }), row("one-more")] });
-  act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
+it("auto-highlights only an enabled exact ID or label, not a prefix", () => {
+  const view = stage({
+    rows: [row("one", { disabled: true }), row("one-more", { label: "Complete name" })],
+  });
   view.rerender({ text: "/model one", draftKey: "a" });
-  expect(view.result.current.index).toBe(1);
+  expect(view.result.current.index).toBe(-1);
+  view.rerender({ text: "/model one-more", draftKey: "a" });
+  expect(view.result.current.index).toBe(0);
+  view.rerender({ text: "/model COMPLETE NAME", draftKey: "a" });
+  expect(view.result.current.index).toBe(0);
 });
 it("resets navigation on draft edits even when the normalized filter stays the same", () => {
   const view = stage({ rows: [row("one"), row("one-more")] });
@@ -103,12 +109,15 @@ it("only plain arrows and Ctrl-N/P navigate; send chord bypasses selection", () 
 it("Tab fills the catalog id, moves the caret and handles an unchanged completion", () => {
   const target = { value: "/model one", focus: vi.fn(), setSelectionRange: vi.fn() };
   const setText = vi.fn();
+  const onChoose = vi.fn();
   const view = stage({
     rows: [row("one", { value: null })],
+    onChoose,
     targetRef: { current: target as unknown as ComposerTextTarget },
     setText,
   });
   view.rerender({ text: "/model on", draftKey: "a" });
+  act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
   act(() => void view.result.current.handleKey(key("Tab"), intent));
   expect(setText).toHaveBeenCalledWith("/model one");
   view.rerender({ text: "/model one", draftKey: "a" });
@@ -117,11 +126,12 @@ it("Tab fills the catalog id, moves the caret and handles an unchanged completio
   act(() => void view.result.current.handleKey(key("Tab"), intent));
   expect(setText).not.toHaveBeenCalled();
   expect(target.setSelectionRange).toHaveBeenCalledTimes(2);
+  expect(onChoose).not.toHaveBeenCalled();
 });
 it("Default Tab is a consumed no-op; Escape lasts only until draft or session changes", () => {
   const setText = vi.fn();
   const view = stage({
-    rows: [row("default", { kind: "default", id: null, value: null, checked: true })],
+    rows: [{ ...row("default", { value: null, checked: true }), kind: "default", id: null }],
     setText,
   });
   expect(view.result.current.handleKey(key("Tab"), intent)).toBe(true);

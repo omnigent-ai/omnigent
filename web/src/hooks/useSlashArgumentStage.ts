@@ -113,13 +113,21 @@ export function useSlashArgumentStage({
   if (highlight.key !== "" && highlight.key !== rowsKey) setHighlight({ key: "", index: 0 });
   // With nothing typed after the command, the highlight starts on the current choice.
   const checkedIndex = stage?.options.findIndex((option) => option.checked) ?? -1;
-  const startIndex = !stage
-    ? -1
-    : stage.filter === "" && checkedIndex >= 0
-      ? stage.options[checkedIndex].disabled
-        ? -1
-        : checkedIndex
-      : stage.options.findIndex((option) => !option.disabled);
+  let startIndex = -1;
+  if (stage) {
+    if (stage.filter === "" && checkedIndex >= 0) {
+      if (!stage.options[checkedIndex].disabled) startIndex = checkedIndex;
+    } else if (stage.filter === "") {
+      startIndex = stage.options.findIndex((option) => !option.disabled);
+    } else {
+      const filter = stage.filter.toLowerCase();
+      startIndex = stage.options.findIndex(
+        (option) =>
+          !option.disabled &&
+          (option.id?.toLowerCase() === filter || option.label.toLowerCase() === filter),
+      );
+    }
+  }
   const index =
     count === 0
       ? -1
@@ -223,8 +231,7 @@ export function useSlashArgumentStage({
     }
     if (event.key === "Tab" && !event.shiftKey) {
       event.preventDefault();
-      if (allowRef.current && option.kind === "catalog" && option.id !== null)
-        complete(stage.command, option.id);
+      if (allowRef.current && option.kind === "catalog") complete(stage.command, option.id);
       return true;
     }
     if (event.key === "Enter" && !event.shiftKey) {

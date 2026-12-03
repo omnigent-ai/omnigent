@@ -7,7 +7,6 @@ export interface SlashArgumentStage {
   options: ModelPickerRow[];
   status: CatalogStatus;
   retry?: () => void;
-  empty: boolean;
 }
 
 export function rankModelRows(rows: readonly ModelPickerRow[], filter: string): ModelPickerRow[] {
@@ -51,6 +50,5 @@ export function slashArgumentStage(
     options: rankModelRows(rows, filter),
     status,
     retry,
-    empty: rows.length === 0,
   };
 }
