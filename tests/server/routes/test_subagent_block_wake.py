@@ -159,11 +159,12 @@ async def test_record_publish_delivers_wake_message_to_parent(
         file_store: Any | None = None,
         artifact_store: Any | None = None,
         has_mcp_servers: bool = False,
+        created_by: str | None = None,
         # The wake passes runner_router through; without it the stub
         # TypeErrors inside the notifier task and no wake lands.
         runner_router: Any | None = None,
         agent_revision: str | None = None,
-    ) -> str:
+    ) -> sessions_module._SessionEventDispatchResult:
         delivered.append(
             _DispatchCall(
                 session_id=session_id,
@@ -172,7 +173,7 @@ async def test_record_publish_delivers_wake_message_to_parent(
             )
         )
         fired.set()
-        return "item_wake"
+        return sessions_module._SessionEventDispatchResult(item_id="item_wake", pending_id=None)
 
     monkeypatch.setattr(sessions_module, "_get_runner_client", _fake_get_runner_client)
     monkeypatch.setattr(sessions_module, "_dispatch_session_event_to_runner", _record_dispatch)
@@ -295,3 +296,154 @@ async def test_record_publish_no_wake_when_no_runner_bound(
     # server-layer retry actually re-tries the unroutable parent rather than
     # giving up after the first miss.
     assert lookups == expected_attempts
+
+
+async def test_a_closed_session_refuses_a_users_synthetic_message(
+    conv_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = conv_store.create_conversation(kind="default", title="session")
+    conv_store.set_labels(session.id, {"omnigent.closed": "true"})
+    dispatched: list[str] = []
+
+    async def _record_dispatch(
+        *args: Any, **kwargs: Any
+    ) -> sessions_module._SessionEventDispatchResult:
+        dispatched.append("called")
+        return sessions_module._SessionEventDispatchResult(item_id="item", pending_id=None)
+
+    monkeypatch.setattr(sessions_module, "_get_runner_client", lambda *_: _async_value(object()))
+    monkeypatch.setattr(sessions_module, "_dispatch_session_event_to_runner", _record_dispatch)
+
+    with pytest.raises(sessions_module.SyntheticMessageRefused, match="closed"):
+        await sessions_module.deliver_synthetic_user_message(
+            session.id,
+            "alice submitted Booking form",
+            created_by="alice@example.com",
+            stable_id="ab" * 16,
+            conversation_store=conv_store,
+            runner_router=None,
+            refuse_closed=True,
+        )
+    assert dispatched == []
+
+
+async def _async_value(value: Any) -> Any:
+    return value
+
+
+async def test_a_wake_still_reaches_a_closed_parent(
+    conv_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a user's input is refused by a closed session; a wake is a system notice."""
+    parent = conv_store.create_conversation(kind="default", title="parent")
+    conv_store.set_labels(parent.id, {"omnigent.closed": "true"})
+    child = conv_store.create_conversation(
+        kind="sub_agent", title="codex:demo", parent_conversation_id=parent.id
+    )
+    dispatched: list[str] = []
+
+    async def _record_dispatch(
+        session_id: str, *args: Any, **kwargs: Any
+    ) -> sessions_module._SessionEventDispatchResult:
+        dispatched.append(session_id)
+        return sessions_module._SessionEventDispatchResult(item_id="item_wake", pending_id=None)
+
+    monkeypatch.setattr(sessions_module, "_get_runner_client", lambda *_: _async_value(object()))
+    monkeypatch.setattr(sessions_module, "_dispatch_session_event_to_runner", _record_dispatch)
+
+    woken = await sessions_module._wake_parent_for_blocked_child(
+        parent.id,
+        child,
+        "[System: child blocked]",
+        conversation_store=conv_store,
+        runner_router=None,
+    )
+
+    assert woken is True
+    assert dispatched == [parent.id]
+
+
+async def test_a_synthetic_message_a_native_terminal_cannot_start_for_is_not_delivered(
+    conv_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real dispatch records the message as consumed, but nothing reached the agent."""
+    from omnigent.entities import ErrorData
+    from omnigent.server.routes._sessions import orchestration
+
+    session = conv_store.create_conversation(kind="default", title="session")
+    conv_store.set_labels(session.id, {"omnigent.wrapper": "codex-native-ui"})
+    parent = conv_store.create_conversation(kind="default", title="parent")
+    conv_store.set_labels(parent.id, {"omnigent.wrapper": "codex-native-ui"})
+    child = conv_store.create_conversation(
+        kind="sub_agent", title="codex:demo", parent_conversation_id=parent.id
+    )
+    failed = sessions_module._NativeTerminalEnsureOutcome(
+        error=ErrorData(
+            source="execution", code="native_terminal_start_failed", message="no terminal"
+        )
+    )
+    monkeypatch.setattr(sessions_module, "_get_runner_client", lambda *_: _async_value(object()))
+    monkeypatch.setattr(
+        orchestration, "_ensure_native_terminal_ready", lambda *_, **__: _async_value(failed)
+    )
+
+    # The session recorded the message, so the caller learns a retry may add a copy.
+    with pytest.raises(sessions_module.SyntheticMessageNotAccepted):
+        await sessions_module.deliver_synthetic_user_message(
+            session.id,
+            "alice submitted Booking form",
+            created_by="alice@example.com",
+            stable_id="ab" * 16,
+            conversation_store=conv_store,
+            runner_router=None,
+        )
+    # A sub-agent wake keeps counting the recorded notice as handled, so a
+    # parent whose terminal can't start isn't sent a copy on every retry.
+    woken = await sessions_module._wake_parent_for_blocked_child(
+        parent.id,
+        child,
+        "[System: child blocked]",
+        conversation_store=conv_store,
+        runner_router=None,
+    )
+
+    assert woken is True
+    for session_id in (session.id, parent.id):
+        items = conv_store.list_items(session_id).data
+        assert [item.type for item in items] == ["message", "error"]
+
+
+async def test_a_synthetic_message_whose_stable_id_names_another_authors_item_is_refused(
+    conv_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retrying can't help: the stable id stays taken, so the conflict is final."""
+    from omnigent.entities import MessageData, NewConversationItem
+
+    session = conv_store.create_conversation(kind="default", title="session")
+    conv_store.append(
+        session.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="turn_bob",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
+                stable_id="ab" * 16,
+                created_by="bob@example.com",
+            )
+        ],
+    )
+    monkeypatch.setattr(sessions_module, "_get_runner_client", lambda *_: _async_value(object()))
+
+    with pytest.raises(sessions_module.SyntheticMessageRefused, match="another author"):
+        await sessions_module.deliver_synthetic_user_message(
+            session.id,
+            "alice submitted Booking form",
+            created_by="alice@example.com",
+            stable_id="ab" * 16,
+            conversation_store=conv_store,
+            runner_router=None,
+        )

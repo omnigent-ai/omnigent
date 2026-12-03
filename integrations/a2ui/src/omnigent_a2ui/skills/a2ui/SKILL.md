@@ -81,6 +81,8 @@ write a literal key such as JSON-LD's `@type` as `@@type`.
 - If the wait ends with `{"status": "still_open"}`, the surface stays live and
   a later action arrives as a message from the user, framed by Omnigent. Don't
   call `sys_a2ui_render` again just to keep waiting.
+- A harness that can't hold a tool call open renders a `wait=true` batch and
+  returns `still_open` at once; the action then arrives as a message.
 - With `wait=false` (the default) the call returns at once with
   `{"status": "rendered", "surfaces": [...]}`, and actions arrive as messages.
 

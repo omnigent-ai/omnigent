@@ -2462,6 +2462,118 @@ class A2uiErrorResponse(BaseModel):
     error: A2uiError
 
 
+class A2uiActionRequest(BaseModel):
+    """
+    Body of ``POST /v1/sessions/{id}/a2ui/surfaces/{instance_id}/actions``.
+
+    :param action_id: Client-minted 32-hex id; a retry with the same id returns
+        the original receipt.
+    :param revision: The surface revision the user acted on.
+    :param component_id: The component whose action fired, e.g. ``"submit"``.
+    :param name: The action's event name.
+    :param context: The action's resolved context values.
+    """
+
+    action_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    revision: int
+    component_id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    context: dict[str, Any] = Field(default_factory=dict)
+
+
+class A2uiActionReceipt(BaseModel):
+    """``200`` body of the actions route: how the accepted action reaches the agent."""
+
+    action_id: str
+    status: Literal["accepted"]
+    delivery: Literal["tool_result", "message"]
+    action_cursor: int
+
+
+class A2uiActionRejection(BaseModel):
+    """A rejected action, e.g. code ``"CONSUMED"``; conflicts carry the surface's state."""
+
+    code: str
+    message: str
+    revision: int | None = None
+    action_cursor: int | None = None
+
+
+class A2uiActionRejectionResponse(BaseModel):
+    """``403``/``404``/``409``/``413``/``422`` body of the actions route."""
+
+    error: A2uiActionRejection
+
+
+class A2uiWaitRequest(BaseModel):
+    """Body of ``POST /v1/sessions/{id}/a2ui/waiters/{waiter_id}/wait``."""
+
+    timeout_s: float = Field(default=180.0, gt=0)
+
+
+class A2uiWaitAction(BaseModel):
+    """
+    The user's action, returned to a ``wait=true`` render as its tool result.
+
+    :param summary: Host-generated: who submitted which surface, with the
+        producer's title and field labels attributed to the producer.
+    """
+
+    action_id: str
+    surface_id: str
+    instance_id: str
+    name: str
+    component_id: str
+    context: dict[str, Any]
+    submitted_by: str | None
+    summary: str
+
+
+class A2uiWaitResponse(BaseModel):
+    """
+    ``action`` when the user acted; ``still_open`` when the wait ended without one.
+
+    :param lease: With ``action``, the collector's claim on it, which the runner
+        acknowledges once it returns the action as the tool result.
+    """
+
+    status: Literal["action", "still_open"]
+    action: A2uiWaitAction | None = None
+    lease: int | None = None
+
+
+class A2uiAckRequest(BaseModel):
+    """Body of ``POST /v1/sessions/{id}/a2ui/waiters/{waiter_id}/ack``."""
+
+    lease: int
+
+
+class A2uiAckResponse(BaseModel):
+    """``delivered`` unless the claim passed on first, e.g. to the recovery sweep."""
+
+    delivered: bool
+
+
+class A2uiReleaseRequest(BaseModel):
+    """
+    Body of ``POST /v1/sessions/{id}/a2ui/waiters/{waiter_id}/release``.
+
+    :param lease: The lease of an ``ack`` the call sent but couldn't follow by
+        returning the action; that delivery is taken back, and the action comes
+        as a message that may duplicate the tool result.
+    """
+
+    reason: Literal["interrupt", "timeout"]
+    lease: int | None = None
+
+
+class A2uiReleaseResponse(BaseModel):
+    """The waiter is closed; an action it had claimed is redelivered as a message."""
+
+    released: bool
+    redelivered_action_id: str | None = None
+
+
 class SessionResponse(BaseModel):
     """
     API representation of a session.
@@ -5831,6 +5943,17 @@ class UiOpenFileEvent(_SSEEventBase):
     path: str
 
 
+class A2uiActionAcceptedEvent(_SSEEventBase):
+    """An A2UI surface action was accepted; clients mark its button used. Never replayed."""
+
+    type: Literal["a2ui.action.accepted"]
+    instance_id: str
+    action_id: str
+    component_id: str
+    revision: int
+    action_cursor: int
+
+
 class BrowserActionRequestEvent(_SSEEventBase):
     """
     Request that the desktop renderer perform one browser action.
@@ -6476,6 +6599,7 @@ ServerStreamEvent = Annotated[
     # ── Transient (SSE-only) — embedded-browser action request ─
     | BrowserActionRequestEvent
     | UiOpenFileEvent
+    | A2uiActionAcceptedEvent
     # ── Transient (SSE-only) — native policy DENY signal ───────
     | PolicyDeniedEvent
     # ── Transient (SSE-only) — Responses-API turn lifecycle ────

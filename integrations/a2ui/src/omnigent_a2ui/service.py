@@ -20,7 +20,7 @@ import uuid
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import sqlalchemy.orm
 
@@ -60,6 +60,9 @@ from omnigent_a2ui.stores.surface_store import (
     SurfaceRow,
     SurfaceTooLargeError,
 )
+
+if TYPE_CHECKING:
+    from omnigent_a2ui.stores.action_store import A2uiActionStore
 
 _logger = logging.getLogger(__name__)
 
@@ -199,14 +202,29 @@ def _pending_conflict(surface_id: str) -> A2uiValidationError:
     )
 
 
+def _first_without_a_reachable_button(
+    states: dict[str, SurfaceState], surface_ids: list[str]
+) -> str | None:
+    """The first surface no one-shot ``wait=true`` render could finish on, if any."""
+    for surface_id in surface_ids:
+        if not build_component_index(states[surface_id]).has_reachable_unconditional_button():
+            return surface_id
+    return None
+
+
 class A2uiService:
     """Accepts, closes and lists a session's A2UI surfaces."""
 
     def __init__(
-        self, *, surface_store: A2uiSurfaceStore, conversation_store: ConversationStore
+        self,
+        *,
+        surface_store: A2uiSurfaceStore,
+        conversation_store: ConversationStore,
+        action_store: A2uiActionStore | None = None,
     ) -> None:
         self._surfaces = surface_store
         self._conversations = conversation_store
+        self.action_store = action_store
         # One write at a time per session in this process; across processes the
         # store locks the session's head row while staging.
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
@@ -255,16 +273,17 @@ class A2uiService:
             }
             new_states = await asyncio.to_thread(apply_batch, messages, states)
             if waiter_hook is not None:
-                for surface_id in grouped:
-                    if not build_component_index(
-                        new_states[surface_id]
-                    ).has_reachable_unconditional_button():
-                        raise A2uiValidationError(
-                            WAIT_UNREACHABLE,
-                            "wait=true needs a Button with an event action reachable from root"
-                            " outside any List template",
-                            surface_id=surface_id,
-                        )
+                # Off the loop, as apply_batch is: it builds each surface's component index.
+                unreachable = await asyncio.to_thread(
+                    _first_without_a_reachable_button, new_states, list(grouped)
+                )
+                if unreachable is not None:
+                    raise A2uiValidationError(
+                        WAIT_UNREACHABLE,
+                        "wait=true needs a Button with an event action reachable from root"
+                        " outside any List template",
+                        surface_id=unreachable,
+                    )
             rows = [
                 self._staged_row(
                     session_id,
@@ -357,24 +376,42 @@ class A2uiService:
             return accepted
 
     def open_surfaces(self, session_id: str) -> list[dict]:
-        """The session's live, visible instances in the snapshot's ``OpenSurface`` shape."""
+        """The session's live, visible instances in the snapshot's ``OpenSurface`` shape.
+
+        With an action store, each carries its open waiter, action cursor and the
+        buttons already used at its revision.
+        """
         session_id = _canonical(session_id)
-        return [
-            {
-                "instance_id": row.instance_id,
-                "surface_id": row.surface_id,
-                "anchor_item_id": row.anchor_item_id,
-                "revision": row.committed_revision,
-                "title": row.title,
-                "producer": {"kind": row.producer_kind, "name": row.producer_name},
-                "interactive": row.interactive,
-                "waiter_open": False,
-                "action_cursor": 0,
-                "consumed_component_ids": [],
-            }
+        rows = [
+            row
             for row in self._surfaces.list_live(session_id)
             if row.committed_revision >= 1 and row.anchor_item_id is not None
         ]
+        states: dict[str, tuple[int, list[str]]] = {}
+        waiting: set[str] = set()
+        if self.action_store is not None and rows:
+            states = self.action_store.action_states(
+                session_id, {row.instance_id: row.committed_revision for row in rows}
+            )
+            waiting = self.action_store.open_waiter_instance_ids(session_id)
+        surfaces = []
+        for row in rows:
+            cursor, consumed = states.get(row.instance_id, (0, []))
+            surfaces.append(
+                {
+                    "instance_id": row.instance_id,
+                    "surface_id": row.surface_id,
+                    "anchor_item_id": row.anchor_item_id,
+                    "revision": row.committed_revision,
+                    "title": row.title,
+                    "producer": {"kind": row.producer_kind, "name": row.producer_name},
+                    "interactive": row.interactive,
+                    "waiter_open": row.instance_id in waiting,
+                    "action_cursor": cursor,
+                    "consumed_component_ids": consumed,
+                }
+            )
+        return surfaces
 
     def instance(self, session_id: str, instance_id: str) -> SurfaceRow | None:
         """The registry row of an instance, live or closed."""

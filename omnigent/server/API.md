@@ -1341,11 +1341,14 @@ tools; both need LEVEL_EDIT. `render` validates the batch against catalog
 `a2ui_surface_mutation` item per affected instance. A retry with the same
 `op_id` and the same messages returns the original result without new
 items; reusing the `op_id` with other messages is a `VALIDATION_FAILED`. Only
-`tool`
-producers are accepted, `wait: true` answers `WAIT_UNSUPPORTED` for now, and
-error codes are `VALIDATION_FAILED`, `LIMIT_EXCEEDED`, `WAIT_UNREACHABLE`
-and `WAIT_UNSUPPORTED`. `close` appends a `closed: true`
-item with no messages; the surface stays in the transcript, read-only.
+`tool` producers are accepted. With `wait: true` the response carries a
+`waiter_id`, registered before any client can see the surface; the batch needs
+a Button with an event action reachable from `root` outside any List
+template, or it fails with `WAIT_UNREACHABLE`; a session can have at most 50
+waits open, past which it fails with `LIMIT_EXCEEDED`. Error codes are
+`VALIDATION_FAILED`, `LIMIT_EXCEEDED`, `WAIT_UNREACHABLE` and
+`WAIT_UNSUPPORTED`. `close` appends a `closed: true` item with no messages;
+the surface stays in the transcript, read-only.
 Bodies are capped before parsing, at 80 KiB for `render` (the 64 KiB call
 limit plus 16 KiB) and 4 KiB for `close`; a larger one, with or without a
 `Content-Length`, gets `413` with code `PAYLOAD_TOO_LARGE`.
@@ -1355,6 +1358,104 @@ changes and the closing item), for
 clients hydrating a surface whose creation is outside the loaded window. It
 needs LEVEL_READ and returns `404` for an instance the session's registry
 doesn't know (for example one copied into a fork).
+
+```
+POST /v1/sessions/{session_id}/a2ui/surfaces/{instance_id}/actions
+{"action_id": "3f2a…32 hex", "revision": 3, "component_id": "submit",
+ "name": "submit", "context": {"date": "2026-12-04"}}
+
+200 OK
+{"action_id": "3f2a…", "status": "accepted", "delivery": "message",
+ "action_cursor": 4}
+
+409 Conflict
+{"error": {"code": "CONSUMED", "message": "…", "revision": 3,
+           "action_cursor": 4}}
+```
+
+A user's action on a live surface; it needs LEVEL_EDIT. The checks run in
+this order: an exact retry of an `action_id` returns the original `200` body,
+even after the surface changed; an unknown instance is `404`, a display-only
+(MCP) one `403`; the same `action_id` for a different action is `409`
+`ACTION_ID_REUSED`; a closed session or surface, or a `revision` that isn't
+current, is `409` (`CLOSED`, `STALE_REVISION`); then the component must declare the action and
+the context must match its keys, types and producer-fixed values (`422`
+`UNDECLARED_ACTION`, `CONTEXT_MISMATCH`, `FIXED_VALUE_CHANGED`); a context
+over 12 KiB, or a request body over 16 KiB (refused before it is parsed), is
+`413` `PAYLOAD_TOO_LARGE`; every button is one-shot per revision (`409`
+`CONSUMED`). A new, valid action then meets the session's input policies as
+the message it becomes, whichever way it is delivered: a deny, or an ask, since
+no one can approve it, is `403` `POLICY_DENIED`, and policies that can't be
+checked are `503` `POLICY_UNAVAILABLE`. Either way the button stays unused, so
+the press can be retried. `delivery` is `tool_result` when an open waiter
+takes the action, else `message`: the server posts a host-generated message to
+the session, attributed to the submitter, under a stable id derived from the
+`action_id`. Viewers get a transient `a2ui.action.accepted` event
+(`instance_id`, `action_id`, `component_id`, `revision`, `action_cursor`).
+
+```
+POST /v1/sessions/{session_id}/a2ui/waiters/{waiter_id}/wait
+{"timeout_s": 180.0}
+
+200 OK
+{"status": "action", "action": {"action_id": "3f2a…", "surface_id": "booking",
+ "instance_id": "9f1c…", "name": "submit", "component_id": "submit",
+ "context": {...}, "submitted_by": "alice@example.com", "summary": "…"},
+ "lease": 2}
+{"status": "still_open", "action": null, "lease": null}
+```
+
+```
+POST /v1/sessions/{session_id}/a2ui/waiters/{waiter_id}/ack
+{"lease": 2}
+
+200 OK
+{"delivered": true}
+```
+
+```
+POST /v1/sessions/{session_id}/a2ui/waiters/{waiter_id}/release
+{"reason": "interrupt", "lease": null}
+
+200 OK
+{"released": true, "redelivered_action_id": null}
+```
+
+The runner long-polls `wait` for a `wait: true` render; it returns an action
+accepted before the call at once. After `timeout_s`, capped at 240 seconds,
+the waiter closes and `still_open` comes back, so later actions arrive as
+messages. `ack`, with the `lease` that came back with the action, records
+it as delivered once the runner returns it as the tool result; `delivered` is
+false when the claim already passed on, for example to the recovery sweep.
+Only a runner whose harness never records the tool output in the transcript
+(Codex-native) sends it. A native harness doesn't cancel a tool call when its
+turn stops, so the server closes the session's open waiters when it learns the
+turn stopped or ended: a Stop or session stop from a client, a harness's
+`external_session_interrupted`, or an `external_session_status` idle edge with
+`turn_completed`. A later action then arrives as a message, and the abandoned
+call's wait returns `still_open`. A Codex child thread or side chat calls
+through the relay of the session running its Codex process, so when one stops,
+that session's open waiters close too, including any its own turn holds. `release` closes the waiter when the tool call ends early, for
+example on interrupt; an action it had already claimed is redelivered as a
+message with the same `action_id`. A call that sent `ack` but couldn't return
+the action names the ack's `lease`: the delivery is taken back, and the message
+notes it may duplicate the tool result. A later delivery has its own lease, so
+a replayed release can't take it back. A wait also ends, closing its waiter, once
+the session is closed; an action that had claimed the waiter is then withdrawn,
+not returned. All three need LEVEL_EDIT, and a body over
+4 KiB gets `413` `PAYLOAD_TOO_LARGE` before it is parsed. A claimed tool result
+that is never acknowledged is recovered by a server sweep: one whose output is
+in the transcript, the session's own or one of its 20 newest child sessions'
+(a native subagent calls through its parent's relay but records its output in
+its own session), is recorded as delivered, and any other is redelivered as a
+message noting it may duplicate an earlier tool result.
+A message that fails to post is retried after 30 seconds, doubling per failure
+up to 30 minutes; an action still undelivered a day after it was accepted is
+dropped. A session that won't take the message drops the action at once: one
+that is closed, one where another author's
+message already holds the action's stable id, and one that records the
+message without accepting it, as a native session whose terminal can't start
+does, which a retry would copy.
 
 ### Fork Session
 
