@@ -63,7 +63,10 @@ export function FactoryShareButton({
   level: number;
 }) {
   const [open, setOpen] = useState(false);
-  if (!canManageShares(level)) return null;
+  const allowed = canManageShares(level);
+  // Losing Manager closes the dialog for good rather than until the access comes back.
+  if (open && !allowed) setOpen(false);
+  if (!allowed) return null;
   return (
     <>
       <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
@@ -101,6 +104,7 @@ export function FactoryShareDialog({
     queryFn: ({ pageParam }) => listFactoryShares(projectId, pageParam),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
+    retry: false,
   });
   const listed = shares.data?.pages.flatMap((page) => page.data) ?? [];
   const [newUserId, setNewUserId] = useState("");
@@ -108,36 +112,48 @@ export function FactoryShareDialog({
   const [error, setError] = useState<string | null>(null);
   // A change that would end the caller's own Manager access waits for them to confirm it.
   const [selfChange, setSelfChange] = useState<ShareChange | null>(null);
+  // Listed and returned ids are canonical, so they name the caller exactly. Some sign-ins
+  // keep case, so a typed id that differs only in case just asks first.
+  const isSelf = (userId: string) => !owner && viewerId !== null && userId === viewerId;
+  const maybeSelf = (typed: string) =>
+    !owner && viewerId !== null && typed.toLowerCase() === viewerId.toLowerCase();
   const refreshShares = () =>
     void queryClient.invalidateQueries({ queryKey: factorySharesKey(projectId) });
-  const grant = useMutation({
-    mutationFn: (change: { userId: string; level: FactoryShareLevel }) =>
-      shareFactoryProject(projectId, change.userId, change.level),
-    onSettled: refreshShares,
-  });
-  const revoke = useMutation({
-    mutationFn: (userId: string) => revokeFactoryShare(projectId, userId),
-    onSettled: refreshShares,
-  });
-  // One write at a time, so two changes to the same person can't land out of order.
-  const busy = grant.isPending || revoke.isPending;
-
-  // Server ids are canonical; a typed id may differ in case.
-  const isSelf = (userId: string) =>
-    !owner && viewerId !== null && userId.trim().toLowerCase() === viewerId.toLowerCase();
   // The caller's own level decides the whole board, so re-read it after losing access.
   const refreshAccess = () => {
     void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
     void queryClient.invalidateQueries({ queryKey: ["factory-shared-project"] });
   };
+  const recheckAccess = (cause: unknown) => {
+    if (cause instanceof ApiError && [403, 404].includes(cause.status)) refreshAccess();
+  };
+  // Access refreshes run from the mutations, so they still run if the dialog closes first.
+  const grant = useMutation({
+    mutationFn: (change: { userId: string; level: FactoryShareLevel }) =>
+      shareFactoryProject(projectId, change.userId, change.level),
+    onSuccess: (granted) => {
+      if (isSelf(granted.user_id) && granted.level !== "manager") refreshAccess();
+    },
+    onError: recheckAccess,
+    onSettled: refreshShares,
+  });
+  const revoke = useMutation({
+    mutationFn: (userId: string) => revokeFactoryShare(projectId, userId),
+    onSuccess: (_result, userId) => {
+      if (isSelf(userId)) refreshAccess();
+    },
+    onError: recheckAccess,
+    onSettled: refreshShares,
+  });
+  // One write at a time, so two changes to the same person can't land out of order.
+  const busy = grant.isPending || revoke.isPending;
+
   const failed = (cause: unknown) => {
     setSelfChange(null);
     setError(writeErrorMessage(cause));
-    if (cause instanceof ApiError && [403, 404].includes(cause.status)) refreshAccess();
   };
   const leave = () => {
     setSelfChange(null);
-    refreshAccess();
     onClose();
   };
 
@@ -145,7 +161,7 @@ export function FactoryShareDialog({
     const { userId, level, fromForm } = change;
     if (busy) return;
     setError(null);
-    if (!confirmed && level !== "manager" && isSelf(userId)) {
+    if (!confirmed && level !== "manager" && (fromForm ? maybeSelf(userId) : isSelf(userId))) {
       setSelfChange(change);
       return;
     }
@@ -180,10 +196,7 @@ export function FactoryShareDialog({
 
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
-      <DialogContent
-        className="max-h-[85dvh] overflow-y-auto sm:max-w-lg"
-        data-testid="factory-share-dialog"
-      >
+      <DialogContent className="sm:max-w-lg" data-testid="factory-share-dialog">
         <DialogHeader>
           <DialogTitle>Share {projectName}</DialogTitle>
           <DialogDescription>
@@ -255,7 +268,11 @@ export function FactoryShareDialog({
             {error}
           </p>
         )}
-        <ul aria-label="People with access" className="flex flex-col gap-2">
+        {/* Only the list scrolls, so the user field's suggestions aren't clipped. */}
+        <ul
+          aria-label="People with access"
+          className="flex max-h-72 flex-col gap-2 overflow-y-auto"
+        >
           <li className="flex items-center justify-between gap-2 text-sm">
             <span className="truncate">{owner ? "You" : "The project owner"}</span>
             <span className="text-muted-foreground">Owner</span>
