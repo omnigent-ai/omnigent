@@ -14,7 +14,8 @@ import pytest
 import pytest_asyncio
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import project_settings
+from omnigent.factory import project_settings, tickets
+from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import (
     OWNER_ONLY_OVERRIDE_KEYS,
     REVIEWER_SETTING,
@@ -37,6 +38,7 @@ from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
 from omnigent.server.routes.sessions import routes_core
 from omnigent.server.schemas import ProjectSessionCreateRequest
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
@@ -79,7 +81,8 @@ def _router_url(project_id: str) -> str:
     return f"/v1/projects/{project_id}/factory/router"
 
 
-#: Owner-only placement/tool overrides, with two valid values each.
+#: Overrides that pick where and how a session runs with the owner's credentials, which
+#: joined the owner-only set, each with two values it accepts.
 LAUNCH_OVERRIDES: dict[str, tuple[Any, Any]] = {
     "host_id": ("host-1", "host-2"),
     "workspace": ("/work/pm", "/work/qa"),
@@ -127,7 +130,7 @@ async def test_each_identity_action_takes_its_level_and_owner_rules_take_the_own
     assert edited.status_code == (200 if manager else 403), edited.text
     # Owner-only rules check projects.user_id, so they hold at every level, MANAGE too.
     for method, suffix, payload in (
-        ("PATCH", f"/{pm}", {"session_overrides": {"model": "m2", "agent_id": "a-1"}}),
+        ("PATCH", f"/{pm}", {"agent_id": uuid.uuid4().hex, "session_overrides": {"model": "m2"}}),
         ("PATCH", f"/{pm}", {"session_overrides": {"permission_mode": "plan"}}),
     ):
         refused = await client.request(
@@ -152,7 +155,23 @@ async def test_each_identity_action_takes_its_level_and_owner_rules_take_the_own
     assert deleted.status_code == (200 if manager else 403), deleted.text
 
 
-async def test_a_rename_keeps_the_id_and_names_stay_unique(board: Any, db_uri: str) -> None:
+def _server_agent(db_uri: str, tmp_path: Path) -> str:
+    """A server agent with a real bundle, which any identity may run."""
+    agent_id = uuid.uuid4().hex
+    spec = (
+        b"spec_version: 1\nname: role-agent\nexecutor:\n"
+        b"  config:\n    harness: claude-sdk\n    permission_mode: default\n"
+    )
+    LocalArtifactStore(str(tmp_path / "artifacts")).put(
+        f"{agent_id}/bundle", bundle_files({"config.yaml": spec})
+    )
+    SqlAlchemyAgentStore(db_uri).create(agent_id, "role-agent", f"{agent_id}/bundle")
+    return agent_id
+
+
+async def test_a_rename_keeps_the_id_and_names_stay_unique(
+    board: Any, db_uri: str, tmp_path: Path
+) -> None:
     client, _, project_id = board
     pm, qa = await _create(client, project_id, "PM"), await _create(client, project_id, "QA")
     renamed = await client.patch(
@@ -178,11 +197,18 @@ async def test_a_rename_keeps_the_id_and_names_stay_unique(board: Any, db_uri: s
         _url(project_id, f"/{LEAD}"), json={"instructions": "Run the board."}, headers=AS_ALICE
     )
     assert charter.status_code == 200 and charter.json()["instructions"] == "Run the board."
-    picked = {"agent_id": "a-1", "harness": "codex", "permission_mode": "plan"}
+    chosen_agent = _server_agent(db_uri, tmp_path)
+    picked = {
+        "harness": "codex",
+        "permission_mode": "plan",
+    }
     owned = await client.patch(
-        _url(project_id, f"/{pm}"), json={"session_overrides": picked}, headers=AS_ALICE
+        _url(project_id, f"/{pm}"),
+        json={"agent_id": chosen_agent, "session_overrides": picked},
+        headers=AS_ALICE,
     )
     assert owned.status_code == 200 and owned.json()["session_overrides"] == picked
+    assert owned.json()["agent_id"] == chosen_agent
     bypass = {"permission_mode": "bypassPermissions"}
     refused = await client.patch(
         _url(project_id, f"/{pm}"), json={"session_overrides": bypass}, headers=AS_ALICE
@@ -396,6 +422,53 @@ async def test_retired_identities_start_no_sessions_and_the_router_has_a_default
     assert pages.json()["next_cursor"] and pages.json()["router_identity_id"] == LEAD
 
 
+async def test_only_the_owner_in_person_chooses_the_reviewer(board: Any, db_uri: str) -> None:
+    client, _app, project_id = board
+    url = f"/v1/projects/{project_id}/factory/reviewer"
+    checker = await _create(client, project_id, "Checker")
+    other = await _create(client, project_id, "Other")
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    for headers in (AS_BOB, _from_agent(db_uri, ALICE), _token_only(ALICE)):
+        refused = await client.put(url, json={"identity_id": checker}, headers=headers)
+        assert refused.status_code == 403, refused.text
+    chosen = await client.put(url, json={"identity_id": checker}, headers=AS_ALICE)
+    assert chosen.status_code == 200
+    assert chosen.json() == {"object": "project.reviewer", "identity_id": checker}
+    listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
+    assert listing["reviewer_identity_id"] == checker
+    assert [entry["reviewer"] for entry in listing["data"] if entry["id"] == checker] == [True]
+    # It must be an identity of the project that isn't retired, and it can't be retired.
+    unknown = await client.put(url, json={"identity_id": uuid.uuid4().hex}, headers=AS_ALICE)
+    assert unknown.status_code == 404
+    retire = {"reason": "Done"}
+    busy = await client.post(_url(project_id, f"/{checker}/retire"), json=retire, headers=AS_ALICE)
+    assert busy.status_code == 409
+    retired = await client.post(
+        _url(project_id, f"/{other}/retire"), json=retire, headers=AS_ALICE
+    )
+    assert retired.status_code == 200
+    to_retired = await client.put(url, json={"identity_id": other}, headers=AS_ALICE)
+    assert to_retired.status_code == 400
+    # A Manager in person may rename it, but an agent may not. Deleting it, or
+    # choosing none, clears the choice.
+    renamed = await client.patch(
+        _url(project_id, f"/{checker}"), json={"name": "Approver"}, headers=AS_BOB
+    )
+    assert renamed.status_code == 200, renamed.text
+    by_agent = await client.patch(
+        _url(project_id, f"/{checker}"), json={"name": "Taken"}, headers=_from_agent(db_uri, BOB)
+    )
+    assert by_agent.status_code == 403, by_agent.text
+    assert (
+        await client.delete(_url(project_id, f"/{checker}"), headers=AS_ALICE)
+    ).status_code == 200
+    assert (await client.get(_url(project_id), headers=AS_ALICE)).json()[
+        "reviewer_identity_id"
+    ] is None
+    cleared = await client.put(url, json={"identity_id": None}, headers=AS_ALICE)
+    assert cleared.status_code == 200 and cleared.json()["identity_id"] is None
+
+
 async def test_identity_start_inherits_project_launch_defaults(
     board: Any, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -501,7 +574,6 @@ async def test_the_service_rechecks_levels_for_callers_that_skip_the_routes(
     board: Any, db_uri: str
 ) -> None:
     from omnigent.factory import identities
-    from omnigent.factory.access import FactoryCaller
 
     _client, app, project_id = board
     factory = app.state.factory
@@ -529,7 +601,6 @@ async def test_a_manager_in_person_takes_identity_lifecycle_actions(
 ) -> None:
     """Managers can manage lifecycle and routing, without changing the Lead witness."""
     from omnigent.factory import identities
-    from omnigent.factory.access import FactoryCaller
 
     _client, app, project_id = board
     factory = app.state.factory
@@ -591,6 +662,108 @@ async def test_a_manager_still_sets_model_effort_cost_control_and_subagent_routi
     created = await client.post(_url(project_id), json=body, headers=AS_BOB)
     assert created.status_code == 200, created.text
     assert created.json()["session_overrides"] == MANAGER_OVERRIDES
+
+
+async def test_a_renamed_role_keeps_its_tickets_and_its_old_name_stops_resolving(
+    board: Any,
+) -> None:
+    client, app, project_id = board
+    factory = app.state.factory
+    role = await _create(client, project_id, "Reviewer")
+    project = factory.project(project_id)
+    owner = FactoryCaller(ALICE, project, LEVEL_MANAGE)
+    by_name = [{"key": "assignee", "value": "Reviewer"}]
+    filed = tickets.create_ticket(factory, owner, title="Review the login", labels=by_name)
+    other = tickets.create_ticket(factory, owner, title="Review the export")
+    tickets.update_ticket(factory, owner, other["id"], add_labels=by_name)
+
+    renamed = await client.patch(
+        _url(project_id, f"/{role}"), json={"name": "Code reviewer"}, headers=AS_ALICE
+    )
+    assert renamed.status_code == 200, renamed.text
+    assert (renamed.json()["id"], renamed.json()["name"]) == (role, "Code reviewer")
+
+    shown = {"key": "assignee", "value": "Code reviewer", "identity_id": role}
+    for ticket_id in (filed["id"], other["id"]):
+        assert shown in tickets.get_ticket(factory, owner, ticket_id)["labels"]
+    listed = {ticket["id"]: ticket for ticket in tickets.list_tickets(factory, owner)["data"]}
+    assert all(shown in listed[ticket_id]["labels"] for ticket_id in (filed["id"], other["id"]))
+    [created] = tickets.list_events(factory, owner, filed["id"])["data"]
+    assert shown in created["payload"]["labels"]
+    updated = tickets.list_events(factory, owner, other["id"])["data"][-1]
+    assert shown in updated["payload"]["changes"]["labels"]
+
+    # The old name no longer names the role; the new one does, case-insensitively.
+    with pytest.raises(OmnigentError) as refused:
+        tickets.create_ticket(factory, owner, title="Old name", labels=by_name)
+    assert refused.value.code == ErrorCode.INVALID_INPUT
+    again = tickets.create_ticket(
+        factory, owner, title="New name", labels=[{"key": "assignee", "value": "code REVIEWER"}]
+    )
+    assert shown in again["labels"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_agent_reference_patch_preserves_omitted_and_clears_explicit_null(
+    board: Any, db_uri: str, tmp_path: Path, legacy: bool
+) -> None:
+    client, app, project_id = board
+    agent_id = _server_agent(db_uri, tmp_path)
+    selection = {"session_overrides": {"agent_id": agent_id}} if legacy else {"agent_id": agent_id}
+    response = await client.post(
+        _url(project_id), json={"name": "Builder", **selection}, headers=AS_ALICE
+    )
+    assert response.status_code == 200, response.text
+    role = response.json()
+    assert role["agent_id"] == agent_id and role["session_overrides"] == {}
+    project = app.state.factory.project(project_id)
+    start = app.state.factory.identity_session_fields(project, role["id"], explicit=set())
+    assert start.fields["agent_id"] == agent_id
+    url = _url(project_id, f"/{role['id']}")
+    preserved = await client.patch(
+        url, json={"instructions": "Build carefully."}, headers=AS_ALICE
+    )
+    assert preserved.status_code == 200 and preserved.json()["agent_id"] == agent_id
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    for headers in (AS_BOB, _from_agent(db_uri, ALICE)):
+        for selection in ({"agent_id": None}, {"session_overrides": {"agent_id": None}}):
+            refused = await client.patch(url, json=selection, headers=headers)
+            assert refused.status_code == 403, refused.text
+    legacy_update = await client.patch(
+        url, json={"session_overrides": {"agent_id": agent_id}}, headers=AS_ALICE
+    )
+    assert legacy_update.status_code == 200, legacy_update.text
+    assert legacy_update.json()["agent_id"] == agent_id
+    unsafe = await create_test_agent(
+        client,
+        user=ALICE,
+        executor={
+            "type": "omnigent",
+            "config": {"harness": "claude-sdk", "permission_mode": "bypassPermissions"},
+        },
+    )
+    refused = await client.patch(
+        url, json={"session_overrides": {"agent_id": unsafe["id"]}}, headers=AS_ALICE
+    )
+    assert refused.status_code == 400, refused.text
+    for method, target, body in (
+        ("POST", _url(project_id), {"name": "Retired reference", "agent": agent_id}),
+        ("PATCH", url, {"agent": agent_id}),
+    ):
+        rejected = await client.request(method, target, json=body, headers=AS_ALICE)
+        assert rejected.status_code == 422, rejected.text
+        assert any(
+            error["loc"] == ["body", "agent"] and error["type"] == "extra_forbidden"
+            for error in rejected.json()["detail"]
+        )
+    cleared = await client.patch(
+        url, json={"agent_id": None, "session_overrides": {"agent_id": agent_id}}, headers=AS_ALICE
+    )
+    assert cleared.status_code == 200 and cleared.json()["agent_id"] is None
+    assert cleared.json()["session_overrides"] == {}
+    assert cleared.json()["instructions"] == "Build carefully."
+    stored = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, role["id"])
+    assert stored is not None and stored.agent_id is None
 
 
 class _NoSocket:

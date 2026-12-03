@@ -15,7 +15,6 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 
 _FIELD_FOR_KEY = {
-    "agent_id": "agent_id",
     "model": "model_override",
     "effort": "reasoning_effort",
     "harness": "harness_override",

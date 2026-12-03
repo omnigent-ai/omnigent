@@ -21,14 +21,19 @@ from omnigent.db.utils import now_epoch
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, not_found
+from omnigent.factory.agent_rules import require_identity_agent
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
+    REVIEWER_SETTING,
     ROUTER_SETTING,
+    UNCHANGED_AGENT,
     ProjectIdentity,
     api_identity_id,
     effective_router,
+    identity_agent_input,
     identity_key,
     retired_identities,
+    reviewer_identity,
 )
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
@@ -55,7 +60,19 @@ def _require_level(
         raise OmnigentError(f"{action} needs a Manager acting in person", code=ErrorCode.FORBIDDEN)
 
 
-def _router(
+def _owner_in_person(caller: FactoryCaller) -> bool:
+    # The owner is the project's user, whatever level sharing gives anyone else.
+    return caller.project.user_id == caller.user_id and caller.source_session_id is None
+
+
+def _require_owner_in_person(caller: FactoryCaller, action: str) -> None:
+    if not _owner_in_person(caller):
+        raise OmnigentError(
+            f"Only the project owner, in person, can {action}", code=ErrorCode.FORBIDDEN
+        )
+
+
+def router_identity(
     factory: FactoryRuntime, project: Project, oldest: list[ProjectIdentity] | None = None
 ) -> str | None:
     """The stored id of the identity that receives *project*'s routed events.
@@ -84,17 +101,21 @@ def identity_view(
         "is_lead": identity.is_lead,
         "instructions": identity.instructions,
         "session_overrides": identity.session_overrides,
+        "agent_id": identity.agent_id,
         "active_session_id": None if retired else identity.active_session_id,
         "created_by_session_id": identity.created_by_session_id,
         "created_at": identity.created_at,
         "updated_at": identity.updated_at,
         "router": identity.id == router_id,
+        "reviewer": identity.id == reviewer_identity(settings),
         "retired": retired,
     }
 
 
 def _view(factory: FactoryRuntime, project: Project, identity: ProjectIdentity) -> dict[str, Any]:
-    return identity_view(identity, factory_settings(project.config), _router(factory, project))
+    return identity_view(
+        identity, factory_settings(project.config), router_identity(factory, project)
+    )
 
 
 def list_identities(
@@ -104,14 +125,19 @@ def list_identities(
     project = caller.project
     page = factory.identities.list_identities(project.id, after=after, limit=limit)
     complete = after is None and page.next_cursor is None
-    router_id = _router(factory, project, page.items if complete else None)
+    router_id = router_identity(factory, project, page.items if complete else None)
     settings = factory_settings(project.config)
     return {
         "object": "list",
         "data": [identity_view(item, settings, router_id) for item in page.items],
         "next_cursor": page.next_cursor,
         "router_identity_id": api_identity_id(router_id) if router_id else None,
+        "reviewer_identity_id": _api_id(reviewer_identity(settings)),
     }
+
+
+def _api_id(identity_id: str | None) -> str | None:
+    return api_identity_id(identity_id) if identity_id else None
 
 
 def get_identity(
@@ -130,10 +156,15 @@ def create_identity(
     name: str,
     instructions: str = "",
     session_overrides: Mapping[str, Any] | None = None,
+    agent_id: object = UNCHANGED_AGENT,
 ) -> dict[str, Any]:
     """Add an identity (Manager or more); an agent's is marked as agent-created."""
     _require_level(caller, LEVEL_MANAGE, "Adding an identity")
     factory.require_coordination(caller.source_session_id, "Adding identities")
+    agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
+    # Anyone else is refused the key itself by the store.
+    if isinstance(agent_id, str) and _owner_in_person(caller):
+        require_identity_agent(factory, caller.project, agent_id, name)
     identity = factory.identities.create_identity(
         caller.project.id,
         actor_user_id=caller.user_id,
@@ -141,6 +172,7 @@ def create_identity(
         instructions=instructions,
         session_overrides=session_overrides,
         created_by_session_id=caller.source_session_id,
+        agent_id=agent_id,
     )
     return _view(factory, caller.project, identity)
 
@@ -153,6 +185,7 @@ def update_identity(
     name: str | None = None,
     instructions: str | None = None,
     session_overrides: Mapping[str, Any] | None = None,
+    agent_id: object = UNCHANGED_AGENT,
 ) -> dict[str, Any]:
     """Rename an identity or change its instructions or overrides (Manager or more;
     a person for protected identities, the owner for credential-bearing overrides).
@@ -161,11 +194,18 @@ def update_identity(
     """
     _require_level(caller, LEVEL_MANAGE, "Editing an identity")
     factory.require_coordination(caller.source_session_id, "Editing identities")
+    agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
+    if isinstance(agent_id, str) and _owner_in_person(caller):
+        current = factory.identities.get_identity(caller.project.id, identity_id)
+        if current is None:
+            raise _identity_not_found()
+        require_identity_agent(factory, caller.project, agent_id, current.name)
     identity = factory.identities.update_identity(
         caller.project.id,
         identity_id,
         actor_user_id=caller.user_id,
         by_agent=caller.source_session_id is not None,
+        agent_id=agent_id,
         name=name,
         instructions=instructions,
         session_overrides=session_overrides,
@@ -253,9 +293,29 @@ def set_router(
     )
     if project is None:
         raise not_found()
-    router_id = _router(factory, project)
+    router_id = router_identity(factory, project)
     return {
         "object": "project.router",
         "identity_id": api_identity_id(router_id) if router_id else None,
         "chosen": key is not None,
+    }
+
+
+def set_reviewer(
+    factory: FactoryRuntime, caller: FactoryCaller, identity_id: str | None
+) -> dict[str, Any]:
+    """Choose the identity whose sessions may approve changes for the owner; ``None``
+    leaves approving to the owner in person. The owner only, in person."""
+    _require_owner_in_person(caller, "choose who reviews the project's changes")
+    key = identity_key(identity_id) if identity_id is not None else None
+    if identity_id is not None and key is None:
+        raise _identity_not_found()
+    project = factory.settings.update(
+        caller.project.id, actor_user_id=caller.user_id, changes={REVIEWER_SETTING: key}
+    )
+    if project is None:
+        raise not_found()
+    return {
+        "object": "project.reviewer",
+        "identity_id": _api_id(reviewer_identity(factory_settings(project.config))),
     }

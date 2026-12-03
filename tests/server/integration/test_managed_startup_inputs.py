@@ -1788,7 +1788,7 @@ async def test_unconfirmed_native_submission_stops_holding_later_inputs(
     woken: list[str] = []
     monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", woken.append)
     await startup._deliver(env.app, session_id, entry)
-    await asyncio.gather(*startup._receipt_watches)
+    await asyncio.gather(*startup._receipt_watches.values())
 
     [failed] = env.conv_store.list_pending_inputs(session_id)
     assert failed.id == entry.id and failed.status == "failed"
@@ -1962,7 +1962,7 @@ async def test_saved_delivery_identifies_failed_boundary(
     elif reported_stage == "post_delivery":
         monkeypatch.setattr(
             env.conv_store,
-            "set_labels",
+            "replace_label_if",
             Mock(
                 side_effect=(
                     asyncio.CancelledError("bookkeeping cancelled")

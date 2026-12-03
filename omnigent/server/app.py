@@ -11,7 +11,7 @@ import tarfile
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from importlib import import_module
@@ -36,6 +36,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from omnigent._platform import resolve_repo_symlink
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import InvalidUuidError
 from omnigent.debug_logging import (
     add_audit_attrs,
@@ -70,9 +71,11 @@ from omnigent.extensions.registry import plugin_state as load_extension_plugin_s
 from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
 from omnigent.factory.instructions import FactoryInstructionsProvider
+from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider
+from omnigent.factory.tools import FactoryTools
 from omnigent.harness_plugins import (
     NativeHarnessProvider,
     native_provider_for_key,
@@ -2547,13 +2550,18 @@ def create_app(
                 await asyncio.to_thread(deleted_account_spaces.resume)
             except Exception:
                 _logger.exception("Space cleanup of deleted accounts deferred at startup")
-        # Embedded deployments supply a background gate for per-user rollouts.
-        app.state.factory_retention_task = (
-            app.state.factory.start_beta_retention(
-                enabled=lambda: deployment_gate_enabled(
-                    app.state.factory_background_gate, "factory_background_gate"
-                )
+
+        # Beta hooks always join; each event passes its own scoped gate. Beta retention
+        # runs only while the background gate is open, asked again before each run.
+        def factory_background_open() -> bool:
+            return deployment_gate_enabled(
+                app.state.factory_background_gate, "factory_background_gate"
             )
+
+        if app.state.factory is not None:
+            app.state.factory.start_beta_hooks()
+        app.state.factory_retention_task = (
+            app.state.factory.start_beta_retention(enabled=factory_background_open)
             if app.state.factory is not None
             else None
         )
@@ -2711,12 +2719,32 @@ def create_app(
             if app.state.factory is not None
             else None
         )
+        # Offered only to Factory sessions; the gateway asks the gate on every call.
+        unregister_factory_tools = (
+            app.state.factory.register_tool_provider(FactoryTools(app.state.factory))
+            if app.state.factory is not None
+            else None
+        )
+        # Recover pending events across replicas, with every scan gated on Factory.
+        factory_notifications = (
+            FactoryNotifications(
+                app.state.factory, deliver_factory_turn, owner_scope=factory_owner_scope
+            )
+            if app.state.factory is not None
+            else None
+        )
+        if factory_notifications is not None:
+            factory_notifications.start(turn_end_enabled=factory_background_open)
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if factory_notifications is not None:
+                await factory_notifications.stop()
             if unregister_factory_instructions is not None:
                 unregister_factory_instructions()
+            if unregister_factory_tools is not None:
+                unregister_factory_tools()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
             await pull_request_refresher.aclose()
@@ -2751,6 +2779,8 @@ def create_app(
             )
             if startup_inputs is not None:
                 await startup_inputs.shutdown()
+            if factory_inputs is not None and factory_inputs is not startup_inputs:
+                await factory_inputs.shutdown()
             if host_session_recoverer is not None:
                 await host_session_recoverer.shutdown()
             await background_title_coordinator.shutdown()
@@ -2803,7 +2833,7 @@ def create_app(
     app.state.runner_session_initializer = runner_session_initializer
     app.state.background_title_coordinator = background_title_coordinator
     app.state.host_registry = host_registry
-    from omnigent.server.startup_inputs import ManagedStartupInputs
+    from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
 
     # Only managed creates accept a durable first input, and only managed hosts
     # need their startup recovered on the replica holding the tunnel.
@@ -2813,6 +2843,51 @@ def create_app(
         else None
     )
     app.state.startup_inputs = startup_inputs
+    # Factory hands ticket activity to sessions through the same saved inputs; without
+    # managed launches it gets a queue of its own, which only Factory deliveries fill.
+    factory_inputs = (
+        startup_inputs
+        if startup_inputs is not None or project_store is None
+        else ManagedStartupInputs(conversation_store, host_registry)
+    )
+
+    app.state.session_inputs = factory_inputs
+
+    async def deliver_factory_turn(
+        session: "Conversation",
+        text: str,
+        *,
+        actor: TurnActor,
+        stable_id: str,
+        automatic: str | None,
+    ) -> bool | None:
+        """Save a Factory turn that acts as *actor*; the tools read their level at each call."""
+        if factory_inputs is None:
+            return False
+        if actor.level_cap is not None:
+            # A saved turn records only its user, whose own level the tools then use.
+            _logger.warning("Not delivering a capped Factory turn to session %s", session.id)
+            return False
+        return await deliver_turn(
+            app,
+            factory_inputs,
+            session,
+            text,
+            user_id=actor.user_id,
+            stable_id=stable_id,
+            automatic=automatic,
+        )
+
+    def factory_owner_scope(owner_id: str | None) -> AbstractContextManager[None]:
+        """A project owner's account scope, at their account's current generation."""
+        account = (
+            permission_store.get_user(owner_id)
+            if permission_store is not None and owner_id
+            else None
+        )
+        generation = account.account_generation if account is not None else None
+        return account_authority_scope(owner_id, generation)
+
     app.state.permission_store = permission_store
     app.state.host_store = host_store
     app.state.scheduled_task_store = scheduled_task_store
@@ -2942,7 +3017,6 @@ def create_app(
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
     app.state.factory_enabled_for = factory_enabled_for
-    app.state.factory_background_gate = lambda: factory_enabled(app.state.feature_flags)
     # Factory's stores open lazily, only once a gated path asks for them.
     app.state.factory = (
         FactoryRuntime(
@@ -2955,10 +3029,18 @@ def create_app(
             project_store=project_store,
             agent_store=agent_store,
             agent_cache=agent_cache,
+            artifact_store=artifact_store,
+            beta_ready=lambda: deployment_gate_enabled(
+                app.state.factory_beta_ready, "factory_beta_ready"
+            ),
         )
         if project_store is not None
         else None
     )
+    # Saved inputs are delivered with the session access projects confer, as requests are.
+    queues = (startup_inputs, factory_inputs)
+    for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
+        inputs.session_access = app.state.factory
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
@@ -4600,8 +4682,8 @@ def create_app(
             background_title_coordinator=background_title_coordinator,
             pull_request_refresher=pull_request_refresher,
             register_startup_dispatch=lambda handler: (
-                setattr(startup_inputs, "dispatch", handler)
-                if startup_inputs is not None
+                setattr(factory_inputs, "dispatch", handler)
+                if factory_inputs is not None
                 else None
             ),
             register_initial_file_upload=lambda handler: setattr(
@@ -4911,6 +4993,17 @@ def create_app(
             permission_store=permission_store,
         ),
     )
+    # Each beta route answers 404 while Factory is off for the caller or the project.
+    if app.state.factory is not None:
+        app.state.factory.mount_beta(app, auth_provider=auth_provider)
+    # Beta retention (the purge and the deleted-project sweep) has no caller to scope a
+    # flag read to, so it asks this zero-argument gate instead. It defaults to the
+    # deployment-wide factory setting; deployments can replace it.
+    app.state.factory_background_gate = lambda: factory_enabled(app.state.feature_flags)
+    # Whether beta storage is ready, asked by every beta path on top of the caller's flag
+    # and the project's opt-in. Always, by default; deployments can replace it, for
+    # example while their beta tables roll out.
+    app.state.factory_beta_ready = lambda: True
 
     if user_settings_store is not None:
         app.include_router(
@@ -5573,8 +5666,10 @@ def create_app(
             "Runner connected",
             extra=debug_event("runner_connected", runner_id=runner_id),
         )
-        if startup_inputs is not None:
-            startup_inputs.runner_changed(app, runner_id)
+        from omnigent.server.startup_inputs import session_inputs
+
+        if inputs := session_inputs(app):
+            inputs.runner_changed(app, runner_id)
         # A runner back on this replica is this replica's to reconcile again.
         shutdown_state.clear_runner_handoff(runner_id)
         # Other replicas must see the runner online before the first liveness sweep.
@@ -5967,8 +6062,8 @@ def create_app(
 
         async def _on_hosts_changed(_host_id: str, owner: str | None) -> None:
             announce_hosts_changed(owner)
-            if startup_inputs is not None:
-                startup_inputs.host_changed(app, _host_id)
+            if factory_inputs is not None:
+                factory_inputs.host_changed(app, _host_id)
 
         async def _on_host_connected(host_id: str, owner: str | None) -> None:
             await _on_hosts_changed(host_id, owner)
@@ -6400,7 +6495,7 @@ class _SPAStaticFiles(StaticFiles):
         if index_file.is_file():
             html = _rewrite_web_ui_index(index_file.read_text(encoding="utf-8"), base_path)
             self._index_html = html.encode("utf-8")
-            self._index_etag = f'"{hashlib.md5(self._index_html).hexdigest()}"'
+            self._index_etag = f'"{hashlib.sha256(self._index_html).hexdigest()}"'
 
     def _shell_response(self, scope: Scope) -> Response:
         """Serve the rebased HTML shell from memory, honoring ``If-None-Match``."""

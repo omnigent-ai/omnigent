@@ -25,9 +25,12 @@ from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta import store as beta_store
-from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DEAD_LETTER_KIND_CODE, EventStream
+from omnigent.factory.beta.kinds import (
+    COUNTER_KIND_CODE,
+    DEAD_LETTER_KIND_CODE,
+    EventStream,
+)
 from omnigent.factory.beta.store import (
-    USER_SCOPE,
     WORKSPACE_SCOPE,
     SqlAlchemyBetaFactoryStore,
     day_of,
@@ -87,6 +90,7 @@ def test_claims_hide_in_flight_items_until_their_lease_expires(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
     clock: FakeClock,
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     first = store.enqueue("jobs", project, {"v": 1, "n": 1})
@@ -102,21 +106,20 @@ def test_claims_hide_in_flight_items_until_their_lease_expires(
     clock.now += 61
     [again] = store.claim("jobs")
     assert (again.id, again.attempts) == (second, 2)
-    stale = claimed[1]
-    store.retry(stale)
-    assert store.ack(stale) is False
+    store.retry(claimed[1])
+    clock.now += 10
+    assert store.claim("jobs") == []
+    assert store.ack(claimed[1]) is False
+    # Even a late failure at the attempt limit cannot delete the newer claim.
     with monkeypatch.context() as patch:
-        patch.setitem(kinds.QUEUES, "jobs", replace(kinds.QUEUES["jobs"], max_attempts=1))
-        store.retry(stale)
-    assert store.claim("jobs") == []
-    clock.now += 11
-    assert store.claim("jobs") == []
-    clock.now += 50
-    [latest] = store.claim("jobs")
-    assert (latest.id, latest.attempts) == (second, 3)
-    store.retry(stale)
-    assert store.ack(stale) is False
-    assert store.ack(latest) is True
+        patch.setitem(
+            beta_store.QUEUES,
+            "jobs",
+            replace(beta_store.QUEUES["jobs"], max_attempts=1),
+        )
+        store.retry(claimed[1])
+    assert _docs(db_uri, project, DEAD_LETTER_KIND_CODE) == {}
+    assert store.ack(again) is True
     clock.now += 300
     assert [item.id for item in store.claim("jobs")] == [later]
 
@@ -260,6 +263,87 @@ def test_failed_items_back_off_then_become_dead_letters(
     assert "ValueError" in caplog.text and project in caplog.text
     assert stuck in caplog.text and "BetaUnreadableCounterError" in caplog.text
     assert "private damaged counter" not in caplog.text and "queue payload" not in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["kind-counter", "total-counter", "write"])
+@pytest.mark.parametrize("via_claim", [False, True], ids=["retry", "expired-claim"])
+def test_dead_letters_remain_retryable_while_the_cipher_is_unavailable(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+    via_claim: bool,
+) -> None:
+    monkeypatch.setitem(
+        beta_store.QUEUES, "jobs", replace(beta_store.QUEUES["jobs"], max_attempts=1)
+    )
+    store.enqueue("jobs", project, {"v": 1})
+    [seed] = store.claim("jobs")
+    store.retry(seed)
+    cipher = _XorCipher()
+    if failure != "write":
+        docs = SqlBetaFactoryDoc
+        key = DEAD_LETTER_KIND_CODE.to_bytes(2, "big") if failure == "kind-counter" else b"total"
+        with monkeypatch.context() as patch:
+            patch.setattr(envelope, "_cipher", cipher)
+            with store._engine.begin() as connection:
+                connection.execute(
+                    sa.update(docs)
+                    .where(
+                        docs.workspace_id == 0,
+                        docs.project_id == project,
+                        docs.kind == COUNTER_KIND_CODE,
+                        docs.doc_key == key,
+                    )
+                    .values(payload={"v": 1, "n": 1})
+                )
+    queued = store.enqueue("jobs", project, {"v": 1, "secret": "private queue payload"})
+    [item] = store.claim("jobs")
+    assert item.id == queued and item.attempts == 1
+    before = _raw_rows(store, SqlBetaFactoryQueue, project)
+    counters = _raw_rows(store, SqlBetaFactoryDoc, project)
+    healthy = store.enqueue("jobs", uuid.uuid4().hex, {"v": 1}) if via_claim else None
+
+    def unavailable(_plaintext: bytes) -> Any:
+        raise EnvelopeCipherUnavailableError("private cipher details")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(envelope, "_cipher", cipher if failure == "write" else None)
+        if failure == "write":
+            patch.setattr(cipher, "encrypt", unavailable)
+        if via_claim:
+            clock.now += 61
+            [claimed] = store.claim("jobs")
+            assert claimed.id == healthy and claimed.attempts == 1
+            assert store.ack(claimed)
+            [retained] = _raw_rows(store, SqlBetaFactoryQueue, project)
+            assert retained.attempts == item.attempts
+            assert retained.lease_until == retained.due_at == clock.now + 60
+        else:
+            store.retry(item)
+            assert _raw_rows(store, SqlBetaFactoryQueue, project) == before
+        retained_rows = _raw_rows(store, SqlBetaFactoryQueue, project)
+        store.retry(item)
+        assert _raw_rows(store, SqlBetaFactoryQueue, project) == retained_rows
+        assert _raw_rows(store, SqlBetaFactoryDoc, project) == counters
+    assert "Left a beta row in place" in caplog.text
+    assert "Dropped beta work item" not in caplog.text
+    assert (
+        "private queue payload" not in caplog.text and "private cipher details" not in caplog.text
+    )
+
+    monkeypatch.setattr(envelope, "_cipher", cipher if failure != "write" else None)
+    store.retry(item)
+    assert _raw_rows(store, SqlBetaFactoryQueue, project) == []
+    letters = _docs(db_uri, project, DEAD_LETTER_KIND_CODE)
+    assert letters[f"901:{queued}".encode()][0]["attempts"] == item.attempts
+    assert len(letters) == 2
+    counts = _docs(db_uri, project, COUNTER_KIND_CODE)
+    assert counts[DEAD_LETTER_KIND_CODE.to_bytes(2, "big")][0]["n"] == 2
+    assert counts[b"total"][0]["n"] == 2
 
 
 @pytest.mark.parametrize(
@@ -504,8 +588,51 @@ def test_claims_drop_items_of_gated_off_projects(
     assert store.claim("jobs") == []
 
 
+def test_claim_skips_a_corrupt_frame_without_losing_healthy_work(
+    store: SqlAlchemyBetaFactoryStore, project: str, db_uri: str
+) -> None:
+    corrupt = store.enqueue("jobs", project, {"v": 1})
+    healthy = store.enqueue("jobs", project, {"v": 1, "message": "Ready"})
+    queue = SqlBetaFactoryQueue
+    key = (
+        queue.workspace_id == 0,
+        queue.queue == beta_store.QUEUES["jobs"].code,
+        queue.id == corrupt,
+    )
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(queue)
+            .where(*key)
+            .values(
+                payload=sa.literal(
+                    bytes([1, 0, 0, 1]) + b"invalid compressed frame",
+                    type_=sa.LargeBinary,
+                )
+            )
+        )
+    [claimed] = store.claim("jobs")
+    assert claimed.id == healthy and claimed.payload["message"] == "Ready"
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert connection.execute(sa.select(queue.id).where(*key)).first() is None
+    assert store.ack(claimed)
+    later = store.enqueue("jobs", project, {"v": 1})
+    assert [item.id for item in store.claim("jobs")] == [later]
+
+
+@pytest.mark.parametrize(
+    "invalid_lease",
+    [
+        {"v": 2, "holder": "worker", "state": {}},
+        {"v": 1, "holder": "worker", "state": []},
+        {"v": 1, "holder": 42, "state": {}},
+    ],
+)
 def test_worker_leases_are_exclusive_and_keep_their_state(
-    store: SqlAlchemyBetaFactoryStore, clock: FakeClock
+    store: SqlAlchemyBetaFactoryStore,
+    clock: FakeClock,
+    db_uri: str,
+    invalid_lease: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert store.acquire_lease("worker", "a", 60) == {}
     assert store.acquire_lease("worker", "b", 60) is None
@@ -523,11 +650,63 @@ def test_worker_leases_are_exclusive_and_keep_their_state(
     with workspace_scope(5):
         assert run_purge(store, holder="here") == 0
 
+    assert store.acquire_lease("sweep", "worker", 60) == {}
+    table = SqlBetaFactoryQueue
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(table).where(*beta_store._lease_pk("sweep")).values(payload=invalid_lease)
+        )
+    clock.now += 61
+    assert store.acquire_lease("sweep", "worker", 60, state={}) == {}
+    assert run_sweep(store, holder="worker", sleep=_no_sleep) == 0
+    store.release_lease("sweep", "worker")
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert (
+            connection.execute(sa.select(table.id).where(*beta_store._lease_pk("sweep"))).first()
+            is None
+        )
+    invalid_state: Any = []
+    with pytest.raises(beta_store.BetaStoreError, match="state must be a dict"):
+        store.acquire_lease("new-worker", "worker", 60, state=invalid_state)
+
+    # The purge can recover its own unreadable abandoned lease too.
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(table).where(*beta_store._lease_pk("purge")).values(payload=invalid_lease)
+        )
+    assert run_purge(store, holder="cleanup", sleep=_no_sleep) == 0
+    # Even with no registered consumers, abandoned leases expire in paced batches.
+    for registry in ("DOC_KINDS", "EVENT_STREAMS", "QUEUES"):
+        monkeypatch.setattr(beta_store, registry, {})
+    monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
+    retention = beta_store.WORKER_LEASE_RETENTION_SECONDS
+    assert store.acquire_lease("live", "current", retention + 120) == {}
+    clock.now += retention + 61
+    pauses: list[float] = []
+    assert run_purge(store, holder="cleanup", sleep=pauses.append) == 2
+    assert pauses == [Pacing().pause_seconds]
+    assert run_sweep(store, holder="cleanup", sleep=_no_sleep) == 0
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert list(connection.execute(sa.select(table.id)).scalars()) == [
+            beta_store._lease_id("live")
+        ]
+    assert store.acquire_lease("live", "other", 60) is None
+    assert store.acquire_lease("worker", "replacement", 60) == {}
+    store.release_lease("worker", "a", completed=True)
+    assert store.acquire_lease("worker", "other", 60) is None
+    store.release_lease("worker", "replacement", completed=True)
+    store.release_lease("live", "current", completed=True)
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert connection.execute(sa.select(table.id)).first() is None
+
 
 @pytest.mark.parametrize(
     ("payload", "reason"),
     [
-        ({"v": 2, "holder": "old", "state": {"secret": "private"}}, "unsupported version"),
+        (
+            {"v": 2, "holder": "old", "state": {"secret": "private"}},
+            "unsupported version",
+        ),
         ({"v": 1, "holder": "old", "state": []}, "state is not an object"),
         ({"v": 1, "state": {}}, "holder is not a string"),
         ({"v": 1, "holder": 7, "state": {}}, "holder is not a string"),
@@ -602,7 +781,7 @@ def test_the_sweep_recovers_invalid_saved_state(
     clock.now += 61
     assert run_sweep(store, holder="new", sleep=_no_sleep) == 3
     assert store.get_doc(project, "note", "k") is None
-    assert store.acquire_lease("sweep", "next", 60) == {"cursor": None}
+    assert store.acquire_lease("sweep", "next", 60) == {}
     store.release_lease("sweep", "next")
     assert run_sweep(store, holder="next", sleep=_no_sleep) == 0
     messages = [record.getMessage() for record in caplog.records if "beta lease" in record.message]
@@ -666,7 +845,11 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
         with store._engine.begin() as connection:
             connection.execute(
                 sa.update(docs)
-                .where(*owner_scope, docs.kind == COUNTER_KIND_CODE, docs.doc_key == counter_key)
+                .where(
+                    *owner_scope,
+                    docs.kind == COUNTER_KIND_CODE,
+                    docs.doc_key == counter_key,
+                )
                 .values(payload=sa.type_coerce(b"private damaged counter", sa.LargeBinary))
             )
             before = connection.execute(
@@ -753,7 +936,13 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
             with store._engine.connect() as connection:
                 assert (
                     connection.execute(
-                        sa.select(docs.kind, docs.doc_key, raw, docs.updated_at, docs.expires_day)
+                        sa.select(
+                            docs.kind,
+                            docs.doc_key,
+                            raw,
+                            docs.updated_at,
+                            docs.expires_day,
+                        )
                         .where(*owner_scope)
                         .order_by(docs.kind, docs.doc_key)
                     ).all()
@@ -791,7 +980,8 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
                 assert run_purge(store, holder="worker", sleep=_no_sleep) == 1
                 assert store.get_doc(project, "seen", "restart") is None
                 with workspace_scope(0):
-                    assert store.acquire_lease("purge", "inspect", 60) == {"cursor": None}
+                    # A finished walk deletes its lease, so no cursor survives it.
+                    assert store.acquire_lease("purge", "inspect", 60) == {}
                     store.release_lease("purge", "inspect")
                 messages = [
                     record.getMessage()
@@ -809,7 +999,10 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
                 store.put_doc(owner, "seen", f"stuck-{index}", {"v": 1})
         for key in ("healthy-a", "healthy-c", "healthy-☃"):
             store.put_doc(project, "seen", key, {"v": 1})
-        corrupt_scope = (docs.workspace_id == workspace, docs.project_id.in_(corrupt_owners))
+        corrupt_scope = (
+            docs.workspace_id == workspace,
+            docs.project_id.in_(corrupt_owners),
+        )
         with store._engine.begin() as connection:
             connection.execute(
                 sa.update(docs).where(*corrupt_scope, docs.kind == 902).values(expires_day=cutoff)
@@ -817,13 +1010,19 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
             connection.execute(
                 sa.update(docs)
                 .where(
-                    docs.workspace_id == workspace, docs.project_id == project, docs.kind == 902
+                    docs.workspace_id == workspace,
+                    docs.project_id == project,
+                    docs.kind == 902,
                 )
                 .values(expires_day=cutoff + 1)
             )
             connection.execute(
                 sa.update(docs)
-                .where(*corrupt_scope, docs.kind == COUNTER_KIND_CODE, docs.doc_key == counter_key)
+                .where(
+                    *corrupt_scope,
+                    docs.kind == COUNTER_KIND_CODE,
+                    docs.doc_key == counter_key,
+                )
                 .values(payload=sa.type_coerce(b"private counter", sa.LargeBinary))
             )
             untouched = connection.execute(
@@ -883,14 +1082,18 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
                     store.release_lease("purge", "inspect")
         assert sum(deleted) == 3
         assert first_saved is not None and isinstance(first_saved.get("cursor"), list)
-        assert len(first_saved["cursor"]) == 5 and first_saved["cursor"][:2] == [cutoff, workspace]
+        assert len(first_saved["cursor"]) == 5 and first_saved["cursor"][:2] == [
+            cutoff,
+            workspace,
+        ]
         assert bytes.fromhex(first_saved["cursor"][4]).startswith(b"stuck-")
         assert _docs(db_uri, project, 902, workspace) == {}
         counters = _docs(db_uri, project, COUNTER_KIND_CODE, workspace)
         assert counters[b"total"][0]["n"] == 1
         assert counters[(902).to_bytes(2, "big")][0]["n"] == 0
         with workspace_scope(0):
-            assert store.acquire_lease("purge", "inspect", 60) == {"cursor": None}
+            # The finished walk deleted its lease, so no cursor survives it.
+            assert store.acquire_lease("purge", "inspect", 60) == {}
             store.release_lease("purge", "inspect")
         store.put_doc(project, "seen", "wrapped", {"v": 1})
         with store._engine.begin() as connection:
@@ -931,7 +1134,11 @@ def test_purge_runs_stop_at_their_budget_and_after_a_slow_batch(
     for step in (3, 6):
         ticks = itertools.count(0, step)
         ran = run_purge(
-            store, holder="worker", pacing=pacing, monotonic=partial(next, ticks), sleep=_no_sleep
+            store,
+            holder="worker",
+            pacing=pacing,
+            monotonic=partial(next, ticks),
+            sleep=_no_sleep,
         )
         assert ran == 2
     for index in range(2):
@@ -1016,10 +1223,14 @@ def test_budget_limited_purges_share_time_between_documents_and_events(
     steps = [timed(step) for step in store.purge_steps()]
     monkeypatch.setattr(store, "purge_steps", lambda after=None: steps)
     # Allow one second for each initial step and the next document batch.
-    pacing = Pacing(budget_seconds=4)
+    pacing = Pacing(budget_seconds=len(steps) + 1)
     assert (
         run_purge(
-            store, holder="worker", pacing=pacing, monotonic=lambda: elapsed[0], sleep=_no_sleep
+            store,
+            holder="worker",
+            pacing=pacing,
+            monotonic=lambda: elapsed[0],
+            sleep=_no_sleep,
         )
         == 6
     )
@@ -1027,7 +1238,11 @@ def test_budget_limited_purges_share_time_between_documents_and_events(
     assert _event_counts(db_uri, project) == {901: 1}
     assert (
         run_purge(
-            store, holder="worker", pacing=pacing, monotonic=lambda: elapsed[0], sleep=_no_sleep
+            store,
+            holder="worker",
+            pacing=pacing,
+            monotonic=lambda: elapsed[0],
+            sleep=_no_sleep,
         )
         == 5
     )
@@ -1074,7 +1289,7 @@ def test_the_events_purge_keeps_each_streams_ttl_in_bounded_batches(
         )
     clock.now += 31 * 86_400
     store.append_events(project, "usage", [{"v": 1}])
-    steps = dict(zip(kinds.EVENT_STREAMS, store.purge_steps()[1:-1], strict=True))
+    steps = dict(zip(kinds.EVENT_STREAMS, store.purge_steps()[1:-2], strict=True))
 
     # Past usage's 30 days but within audit's 90: only usage goes, two at a time.
     assert [steps["audit"](), *(steps["usage"]() for _ in range(3))] == [0, 2, 1, 0]
@@ -1234,8 +1449,10 @@ def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
     gone.append(events_only)
     assert _docs(db_uri, events_only, 901) == {}
     assert _event_counts(db_uri, events_only) == {901: 1}
-    store.put_doc(WORKSPACE_SCOPE, "note", "k", {"v": 1})
-    store.put_doc(USER_SCOPE, "note", "user-hash:k", {"v": 1})
+    store.put_doc(WORKSPACE_SCOPE, "ws_note", "k", {"v": 1})
+    user_scope = store.ensure_user_scope(None)
+    assert user_scope is not None
+    store.put_doc(user_scope, "user_note", "k", {"v": 1})
     with workspace_scope(3):
         store.put_doc("5" * 32, "note", "k", {"v": 1})
 
@@ -1261,9 +1478,9 @@ def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
     with workspace_scope(3):
         assert store.get_doc("5" * 32, "note", "k") is None
     assert store.get_doc(alive, "note", "k") is not None
-    assert store.get_doc(WORKSPACE_SCOPE, "note", "k") is not None
-    assert store.get_doc(USER_SCOPE, "note", "user-hash:k") is not None
-    assert store.acquire_lease("sweep", "worker", 1) == {"cursor": None}
+    assert store.get_doc(WORKSPACE_SCOPE, "ws_note", "k") is not None
+    assert store.get_doc(user_scope, "user_note", "k") is not None
+    assert store.acquire_lease("sweep", "worker", 1) == {}
 
     # Pages containing only live projects still pause and stop after a slow query.
     monkeypatch.setattr(beta_store, "SWEEP_PAGE_MAX", 1)

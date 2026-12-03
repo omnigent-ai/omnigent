@@ -2,7 +2,8 @@
 
 A feature that reacts to these events registers :class:`SessionHooks`. Until one
 does, the ``notify_*`` call sites return at once and nothing else runs. Once one
-does, each event goes onto a bounded queue that one worker thread drains, so a
+does, each event carries a transcript boundary onto a bounded queue that one
+worker thread drains, so a
 hook can never block or fail the session path: a full queue drops the event, and
 a hook's errors and slow calls are logged, never raised. Each event carries a copy
 of its submitter's context variables, such as the workspace and the acting
@@ -11,6 +12,7 @@ identity, and its hooks run inside that copy.
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import logging
 import queue
@@ -23,6 +25,7 @@ from omnigent.db import utils as db_utils
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
+    from omnigent.stores.conversation_store import ConversationStore
 
 _logger = logging.getLogger(__name__)
 
@@ -43,8 +46,31 @@ class SessionHooks(Protocol):
         """A priced turn added *delta_usd* to the session's cost; *owner_id* pays for it."""
         ...
 
-    def turn_end(self, session_id: str, status: str) -> None:
+    def turn_end(self, conversation: Conversation, owner_id: str | None, status: str) -> None:
         """A turn ended, as ``completed``, ``failed``, ``cancelled`` or ``incomplete``."""
+        ...
+
+    def capture_turn_end(
+        self,
+        session_id: str,
+        owner_id: str | None,
+        store: ConversationStore,
+        *,
+        before_position: int | None,
+        last_item_id: str | None,
+        capture_current: bool = False,
+    ) -> Conversation | None:
+        """Capture the transcript boundary, after checking the owner's feature gate."""
+        ...
+
+    def stored_turn_end(
+        self,
+        conversation: Conversation,
+        owner_id: str | None,
+        status: str,
+        store: ConversationStore,
+    ) -> None:
+        """Resolve the owner and dispatch a captured turn end on the hook worker."""
         ...
 
 
@@ -97,10 +123,60 @@ def notify_cost_delta(conversation: Conversation, owner_id: str | None, delta_us
         _submit(lambda hooks: hooks.cost_delta(conversation, owner_id, delta_usd))
 
 
-def notify_turn_end(session_id: str, status: str) -> None:
+def notify_turn_end(conversation: Conversation, owner_id: str | None, status: str) -> None:
     """Queue a session's turn end for the hooks; a no-op when none are registered."""
     if _hooks:
-        _submit(lambda hooks: hooks.turn_end(session_id, status))
+        _submit(lambda hooks: hooks.turn_end(conversation, owner_id, status))
+
+
+async def notify_stored_turn_end(
+    session_id: str,
+    status: str,
+    store: ConversationStore,
+    *,
+    owner_id: str | None = None,
+    before_position: int | None = None,
+    last_item_id: str | None = None,
+) -> None:
+    """Queue a turn end with its transcript boundary fixed before later input arrives."""
+    if not _hooks:
+        return
+
+    captured: dict[int, Conversation | None] | None = None
+    if before_position is None and last_item_id is None:
+        # Output-free failures have no persisted output boundary. Capture now;
+        # the hook worker may run after another input has already been stored.
+        captured = {}
+        for hooks in tuple(_hooks):
+            try:
+                captured[id(hooks)] = await asyncio.to_thread(
+                    hooks.capture_turn_end,
+                    session_id,
+                    owner_id,
+                    store,
+                    before_position=None,
+                    last_item_id=None,
+                    capture_current=True,
+                )
+            except Exception:
+                _logger.exception("Could not capture a session turn end")
+
+    def dispatch(hooks: SessionHooks) -> None:
+        conversation = (
+            captured.get(id(hooks))
+            if captured is not None
+            else hooks.capture_turn_end(
+                session_id,
+                owner_id,
+                store,
+                before_position=before_position,
+                last_item_id=last_item_id,
+            )
+        )
+        if conversation is not None:
+            hooks.stored_turn_end(conversation, owner_id, status, store)
+
+    _submit(dispatch)
 
 
 def flush_session_hooks(timeout: float = 5.0) -> bool:

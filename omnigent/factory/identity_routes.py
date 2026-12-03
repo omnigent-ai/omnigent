@@ -47,8 +47,17 @@ class IdentityCreate(BaseModel):
     instructions: str = Field(
         default="", max_length=IDENTITY_INSTRUCTIONS_MAX_BYTES, description=_INSTRUCTIONS
     )
+    agent_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=_ID_MAX_CHARS,
+        description=(
+            "Agent definition for this role; null inherits the project agent. "
+            "Only the owner in person may set it."
+        ),
+    )
     session_overrides: dict[str, Any] | None = Field(
-        default=None, max_length=len(SESSION_OVERRIDE_KEYS), description=_OVERRIDES
+        default=None, max_length=len(SESSION_OVERRIDE_KEYS) + 1, description=_OVERRIDES
     )
 
 
@@ -61,8 +70,17 @@ class IdentityEdit(BaseModel):
     instructions: str | None = Field(
         default=None, max_length=IDENTITY_INSTRUCTIONS_MAX_BYTES, description=_INSTRUCTIONS
     )
+    agent_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=_ID_MAX_CHARS,
+        description=(
+            "Agent definition for this role; null inherits the project agent. "
+            "Only the owner in person may set it."
+        ),
+    )
     session_overrides: dict[str, Any] | None = Field(
-        default=None, max_length=len(SESSION_OVERRIDE_KEYS), description=_OVERRIDES
+        default=None, max_length=len(SESSION_OVERRIDE_KEYS) + 1, description=_OVERRIDES
     )
 
 
@@ -76,6 +94,14 @@ class Retirement(BaseModel):
 
 class RouterChoice(BaseModel):
     """The identity that receives routed events, or ``null`` for the default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    identity_id: str | None = Field(max_length=_ID_MAX_CHARS)
+
+
+class ReviewerChoice(BaseModel):
+    """The identity whose sessions may approve changes, or ``null`` for the owner alone."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -120,7 +146,9 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         request: Request, body: IdentityCreate, caller: manager
     ) -> dict[str, Any]:
         """Add an identity with its project-specific instructions (Manager or more)."""
-        return await run(request, caller, identities.create_identity, **body.model_dump())
+        return await run(
+            request, caller, identities.create_identity, **body.model_dump(exclude_unset=True)
+        )
 
     @router.get(identity_path)
     async def get_identity(
@@ -135,15 +163,19 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Rename an identity, or change its project-specific instructions or overrides.
 
-        Manager or more. Owner-only overrides need the owner, and the Lead, router and
-        Reviewer need a Manager in person.
+        Manager or more. Agent references and owner-only overrides need the owner in
+        person, and edits to the Lead, router and Reviewer need a Manager in person.
         """
         return await run(
             request,
             caller,
             identities.update_identity,
             identity_id,
-            **body.model_dump(exclude_none=True),
+            **{
+                key: value
+                for key, value in body.model_dump(exclude_unset=True).items()
+                if value is not None or key == "agent_id"
+            },
         )
 
     @router.delete(identity_path)
@@ -175,5 +207,12 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Choose the identity that receives routed events; a Manager in person."""
         return await run(request, caller, identities.set_router, body.identity_id)
+
+    @router.put("/projects/{project_id}/factory/reviewer")
+    async def set_reviewer(
+        request: Request, body: ReviewerChoice, caller: manager_in_person
+    ) -> dict[str, Any]:
+        """Choose the identity whose sessions may approve changes; the owner only, in person."""
+        return await run(request, caller, identities.set_reviewer, body.identity_id)
 
     return router

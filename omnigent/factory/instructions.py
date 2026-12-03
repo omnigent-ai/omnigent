@@ -28,6 +28,7 @@ import unicodedata
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
+from omnigent.factory import role_guidance
 from omnigent.factory.project_settings import factory_settings
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
@@ -190,10 +191,18 @@ class FactoryInstructionsProvider:
         if isinstance(mandate, str) and mandate.strip():
             blocks.append(mandate_block(mandate))
         identity_id = (conversation.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
-        if identity_id:
-            identity = self._runtime.identities.get_identity(project.id, identity_id)
-            if identity is not None:
-                blocks.append(identity_block(identity.name, identity.instructions))
-        if not blocks:
-            return None
+        identity = (
+            self._runtime.identities.get_identity(project.id, identity_id) if identity_id else None
+        )
+        if identity is not None:
+            blocks.append(identity_block(identity.name, identity.instructions))
+        # Sessions with Factory tools also receive guidance when they have no role.
+        from omnigent.factory.identities import router_identity
+
+        router_id = (
+            router_identity(self._runtime, project)
+            if identity is not None and not identity.is_lead
+            else None
+        )
+        blocks.append(role_guidance.for_session(identity, router_id=router_id))
         return "\n\n".join((UNTRUSTED_INPUT_NOTICE, *blocks))

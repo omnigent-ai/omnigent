@@ -11,7 +11,12 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.db_models import SqlProjectShare, current_workspace_id, workspace_scope
+from omnigent.db.db_models import (
+    SqlProjectIdentity,
+    SqlProjectShare,
+    current_workspace_id,
+    workspace_scope,
+)
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identity_store
 from omnigent.factory.identity_store import (
@@ -29,7 +34,6 @@ OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
 # Owner-only because they pick the host, checkout and MCP credentials that run as the owner.
 PLACEMENT_AND_TOOL_OVERRIDES: dict[str, Any] = {
-    "agent_id": "agent-1",
     "harness": "claude-native",
     "permission_mode": "plan",
     "terminal_launch_args": [],
@@ -126,6 +130,7 @@ def test_the_lead_is_one_reserved_row_that_inherits_every_default(
     )
     _refused(ErrorCode.CONFLICT, store.delete_identity, project, lead.id, actor_user_id=MANAGER)
     _refused(ErrorCode.CONFLICT, store.delete_identity, project, lead.id, actor_user_id=OWNER)
+    assert store.get_identity(project, lead.id) == managed
     _refused(ErrorCode.FORBIDDEN, store.get_lead, project, actor_user_id=MANAGER)
     assert store.get_lead(project, actor_user_id=OWNER).instructions == "Ship weekly."
     _refused(ErrorCode.NOT_FOUND, store.get_lead, uuid.uuid4().hex, actor_user_id=OWNER)
@@ -197,11 +202,12 @@ def test_identities_have_unique_names_and_a_bounded_count(
     "overrides",
     [
         {"icon": "x"},
+        {"agent_id": uuid.uuid4().hex},
         {"factory": {}},
         {"model": ""},
         {"use_worktree": "yes"},
-        {"terminal_launch_args": None},
         {"terminal_launch_args": "--verbose"},
+        {"terminal_launch_args": None},
         {"terminal_launch_args": ["--verbose"]},
         {"cost_control": None},
         {"permission_mode": "bypassPermissions"},
@@ -224,22 +230,36 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
     SqlAlchemyFactorySettingsStore(db_uri).update(
         project, actor_user_id=OWNER, changes={"enabled": True}
     )
-    store.get_lead(project, actor_user_id=OWNER)
     safe = {"permission_mode": "plan", "terminal_launch_args": []}
-    stored = store.create_identity(
+    existing = store.create_identity(
         project, actor_user_id=OWNER, name="Empty arguments", session_overrides=safe
     )
-    assert stored.session_overrides == safe
-    before = store.list_identities(project).items
+    assert existing.session_overrides == safe
+    overrides = {"permission_mode": "plan", "terminal_launch_args": ["--verbose"]}
     _refused(
         ErrorCode.INVALID_INPUT,
         store.create_identity,
         project,
         actor_user_id=OWNER,
-        name="Invalid arguments",
-        session_overrides={"terminal_launch_args": ["--verbose"]},
+        name="Nonempty arguments",
+        session_overrides=overrides,
     )
-    assert store.list_identities(project).items == before
+    assert [
+        identity for identity in store.list_identities(project).items if not identity.is_lead
+    ] == [existing]
+    _refused(
+        ErrorCode.INVALID_INPUT,
+        store.update_identity,
+        project,
+        existing.id,
+        actor_user_id=OWNER,
+        session_overrides=overrides,
+    )
+    assert store.get_identity(project, existing.id) == existing
+    replaced = store.update_identity(
+        project, existing.id, actor_user_id=OWNER, session_overrides={"terminal_launch_args": []}
+    )
+    assert replaced is not None and replaced.session_overrides == {"terminal_launch_args": []}
     # A manager may set model keys, never what runs as the owner.
     _refused(
         ErrorCode.FORBIDDEN,
@@ -247,16 +267,16 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
         project,
         actor_user_id=MANAGER,
         name="Runner",
-        session_overrides={"agent_id": uuid.uuid4().hex},
+        agent_id=uuid.uuid4().hex,
     )
-    assert store.list_identities(project).items == before
     identity = store.create_identity(
         project,
         actor_user_id=OWNER,
         name="Runner",
-        session_overrides={"agent_id": "agent-1", "permission_mode": "plan", "model": "m1"},
+        agent_id=uuid.uuid4().hex,
+        session_overrides={"permission_mode": "plan", "model": "m1"},
     )
-    kept = {"agent_id": "agent-1", "permission_mode": "plan"}
+    kept = {"permission_mode": "plan"}
     moved = store.update_identity(
         project,
         identity.id,
@@ -276,7 +296,6 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
         actor_user_id=MANAGER,
         session_overrides={"model": "m2"},
     )
-    assert store.get_identity(project, identity.id) == moved
     cleared = store.update_identity(
         project, identity.id, actor_user_id=OWNER, session_overrides={}
     )
@@ -391,7 +410,6 @@ def test_agents_edit_only_identities_an_agent_created(
     SqlAlchemyFactorySettingsStore(db_uri).update(
         project, actor_user_id=OWNER, changes={"enabled": True}
     )
-    store.get_lead(project, actor_user_id=OWNER)
     agent_session = uuid.uuid4().hex
     made_by_agent = store.create_identity(
         project, actor_user_id=OWNER, name="Helper", created_by_session_id=agent_session
@@ -624,3 +642,95 @@ def test_only_the_owner_in_person_sets_what_runs_as_the_owner(
     )
     lead = store.get_lead(project, actor_user_id=OWNER)
     assert store.get_identity(project, identity_store.LEAD_IDENTITY_ID) == lead
+
+
+@pytest.mark.parametrize("by_agent", [False, True])
+def test_agent_reference_is_owner_only_and_independent_of_the_overlay(
+    store: SqlAlchemyProjectIdentityStore, project: str, by_agent: bool, db_uri: str
+) -> None:
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=OWNER, changes={"enabled": True}
+    )
+    agent_id = uuid.uuid4().hex
+    role = store.create_identity(
+        project,
+        actor_user_id=OWNER,
+        name="Builder",
+        created_by_session_id=uuid.uuid4().hex,
+    )
+    role = store.update_identity(project, role.id, actor_user_id=OWNER, agent_id=agent_id)
+    assert role is not None and role.agent_id == agent_id and role.session_overrides == {}
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectIdentity)
+            .where(SqlProjectIdentity.project_id == project, SqlProjectIdentity.id == role.id)
+            .values(agent_id=None, session_overrides=json.dumps({"agent_id": agent_id}))
+        )
+    legacy = store.get_identity(project, role.id)
+    assert legacy is not None and legacy.agent_id == agent_id
+    actor = OWNER if by_agent else MANAGER
+    changed = store.update_identity(
+        project,
+        role.id,
+        actor_user_id=actor,
+        by_agent=by_agent,
+        session_overrides={"model": "m2"},
+    )
+    assert changed is not None and changed.agent_id == agent_id
+    for reference in (None, agent_id, uuid.uuid4().hex):
+        _refused(
+            ErrorCode.FORBIDDEN,
+            store.update_identity,
+            project,
+            role.id,
+            actor_user_id=actor,
+            by_agent=by_agent,
+            agent_id=reference,
+        )
+    _refused(
+        ErrorCode.FORBIDDEN,
+        store.create_identity,
+        project,
+        actor_user_id=actor,
+        name="Another",
+        agent_id=agent_id,
+        created_by_session_id=uuid.uuid4().hex if by_agent else None,
+    )
+    cleared = store.update_identity(project, role.id, actor_user_id=OWNER, agent_id=None)
+    assert cleared is not None and cleared.agent_id is None
+    assert cleared.session_overrides == {"model": "m2"}
+    restored = store.update_identity(project, role.id, actor_user_id=OWNER, agent_id=agent_id)
+    assert restored is not None and restored.agent_id == agent_id
+    for invalid in ("", "not-an-id", 123):
+        _refused(
+            ErrorCode.INVALID_INPUT,
+            store.update_identity,
+            project,
+            role.id,
+            actor_user_id=OWNER,
+            agent_id=invalid,
+        )
+    for reference in (agent_id, None):
+        _refused(
+            ErrorCode.FORBIDDEN,
+            store.update_identity,
+            project,
+            role.id,
+            actor_user_id=actor,
+            by_agent=by_agent,
+            session_overrides={"agent_id": reference},
+        )
+        legacy = store.update_identity(
+            project, role.id, actor_user_id=OWNER, session_overrides={"agent_id": reference}
+        )
+        assert legacy is not None and legacy.agent_id == reference
+        assert legacy.session_overrides == {}
+        explicit = store.update_identity(
+            project,
+            role.id,
+            actor_user_id=OWNER,
+            agent_id=reference,
+            session_overrides={"agent_id": uuid.uuid4().hex},
+        )
+        assert explicit is not None and explicit.agent_id == reference
+        assert explicit.session_overrides == {}
