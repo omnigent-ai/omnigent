@@ -13,7 +13,7 @@ import {
 } from "@/hooks/useSessionDescendants";
 import {
   type LinkingSessionOf,
-  linkingSessionOfSources,
+  linkingSessionOfLinks,
 } from "@/newPullRequestPage/hooks/pullRequestReadSession";
 import type { PullRequestAssociation } from "@/newPullRequestPage/hooks/usePullRequests";
 import {
@@ -106,9 +106,32 @@ export function cachedSubAgentPullRequests(
 }
 
 /**
- * The sub-agent each PR of the session's list reads through, from what the cache holds: the
- * session's stored links and its sub-agents' lists. A PR the session links itself reads as the
- * session, and one no sub-agent of its tree lists has no sub-agent to read through.
+ * Each sub-agent-linked PR of the session's list and the sub-agent it reads through, one
+ * `url<TAB>session` line apiece, from what the cache holds: the session's stored links and its
+ * sub-agents' lists. Null until the session's own links are cached, since they win.
+ */
+function cachedLinkingPairs(queryClient: QueryClient, conversationId: string): string | null {
+  const own = queryClient.getQueryData<StoredPullRequests>(sessionPullRequestsKey(conversationId));
+  if (!own) return null;
+  const { sources } = cachedSubAgentPullRequests(queryClient, conversationId, own.prs);
+  return [...sources]
+    .flatMap(([url, source]) => (source.session ? [`${url}\t${source.session.id}`] : []))
+    .join("\n");
+}
+
+function linkingSessionOfPairs(pairs: string): LinkingSessionOf {
+  return linkingSessionOfLinks(
+    (pairs ? pairs.split("\n") : []).map((line) => {
+      const [url, sessionId] = line.split("\t");
+      return [url!, sessionId!] as const;
+    }),
+  );
+}
+
+/**
+ * The sub-agent each PR of the session's list reads through, from what the cache holds. A PR
+ * the session links itself reads as the session, and one no sub-agent of its tree lists has no
+ * sub-agent to read through. Undefined until the session's own links are cached.
  *
  * @param queryClient - The app's query client holding the cached tree and lists.
  * @param conversationId - The viewed session, e.g. `"conv_root"`.
@@ -116,12 +139,22 @@ export function cachedSubAgentPullRequests(
 export function cachedLinkingSessionOf(
   queryClient: QueryClient,
   conversationId: string,
-): LinkingSessionOf {
-  const own =
-    queryClient.getQueryData<StoredPullRequests>(sessionPullRequestsKey(conversationId))?.prs ?? [];
-  return linkingSessionOfSources(
-    cachedSubAgentPullRequests(queryClient, conversationId, own).sources,
-  );
+): LinkingSessionOf | undefined {
+  const pairs = cachedLinkingPairs(queryClient, conversationId);
+  return pairs === null ? undefined : linkingSessionOfPairs(pairs);
+}
+
+/**
+ * {@link cachedLinkingSessionOf}, the same function while its PRs and sub-agents stay the same,
+ * so a poll that changes nothing rebuilds nothing that reads it.
+ */
+export function useCachedLinkingSessionOf(
+  conversationId: string,
+  enabled: boolean,
+): LinkingSessionOf | undefined {
+  const queryClient = useQueryClient();
+  const pairs = enabled ? cachedLinkingPairs(queryClient, conversationId) : null;
+  return useMemo(() => (pairs === null ? undefined : linkingSessionOfPairs(pairs)), [pairs]);
 }
 
 /** Who asked: the visible list, a PR opened in its own place without the tree known, or the composer's chip. */

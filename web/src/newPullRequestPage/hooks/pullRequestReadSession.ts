@@ -21,10 +21,19 @@ export type LinkingSessionOf = (prUrl: string) => string | undefined;
 export function linkingSessionOfSources(
   sources: ReadonlyMap<string, PullRequestSessionSource> | undefined,
 ): LinkingSessionOf {
+  return linkingSessionOfLinks(
+    [...(sources ?? [])].flatMap(([url, source]) =>
+      source.session ? [[url, source.session.id] as const] : [],
+    ),
+  );
+}
+
+/** Looks a PR up among `links`, each a PR's URL and the sub-agent it reads through. */
+export function linkingSessionOfLinks(
+  links: Iterable<readonly [url: string, sessionId: string]>,
+): LinkingSessionOf {
   const byPullRequest = new Map<string, string>();
-  for (const [url, source] of sources ?? []) {
-    if (source.session) byPullRequest.set(canonicalPullRequestUrl(url), source.session.id);
-  }
+  for (const [url, sessionId] of links) byPullRequest.set(canonicalPullRequestUrl(url), sessionId);
   return (prUrl) => byPullRequest.get(canonicalPullRequestUrl(prUrl));
 }
 

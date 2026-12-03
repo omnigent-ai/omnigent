@@ -59,6 +59,7 @@ import {
   useReviewMenuRequestSerial,
   verdictUnavailableReason,
 } from "./reviewSubmit";
+import { usePullRequestChangesHere } from "@/pullRequestPage/pullRequestChangesHere";
 import {
   type ReviewOffer,
   type ReviewPullRequest,
@@ -81,10 +82,13 @@ export function PullRequestReviewMenu({ state }: { state: PullRequestDetailsStat
     headSha: state.lifecycle.headSha,
     hostReviewState: hostReviewStateOf(state.pr.reviewers, state.hostAccount),
   };
-  const offer = useReviewOffer(pr, state.copy.label, {
-    conversationId: state.conversationId,
-    account: state.hostAccount,
-  });
+  // A view that can't change its PR, such as a sub-agent's in its parent, links to GitHub only.
+  const changesHere = usePullRequestChangesHere();
+  const offer = useReviewOffer(
+    pr,
+    state.copy.label,
+    changesHere ? { conversationId: state.conversationId, account: state.hostAccount } : undefined,
+  );
   const pings = useListedReviewerPings(
     state.pr.reviewers
       ? {

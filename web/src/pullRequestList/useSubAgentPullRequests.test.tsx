@@ -8,7 +8,11 @@ import type { PullRequestAssociation } from "@/newPullRequestPage/hooks/usePullR
 import { sessionPullRequestsKey } from "@/newPullRequestPage/hooks/useSessionPullRequests";
 import { authenticatedFetch } from "@/lib/identity";
 
-import { cachedLinkingSessionOf, useSubAgentPullRequests } from "./useSubAgentPullRequests";
+import {
+  cachedLinkingSessionOf,
+  useCachedLinkingSessionOf,
+  useSubAgentPullRequests,
+} from "./useSubAgentPullRequests";
 
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
 
@@ -209,7 +213,7 @@ describe("cachedLinkingSessionOf", () => {
     client.setQueryData(sessionPullRequestsKey(PARENT), { prs: [pr(1), pr(2)], synced: true });
     await waitFor(() => expect(urls(result.current)).toEqual([1, 2, 3]));
 
-    const linkingSessionOf = cachedLinkingSessionOf(client, PARENT);
+    const linkingSessionOf = cachedLinkingSessionOf(client, PARENT)!;
     expect(linkingSessionOf(url(1))).toBeUndefined();
     // The session links it too, so it reads as the session though a sub-agent links it.
     expect(linkingSessionOf(url(2))).toBeUndefined();
@@ -227,6 +231,7 @@ describe("cachedLinkingSessionOf", () => {
     server.lists.set("child-a", [pr(4)]);
     server.lists.set("child-b", [pr(5)]);
     const { client, result } = renderJoined([]);
+    client.setQueryData(sessionPullRequestsKey(PARENT), { prs: [], synced: true });
     await waitFor(() => expect(urls(result.current)).toEqual([4, 5]));
     server.failing.set("child-b", 403);
     await act(async () => {
@@ -234,12 +239,66 @@ describe("cachedLinkingSessionOf", () => {
     });
     await waitFor(() => expect(urls(result.current)).toEqual([4]));
 
-    const linkingSessionOf = cachedLinkingSessionOf(client, PARENT);
+    const linkingSessionOf = cachedLinkingSessionOf(client, PARENT)!;
     expect(linkingSessionOf(url(4))).toBe("child-a");
     // Its sub-agent's read failed, and no other session lists it.
     expect(linkingSessionOf(url(5))).toBeUndefined();
     // Linked by nobody in the tree: the session's own read, which the server checks.
     expect(linkingSessionOf(url(9))).toBeUndefined();
+  });
+
+  it("names no sub-agent until the session's own links are known, since they win", async () => {
+    server.descendants = [{ id: "child-a", parent_session_id: PARENT, depth: 1, title: "x:a" }];
+    server.lists.set("child-a", [pr(2)]);
+    const { client, result } = renderJoined([pr(2)]);
+    await waitFor(() => expect(urls(result.current)).toEqual([2]));
+    // The sub-agent's list is cached, but not the session's own: PR 2 might be the session's.
+    expect(cachedLinkingSessionOf(client, PARENT)).toBeUndefined();
+
+    client.setQueryData(sessionPullRequestsKey(PARENT), { prs: [pr(2)], synced: true });
+    expect(cachedLinkingSessionOf(client, PARENT)!(url(2))).toBeUndefined();
+  });
+
+  it("keeps the same function across renders and polls until a PR's sub-agent changes", async () => {
+    server.descendants = [{ id: "child-a", parent_session_id: PARENT, depth: 1, title: "x:a" }];
+    server.lists.set("child-a", [pr(3)]);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(sessionPullRequestsKey(PARENT), { prs: [pr(1)], synced: true });
+    const wrapper = ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result, rerender } = renderHook(
+      () => ({
+        joined: useSubAgentPullRequests(PARENT, [pr(1)], true),
+        linkingSessionOf: useCachedLinkingSessionOf(PARENT, true),
+      }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.linkingSessionOf?.(url(3))).toBe("child-a"));
+    const first = result.current.linkingSessionOf;
+    rerender();
+    // A poll that answers the same lists changes nothing either.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(result.current.linkingSessionOf).toBe(first);
+
+    server.lists.set("child-a", [pr(3), pr(4)]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    await waitFor(() => expect(result.current.linkingSessionOf?.(url(4))).toBe("child-a"));
+    expect(result.current.linkingSessionOf).not.toBe(first);
+  });
+
+  it("is undefined while switched off", () => {
+    const client = new QueryClient();
+    client.setQueryData(sessionPullRequestsKey(PARENT), { prs: [], synced: true });
+    const wrapper = ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useCachedLinkingSessionOf(PARENT, false), { wrapper });
+    expect(result.current).toBeUndefined();
   });
 });
 

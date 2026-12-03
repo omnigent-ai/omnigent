@@ -289,8 +289,8 @@ import {
   type PullRequestListFocus,
 } from "@/pullRequestList/PullRequestListPage";
 import {
-  cachedLinkingSessionOf,
   cachedSubAgentPullRequests,
+  useCachedLinkingSessionOf,
   useSubAgentPullRequests,
 } from "@/pullRequestList/useSubAgentPullRequests";
 import { useIncludeSubAgentPullRequests } from "@/lib/pullRequestListPreferences";
@@ -1847,10 +1847,10 @@ export function PullRequestPanel({
   // The page lists sub-agents' PRs beside the session's own, while the device's choice includes them.
   const includeSubAgents = useIncludeSubAgentPullRequests();
   // A sub-agent's PR reads through that sub-agent, its list row and its details alike.
-  const linkingSessionOf =
-    pageV2 && includeSubAgents && storesPrs
-      ? cachedLinkingSessionOf(queryClient, conversationId)
-      : undefined;
+  const linkingSessionOf = useCachedLinkingSessionOf(
+    conversationId,
+    pageV2 && includeSubAgents && storesPrs,
+  );
   const info = usePullRequestInfo(conversationId, {
     poll: active ? (selected && !showingDetails ? "list" : true) : false,
     prUrl: selected,
@@ -3017,7 +3017,9 @@ export function PullRequestPanelDetails({
     [patchError, prDiff.isLoading],
   );
   const sandboxAsleep = useWorkspaceAsleep(conversationId);
-  const canEdit = useCanChangePullRequests(conversationId);
+  // A sub-agent's PR reads through that sub-agent, but changes go through this session, which
+  // doesn't link it; as its list row does, it offers none.
+  const canEdit = useCanChangePullRequests(conversationId) && detailReadSession === conversationId;
   const changeAccess = usePullRequestChangeAccess(conversationId);
   const mobile = useIsMobileViewport();
   // The diff's highlighting workers start now, so opening Changes finds them ready.

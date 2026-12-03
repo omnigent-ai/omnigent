@@ -462,6 +462,13 @@ def test_a_sub_agents_pr_opens_from_the_list_through_that_sub_agent(
     )
     not_linked = sidebar.get_by_text("This pull request is not associated with the session")
     expect(not_linked).to_have_count(0)
+    # Changes go through the parent, which doesn't link the PR: none is offered here, and the
+    # draft prompt hands off to GitHub.
+    expect(sidebar.get_by_role("link", name="Convert to draft on GitHub")).to_be_visible()
+    expect(sidebar.get_by_role("button", name="Convert to draft")).to_have_count(0)
+    expect(sidebar.get_by_role("button", name="Review", exact=True)).to_have_count(0)
+    expect(sidebar.get_by_placeholder(re.compile(r"^Add a comment"))).to_have_count(0)
+    expect(sidebar.get_by_role("button", name="Edit", exact=True)).to_have_count(0)
     assert {"GetPullRequest", "ListPullRequestFiles"} <= {read.split()[0] for read in reads}, reads
     elsewhere = [read for read in reads if not read.endswith(f"via {session.sub_agent_id}")]
     assert elsewhere == [], elsewhere
