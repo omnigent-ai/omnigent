@@ -210,7 +210,9 @@ def test_upgrade_keeps_existing_agents_and_changes_only_the_new_column_and_index
     ]
 
 
-@pytest.mark.parametrize("leftover", ["column", "column_and_index", "invalid_index"])
+@pytest.mark.parametrize(
+    "leftover", ["column", "column_and_index", "invalid_index", "other_invalid_index"]
+)
 @_PREVIOUS_SCHEMA
 def test_upgrade_completes_after_a_failed_attempt(
     dispatch_migration_engine: Engine, leftover: str
@@ -219,7 +221,8 @@ def test_upgrade_completes_after_a_failed_attempt(
     already made, and rebuilds an index a failed concurrent build left INVALID. On
     PostgreSQL the column commits before that build, so a failure leaves it behind."""
     engine = dispatch_migration_engine
-    if leftover == "invalid_index" and engine.dialect.name != "postgresql":
+    other_schema_index = leftover in ("invalid_index", "other_invalid_index")
+    if other_schema_index and engine.dialect.name != "postgresql":
         pytest.skip("only PostgreSQL builds indexes concurrently")
     _insert_agent(engine, b"\x05" * 16)
     column_type = Uuid16().compile(dialect=engine.dialect)
@@ -227,7 +230,7 @@ def test_upgrade_completes_after_a_failed_attempt(
         conn.execute(sa.text(f"ALTER TABLE agents ADD COLUMN project_id {column_type} NULL"))
         if leftover != "column":
             conn.execute(sa.text(f"CREATE INDEX {_INDEX} ON agents ({', '.join(_INDEX_COLUMNS)})"))
-        if leftover == "invalid_index":
+        if other_schema_index:
             conn.execute(sa.text("CREATE SCHEMA other"))
             conn.execute(sa.text("CREATE TABLE other.unrelated (value int)"))
             conn.execute(sa.text(f"CREATE INDEX {_INDEX} ON other.unrelated (value)"))
@@ -237,6 +240,7 @@ def test_upgrade_completes_after_a_failed_attempt(
                 ),
                 {"name": f"other.{_INDEX}"},
             )
+        if leftover == "invalid_index":
             conn.execute(
                 sa.text(
                     "UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(:name)"
@@ -258,7 +262,7 @@ def test_upgrade_completes_after_a_failed_attempt(
                 sa.text("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"),
                 {"name": _INDEX},
             ).scalar_one()
-            if leftover == "invalid_index":
+            if other_schema_index:
                 assert (
                     conn.execute(
                         sa.text(
