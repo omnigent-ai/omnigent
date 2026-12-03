@@ -56,18 +56,15 @@ async def test_unsent_notifications_remain_retryable(
         return {} if position is None else dict.fromkeys(keys, position)
 
     monkeypatch.setattr(watcher, "_read_positions", read)
-    try:
-        frames = watcher.frames()
-        first = await anext(frames)
-        await frames.aclose()  # A send failure never resumes the generator.
-        frames = watcher.frames()
-        assert await anext(frames) == first
-        with pytest.raises(StopAsyncIteration):
-            await anext(frames)  # First frame delivered, second project read failed.
-        retried = [frame async for frame in watcher.frames()]
-        assert [frame["ticket_id"] for frame in retried] == [other]
-    finally:
-        watcher.close()
+    frames = watcher.frames()
+    first = await anext(frames)
+    await frames.aclose()  # A send failure never resumes the generator.
+    frames = watcher.frames()
+    assert await anext(frames) == first
+    with pytest.raises(StopAsyncIteration):
+        await anext(frames)  # First frame delivered, second project read failed.
+    retried = [frame async for frame in watcher.frames()]
+    assert [frame["ticket_id"] for frame in retried] == [other]
 
 
 @pytest.mark.asyncio
@@ -75,28 +72,37 @@ async def test_ticket_watch_caps_and_deduplicates_untrusted_inputs(
     watcher: SocketTickets,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    project, ticket = uuid.uuid4().hex, uuid.uuid4().hex
-    monkeypatch.setattr(watcher, "_read_positions", lambda _project, keys: dict.fromkeys(keys, 0))
-    try:
-        watcher.watch(
-            {
-                "tickets": [None, {}, {"project_id": [], "ticket_id": 3}]
-                + [
-                    {"project_id": project, "ticket_id": key}
-                    for key in (
-                        [ticket] * 3 + [uuid.uuid4().hex for _ in range(MAX_WATCHED_TICKETS + 2)]
-                    )
-                ]
-            }
-        )
-        frames = [frame async for frame in watcher.frames()]
-        assert len(frames) == MAX_WATCHED_TICKETS
-        assert len({frame["ticket_id"] for frame in frames}) == MAX_WATCHED_TICKETS
-        assert frames[0]["type"] == "ticket_activity"
-        watcher.watch({"tickets": []})
-        assert [frame async for frame in watcher.frames()] == []
-    finally:
-        watcher.close()
+    project, other_project = uuid.uuid4().hex, uuid.uuid4().hex
+    project_tickets = [uuid.uuid4().hex for _ in range(MAX_WATCHED_TICKETS - 3)]
+    other_tickets = [uuid.uuid4().hex for _ in range(3)]
+    reads: list[tuple[str, list[str]]] = []
+
+    def read(read_project: str, keys: list[str]) -> dict[str, int]:
+        reads.append((read_project, list(keys)))
+        return dict.fromkeys(keys, 0)
+
+    monkeypatch.setattr(watcher, "_read_positions", read)
+    watcher.watch(
+        {
+            "tickets": [None, {}, {"project_id": [], "ticket_id": 3}]
+            + [{"project_id": project, "ticket_id": project_tickets[0]}] * 3
+            + [{"project_id": other_project, "ticket_id": key} for key in other_tickets]
+            + [{"project_id": project, "ticket_id": key} for key in project_tickets[1:]]
+            + [
+                {"project_id": read_project, "ticket_id": uuid.uuid4().hex}
+                for read_project in (project, other_project)
+            ]
+        }
+    )
+    frames = [frame async for frame in watcher.frames()]
+    assert len(frames) == MAX_WATCHED_TICKETS
+    assert len({frame["ticket_id"] for frame in frames}) == MAX_WATCHED_TICKETS
+    assert frames[0]["type"] == "ticket_activity"
+    assert len(reads) == 2
+    assert dict(reads) == {project: project_tickets, other_project: other_tickets}
+    watcher.watch({"tickets": []})
+    assert [frame async for frame in watcher.frames()] == []
+    assert len(reads) == 2
 
 
 @pytest.mark.parametrize("header", [ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER])
