@@ -81,6 +81,7 @@ from omnigent.server.scheduled.schedule import (
     fits_reminder,
     is_queued_trigger_key,
     is_trigger_automation,
+    manual_session_id,
     next_scheduled_time,
     occurrence_host_id,
     original_trigger_key,
@@ -1196,7 +1197,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
         return run_write_transaction(self._session_immediate, "release_task_session", write)
 
-    def delete(self, scheduled_task_id: str) -> bool:
+    def delete(
+        self,
+        scheduled_task_id: str,
+        *,
+        guard: Callable[[ScheduledTask], None] | None = None,
+    ) -> bool:
         """Hide the task, then remove history in bounded transactions, preserving live claims."""
 
         def write(session: Session) -> bool:
@@ -1218,6 +1224,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             removed = row is not None and row.state != encode_scheduled_task_state("deleted")
             if removed:
                 assert row is not None
+                if guard is not None:
+                    guard(_to_entity(row))
                 row.state = encode_scheduled_task_state("deleted")
                 row.next_run_at = None
                 row.updated_at = now_epoch()
@@ -1533,6 +1541,48 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             page = list(rows[:limit])
             next_cursor = page[-1].id if has_more else None
             return [_run_to_entity(r) for r in page], next_cursor
+
+    def list_run_statuses(
+        self,
+        scheduled_task_id: str,
+        *,
+        since: int,
+        until: int,
+        limit: int,
+    ) -> builtins.list[tuple[int, str]]:
+        """Return the time and status of a task's newest runs scheduled in ``[since, until)``.
+
+        Walks ``ix_scheduled_task_runs_scheduled_task_id`` back from *until* and
+        stops at *limit* runs, so neither the range nor the task's history grows it.
+
+        :param scheduled_task_id: The task whose runs to read.
+        :param since: Epoch seconds the range starts at (inclusive).
+        :param until: Epoch seconds the range ends at (exclusive).
+        :param limit: The most runs to return.
+        :returns: ``(scheduled_at, status)`` of up to *limit* runs, the ones
+            scheduled latest in the range, newest first.
+        """
+        stmt = (
+            select(SqlScheduledTaskRun.scheduled_at, SqlScheduledTaskRun.status)
+            .where(SqlScheduledTaskRun.workspace_id == current_workspace_id())
+            .where(SqlScheduledTaskRun.scheduled_task_id == scheduled_task_id)
+            .where(SqlScheduledTaskRun.scheduled_at >= since)
+            .where(SqlScheduledTaskRun.scheduled_at < until)
+            .order_by(desc(SqlScheduledTaskRun.scheduled_at), desc(SqlScheduledTaskRun.id))
+            .limit(limit)
+            # ix_scheduled_task_runs_task_status holds both columns but can't seek
+            # the range, so MySQL could choose it and read the task's whole history.
+            .with_hint(
+                SqlScheduledTaskRun,
+                "FORCE INDEX (ix_scheduled_task_runs_scheduled_task_id)",
+                "mysql",
+            )
+        )
+        with self._session("list_task_run_statuses") as session:
+            return [
+                (scheduled_at, decode_scheduled_task_run_status(status))
+                for scheduled_at, status in session.execute(stmt)
+            ]
 
     def update_run(
         self,
@@ -2214,6 +2264,14 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row = session.get(SqlScheduledTask, (task.workspace_id, task.id), with_for_update=True)
             if row is None or row.state == encode_scheduled_task_state("deleted"):
                 return None
+            authorized_session = manual_session_id(trigger_key)
+            if authorized_session is not None and (
+                row.session_id != authorized_session
+                or row.session_mode != encode_scheduled_task_session_mode("continue")
+            ):
+                raise OmnigentError(
+                    "The automation target changed; retry the request", code=ErrorCode.CONFLICT
+                )
             run = SqlScheduledTaskRun(
                 workspace_id=task.workspace_id,
                 id=run_id,
@@ -2291,6 +2349,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             attempt = retry_attempt(row.trigger_key)
             queued = is_queued_trigger_key(row.trigger_key)
             snapshot = _to_entity(task)
+            authorized_session = manual_session_id(row.trigger_key)
+            if authorized_session is not None and (
+                snapshot.session_id != authorized_session or snapshot.session_mode != "continue"
+            ):
+                _skip_run(row, now, "authorized_session_changed")
+                return None
             if queued and snapshot != queued_task:
                 # The scheduler decided on an older task; its next poll decides again.
                 return None

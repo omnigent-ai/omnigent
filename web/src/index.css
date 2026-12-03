@@ -379,6 +379,7 @@
      * the small dot keeps adequate contrast against the dark canvas (the
      * light-mode #2f7fd4 reads too dim here). */
   --session-active: #5ca4f5;
+  --border-weak: color-mix(in srgb, var(--border) 70%, transparent);
   /* Pink tag surface — a heavier wash than light, since 6% all but vanishes
      * against the dark canvas. */
   --tag-pink: rgba(240, 1, 150, 0.15);
@@ -1691,6 +1692,7 @@ html[data-electron-mac] {
   --mac-traffic-light-width: calc(88px / var(--omnigent-electron-zoom, 1));
   /* The lights plus the collapsed cluster: four 1.5rem icons with 0.25rem gaps. */
   --mac-header-actions-clearance: calc(var(--mac-traffic-light-width) + 6.75rem);
+  --project-board-header-offset: 4px;
 }
 html[data-electron-mac][data-electron-full-screen] {
   --mac-traffic-light-width: 12px;

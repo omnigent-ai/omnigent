@@ -1804,6 +1804,8 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     # main's ordering. Concrete public models narrow the wire type below.
     agent_id: Any
     project_id: str | None = None
+    # A role in a Factory project to start this session as; ignored where Factory is off.
+    project_identity_id: str | None = None
     initial_items: list[SessionEventInput] = Field(default_factory=list)
     initial_input: SessionStartupInput | None = None
     workflow_id: str | None = None
@@ -6485,6 +6487,13 @@ class ProjectObject(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
+class SharedProjectObject(ProjectObject):
+    """A shared project with the caller's permission level."""
+
+    shared: Literal[True] = True
+    permission_level: int
+
+
 class ProjectList(BaseModel):
     """Response for ``GET /v1/projects``.
 
@@ -6494,6 +6503,8 @@ class ProjectList(BaseModel):
 
     object: Literal["list"] = "list"
     data: list[ProjectObject]
+    shared_projects: list[SharedProjectObject] | None = None
+    shared_next_cursor: str | None = None
 
 
 class SessionProjectSummary(BaseModel):

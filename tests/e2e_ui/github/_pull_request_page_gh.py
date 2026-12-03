@@ -2,10 +2,12 @@
 
 On a host that serves the workspace API's pull request methods, the list's rows read
 through the host, and the host runs ``gh`` for each read: the account, the PR's overview
-(``gh pr view``), its comment timeline and draft state (GraphQL), and the branch's PRs (a
-REST ``pulls?head=`` lookup). This stand-in answers those from ``config.json`` beside it.
+(``gh pr view``), its comment timeline and draft state (GraphQL), the branch's PRs (a
+REST ``pulls?head=`` lookup) and, with none on the branch, the commit's PRs and the repository
+(``gh repo view``). This stand-in answers those from ``config.json`` beside it.
 Its one write, ``gh pr ready``, changes whether the PR is a draft in ``pending.json``, which
-every read answers from.
+every read answers from. A test pushes to the PR with :func:`push`, which moves its head in
+``pending.json`` too; the PR's files and patch at each head come from ``config["revisions"]``.
 
 It's built on ``_gh_shim.py``'s prelude, installer and call log, so every call lands in
 ``gh-calls.log`` with its exit code and a call it doesn't know fails. It's a separate script
@@ -26,9 +28,12 @@ FAKE_GH = (
     + r"""
 repo = config["repo"]
 owner = repo.split("/")[0]
-head = config["pr"]["headRefOid"]
+number = str(config["pr"]["number"])
 state_file = root / "pending.json"
 state = json.loads(state_file.read_text()) if state_file.exists() else {}
+# A push moves the head; the files and patch are the ones at that head.
+head = state.get("head", config["pr"]["headRefOid"])
+revision = config.get("revisions", {}).get(head, {"files": [], "patch": ""})
 
 
 def answer(value):
@@ -37,6 +42,15 @@ def answer(value):
 
 def is_draft():
     return state.get("draft", config["pr"]["isDraft"])
+
+
+def on_branch():
+    return state.get("on_branch", True)
+
+
+# The PR as GitHub's REST API names it, at the current head.
+def pull():
+    return {**config["pull"], "draft": is_draft(), "head": {**config["pull"]["head"], "sha": head}}
 
 
 def graphql_query():
@@ -56,10 +70,24 @@ if args[:2] == ["auth", "status"]:
 # A write runs as the active account, so the host reads its token first.
 if args[:2] == ["auth", "token"]:
     finish(0, text="gho_example_token\n")
+# The host reads the branch's PR as ``gh pr view --json <fields>``; gh fails it without one.
+branch_view = args[:3] == ["pr", "view", "--json"] and len(args) == 4
+if branch_view and not on_branch():
+    finish(1, err="no pull requests found for branch")
 if args[:2] == ["pr", "view"]:
     fields = args[args.index("--json") + 1].split(",") if "--json" in args else []
-    pr = {**config["pr"], "isDraft": is_draft()}
+    pr = {**config["pr"], "isDraft": is_draft(), "headRefOid": head}
     answer({name: pr[name] for name in fields if name in pr})
+# With no PR on the branch, the host looks for one by the checkout's commit, and checks it
+# can reach the repository at all.
+commit_pulls = rf"repos/{repo}/commits/[0-9a-f]{{40}}/pulls"
+commit_lookup = len(args) == 2 and re.fullmatch(commit_pulls, args[1])
+if args[:1] == ["api"] and commit_lookup and not on_branch():
+    answer([])
+if args == ["repo", "view", "--json", "nameWithOwner,url"] and not on_branch():
+    answer({"nameWithOwner": repo, "url": f"https://github.com/{repo}"})
+if args[:2] == ["pr", "diff"] and number in args:
+    finish(0, text=revision["patch"])
 if args[:2] == ["pr", "ready"]:
     state["draft"] = "--undo" in args
     state.setdefault("draft_changes", []).append(state["draft"])
@@ -67,9 +95,27 @@ if args[:2] == ["pr", "ready"]:
     finish(0, text="")
 # The checkout's branch has this one PR.
 if args[:1] == ["api"] and f"repos/{repo}/pulls" in args and f"head={owner}:feature" in args:
-    answer([{**config["pull"], "draft": is_draft()}])
+    answer([pull()] if on_branch() else [])
+# The PR's REST read, which a pinned read checks its head and base against.
+if args[:1] == ["api"] and f"repos/{repo}/pulls/{number}" in args:
+    answer({**pull(), "changed_files": len(revision["files"])})
+if args[:1] == ["api"] and f"repos/{repo}/pulls/{number}/files?per_page=100" in args:
+    # ``--slurp`` answers a list of pages.
+    answer([revision["files"]] if "--slurp" in args else revision["files"])
+if args[:1] == ["api"] and f"repos/{repo}/pulls/{number}/commits?per_page=100" in args:
+    commit = {"sha": head, "commit": {"message": config["pr"]["title"],
+                                      "author": {"name": "octo", "date": "2026-12-01T00:00:00Z"}}}
+    answer([[commit]] if "--slurp" in args else [commit])
 if args[:1] == ["api"] and "graphql" in args:
     query = graphql_query()
+    heads = {"headRefOid": head, "baseRefOid": config["pr"]["baseRefOid"]}
+    # No review conversations, and no pending review of the viewer's.
+    if "reviewThreads(" in query:
+        answer({"data": {"repository": {"pullRequest": {**heads, "reviewThreads": {
+            "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}})
+    if "states: [PENDING]" in query:
+        answer({"data": {"repository": {"pullRequest": {
+            "id": "PR_kwDOAAAA", **heads, "reviews": {"nodes": []}}}}})
     if "timelineItems(" in query:
         answer({"data": {"repository": {"pullRequest": {
             "comments": {"nodes": []},
@@ -87,10 +133,22 @@ def write_fake_gh(binary: Path, config: dict[str, Any]) -> Path:
     return install_gh_stand_in(binary, FAKE_GH, config)
 
 
+def push(binary: Path, head: str) -> None:
+    """Push to the PR: every later read answers for ``head``."""
+    state = fake_state(binary)
+    (binary / "pending.json").write_text(json.dumps({**state, "head": head}))
+
+
 def fake_state(binary: Path) -> dict[str, Any]:
     """What the stand-in's writes changed so far, such as ``draft_changes``."""
     state = binary / "pending.json"
     return json.loads(state.read_text()) if state.exists() else {}
+
+
+def take_pull_request_off_branch(binary: Path) -> None:
+    """From now on, the checkout's branch has no PR; it can still be read by number."""
+    state = fake_state(binary)
+    (binary / "pending.json").write_text(json.dumps({**state, "on_branch": False}))
 
 
 HEAD = "a" * 40

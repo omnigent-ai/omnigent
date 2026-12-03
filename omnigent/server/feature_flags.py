@@ -50,6 +50,7 @@ class Feature(StrEnum):
     AUTOMATION_RETRIES = "automation_retries"
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
+    AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
@@ -215,6 +216,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.27.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_RUN_HISTORY_CHART,
+        description=(
+            "Chart of an automation's runs per day by outcome, with its success rate, "
+            "above the run list on the automation's page"
+        ),
+        owner="web",
+        review_by_release="0.27.0",
     ),
     FeatureDefinition(
         feature=Feature.SESSION_LOOPS,
@@ -483,6 +493,26 @@ class FeatureFlags:
     def enabled(self, feature: Feature) -> bool:
         """Return whether *feature* is enabled in this snapshot."""
         return feature in self.enabled_features
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        """Resolve a flag for an explicit identity, independent of the current request.
+
+        Providers overriding ``enabled`` must also implement this method; an
+        ambient-only provider cannot safely evaluate another user's flag.
+        """
+        del user_id  # Static snapshots apply to every identity.
+        if type(self).enabled is not FeatureFlags.enabled:
+            return False
+        return self.enabled(feature)
+
+    def may_be_enabled(self, feature: Feature) -> bool:
+        """Whether an unknown identity might enable a feature, without resolving it."""
+        if (
+            type(self).enabled is not FeatureFlags.enabled
+            or type(self).enabled_for is not FeatureFlags.enabled_for
+        ):
+            return True
+        return self.enabled(feature)
 
     def intent(self, feature: Feature) -> FeatureIntent:
         """Return what the deployment asked for *feature*, apart from its resolved value."""

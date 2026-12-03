@@ -82,6 +82,7 @@ const { createReconnectOverlay } = require("./reconnect_overlay");
 const { createBrowserViewRegistry } = require("./browserViewRegistry");
 const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
+const { routeFindShortcut, composerFindScript } = require("./findShortcut");
 const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
 const { isBrowserViewFocused, sharedDesignTools } = require("./designTools");
 const {
@@ -4354,7 +4355,15 @@ function buildMenu() {
         id: "find",
         label: "Find…",
         accelerator: "CmdOrCtrl+F",
-        click: () => {
+        click: async () => {
+          // The composer's own search wins while its editor has focus, in the main window or a panel.
+          const focused = BrowserWindow.getFocusedWindow();
+          const composerClaimed = focused
+            ? await focused.webContents
+                .executeJavaScript(composerFindScript(isMac))
+                .catch(() => false)
+            : false;
+          if (routeFindShortcut(composerClaimed) === "composer") return;
           const target = findTargetForShortcut();
           if (target) openFindBar(target);
         },

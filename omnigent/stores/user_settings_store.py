@@ -124,6 +124,12 @@ _stores: dict[str, UserSettingsStore] = {}
 _stores_lock = threading.Lock()
 
 
+def clear_store_cache(database_uri: str) -> None:
+    """Forget the cached store for a database being closed."""
+    with _stores_lock:
+        _stores.pop(database_uri, None)
+
+
 def open_user_settings_store(conversation_store: object) -> UserSettingsStore | None:
     """Return the settings store beside the session metadata, or ``None`` without SQL.
 

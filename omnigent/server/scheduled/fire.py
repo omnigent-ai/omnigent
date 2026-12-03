@@ -68,7 +68,7 @@ import contextlib
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -131,6 +131,7 @@ from omnigent.server.scheduled.harness_settings import (
     launch_args_contain,
     note_unrecorded_legacy_run_session,
     permission_mode_launch_options,
+    role_source_launch_options,
     scheduled_agent_harness,
     validate_scheduled_permission_mode,
 )
@@ -144,7 +145,10 @@ from omnigent.server.scheduled.run_sharing import (
 from omnigent.server.scheduled.schedule import (
     RETRYABLE_STARTUP_ERROR_CODES,
     continued_sandbox_host_id,
+    continued_task_sandbox_host_id,
     is_trigger_automation,
+    joins_session_sandbox,
+    manual_session_id,
     strip_trigger_header,
     task_timezone,
     timer_origin,
@@ -423,7 +427,7 @@ class _NewRunRecorder:
         if self._task.execution_target != "managed_sandbox":
             return None
         if self._task.session_mode == "continue":
-            return continued_sandbox_host_id(self._task.id, self._task.workspace_id)
+            return continued_task_sandbox_host_id(self._task)
         return self._fresh_host_id
 
     @property
@@ -711,7 +715,7 @@ def build_run_now(
     deps: FireDeps,
     *,
     launch_dispatch: LaunchDispatch | None = None,
-) -> Callable[[int, str], Awaitable[bool]]:
+) -> Callable[..., Awaitable[bool]]:
     """Build the manual "run now" trigger — an immediate fire of a task.
 
     Legacy timers only: reuses :func:`_run_fire_for_task` and its process-local
@@ -731,13 +735,16 @@ def build_run_now(
     """
     fire_dispatch = _build_fire_dispatch(deps, launch_dispatch)
 
-    async def run_now(workspace_id: int, scheduled_task_id: str) -> bool:
+    async def run_now(
+        workspace_id: int, scheduled_task_id: str, *, authorized_session_id: str | None = None
+    ) -> bool:
         result = await _trigger_fire(
             deps,
             workspace_id,
             scheduled_task_id,
             fire_dispatch,
             require_active=False,
+            authorized_session_id=authorized_session_id,
         )
         return result is _FireResult.STARTED
 
@@ -775,6 +782,7 @@ async def _trigger_fire(
     fire_dispatch: _FireDispatch,
     *,
     require_active: bool,
+    authorized_session_id: str | None = None,
 ) -> _FireResult:
     """Synchronously guard a fire, then dispatch the run in the background.
 
@@ -812,7 +820,14 @@ async def _trigger_fire(
     # caller returns immediately (the scheduler re-arms the timer now; the route
     # returns 202).
     fire_task = asyncio.create_task(
-        _run_fire(deps, workspace_id, scheduled_task_id, fire_dispatch, require_active),
+        _run_fire(
+            deps,
+            workspace_id,
+            scheduled_task_id,
+            fire_dispatch,
+            require_active,
+            authorized_session_id,
+        ),
         name=f"scheduled-fire-{scheduled_task_id}",
     )
     _PENDING_FIRES.add(fire_task)
@@ -827,6 +842,7 @@ async def _run_fire(
     scheduled_task_id: str,
     fire_dispatch: _FireDispatch,
     require_active: bool = True,
+    authorized_session_id: str | None = None,
 ) -> None:
     """Background body of a firing: create session, grant, launch, record run.
 
@@ -847,13 +863,23 @@ async def _run_fire(
             )
             return
 
+        if authorized_session_id is not None and (
+            task.session_id != authorized_session_id or task.session_mode != "continue"
+        ):
+            return
         recorder = _NewRunRecorder(deps, task, int(time.time()))
         try:
             with (
                 account_authority_scope(task.user_id, task.account_generation),
                 host_owner_scope(task.user_id, task.account_generation),
             ):
-                await _run_fire_for_task(deps, task, fire_dispatch, recorder)
+                await _run_fire_for_task(
+                    deps,
+                    task,
+                    fire_dispatch,
+                    recorder,
+                    authorized_session_id=authorized_session_id,
+                )
         except Exception:
             _logger.exception("scheduled fire: task %s failed", task.id)
         finally:
@@ -866,6 +892,8 @@ async def _run_fire_for_task(
     task: ScheduledTask,
     fire_dispatch: _FireDispatch,
     recorder: _FireRecorder,
+    *,
+    authorized_session_id: str | None = None,
 ) -> None:
     """Run a task, routed by ``execution_target``, recording progress on *recorder*.
 
@@ -901,7 +929,11 @@ async def _run_fire_for_task(
         )
         return
 
-    if task.continues_session and not is_one_time_rule(task.rrule):
+    if (
+        task.continues_session
+        and not is_one_time_rule(task.rrule)
+        and authorized_session_id is None
+    ):
         # A one-time task, such as a reminder, belongs to its session: with the
         # session gone it fails instead of running in a new one without its context.
         await recorder.check()
@@ -1483,6 +1515,13 @@ _APPROVAL_SKIPPING_LAUNCH_ARGS: tuple[tuple[str, ...], ...] = (
 )
 
 
+def launch_args_skip_approval(launch_args: Sequence[str]) -> bool:
+    """Whether *launch_args* start a native CLI without an approval gate."""
+    return any(
+        launch_args_contain(list(launch_args), needle) for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS
+    )
+
+
 def session_approval_skipping_mode(conv: Conversation) -> str | None:
     """The approval-skipping permission mode *conv* is running in, or ``None``.
 
@@ -1595,7 +1634,8 @@ async def continued_session_problem(
             "the session runs on a different host or workspace than the automation pins",
             "continued_session_incompatible",
         )
-    if task.execution_target == "managed_sandbox":
+    # A reminder joining its session's sandbox is held to the host pin above instead.
+    if task.execution_target == "managed_sandbox" and not joins_session_sandbox(task):
         if read_managed_repo_workspaces(conv.labels) != _sandbox_workspaces(task):
             return "the session uses a different repository", "continued_session_incompatible"
         if conv.host_id is None:
@@ -1945,6 +1985,22 @@ async def _permission_mode_launch_options(
     deps: FireDeps, task: ScheduledTask
 ) -> tuple[list[str] | None, dict[str, str]]:
     """Translate a saved mode, failing if its harness or launch options cannot be resolved."""
+    if task.source_session_id is not None:
+        source = await asyncio.to_thread(
+            deps.conversation_store.get_conversation, task.source_session_id
+        )
+        if source is not None:
+            agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+            try:
+                role_options = await role_source_launch_options(
+                    source, agent, task.permission_mode, deps.agent_cache
+                )
+            except OmnigentError as exc:
+                raise _CannotLaunchScheduledFire(
+                    exc.message, error_code="permission_mode_not_allowed"
+                ) from exc
+            if role_options is not None:
+                return role_options
     if task.permission_mode is None:
         return None, {}
     agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
@@ -2882,7 +2938,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                     or conv
                 )
             if task.execution_target == "managed_sandbox" and conv.host_id != (
-                continued_sandbox_host_id(task.id, task.workspace_id)
+                continued_task_sandbox_host_id(task)
             ):
                 # A sandbox automation's prompt never goes to a runner outside its
                 # sandbox, such as a local one a hostless session may have.
@@ -3637,7 +3693,13 @@ class ClaimedRunExecutor:
                     self._fire_dispatch.reuse or _make_reuse_dispatch(self._deps),
                 )
                 return
-            await _run_fire_for_task(self._deps, task, self._fire_dispatch, recorder)
+            await _run_fire_for_task(
+                self._deps,
+                task,
+                self._fire_dispatch,
+                recorder,
+                authorized_session_id=manual_session_id(lease.run.trigger_key),
+            )
 
     async def _fail_revoked_fire(self, task: ScheduledTask, recorder: _FireRecorder) -> None:
         # A deleted owner's identity is revoked too; disable the task as the

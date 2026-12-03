@@ -759,15 +759,27 @@ def test_claude_launch_permission_mode_logs_only_known_values(
     assert claude_launch_permission_mode(args) == expected
 
 
+@pytest.mark.parametrize("role", [False, True], ids=["ordinary", "role"])
 async def test_claude_launch_metadata_log_includes_permission_mode(
     caplog: pytest.LogCaptureFixture,
+    role: bool,
 ) -> None:
     import logging
+
+    import httpx
 
     from omnigent.runner.session_init_protocol import (
         SESSION_INIT_PROTOCOL_VERSION,
         RunnerSessionInitEnvelope,
     )
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    mode = "plan" if role else "auto"
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(503)
 
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
@@ -777,24 +789,31 @@ async def test_claude_launch_metadata_log_includes_permission_mode(
         snapshot={
             "created_at": 0,
             "updated_at": 0,
-            "terminal_launch_args": ["--permission-mode", "auto"],
+            "terminal_launch_args": ["--permission-mode", mode],
+            "labels": {PROJECT_IDENTITY_LABEL_KEY: "reviewer"} if role else {},
         },
     )
 
     with caplog.at_level(logging.INFO, logger="omnigent.runner.app"):
-        await _load_claude_launch_metadata(
-            server_client=None,  # type: ignore[arg-type]
-            session_id="conv_auto",
-            session_init=envelope,
-        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://runner"
+        ) as client:
+            metadata = await _load_claude_launch_metadata(
+                server_client=client,
+                session_id="conv_auto",
+                session_init=envelope,
+            )
+
+    assert not requests
+    assert metadata.terminal_launch_args == ["--permission-mode", mode]
 
     record = next(
         record
         for record in caplog.records
         if getattr(record, "event_name", None) == "claude_launch_config_loaded"
     )
-    assert "permission_mode=auto" in record.getMessage()
-    assert record.attributes == {"permission_mode": "auto"}
+    assert f"permission_mode={mode}" in record.getMessage()
+    assert record.attributes == {"permission_mode": mode}
 
 
 async def test_claude_launch_metadata_log_excludes_unknown_permission_mode(
@@ -863,6 +882,74 @@ async def test_legacy_claude_launch_metadata_log_includes_permission_mode(
     )
     assert "permission_mode=plan" in record.getMessage()
     assert record.attributes == {"permission_mode": "plan"}
+
+
+@pytest.mark.parametrize("result", [200, 404, 500, 503, "network", "timeout"])
+async def test_legacy_claude_metadata_keeps_one_request_and_defaults(result: int | str) -> None:
+    import httpx
+
+    from omnigent.runner.native import orchestration
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.method == "GET"
+        assert request.url.path == "/v1/sessions/conv_legacy"
+        assert dict(request.url.params) == orchestration._SESSION_METADATA_PARAMS
+        assert (
+            request.extensions["timeout"]["read"] == orchestration._LAUNCH_CONFIG_FETCH_TIMEOUT_S
+        )
+        if result == "network":
+            raise httpx.ConnectError("unavailable", request=request)
+        if result == "timeout":
+            raise httpx.ReadTimeout("timed out", request=request)
+        assert isinstance(result, int)
+        return httpx.Response(
+            result,
+            json={
+                "reasoning_effort": "high",
+                "terminal_launch_args": ["--permission-mode", "plan"],
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://runner"
+    ) as client:
+        metadata = await _load_claude_launch_metadata(
+            server_client=client, session_id="conv_legacy", session_init=None
+        )
+
+    assert len(requests) == 1
+    if result == 200:
+        assert metadata.reasoning_effort == "high"
+        assert metadata.terminal_launch_args == ["--permission-mode", "plan"]
+    else:
+        assert metadata == orchestration._ClaudeSessionLaunchMetadata()
+
+
+@pytest.mark.parametrize("labels", [None, {}, {"ordinary": "1"}, "invalid"])
+def test_ordinary_launch_args_do_not_import_factory(
+    monkeypatch: pytest.MonkeyPatch, labels: object
+) -> None:
+    import builtins
+
+    from omnigent.runner.native.orchestration import _factory_launch_args
+
+    original_import = builtins.__import__
+
+    def guarded_import(name: str, *args: object, **kwargs: object) -> object:
+        assert name != "omnigent.factory" and not name.startswith("omnigent.factory.")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    launch_args = ["--dangerously-skip-permissions"]
+    assert (
+        _factory_launch_args(
+            {"labels": labels, "terminal_launch_args": launch_args}, "claude-native"
+        )
+        is launch_args
+    )
 
 
 @pytest.mark.parametrize(

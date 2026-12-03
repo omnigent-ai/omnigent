@@ -9,7 +9,7 @@ import {
 } from "./themePalette";
 import { getStyleRoot, getThemeRoots } from "./host";
 
-const STORAGE_KEY = "omnigent:custom-theme";
+export const STORAGE_KEY = "omnigent:custom-theme";
 const HEX_COLOR = /^#[0-9a-f]{6}$/i;
 
 export interface CustomTheme {

@@ -449,7 +449,12 @@ class ScheduledTaskStore(ABC):
         ...
 
     @abstractmethod
-    def delete(self, scheduled_task_id: str) -> bool:
+    def delete(
+        self,
+        scheduled_task_id: str,
+        *,
+        guard: Callable[[ScheduledTask], None] | None = None,
+    ) -> bool:
         """
         Delete a scheduled task. Idempotent.
 
@@ -457,6 +462,8 @@ class ScheduledTaskStore(ABC):
         cleanup or completion finishes. Such tasks cannot be edited or fired.
 
         :param scheduled_task_id: Opaque task identifier.
+        :param guard: Validate the current task under its row lock before deletion.
+            Raising leaves the task and history unchanged.
         :returns: ``True`` if newly deleted; ``False`` if missing or already deleted.
         """
         ...
@@ -542,6 +549,30 @@ class ScheduledTaskStore(ABC):
         :returns: ``(runs, next_cursor)``.
         """
         ...
+
+    def list_run_statuses(
+        self,
+        scheduled_task_id: str,
+        *,
+        since: int,
+        until: int,
+        limit: int,
+    ) -> builtins.list[tuple[int, str]]:
+        """
+        Return the time and status of a task's newest runs scheduled in ``[since, until)``.
+
+        Powers the run history chart. The read must stop at *limit* runs,
+        however many the range or the task's history holds.
+
+        :param scheduled_task_id: The task whose runs to read.
+        :param since: Epoch seconds the range starts at (inclusive).
+        :param until: Epoch seconds the range ends at (exclusive).
+        :param limit: The most runs to return.
+        :returns: ``(scheduled_at, status)`` of up to *limit* runs, the ones
+            scheduled latest in the range, newest first.
+        :raises NotImplementedError: If this store does not serve the chart.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def clear_project_id(self, scheduled_task_id: str, project_id: str) -> bool:

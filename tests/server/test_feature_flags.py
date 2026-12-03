@@ -53,6 +53,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "workspace_content_search": True,
         "grid_sessions_display_ui": True,
         "automations_v2": True,
+        "automation_run_history_chart": False,
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": False,
         "chat_composer_codemirror": False,
@@ -418,6 +419,24 @@ def test_release_flags_have_lifecycle_metadata_and_expected_defaults() -> None:
         assert definition.review_by_release
         assert defaults.enabled(definition.feature) == definition.default_enabled
     assert FeatureFlags().enabled_features == frozenset()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_unknown_identity_flags_only_skip_provably_disabled_snapshots(enabled: bool) -> None:
+    snapshot = FeatureFlags(frozenset({Feature.FACTORY}) if enabled else frozenset())
+    assert snapshot.may_be_enabled(Feature.FACTORY) is enabled
+
+    class OwnerFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return enabled and user_id == "owner@example.test"
+
+    class AmbientFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return enabled
+
+    assert OwnerFlags().may_be_enabled(Feature.FACTORY)
+    assert not OwnerFlags().enabled_for(Feature.FACTORY, None)
+    assert AmbientFlags().may_be_enabled(Feature.FACTORY)
 
 
 @pytest.mark.parametrize("master", [False, True, lambda: False, lambda: True])
