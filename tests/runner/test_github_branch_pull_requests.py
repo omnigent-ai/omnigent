@@ -121,13 +121,6 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> FakeGh:
     return FakeGh(monkeypatch)
 
 
-def _commit(root: str) -> None:
-    """A first commit, so git can name the checked-out branch."""
-    identity = ["-c", "user.name=Example", "-c", "user.email=dev@example.com"]
-    commit = ["commit", "-q", "--allow-empty", "-m", "start"]
-    subprocess.run(["git", *identity, *commit], cwd=root, check=True)
-
-
 def _git_config(root: str, key: str, value: str) -> None:
     subprocess.run(["git", "config", key, value], cwd=root, check=True)
 
@@ -238,7 +231,6 @@ def test_the_base_remote_gh_resolved_is_listed_before_tracking_and_origin(
         fork="https://github.com/another/example-repo.git",
         upstream=f"https://github.com/{REPOSITORY}.git",
     )
-    _commit(root)
     _git_config(root, "branch.main.remote", "fork")
     _git_config(root, "remote.upstream.gh-resolved", "base")
 
@@ -262,7 +254,6 @@ def test_without_a_base_remote_the_branchs_tracking_remote_is_listed(
     root = _checkout(
         tmp_path, origin="https://github.com/someone/example-repo.git", tracked=tracking
     )
-    _commit(root)
     _git_config(root, "branch.main.remote", "tracked")
 
     github_search.branch_pull_requests(root, branch="feature/login")
