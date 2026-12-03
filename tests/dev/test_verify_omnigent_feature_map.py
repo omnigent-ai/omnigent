@@ -27,7 +27,8 @@ _SECTIONS = [
     "Driving it with the repro environment",
     "Gotchas",
 ]
-_TEST_REF = re.compile(r"\b(tests/[\w/.-]+\.py)(?:::(\w+))?")
+# Core tests, or an optional package's tests under integrations/<package>/.
+_TEST_REF = re.compile(r"\b((?:integrations/[\w-]+/)?tests/[\w/.-]+\.py)(?:::(\w+))?")
 _UI_LANES = ("e2e_ui", "browser_ui")
 _UI_AREA_REF = re.compile(r"\btests/(e2e_ui|browser_ui)/(\w+)/")
 _CLI_REF = re.compile(r"`omnigent ([a-z][\w-]*)")

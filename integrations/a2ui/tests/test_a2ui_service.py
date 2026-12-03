@@ -625,12 +625,11 @@ async def test_tool_producers_cannot_delete_mcp_surfaces(service: A2uiService) -
 
     with pytest.raises(A2uiValidationError) as err:
         await service.close_surface(session_id=SESSION, surface_id="mcp:docs:form", op_id="call_1")
-    closed = await service.close_surface(
-        session_id=SESSION, surface_id="mcp:docs:form", op_id="base:mcp:close", producer=mcp
-    )
 
     assert err.value.code == "VALIDATION_FAILED" and err.value.surface_id == "mcp:docs:form"
-    assert closed.revision == 2
+    assert [surface["surface_id"] for surface in service.open_surfaces(SESSION)] == [
+        "mcp:docs:form"
+    ]
 
 
 async def test_a_retry_with_different_messages_is_refused(
