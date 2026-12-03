@@ -895,11 +895,13 @@ def test_a_failed_scan_redacts_all_of_an_agents_text(
     factory: FactoryRuntime,
     project: Project,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level("INFO", logger=tickets.__name__)
     scan = tickets.redact_log_text_with_hits
 
     def broken_scan(_text: str) -> tuple[str, tuple[str, ...]]:
-        raise RuntimeError("scanner unavailable")
+        raise RuntimeError(f"scanner unavailable: {SECRET}")
 
     monkeypatch.setattr(tickets, "redact_log_text_with_hits", broken_scan)
     ticket = _file(factory, project)
@@ -923,7 +925,7 @@ def test_a_failed_scan_redacts_all_of_an_agents_text(
 
     def broken_summary_scan(text: str, *, hit_prefix_chars: int | None = None):
         if hit_prefix_chars is not None:
-            raise RuntimeError("summary scanner unavailable")
+            raise RuntimeError(f"summary scanner unavailable: {SECRET}")
         return scan(text)
 
     monkeypatch.setattr(tickets, "redact_log_text_with_hits", broken_summary_scan)
@@ -937,6 +939,8 @@ def test_a_failed_scan_redacts_all_of_an_agents_text(
     }
     assert posted["ticket"]["latest_update"] == "Deploy notes [REDACTED]"
     assert SECRET not in _stored(factory, project, ticket)
+
+    assert "RuntimeError" in caplog.text and SECRET not in caplog.text
 
 
 @pytest.mark.parametrize("source", ["comment", "created_label", "updated_label"])
