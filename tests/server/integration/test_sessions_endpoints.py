@@ -14629,6 +14629,81 @@ async def test_create_session_notifies_runner_with_init_envelope(
     )
 
 
+@pytest.mark.parametrize(
+    ("availability", "created"),
+    [
+        pytest.param(
+            httpx.Response(
+                200, json={"available": False, "models": ["gpt-5.6-sol", "gpt-5.6-terra"]}
+            ),
+            False,
+            id="unlisted",
+        ),
+        pytest.param(
+            httpx.Response(200, json={"available": True, "models": ["gpt-5.4-retired"]}),
+            True,
+            id="listed",
+        ),
+        pytest.param(
+            httpx.Response(200, json={"available": None, "models": []}), True, id="undecided"
+        ),
+        pytest.param(httpx.Response(404, json={"detail": "Not Found"}), True, id="older-runner"),
+    ],
+)
+async def test_codex_child_create_rejects_a_model_its_runner_launch_does_not_list(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    availability: httpx.Response,
+    created: bool,
+) -> None:
+    """A child whose requested model the runner's live Codex list lacks is not created."""
+    agent = await create_test_agent(client, executor={"config": {"harness": "codex-native"}})
+    parent_id = agent["_session_id"]
+    checks: list[dict[str, Any]] = []
+    inits: list[str] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/codex-model-availability"):
+            checks.append({"path": request.url.path, **json.loads(request.content)})
+            return availability
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            inits.append(json.loads(request.content)["session_id"])
+        return httpx.Response(201, json={"status": "initialized"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner), base_url="http://runner"
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        resp = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "parent_session_id": parent_id,
+                "model_override": "gpt-5.4-retired",
+            },
+        )
+
+    children = (await client.get(f"/v1/sessions/{parent_id}/child_sessions")).json()["data"]
+    if created:
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["model_override"] == "gpt-5.4-retired"
+        assert [child["id"] for child in children] == [resp.json()["id"]]
+        assert inits == [resp.json()["id"]]
+    else:
+        assert resp.status_code == 400, resp.text
+        assert (
+            "Model 'gpt-5.4-retired' is not available for this agent's Codex launch. "
+            "Available models: gpt-5.6-sol, gpt-5.6-terra."
+        ) in resp.text
+        assert children == []
+        assert inits == []
+    assert len(checks) == 1
+    assert checks[0]["model"] == "gpt-5.4-retired"
+    assert checks[0]["terminal_launch_args"] == []
+    if created:
+        assert checks[0]["path"] == f"/v1/sessions/{resp.json()['id']}/codex-model-availability"
+
+
 async def test_external_info_error_item_publishes_and_persists_level(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

@@ -13840,6 +13840,7 @@ async def _create_session_from_existing_agent(
         )
 
     from omnigent.server.routes._session_harness_readiness import (
+        require_codex_child_model_available,
         require_codex_plan_launch_support,
         validate_create_harness_readiness,
     )
@@ -14586,6 +14587,13 @@ async def _create_session_from_existing_agent(
             await deliver_initial_items(winner, body.initial_items)
         raise IdentitySessionTaken(taken_by)
 
+    if body.parent_session_id is not None:
+        await require_codex_child_model_available(
+            conv,
+            requested_model=body.model_override,
+            harness=selected_harness,
+            runner_router=runner_router,
+        )
     if body.initial_items:
         await deliver_initial_items(conv, body.initial_items)
         with creation_stage("create_persistence_ms"):

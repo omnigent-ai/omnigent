@@ -47,6 +47,49 @@ _CLAUDE_MODEL_OPTIONS_INLINE_WAIT_S = 2.5
 _CLAUDE_MODEL_OPTIONS_CACHE_TTL_S = 15.0
 
 
+async def codex_launch_model_availability(
+    model: str, *, spec: AgentSpec | None, terminal_launch_args: Sequence[str]
+) -> _JsonObject:
+    """
+    Check a Codex model against the live model list of the launch this spec would use.
+
+    :param model: Requested model, e.g. ``"gpt-5.6-luna"``.
+    :param spec: The session's agent spec, which selects the launch's provider.
+    :param terminal_launch_args: The session's native CLI arguments.
+    :returns: ``{"available": ..., "models": [...]}``; ``available`` is ``None``
+        when the spec is unknown, a provider binding owns the choice, or no live
+        list can decide.
+    """
+    from omnigent.harnesses.codex_native import app_server as codex_app
+    from omnigent.inference_config import binding_for_harness, load_runtime_inference_config
+    from omnigent.inner.codex_executor import _find_codex_cli
+
+    if (
+        spec is None
+        or binding_for_harness(load_runtime_inference_config(), "codex-native") is not None
+    ):
+        return {"available": None, "models": []}
+    launch = await asyncio.to_thread(
+        codex_app.resolve_native_codex_launch,
+        model=None,
+        spec=spec,
+        terminal_launch_args=terminal_launch_args,
+    )
+    codex_path = _find_codex_cli()
+    checked = await codex_app.check_codex_launch_pick(
+        model,
+        await codex_app.codex_launch_models(codex_path=codex_path, launch=launch),
+        codex_path=codex_path,
+        launch=launch,
+    )
+    rows = checked.models.rows if checked.models is not None else []
+    available = True if checked.reachable is not None else (False if checked.unavailable else None)
+    return {
+        "available": available,
+        "models": [str(row["id"]) for row in rows if isinstance(row.get("id"), str)],
+    }
+
+
 def register_model_option_routes(
     app: FastAPI,
     *,
@@ -150,6 +193,42 @@ def register_model_option_routes(
                     "detail": _client_safe_error_detail(exc, context="codex-native model options"),
                 },
             )
+
+    @app.post("/v1/sessions/{session_id}/codex-model-availability")
+    async def check_session_codex_model_availability(
+        session_id: str, request: Request
+    ) -> JSONResponse:
+        body = await request.json()
+        model = body.get("model") if isinstance(body, dict) else None
+        launch_args = body.get("terminal_launch_args") if isinstance(body, dict) else None
+        if (
+            not isinstance(model, str)
+            or not model
+            or not isinstance(launch_args, list)
+            or not all(isinstance(arg, str) for arg in launch_args)
+        ):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_request",
+                    "detail": "'model' and a 'terminal_launch_args' string list are required.",
+                },
+            )
+        try:
+            result = await codex_launch_model_availability(
+                model,
+                spec=await _resolve_session_agent_spec(session_id),
+                terminal_launch_args=launch_args,
+            )
+        except Exception:  # an undecided check must not block the create
+            _logger.warning(
+                "Codex model availability check failed for session=%s",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            result = {"available": None, "models": []}
+        return JSONResponse(status_code=200, content=result)
 
     @app.get("/v1/sessions/{session_id}/kiro-model-options")
     async def get_session_kiro_model_options(session_id: str) -> JSONResponse:

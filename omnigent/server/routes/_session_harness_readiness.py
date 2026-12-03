@@ -3,21 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
+
+import httpx
 
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import native_terminal_name
 from omnigent.harness_availability import HARNESS_TMUX_UNAVAILABLE, harness_launch_availability
 from omnigent.host.frames import CAP_CODEX_PLAN_AT_LAUNCH
+from omnigent.server.routes.sandbox_inference import configured_snapshot
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY
 from omnigent.stores.host_store import HostStore
 from omnigent.util.tmux_compat import MIN_TMUX_VERSION_HINT
 
 if TYPE_CHECKING:
+    from omnigent.runner.routing import RunnerRouter
     from omnigent.server.host_registry import HostRegistry
+
+_logger = logging.getLogger(__name__)
+# The runner may list the launch's models with Codex before it answers.
+_CODEX_MODEL_AVAILABILITY_TIMEOUT_S = 10.0
 
 
 async def validate_create_harness_readiness(
@@ -109,3 +118,60 @@ def require_codex_plan_launch_support(
             "omnigent on the host and reconnect it, or turn Plan mode off, then try again.",
             code=ErrorCode.CONFLICT,
         )
+
+
+async def require_codex_child_model_available(
+    conversation: Conversation,
+    *,
+    requested_model: str | None,
+    harness: str | None,
+    runner_router: RunnerRouter | None,
+) -> None:
+    """Refuse a Codex child whose requested model its runner's launch does not list.
+
+    Call after the child is persisted, so the runner can resolve its spec, and
+    only for an unbound launch, which the server has no model list for. An
+    undecided or failed check admits the child; its launch still falls back.
+    """
+    if (
+        requested_model is None
+        or conversation.model_override != requested_model
+        or native_terminal_name(harness) != "codex"
+        or configured_snapshot(conversation.inference_snapshot)
+    ):
+        return
+    from omnigent.server.routes._sessions.helpers import _get_runner_client
+
+    runner_client = await _get_runner_client(
+        conversation.id, runner_router, conversation=conversation
+    )
+    if runner_client is None:
+        return
+    try:
+        response = await runner_client.post(
+            f"/v1/sessions/{conversation.id}/codex-model-availability",
+            json={
+                "model": requested_model,
+                "terminal_launch_args": conversation.terminal_launch_args or [],
+            },
+            timeout=_CODEX_MODEL_AVAILABILITY_TIMEOUT_S,
+        )
+        result = response.json() if response.status_code == 200 else None
+    except (httpx.HTTPError, ConnectionError, ValueError):
+        _logger.warning(
+            "Codex model availability check failed for session %s",
+            conversation.id,
+            exc_info=True,
+        )
+        return
+    if not isinstance(result, dict) or result.get("available") is not False:
+        return
+    listed = result.get("models")
+    models = (
+        [model for model in listed if isinstance(model, str)] if isinstance(listed, list) else []
+    )
+    raise OmnigentError(
+        f"Model {requested_model!r} is not available for this agent's Codex launch. "
+        f"Available models: {', '.join(models)}.",
+        code=ErrorCode.INVALID_INPUT,
+    )

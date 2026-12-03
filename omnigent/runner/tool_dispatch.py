@@ -4168,7 +4168,10 @@ async def _execute_session_create(
         return json.dumps(denied)
     if resp.status_code >= 400:
         return json.dumps(
-            {"error": f"sys_session_create returned {resp.status_code}", "detail": resp.text[:200]}
+            {
+                "error": f"sys_session_create returned {resp.status_code}",
+                "detail": resp.text[:1000],
+            }
         )
     try:
         data = resp.json()
