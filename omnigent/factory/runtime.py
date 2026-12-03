@@ -584,7 +584,9 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
             )
-        fields = identity_create_fields(identity.session_overrides, explicit=explicit)
+        fields = identity_create_fields(
+            {**project.config, **identity.session_overrides}, explicit=explicit
+        )
         agent_id = fields.get("agent_id")
         if agent_id is None and "agent_id" not in explicit:
             agent_id = project.config.get("agent_id")

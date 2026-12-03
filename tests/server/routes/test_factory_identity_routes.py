@@ -22,7 +22,12 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.routes._session_create_validation import resolve_project_session_create
+from omnigent.server.schemas import ProjectSessionCreateRequest
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.session import bundle_files
 from tests.server.routes.test_factory_routes import (
     ALICE,
     AS_ALICE,
@@ -373,6 +378,98 @@ async def test_retired_identities_start_no_sessions_and_the_router_has_a_default
     ).status_code == 404
     pages = await client.get(_url(project_id), params={"limit": 1}, headers=AS_ALICE)
     assert pages.json()["next_cursor"] and pages.json()["router_identity_id"] == LEAD
+
+
+async def test_identity_start_inherits_project_launch_defaults(
+    board: Any, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, app, project_id = board
+    agent_id = uuid.uuid4().hex
+    bundle = f"{agent_id}/bundle"
+    LocalArtifactStore(str(tmp_path / "artifacts")).put(
+        bundle,
+        bundle_files(
+            {
+                "config.yaml": (
+                    b"spec_version: 1\nname: role\n"
+                    b"executor:\n  config:\n    harness: claude-native\n"
+                )
+            }
+        ),
+    )
+    app.state.factory.agent_store.create(agent_id, "role", bundle)
+    projects = SqlAlchemyProjectStore(db_uri)
+    projects.update(
+        project_id,
+        user_id=ALICE,
+        config={
+            "agent_id": agent_id,
+            "host_id": "saved-host",
+            "workspace": "/work/project",
+            "base_branch": "release",
+            "use_worktree": False,
+            "model": "project-model",
+            "effort": "high",
+        },
+    )
+    identity_id = await _create(
+        client,
+        project_id,
+        "Reviewer",
+        session_overrides={"use_worktree": True, "model": "identity-model"},
+    )
+    resolved: list[ProjectSessionCreateRequest] = []
+
+    async def create_on_host(request: Any, user_id: str, body: Any, **kwargs: Any) -> Any:
+        # Exercise real default validation without introducing a host transport fixture.
+        result = await resolve_project_session_create(
+            body=body,
+            user_id=user_id,
+            project_store=projects,
+            factory=app.state.factory,
+            source_session_id=kwargs.get("identity_source"),
+        )
+        resolved.append(result.body)
+        return SqlAlchemyConversationStore(db_uri).create_conversation(
+            agent_id=result.body.agent_id,
+            project_id=project_id,
+            workspace=result.body.workspace,
+        )
+
+    monkeypatch.setattr(app.state, "session_create", create_on_host)
+    started = await client.post(_url(project_id, f"/{identity_id}/session"), headers=AS_ALICE)
+    assert started.status_code == 200, started.text
+    assert started.json()["created"] is True
+    inherited = resolved[0]
+    assert (inherited.agent_id, inherited.host_id, inherited.workspace) == (
+        agent_id,
+        "saved-host",
+        "/work/project",
+    )
+    assert inherited.git is not None and inherited.git.base_branch == "release"
+    assert inherited.git.branch_name.startswith("worktree-")
+    assert len(bytes.fromhex(inherited.git.branch_name.removeprefix("worktree-"))) == 6
+    assert (inherited.model_override, inherited.reasoning_effort) == ("identity-model", "high")
+
+    explicit = await resolve_project_session_create(
+        body=ProjectSessionCreateRequest(
+            project_id=project_id,
+            project_identity_id=identity_id,
+            host_id="request-host",
+            workspace="/work/request",
+            git=None,
+            model_override="request-model",
+        ),
+        user_id=ALICE,
+        project_store=projects,
+        factory=app.state.factory,
+    )
+    assert (explicit.body.host_id, explicit.body.workspace, explicit.body.git) == (
+        "request-host",
+        "/work/request",
+        None,
+    )
+    assert explicit.body.model_override == "request-model"
 
 
 async def test_the_service_rechecks_levels_for_callers_that_skip_the_routes(

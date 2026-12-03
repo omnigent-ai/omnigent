@@ -7,6 +7,7 @@ every value. A field the request sets itself always wins.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Collection, Mapping
 from typing import Any
 
@@ -58,7 +59,9 @@ def identity_create_fields(
         fields.pop("permission_mode", None)
     if overrides.get("use_worktree") is True and "git" not in explicit:
         base_branch = overrides.get("base_branch")
-        fields["git"] = {"base_branch": base_branch} if base_branch else {}
+        fields["git"] = {"branch_name": f"worktree-{uuid.uuid4().hex[:12]}"}
+        if base_branch:
+            fields["git"]["base_branch"] = base_branch
     if fields.get("permission_mode") in APPROVAL_SKIPPING_PERMISSION_MODES:
         raise _invalid("An identity's sessions can't use a mode that skips approval")
     return fields
