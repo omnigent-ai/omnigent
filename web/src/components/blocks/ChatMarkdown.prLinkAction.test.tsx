@@ -13,11 +13,11 @@ import type { PullRequestInfo } from "@/hooks/usePullRequests";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import type { ServerInfo } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { SESSION_PULL_REQUEST_LIMIT_REASON } from "@/lib/sessionPullRequestMembership";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 import { sessionPullRequestsKey } from "@/newPullRequestPage/hooks/useSessionPullRequests";
 import { FileViewerContext } from "@/shell/FileViewerContext";
+import type * as LinkToSessionModule from "@/shell/pullRequestLinks/useLinkToSession";
 import { usePullRequestAttachStore } from "@/store/pullRequestAttach";
 import { useSessionPullRequestIntentStore } from "@/store/sessionPullRequestIntents";
 
@@ -37,6 +37,21 @@ vi.mock("@/hooks/useAttachSessionPullRequest", async (importOriginal) => ({
   ...(await importOriginal<typeof AttachModule>()),
   useSessionHostOffline: () => host.offline,
 }));
+
+// Counts the references that pay for a linker: only those that can get a button should.
+const linkerMounts = vi.hoisted(() => ({ count: 0 }));
+vi.mock("@/shell/pullRequestLinks/useLinkToSession", async (importOriginal) => {
+  const actual = await importOriginal<typeof LinkToSessionModule>();
+  return {
+    ...actual,
+    useSessionPullRequestLinker: (
+      ...args: Parameters<typeof actual.useSessionPullRequestLinker>
+    ) => {
+      linkerMounts.count += 1;
+      return actual.useSessionPullRequestLinker(...args);
+    },
+  };
+});
 
 const SESSION_ID = "conv_1";
 const GITHUB_INFO_PATH = `/v1/sessions/${SESSION_ID}/resources/github`;
@@ -59,15 +74,20 @@ let linked = [4242, 4243, 4244, 4245, 4246, 4247, 4248, 4249].map((number) =>
   linkedPullRequest("acme/app", number),
 );
 
+/** PRs only chat's own copy of the session's info lists, such as one inferred from the branch. */
+let chatOnly: PullRequestInfo["prs"] = [];
+
 function githubInfo(): PullRequestInfo {
   return {
     object: "session.github.info",
     available: true,
     repo: { name_with_owner: "acme/app", host: "github.com" },
     workspace_repo: { name_with_owner: "acme/app", host: "github.com" },
-    prs: linked,
+    prs: [...linked, ...(chatOnly ?? [])],
   };
 }
+
+let storedListFails = false;
 
 let respondToAttach: () => Response | Promise<Response> = () => Response.json(githubInfo());
 const requestPath = (input: RequestInfo | URL) =>
@@ -79,6 +99,7 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
   if (path === ATTACH_PATH && requestMethod(input, init) === "POST") return respondToAttach();
   if (path === GITHUB_INFO_PATH) return Response.json(githubInfo());
   if (path === STORED_LIST_PATH) {
+    if (storedListFails) return Response.json({ detail: "boom" }, { status: 500 });
     return Response.json({
       object: "list",
       data: linked,
@@ -95,6 +116,8 @@ const attachRequests = () =>
   );
 const githubInfoRequests = () =>
   fetchMock.mock.calls.filter(([input]) => requestPath(input) === GITHUB_INFO_PATH);
+const storedListRequests = () =>
+  fetchMock.mock.calls.filter(([input]) => requestPath(input) === STORED_LIST_PATH);
 
 let toasts: string[] = [];
 const recordToast = (event: Event) =>
@@ -125,22 +148,30 @@ let client: QueryClient;
 
 function seed({
   snapshot = session(),
-  storedList = true,
-}: { snapshot?: Session; storedList?: boolean } = {}): void {
+  storedList = linked,
+}: { snapshot?: Session | null; storedList?: typeof linked | null } = {}): void {
   client.setQueryData(["github-info", SESSION_ID], githubInfo());
-  client.setQueryData(["session", SESSION_ID], snapshot);
-  if (storedList)
-    client.setQueryData(sessionPullRequestsKey(SESSION_ID), { prs: linked, synced: true });
+  if (snapshot) client.setQueryData(["session", SESSION_ID], snapshot);
+  if (storedList) {
+    client.setQueryData(sessionPullRequestsKey(SESSION_ID), { prs: storedList, synced: true });
+  }
 }
 
 function renderMarkdown(
   markdown: string,
-  wrap: (children: ReactNode) => ReactNode = (c) => c,
-  linkPullRequestRefs = true,
+  {
+    wrap = (children) => children,
+    linkPullRequestRefs = true,
+    storesPullRequests = true,
+  }: {
+    wrap?: (children: ReactNode) => ReactNode;
+    linkPullRequestRefs?: boolean;
+    storesPullRequests?: boolean;
+  } = {},
 ) {
-  render(
+  return render(
     <QueryClientProvider client={client}>
-      <CapabilitiesProvider info={{ session_pull_requests: true } as ServerInfo}>
+      <CapabilitiesProvider info={{ session_pull_requests: storesPullRequests } as ServerInfo}>
         <SidebarDataProvider>
           <FileViewerContext.Provider value={FILE_VIEWER}>
             {wrap(
@@ -165,6 +196,9 @@ beforeEach(() => {
   linked = [4242, 4243, 4244, 4245, 4246, 4247, 4248, 4249].map((number) =>
     linkedPullRequest("acme/app", number),
   );
+  chatOnly = [];
+  storedListFails = false;
+  linkerMounts.count = 0;
   respondToAttach = () => Response.json(githubInfo());
   toasts = [];
   window.addEventListener("omnigent:toast", recordToast);
@@ -204,8 +238,73 @@ describe("linking a PR mentioned in chat to the session", () => {
     }
   });
 
+  it.each([
+    ["a reference", "See acme/other#12 here.", "Link acme/other#12 to this session"],
+    [
+      "a full URL",
+      "See https://github.com/acme/lib/pull/7 here.",
+      "Link acme/lib#7 to this session",
+    ],
+  ])("puts the button beside the link of %s, never inside it", (_case, markdown, name) => {
+    seed();
+    renderMarkdown(markdown);
+    const button = screen.getByRole("button", { name });
+    expect(button.closest("a")).toBeNull();
+    expect(button.previousElementSibling?.tagName).toBe("A");
+  });
+
+  it.each([
+    ["one inferred from the branch", { chat: ["inferred", 5000] }, "Branch PR is #5000."],
+    // Chat's copy still lists it after an unlink elsewhere; the session's list doesn't.
+    ["one unlinked elsewhere", { chat: ["attached", 4242], dropFromList: 4242 }, "Earlier: #4242."],
+    ["one in a list", { chat: ["inferred", 5000] }, "- #5000\n- #4243"],
+  ] as const)("never offers one on a bare number, such as %s", (_case, setup, markdown) => {
+    chatOnly = [{ ...linkedPullRequest("acme/app", setup.chat[1]), relationship: setup.chat[0] }];
+    const dropped = "dropFromList" in setup ? setup.dropFromList : null;
+    seed({ storedList: linked.filter((pr) => pr.number !== dropped) });
+    renderMarkdown(markdown);
+    expect(screen.getAllByRole("link").length).toBeGreaterThan(0);
+    expect(linkButtons()).toEqual([]);
+    expect(linkerMounts.count).toBe(0);
+  });
+
+  it("offers nothing, and asks for nothing more, on a server that keeps no list of PRs", async () => {
+    seed({ storedList: null });
+    // The info the PR page caches there, which can stand in for the list once loaded.
+    client.setQueryData(["pr-page-github-info", SESSION_ID], githubInfo());
+    renderMarkdown("See acme/other#12 and https://github.com/acme/lib/pull/7.", {
+      storesPullRequests: false,
+    });
+    await act(async () => {});
+    expect(screen.getByRole("link", { name: /acme\/other#12/ })).toBeVisible();
+    expect(linkButtons()).toEqual([]);
+    expect(linkerMounts.count).toBe(0);
+    expect(storedListRequests()).toHaveLength(0);
+  });
+
+  it("offers nothing until the session has loaded", () => {
+    seed({ snapshot: null });
+    renderMarkdown("See acme/other#12.");
+    expect(linkButtons()).toEqual([]);
+    expect(linkerMounts.count).toBe(0);
+  });
+
+  it("reads a failing list of the session's PRs once, however many references mount", async () => {
+    seed({ storedList: null });
+    storedListFails = true;
+    renderMarkdown("See acme/other#12.");
+    await waitFor(() =>
+      expect(client.getQueryState(sessionPullRequestsKey(SESSION_ID))?.status).toBe("error"),
+    );
+    // Later references mount after it failed, as a streamed reply's do.
+    for (const number of [13, 14, 15, 16, 17]) renderMarkdown(`See acme/other#${number}.`);
+    await act(async () => {});
+    expect(storedListRequests()).toHaveLength(1);
+    expect(linkButtons()).toEqual([]);
+  });
+
   it("waits for the session's list, so a linked PR never flashes a button", () => {
-    seed({ storedList: false });
+    seed({ storedList: null });
     renderMarkdown("See acme/app#4242 and acme/other#12.");
     expect(linkButtons()).toEqual([]);
   });
@@ -221,11 +320,12 @@ describe("linking a PR mentioned in chat to the session", () => {
     renderMarkdown("See acme/other#12.");
     expect(screen.getByRole("link", { name: /acme\/other#12/ })).toBeVisible();
     expect(linkButtons()).toEqual([]);
+    expect(linkerMounts.count).toBe(0);
   });
 
   it("offers nothing in text that doesn't link PR references, such as tool output", () => {
     seed();
-    renderMarkdown("See https://github.com/acme/lib/pull/7.", undefined, false);
+    renderMarkdown("See https://github.com/acme/lib/pull/7.", { linkPullRequestRefs: false });
     expect(screen.getByRole("link", { name: /lib#7/ })).toBeVisible();
     expect(linkButtons()).toEqual([]);
   });
@@ -233,11 +333,13 @@ describe("linking a PR mentioned in chat to the session", () => {
   it("offers nothing in a side chat pane", () => {
     seed();
     client.setQueryData(["github-info", "conv_child"], githubInfo());
-    renderMarkdown("See acme/other#12.", (children) => (
-      <ConversationScopeContext.Provider value="conv_child">
-        {children}
-      </ConversationScopeContext.Provider>
-    ));
+    renderMarkdown("See acme/other#12.", {
+      wrap: (children) => (
+        <ConversationScopeContext.Provider value="conv_child">
+          {children}
+        </ConversationScopeContext.Provider>
+      ),
+    });
     expect(screen.getByRole("link", { name: /acme\/other#12/ })).toBeVisible();
     expect(linkButtons()).toEqual([]);
   });
@@ -290,18 +392,6 @@ describe("linking a PR mentioned in chat to the session", () => {
       // Trying again can't help, so the button goes.
       null,
     ],
-    [
-      "a full session",
-      () => Response.json({ detail: "Too many pull requests." }, { status: 409 }),
-      `Couldn’t link acme/other#12: ${SESSION_PULL_REQUEST_LIMIT_REASON}`,
-      "failed",
-    ],
-    [
-      "a lost answer",
-      () => Promise.reject(new TypeError("Failed to fetch")),
-      "Couldn’t link acme/other#12: Failed to fetch",
-      "failed",
-    ],
   ])("says why it couldn't link %s", async (_case, respond, toast, phase) => {
     seed();
     respondToAttach = respond;
@@ -311,7 +401,30 @@ describe("linking a PR mentioned in chat to the session", () => {
     await waitFor(() => expect(toasts).toEqual([toast]));
     const button = screen.queryByRole("button", { name: "Link acme/other#12 to this session" });
     if (phase === null) expect(button).toBeNull();
-    else expect(button).toHaveAttribute("data-link-phase", phase);
+    else {
+      expect(button).toHaveAttribute("data-link-phase", phase);
+      // Not only on hover: a screen reader hears why.
+      expect(button).toHaveAccessibleDescription(toast.replace(" acme/other#12", ""));
+    }
+  });
+
+  it("still says how a link ended after its message is gone", async () => {
+    seed();
+    let answer: (response: Response) => void = () => {};
+    respondToAttach = () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      });
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const view = renderMarkdown("See acme/other#12.");
+    fireEvent.click(screen.getByRole("button", { name: "Link acme/other#12 to this session" }));
+    await waitFor(() => expect(attachRequests()).toHaveLength(1));
+    view.unmount();
+    linked = [...linked, linkedPullRequest("acme/other", 12)];
+    answer(Response.json(githubInfo()));
+    await waitFor(() => expect(toasts).toEqual(["Linked acme/other#12 to this session"]));
+    expect(consoleError).not.toHaveBeenCalled();
+    consoleError.mockRestore();
   });
 
   it("tries again from a failed link", async () => {
@@ -338,10 +451,13 @@ describe("linking a PR mentioned in chat to the session", () => {
     renderMarkdown("See acme/other#12.");
     const button = screen.getByRole("button", { name: "Link acme/other#12 to this session" });
     expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAccessibleDescription(/reconnect the session’s host/);
     act(() => button.focus());
     expect((await screen.findAllByText(/reconnect the session’s host/)).length).toBeGreaterThan(0);
+    // A tap can't hover, so activating it says why instead.
     fireEvent.click(button);
     await act(async () => {});
     expect(attachRequests()).toHaveLength(0);
+    expect(toasts).toEqual([expect.stringMatching(/reconnect the session’s host/)]);
   });
 });

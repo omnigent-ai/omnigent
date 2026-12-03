@@ -4,7 +4,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertCircleIcon, LinkIcon, Loader2Icon } from "lucide-react";
 import type React from "react";
-import { useContext } from "react";
+import { useContext, useId } from "react";
 
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { showToast } from "@/components/ui/toast";
@@ -12,9 +12,11 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { useCanChangePullRequests } from "@/hooks/usePermissions";
 import { pullRequestInfoQueryKey } from "@/hooks/usePullRequests";
 import { useSession } from "@/hooks/useSession";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { cn } from "@/lib/utils";
 import { pullRequestShortLabel } from "@/shell/attachPullRequestItems";
+import { storesSessionPullRequests } from "@/newPullRequestPage/hooks/useSessionPullRequests";
 import { useFileViewerConversationId } from "@/shell/FileViewerContext";
 import {
   chatLinkOutcomeMessage,
@@ -35,7 +37,7 @@ export function LinkablePullRequestReference({
   const scoped = useContext(ConversationScopeContext);
   const sessionId = useFileViewerConversationId();
   const offered = scoped === null && !!sessionId && !isTempConvId(sessionId);
-  // The wrapper stays put whether or not the button shows, so the link never remounts.
+  // Always wrapped, so the link never remounts.
   return (
     <span className="group/prref">
       {children}
@@ -46,7 +48,9 @@ export function LinkablePullRequestReference({
 
 function SessionLinkGate({ sessionId, url }: { sessionId: string; url: string }) {
   const { session } = useSession(sessionId);
-  if (!session || !chatOffersPullRequestLinks(session)) return null;
+  // Without the server's list, only chat's info could say what's linked, and it counts branch PRs.
+  const storesList = storesSessionPullRequests(useServerInfo());
+  if (!storesList || !session || !chatOffersPullRequestLinks(session)) return null;
   return <OwnerLinkGate sessionId={sessionId} url={url} />;
 }
 
@@ -58,7 +62,8 @@ function OwnerLinkGate({ sessionId, url }: { sessionId: string; url: string }) {
 
 function ChatPullRequestLinkButton({ sessionId, url }: { sessionId: string; url: string }) {
   const queryClient = useQueryClient();
-  const linker = useSessionPullRequestLinker(sessionId);
+  const linker = useSessionPullRequestLinker(sessionId, { retryOnMount: false });
+  const descriptionId = useId();
   const state = linker.stateOf(url);
   if (
     !chatShowsLinkButton({
@@ -83,6 +88,7 @@ function ChatPullRequestLinkButton({ sessionId, url }: { sessionId: string; url:
         : availability.available
           ? action
           : availability.reason;
+  const described = tooltip !== action;
   const Icon = pending ? Loader2Icon : failed ? AlertCircleIcon : LinkIcon;
   const linkAndReport = async () => {
     const outcome = await linker.link(url);
@@ -106,13 +112,16 @@ function ChatPullRequestLinkButton({ sessionId, url }: { sessionId: string; url:
             aria-label={action}
             aria-disabled={!runnable || undefined}
             aria-busy={pending || undefined}
+            aria-describedby={described ? descriptionId : undefined}
             data-link-phase={pending ? "linking" : failed ? "failed" : "idle"}
-            onClick={runnable ? () => void linkAndReport() : undefined}
+            // A tap can't hover for the tooltip, so a button that can't link says why instead.
+            onClick={
+              runnable ? () => void linkAndReport() : pending ? undefined : () => showToast(tooltip)
+            }
             className={cn(
-              // Space is kept for it, so the text doesn't move when it appears on hover; no text
-              // of its own, so selecting or copying the PR's number never takes it along.
+              // Kept space, so hovering moves no text; no text, so copying the number skips it.
               "ml-[0.15em] inline-flex size-[1.1em] select-none items-center justify-center rounded-sm align-[-0.2em] text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
-              // Hidden buttons don't take a click; touch screens never hover, so they always show it.
+              // Hidden, it takes no click; touch can't hover, so there it always shows.
               "pointer-events-none opacity-0 group-hover/prref:pointer-events-auto group-hover/prref:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100",
               (pending || failed) && "pointer-events-auto opacity-100",
               runnable ? "cursor-pointer hover:bg-muted hover:text-foreground" : "cursor-default",
@@ -123,6 +132,11 @@ function ChatPullRequestLinkButton({ sessionId, url }: { sessionId: string; url:
             <Icon aria-hidden className={cn("size-[0.85em]", pending && "animate-spin")} />
           </button>
         </TooltipTrigger>
+        {described && (
+          <span id={descriptionId} className="sr-only">
+            {tooltip}
+          </span>
+        )}
         <TooltipContent>{tooltip}</TooltipContent>
       </Tooltip>
     </TooltipProvider>

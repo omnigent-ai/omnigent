@@ -197,7 +197,7 @@ export async function fetchSessionPullRequests(
 export function useSessionPullRequests(
   rawConversationId: string | undefined,
   live?: Pick<PullRequestInfo, "tracking_available" | "prs"> | null,
-  { enabled = true }: { enabled?: boolean } = {},
+  { enabled = true, retryOnMount = true }: { enabled?: boolean; retryOnMount?: boolean } = {},
 ) {
   // A `temp:*` id (navigate-first new-chat window) has no server session.
   const conversationId = isTempConvId(rawConversationId) ? undefined : rawConversationId;
@@ -210,6 +210,7 @@ export function useSessionPullRequests(
     queryFn: () => fetchSessionPullRequests(conversationId!),
     enabled: enabled && !!conversationId && stored && !sessionFree,
     staleTime: 30_000,
+    retryOnMount,
   });
   const liveUrls = live?.tracking_available ? live.prs?.map((pr) => pr.url).join("\n") : undefined;
   const storedUrls = query.data?.prs.map((pr) => pr.url).join("\n");

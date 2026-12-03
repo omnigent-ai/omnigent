@@ -576,25 +576,27 @@ function PullRequestRefLink({
   const { data } = usePullRequestInfoSnapshot(scopedConversationId ?? fileViewerConversationId);
   const url = data ? pullRequestRefUrl(pullRequestRef, data) : null;
   if (!url) return <span className={className}>{children}</span>;
-  return (
-    <LinkablePullRequestReference url={url}>
-      <a
-        {...props}
-        href={url}
-        target="_blank"
-        rel="noopener noreferrer"
-        className={cn(STREAMDOWN_LINK_CLASS, className)}
-        title={title ?? url}
-        data-streamdown="link"
-        onClick={(event) => {
-          props.onClick?.(event);
-          followLinkWithPopupFallback(event, url, fileViewerConversationId);
-        }}
-      >
-        <PullRequestLinkLabel>{children}</PullRequestLinkLabel>
-      </a>
-    </LinkablePullRequestReference>
+  const link = (
+    <a
+      {...props}
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className={cn(STREAMDOWN_LINK_CLASS, className)}
+      title={title ?? url}
+      data-streamdown="link"
+      onClick={(event) => {
+        props.onClick?.(event);
+        followLinkWithPopupFallback(event, url, fileViewerConversationId);
+      }}
+    >
+      <PullRequestLinkLabel>{children}</PullRequestLinkLabel>
+    </a>
   );
+  // A bare `#N` resolves only through chat's copy of the session's PRs, which counts branch PRs
+  // and can lag the session's list, so it never offers a link.
+  if (pullRequestRef.repo === null && !pullRequestRef.afterWord) return link;
+  return <LinkablePullRequestReference url={url}>{link}</LinkablePullRequestReference>;
 }
 
 /** Right-click menu that copies the path a file link names. */

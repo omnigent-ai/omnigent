@@ -73,13 +73,20 @@ export interface SessionPullRequestLinker {
 /**
  * @param readsStoredList - False where another view already reads the session's stored list, so
  *   this one only follows it: mounting a second reader would read a failed list again.
+ * @param retryOnMount - False where many readers mount, so a failed list isn't read per mount.
  */
 export function useSessionPullRequestLinker(
   sessionId: string,
-  { readsStoredList = true }: { readsStoredList?: boolean } = {},
+  {
+    readsStoredList = true,
+    retryOnMount = true,
+  }: { readsStoredList?: boolean; retryOnMount?: boolean } = {},
 ): SessionPullRequestLinker {
   const access = useLinkPullRequestAvailability(sessionId);
-  const storedRead = useSessionPullRequests(sessionId, undefined, { enabled: readsStoredList });
+  const storedRead = useSessionPullRequests(sessionId, undefined, {
+    enabled: readsStoredList,
+    retryOnMount,
+  });
   // An older server keeps no list; the session's live info, if loaded, has it.
   const live = useCachedSessionInfo(sessionId)?.prs;
   // A link or unlink asked for here shows at once, before the server's list does.

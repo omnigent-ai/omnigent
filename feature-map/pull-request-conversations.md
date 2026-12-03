@@ -70,7 +70,8 @@ together in Comments.
   is followed by a **Link <repo>#<n> to this session** icon button, shown on hover, focus or
   touch, that links it and confirms with a toast; it is greyed with the reason while the
   session's host is away, and absent for editors, viewers, archived sessions, side chats and
-  sub-agents.
+  sub-agents. A bare `#1234` never gets one, nor does anything on a server without the session's
+  stored PR list. GitHub Enterprise PR URLs get none, since chat doesn't know those hosts.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 
