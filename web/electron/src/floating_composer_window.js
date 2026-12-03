@@ -289,6 +289,8 @@ function createFloatingComposerController(deps) {
       const focused = focusedWindow === panel;
       if (polledFocus.get(panel) === focused) continue;
       polledFocus.set(panel, focused);
+      // TEMP DEBUG (remove before merge): one line per poll transition.
+      console.log(`[floating-debug] poll transition focused=${focused} fading=${fades.has(panel)}`);
       // A fade still running sets its own resting opacity when it ends.
       if (!fades.has(panel)) {
         panel.setOpacity(focused ? 1 : FLOATING_COMPOSER_UNFOCUSED_OPACITY);
