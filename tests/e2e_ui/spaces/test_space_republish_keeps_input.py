@@ -1,10 +1,4 @@
-"""E2E: publishing a newer version of a space keeps what the viewer is typing.
-
-A space frame the viewer has used keeps running the version on screen. The new version
-waits behind a "New version available" notice until the viewer chooses Reload, which
-clears the frame. The publish happens through the server while the frame watches a
-collection, so the change reaches the page the way it does in a real session.
-"""
+"""E2E: real iframe focus preserves a draft across server republish until Reload."""
 
 from __future__ import annotations
 
