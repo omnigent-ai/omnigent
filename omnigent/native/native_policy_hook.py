@@ -57,6 +57,16 @@ _EVALUATE_POLICY_HELD_POLL_FLOOR_S = 10.0
 # mid-poll. A timeout is deliberately absent: a ReadTimeout fires only
 # after the server held the poll for the whole read budget.
 _HELD_POLL_SEVER_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError)
+# Transport errors of a server that is unreachable or dropped the connection
+# (a restart, a network blip, a front door recycling): waited out within
+# :data:`_EVALUATE_POLICY_RETRY_BUDGET_S` instead of failing closed at once.
+_UNREACHABLE_OR_TORN_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.RemoteProtocolError,
+)
 
 # Hook event names that gate tool execution and therefore carry policy
 # meaning. ``PreToolUse`` fires before the tool runs (can block);
@@ -647,7 +657,8 @@ def post_evaluate_with_retry(
     POST to the Omnigent policy evaluate endpoint, retrying on transient errors.
 
     Retries on explicit 429 and 5xx HTTP responses and connection-level errors
-    (:class:`httpx.ConnectError`, :class:`httpx.ConnectTimeout`) within
+    (:data:`_UNREACHABLE_OR_TORN_ERRORS`: the server could not be reached, or
+    a restart or network blip dropped the connection) within
     :data:`_EVALUATE_POLICY_RETRY_BUDGET_S`. Returns the successful response,
     or ``None`` if the budget is exhausted or a non-retryable error occurs.
     A 429 ``Retry-After`` hint takes precedence over exponential backoff but
@@ -809,22 +820,29 @@ def post_evaluate_with_retry(
         except httpx.HTTPError as exc:
             last_error = f"request error: {exc}"
             # A connection the gateway tore down after holding the poll is a
-            # sever: the same id re-parks the elicitation. Anything else
-            # mid-stream (a ReadTimeout means the ask itself timed out) is final.
+            # sever: the same id re-parks the elicitation. One dropped at once
+            # is a restart or network blip, waited out within the budget.
+            # Anything else (a ReadTimeout means the ask itself timed out) is final.
             held_poll_severed = (
                 isinstance(exc, _HELD_POLL_SEVER_ERRORS)
                 and time.monotonic() - attempt_started >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
             )
-            if not held_poll_severed:
+            if held_poll_severed:
+                print(
+                    f"omnigent {hook_label}: held poll severed by the gateway; re-parking: {exc}",
+                    file=sys.stderr,
+                )
+            elif isinstance(exc, _UNREACHABLE_OR_TORN_ERRORS):
+                print(
+                    f"omnigent {hook_label}: Omnigent connection dropped; retrying: {exc}",
+                    file=sys.stderr,
+                )
+            else:
                 print(
                     f"omnigent {hook_label}: Omnigent request failed: {exc}",
                     file=sys.stderr,
                 )
                 return None, last_error
-            print(
-                f"omnigent {hook_label}: held poll severed by the gateway; re-parking: {exc}",
-                file=sys.stderr,
-            )
         if held_poll_severed:
             # The re-park mechanism working as intended, not a transient fault:
             # the budget and backoff are for fast failures, and the accepted

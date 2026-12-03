@@ -16189,12 +16189,15 @@ async def test_hook_evaluate_endpoint_fails_closed_on_unreachable_upstream(
     [
         httpx.ConnectError("[Errno 8] nodename nor servname provided, or not known"),
         httpx.ConnectTimeout("connect timed out"),
+        httpx.ReadError("[Errno 104] Connection reset by peer"),
+        httpx.WriteError("[Errno 32] Broken pipe"),
+        httpx.RemoteProtocolError("Server disconnected without sending a response."),
     ],
 )
 async def test_hook_evaluate_endpoint_retries_connect_failures_within_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _policy_retry_clock: Mock, error: Exception
 ) -> None:
-    """A prompt survives a connection failure lasting beyond three attempts."""
+    """A prompt survives an unreachable server or dropped connections beyond three attempts."""
     client = _ScriptedPolicyClient(error, error, error, {"result": "POLICY_ACTION_ALLOW"})
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
     try:
@@ -16258,7 +16261,7 @@ async def test_hook_evaluate_endpoint_exhausts_connect_retry_budget(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
-    [401, httpx.RequestError("no auth token"), httpx.ReadError("torn poll")],
+    [401, httpx.RequestError("no auth token"), httpx.ReadTimeout("ask timed out")],
 )
 async def test_hook_evaluate_endpoint_preserves_non_connect_retries(
     tmp_path: Path,
@@ -16266,7 +16269,7 @@ async def test_hook_evaluate_endpoint_preserves_non_connect_retries(
     _policy_retry_clock: Mock,
     failure: int | Exception,
 ) -> None:
-    """Client-error, auth and held-poll failures retain the existing three attempts."""
+    """Client-error, auth and read-timeout failures retain the existing three attempts."""
     client = _ScriptedPolicyClient(failure)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
     try:
@@ -16308,6 +16311,45 @@ async def test_hook_evaluate_endpoint_waits_out_a_restarting_server(
             10,
             10,
         ]
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sever", [504, httpx.ReadError("gateway severed the poll")], ids=["504", "torn"]
+)
+async def test_hook_evaluate_endpoint_reparks_an_approval_poll_a_gateway_cut_off(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _policy_retry_clock: Mock,
+    sever: int | Exception,
+) -> None:
+    """An approval the server held past the budget is re-posted, not asked again.
+
+    A front door caps a request at 300s, longer than the 180s wait budget, so
+    a budget counted from the first POST failed the first cut-off poll at once.
+    """
+    held_s = 300.0
+
+    class _HeldPolicyPolls(_ScriptedPolicyClient):
+        """The first two POSTs are held for the gateway's whole cap, then cut off."""
+
+        async def post(self, url: str, json: dict[str, object] | None = None) -> SimpleNamespace:
+            if self.calls < 2:
+                _policy_retry_clock.monotonic.return_value += held_s
+            return await super().post(url, json)
+
+    client = _HeldPolicyPolls(sever, sever, {"result": "POLICY_ACTION_ALLOW"})
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    try:
+        body = await asyncio.to_thread(
+            _relay_request_raw, bridge_dir, "/hook/claude/evaluate-policy", _PRE_TOOL_USE_PAYLOAD
+        )
+        assert body == "", f"the approved call must not prompt again, got {body!r}"
+        assert client.calls == 3
+        assert [call.args[0] for call in _policy_retry_clock.sleep.call_args_list] == [1, 1]
+        assert len({body["_omnigent_elicitation_id"] for body in client.bodies if body}) == 1
     finally:
         relay.close()
 

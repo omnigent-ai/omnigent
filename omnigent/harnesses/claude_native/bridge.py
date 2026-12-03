@@ -9084,12 +9084,13 @@ def _tool_relay_handler_factory(
             # Heavy policy imports stay off this module's import path (hook
             # subprocesses import it); the relay runs inside the runner
             # process where these modules are already loaded.
-            import httpx
-
             from omnigent.native.native_policy_hook import (
+                _EVALUATE_POLICY_HELD_POLL_FLOOR_S,
                 _EVALUATE_POLICY_RETRY_BUDGET_S,
                 _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S,
                 _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                _HELD_POLL_SEVER_ERRORS,
+                _UNREACHABLE_OR_TORN_ERRORS,
                 evaluation_response_to_hook_output,
                 fail_ask_hook_output,
                 hook_payload_to_evaluation_request,
@@ -9132,7 +9133,9 @@ def _tool_relay_handler_factory(
             last_error: str | None = None
             attempts = 0
             non_connect_failures = 0
-            deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
+            # The wait budget runs from the first failure of the current outage,
+            # so an approval the server held for a long time still gets all of it.
+            deadline: float | None = None
             backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
             retry_delay = 0.4
             while non_connect_failures < 3:
@@ -9140,6 +9143,7 @@ def _tool_relay_handler_factory(
                     time.sleep(retry_delay)
                 attempts += 1
                 retry_delay = 0.4
+                attempt_started = time.monotonic()
                 future = asyncio.run_coroutine_threadsafe(
                     policy_client.post(url, json=request_body), loop
                 )
@@ -9147,32 +9151,38 @@ def _tool_relay_handler_factory(
                     resp = future.result(timeout=86400.0)
                 except Exception as exc:  # noqa: BLE001 — shaped fail-closed below
                     last_error = str(exc).strip() or type(exc).__name__
-                    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-                        # Resolver failures can outlast three quick attempts.
-                        if time.monotonic() + backoff_s >= deadline:
-                            break
-                        retry_delay = backoff_s
-                        backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
-                    else:
-                        non_connect_failures += 1
-                    continue
-                if resp.status_code != HTTPStatus.OK:
+                    # An unreachable server, or a connection a restart or network
+                    # blip tore down, is waited out instead of asking the user.
+                    transient = isinstance(exc, _UNREACHABLE_OR_TORN_ERRORS)
+                    severed = isinstance(exc, _HELD_POLL_SEVER_ERRORS)
+                else:
+                    if resp.status_code == HTTPStatus.OK:
+                        try:
+                            verdict = json.loads(resp.content)
+                        except (ValueError, TypeError):
+                            last_error = "malformed EvaluationResponse body"
+                        break
                     last_error = f"server returned HTTP {resp.status_code}"
-                    if resp.status_code == HTTPStatus.TOO_MANY_REQUESTS or resp.status_code >= 500:
-                        # A restarting or overloaded server: wait it out like a
-                        # connect error instead of asking the user.
-                        if time.monotonic() + backoff_s >= deadline:
-                            break
-                        retry_delay = backoff_s
-                        backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
-                    else:
-                        non_connect_failures += 1
+                    # A restarting or overloaded server is waited out the same way.
+                    transient = (
+                        resp.status_code == HTTPStatus.TOO_MANY_REQUESTS or resp.status_code >= 500
+                    )
+                    severed = resp.status_code >= 500
+                if not transient:
+                    non_connect_failures += 1
                     continue
-                try:
-                    verdict = json.loads(resp.content)
-                except (ValueError, TypeError):
-                    last_error = "malformed EvaluationResponse body"
-                break
+                now = time.monotonic()
+                if deadline is None or (
+                    severed and now - attempt_started >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
+                ):
+                    # A new outage, or a held approval poll a gateway cut off:
+                    # re-POST the same id soon, with the whole budget ahead.
+                    deadline = now + _EVALUATE_POLICY_RETRY_BUDGET_S
+                    backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
+                if now + backoff_s >= deadline:
+                    break
+                retry_delay = backoff_s
+                backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
             if not isinstance(verdict, dict) or not verdict.get("result"):
                 _logger.warning(
                     "policy_eval_relay_failure: session=%s hook_event=%s "

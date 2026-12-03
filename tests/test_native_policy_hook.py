@@ -1120,6 +1120,62 @@ def test_post_evaluate_with_retry_fast_5xx_still_exhausts_the_budget(
     assert 2 <= len(posts) <= 25, "retried within the budget, then gave up"
 
 
+@pytest.mark.parametrize(
+    ("error_type", "recovers"),
+    [
+        (httpx.ReadError, True),
+        (httpx.WriteError, True),
+        (httpx.RemoteProtocolError, True),
+        (httpx.ReadTimeout, False),
+    ],
+)
+def test_post_evaluate_with_retry_waits_out_a_dropped_connection(
+    monkeypatch: pytest.MonkeyPatch, error_type: type[httpx.TransportError], recovers: bool
+) -> None:
+    """A connection a restart or network blip drops at once is retried, not failed closed.
+
+    A read timeout still ends the attempt: the server held the poll that long.
+    """
+    sleeps: list[float] = []
+    monkeypatch.setattr(native_policy_hook.time, "sleep", sleeps.append)
+    bodies: list[dict[str, object]] = []
+    ok = httpx.Response(
+        200,
+        text='{"result":"POLICY_ACTION_ALLOW"}',
+        request=httpx.Request("POST", "https://ap/x"),
+    )
+
+    class _Client:
+        def __init__(self, *, headers: dict[str, str], timeout: object, **_kwargs: object) -> None:
+            del headers, timeout
+
+        def __enter__(self) -> _Client:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            del args
+
+        def post(self, url: str, *, json: dict[str, object]) -> httpx.Response:
+            bodies.append(json)
+            if len(bodies) > 2:
+                return ok
+            raise error_type("connection dropped", request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", _Client)
+
+    resp, error = post_evaluate_with_retry(
+        "https://ap/x", {}, {"event": {}}, 86400.0, "evaluate-policy hook"
+    )
+
+    if recovers:
+        assert (resp, error) == (ok, None)
+        assert sleeps == [1.0, 2.0]
+        assert len({body["_omnigent_elicitation_id"] for body in bodies}) == 1
+    else:
+        assert resp is None and error is not None
+        assert len(bodies) == 1
+
+
 def test_post_evaluate_with_retry_reauths_on_403_invalid_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
