@@ -182,6 +182,8 @@ main()
 from omnigent.host import connect
 connect.configured_harness_map = dict
 connect.gateway_inference_map = dict
+# Keep automatic native catalog subprocesses out of this pagination test.
+connect.HostProcess._ensure_model_options_prewarm = lambda self: None
 from omnigent.host._daemon_entry import main
 main()
 """
@@ -201,7 +203,7 @@ main()
             base_env=base_env,
             command=[sys.executable, "-c", host_bootstrap, "--server", base_url],
             ready=lambda started: started.wait_online(client),
-        ),
+        ) as host,
     ):
         # Imports append items synchronously; no runner, native CLI or model turn is launched.
         imported_ids = {_import_four_item_session(client) for _ in range(2)}
@@ -242,6 +244,11 @@ main()
         assert first_ids | second_ids == imported_ids
         reads = [json.loads(line) for line in reads_path.read_text().splitlines()]
         assert reads == [{"limit": 30, "after": None}, {"limit": 30, "after": cursor}]
+        cache_dir = host.home / ".omnigent" / "cache"
+        for directory in ("codex-model-probe", "model-catalogs"):
+            assert not (cache_dir / directory).exists(), (
+                f"Unexpected native probe cache: {directory}"
+            )
 
 
 def test_resolve_agent_raises_on_stalled_listing() -> None:
