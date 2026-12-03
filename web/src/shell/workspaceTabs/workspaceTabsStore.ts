@@ -97,6 +97,20 @@ export function isBatchClosable(tab: WorkspaceTabRecord): boolean {
   return !isPinnedTab(tab) && (isUnknownTab(tab) || tab.binding?.kind !== "terminal");
 }
 
+/** The New tab page's apps, where Switch app takes a tab. */
+export const NEW_TAB_PAGE: WorkspacePlace = { kind: "new" };
+export const SHOWS_NEW_TAB_PAGE_REASON = "This tab already shows the New tab page.";
+
+/**
+ * Why `tab` can't step back to the New tab page in place: it already shows it, or it's bound to
+ * a shell, web page, side chat or agent. Undefined when it can; its shells page can.
+ */
+export function newTabPageRefusal(tab: WorkspaceTab): string | undefined {
+  if (samePlace(tab.place, NEW_TAB_PAGE)) return SHOWS_NEW_TAB_PAGE_REASON;
+  const planned = { id: tab.id, place: tab.place, binding: tab.binding, dirty: false };
+  return canShow(planned, NEW_TAB_PAGE) ? undefined : refusalForTab(tab);
+}
+
 /**
  * The strip holds only an empty New tab, the sidebar's resting state: it can't close,
  * and a reopened or restored tab takes its place. A New tab on its shells page is not empty.

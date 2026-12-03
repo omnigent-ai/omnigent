@@ -13,6 +13,9 @@ import {
   createWorkspaceTabsStore,
   isOnlyEmptyNewTab,
   LAST_NEW_TAB_REASON,
+  NEW_TAB_PAGE,
+  newTabPageRefusal,
+  SHOWS_NEW_TAB_PAGE_REASON,
   type WorkspaceTabsStoreOptions,
 } from "./workspaceTabsStore";
 
@@ -1628,5 +1631,45 @@ describe("telling of opened files", () => {
     await store.navigate("E", file("src/other.ts"));
 
     expect(onFileOpened).not.toHaveBeenCalled();
+  });
+});
+
+describe("Switch app, back to the New tab page", () => {
+  const tab = (place: WorkspacePlace, binding?: WorkspaceTab["binding"]): WorkspaceTab => ({
+    id: "T",
+    place,
+    ...(binding ? { binding } : {}),
+    openedBy: "restore",
+  });
+
+  it("lets a tab showing a place step back to the apps, and its shells page too", () => {
+    expect(newTabPageRefusal(files)).toBeUndefined();
+    expect(newTabPageRefusal(pulls)).toBeUndefined();
+    expect(newTabPageRefusal(tab({ kind: "new", app: "terminal" }))).toBeUndefined();
+  });
+
+  it("says why a tab already on the apps, or bound to a shell, page or chat, can't", () => {
+    expect(newTabPageRefusal(tab({ kind: "new" }))).toBe(SHOWS_NEW_TAB_PAGE_REASON);
+    const key = "k";
+    expect(newTabPageRefusal(tab({ kind: "terminal", key }, { kind: "terminal", key }))).toBe(
+      "That tab shows a shell.",
+    );
+    expect(
+      newTabPageRefusal(
+        tab({ kind: "chat", id: "child" }, { kind: "chat", id: "child", draftKey: "child" }),
+      ),
+    ).toBe("That tab shows a side chat.");
+  });
+
+  it("steps the tab to the apps in place, and Back returns to what it showed", async () => {
+    const { store } = makeStore();
+    // Selected first, as Switch app does, so the step lands in the history.
+    store.select("P");
+    expect(await store.navigate("P", NEW_TAB_PAGE)).toEqual({ ok: true });
+    expect(store.findTab("P")?.place).toEqual({ kind: "new" });
+    expect(store.tabs().map((each) => each.id)).toEqual(["F", "P"]);
+    await store.go("back");
+    expect(store.selectedTabId()).toBe("P");
+    expect(store.findTab("P")?.place).toEqual({ kind: "pulls" });
   });
 });

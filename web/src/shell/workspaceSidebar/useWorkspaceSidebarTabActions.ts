@@ -34,6 +34,8 @@ import { isUnknownTab, type WorkspaceTab } from "../workspaceTabs/workspaceTab";
 import {
   isBatchClosable,
   isOnlyEmptyNewTab,
+  NEW_TAB_PAGE,
+  newTabPageRefusal,
   type WorkspaceTabsStore,
 } from "../workspaceTabs/workspaceTabsStore";
 
@@ -208,6 +210,13 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       focusStripTab(tabId);
     });
   };
+  // Back to the New tab page's apps, as a step Back returns from; a tab's menu selects it first.
+  const switchApp = (tabId: TabId) => {
+    const tab = store.findTab(tabId);
+    if (!tab || isHidden(tabId) || newTabPageRefusal(tab) !== undefined) return;
+    store.select(tabId);
+    void store.navigate(tabId, NEW_TAB_PAGE);
+  };
   const reopenClosedTab = () => {
     if (store.reopenClosed() !== null) onReveal?.();
   };
@@ -258,6 +267,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       : {}),
     selectedPaneRefusal:
       selectedTabId === null ? undefined : offers.openAsPane?.refusalFor(selectedTabId),
+    selectedSwitchAppRefusal: selectedTab ? newTabPageRefusal(selectedTab) : undefined,
   };
   const commands = workspaceTabActionCommands(facts).filter(
     (command) =>
@@ -286,6 +296,9 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
         return;
       case "close-others":
         if (selectedTabId !== null) closeOtherTabs(selectedTabId);
+        return;
+      case "switch-app":
+        if (selectedTabId !== null) switchApp(selectedTabId);
         return;
       case "move-left":
         if (selectedTabId !== null) moveTab(selectedTabId, -1);
@@ -349,6 +362,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       selectedPinned: rowTab !== undefined && isPinnedTab(rowTab),
       selectedPinRefusal: pinning?.refusalFor?.(tabId),
       selectedPaneRefusal: offers.openAsPane?.refusalFor(tabId),
+      selectedSwitchAppRefusal: rowTab ? newTabPageRefusal(rowTab) : undefined,
     });
     const rowCommand = (action: WorkspaceTabAction) => tabActionCommandFor(rowCommands, action);
     const menuLabel = (action: WorkspaceTabAction) =>
@@ -368,6 +382,18 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
         disabled: tabs.length < 2,
         onSelect: () => closeOtherTabs(tabId),
       },
+      // Only where it can run: a shell or web page's tab, or the New tab page itself, has no row.
+      ...(isCommandAvailable(rowCommand("switch-app").availability)
+        ? [
+            {
+              id: "switch-app",
+              label: menuLabel("switch-app"),
+              disabled: false,
+              onSelect: () => switchApp(tabId),
+              separatorBefore: true,
+            },
+          ]
+        : []),
       // Offered where the session's view can show the tab beside the chat.
       ...(offers.openAsPane
         ? [
@@ -432,6 +458,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     closeOtherTabs,
     moveTab,
     togglePin,
+    switchApp,
     reopenClosedTab,
     shortcutFor,
     handleTabKeyDown,

@@ -55,6 +55,7 @@ import { resetTerminalGroupsCache, updateTerminalGroups } from "../terminalGroup
 import { requestTerminalOpen, resetTerminalOpenRequestsForTests } from "../terminalOpenRequest";
 import { resetTerminalPlacement, usePublishMainTerminalKeys } from "../terminalPlacement";
 import { MOUNTED_SHELL_TAB_LIMIT } from "./shellTabBudget";
+import { SWITCH_APP_LABEL } from "../workspaceCommands/model";
 import { LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ } from "@/lib/permissionsApi";
 import { terminalsQueryKey } from "@/lib/terminals";
 import { readRecentWorkspaceFiles } from "@/lib/recentWorkspaceFiles";
@@ -862,6 +863,60 @@ describe("pinning a tab from its menu", () => {
     };
     await chooseFromItsMenu(/^Pin tab/);
     await chooseFromItsMenu(/^Unpin tab/);
+  });
+});
+
+describe("Switch app from a tab's menu", () => {
+  const menuOf = (tabId: string) =>
+    fireEvent.contextMenu(
+      document
+        .querySelector(`[data-workspace-tab-id="${tabId}"]`)!
+        .closest("[data-tab-strip-entry]")!,
+    );
+
+  it("selects the tab and shows the New tab page there, and Back returns to its place", async () => {
+    renderPanels([{ conversationId: "s-switch-app" }]);
+    const { store } = workspaceTabsSession("s-switch-app");
+    const ids: Record<string, string> = {};
+    await act(async () => {
+      for (const kind of ["changes", "files"] as const) {
+        // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
+        const opened = await store.open(
+          { place: { kind } },
+          { opener: "user", disposition: "new" },
+        );
+        if (opened.ok) ids[kind] = opened.tabId;
+      }
+    });
+    expect(store.selectedTabId()).toBe(ids.files);
+
+    menuOf(ids.changes);
+    fireEvent.click(await screen.findByRole("menuitem", { name: SWITCH_APP_LABEL }));
+    await waitFor(() => expect(store.findTab(ids.changes)?.place).toEqual({ kind: "new" }));
+    expect(store.selectedTabId()).toBe(ids.changes);
+    expect(store.tabs()).toHaveLength(2);
+
+    // Already on the New tab page, its menu has no Switch app.
+    menuOf(ids.changes);
+    expect(await screen.findByRole("menuitem", { name: /^Close other tabs/ })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+    await act(async () => {
+      await store.go("back");
+    });
+    expect(store.findTab(ids.changes)?.place).toEqual({ kind: "changes" });
+  });
+
+  it("offers no Switch app on a shell's tab, which can't show another app", async () => {
+    renderPanels([{ conversationId: "s-switch-app-shell", terminalKeys: ["terminal:term_1"] }]);
+    const { store } = workspaceTabsSession("s-switch-app-shell");
+    await act(async () => {
+      await store.open({ place: { kind: "terminal", key: "terminal:term_1" } }, { opener: "user" });
+    });
+    menuOf(store.selectedTabId()!);
+    expect(await screen.findByRole("menuitem", { name: /^Close other tabs/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
   });
 });
 
