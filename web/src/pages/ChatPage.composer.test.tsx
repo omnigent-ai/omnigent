@@ -16,7 +16,7 @@ import {
 } from "@/components/composer/composerHighlight";
 import { SHIFT_KEY } from "@/components/KeyboardShortcut";
 import type { SkillSummary, SkillsStatus } from "@/lib/types";
-import { MODEL_CHANGE_PENDING_NOTICE } from "@/lib/modelPickerRows";
+import { SESSION_CHANGE_PENDING_NOTICE } from "@/lib/modelPickerRows";
 
 import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import type * as ComposerSectionSettingsModule from "@/components/composer/composerSectionSettings";
@@ -3281,7 +3281,7 @@ describe("Composer slash-command submit routing", () => {
     fireEvent.keyDown(ta, { key: "Enter" });
     expect(setModel).toHaveBeenCalledOnce();
     expect(onSend).not.toHaveBeenCalled();
-    expect(screen.getByText(MODEL_CHANGE_PENDING_NOTICE)).toBeVisible();
+    expect(screen.getByText(SESSION_CHANGE_PENDING_NOTICE)).toBeVisible();
     expect(ta.value).toBe("/model opus");
     await act(async () => flight.resolve());
   });
@@ -11368,12 +11368,17 @@ const codeMirrorServerInfo: ServerInfo = {
 /** The composer under `info`'s features, with its handle and a rerender under other features. */
 function renderComposerWith(props: ReturnType<typeof composerProps>, info: ServerInfo) {
   const ref = createRef<ComponentRef<typeof Composer>>();
+  // A QueryClient for the composer's comment chips, which only mount when a
+  // local review comment is pending.
+  const queryClient = new QueryClient();
   const ui = (serverInfo: ServerInfo) => (
-    <CapabilitiesProvider info={serverInfo}>
-      <TooltipProvider>
-        <Composer {...props} ref={ref} />
-      </TooltipProvider>
-    </CapabilitiesProvider>
+    <QueryClientProvider client={queryClient}>
+      <CapabilitiesProvider info={serverInfo}>
+        <TooltipProvider>
+          <Composer {...props} ref={ref} />
+        </TooltipProvider>
+      </CapabilitiesProvider>
+    </QueryClientProvider>
   );
   const view = render(ui(info));
   return { ...view, ref, switchTo: (next: ServerInfo) => view.rerender(ui(next)) };
@@ -11580,11 +11585,11 @@ describe("Composer with the CodeMirror release flag on", () => {
       submitComposerForm(editor);
       expect(setModel).toHaveBeenCalledOnce();
       expect(props.onSend).not.toHaveBeenCalled();
-      expect(screen.getByText(MODEL_CHANGE_PENDING_NOTICE)).toBeVisible();
+      expect(screen.getByText(SESSION_CHANGE_PENDING_NOTICE)).toBeVisible();
       expect(targetOf(editor).value).toBe("/model tw");
       await settle();
     });
-    it("waits for an in-flight change even when the list is gated off by an attachment", async () => {
+    it("sends a /model message with an attachment while a change is in flight", async () => {
       const { setModel, settle } = pendingSetModel();
       setComposerState({ setModel });
       const { editor, props } = await modelComposer();
@@ -11601,11 +11606,10 @@ describe("Composer with the CodeMirror release flag on", () => {
       type(editor, "/model tw");
       fireEvent.keyDown(editor, { key: "Enter" });
       submitComposerForm(editor);
-      // The gate no longer offers the list, but the typed command still waits
-      // rather than racing the change with the builtin handler.
+      // With message context the draft is an ordinary message: it reaches
+      // onSend with its attachment, and no second model write races.
       expect(setModel).toHaveBeenCalledOnce();
-      expect(props.onSend).not.toHaveBeenCalled();
-      expect(screen.getByText(MODEL_CHANGE_PENDING_NOTICE)).toBeVisible();
+      expect(props.onSend).toHaveBeenCalledWith("/model tw", [expect.any(File)]);
       await settle();
     });
     it("keeps each session's flight independent until its own end", async () => {
@@ -11650,10 +11654,43 @@ describe("Composer with the CodeMirror release flag on", () => {
       act(() => useChatStore.setState({ conversationId: "another-session" }));
       type(editor, "/model tw");
       fireEvent.keyDown(editor, { key: "Enter" });
-      expect(screen.getByText(MODEL_CHANGE_PENDING_NOTICE)).toBeVisible();
+      expect(screen.getByText(SESSION_CHANGE_PENDING_NOTICE)).toBeVisible();
       expect(setModel).toHaveBeenCalledTimes(3);
       // The second flight settles and unlocks.
       await act(async () => flights[2].resolve());
+      await waitFor(() =>
+        expect(
+          within(screen.getByTestId("slash-argument-menu")).getByTestId(
+            "slash-argument-option-two",
+          ),
+        ).not.toHaveAttribute("aria-disabled", "true"),
+      );
+    });
+    it("holds the session busy across a composer remount", async () => {
+      const { setModel, settle } = pendingSetModel();
+      setComposerState({ setModel });
+      const first = await modelComposer();
+      type(first.editor, "/model two");
+      fireEvent.keyDown(first.editor, { key: "Enter" });
+      expect(setModel).toHaveBeenCalledOnce();
+      // A remount (a terminal or view switch) replaces the composer; the
+      // session's flight still holds it.
+      first.unmount();
+      const second = await modelComposer();
+      console.log("SECOND_VALUE", JSON.stringify(composerTargetOf(second.editor)?.value));
+      type(second.editor, "/model ");
+      console.log("AFTER_TYPE", JSON.stringify(composerTargetOf(second.editor)?.value));
+      expect(
+        within(screen.getByTestId("slash-argument-menu")).getByTestId("slash-argument-option-two"),
+      ).toHaveAttribute("aria-disabled", "true");
+      type(second.editor, "x");
+      fireEvent.keyDown(second.editor, { key: "Enter" });
+      expect(screen.getByText(SESSION_CHANGE_PENDING_NOTICE)).toBeVisible();
+      expect(setModel).toHaveBeenCalledOnce();
+      await settle();
+      // Retype a matching filter so the unlocked rows are visible again.
+      const target = composerTargetOf(second.editor)!;
+      act(() => insertComposerText(target, "/model two", 0, target.value.length));
       await waitFor(() =>
         expect(
           within(screen.getByTestId("slash-argument-menu")).getByTestId(
@@ -11820,6 +11857,24 @@ describe("Composer with the CodeMirror release flag on", () => {
       const { editor } = await modelComposer();
       type(editor, "/model two");
       fireEvent.keyDown(editor, { key: "Enter" });
+      // A comment-only draft is newer input too: the recovery leaves the
+      // editor empty and the comment in place.
+      onTestFinished(() => clearLocalReviewContexts("model-session"));
+      const comment = localReviewComment({ id: "stale-review", conversation_id: "model-session" });
+      act(() => requestLocalReviewContext(comment));
+      await refuse();
+      expect(targetOf(editor).value).toBe("");
+      expect(
+        getSessionDraft("model-session")?.reviewComments?.some(
+          (entry) => entry.id === "stale-review",
+        ),
+      ).toBe(true);
+      // A newer typed draft outlives the next stale failure once the comment
+      // is resolved.
+      clearLocalReviewContexts("model-session");
+      type(editor, "/model two");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() => expect(setModel).toHaveBeenCalledTimes(2));
       type(editor, "a newer message");
       await refuse();
       expect(screen.getByText("Model refused")).toBeVisible();
@@ -12001,15 +12056,17 @@ describe("Composer with the CodeMirror release flag on", () => {
           </TooltipProvider>
         </CapabilitiesProvider>,
       );
+      // The prop change re-keys the editor; drive the remounted one.
+      const liveEditor = await editorReady();
       const retryRow = screen.getByTestId("slash-argument-retry");
       expect(retryRow).toHaveTextContent("Catalog refused Retry");
       // The live region announces the cached rows alongside the Retry label.
       expect(
         within(screen.getByTestId("slash-argument-menu")).getByRole("status"),
       ).toHaveTextContent("1 choice. Catalog refused Retry");
-      fireEvent.keyDown(editor, { key: "ArrowDown" });
-      fireEvent.keyDown(editor, { key: "ArrowDown" });
-      fireEvent.keyDown(editor, { key: "Enter" });
+      fireEvent.keyDown(liveEditor, { key: "ArrowDown" });
+      fireEvent.keyDown(liveEditor, { key: "ArrowDown" });
+      fireEvent.keyDown(liveEditor, { key: "Enter" });
       expect(retry).toHaveBeenCalledOnce();
     });
     it("waits for the rendered engine when a composition delays handoff", async () => {

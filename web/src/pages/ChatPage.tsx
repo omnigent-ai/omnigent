@@ -267,7 +267,7 @@ import { useSlashArgumentStage } from "@/hooks/useSlashArgumentStage";
 import { SlashArgumentMenu, slashArgumentOptionId } from "@/components/SlashArgumentMenu";
 import { pickListInputProps } from "@/lib/listNavigationKeys";
 import {
-  MODEL_CHANGE_PENDING_NOTICE,
+  SESSION_CHANGE_PENDING_NOTICE,
   MODEL_RESET_KEYWORDS,
   MODEL_RESET_REFUSAL,
   modelPickerRows,
@@ -2557,6 +2557,30 @@ function setLoopCommandFeedback(sessionId: string, feedback?: LoopCommandFeedbac
   }, true);
 }
 
+// Config changes (model picks, permission modes) are counted per session in
+// this module-level store, so a composer remount mid-flight still sees the
+// session as busy and a stale instance's end cannot confuse a newer flight.
+const useConfigFlights = create<ReadonlyMap<string | null, number>>(() => new Map());
+
+/** Opens a busy flight for *session* and returns the closure that ends it. */
+function beginConfigChange(session: string | null) {
+  const counts = useConfigFlights.getState();
+  const next = new Map(counts);
+  next.set(session, (next.get(session) ?? 0) + 1);
+  useConfigFlights.setState(next, true);
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    const current = useConfigFlights.getState();
+    const remaining = (current.get(session) ?? 1) - 1;
+    const after = new Map(current);
+    if (remaining > 0) after.set(session, remaining);
+    else after.delete(session);
+    useConfigFlights.setState(after, true);
+  };
+}
+
 /**
  * Pill above the composer tallying running background tasks (a dev server, a
  * background shell, a sub-agent), shown independently of the "Working…" shimmer.
@@ -2944,30 +2968,15 @@ function ComposerImpl(
   // A config change (model pick, permission mode) is busy only for the session
   // it started in — while this composer stays mounted, where the counts live —
   // so another session's composer stays unlocked meanwhile.
-  const configFlightCountsRef = useRef(new Map<string | null, number>());
-  const [, setConfigFlightsVersion] = useState(0);
-  const beginConfigChange = (session: string | null) => {
-    const counts = configFlightCountsRef.current;
-    counts.set(session, (counts.get(session) ?? 0) + 1);
-    setConfigFlightsVersion((version) => version + 1);
-    let ended = false;
-    return () => {
-      if (ended) return;
-      ended = true;
-      const remaining = (counts.get(session) ?? 1) - 1;
-      if (remaining > 0) counts.set(session, remaining);
-      else counts.delete(session);
-      setConfigFlightsVersion((version) => version + 1);
-    };
-  };
-  const configBusy = (configFlightCountsRef.current.get(conversationId) ?? 0) > 0;
+  const configFlights = useConfigFlights((flights) => flights.get(conversationId));
+  const configBusy = (configFlights ?? 0) > 0;
   // Read-only for the picker's single-flight guard; flights begin and end
   // through their own closures.
   const configBusyRef = useMemo(
     () => ({
       get current() {
         const session = useChatStore.getState().conversationId;
-        return (configFlightCountsRef.current.get(session) ?? 0) > 0;
+        return (useConfigFlights.getState().get(session) ?? 0) > 0;
       },
     }),
     [],
@@ -3364,12 +3373,13 @@ function ComposerImpl(
     if (
       loopFeedback.restoreDraft !== undefined &&
       valueRef.current === "" &&
-      filesRef.current.length === 0
+      filesRef.current.length === 0 &&
+      localReviewComments.length === 0
     ) {
       dirtyRef.current = true;
       setValue(loopFeedback.restoreDraft);
     }
-  }, [loopFeedback, composerSessionId, settledConversationId, setValue]);
+  }, [loopFeedback, composerSessionId, settledConversationId, setValue, localReviewComments]);
   const [rewindPickerOpen, setRewindPickerOpen] = useState(false);
   // /btw is a Claude Code CLI built-in (side chat), so offer it only on
   // claude-native sessions. Selected/typed, it sends as plaintext to the
@@ -4336,7 +4346,12 @@ function ComposerImpl(
           const followUp = error instanceof ModelFollowUpError;
           if (!followUp && sourceSessionId !== null) {
             const stored = getSessionDraft(sourceSessionId);
-            if (stored === undefined || (stored.text === "" && stored.files.length === 0))
+            if (
+              stored === undefined ||
+              (stored.text === "" &&
+                stored.files.length === 0 &&
+                (stored.reviewComments?.length ?? 0) === 0)
+            )
               setSessionDraft(sourceSessionId, { text: sourceText, files: [] });
           }
           // A switch has already reported through the toast, so its feedback
@@ -4638,16 +4653,20 @@ function ComposerImpl(
       setCommandError(null);
       return;
     }
-    // An inline model change in flight: "/model <name>" waits rather than
-    // racing it with the builtin handler below — whatever state the composer
-    // is in, on either engine — and says so instead of dropping the send.
+    // An inline model change in flight: a "/model <name>" that would reach the
+    // builtin handler below waits rather than racing it — on either engine —
+    // and says so instead of dropping the send. Submissions with message
+    // context (attachments, quotes, mentions) are ordinary messages and still
+    // go out.
     if (
+      showModel &&
+      !carriesMessageContext(draft, files, sendContext) &&
       cmd === "/model" &&
       parts.length > 1 &&
       (skill === null || skill.command === parts[0]) &&
       (configBusyRef.current || useChatStore.getState().pendingModelChange !== null)
     ) {
-      setCommandError(MODEL_CHANGE_PENDING_NOTICE);
+      setCommandError(SESSION_CHANGE_PENDING_NOTICE);
       return;
     }
 

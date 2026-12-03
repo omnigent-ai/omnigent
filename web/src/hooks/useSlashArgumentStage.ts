@@ -149,6 +149,11 @@ export function useSlashArgumentStage({
 
   // A completed draft puts the caret after the completion once React has committed it.
   const pendingCaret = useRef<{ text: string; caret: number } | null>(null);
+  const placeCaret = (target: ComposerTextTarget, at: number, value: string) => {
+    target.focus({ preventScroll: true });
+    target.setSelectionRange(at, at);
+    setSelection({ text: value, start: at, end: at });
+  };
   useLayoutEffect(() => {
     const pending = pendingCaret.current;
     if (!pending) return;
@@ -156,20 +161,14 @@ export function useSlashArgumentStage({
     if (text !== pending.text) return;
     const target = targetRef.current;
     if (!target || target.value !== pending.text) return;
-    target.focus({ preventScroll: true });
-    target.setSelectionRange(pending.caret, pending.caret);
-    setSelection({ text: pending.text, start: pending.caret, end: pending.caret });
+    placeCaret(target, pending.caret, pending.text);
   }, [text, targetRef]);
   const complete = (command: string, value: string) => {
     const completed = `${command} ${value}`;
     if (completed === text) {
       pendingCaret.current = null;
       const target = targetRef.current;
-      if (target && target.value === completed) {
-        target.focus({ preventScroll: true });
-        target.setSelectionRange(completed.length, completed.length);
-        setSelection({ text: completed, start: completed.length, end: completed.length });
-      }
+      if (target && target.value === completed) placeCaret(target, completed.length, completed);
       return;
     }
     pendingCaret.current = { text: completed, caret: completed.length };
