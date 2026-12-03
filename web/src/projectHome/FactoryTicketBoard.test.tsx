@@ -10,7 +10,6 @@ import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpd
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
-import { eventSummary } from "./FactoryTicketPanel";
 import {
   ProjectHomeHeaderActions,
   useProjectBoardSearchStore,
@@ -1807,19 +1806,6 @@ describe("Factory board retained state", () => {
     expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
-  });
-});
-
-describe("ticket update activity summaries", () => {
-  it.each([
-    { payload: { stage: { name: "Done" } }, expected: "moved it to Done" },
-    {
-      payload: { changes: { title: "New title", description: "More context" } },
-      expected: "changed the title, description",
-    },
-    { payload: {}, expected: "updated the ticket" },
-  ])("describes $expected", ({ payload, expected }) => {
-    expect(eventSummary({ ...events[0], kind: "updated", payload })).toBe(expected);
   });
 });
 

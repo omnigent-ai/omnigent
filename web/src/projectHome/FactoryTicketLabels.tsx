@@ -37,14 +37,15 @@ import {
   defaultAssigneeRoleId,
   labelAddEdit,
   labelProblem,
+  isCommitSha,
   labelRemoveEdit,
+  labelText,
   orderedLabels,
   ticketAssignee,
 } from "./factoryTicketLabels";
 
 const LABEL_KEY_MAX_CHARS = 64;
 const LABEL_VALUE_MAX_CHARS = 256;
-const COMMIT_SHA = /^[0-9a-f]{40}$/;
 /** The picker's value for a ticket with no assignee, which the default role takes. */
 const UNASSIGNED = "__unassigned__";
 
@@ -108,14 +109,13 @@ function LabelChip({
     );
   }
   // Sign-offs that carry a commit show its short form; the full SHA is on hover.
-  const sha = COMMIT_SHA.test(label.value);
   return (
     <Badge
       variant="secondary"
-      title={sha ? `${label.key}: ${label.value}` : undefined}
+      title={isCommitSha(label.value) ? `${label.key}: ${label.value}` : undefined}
       className="max-w-full whitespace-normal break-words"
     >
-      {label.value ? `${label.key}: ${sha ? label.value.slice(0, 7) : label.value}` : label.key}
+      {labelText(label)}
     </Badge>
   );
 }

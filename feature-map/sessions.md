@@ -173,11 +173,15 @@ the header menu), and each place is a separate entry point.
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
   a "Waiting on" line for others), each role's session status and related
-  tickets. Viewers can read; Editors and Managers can create, edit, label, assign
-  and move tickets, and the server still refuses protected labels. Older servers
-  without ticket-service availability retain the sessions board
+  tickets. Activity names each entry's role or person, says what changed, tags
+  final and work updates, renders comments as Markdown with **Show more** for
+  long ones, and folds runs of agent notes until opened or linked to. Viewers can
+  read; Editors and Managers can create, edit, label, assign and move tickets, and
+  the server still refuses protected labels. Older servers without
+  ticket-service availability retain the sessions board
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
-  `web/src/projectHome/FactoryTicketDetails.test.tsx`).
+  `web/src/projectHome/FactoryTicketDetails.test.tsx`,
+  `web/src/projectHome/FactoryTicketActivity.test.tsx`).
   The board’s **Team** button opens the mandate, roles and role-session controls.
   The owner’s **Factory** switch in Project settings enables or disables the board
   (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
