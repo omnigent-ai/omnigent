@@ -34,6 +34,7 @@ from omnigent.server.scheduled.telemetry import scheduled_run_scope
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
+    STARTUP_STOPPING_LABEL,
     ManagedStartupInputs,
     StartupInputContext,
     wake_startup_worker,
@@ -848,6 +849,151 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
     assert not any(
         getattr(r, "event_name", None) == "scheduled_run_prompt_sent" for r in caplog.records
     )
+
+
+async def test_stop_joins_a_claim_before_deciding_whether_to_clear_cancellation(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = startup_env
+    session_id = await _create(env)
+    entry = _bind(env, session_id)
+    startup = env.app.state.startup_inputs
+    entered, release = threading.Event(), threading.Event()
+    transition = env.conv_store.transition_pending_input
+
+    def held_claim(*args: Any, **kwargs: Any) -> bool:
+        if kwargs.get("status") == "incomplete":
+            entered.set()
+            assert release.wait(10)
+        return transition(*args, **kwargs)
+
+    monkeypatch.setattr(env.conv_store, "transition_pending_input", held_claim)
+
+    async def dispatch(context: StartupInputContext, session_id: str, _: Any) -> Any:
+        await context.claim(env.conv_store, session_id)
+        pytest.fail("A cancelled claim must not reach dispatch")
+
+    startup.dispatch = dispatch
+    delivery = asyncio.create_task(startup._deliver(env.app, session_id, entry))
+    stop = None
+    try:
+        await poll_until_async(entered.is_set, timeout_s=5)
+        stop = asyncio.create_task(startup.cancel(session_id))
+        await poll_until_async(
+            lambda: STARTUP_STOPPING_LABEL in env.conv_store.get_conversation(session_id).labels,
+            timeout_s=5,
+        )
+        await asyncio.sleep(0)
+        assert not stop.done()
+        release.set()
+        await asyncio.wait_for(stop, timeout=5)
+        assert delivery.cancelled()
+        [remaining] = env.conv_store.list_pending_inputs(session_id)
+        assert remaining.status == "incomplete"
+        labels = env.conv_store.get_conversation(session_id).labels
+        assert labels[STARTUP_LABEL] == "cancelled"
+        assert STARTUP_STOPPING_LABEL not in labels
+        assert await startup.snapshot(session_id) == ([], [])
+        # Expiry of the stopped claim must not create a visible retryable failure.
+        await startup.shutdown()
+        monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
+        await startup._expire_unconfirmed(session_id, entry.id, entry.id)
+        assert env.conv_store.list_pending_inputs(session_id) == []
+        assert await startup.snapshot(session_id) == ([], [])
+    finally:
+        release.set()
+        for task in (delivery, stop):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = startup_env
+    session_id = await _create(env)
+    entry = _bind(env, session_id)
+    set_labels = env.conv_store.set_labels
+
+    def claim_after_snapshot(session: str, labels: Any) -> Any:
+        result = set_labels(session, labels)
+        if labels.get(STARTUP_LABEL) == "cancelled":
+            assert env.conv_store.transition_pending_input(
+                session, entry.id, expected="in_progress", status="incomplete"
+            )
+        return result
+
+    monkeypatch.setattr(env.conv_store, "set_labels", claim_after_snapshot)
+    startup = env.app.state.startup_inputs
+    await startup.cancel(session_id)
+    assert env.conv_store.get_conversation(session_id).labels[STARTUP_LABEL] == "cancelled"
+    assert await startup.snapshot(session_id) == ([], [])
+
+
+@pytest.mark.parametrize("recovery", ["host", "drain"])
+async def test_recovery_waits_until_stop_removes_its_queued_inputs(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, recovery: str
+) -> None:
+    env = startup_env
+    session_id = await _create(env)
+    entry = _bind(env, session_id)
+    startup = env.app.state.startup_inputs
+    entered, release = threading.Event(), threading.Event()
+    transition = env.conv_store.transition_pending_input
+
+    def held_delete(*args: Any, **kwargs: Any) -> bool:
+        if kwargs.get("status") is None:
+            entered.set()
+            assert release.wait(10)
+        return transition(*args, **kwargs)
+
+    monkeypatch.setattr(env.conv_store, "transition_pending_input", held_delete)
+    delivered = AsyncMock()
+    monkeypatch.setattr(startup, "_deliver", delivered)
+    stop = asyncio.create_task(startup.cancel(session_id))
+    drain = None
+    try:
+        await poll_until_async(entered.is_set, timeout_s=5)
+        if recovery == "host":
+            host = env.conv_store.get_conversation(session_id).host_id
+            assert await startup._recover_session(env.app, session_id, _connect_host(env, host))
+        else:
+            monkeypatch.setattr(startup, "drains_here", lambda *_: True)
+            drain = asyncio.create_task(startup._drain(env.app, (0, session_id), asyncio.Event()))
+            await asyncio.sleep(0.05)
+        await startup._finish(session_id)
+        assert env.conv_store.get_conversation(session_id).labels[STARTUP_LABEL] == "cancelled"
+        delivered.assert_not_called()
+        release.set()
+        await asyncio.wait_for(stop, timeout=5)
+        assert env.conv_store.get_item(session_id, entry.id) is None
+    finally:
+        release.set()
+        for task in (stop, drain):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("marker", [None, "0:expired", "malformed"])
+async def test_recovery_does_not_wait_on_an_abandoned_stop(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, marker: str | None
+) -> None:
+    env = startup_env
+    session_id = await _create(env)
+    entry = _bind(env, session_id)
+    labels = {STARTUP_LABEL: "cancelled"}
+    if marker is not None:
+        labels[STARTUP_STOPPING_LABEL] = marker
+    env.conv_store.set_labels(session_id, labels)
+    startup = env.app.state.startup_inputs
+    delivered = AsyncMock()
+    monkeypatch.setattr(startup, "_deliver", delivered)
+    host = env.conv_store.get_conversation(session_id).host_id
+    assert await startup._recover_session(env.app, session_id, _connect_host(env, host))
+    await asyncio.sleep(0)
+    delivered.assert_awaited_once_with(env.app, session_id, entry)
 
 
 @pytest.mark.parametrize("origin", [None, "loop"])
