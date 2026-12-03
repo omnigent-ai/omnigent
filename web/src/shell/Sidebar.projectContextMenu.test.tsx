@@ -304,6 +304,33 @@ describe("project folder header context menu", () => {
     expect(screen.getByRole("button", { name: "Delete project" })).toBeInTheDocument();
   });
 
+  it("requires explicit irreversible ticket confirmation and resets it on reopen", () => {
+    mocks.deleteProject.mutate.mockImplementationOnce(
+      (_vars: unknown, opts: { onSuccess?: (result: unknown) => void }) =>
+        opts.onSuccess?.({ status: "needs_ticket_confirmation", ticketCount: 3 }),
+    );
+    renderSidebar();
+    fireEvent.contextMenu(folderHeader());
+    fireEvent.click(screen.getByTestId("delete-project"));
+    fireEvent.click(screen.getByRole("button", { name: "Delete project" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent("permanently deletes 3 tickets");
+    expect(screen.getByRole("dialog")).toHaveTextContent("cannot be undone");
+    fireEvent.click(screen.getByRole("button", { name: "Delete tickets and project" }));
+    expect(mocks.deleteProject.mutate).toHaveBeenLastCalledWith(
+      {
+        id: PROJECT_ID,
+        name: PROJECT_NAME,
+        deleteTickets: true,
+        onTicketProgress: expect.any(Function),
+      },
+      expect.anything(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.contextMenu(folderHeader());
+    fireEvent.click(screen.getByTestId("delete-project"));
+    expect(screen.getByRole("button", { name: "Delete project" })).toBeInTheDocument();
+  });
+
   it("drops the working-agent warning when Delete is cancelled and reopened", () => {
     mocks.deleteProject.mutate.mockImplementationOnce(
       (_vars: unknown, opts: { onSuccess?: (result: unknown) => void }) =>

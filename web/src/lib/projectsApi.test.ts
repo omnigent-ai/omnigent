@@ -5,6 +5,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createProject,
+  deleteProjectTickets,
+  clearProjectTickets,
   deleteProject,
   getProject,
   listProjects,
@@ -146,5 +148,35 @@ describe("deleteProject", () => {
   it("throws on non-2xx", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 404 }));
     await expect(deleteProject("missing")).rejects.toThrow();
+  });
+});
+
+describe("ticket cleanup", () => {
+  it("previews without mutation and accepts multi-batch progress on one ticket", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ deleted: 0, removed_rows: 0, remaining: 1 }));
+    expect((await deleteProjectTickets("p_1", true)).remaining).toBe(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects/p_1/tickets:delete-all?dry_run=true");
+    for (let i = 0; i < 11; i++)
+      fetchMock.mockResolvedValueOnce(
+        mockResponse({ deleted: 0, removed_rows: 5000, remaining: 1 }),
+      );
+    fetchMock.mockResolvedValueOnce(mockResponse({ deleted: 1, removed_rows: 2, remaining: 0 }));
+    const progress = vi.fn();
+    await clearProjectTickets("p_1", progress);
+    expect(progress).toHaveBeenCalledTimes(12);
+    expect(progress).toHaveBeenLastCalledWith(0);
+  });
+  it.each(["stalled", "limit", "invalid", "forbidden"])("stops on %s cleanup", async (failure) => {
+    const response =
+      failure === "invalid"
+        ? {}
+        : { deleted: 0, removed_rows: failure === "limit" ? 1 : 0, remaining: 1 };
+    fetchMock.mockResolvedValue(
+      mockResponse(response, failure === "forbidden" ? { ok: false, status: 403 } : undefined),
+    );
+    await expect(clearProjectTickets("p_1")).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledTimes(
+      failure === "limit" ? 500 : failure === "stalled" ? 10 : 1,
+    );
   });
 });

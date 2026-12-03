@@ -10,6 +10,7 @@ import type { Session } from "@/lib/types";
 import { ApiError } from "@/lib/sessionsApi";
 import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import * as identity from "@/lib/identity";
+import * as projectsApi from "@/lib/projectsApi";
 import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
 import {
   deleteConversation,
@@ -4346,6 +4347,59 @@ describe("useArchiveConversation", () => {
 });
 
 describe("useDeleteProject", () => {
+  beforeEach(() => {
+    const preview = vi
+      .spyOn(projectsApi, "deleteProjectTickets")
+      .mockResolvedValue({ deleted: 0, removed_rows: 0, remaining: 0 });
+    onTestFinished(() => preview.mockRestore());
+  });
+
+  it("confirms tickets before any session change and preserves running confirmation", async () => {
+    vi.mocked(projectsApi.deleteProjectTickets).mockResolvedValue({
+      deleted: 0,
+      removed_rows: 0,
+      remaining: 2,
+    });
+    fetchMock.mockResolvedValue(
+      mockResponse({ data: [{ id: "busy", status: "running" }], has_more: false }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+    await act(async () => {
+      expect(await result.current.mutateAsync({ id: "p_1", name: "Board" })).toEqual({
+        status: "needs_running_confirmation",
+        runningCount: 1,
+      });
+    });
+    expect(projectsApi.deleteProjectTickets).not.toHaveBeenCalled();
+    await act(async () => {
+      expect(
+        await result.current.mutateAsync({ id: "p_1", name: "Board", stopRunning: true }),
+      ).toEqual({ status: "needs_ticket_confirmation", ticketCount: 2 });
+    });
+    expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(
+      true,
+    );
+    const clear = vi
+      .spyOn(projectsApi, "clearProjectTickets")
+      .mockRejectedValue(new Error("Cleanup offline"));
+    onTestFinished(() => clear.mockRestore());
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({
+          id: "p_1",
+          name: "Board",
+          stopRunning: true,
+          deleteTickets: true,
+        }),
+      ).rejects.toThrow("Cleanup offline");
+    });
+    expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(
+      true,
+    );
+  });
   function archivedConv(id: string) {
     return mockResponse({
       id,

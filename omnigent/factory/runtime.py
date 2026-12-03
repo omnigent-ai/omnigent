@@ -921,6 +921,23 @@ class FactoryRuntime:
         level = self._access_provider.level(project, user_id)
         return level if level in GRANTABLE_LEVELS else None
 
+    def project_cleanup_level(self, project: Project, user_id: str | None) -> int | None:
+        """Stored access for cleanup, independent of Factory flags and encrypted roles."""
+        if project.user_id == user_id:
+            return LEVEL_MANAGE
+        if user_id is None or FACTORY_CONFIG_KEY not in project.config:
+            return None
+        after: str | None = None
+        for _ in range(PROJECT_DELETE_MAX_BATCHES):
+            page = self.project_grants(project, after=after, limit=SHARED_PROJECT_PAGE)
+            for grant in page.items:
+                if grant.user_id == user_id:
+                    return grant.level if grant.level in GRANTABLE_LEVELS else None
+            if page.next_cursor is None or page.next_cursor == after:
+                break
+            after = page.next_cursor
+        return None
+
     def project_members(self, project: Project, *, limit: int) -> dict[str, int]:
         """The people who can see *project*: its owner, at MANAGE, and up to *limit* grantees.
 
@@ -1076,15 +1093,17 @@ class FactoryRuntime:
                     store = self._stores[name] = build()
         return store
 
-    def project(self, project_id: str) -> Project | None:
+    def project(self, project_id: str, *, refresh_gate: bool = True) -> Project | None:
         """The project with *project_id* in the current workspace, whoever owns it.
 
         For server-side hooks that start from a session rather than an owner. Runs one
-        primary-key query.
+        primary-key query. Cleanup passes ``refresh_gate=False`` to avoid decoding
+        the Lead while its key service may be unavailable.
         """
         reader = self._store("projects", lambda: _ProjectReader(self._storage_location))
         project = reader.get(project_id)
-        self._remember(project_id, project)
+        if refresh_gate:
+            self._remember(project_id, project)
         return project
 
     @property
@@ -1153,27 +1172,22 @@ class FactoryRuntime:
             self._stop_beta_hooks = hooks.register(self)
 
     def delete_project_data(self, project: Project) -> bool:
-        """Remove *project*'s Factory data before the project row is deleted.
+        """Remove *project*'s non-ticket Factory data only after all tickets are gone.
 
         It runs for any project with a Factory namespace, even after the feature
         or project opt-in is turned off, so deletion leaves no core rows behind.
         Beta documents and events are removed by retention outside this request.
         Queue storage needs deleted-project cleanup before a production consumer is enabled.
 
-        :returns: ``False`` when tickets remain after this call's batches, so the
+        :returns: ``False`` without mutations when tickets remain, so the
             caller must keep the project row and try again; otherwise ``True``.
         """
         if FACTORY_CONFIG_KEY not in project.config:
             return True
-        for _ in range(PROJECT_DELETE_MAX_BATCHES):
-            if not self.tickets.delete_project_tickets(project.id).has_more:
-                break
-        else:
-            if self.tickets.list_tickets(project.id, limit=1).items:
-                return False
+        if self.tickets.count_project_tickets(project.id):
+            return False
         self.identities.delete_project_identities(project.id)
         self.seen.delete_project(project.id, self._grantees(project))
-        self._access_provider.on_project_deleted(project)
         self._remember(project.id, None)
         return True
 

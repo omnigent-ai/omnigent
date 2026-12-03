@@ -35,7 +35,7 @@ from omnigent.db.db_models import (
     SqlProjectTicket,
     current_workspace_id,
 )
-from omnigent.db.envelope_rows import flush_envelope_rows, get_envelope_row
+from omnigent.db.envelope_rows import flush_envelope_rows
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -414,10 +414,12 @@ class SqlAlchemyFactorySettingsStore:
             _require_allowed(row, list(checked), actor_user_id, actor_level)
             config = decode_config(row.config)
             settings = factory_settings(config)
-            lead = get_envelope_row(
-                session,
-                SqlProjectIdentity,
-                (current_workspace_id(), project_id, LEAD_IDENTITY_UUID),
+            lead = session.scalar(
+                select(SqlProjectIdentity.id).where(
+                    SqlProjectIdentity.workspace_id == current_workspace_id(),
+                    SqlProjectIdentity.project_id == project_id,
+                    SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
+                )
             )
             if lead is None:
                 if enabled is not True:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import threading
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -178,7 +177,7 @@ async def test_a_gated_off_project_delete_runs_no_factory_query(
 @pytest.mark.parametrize(
     "namespace", ["on", "off", "release-off"], ids=["turned-on", "turned-off", "release-off"]
 )
-async def test_deleting_a_factory_project_removes_its_data_first(
+async def test_factory_project_deletion_requires_explicit_ticket_cleanup(
     client_for: Any,
     db_uri: str,
     beta_doc_kind: str,
@@ -212,44 +211,21 @@ async def test_deleting_a_factory_project_removes_its_data_first(
     if namespace == "release-off":
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
 
-    release = threading.Event()
-    called = False
-
-    def unavailable(*args, **kwargs):
-        nonlocal called
-        called = True
-        if namespace == "on":
-            release.wait(5)
-        raise RuntimeError("beta unavailable")
-
-    cleanup = app.state.factory.delete_project_data
-
-    def create_after_cleanup(project: Project) -> bool:
-        complete = cleanup(project)
-        assert complete
-        app.state.factory.identities.create_identity(
-            project.id, actor_user_id=project.user_id, name="Concurrent identity"
-        )
-        SqlProjectShareProvider(db_uri).grant(
-            project, "concurrent@example.test", LEVEL_EDIT, actor=cast(str, project.user_id)
-        )
-        return complete
-
-    with monkeypatch.context() as patch:
-        patch.setattr(app.state.factory, "delete_project_data", create_after_cleanup)
-        patch.setattr(app.state.factory.beta, "delete_project", unavailable)
-        try:
-            tickets = app.state.factory.tickets
-            with mock_patch.object(
-                tickets, "delete_project_tickets", wraps=tickets.delete_project_tickets
-            ) as delete:
-                response = await asyncio.wait_for(
-                    client.delete(f"/v1/projects/{project_id}"), timeout=1
-                )
-                assert delete.call_count == 1
-        finally:
-            release.set()
-    assert not called
+    before = _factory_rows(db_uri, project_id)
+    response = await client.delete(f"/v1/projects/{project_id}")
+    assert response.status_code == 409
+    assert "tickets first (1 remaining)" in response.text
+    assert _factory_rows(db_uri, project_id) == before
+    preview = await client.post(f"/v1/projects/{project_id}/tickets:delete-all?dry_run=true")
+    assert preview.status_code == 200 and preview.json()["remaining"] == 1
+    assert _factory_rows(db_uri, project_id) == before
+    cleanup = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
+    assert cleanup.status_code == 200, cleanup.text
+    assert cleanup.json() == {"deleted": 1, "removed_rows": 3, "remaining": 0}
+    kept = _factory_rows(db_uri, project_id)
+    assert kept["project_identities"] == before["project_identities"]
+    assert app.state.factory.project(project_id).config["factory"]["enabled"] is False
+    response = await client.delete(f"/v1/projects/{project_id}")
     with pytest.raises(OmnigentError) as missing:
         app.state.factory.identities.create_identity(
             project_id, actor_user_id=None, name="After deletion"
@@ -446,8 +422,9 @@ async def test_retention_asks_the_gate_before_each_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("disabled", [False, True])
 async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
-    runtime_init: None, db_uri: str, tmp_path: Path, beta_doc_kind: str
+    runtime_init: None, db_uri: str, tmp_path: Path, beta_doc_kind: str, disabled: bool
 ) -> None:
     """Deleting a project is owner-only: it checks ``projects.user_id``, never MANAGE."""
     app = _app(
@@ -471,6 +448,31 @@ async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
             refused = await client.delete(f"/v1/projects/{project_id}", headers=manager)
             assert refused.status_code == 404
             assert all(_factory_rows(db_uri, project_id).values())
+            cleanup_path = f"/v1/projects/{project_id}/tickets:delete-all"
+            from omnigent.runner.identity import (
+                ORCHESTRATION_SOURCE_HEADER,
+                RUNNER_TUNNEL_TOKEN_HEADER,
+            )
+
+            for source_header in (ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER):
+                refused = await client.post(
+                    cleanup_path, headers={**owner, source_header: "agent"}
+                )
+                assert refused.status_code == 403
+            refused = await client.post(
+                cleanup_path, headers={"X-Forwarded-Email": "member@example.com"}
+            )
+            assert refused.status_code == 403
+            if disabled:
+                app.state.factory.settings.update(
+                    project_id, actor_user_id=OWNER, changes={"enabled": False}
+                )
+                app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+            cleared = await client.post(cleanup_path, headers=manager)
+            assert cleared.status_code == 200 and cleared.json()["remaining"] == 0
+            assert app.state.factory.project(project_id).config["factory"]["enabled"] is (
+                not disabled
+            )
             deleted = await client.delete(f"/v1/projects/{project_id}", headers=owner)
             assert deleted.status_code == 200
             assert all(
@@ -592,3 +594,27 @@ async def test_role_continuations_detach_only_deleted_identities(
         f"/v1/sessions/{successor.id}", json={"permission_mode": "bypassPermissions"}
     )
     assert refused.status_code == 400, refused.text
+
+
+@pytest.mark.asyncio
+async def test_ticket_cleanup_and_delete_work_without_decrypting(
+    client_for: Any, db_uri: str, beta_doc_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _XorCipher
+
+    _app, client = client_for("factory")
+    project_id = await _create_project(client)
+    monkeypatch.setattr(envelope, "_cipher", _XorCipher())
+    _seed(db_uri, project_id, namespace="on")
+
+    def unavailable(*args: Any, **kwargs: Any) -> Any:
+        raise envelope.EnvelopeCipherUnavailableError("key service offline")
+
+    monkeypatch.setattr(envelope._cipher, "decrypt", unavailable)
+    monkeypatch.setattr(envelope._cipher, "encrypt", unavailable)
+    assert (await client.delete(f"/v1/projects/{project_id}")).status_code == 409
+    cleared = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["remaining"] == 0
+    assert (await client.delete(f"/v1/projects/{project_id}")).status_code == 200

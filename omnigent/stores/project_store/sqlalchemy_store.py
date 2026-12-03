@@ -370,8 +370,14 @@ class SqlAlchemyProjectStore(ProjectStore):
             if FACTORY_CONFIG_KEY in decode_config(row.config):
                 from omnigent.factory.identity_store import delete_project_identities_batch
                 from omnigent.factory.share_provider import delete_project_shares_batch
-                from omnigent.factory.ticket_store import DELETE_BATCH
+                from omnigent.factory.ticket_store import DELETE_BATCH, count_project_tickets
 
+                remaining = count_project_tickets(session, project_id)
+                if remaining:
+                    raise OmnigentError(
+                        f"Delete this project's tickets first ({remaining} remaining)",
+                        code=ErrorCode.CONFLICT,
+                    )
                 # Factory writers hold this same parent lock until their inserts commit.
                 if delete_project_identities_batch(session, project_id) == DELETE_BATCH:
                     raise OmnigentError(

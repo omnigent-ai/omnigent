@@ -1255,6 +1255,61 @@ class SqlAlchemyProjectTicketStore:
             deleted += self.delete_ticket(project_id, ticket.id)
         return DeleteProgress(deleted=deleted, has_more=page.next_cursor is not None)
 
+    def count_project_tickets(self, project_id: str) -> int:
+        """Count every ticket without opening any customer payload."""
+        with self._session("count_project_tickets") as session:
+            return count_project_tickets(session, project_id)
+
+    def delete_project_ticket_batch(self, project_id: str) -> dict[str, int]:
+        """Remove at most 5,000 rows, including activity, without decrypting them."""
+
+        def write(session: Session) -> dict[str, int]:
+            if _lock_project(session, project_id) is None:
+                return {"deleted": 0, "removed_rows": 0, "remaining": 0}
+            model = SqlProjectTicket
+            scope = (model.workspace_id == current_workspace_id(), model.project_id == project_id)
+            ids = list(
+                session.scalars(
+                    select(model.id)
+                    .where(*scope)
+                    .order_by(model.id)
+                    .limit(TICKET_PAGE_MAX)
+                    .with_for_update()
+                )
+            )
+            budget = 5_000
+            deleted = 0
+            for ticket_id in ids:
+                key = (current_workspace_id(), project_id, ticket_id)
+                for child, order in _CHILDREN:
+                    batch = list(
+                        session.scalars(
+                            select(order)
+                            .where(*_child_filter(child, key))
+                            .order_by(order)
+                            .limit(budget)
+                        )
+                    )
+                    if batch:
+                        session.execute(
+                            delete(child).where(*_child_filter(child, key), order.in_(batch))
+                        )
+                        budget -= len(batch)
+                    if budget == 0:
+                        break
+                if budget == 0:
+                    break
+                session.execute(delete(model).where(*scope, model.id == ticket_id))
+                budget -= 1
+                deleted += 1
+            return {
+                "deleted": deleted,
+                "removed_rows": 5_000 - budget,
+                "remaining": count_project_tickets(session, project_id),
+            }
+
+        return run_write_transaction(self._session_immediate, "clear_project_ticket_batch", write)
+
     # ── Internals ───────────────────────────────────────────────────────────
 
     def _ticket_key(self, project_id: str, ticket_id: str) -> tuple[int, str, str] | None:
@@ -1274,6 +1329,21 @@ class SqlAlchemyProjectTicketStore:
             )
             if removed < DELETE_BATCH:
                 return
+
+
+def count_project_tickets(session: Session, project_id: str) -> int:
+    """Count tickets in the current workspace without decoding their fields."""
+    return (
+        session.scalar(
+            select(func.count())
+            .select_from(SqlProjectTicket)
+            .where(
+                SqlProjectTicket.workspace_id == current_workspace_id(),
+                SqlProjectTicket.project_id == project_id,
+            )
+        )
+        or 0
+    )
 
 
 _CHILDREN = (
