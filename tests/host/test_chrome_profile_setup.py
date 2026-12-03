@@ -1,0 +1,392 @@
+"""Profile setup for the host-owned Chrome, run against a fake Chrome process.
+
+The fake's setup window (``--remote-debugging-pipe``) plays the user's part:
+see ``fake_chrome.py`` for the scripts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+import subprocess
+import sys
+from collections.abc import AsyncIterator, Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+import psutil
+import pytest
+
+from omnigent.host.chrome_browser_host import ChromeBrowserHost, ChromeBrowserMode
+from omnigent.host.chrome_profile_setup import (
+    FAILURE_MESSAGES,
+    REASON_ABANDONED,
+    REASON_CANCELLED,
+    REASON_CHROME_EXITED,
+    REASON_INTERRUPTED,
+    REASON_LAUNCH_FAILED,
+    REASON_WINDOW_CLOSED,
+    ChromeProfileSetup,
+    SetupOutcome,
+    host_can_show_window,
+    setup_chrome_command,
+    signed_in_profile,
+)
+from omnigent.runner.chrome_browser import (
+    WS_CLOSE_CHROME_BROWSER_SETTING_UP,
+    CdpConnection,
+    _connect_cdp,
+    resolve_browser_websocket_url,
+)
+from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
+from omnigent.runner.chrome_browser_state import (
+    SETUP_FAILED,
+    SETUP_IDLE,
+    SETUP_RUNNING,
+    ChromeBrowserSetup,
+    read_state,
+    update_state,
+)
+from tests._helpers.polling import poll_until_async
+from tests.host.test_chrome_browser_host import _FAKE_CHROME, _bridge, _new_host
+from tests.runner.test_chrome_browser import _FakeViewer
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake Chrome uses POSIX pipes")
+
+_SETTING = ChromeBrowserProfileSetup(
+    setup_start_url="https://sso.example.com/start",
+    setup_done_pattern=r"https://done\.example\.com/.*",
+)
+_NO_DONE_PAGE = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.offset = 0.0
+
+    def __call__(self) -> float:
+        return asyncio.get_running_loop().time() + self.offset
+
+
+def _fake_window(script: str, *, before_launch: Callable[[Path], None] | None = None) -> Any:
+    def build(_binary: str, **kwargs: Any) -> Sequence[str]:
+        if before_launch is not None:
+            before_launch(kwargs["profile_dir"])
+        command = setup_chrome_command("chrome", **kwargs)
+        return [sys.executable, str(_FAKE_CHROME), f"--fake-setup={script}", *command[1:]]
+
+    return build
+
+
+def _setup(
+    host: ChromeBrowserHost,
+    outcomes: list[SetupOutcome],
+    script: str = "switch_profile",
+    *,
+    setting: ChromeBrowserProfileSetup | None = _SETTING,
+    **kwargs: Any,
+) -> ChromeProfileSetup:
+    async def record(outcome: SetupOutcome) -> None:
+        outcomes.append(outcome)
+
+    kwargs.setdefault("command_builder", _fake_window(script))
+    kwargs.setdefault("can_show_window", lambda: True)
+    return ChromeProfileSetup(
+        host,
+        setting=lambda: setting,
+        on_completed=record,
+        binary="chrome",
+        last_tab_grace_s=1.0,
+        relaunch_timeout_s=15,
+        **kwargs,
+    )
+
+
+@pytest.fixture
+async def host(tmp_path: Path) -> AsyncIterator[ChromeBrowserHost]:
+    chrome_host = _new_host(tmp_path)
+    await chrome_host.start()
+    assert await chrome_host.wait_until_launched(timeout=15)
+    try:
+        yield chrome_host
+    finally:
+        await chrome_host.stop()
+
+
+async def _cdp(host: ChromeBrowserHost) -> CdpConnection:
+    return await _connect_cdp(await resolve_browser_websocket_url(host.cdp_url))
+
+
+async def _open_session_tab(host: ChromeBrowserHost, session_id: str, url: str) -> str:
+    cdp = await _cdp(host)
+    try:
+        target_id = str((await cdp.command("Target.createTarget", {"url": url}))["targetId"])
+    finally:
+        await cdp.close()
+    update_state(
+        host.state_file, lambda state: state.tabs.setdefault(session_id, []).append(target_id)
+    )
+    return target_id
+
+
+async def _page_urls(host: ChromeBrowserHost) -> dict[str, str]:
+    cdp = await _cdp(host)
+    try:
+        infos = (await cdp.command("Target.getTargets"))["targetInfos"]
+    finally:
+        await cdp.close()
+    return {info["targetId"]: info["url"] for info in infos}
+
+
+async def _finished(outcomes: list[SetupOutcome]) -> SetupOutcome:
+    await poll_until_async(lambda: outcomes, timeout_s=30)
+    return outcomes[0]
+
+
+async def test_setup_signs_in_relaunches_on_the_same_port_and_reopens_session_tabs(
+    host: ChromeBrowserHost,
+) -> None:
+    port = host.port
+    await _open_session_tab(host, "session-a", "https://a.example.com/doc")
+    await _open_session_tab(host, "session-b", "https://b.example.com/mail")
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes)
+
+    started = await setup.start("setup-1", "session-a")
+
+    assert started.status == "started"
+    running = read_state(host.state_file).setup
+    assert (running.state, running.started_by_session) == (SETUP_RUNNING, "session-a")
+    # A viewer attaching mid-setup is told so and retries, instead of claiming tabs.
+    viewer = _FakeViewer()
+    await _bridge(viewer, host, "session-a")
+    await poll_until_async(lambda: viewer.closed is not None)
+    assert viewer.closed is not None and viewer.closed[0] == WS_CLOSE_CHROME_BROWSER_SETTING_UP
+    assert viewer.of_type("profile")[0]["status"] == "setting_up"
+
+    assert await _finished(outcomes) == SetupOutcome("setup-1", success=True)
+    state = read_state(host.state_file)
+    assert state.setup == ChromeBrowserSetup(state=SETUP_IDLE)
+    assert state.profile_directory == "Profile 1"
+    assert state.setup_completed_at is not None
+    assert state.port == port
+    assert host.mode is ChromeBrowserMode.RUNNING
+    assert host.pid is not None
+    assert "--profile-directory=Profile 1" in psutil.Process(host.pid).cmdline()
+    urls = await _page_urls(host)
+    assert [urls[tab] for tab in state.tabs["session-a"]] == ["https://a.example.com/doc"]
+    assert [urls[tab] for tab in state.tabs["session-b"]] == ["https://b.example.com/mail"]
+
+    # An existing runner reattaches on the same address and sees its reopened tab.
+    viewer = _FakeViewer()
+    bridge = await _bridge(viewer, host, "session-a")
+    try:
+        await poll_until_async(lambda: viewer.of_type("state"))
+        shown = {tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]}
+        assert set(state.tabs["session-a"]) <= shown
+        assert not shown & set(state.tabs["session-b"])
+    finally:
+        viewer.disconnect()
+        await bridge
+
+
+@pytest.mark.parametrize(
+    ("script", "setting", "reason", "profile_directory"),
+    [
+        ("close_window", _NO_DONE_PAGE, REASON_WINDOW_CLOSED, None),
+        ("close_window", _SETTING, REASON_WINDOW_CLOSED, None),
+        ("sign_in_then_close", _NO_DONE_PAGE, None, "Default"),
+        ("die", _SETTING, REASON_CHROME_EXITED, None),
+    ],
+)
+async def test_how_the_setup_window_ends_decides_the_outcome(
+    host: ChromeBrowserHost,
+    script: str,
+    setting: ChromeBrowserProfileSetup,
+    reason: str | None,
+    profile_directory: str | None,
+) -> None:
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes, script, setting=setting)
+
+    assert (await setup.start("setup-1", "session-a")).status == "started"
+
+    outcome = await _finished(outcomes)
+    assert outcome == SetupOutcome("setup-1", success=reason is None, reason=reason)
+    state = read_state(host.state_file)
+    assert state.profile_directory == profile_directory
+    if reason is None:
+        assert state.setup.state == SETUP_IDLE
+    else:
+        assert state.setup == ChromeBrowserSetup(
+            state=SETUP_FAILED, started_by_session="session-a", message=FAILURE_MESSAGES[reason]
+        )
+        assert state.setup_completed_at is None
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
+    assert host.mode is ChromeBrowserMode.RUNNING
+
+
+async def test_an_idle_setup_window_is_abandoned_and_chrome_relaunched_as_before(
+    host: ChromeBrowserHost,
+) -> None:
+    update_state(host.state_file, lambda state: setattr(state, "profile_directory", "Profile 2"))
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes, "idle", abandon_after_s=0.5)
+
+    await setup.start("setup-1", "session-a")
+
+    assert (await _finished(outcomes)).reason == REASON_ABANDONED
+    state = read_state(host.state_file)
+    assert state.setup.state == SETUP_FAILED
+    assert state.profile_directory == "Profile 2"
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
+    assert "--profile-directory=Profile 2" in psutil.Process(host.pid).cmdline()
+
+
+async def test_a_profile_the_setup_chrome_finds_locked_fails_and_chrome_comes_back(
+    host: ChromeBrowserHost,
+) -> None:
+    def lock_profile(profile_dir: Path) -> None:
+        # Held by a live process that isn't this profile's Chrome.
+        os.symlink(f"{socket.gethostname()}-{os.getpid()}", profile_dir / "SingletonLock")
+
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(
+        host, outcomes, command_builder=_fake_window("idle", before_launch=lock_profile)
+    )
+
+    await setup.start("setup-1", "session-a")
+
+    assert (await _finished(outcomes)).reason == REASON_LAUNCH_FAILED
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
+
+
+async def test_one_setup_at_a_time_cancel_and_at_most_three_starts_in_ten_minutes(
+    host: ChromeBrowserHost,
+) -> None:
+    clock = _Clock()
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes, "idle", clock=clock)
+
+    assert (await setup.start("setup-1", "session-a")).status == "started"
+    joined = await setup.start("setup-2", "session-b")
+    assert (joined.status, joined.setup_id) == ("already_running", "setup-1")
+    assert (await setup.reset())[0] == "busy"
+    assert not await setup.cancel("setup-2")
+    assert await setup.cancel("setup-1")
+    assert outcomes == [SetupOutcome("setup-1", success=False, reason=REASON_CANCELLED)]
+    assert read_state(host.state_file).setup.state == SETUP_IDLE
+
+    for setup_id in ("setup-3", "setup-4"):
+        assert (await setup.start(setup_id, "session-a")).status == "started"
+        assert await setup.cancel(setup_id)
+    assert (await setup.start("setup-5", "session-a")).status == "rate_limited"
+    clock.offset += 600
+    assert (await setup.start("setup-6", "session-a")).status == "started"
+    await setup.close()
+    assert setup.running_setup_id is None
+
+
+async def test_setup_is_unavailable_without_a_setting_or_a_screen(
+    host: ChromeBrowserHost,
+) -> None:
+    outcomes: list[SetupOutcome] = []
+    assert (await _setup(host, outcomes, setting=None).start("s", "a")).status == "unavailable"
+    no_screen = _setup(host, outcomes, can_show_window=lambda: False)
+    assert (await no_screen.start("s", "a")).status == "unavailable"
+    assert read_state(host.state_file).setup.state == SETUP_IDLE
+    assert not host_can_show_window({}, "linux")
+    assert host_can_show_window({"DISPLAY": ":0"}, "linux")
+
+
+async def test_a_host_killed_mid_setup_leaves_no_stuck_setup_on_next_start(tmp_path: Path) -> None:
+    first = _new_host(tmp_path)
+    first.prepare()
+    # What a killed host leaves: setting_up in the state file and its setup
+    # Chrome still running on the profile.
+    update_state(
+        first.state_file,
+        lambda state: setattr(
+            state, "setup", ChromeBrowserSetup(state=SETUP_RUNNING, started_by_session="a")
+        ),
+    )
+    leftover = subprocess.Popen(
+        [
+            sys.executable,
+            str(_FAKE_CHROME),
+            "--remote-debugging-port=0",
+            f"--user-data-dir={first.profile_dir}",
+        ]
+    )
+    try:
+        await poll_until_async(lambda: (first.profile_dir / "SingletonLock").is_symlink())
+        # The killed host's profile claim dies with it.
+        first._profile_lock.release(force=True)
+        restarted = _new_host(tmp_path)
+        outcomes: list[SetupOutcome] = []
+        setup = _setup(restarted, outcomes, "idle")
+
+        setup.recover_interrupted()
+        await restarted.start()
+
+        assert await restarted.wait_until_launched(timeout=15)
+        assert leftover.wait(timeout=10) is not None
+        assert (
+            read_state(restarted.state_file).setup.message == FAILURE_MESSAGES[REASON_INTERRUPTED]
+        )
+        assert (await setup.start("setup-1", "a")).status == "started"
+        await setup.close()
+        await restarted.stop()
+    finally:
+        leftover.kill()
+        leftover.wait()
+
+
+async def test_reset_deletes_the_profile_and_state_except_the_port(
+    host: ChromeBrowserHost,
+) -> None:
+    port = host.port
+    first_pid = host.pid
+    (host.profile_dir / "Cookies").write_text("signed in", encoding="utf-8")
+
+    def signed_in(state: Any) -> None:
+        state.profile_directory = "Profile 1"
+        state.setup_completed_at = "2026-01-01T00:00:00+00:00"
+
+    update_state(host.state_file, signed_in)
+
+    assert await _setup(host, []).reset() == ("ok", None)
+
+    state = read_state(host.state_file)
+    assert (state.port, state.profile_directory, state.setup_completed_at) == (port, None, None)
+    assert not (host.profile_dir / "Cookies").exists()
+    assert host.pid not in {None, first_pid}
+    assert "--profile-directory=Profile 1" not in psutil.Process(host.pid).cmdline()
+
+
+def test_setup_command_is_visible_and_has_no_debugging_port(tmp_path: Path) -> None:
+    command = setup_chrome_command(
+        "chrome", profile_dir=tmp_path, profile_directory="Profile 1", start_url="https://x.test/"
+    )
+    assert "--remote-debugging-pipe" in command
+    assert not any(arg.startswith(("--headless", "--remote-debugging-port")) for arg in command)
+    assert command[-2:] == ["--profile-directory=Profile 1", "https://x.test/"]
+
+
+def test_signed_in_profile_reads_local_state_and_preferences(tmp_path: Path) -> None:
+    assert signed_in_profile(tmp_path) is None
+    local_state = {
+        "profile": {
+            "info_cache": {"Default": {}, "Profile 1": {}, "Profile 2": {"gaia_id": "123"}},
+            "last_used": "Profile 1",
+        }
+    }
+    (tmp_path / "Local State").write_text(json.dumps(local_state), encoding="utf-8")
+    assert signed_in_profile(tmp_path) == "Profile 2"
+    (tmp_path / "Profile 1").mkdir()
+    (tmp_path / "Profile 1" / "Preferences").write_text(
+        json.dumps({"account_info": [{"email": "user@example.com"}]}), encoding="utf-8"
+    )
+    assert signed_in_profile(tmp_path) == "Profile 1"

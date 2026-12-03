@@ -1,0 +1,196 @@
+"""Routes the Chrome browser tab calls to set up or reset its host's Chrome profile.
+
+Only the session's owner may call them. The server forwards each call to the
+session's host as a ``host.chrome_profile_setup*`` or ``host.chrome_profile_reset``
+frame; the host runs the setup and its runners show progress from the host's
+state file. A host too old to advertise :data:`CAP_CHROME_PROFILE_SETUP` gets
+``not_supported`` without a frame.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import secrets
+from typing import Any, Final
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+
+from omnigent.host.frames import (
+    CAP_CHROME_PROFILE_SETUP,
+    HostChromeProfileResetFrame,
+    HostChromeProfileSetupCancelFrame,
+    HostChromeProfileSetupFrame,
+)
+from omnigent.server.auth import LEVEL_OWNER, AuthProvider
+from omnigent.server.host_registry import (
+    ChromeProfileSetupRecord,
+    HostConnection,
+    HostRegistry,
+)
+from omnigent.server.routes._auth_helpers import require_access, require_user
+from omnigent.server.routes.hosts import _proxy_rpc
+from omnigent.stores import ConversationStore
+from omnigent.stores.permission_store import PermissionStore
+
+_START_TIMEOUT_S: Final[float] = 30.0
+# Cancel and reset wait for the host to relaunch its Chrome.
+_CANCEL_TIMEOUT_S: Final[float] = 120.0
+_RESET_TIMEOUT_S: Final[float] = 120.0
+
+_STATUS_CODES: Final[dict[str, int]] = {
+    "started": 200,
+    "already_running": 200,
+    "ok": 200,
+    "rate_limited": 429,
+    "busy": 409,
+    "unavailable": 409,
+    "not_found": 404,
+    # Recorded setup states, for the status route.
+    "none": 200,
+    "running": 200,
+    "succeeded": 200,
+    "failed": 200,
+}
+
+
+def _response(status: str, http_status: int | None = None, **fields: Any) -> JSONResponse:
+    content = {"status": status, **{key: value for key, value in fields.items() if value}}
+    return JSONResponse(status_code=http_status or _STATUS_CODES.get(status, 502), content=content)
+
+
+def create_chrome_browser_setup_router(
+    *,
+    host_registry: HostRegistry,
+    conversation_store: ConversationStore,
+    auth_provider: AuthProvider | None = None,
+    permission_store: PermissionStore | None = None,
+) -> APIRouter:
+    """
+    Build the router for Chrome browser profile setup and reset.
+
+    Each route answers JSON with a ``status``: ``started``, ``already_running``,
+    ``rate_limited``, ``unavailable``, ``not_supported``, ``offline``, ``ok``,
+    ``busy`` or ``not_found``, plus an ``error`` to show when one applies.
+
+    :param host_registry: Live host connections, to reach the session's host.
+    :param conversation_store: Resolves a session to its host.
+    :param auth_provider: Authenticates the caller; ``None`` when auth is off.
+    :param permission_store: Session grants; ``None`` disables the owner check.
+    :returns: An :class:`APIRouter` carrying the routes.
+    """
+    router = APIRouter()
+
+    async def owned_host(request: Request, session_id: str) -> HostConnection | JSONResponse:
+        user_id = require_user(request, auth_provider)
+        await require_access(
+            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+        )
+        conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        host_id = None
+        if conversation is not None:
+            from omnigent.runner.routing import routing_host_id
+
+            host_id = await asyncio.to_thread(routing_host_id, conversation, conversation_store)
+        conn = host_registry.get(host_id) if host_id else None
+        if conn is None:
+            return _response(
+                "offline", 409, error="This session's host isn't connected to this server."
+            )
+        if CAP_CHROME_PROFILE_SETUP not in conn.hello.capabilities:
+            return _response(
+                "not_supported",
+                409,
+                error="This session's host is too old to set up the Chrome browser. Update it.",
+            )
+        return conn
+
+    @router.post("/sessions/{session_id}/resources/chrome_browser/setup")
+    async def start_chrome_browser_setup(request: Request, session_id: str) -> JSONResponse:
+        """Open the sign-in window on the session's host; joins one already running."""
+        conn = await owned_host(request, session_id)
+        if isinstance(conn, JSONResponse):
+            return conn
+        request_id = secrets.token_hex(8)
+        setup_id = secrets.token_hex(16)
+        result = await _proxy_rpc(
+            host_registry=host_registry,
+            host_conn=conn,
+            request_id=request_id,
+            pending=conn.pending_chrome_profile_setup_starts,
+            frame=HostChromeProfileSetupFrame(
+                request_id=request_id, setup_id=setup_id, session_id=session_id
+            ),
+            timeout_s=_START_TIMEOUT_S,
+            action="start Chrome browser setup",
+        )
+        status = str(result.get("status"))
+        running_id = result.get("setup_id")
+        if status == "started":
+            conn.chrome_profile_setup = ChromeProfileSetupRecord(setup_id, session_id)
+        elif status == "already_running" and isinstance(running_id, str):
+            record = conn.chrome_profile_setup
+            if record is None or record.setup_id != running_id:
+                # Started before this server saw it, e.g. ahead of a reconnect.
+                conn.chrome_profile_setup = ChromeProfileSetupRecord(running_id, "")
+        return _response(status, setup_id=running_id, error=result.get("error"))
+
+    @router.get("/sessions/{session_id}/resources/chrome_browser/setup")
+    async def get_chrome_browser_setup(request: Request, session_id: str) -> JSONResponse:
+        """The latest setup on the session's host as this server saw it, or ``none``."""
+        conn = await owned_host(request, session_id)
+        if isinstance(conn, JSONResponse):
+            return conn
+        record = conn.chrome_profile_setup
+        if record is None:
+            return _response("none")
+        return _response(
+            record.status,
+            setup_id=record.setup_id,
+            started_by_session=record.session_id,
+            reason=record.reason,
+            error=record.message,
+        )
+
+    @router.post("/sessions/{session_id}/resources/chrome_browser/setup/cancel")
+    async def cancel_chrome_browser_setup(request: Request, session_id: str) -> JSONResponse:
+        """Close the sign-in window and relaunch the host's Chrome as it was."""
+        conn = await owned_host(request, session_id)
+        if isinstance(conn, JSONResponse):
+            return conn
+        record = conn.chrome_profile_setup
+        if record is None or record.status != "running":
+            return _response("not_found", error="No browser setup is running.")
+        request_id = secrets.token_hex(8)
+        result = await _proxy_rpc(
+            host_registry=host_registry,
+            host_conn=conn,
+            request_id=request_id,
+            pending=conn.pending_chrome_profile_setup_cancels,
+            frame=HostChromeProfileSetupCancelFrame(
+                request_id=request_id, setup_id=record.setup_id
+            ),
+            timeout_s=_CANCEL_TIMEOUT_S,
+            action="cancel Chrome browser setup",
+        )
+        return _response(str(result.get("status")), error=result.get("error"))
+
+    @router.post("/sessions/{session_id}/resources/chrome_browser/reset")
+    async def reset_chrome_browser(request: Request, session_id: str) -> JSONResponse:
+        """Delete the host's Chrome profile and relaunch it signed out."""
+        conn = await owned_host(request, session_id)
+        if isinstance(conn, JSONResponse):
+            return conn
+        request_id = secrets.token_hex(8)
+        result = await _proxy_rpc(
+            host_registry=host_registry,
+            host_conn=conn,
+            request_id=request_id,
+            pending=conn.pending_chrome_profile_resets,
+            frame=HostChromeProfileResetFrame(request_id=request_id, session_id=session_id),
+            timeout_s=_RESET_TIMEOUT_S,
+            action="reset the Chrome browser",
+        )
+        return _response(str(result.get("status")), error=result.get("error"))
+
+    return router
