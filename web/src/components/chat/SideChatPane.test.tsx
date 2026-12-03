@@ -811,6 +811,24 @@ describe("typing after a click in a side chat", () => {
     expect(main).toHaveFocus();
   });
 
+  it("leaves a full session's transcript and keys as they were", () => {
+    conversationRegistry.acquire(childId).setState({ boundAgentId: "agent_side" });
+    renderPane(<SideChatPane childId={childId} fullSession />);
+    const pane = document.querySelector<HTMLElement>("[data-side-chat-pane]")!;
+    expect(pane).not.toHaveAttribute("tabindex");
+    const input = screen.getByTestId("side-chat-input");
+    expect(input).toBeEnabled();
+    // Typed from a control in its transcript, a side chat's keys would move to its composer.
+    const control = document.createElement("button");
+    pane.firstElementChild!.append(control);
+    act(() => control.focus());
+
+    act(() => typeKey(control, "h"));
+
+    expect(control).toHaveFocus();
+    expect(input).not.toHaveFocus();
+  });
+
   it("doesn't move typing to an input that can't take text yet", () => {
     conversationRegistry.acquire(childId).setState({ boundAgentId: null, sessionStatus: "idle" });
     renderPane(<SideChatPane childId={childId} />);

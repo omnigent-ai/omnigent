@@ -606,10 +606,10 @@ export function SideChatPane({
   return (
     <ConversationScopeContext.Provider value={childId}>
       {/* Keys pressed in here belong to the side chat, not the parent's question. */}
-      {/* Focusable, so a click in its transcript keeps the keyboard in this side chat. */}
+      {/* Focusable, so a click in a side chat's transcript keeps the keyboard in it. */}
       <div
         ref={paneRef}
-        tabIndex={-1}
+        tabIndex={fullSession ? undefined : -1}
         className="side-chat-backdrop flex h-full min-h-0 flex-col outline-none"
         data-side-chat-pane=""
       >
@@ -1155,8 +1155,9 @@ function SideChatComposer({
   }, [autoSend, agentId, send, childId, clearSideChatDraft, refreshLabels, settingsSaving]);
 
   const ready = (pending ? !starting : agentId !== null) && !settingsSaving;
+  // A full session (a grid cell, a project or workflow panel) keeps its own keyboard handling.
   useTypeToComposer(() => tailTextareaRef.current?.focus(), paneRef, {
-    enabled: ready,
+    enabled: ready && !fullSession,
     whenNothingFocused: false,
   });
   // A tab opened from a "+" is ready to type without a click. A live fork's
