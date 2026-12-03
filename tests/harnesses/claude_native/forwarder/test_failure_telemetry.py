@@ -1103,6 +1103,44 @@ def test_api_error_keeps_original_message_before_display_rewriting(tmp_path: Pat
         ),
         pytest.param(
             {
+                "hook_event_name": "StopFailure",
+                "error_details": '400 {"message":"request exceeds context window"}',
+            },
+            '400 {"message":"request exceeds context window"}',
+            {
+                "http_status": 400,
+                "native_error_message": "request exceeds context window",
+                "inference_detail_source": "api_error_text",
+            },
+            (),
+            id="bare-status-hook-flat-envelope",
+        ),
+        pytest.param(
+            {"isApiErrorMessage": True},
+            '400 {"error":{"code":"not-provider-evidence"}}',
+            {},
+            ("http_status", "provider_error_code"),
+            id="bare-status-transcript-is-not-hook-evidence",
+        ),
+        pytest.param(
+            {"hook_event_name": "StopFailure", "error_details": "A different failure"},
+            '400 {"error":{"code":"not-provider-evidence"}}',
+            {},
+            ("http_status", "provider_error_code", "native_error_message"),
+            id="bare-status-must-match-hook-details",
+        ),
+        pytest.param(
+            {
+                "hook_event_name": "Stop",
+                "error_details": '400 {"error":{"code":"not-provider-evidence"}}',
+            },
+            '400 {"error":{"code":"not-provider-evidence"}}',
+            {},
+            ("http_status", "provider_error_code", "native_error_message"),
+            id="bare-status-only-on-failure-hook",
+        ),
+        pytest.param(
+            {
                 "error": {"type": "server_error", "code": "overloaded", "param": None},
                 "status_code": 503,
                 "gateway_request_id": "gateway-id",
@@ -1132,9 +1170,12 @@ def test_native_error_extraction(
     assert not (set(absent) & context.keys())
 
 
-def test_hook_inference_fields_are_parsed_before_display_truncation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prefix", ["API Error: 400 ", "400 "])
+def test_hook_inference_fields_are_parsed_before_display_truncation(
+    tmp_path: Path, prefix: str
+) -> None:
     bridge_dir = tmp_path / "bridge"
-    error_text = "API Error: 400 " + json.dumps(
+    error_text = prefix + json.dumps(
         {
             "error": {
                 "type": "invalid_request_error",
