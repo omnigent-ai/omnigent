@@ -202,7 +202,7 @@ class FactoryNotifications:
         self._enabled = turn_end_enabled
         self._loop = asyncio.get_running_loop()
         self._stops = [
-            self._runtime.on_ticket_events(self.wake),
+            self._runtime.on_ticket_events(lambda _change: self.wake()),
             self._runtime.on_turn_end(lambda _end: self.wake(), enabled=turn_end_enabled),
         ]
         self._task = asyncio.create_task(self._run(), name="factory-notifications")

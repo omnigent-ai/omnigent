@@ -233,6 +233,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         caller: reader,
         after: Cursor = None,
         newest_first: bool = False,
+        since_position: int | None = Query(default=None, ge=0, le=2**31 - 1),
         limit: int = Query(default=TICKET_PAGE, ge=1, le=EVENT_PAGE_MAX),
     ) -> dict[str, Any]:
         """Activity in position order; *newest_first* pages backwards through older events."""
@@ -242,6 +243,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             tickets.list_events,
             ticket_id,
             after=after,
+            since_position=since_position,
             limit=limit,
             newest_first=newest_first,
         )

@@ -56,6 +56,35 @@ def _create(
     )
 
 
+def test_activity_watermark_reads_only_the_ticket_counter(
+    store: SqlAlchemyProjectTicketStore,
+    project: str,
+) -> None:
+    ticket = _create(store, project, "Slow page")
+    second = _create(store, project, "Another page")
+    with _statements(store) as statements:
+        assert store.newest_position(project, ticket.id) == ticket.next_event_position - 1
+        assert store.newest_position(project, uuid.uuid4().hex) is None
+        with workspace_scope(99):
+            assert store.newest_position(project, ticket.id) is None
+        assert store.newest_position(uuid.uuid4().hex, ticket.id) is None
+        assert store.newest_positions(project, [ticket.id, second.id]) == {
+            ticket.id: ticket.next_event_position - 1,
+            second.id: second.next_event_position - 1,
+        }
+    with _statements(store) as rejected, pytest.raises(ValueError, match="Too many"):
+        store.newest_positions(project, [ticket.id] * (ticket_store.EVENT_PAGE_MAX + 1))
+    assert rejected == []
+    selects = _selects(statements)
+    assert len(selects) == 5
+    for query in selects:
+        assert "project_tickets.next_event_position" in query
+        assert "project_ticket_events" not in query
+        assert "project_tickets.title" not in query
+        assert "project_tickets.description" not in query
+        assert "workspace_id =" in query and "project_id =" in query and "id IN" in query
+
+
 def _pages(fetch: Any) -> list[list[Any]]:
     pages, cursor = [], None
     while True:
@@ -316,10 +345,134 @@ def test_events_take_consecutive_positions_and_count_comments(
         "LIMIT" in statement.upper() and "DESC" in statement.upper()
         for statement in _selects(statements)
     )
+    cursor = store.list_events(project, ticket.id, limit=2).next_cursor
+    assert cursor is not None
+    for boundary in (0, 1, 2, 5, 6):
+        for start_after, cursor_position in ((None, -1), (cursor, 1)):
+            caught_up = _pages(
+                lambda after, start_after=start_after, boundary=boundary: store.list_events(
+                    project,
+                    ticket.id,
+                    after=after if after is not None else start_after,
+                    limit=2,
+                    since_position=boundary,
+                )
+            )
+            assert [event.position for page in caught_up for event in page] == list(
+                range(max(boundary, cursor_position) + 1, 6)
+            )
+    reverse_cursor = store.list_events(project, ticket.id, limit=2, newest_first=True).next_cursor
+    assert reverse_cursor is not None
+    for boundary in (0, 2, 4, 5, 6):
+        for start_after, cursor_position in ((None, 6), (reverse_cursor, 4)):
+            caught_up = _pages(
+                lambda after, start_after=start_after, boundary=boundary: store.list_events(
+                    project,
+                    ticket.id,
+                    after=after if after is not None else start_after,
+                    limit=2,
+                    since_position=boundary,
+                    newest_first=True,
+                )
+            )
+            assert [event.position for page in caught_up for event in page] == list(
+                range(min(cursor_position, 6) - 1, boundary, -1)
+            )
     latest = store.latest_event(project, ticket.id, "comment")
     assert latest is not None and latest.payload == {"text": "note 4"}
     with pytest.raises(TicketStoreError):
         store.append_event(project, ticket.id, kind="nonsense", payload={}, actor=PERSON)
+
+    with pytest.raises(TicketStoreError, match="cursor"):
+        store.list_events(project, ticket.id, since_position=6, after="invalid")
+    with pytest.raises(TicketStoreError, match="cursor"):
+        store.list_events(project, ticket.id, since_position=6, after="invalid", newest_first=True)
+    if store._dialect == "sqlite":
+        with store._engine.begin() as connection:
+            template = dict(
+                connection.execute(
+                    sa.select(SqlProjectTicketEvent.__table__)
+                    .where(SqlProjectTicketEvent.ticket_id == ticket.id)
+                    .limit(1)
+                )
+                .mappings()
+                .one()
+            )
+            connection.execute(
+                sa.insert(SqlProjectTicketEvent.__table__),
+                [
+                    dict(template, id=uuid.uuid4().hex, position=position)
+                    for position in range(6, 1901)
+                ],
+            )
+        deep = store.list_events(project, ticket.id, since_position=1799, limit=1)
+        assert deep.items[0].position == 1800 and deep.next_cursor is not None
+        instructions: list[int] = []
+        connections: set[Any] = set()
+        reads: list[tuple[str, Any]] = []
+
+        def capture(
+            connection: Any, cursor: Any, statement: str, parameters: Any, *args: Any
+        ) -> None:
+            if (
+                statement.lstrip().upper().startswith("SELECT")
+                and "project_ticket_events" in statement
+            ):
+                reads.append((statement, parameters))
+                raw = connection.connection.driver_connection
+                connections.add(raw)
+                raw.set_progress_handler(lambda: instructions.append(1) or 0, 1)
+
+        def measured_page(
+            boundary: int | None, *, newest_first: bool = False
+        ) -> tuple[list[int], int, str]:
+            instructions.clear()
+            reads.clear()
+            sa.event.listen(store._engine, "before_cursor_execute", capture)
+            try:
+                page = store.list_events(
+                    project,
+                    ticket.id,
+                    after=deep.next_cursor,
+                    since_position=boundary,
+                    limit=3,
+                    newest_first=newest_first,
+                )
+                assert instructions, "Instrument the connection used by the store"
+                positions = [item.position for item in page.items]
+                steps = len(instructions)
+            finally:
+                sa.event.remove(store._engine, "before_cursor_execute", capture)
+                for raw in connections:
+                    raw.set_progress_handler(None, 0)
+            with store._engine.connect() as connection:
+                plan = str(
+                    connection.exec_driver_sql(
+                        "EXPLAIN QUERY PLAN " + reads[0][0], reads[0][1]
+                    ).all()
+                )
+            return positions, steps, plan
+
+        baseline, baseline_steps, _ = measured_page(None)
+        continued, continued_steps, continued_plan = measured_page(0)
+        equal, equal_steps, equal_plan = measured_page(1800)
+        assert baseline == continued == equal == [1801, 1802, 1803]
+        assert "ix_project_ticket_events_position" in continued_plan
+        assert "ix_project_ticket_events_position" in equal_plan
+        assert continued_steps <= baseline_steps * 2 + 200, (
+            baseline_steps,
+            continued_steps,
+            continued_plan,
+        )
+        assert equal_steps <= baseline_steps * 2 + 200, (baseline_steps, equal_steps, equal_plan)
+        reverse_baseline, reverse_steps, _ = measured_page(None, newest_first=True)
+        reverse_bounded, bounded_steps, bounded_plan = measured_page(0, newest_first=True)
+        assert reverse_baseline == reverse_bounded == [1799, 1798, 1797]
+        assert bounded_steps <= reverse_steps * 2 + 200, (
+            reverse_steps,
+            bounded_steps,
+            bounded_plan,
+        )
 
 
 def test_concurrent_appends_keep_positions_and_comment_counts(

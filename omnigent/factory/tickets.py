@@ -716,7 +716,7 @@ def create_ticket(
             payload=created,
             events=_ask_events(settled),
         )
-    factory.ticket_events_written()
+    factory.ticket_events_written(ticket)
     return _with_ask(factory, caller, ticket)
 
 
@@ -863,7 +863,7 @@ def update_ticket(
         raise _ticket_not_found()
     ticket, events = written
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
-    factory.ticket_events_written()
+    factory.ticket_events_written(ticket)
     return _with_ask(factory, caller, ticket, asked)
 
 
@@ -929,7 +929,7 @@ def comment_on_ticket(
         raise _ticket_not_found()
     ticket, events = written
     [event] = [event for event in events if event.kind == "comment"]
-    factory.ticket_events_written()
+    factory.ticket_events_written(ticket)
     roles = _roles_for(factory, caller.project, [ticket.labels])
     return {"ticket": _with_ask(factory, caller, ticket), "comment": event_view(event, roles)}
 
@@ -1126,6 +1126,7 @@ def list_events(
     ticket_id: str,
     *,
     after: str | None = None,
+    since_position: int | None = None,
     limit: int = 50,
     newest_first: bool = False,
 ) -> dict[str, Any]:
@@ -1137,6 +1138,7 @@ def list_events(
             caller.project.id,
             ticket.id,
             after=after,
+            since_position=since_position,
             limit=_page(limit),
             newest_first=newest_first,
         )

@@ -55,7 +55,7 @@ from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
-from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
+from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.conversation_store import (
@@ -126,6 +126,16 @@ class IdentitySessionLive(OmnigentError):
             code=ErrorCode.CONFLICT,
         )
         self.session_id = session_id
+
+
+@dataclass(frozen=True)
+class TicketActivityChange:
+    """A committed ticket write; only a hint to recheck authorized state."""
+
+    workspace_id: int
+    project_id: str
+    ticket_id: str
+    position: int
 
 
 @dataclass(frozen=True)
@@ -262,7 +272,7 @@ class FactoryRuntime:
         self._tool_providers: list[FactoryToolProvider] = []
         self._cost_callbacks: list[Callable[[SessionCostDelta], None]] = []
         self._turn_callbacks: list[Callable[[SessionTurnEnd], None]] = []
-        self._ticket_listeners: list[Callable[[], None]] = []
+        self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
         self._beta_ready = beta_ready
@@ -503,22 +513,31 @@ class FactoryRuntime:
                     self._turn_callbacks, SessionTurnEnd(conversation, owner_id, status)
                 )
 
-    def on_ticket_events(self, listener: Callable[[], None]) -> Callable[[], None]:
+    def on_ticket_events(
+        self, listener: Callable[[TicketActivityChange], None]
+    ) -> Callable[[], None]:
         """Call *listener* after each ticket write that records activity; returns a
         function that stops it. It runs on the writer's thread, so it must be quick."""
-        self._ticket_listeners.append(listener)
+        with self._lock:
+            self._ticket_listeners.append(listener)
 
         def remove() -> None:
-            if listener in self._ticket_listeners:
-                self._ticket_listeners.remove(listener)
+            with self._lock:
+                if listener in self._ticket_listeners:
+                    self._ticket_listeners.remove(listener)
 
         return remove
 
-    def ticket_events_written(self) -> None:
+    def ticket_events_written(self, ticket: Ticket) -> None:
         """Tell the listeners a ticket write recorded activity. Runs no query."""
-        for listener in tuple(self._ticket_listeners):
+        change = TicketActivityChange(
+            current_workspace_id(), ticket.project_id, ticket.id, ticket.next_event_position - 1
+        )
+        with self._lock:
+            listeners = tuple(self._ticket_listeners)
+        for listener in listeners:
             try:
-                listener()
+                listener(change)
             except Exception:
                 _logger.exception("A Factory ticket listener failed")
 

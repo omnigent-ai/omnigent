@@ -115,24 +115,14 @@ async def require_project(
     factory = available_factory(request)
 
     def resolve() -> FactoryCaller:
-        project = factory.project(project_id)
-        if (
-            project is None
-            or not factory.enabled_for(project.user_id)
-            or (active and not factory.project_active(project))
-        ):
-            raise not_found()
-        if owner_only:
-            level = LEVEL_MANAGE if project.user_id == user_id else None
-        else:
-            level = factory.project_level(project, user_id)
-        if level is None:
-            raise not_found()
-        if level < min_level:
-            raise OmnigentError(
-                f"This needs {LEVEL_NAMES[min_level]} access to the project",
-                code=ErrorCode.FORBIDDEN,
-            )
+        caller = project_access(
+            factory,
+            project_id,
+            user_id,
+            min_level=min_level,
+            owner_only=owner_only,
+            active=active,
+        )
         from_agent = request_from_agent(request)
         if human_only and from_agent:
             raise OmnigentError(
@@ -152,6 +142,39 @@ async def require_project(
             if from_agent
             else None
         )
-        return FactoryCaller(user_id, project, level, source)
+        return FactoryCaller(user_id, caller.project, caller.level, source)
 
     return await asyncio.to_thread(resolve)
+
+
+def project_access(
+    factory: FactoryRuntime,
+    project_id: str,
+    user_id: str | None,
+    *,
+    min_level: int = LEVEL_READ,
+    owner_only: bool = False,
+    active: bool = True,
+) -> FactoryCaller:
+    """Resolve project access for HTTP and browser updates, without caching grants."""
+    if not factory.may_be_enabled():
+        raise not_found()
+    project = factory.project(project_id)
+    if (
+        project is None
+        or not factory.enabled_for(project.user_id)
+        or (active and not factory.project_active(project))
+    ):
+        raise not_found()
+    if owner_only:
+        level = LEVEL_MANAGE if project.user_id == user_id else None
+    else:
+        level = factory.project_level(project, user_id)
+    if level is None:
+        raise not_found()
+    if level < min_level:
+        raise OmnigentError(
+            f"This needs {LEVEL_NAMES[min_level]} access to the project",
+            code=ErrorCode.FORBIDDEN,
+        )
+    return FactoryCaller(user_id, project, level)
