@@ -996,9 +996,11 @@ class SpaceService:
                         self.viewer.user_id,
                     )
             except BaseException:
-                # Not left behind without the description the caller asked for.
+                # Not left behind without the description the caller asked for, nor its folder.
                 with contextlib.suppress(Exception):
                     self.store.delete(space.id)
+                with contextlib.suppress(Exception):
+                    self._forget_own(space.id)
                 raise
         return self._app(space, self.access.permissions(self.viewer.user_id, space))
 

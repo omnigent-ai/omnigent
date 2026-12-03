@@ -4630,3 +4630,26 @@ def test_a_discarded_draft_is_gone_and_its_description_goes_with_it(spaces: Fixt
     # The viewer's private folder for it, description included, goes with it.
     own = spaces.store._user_dir(person(1)) / "spaces" / app["id"]
     assert not own.exists() or not [path for path in own.rglob("*") if path.is_file()]
+
+
+def test_a_failed_draft_write_leaves_neither_space_nor_folder_behind(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_create = service_module.ImmutableDocumentStore.create
+
+    def fail_after_the_draft_is_written(self, collection, *args, **kwargs):  # type: ignore[no-untyped-def]
+        result = real_create(self, collection, *args, **kwargs)
+        if collection == "draft":
+            # The write lands, then the request fails: a partial folder is left behind.
+            raise RuntimeError("document write failed")
+        return result
+
+    monkeypatch.setattr(
+        service_module.ImmutableDocumentStore, "create", fail_after_the_draft_is_written
+    )
+    service = spaces.service()
+    with pytest.raises(RuntimeError):
+        service.create("Reading list", "Lost before it was written")
+    assert service.list_owned() == {"items": [], "next_cursor": None}
+    user_dir = spaces.store._user_dir(person(1))
+    assert not [path for path in user_dir.rglob("*") if path.is_file()]

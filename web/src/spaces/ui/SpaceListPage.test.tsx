@@ -300,4 +300,95 @@ describe("Space page", () => {
     await waitFor(() => expect(deleteSpace).toHaveBeenCalledWith("board"));
     expect(screen.queryByRole("button", { name: "Open Launch board" })).toBeNull();
   });
+  it("doesn't reopen an older draft when a newer Resume has been asked for", async () => {
+    const older = spaceFixture({
+      id: "older",
+      name: "Older draft",
+      published_revision: null,
+      draft: { description: "Older description" },
+    });
+    const newer = spaceFixture({
+      id: "newer",
+      name: "Newer draft",
+      published_revision: null,
+      draft: { description: "Newer description" },
+    });
+    vi.mocked(listSpaces).mockResolvedValue([older, newer]);
+    let answerOlder: (space: SpaceApiModule.Space) => void = () => {};
+    vi.mocked(getSpace).mockImplementation((id: string) =>
+      id === "older"
+        ? new Promise<SpaceApiModule.Space>((resolve) => {
+            answerOlder = resolve;
+          })
+        : Promise.resolve(newer),
+    );
+    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Resume building Older draft" }));
+    fireEvent.click(screen.getByRole("button", { name: "Resume building Newer draft" }));
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("space_start=newer"),
+    );
+    // The older request answers last; the list must stay on the newer draft's build.
+    answerOlder(older);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    expect(screen.getByLabelText("location")).toHaveTextContent("space_start=newer");
+    expect(screen.getByLabelText("location")).not.toHaveTextContent("space_start=older");
+  });
+
+  it("doesn't open the build when the server can't say what the draft is now", async () => {
+    vi.mocked(listSpaces).mockResolvedValue([
+      spaceFixture({
+        id: "watch",
+        name: "Checkout watch",
+        published_revision: null,
+        draft: { description: "Watch" },
+      }),
+    ]);
+    vi.mocked(getSpace).mockRejectedValue(new Error("Offline"));
+    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Resume building Checkout watch" }));
+    await waitFor(() =>
+      expect(vi.mocked(toast.error)).toHaveBeenCalledWith("Couldn’t open “Checkout watch”."),
+    );
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/space$/);
+  });
+
+  it("reports a discard the server kept, and keeps the row", async () => {
+    vi.mocked(listSpaces).mockResolvedValue([
+      spaceFixture({
+        id: "watch",
+        name: "Checkout watch",
+        published_revision: null,
+        draft: { description: "Watch" },
+      }),
+    ]);
+    vi.mocked(discardUnbuiltSpace).mockResolvedValue(false);
+    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+
+    fireEvent.pointerDown(
+      await screen.findByRole("button", { name: "Actions for Checkout watch" }),
+      {
+        button: 0,
+        ctrlKey: false,
+      },
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Discard draft" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog", { name: "Discard draft?" })).getByRole("button", {
+        name: "Discard draft",
+      }),
+    );
+    await waitFor(() =>
+      expect(vi.mocked(toast)).toHaveBeenCalledWith(
+        "“Checkout watch” was started in a session, so it was kept.",
+      ),
+    );
+    expect(
+      screen.getByRole("button", { name: "Resume building Checkout watch" }),
+    ).toBeInTheDocument();
+  });
 });

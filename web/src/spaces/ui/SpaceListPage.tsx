@@ -3,7 +3,7 @@
  * Automations page. New opens the New space dialog; a row opens its space full screen.
  */
 import { toast } from "sonner";
-import { type FormEvent, useId, useMemo, useRef, useState } from "react";
+import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Loader2Icon,
   MoreHorizontalIcon,
@@ -73,6 +73,15 @@ function ownSubtitle(space: Space, pinned: boolean): string {
   return pinned ? `${state} · Pinned to sidebar` : state;
 }
 
+// The Resume request in flight, if any: a newer Resume, or leaving the list, cancels it so its
+// answer can't open a build the user has moved on from.
+let pendingResume: AbortController | null = null;
+
+function cancelPendingResume(): void {
+  pendingResume?.abort();
+  pendingResume = null;
+}
+
 /**
  * Opens a draft's build again in New session, with the description it was made for. The
  * server is asked first: a session may have taken the draft since the list was loaded.
@@ -82,14 +91,21 @@ async function resumeDraft(
   navigate: ReturnType<typeof useNavigate>,
   queryClient: QueryClient,
 ): Promise<void> {
+  cancelPendingResume();
+  const request = new AbortController();
+  pendingResume = request;
   let current: Space;
   try {
-    current = await getSpace(listed.id);
+    current = await getSpace(listed.id, request.signal);
   } catch {
+    if (request.signal.aborted) return;
+    if (pendingResume === request) pendingResume = null;
     invalidateSpaces(queryClient);
     toast.error(`Couldn’t open “${listed.name}”.`);
     return;
   }
+  if (request.signal.aborted) return;
+  pendingResume = null;
   if (!current.draft) {
     invalidateSpaces(queryClient);
     toast(`“${current.name}” was started in a session, so there is no draft to resume.`);
@@ -352,6 +368,8 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
 
 export function SpaceListPage() {
   const spaces = useSpaces();
+  // Leaving the list cancels a Resume still waiting on the server.
+  useEffect(() => cancelPendingResume, []);
   const info = useServerInfo();
   // Shared with you needs something that can share with the viewer, not the grants this
   // server keeps: a deployment's own access rules can share without them.
