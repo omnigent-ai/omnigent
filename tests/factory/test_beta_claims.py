@@ -113,7 +113,7 @@ def _expiry(db_uri: str, channel: str, workspace: int = 0) -> int | None:
 def _encrypted(monkeypatch: pytest.MonkeyPatch, cipher: Any = None) -> Any:
     """Encrypt what's written from now on, with *cipher* or a new one; returns it."""
     cipher = cipher or _XorCipher()
-    monkeypatch.setitem(envelope._ciphers, "default", cipher)
+    monkeypatch.setitem(envelope._ciphers, envelope.FACTORY_ENVELOPE_DOMAIN, cipher)
     return cipher
 
 
@@ -140,6 +140,42 @@ def test_a_binding_and_its_claim_are_written_moved_and_deleted_together(
     assert _claims(store) == {} and store.get_doc(project, BINDING, binding) is None
     assert _counted(db_uri, WORKSPACE_SCOPE, CLAIM) == _counted(db_uri, project, BINDING) == 0
     assert _unlink(store, project, binding) is None
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_claims_renew_and_links_move_with_a_separate_factory_key(
+    db_uri: str,
+    store: SqlAlchemyBetaFactoryStore,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    batched: bool,
+) -> None:
+    cipher_type = _BatchCipher if batched else _XorCipher
+    monkeypatch.setitem(
+        envelope._ciphers, envelope.DEFAULT_ENVELOPE_DOMAIN, cipher_type("default")
+    )
+    monkeypatch.setitem(
+        envelope._ciphers, envelope.FACTORY_ENVELOPE_DOMAIN, cipher_type("factory")
+    )
+    holder, taker, binding = (uuid.uuid4().hex for _ in range(3))
+    _live(db_uri, holder, taker)
+    assert _link(store, holder, binding, "C0FIRST") == Claimed(took_over=False)
+    original_expiry = _expiry(db_uri, "C0FIRST")
+
+    clock.now += 29 * 86_400
+    assert store.sweep_claims(CLAIM) == PurgeBatch(0, 1, None)
+    assert _expiry(db_uri, "C0FIRST") == day_of(clock.now) + CLAIM_TTL_DAYS
+    assert _expiry(db_uri, "C0FIRST") != original_expiry
+    clock.now += 2 * 86_400
+    assert run_purge(store, holder="worker") == 0
+    with pytest.raises(BetaClaimTakenError):
+        _link(store, taker, uuid.uuid4().hex, "C0FIRST")
+
+    assert _link(store, holder, binding, "C0SECOND") == Claimed(took_over=False)
+    assert _expiry(db_uri, "C0FIRST") is None
+    assert _claims(store) == {"C0SECOND": {"v": 1, "project_id": holder, "holder_key": binding}}
+    assert _unlink(store, holder, binding) == {"v": 1, "channel_id": "C0SECOND"}
+    assert _claims(store) == {}
 
 
 @pytest.mark.parametrize("failure", ["claim-cap", "binding-cap", "binding-error"])

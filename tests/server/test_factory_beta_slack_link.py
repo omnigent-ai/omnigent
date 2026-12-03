@@ -185,7 +185,7 @@ async def test_links_change_nothing_and_answer_503_while_the_cipher_is_unavailab
     # Encrypt only what's written from here on, so the outage is met in the link's own
     # reads and writes and not while the request finds its project.
     cipher = _XorCipher()
-    monkeypatch.setitem(envelope._ciphers, "default", cipher)
+    monkeypatch.setitem(envelope._ciphers, envelope.FACTORY_ENVELOPE_DOMAIN, cipher)
     binding = (await _link(client, holder)).json()["id"]
     unlink = f"{_links(holder)}/{binding}"
 

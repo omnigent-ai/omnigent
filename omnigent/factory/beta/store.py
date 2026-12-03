@@ -577,7 +577,7 @@ def _open_page(workspace: int, stored: Sequence[bytes]) -> list[dict[str, Any] |
         workspace,
         stored,
         max_stored_bytes=BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
-        domain=DEFAULT_ENVELOPE_DOMAIN,
+        domain=FACTORY_ENVELOPE_DOMAIN,
     )
     return [
         value if isinstance(value, dict) and type(value.get("v")) is int else None
