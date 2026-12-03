@@ -147,6 +147,15 @@ def _check_size(instance_id: str, value: Any, max_bytes: int) -> None:
         raise SurfaceTooLargeError(instance_id, stored, max_bytes)
 
 
+def check_row_sizes(rows: Sequence[SurfaceRow]) -> None:
+    """Raise :class:`SurfaceTooLargeError` for a row whose state or ops won't fit their columns."""
+    for row in rows:
+        _check_size(
+            row.instance_id, json.loads(row.state_json), A2UI_SURFACE_STATE_MAX_STORED_BYTES
+        )
+        _check_size(row.instance_id, _encode_ops(row.ops), A2UI_SURFACE_OPS_MAX_STORED_BYTES)
+
+
 def _encode_ops(ops: Sequence[SurfaceOp]) -> list[list[Any]]:
     return [[op.op_id, op.revision, op.waiter_id, op.fingerprint] for op in ops[-MAX_SURFACE_OPS:]]
 
@@ -314,11 +323,7 @@ class A2uiSurfaceStore:
         :class:`SurfaceRateError`. Only ``revision``, ``title``, ``state_json``
         and ``ops`` change on an update.
         """
-        for row in rows:
-            _check_size(
-                row.instance_id, json.loads(row.state_json), A2UI_SURFACE_STATE_MAX_STORED_BYTES
-            )
-            _check_size(row.instance_id, _encode_ops(row.ops), A2UI_SURFACE_OPS_MAX_STORED_BYTES)
+        check_row_sizes(rows)
 
         def write(session: Session) -> None:
             now = now_epoch()

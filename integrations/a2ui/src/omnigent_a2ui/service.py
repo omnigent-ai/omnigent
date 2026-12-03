@@ -18,7 +18,7 @@ import logging
 import re
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
@@ -46,7 +46,8 @@ from omnigent_a2ui.protocol import (
     SurfaceState,
     apply_batch,
     build_component_index,
-    message_surface_id,
+    mcp_surface_prefix,
+    message_target,
     surface_state_from_json,
     surface_state_to_json,
     surface_title,
@@ -59,6 +60,7 @@ from omnigent_a2ui.stores.surface_store import (
     SurfaceRateError,
     SurfaceRow,
     SurfaceTooLargeError,
+    check_row_sizes,
 )
 
 _logger = logging.getLogger(__name__)
@@ -69,6 +71,10 @@ MAX_OP_ID_LENGTH = 128
 # ASCII keeps 50 of them within the instance's stored op list.
 _OP_ID = re.compile(rf"[\x21-\x7e]{{1,{MAX_OP_ID_LENGTH}}}")
 OP_REUSED_MESSAGE = "op_id reused with different messages"
+# Most of a session's open surfaces MCP may hold, one tool result's worth.
+MAX_MCP_SURFACES_PER_SESSION = 8
+# Most of a session's changes a minute MCP may use, so the agent always keeps the rest.
+MAX_MCP_CHANGES_PER_MINUTE = MAX_MUTATIONS_PER_MINUTE // 2
 
 WaiterHook = Callable[[sqlalchemy.orm.Session, list[str]], str]
 # Called inside step 1's transaction with the affected instance_ids (items don't exist yet);
@@ -130,7 +136,7 @@ def _messages_by_surface(messages: list[dict[str, Any]]) -> dict[str, list[dict[
     grouped: dict[str, list[dict[str, Any]]] = {}
     for message in messages if isinstance(messages, list) else ():
         with contextlib.suppress(A2uiValidationError):
-            grouped.setdefault(message_surface_id(message), []).append(message)
+            grouped.setdefault(message_target(message)[1], []).append(message)
     return grouped
 
 
@@ -139,15 +145,63 @@ def _check_producer(messages: Any, producer: Producer, op_id: Any) -> None:
         raise A2uiValidationError(
             VALIDATION_FAILED, f"op_id must be 1-{MAX_OP_ID_LENGTH} printable ASCII characters"
         )
-    if producer.kind != "tool" or not isinstance(messages, list):
+    if not isinstance(messages, list):
         return
     for position, message in enumerate(messages):
         if not isinstance(message, dict):
             continue
         for operation, body in message.items():
             surface_id = body.get("surfaceId") if isinstance(body, dict) else None
-            if isinstance(surface_id, str) and surface_id.startswith(MCP_SURFACE_ID_PREFIX):
-                raise _reserved_for_mcp(surface_id, f"/{position}/{operation}/surfaceId")
+            if isinstance(surface_id, str):
+                _check_owner(surface_id, producer, f"/{position}/{operation}/surfaceId")
+
+
+def _check_owner(surface_id: str, producer: Producer, path: str = "") -> None:
+    """Refuse an id the producer may not write: ``mcp:`` ids are MCP's, each server's its own."""
+    if producer.kind == "tool" and surface_id.startswith(MCP_SURFACE_ID_PREFIX):
+        raise _reserved_for_mcp(surface_id, path)
+    prefix = mcp_surface_prefix(producer.name)
+    if producer.kind == "mcp" and not surface_id.startswith(prefix):
+        raise A2uiValidationError(
+            VALIDATION_FAILED,
+            f"MCP server {producer.name!r} may only use surface ids starting with {prefix!r}",
+            surface_id=surface_id,
+            path=path,
+        )
+
+
+def _check_keep_open(surface_ids: Collection[str], producer: Producer) -> None:
+    """Only an MCP producer keeps surfaces open past its cap, and only its own."""
+    for surface_id in surface_ids:
+        if producer.kind != "mcp":
+            raise A2uiValidationError(
+                VALIDATION_FAILED,
+                "only an MCP producer may keep surfaces open",
+                surface_id=surface_id,
+            )
+        _check_owner(surface_id, producer)
+
+
+def _mcp_evictions(
+    live: dict[str, SurfaceRow], creating: int, keep_open: Collection[str]
+) -> list[SurfaceRow]:
+    """The oldest live MCP instances to close so ``creating`` more fit MCP's cap.
+
+    :raises A2uiValidationError: ``LIMIT_EXCEEDED`` when the cap can't be met
+        without closing a surface in ``keep_open``.
+    """
+    mcp_rows = [row for row in live.values() if row.producer_kind == "mcp"]
+    excess = len(mcp_rows) + creating - MAX_MCP_SURFACES_PER_SESSION
+    if excess <= 0:
+        return []
+    candidates = [row for row in mcp_rows if row.surface_id not in keep_open]
+    if len(candidates) < excess:
+        raise A2uiValidationError(
+            LIMIT_EXCEEDED,
+            f"MCP surfaces may fill at most {MAX_MCP_SURFACES_PER_SESSION} of a session's"
+            " open surfaces, and this call's own already do",
+        )
+    return candidates[:excess]
 
 
 def _reserved_for_mcp(surface_id: str, path: str = "") -> A2uiValidationError:
@@ -156,6 +210,18 @@ def _reserved_for_mcp(surface_id: str, path: str = "") -> A2uiValidationError:
         f"surface ids starting with {MCP_SURFACE_ID_PREFIX!r} are reserved for MCP",
         surface_id=surface_id,
         path=path,
+    )
+
+
+def _too_large(rows: list[SurfaceRow], exc: SurfaceTooLargeError) -> A2uiValidationError:
+    surface_id = next((row.surface_id for row in rows if row.instance_id == exc.instance_id), None)
+    return A2uiValidationError(
+        LIMIT_EXCEEDED,
+        f"surface {surface_id!r} would store {exc.stored} bytes, over the"
+        f" {exc.limit}-byte limit for a surface's components and data model; split it"
+        " into smaller surfaces, shorten its text, or remove components it no longer"
+        " draws",
+        surface_id=surface_id,
     )
 
 
@@ -227,14 +293,27 @@ class A2uiService:
         producer: Producer,
         owner_invocation_id: str | None,
         waiter_hook: WaiterHook | None = None,
+        keep_open: Collection[str] = (),
     ) -> tuple[list[AcceptedSurface], str | None]:
         """Validate and record a batch; returns the surfaces it changed and any waiter id.
 
+        An MCP batch replaces the live instances of the surfaces it writes, and
+        closes the oldest MCP surfaces past ``MAX_MCP_SURFACES_PER_SESSION``.
+        Either closes only once the batch has passed every check. MCP batches
+        together use at most ``MAX_MCP_CHANGES_PER_MINUTE`` of the minute's changes.
+
+        :param keep_open: Surfaces of the MCP producer that the cap must not close,
+            such as those the same tool call already rendered.
         :raises A2uiValidationError: When the batch is invalid, over a limit, or
             ``waiter_hook`` is set without a reachable unconditional Button.
         """
         session_id = _canonical(session_id)
         _check_producer(messages, producer, op_id)
+        _check_keep_open(keep_open, producer)
+        # Changes this minute the call must leave unused, for the agent.
+        keep_free = (
+            MAX_MUTATIONS_PER_MINUTE - MAX_MCP_CHANGES_PER_MINUTE if producer.kind == "mcp" else 0
+        )
         request = fingerprint(messages)
         lock = self._lock(session_id)
         async with lock:
@@ -245,11 +324,18 @@ class A2uiService:
                 return retried
             live = await self._live_rows(session_id)
             grouped = _messages_by_surface(messages)
-            for surface_id in grouped:
-                row = live.get(surface_id)
+            closing = (
+                [live.pop(surface_id) for surface_id in grouped if surface_id in live]
+                if producer.kind == "mcp"
+                else []
+            )
+            if producer.kind == "mcp":
+                closing += _mcp_evictions(live, len(grouped), keep_open)
+            for row in [*closing, *(live.get(surface_id) for surface_id in grouped)]:
                 if row is not None and row.pending:
-                    raise _pending_conflict(surface_id)
-            await self._check_rate(session_id, len(grouped))
+                    raise _pending_conflict(row.surface_id)
+            # Closing counts as a change too, and MCP keeps clear of the agent's share.
+            await self._check_rate(session_id, len(closing) + len(grouped), keep_free)
             states = {
                 row.surface_id: surface_state_from_json(row.state_json) for row in live.values()
             }
@@ -288,7 +374,17 @@ class A2uiService:
                 # A replayed transaction runs the hook again; keep only this attempt's id.
                 waiter_ids[:] = [waiter_id]
 
-            await self._stage(session_id, rows, hook)
+            if closing:
+                # Staging checks this too, but only after the closes below.
+                try:
+                    await asyncio.to_thread(check_row_sizes, rows)
+                except SurfaceTooLargeError as exc:
+                    raise _too_large(rows, exc) from exc
+            for position, row in enumerate(closing):
+                # Keep the rest of this call's changes within the minute's limit.
+                reserve = keep_free + len(closing) - position - 1 + len(rows)
+                await self._close_row(session_id, row, f"{op_id}:close{position}", reserve)
+            await self._stage(session_id, rows, hook, keep_free)
             accepted = await self._publish_all(
                 session_id,
                 [(row, grouped[row.surface_id]) for row in rows],
@@ -303,20 +399,18 @@ class A2uiService:
         session_id: str,
         surface_id: str,
         op_id: str,
-        producer: Producer | None = None,
     ) -> AcceptedSurface:
         """Close the live instance of ``surface_id`` with a ``closed`` mutation item.
 
-        :param producer: Who closes it; ``None`` is a tool. Only MCP may close an
-            ``mcp:`` surface, as only MCP may render one.
-        :raises A2uiValidationError: When no instance of ``surface_id`` is open.
+        Tools close surfaces here; MCP surfaces close only through MCP renders.
+
+        :raises A2uiValidationError: When no instance of ``surface_id`` is open,
+            or it is an ``mcp:`` surface.
         """
         session_id = _canonical(session_id)
-        _check_producer([], producer or Producer("tool", ""), op_id)
+        _check_producer([], Producer("tool", ""), op_id)
         request = fingerprint({"closeSurface": surface_id})
-        if (producer is None or producer.kind == "tool") and surface_id.startswith(
-            MCP_SURFACE_ID_PREFIX
-        ):
+        if surface_id.startswith(MCP_SURFACE_ID_PREFIX):
             raise _reserved_for_mcp(surface_id)
         lock = self._lock(session_id)
         async with lock:
@@ -343,18 +437,25 @@ class A2uiService:
                 )
             if row.pending:
                 raise _pending_conflict(surface_id)
-            staged = self._row_for(
-                row,
-                row.revision + 1,
-                row.state_json,
-                row.title,
-                SurfaceOp(op_id=op_id, revision=0, fingerprint=request),
-            )
-            await self._stage(session_id, [staged], None)
-            [accepted] = await self._publish_all(
-                session_id, [(staged, [])], op_id=op_id, owner_invocation_id=None, closed=True
-            )
-            return accepted
+            return await self._close_row(session_id, row, op_id)
+
+    async def _close_row(
+        self, session_id: str, row: SurfaceRow, op_id: str, reserve: int = 0
+    ) -> AcceptedSurface:
+        """Close a live, settled instance; ``reserve`` changes stay free this minute."""
+        request = fingerprint({"closeSurface": row.surface_id})
+        staged = self._row_for(
+            row,
+            row.revision + 1,
+            row.state_json,
+            row.title,
+            SurfaceOp(op_id=op_id, revision=0, fingerprint=request),
+        )
+        await self._stage(session_id, [staged], None, reserve)
+        [accepted] = await self._publish_all(
+            session_id, [(staged, [])], op_id=op_id, owner_invocation_id=None, closed=True
+        )
+        return accepted
 
     def open_surfaces(self, session_id: str) -> list[dict]:
         """The session's live, visible instances in the snapshot's ``OpenSurface`` shape."""
@@ -507,11 +608,17 @@ class A2uiService:
             ops=(*row.ops, replace(op, revision=revision)),
         )
 
-    async def _check_rate(self, session_id: str, changes: int) -> None:
-        """Refuse a render the rate cap would refuse at staging, before validating it."""
+    async def _check_rate(self, session_id: str, changes: int, reserve: int = 0) -> None:
+        """Refuse a render the rate cap would refuse at staging, before validating it.
+
+        ``reserve`` changes stay free this minute, as at staging.
+        """
         try:
             await asyncio.to_thread(
-                self._surfaces.check_rate, session_id, changes, MAX_MUTATIONS_PER_MINUTE
+                self._surfaces.check_rate,
+                session_id,
+                changes,
+                MAX_MUTATIONS_PER_MINUTE - reserve,
             )
         except SurfaceRateError as exc:
             raise _rate_limited() from exc
@@ -521,6 +628,7 @@ class A2uiService:
         session_id: str,
         rows: list[SurfaceRow],
         hook: Callable[[sqlalchemy.orm.Session], None] | None,
+        reserve: int = 0,
     ) -> None:
         try:
             await asyncio.to_thread(
@@ -528,7 +636,7 @@ class A2uiService:
                 session_id,
                 rows,
                 max_live=MAX_ACTIVE_SURFACES_PER_SESSION,
-                max_mutations=MAX_MUTATIONS_PER_MINUTE,
+                max_mutations=MAX_MUTATIONS_PER_MINUTE - reserve,
                 in_transaction=hook,
             )
         except SurfaceRateError as exc:
@@ -540,17 +648,7 @@ class A2uiService:
                 " delete one first",
             ) from exc
         except SurfaceTooLargeError as exc:
-            surface_id = next(
-                (row.surface_id for row in rows if row.instance_id == exc.instance_id), None
-            )
-            raise A2uiValidationError(
-                LIMIT_EXCEEDED,
-                f"surface {surface_id!r} would store {exc.stored} bytes, over the"
-                f" {exc.limit}-byte limit for a surface's components and data model; split it"
-                " into smaller surfaces, shorten its text, or remove components it no longer"
-                " draws",
-                surface_id=surface_id,
-            ) from exc
+            raise _too_large(rows, exc) from exc
         except SurfaceConflictError as exc:
             raise A2uiValidationError(
                 VALIDATION_FAILED, f"another change to this surface landed first; retry ({exc})"

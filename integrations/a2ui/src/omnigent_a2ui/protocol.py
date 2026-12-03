@@ -9,6 +9,7 @@ whether a one-shot ``wait=true`` render has a reachable Button.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import re
 from collections.abc import Callable
@@ -67,6 +68,10 @@ MAX_ARRAY_INDEX = 10_000
 _IDENTIFIER_RULE = "letters, digits and _, not starting with a digit"
 # Reserved for MCP surfaces, written ``mcp:{server}:{original}``.
 MCP_SURFACE_ID_PREFIX = "mcp:"
+# Characters a surface id can hold, minus ":", which separates the id's segments.
+_NOT_SERVER_SEGMENT = re.compile(r"[^A-Za-z0-9_.-]")
+# What normalizing appends; a name already ending this way is normalized too.
+_HASH_SUFFIX = re.compile(r".*-[0-9a-f]{6}")
 # The surface title is a v1.0 extension; the renderer allows no other metadata key.
 TITLE_EXTENSION = "omnigent_title"
 MAX_TITLE_LENGTH = 200
@@ -275,13 +280,28 @@ def build_component_index(state: SurfaceState) -> ComponentIndex:
     )
 
 
-def message_surface_id(message: Any) -> str:
-    """The ``surfaceId`` one message addresses; raises ``A2uiValidationError`` if malformed."""
-    return _message_target(message, "")[1]
+def message_target(message: Any) -> tuple[str, str]:
+    """``(operation, surfaceId)`` of one message; raises ``A2uiValidationError`` if malformed."""
+    return _message_target(message, "")
+
+
+def mcp_surface_prefix(server_name: str) -> str:
+    """
+    The surface-id prefix for ``server_name``'s surfaces, e.g. ``"mcp:weather:"``.
+
+    Characters an id segment can't hold become ``_``, plus a short hash of the
+    name, so ``"a b"`` and ``"a/b"`` stay distinct and ``:`` never comes from it.
+    A name that already ends like that hash gets one too, so no name is kept
+    as another's normalized spelling.
+    """
+    segment = _NOT_SERVER_SEGMENT.sub("_", server_name)
+    if segment != server_name or _HASH_SUFFIX.fullmatch(server_name):
+        segment += "-" + hashlib.sha256(server_name.encode()).hexdigest()[:6]
+    return f"{MCP_SURFACE_ID_PREFIX}{segment}:"
 
 
 def surface_title(messages: list[dict[str, Any]], surface_id: str) -> str:
-    """The title a creating batch gives ``surface_id``, else the id.
+    """The title a creating batch gives ``surface_id`` on one line, else the id.
 
     The title is the ``metadata.extensions.omnigent_title`` extension.
     """
@@ -291,8 +311,9 @@ def surface_title(messages: list[dict[str, Any]], surface_id: str) -> str:
             metadata = create.get("metadata")
             extensions = metadata.get("extensions") if isinstance(metadata, dict) else None
             title = extensions.get(TITLE_EXTENSION) if isinstance(extensions, dict) else None
-            if isinstance(title, str) and title.strip():
-                return title.strip()
+            one_line = " ".join(title.split()) if isinstance(title, str) else ""
+            if one_line:
+                return one_line
     return surface_id
 
 

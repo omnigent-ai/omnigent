@@ -197,7 +197,9 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 - [A2UI surfaces](./a2ui-surfaces.md) covers interactive surfaces agents render
   in the transcript with `sys_a2ui_render`: updates, closing, retries, the
   snapshot's open surfaces, limits, the terminal placeholder, and the package
-  and feature switches.
+  and feature switches. It also covers the display-only surfaces managed MCP
+  tools return: the placeholder line, namespaced ids, re-runs, rejection lines
+  and every suppression rule.
 
 - [GitLab merge requests](./gitlab.md) covers the shared MR panel, composer,
   Canvas links, and native tracking.
