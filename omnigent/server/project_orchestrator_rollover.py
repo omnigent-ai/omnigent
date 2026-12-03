@@ -1,29 +1,38 @@
-"""Roll a project's orchestrator over to a fresh conversation seeded with a handoff.
+"""Keep a long-lived project orchestrator's context small: compact it, or roll it over.
 
-A long-lived orchestrator accumulates thousands of items and slows down. A
-rollover waits until the orchestrator is idle, builds a compact handoff (every
-unfinished ticket, live workers and helpers, human asks, recent worker handoffs,
-owner messages and the orchestrator's last replies), archives
-the old session as read-only history, and starts a new main session through the
-ordinary create pipeline. The project pointer moves by compare-and-set only after
-the new row exists, and the store remembers every replaced main session so
-messages addressed to it reach the current orchestrator.
+A long-lived orchestrator's context fills up and slows it down. By default the
+automatic check compacts the orchestrator in place: once it is idle, the server
+asks its harness to summarize the conversation with focus text naming what must
+survive, and then posts a short checkpoint of the server's record of open work
+(board, live workers, human asks, recent worker handoffs) into the same session.
+Monitors, timers and background jobs keep running because the session does.
+
+A rollover is the fallback where the harness can't compact, and the explicit
+action behind the Roll over button and tool. It waits until the orchestrator is
+idle, builds a handoff (every unfinished ticket, live workers and helpers, human
+asks, recent worker handoffs, owner messages and the orchestrator's last
+replies), archives the old session as read-only history, and starts a new main
+session through the ordinary create pipeline. The project pointer moves by
+compare-and-set only after the new row exists, and the store remembers every
+replaced main session so messages addressed to it reach the current orchestrator.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import logging
 import os
+import time
 import uuid
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from starlette.datastructures import Headers
 from starlette.requests import Request
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 from omnigent.entities.project_ticket import end_stage_ids
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -53,17 +62,71 @@ _DEFAULT_AUTO_ITEMS = int(os.environ.get("OMNIGENT_ORCHESTRATOR_ROLLOVER_ITEMS",
 _DEFAULT_AUTO_CONTEXT_RATIO = float(
     os.environ.get("OMNIGENT_ORCHESTRATOR_ROLLOVER_CONTEXT_RATIO", "0.5")
 )
+_DEFAULT_AUTO_MODE = "compact"
+AUTO_MODES = ("compact", "rollover")
+DEFAULT_COMPACT_INSTRUCTIONS = (
+    "Keep every open ticket with its stage and next step; every pending human ask or "
+    "decision and who it waits on; every promise made to a worker or person; every "
+    "branch or SHA waiting for review, verification, landing or pushing; and every "
+    "active monitor, timer or background job with what to do when it fires."
+)
+# How long a requested compaction may take to leave its boundary item.
+_COMPACT_BOUNDARY_WAIT_S = 10 * 60
+_COMPACT_POLL_S = 5.0
+# A compaction's context reading only refreshes on the next turn, so the trigger
+# rests this long after one. Still over the threshold within the hour after, the
+# compaction didn't help, and the orchestrator rolls over instead.
+_COMPACT_COOLDOWN_S = 15 * 60
+_COMPACT_RETRY_S = 60 * 60
+# The newest compaction boundary the server posted a checkpoint for (or first
+# saw), and the session's item count then: items since it drive the item trigger.
+COMPACTION_SEEN_ITEM_LABEL = "omnigent.lead_compaction_item"
+COMPACTION_SEEN_POSITION_LABEL = "omnigent.lead_compaction_position"
+_NO_COMPACTION = "none"
 _HANDOFF_MAX_CHARS = 24_000
 _NOTES_MAX_CHARS = 8_000
-# Each handoff section's share of the cap, so a long board can't crowd out the chat.
-_BOARD_MAX_CHARS = 8_000
-# The board gives up room to the previous Lead's notes, down to this floor.
-_BOARD_MIN_CHARS = 1_500
-_WORKERS_MAX_CHARS = 3_000
-_ASKS_MAX_CHARS = 2_000
-_HANDOFFS_MAX_CHARS = 2_500
-_OWNER_MAX_CHARS = 3_000
-_REPLIES_MAX_CHARS = 3_000
+
+
+@dataclasses.dataclass(frozen=True)
+class _BriefLimits:
+    """Character caps for one kind of brief and each of its sections.
+
+    Each section gets a share, so a long board can't crowd out the chat.
+    """
+
+    total: int
+    board: int
+    # The board gives up room to the previous Lead's notes, down to this floor.
+    board_min: int
+    workers: int
+    asks: int
+    handoffs: int
+    owner: int
+    replies: int
+
+
+_HANDOFF_LIMITS = _BriefLimits(
+    total=_HANDOFF_MAX_CHARS,
+    board=8_000,
+    board_min=1_500,
+    workers=3_000,
+    asks=2_000,
+    handoffs=2_500,
+    owner=3_000,
+    replies=3_000,
+)
+# A checkpoint follows a compaction, so it stays short enough not to refill the
+# context it freed, and carries only the owner messages still waiting for a reply.
+_CHECKPOINT_LIMITS = _BriefLimits(
+    total=12_000,
+    board=5_000,
+    board_min=1_500,
+    workers=2_000,
+    asks=1_500,
+    handoffs=1_500,
+    owner=1_000,
+    replies=0,
+)
 _OPEN_TICKETS_MAX = 200
 _TICKET_PAGE = 100
 _HELPER_SCAN_PAGES = 3
@@ -90,6 +153,12 @@ _pending: WorkspaceScopedCache[str, asyncio.Task[None]] = WorkspaceScopedCache()
 _project_rollovers: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 # Old main session id -> future resolving to the successor id during the switch.
 _switching: WorkspaceScopedCache[str, asyncio.Future[str | None]] = WorkspaceScopedCache()
+# Main session id -> pending in-place compaction task (wait for idle, then compact).
+_pending_compactions: WorkspaceScopedCache[str, asyncio.Task[None]] = WorkspaceScopedCache()
+# Main session id -> monotonic time this replica last asked it to compact.
+_last_compaction: WorkspaceScopedCache[str, float] = WorkspaceScopedCache()
+# (session id, boundary id) pairs being checkpointed now, so none is posted twice.
+_checkpointing: WorkspaceScopedSet[tuple[str, str]] = WorkspaceScopedSet()
 
 
 def rollover_in_progress(project_id: str) -> bool:
@@ -114,7 +183,24 @@ def _stores(app: Any) -> tuple[Any, Any, Any, Any]:
     )
 
 
-def _rollover_settings(project: Project) -> tuple[bool, int, float]:
+def compaction_pending(session_id: str) -> bool:
+    """Whether *session_id* is waiting to compact in place or compacting now."""
+    task = _pending_compactions.get(session_id)
+    return task is not None and not task.done()
+
+
+class _AutoSettings(NamedTuple):
+    """A project's automatic-trigger settings, from config ``orchestrator_rollover``."""
+
+    enabled: bool
+    items: int
+    ratio: float
+    # "compact" compacts in place and rolls over only as a fallback; "rollover" always rolls over.
+    mode: str
+    instructions: str
+
+
+def _rollover_settings(project: Project) -> _AutoSettings:
     raw = project.config.get(ROLLOVER_CONFIG_KEY)
     raw = raw if isinstance(raw, dict) else {}
     enabled = raw.get("enabled", True) is not False
@@ -126,7 +212,15 @@ def _rollover_settings(project: Project) -> tuple[bool, int, float]:
         if isinstance(ratio, (int, float)) and 0 < ratio <= 1
         else _DEFAULT_AUTO_CONTEXT_RATIO
     )
-    return enabled, items, ratio
+    mode = raw.get("mode", _DEFAULT_AUTO_MODE)
+    mode = mode if mode in AUTO_MODES else _DEFAULT_AUTO_MODE
+    instructions = raw.get("compact_instructions")
+    instructions = (
+        instructions.strip()
+        if isinstance(instructions, str) and instructions.strip()
+        else DEFAULT_COMPACT_INSTRUCTIONS
+    )
+    return _AutoSettings(enabled, items, ratio, mode, instructions)
 
 
 # -- Stable address ---------------------------------------------------------
@@ -448,24 +542,45 @@ def _is_harness_turn(item: Any, text: str) -> bool:
 
 
 async def build_handoff(
-    app: Any, project: Project, old: Conversation, *, notes: str | None, reason: str
+    app: Any,
+    project: Project,
+    old: Conversation,
+    *,
+    notes: str | None,
+    reason: str,
+    checkpoint: bool = False,
 ) -> tuple[str, str | None]:
     """
-    Compose the new orchestrator's first message.
+    Compose the new orchestrator's first message, or a compacted one's checkpoint.
 
+    :param reason: Why the rollover happened, e.g. ``"requested"``; a checkpoint
+        doesn't say.
+    :param checkpoint: Build the short brief posted into the same session after
+        it compacted, instead of a successor's handoff. It carries the board,
+        live workers, human asks, recent worker handoffs and unanswered owner
+        messages, within :data:`_CHECKPOINT_LIMITS`.
     :returns: ``(text, last_item_id)`` where ``last_item_id`` is the newest item
         of *old* that the handoff accounts for.
     """
     conversations, projects, tickets, _ = _stores(app)
-    lines: list[str] = [
-        f"You are the project orchestrator for project {project.name!r} ({project.id}), "
-        f"continuing from the previous orchestrator session {old.id}, which was rolled "
-        f"over ({reason}) to give you a fresh context. Load the orchestrator skill and "
-        "carry on coordinating. The previous conversation is archived as read-only "
-        "history; read it with sys_session_get_history if you need detail. Workers that "
-        "still address the old session ID, or the alias `orchestrator`, reach you.",
-        "",
-    ]
+    limits = _CHECKPOINT_LIMITS if checkpoint else _HANDOFF_LIMITS
+    if checkpoint:
+        intro = (
+            "Your conversation history was just compacted to free up context. "
+            f"You are still the orchestrator for project {project.name!r} ({project.id}) in "
+            "the same session; nothing was handed over. Below is the server's current record "
+            "of your open work. Check it against your compacted summary and carry on."
+        )
+    else:
+        intro = (
+            f"You are the project orchestrator for project {project.name!r} ({project.id}), "
+            f"continuing from the previous orchestrator session {old.id}, which was rolled "
+            f"over ({reason}) to give you a fresh context. Load the orchestrator skill and "
+            "carry on coordinating. The previous conversation is archived as read-only "
+            "history; read it with sys_session_get_history if you need detail. Workers that "
+            "still address the old session ID, or the alias `orchestrator`, reach you."
+        )
+    lines: list[str] = [intro, ""]
     notes_text = _clip(notes, _NOTES_MAX_CHARS) if notes and notes.strip() else ""
     if notes_text:
         lines += ["## Notes from the previous orchestrator", notes_text, ""]
@@ -502,15 +617,15 @@ async def build_handoff(
         lines.append(f"Unfinished tickets ({len(open_rows)}):")
         lines += _fit(
             ticket_lines,
-            max(_BOARD_MIN_CHARS, _BOARD_MAX_CHARS - len(notes_text)),
+            max(limits.board_min, limits.board - len(notes_text)),
             lambda rest: f"…and {rest} more unfinished; read them with sys_ticket_list.",
         )
     workers = await _live_workers(conversations, projects, tickets, project, old, open_rows)
     lines += ["", "## Live workers and helpers"] + (
-        _fit(workers, _WORKERS_MAX_CHARS, lambda rest: f"…and {rest} more.") or ["None."]
+        _fit(workers, limits.workers, lambda rest: f"…and {rest} more.") or ["None."]
     )
     lines += ["", "## Open human requests (needs-human)"] + (
-        _fit(human_asks, _ASKS_MAX_CHARS, lambda rest: f"…and {rest} more.") or ["None."]
+        _fit(human_asks, limits.asks, lambda rest: f"…and {rest} more.") or ["None."]
     )
 
     page = await asyncio.to_thread(
@@ -537,40 +652,57 @@ async def build_handoff(
                 handoffs.append(f"- {_clip(text, 600)}")
         elif _is_harness_turn(item, text):
             continue
-        elif len(owner) < _OWNER_MESSAGES:
+        elif len(owner) < _OWNER_MESSAGES and not (checkpoint and replied):
             # Newest first: one read before any reply came after the Lead's last reply.
             unanswered = "**Not answered yet:** " if not replied else ""
             owner.append(f"- {unanswered}{_clip(text, 800)}")
     lines += [
         "",
         "## Recent worker handoffs, newest first (check for branches awaiting landing)",
-    ] + (_fit(handoffs, _HANDOFFS_MAX_CHARS, lambda rest: f"…and {rest} more.") or ["None."])
-    lines += ["", "## Recent owner messages, newest first"] + (
-        _fit(owner, _OWNER_MAX_CHARS, lambda rest: f"…and {rest} more.") or ["None."]
+    ] + (_fit(handoffs, limits.handoffs, lambda rest: f"…and {rest} more.") or ["None."])
+    owner_heading = (
+        "## Owner messages you haven't answered yet, newest first"
+        if checkpoint
+        else "## Recent owner messages, newest first"
     )
-    if replies:
-        budget = _REPLIES_MAX_CHARS // len(replies)
+    lines += ["", owner_heading] + (
+        _fit(owner, limits.owner, lambda rest: f"…and {rest} more.") or ["None."]
+    )
+    if replies and limits.replies:
+        budget = limits.replies // len(replies)
         lines += [
             "",
             "## The previous orchestrator's last replies, newest first "
             "(carry on with anything it promised)",
         ]
         lines += [f"- {_clip(reply, budget)}" for reply in replies]
-    # Kept outside the size cut, so a truncated handoff still says how to start.
-    closing = (
-        "Start by re-reading the board with sys_ticket_list and confirming which branches "
-        "are still waiting to land. Don't redo work that the handoffs say is done. "
-        "Background timers and monitors the previous orchestrator started don't carry "
-        "over: re-arm any you still need."
-    )
+    # Kept outside the size cut, so a truncated brief still says how to carry on.
+    if checkpoint:
+        closing = (
+            "Your monitors, timers and background jobs are still running, so don't re-arm "
+            "them. Don't redo work the handoffs say is done. If the summary and this record "
+            "disagree, trust this record for tickets and asks, and re-read the board with "
+            "sys_ticket_list before acting."
+        )
+    else:
+        closing = (
+            "Start by re-reading the board with sys_ticket_list and confirming which branches "
+            "are still waiting to land. Don't redo work that the handoffs say is done. "
+            "Background timers and monitors the previous orchestrator started don't carry "
+            "over: re-arm any you still need."
+        )
     text = "\n".join(lines)
-    limit = _HANDOFF_MAX_CHARS - len(closing) - 2
+    limit = limits.total - len(closing) - 2
     if len(text) > limit:
-        text = text[: limit - 60] + "\n\n…(handoff truncated; see the old session)"
+        text = text[: limit - 60] + (
+            "\n\n…(checkpoint truncated; read the board with sys_ticket_list)"
+            if checkpoint
+            else "\n\n…(handoff truncated; see the old session)"
+        )
     text = f"{text}\n\n{closing}"
     from omnigent.server.system_turns import system_turn
 
-    return system_turn(text, "Lead handoff"), last_item_id
+    return system_turn(text, "Lead checkpoint" if checkpoint else "Lead handoff"), last_item_id
 
 
 # -- Creating the successor --------------------------------------------------
@@ -730,6 +862,36 @@ async def _enqueue_message(
 # -- Rollover ----------------------------------------------------------------
 
 
+async def _wait_until_idle(
+    conversations: Any, session_id: str, action: str, *, background_ok: bool = False
+) -> Conversation | None:
+    """Return *session_id* once it has been idle for two polls, or ``None`` if it never is.
+
+    :param action: What waits, for the give-up log line, e.g. ``"rollover"``.
+    :param background_ok: Count a session whose only work is in the background, such
+        as a monitor, as idle. A compaction leaves that work running; a rollover doesn't.
+    :returns: The idle conversation, or ``None`` when it was archived, deleted, or
+        never idle within :data:`_WAIT_S`.
+    """
+    from omnigent.server.routes._sessions.tool_reload import _session_settled
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _WAIT_S
+    idle = 0
+    while True:
+        conv = await asyncio.to_thread(conversations.get_conversation, session_id)
+        if conv is None or conv.archived:
+            return None
+        settled = _session_settled(conv.id, conv.live_status, background_ok=background_ok)
+        idle = idle + 1 if settled else 0
+        if idle >= _IDLE_POLLS:
+            return conv
+        if loop.time() >= deadline:
+            _logger.warning("Orchestrator %s for %s gave up: never idle", action, session_id)
+            return None
+        await asyncio.sleep(_IDLE_POLL_S)
+
+
 def schedule_rollover(
     request: Any,
     session_id: str,
@@ -751,22 +913,9 @@ def schedule_rollover(
     conversations, _, _, _ = _stores(app)
 
     async def _when_idle() -> None:
-        from omnigent.server.routes._sessions.tool_reload import _session_settled
-
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + _WAIT_S
-        idle = 0
-        while True:
-            conv = await asyncio.to_thread(conversations.get_conversation, session_id)
-            if conv is None or conv.archived:
-                return
-            idle = idle + 1 if _session_settled(conv.id, conv.live_status) else 0
-            if idle >= _IDLE_POLLS:
-                break
-            if loop.time() >= deadline:
-                _logger.warning("Orchestrator rollover for %s gave up: never idle", session_id)
-                return
-            await asyncio.sleep(_IDLE_POLL_S)
+        conv = await _wait_until_idle(conversations, session_id, "rollover")
+        if conv is None:
+            return
         successor = await _rollover_now(request, conv, user_id=user_id, notes=notes, reason=reason)
         if on_done is not None:
             on_done(successor)
@@ -903,12 +1052,164 @@ async def _forward_late_messages(
         )
 
 
+# -- Compacting in place ----------------------------------------------------
+
+
+async def _latest_compaction(conversations: Any, session_id: str) -> Any | None:
+    """The newest compaction boundary item in *session_id*, or ``None``."""
+    page = await asyncio.to_thread(
+        conversations.list_items, session_id, limit=1, order="desc", type="compaction"
+    )
+    items = list(getattr(page, "data", page) or [])
+    return items[0] if items else None
+
+
+async def checkpoint_new_compaction(
+    app: Any, project: Project, conv: Conversation, *, user_id: str | None
+) -> Conversation:
+    """
+    Post a checkpoint into *conv* for a compaction boundary it hasn't had one for.
+
+    A boundary from any source counts: the server's request, the person's
+    ``/compact``, or the harness compacting on its own. The first boundary this
+    server sees only starts the item count, since nothing is known to be missing.
+
+    :param user_id: The project owner, who the checkpoint is delivered as.
+    :returns: *conv* with its compaction labels as they are now.
+    """
+    conversations, _, _, inputs = _stores(app)
+    latest = await _latest_compaction(conversations, conv.id)
+    latest_id = latest.id if latest is not None else _NO_COMPACTION
+    key = (conv.id, latest_id)
+    # No await between this check and the add, so concurrent callers can't both pass.
+    if key in _checkpointing:
+        return conv
+    _checkpointing.add(key)
+    try:
+        fresh = await asyncio.to_thread(conversations.get_conversation, conv.id)
+        conv = fresh if fresh is not None else conv
+        seen = conv.labels.get(COMPACTION_SEEN_ITEM_LABEL)
+        if seen == latest_id:
+            return conv
+        # Without a boundary, items count from the session's start.
+        position = (conv.next_position or 0) if latest is not None else 0
+        labels = {
+            COMPACTION_SEEN_ITEM_LABEL: latest_id,
+            COMPACTION_SEEN_POSITION_LABEL: str(position),
+        }
+        await asyncio.to_thread(conversations.set_labels, conv.id, labels)
+        conv = dataclasses.replace(conv, labels={**conv.labels, **labels})
+        if seen is None or latest is None:
+            return conv
+        text, _ = await build_handoff(
+            app, project, conv, notes=None, reason="compacted", checkpoint=True
+        )
+    finally:
+        _checkpointing.discard(key)
+    await _enqueue_message(app, inputs, conv.id, text, user_id, first=False)
+    _logger.info("Posted a checkpoint to orchestrator %s after compaction %s", conv.id, latest_id)
+    return conv
+
+
+async def _compact_now(
+    app: Any, project: Project, conv: Conversation, instructions: str, *, user_id: str | None
+) -> bool:
+    """
+    Ask *conv*'s harness to compact with *instructions*, then checkpoint it.
+
+    :returns: ``True`` once a new compaction boundary appeared and its checkpoint
+        was posted; ``False`` when the harness can't compact, the runner refused,
+        or no boundary appeared within :data:`_COMPACT_BOUNDARY_WAIT_S`.
+    """
+    from omnigent.server.routes._sessions.helpers import (
+        _TUI_INJECT_FORWARD_TIMEOUT_S,
+        _forward_session_change_to_runner,
+    )
+
+    conversations, _, _, _ = _stores(app)
+    before = await _latest_compaction(conversations, conv.id)
+    result = await _forward_session_change_to_runner(
+        conv.id,
+        getattr(app.state, "runner_router", None),
+        {"type": "compact", "instructions": instructions},
+        timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
+    )
+    if result is None or result.status_code != 200:
+        _logger.info(
+            "Orchestrator %s could not compact in place (runner answered %s)",
+            conv.id,
+            None if result is None else result.status_code,
+        )
+        return False
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _COMPACT_BOUNDARY_WAIT_S
+    while loop.time() < deadline:
+        await asyncio.sleep(_COMPACT_POLL_S)
+        latest = await _latest_compaction(conversations, conv.id)
+        if latest is not None and (before is None or latest.id != before.id):
+            await checkpoint_new_compaction(app, project, conv, user_id=user_id)
+            return True
+    _logger.warning("Orchestrator %s left no compaction boundary in time", conv.id)
+    return False
+
+
+def schedule_compaction(
+    request: Any,
+    project: Project,
+    session_id: str,
+    *,
+    user_id: str | None,
+    reason: str,
+    instructions: str,
+) -> bool:
+    """
+    Compact *session_id* in place once it is idle, rolling it over if that fails.
+
+    :returns: ``False`` if a compaction or rollover is already pending.
+    """
+    app = request.app
+    if rollover_pending(session_id) or compaction_pending(session_id):
+        return False
+    conversations, _, _, _ = _stores(app)
+
+    async def _when_idle() -> None:
+        conv = await _wait_until_idle(conversations, session_id, "compaction", background_ok=True)
+        if conv is None:
+            return
+        _last_compaction[session_id] = time.monotonic()
+        if await _compact_now(app, project, conv, instructions, user_id=user_id):
+            return
+        schedule_rollover(
+            request, session_id, user_id=user_id, reason=f"{reason}; it couldn't compact"
+        )
+
+    task = asyncio.create_task(_when_idle(), name=f"compact-orchestrator:{session_id}")
+    _pending_compactions[session_id] = task
+
+    def _done(finished: asyncio.Task[None]) -> None:
+        if _pending_compactions.get(session_id) is finished:
+            del _pending_compactions[session_id]
+        if not finished.cancelled() and finished.exception() is not None:
+            _logger.warning(
+                "Orchestrator compaction for %s failed", session_id, exc_info=finished.exception()
+            )
+
+    task.add_done_callback(_done)
+    return True
+
+
 # -- Automatic trigger -------------------------------------------------------
 
 
 def _over_threshold(conv: Conversation, items: int, ratio: float) -> str | None:
-    if (conv.next_position or 0) >= items:
-        return f"automatic: {conv.next_position} items ≥ {items}"
+    try:
+        since = int(conv.labels.get(COMPACTION_SEEN_POSITION_LABEL, "0"))
+    except ValueError:
+        since = 0
+    # Items since the newest compaction: the harness summarized everything before it.
+    recent = (conv.next_position or 0) - since
+    if recent >= items:
+        return f"automatic: {recent} items ≥ {items}"
     try:
         tokens = int(conv.labels.get("omnigent.last_context_tokens", "0"))
         window = int(conv.labels.get("omnigent.last_context_window", "0"))
@@ -920,7 +1221,13 @@ def _over_threshold(conv: Conversation, items: int, ratio: float) -> str | None:
 
 
 async def check_auto_rollover(app: Any) -> list[str]:
-    """Schedule a rollover for every orchestrator past its threshold; return their ids."""
+    """
+    Keep every orchestrator under its thresholds; return the ids scheduled to act.
+
+    Posts a checkpoint after any new compaction. An orchestrator past a threshold
+    compacts in place (mode ``compact``, the default) or rolls over (mode
+    ``rollover``, or when the last compaction within the hour didn't help).
+    """
     conversations, projects, _, _ = _stores(app)
     scheduled: list[str] = []
     for project_id, user_id, main_id in await asyncio.to_thread(projects.list_main_sessions):
@@ -929,16 +1236,35 @@ async def check_auto_rollover(app: Any) -> list[str]:
         project = await asyncio.to_thread(projects.get, project_id, user_id=user_id)
         if project is None or project.main_session_id != main_id:
             continue
-        enabled, items, ratio = _rollover_settings(project)
-        if not enabled:
+        settings = _rollover_settings(project)
+        if not settings.enabled:
             continue
         conv = await asyncio.to_thread(conversations.get_conversation, main_id)
         if conv is None or conv.archived or conv.project_id != project_id:
             continue
-        reason = _over_threshold(conv, items, ratio)
+        conv = await checkpoint_new_compaction(app, project, conv, user_id=user_id)
+        if compaction_pending(main_id):
+            continue
+        reason = _over_threshold(conv, settings.items, settings.ratio)
         if reason is None:
             continue
         request = _owner_request(app, uuid.uuid4().hex)
+        last = _last_compaction.get(main_id)
+        since_last = None if last is None else time.monotonic() - last
+        if settings.mode == "compact" and (since_last is None or since_last >= _COMPACT_RETRY_S):
+            if schedule_compaction(
+                request,
+                project,
+                main_id,
+                user_id=user_id,
+                reason=reason,
+                instructions=settings.instructions,
+            ):
+                scheduled.append(main_id)
+            continue
+        if since_last is not None and since_last < _COMPACT_COOLDOWN_S:
+            # Its context reading refreshes on the next turn; look again later.
+            continue
         if schedule_rollover(request, main_id, user_id=user_id, reason=reason):
             scheduled.append(main_id)
     return scheduled

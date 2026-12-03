@@ -8737,7 +8737,12 @@ def create_runner_app(
 
         if body_type == "compact":
             if _session_harness_name(conversation_id) == "claude-native":
-                return await _handle_claude_native_compact(conversation_id)
+                # Only Claude Code takes focus text; the other harnesses compact
+                # with their own summary prompt.
+                instructions = body.get("instructions") if isinstance(body, dict) else None
+                return await _handle_claude_native_compact(
+                    conversation_id, instructions if isinstance(instructions, str) else None
+                )
             if _session_harness_name(conversation_id) == "codex-native":
                 return await _handle_codex_native_compact(conversation_id)
             if _session_harness_name(conversation_id) == "opencode-native":

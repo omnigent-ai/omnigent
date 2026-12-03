@@ -215,6 +215,21 @@ _CODEX_SETTINGS_CLOSE_TIMEOUT_S = 1.0
 # Older servers read any reply as a confirmed result, so outlast their
 # 20-second forward instead of reporting an unconfirmed timeout.
 _LEGACY_SERVER_UPDATE_TIMEOUT_S = 30.0
+# Longest focus text typed after ``/compact``: one line, short enough that the
+# TUI shows it as a draft rather than collapsing it into a pasted-text chip.
+_COMPACT_INSTRUCTIONS_MAX_CHARS = 400
+
+
+def compact_slash_command(instructions: str | None) -> str:
+    """Return ``/compact``, followed by what the summary must keep when given.
+
+    :param instructions: Focus text for the summary, e.g. ``"Keep every open
+        ticket"``. Whitespace, newlines included, is folded to single spaces and
+        the text is cut to :data:`_COMPACT_INSTRUCTIONS_MAX_CHARS`.
+    :returns: A single-line slash command, e.g. ``"/compact Keep every open ticket"``.
+    """
+    focus = " ".join((instructions or "").split())[:_COMPACT_INSTRUCTIONS_MAX_CHARS].rstrip()
+    return f"/compact {focus}" if focus else "/compact"
 
 
 class _CodexNativeBridgeStateForSessionFn(Protocol):
@@ -305,7 +320,7 @@ class NativeControls:
     codex_native_model_options: Callable[[str], Coroutine[Any, Any, list[_JsonObject]]]
     handle_claude_native_btw_dismiss: Callable[[str], Coroutine[Any, Any, Response]]
     handle_claude_native_clear: Callable[[str], Coroutine[Any, Any, Response]]
-    handle_claude_native_compact: Callable[[str], Coroutine[Any, Any, Response]]
+    handle_claude_native_compact: Callable[[str, str | None], Coroutine[Any, Any, Response]]
     handle_claude_native_cost_popup: _HandleClaudeNativeCostPopupFn
     handle_claude_native_effort_change: Callable[[str, str | None], Coroutine[Any, Any, Response]]
     handle_claude_native_model_change: Callable[[str, str | None], Coroutine[Any, Any, Response]]
@@ -1948,8 +1963,12 @@ def build_native_controls(
             )
         return Response(status_code=200)
 
-    async def _handle_claude_native_compact(conv_id: str) -> Response:
-        return await _inject_claude_native_slash(conv_id, command="/compact", action="compact")
+    async def _handle_claude_native_compact(
+        conv_id: str, instructions: str | None = None
+    ) -> Response:
+        return await _inject_claude_native_slash(
+            conv_id, command=compact_slash_command(instructions), action="compact"
+        )
 
     async def _handle_claude_native_clear(conv_id: str) -> Response:
         return await _inject_claude_native_slash(conv_id, command="/clear", action="clear")

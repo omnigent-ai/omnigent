@@ -399,8 +399,19 @@ async def test_events_permission_mode_change_on_non_native_session_is_204_noop(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "expected_command"),
+    [
+        ({"type": "compact"}, "/compact"),
+        (
+            {"type": "compact", "instructions": "Keep the board\n  and the asks"},
+            "/compact Keep the board and the asks",
+        ),
+    ],
+    ids=["plain", "with-focus-text"],
+)
 async def test_events_compact_on_native_session_types_slash_command(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, str], expected_command: str
 ) -> None:
     """
     POST ``/events`` with ``{"type":"compact"}`` on a claude-native
@@ -458,7 +469,7 @@ async def test_events_compact_on_native_session_types_slash_command(
 
         resp = await client.post(
             "/v1/sessions/f70a14aaa23f51a5c4d915b9a29b0cd3/events",
-            json={"type": "compact"},
+            json=body,
         )
 
         # Drain the event queue: /compact is a control signal and must
@@ -484,9 +495,9 @@ async def test_events_compact_on_native_session_types_slash_command(
     bridge_dir, command, timeout_s, auto_confirm = captured[0]
     assert bridge_dir == bridge_dir_for_conversation_id("f70a14aaa23f51a5c4d915b9a29b0cd3")
     # Body contract: the literal ``/compact`` is what Claude Code's TUI
-    # accepts. A shape regression (``compact``, missing slash) would
-    # land as plain prompt text instead of running compaction.
-    assert command == "/compact", f"Expected '/compact' literal, got {command!r}."
+    # accepts, with any focus text folded onto the same line. A shape regression
+    # (``compact``, missing slash) would land as plain prompt text instead.
+    assert command == expected_command, f"Expected {expected_command!r}, got {command!r}."
     # 1.0s short timeout: missing tmux.json means the pane isn't
     # attached, so there's no live Claude to compact.
     assert timeout_s == 1.0
@@ -4612,3 +4623,17 @@ async def test_events_compact_on_claude_sdk_buffered_compact_failed_fallback() -
         f"swallowed); got {len(in_progress)} from types {[e.get('type') for e in events]}"
     )
     assert completed == [], "no completed should appear when nothing compacted"
+
+
+def test_compact_focus_text_is_one_capped_line() -> None:
+    """Focus text can't break the slash command onto a second line or overflow the box."""
+    from omnigent.runner.native_controls import (
+        _COMPACT_INSTRUCTIONS_MAX_CHARS,
+        compact_slash_command,
+    )
+
+    assert compact_slash_command(None) == "/compact"
+    assert compact_slash_command(" \n ") == "/compact"
+    long_command = compact_slash_command("keep " * 200)
+    assert "\n" not in long_command
+    assert len(long_command) <= len("/compact ") + _COMPACT_INSTRUCTIONS_MAX_CHARS

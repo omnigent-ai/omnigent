@@ -2640,6 +2640,12 @@ def register_events_routes(
             )
             return {"queued": False, "elicitation_id": elicit_id}
         if body.type == _COMPACT_TYPE:
+            # Optional focus text for the summary (``data.instructions``); only
+            # harnesses whose compaction takes text, such as Claude Code, use it.
+            compact_event: dict[str, Any] = {"type": _COMPACT_TYPE}
+            compact_instructions = body.data.get("instructions")
+            if isinstance(compact_instructions, str) and compact_instructions.strip():
+                compact_event["instructions"] = compact_instructions
             # Unified control dispatch (designs/CLAUDE_NATIVE.md
             # "Control events dispatch on the runner"): forward /compact
             # to the bound runner first, regardless of harness. The
@@ -2654,7 +2660,7 @@ def register_events_routes(
             runner_result = await _forward_session_change_to_runner(
                 session_id,
                 runner_router,
-                {"type": _COMPACT_TYPE},
+                compact_event,
                 timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
             )
             if runner_result is not None and runner_result.status_code == 200:
@@ -2684,7 +2690,7 @@ def register_events_routes(
                     runner_result = await _forward_session_change_to_runner(
                         session_id,
                         runner_router,
-                        {"type": _COMPACT_TYPE},
+                        compact_event,
                         timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
                     )
                     if runner_result is not None and runner_result.status_code == 200:

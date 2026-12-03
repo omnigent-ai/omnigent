@@ -1474,7 +1474,9 @@ class SessionEventInput(BaseModel):
         for ``"message"`` this looks like
         ``{"role": "user", "content": [{"type": "input_text",
         "text": "Hello"}]}``. For ``"interrupt"`` this is
-        typically ``{}``.
+        typically ``{}``. For ``"compact"`` it may carry
+        ``{"instructions": "Keep every open ticket"}``, focus text for
+        harnesses whose compaction takes it, such as Claude Code.
     :param tools: Optional OpenAI function-tool dicts registered
         when this event creates a new task. Mirrors
         :attr:`CreateResponseRequest.tools`, e.g. ``[{"type":

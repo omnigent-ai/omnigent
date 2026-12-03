@@ -89,14 +89,20 @@ def authorize_tool_reload(
     return "owner"
 
 
-def _session_settled(session_id: str, db_status: str | None) -> bool:
-    """Whether *session_id* has no turn, queued input or background work."""
+def _session_settled(
+    session_id: str, db_status: str | None, *, background_ok: bool = False
+) -> bool:
+    """Whether *session_id* has no turn, queued input or background work.
+
+    :param background_ok: Treat background work, such as a running shell job,
+        as settled, for an action that leaves it running, like compaction.
+    """
     from omnigent.server.routes._sessions.orchestration import _session_is_starting
 
     status = _session_status_cache.get(session_id, db_status)
     if status in _MID_TURN_STATUSES or _session_is_starting(session_id):
         return False
-    return not _session_background_task_count_cache.get(session_id)
+    return background_ok or not _session_background_task_count_cache.get(session_id)
 
 
 async def _runner_settled(conv: Conversation, conversation_store: ConversationStore) -> bool:

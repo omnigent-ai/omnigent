@@ -13296,7 +13296,7 @@
           },
           "data": {
             "additionalProperties": true,
-            "description": "Type-specific payload. Shape varies by `type`; for `\"message\"` this looks like `{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"Hello\"}]}`. For `\"interrupt\"` this is typically `{}`.",
+            "description": "Type-specific payload. Shape varies by `type`; for `\"message\"` this looks like `{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"Hello\"}]}`. For `\"interrupt\"` this is typically `{}`. For `\"compact\"` it may carry `{\"instructions\": \"Keep every open ticket\"}`, focus text for harnesses whose compaction takes it, such as Claude Code.",
             "title": "Data",
             "type": "object"
           },
