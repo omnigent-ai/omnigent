@@ -14,12 +14,19 @@ export function slashArgumentOptionId(listId: string, index: number): string {
   return `${listId}-option-${index}`;
 }
 
-const RETRY_TEXT = "Couldn’t load the choices. Retry";
-const PENDING_TEXT = "Changing model…";
+const ERROR_TEXT = "Couldn’t load the choices.";
+const RETRY_TEXT = `${ERROR_TEXT} Retry`;
+const PENDING_TEXT = "Applying a change…";
 
-function statusLine(stage: SlashArgumentStage, pending: boolean): string {
+function statusLine(
+  stage: SlashArgumentStage,
+  pending: boolean,
+  errorText: string | null | undefined,
+  typedHint: string | null | undefined,
+): string {
   if (stage.status === "error" && stage.retry) return RETRY_TEXT;
-  if (stage.status !== "ready" || stage.options.length === 0) return emptyLine(stage, pending);
+  if (stage.status !== "ready" || stage.options.length === 0)
+    return emptyLine(stage, pending, errorText, typedHint);
   return stage.options.length === 1 ? "1 choice" : `${stage.options.length} choices`;
 }
 
@@ -27,12 +34,18 @@ const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-1 text-ui text-for
 const ACTIVE_ROW_CLASS = "bg-muted dark:bg-muted/50";
 
 /** What the list's one row says when there's nothing to choose. */
-function emptyLine(stage: SlashArgumentStage, pending: boolean): string {
+function emptyLine(
+  stage: SlashArgumentStage,
+  pending: boolean,
+  errorText: string | null | undefined,
+  typedHint: string | null | undefined,
+): string {
   if (stage.status === "loading") return "Loading choices…";
-  if (stage.status === "error") return "Couldn’t load the choices.";
+  if (stage.status === "error") return errorText ?? ERROR_TEXT;
   if (pending) return PENDING_TEXT;
+  const enterHint = typedHint ?? "Press Enter to use it as typed.";
   return stage.filter
-    ? `Nothing matches “${stage.filter}”. Press Enter to use it as typed.`
+    ? `Nothing matches “${stage.filter}”. ${enterHint}`
     : `None listed for this session. Type ${stage.command} and a name, then press Enter.`;
 }
 
@@ -42,6 +55,8 @@ export function SlashArgumentMenu({
   title,
   activeIndex,
   pending,
+  typedHint,
+  errorText,
   onChoose,
 }: {
   listId: string;
@@ -50,6 +65,10 @@ export function SlashArgumentMenu({
   title: string;
   activeIndex: number;
   pending: boolean;
+  /** What Enter does with the typed filter, when that differs from using it as typed. */
+  typedHint?: string | null;
+  /** The failure to report, when the caller knows more than the list does. */
+  errorText?: string | null;
   onChoose: (option: ModelPickerRow) => void;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
@@ -67,7 +86,7 @@ export function SlashArgumentMenu({
   let hint: string | null = null;
   if (pending && (status !== "ready" || showRows)) hint = PENDING_TEXT;
   else if (!pending && stage.filter && activeIndex < 0 && showRows)
-    hint = `↵ uses “${stage.filter}” as typed · ↓ to choose`;
+    hint = typedHint ?? `↵ uses “${stage.filter}” as typed · ↓ to choose`;
   return (
     <div
       data-testid="slash-argument-menu"
@@ -79,7 +98,7 @@ export function SlashArgumentMenu({
         <span>{title}</span>
         {/* How many choices match, or what the list is doing, for screen readers. */}
         <span role="status" className="sr-only">
-          {statusLine(stage, pending)}
+          {statusLine(stage, pending, errorText, typedHint)}
           {hint ? ` ${hint}` : ""}
         </span>
       </div>
@@ -156,7 +175,7 @@ export function SlashArgumentMenu({
             {status === "loading" && (
               <LoaderCircleIcon aria-hidden="true" className="size-3.5 shrink-0 animate-spin" />
             )}
-            <span>{emptyLine(stage, pending)}</span>
+            <span>{emptyLine(stage, pending, errorText, typedHint)}</span>
           </div>
         )}
       </div>

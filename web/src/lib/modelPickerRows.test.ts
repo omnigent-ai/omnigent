@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { modelPickerRows } from "./modelPickerRows";
+import { modelPickerRows, resetArgumentHint } from "./modelPickerRows";
 
 const makeRows = (overrides: Partial<Parameters<typeof modelPickerRows>[0]> = {}) =>
   modelPickerRows({
@@ -80,5 +80,18 @@ describe("model picker row projection", () => {
       label: "Fast",
       detail: "provider/model",
     });
+  });
+});
+
+describe("reset keyword hints", () => {
+  it("describes the reset a filter keyword runs instead of using it as typed", () => {
+    expect(resetArgumentHint("Default", true)).toBe(
+      "↵ resets the model to its default · ↓ to choose",
+    );
+    expect(resetArgumentHint("off", false)).toBe(
+      "↵ This session does not support resetting the model. Choose a model with /model <name>.",
+    );
+    expect(resetArgumentHint("gpt-5", true)).toBeNull();
+    expect(resetArgumentHint("", true)).toBeNull();
   });
 });

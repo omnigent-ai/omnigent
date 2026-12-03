@@ -148,6 +148,22 @@ it("Tab is a consumed no-op on a row whose applied value differs from its id", (
   expect(view.result.current.handleKey(key("Tab"), intent)).toBe(true);
   expect(setText).not.toHaveBeenCalled();
 });
+it("Tab is a consumed no-op on a reset-keyword id Enter would hand to the handler", () => {
+  const setText = vi.fn();
+  const view = stage({ rows: [row("off")], setText });
+  view.rerender({ text: "/model of", draftKey: "a" });
+  act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
+  act(() => void view.result.current.handleKey(key("Tab"), intent));
+  expect(setText).not.toHaveBeenCalled();
+});
+it("Enter consumes and reports the checked row so the app can complete it as current", () => {
+  const onChoose = vi.fn();
+  const view = stage({ onChoose });
+  expect(view.result.current.handleKey(key("Enter"), intent)).toBe(true);
+  expect(onChoose).toHaveBeenCalledWith(
+    expect.objectContaining({ kind: "catalog", id: "two", checked: true }),
+  );
+});
 it("Default Tab is a consumed no-op; Escape lasts only until draft or session changes", () => {
   const setText = vi.fn();
   const view = stage({

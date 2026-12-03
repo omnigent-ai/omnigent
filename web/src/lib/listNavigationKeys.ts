@@ -53,6 +53,20 @@ function isControlLetter(event: ListKeyEvent, letter: "n" | "p"): boolean {
   return event.code === `Key${letter.toUpperCase()}`;
 }
 
+/** A key event as the step readers want, with missing modifiers and flags reading as off. */
+export function normalizeListEvent(event: Omit<LooseKeyEvent, "preventDefault">): ListKeyEvent {
+  return {
+    key: event.key,
+    code: event.code,
+    ctrlKey: event.ctrlKey === true,
+    metaKey: event.metaKey === true,
+    altKey: event.altKey === true,
+    shiftKey: event.shiftKey === true,
+    defaultPrevented: event.defaultPrevented === true,
+    nativeEvent: event.nativeEvent,
+  };
+}
+
 /** Ctrl-N / Ctrl-P as a step, or null; ignores IME composition and keys already handled. */
 export function readlineListStep(event: ListKeyEvent): ListStep | null {
   if (event.defaultPrevented || isComposing(event)) return null;
@@ -163,16 +177,7 @@ interface LooseKeyEvent {
  * nowhere to go, so neither the app nor the browser (Print) acts on them. Arrows pass.
  */
 export function holdReadlineStep(event: LooseKeyEvent): boolean {
-  const step = readlineListStep({
-    key: event.key,
-    code: event.code,
-    ctrlKey: event.ctrlKey === true,
-    metaKey: event.metaKey === true,
-    altKey: event.altKey === true,
-    shiftKey: event.shiftKey === true,
-    defaultPrevented: event.defaultPrevented === true,
-    nativeEvent: event.nativeEvent,
-  });
+  const step = readlineListStep(normalizeListEvent(event));
   if (step === null) return false;
   event.preventDefault();
   return true;

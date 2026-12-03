@@ -36,17 +36,22 @@ export async function changeSessionModel(
     ...(sessionId === undefined ? {} : { sessionId }),
   });
   if (currentConversationId() !== sourceSessionId) return;
-  if (
-    selectedEffort !== null &&
-    (isFusionModelUid(modelId) ||
-      (nextEffort === undefined &&
-        modelPickerKind === "codex" &&
-        effortAfterModelChange(
-          selectedEffort,
-          codexEffortLevelsForModel(codexModelOptions, modelId),
-        ) === null))
-  )
-    await store.setEffort(null, ...target);
-  if (costRoutingEligible && routingOn && currentConversationId() === sourceSessionId)
-    await store.setCostControlMode("off", ...target);
+  try {
+    if (
+      selectedEffort !== null &&
+      (isFusionModelUid(modelId) ||
+        (nextEffort === undefined &&
+          modelPickerKind === "codex" &&
+          effortAfterModelChange(
+            selectedEffort,
+            codexEffortLevelsForModel(codexModelOptions, modelId),
+          ) === null))
+    )
+      await store.setEffort(null, ...target);
+    if (costRoutingEligible && routingOn && currentConversationId() === sourceSessionId)
+      await store.setCostControlMode("off", ...target);
+  } catch {
+    // The model itself applied; a refused follow-up is the picker's silent
+    // no-op too, so neither surface may read the pick as a total failure.
+  }
 }

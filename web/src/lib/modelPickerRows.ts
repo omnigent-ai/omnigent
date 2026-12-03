@@ -2,6 +2,20 @@ import { fusionOption, isFusionModelUid } from "@/lib/devinFusion";
 import { nativeModelLabel, nativeModelTooltip } from "@/lib/composerModelLabel";
 import type { NativeModelOption } from "@/lib/types";
 
+/** Catalog ids the built-in `/model` handler applies as a reset, not a model name. */
+export const MODEL_RESET_KEYWORDS: readonly string[] = ["default", "off", "reset"];
+
+/** What the built-in `/model` handler answers when a reset is not supported here. */
+export const MODEL_RESET_REFUSAL =
+  "This session does not support resetting the model. Choose a model with /model <name>.";
+
+/** The hint for a filter that reads as a reset keyword, or null when it reads as a model name. */
+export function resetArgumentHint(filter: string, supportsReset: boolean): string | null {
+  if (!MODEL_RESET_KEYWORDS.includes(filter.toLowerCase())) return null;
+  if (supportsReset) return "↵ resets the model to its default · ↓ to choose";
+  return `↵ ${MODEL_RESET_REFUSAL}`;
+}
+
 interface ModelPickerRowBase {
   key: string;
   label: string;

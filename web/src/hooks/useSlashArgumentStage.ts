@@ -8,8 +8,8 @@ import {
   type CatalogStatus,
   type SlashArgumentStage,
 } from "@/lib/slashArgumentStage";
-import type { ModelPickerRow } from "@/lib/modelPickerRows";
-import { holdReadlineStep, readlineListStep } from "@/lib/listNavigationKeys";
+import { MODEL_RESET_KEYWORDS, type ModelPickerRow } from "@/lib/modelPickerRows";
+import { holdReadlineStep, normalizeListEvent, readlineListStep } from "@/lib/listNavigationKeys";
 import type { SlashCompletionKeyEvent, SlashCompletionKeyIntent } from "./useSlashCompletion";
 
 export interface UseSlashArgumentStageOptions {
@@ -179,16 +179,7 @@ export function useSlashArgumentStage({
       return true;
     }
     if (count === 0) return holdReadlineStep(event);
-    const step = readlineListStep({
-      key: event.key,
-      code: event.code,
-      ctrlKey: event.ctrlKey === true,
-      metaKey: event.metaKey === true,
-      altKey: event.altKey === true,
-      shiftKey: event.shiftKey,
-      defaultPrevented: event.defaultPrevented === true,
-      nativeEvent: event.nativeEvent,
-    });
+    const step = readlineListStep(normalizeListEvent(event));
     const plainArrow = !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
     if ((plainArrow && event.key === "ArrowDown") || step === "next") {
       event.preventDefault();
@@ -215,15 +206,17 @@ export function useSlashArgumentStage({
       }
     }
     const option = stage.options[index];
-    // While the menu is open it owns Tab: it fills an id Enter would apply
-    // unchanged, and otherwise keeps focus instead of jumping out of the draft.
+    // Tab fills an id Enter would apply unchanged; with rows listed it
+    // otherwise keeps focus instead of jumping out of the draft.
     if (event.key === "Tab" && !event.shiftKey) {
       event.preventDefault();
+      // A reset keyword would reach the handler as a reset, not this row's name.
       if (
         option &&
         !option.disabled &&
         allowRef.current &&
         option.kind === "catalog" &&
+        !MODEL_RESET_KEYWORDS.includes(option.id.toLowerCase()) &&
         option.value === option.id
       )
         complete(stage.command, option.id);

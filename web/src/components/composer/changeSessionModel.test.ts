@@ -46,3 +46,20 @@ it("does not clear effort or routing in another session when a model change sett
   expect(setEffort).not.toHaveBeenCalled();
   expect(setCostControlMode).not.toHaveBeenCalled();
 });
+
+it("keeps a model change applied when a follow-up refuses, as the picker's apply does", async () => {
+  const setModel = vi.fn().mockResolvedValue(undefined);
+  const setEffort = vi.fn().mockRejectedValue(new Error("Effort refused"));
+  const setCostControlMode = vi.fn().mockResolvedValue(undefined);
+  useChatStore.setState({ conversationId: "one", setModel, setEffort, setCostControlMode });
+  await expect(
+    changeSessionModel("fusion-a-sidekick-b", {
+      modelPickerKind: "devin",
+      selectedEffort: "high",
+      codexModelOptions: [],
+      costRoutingEligible: false,
+      routingOn: false,
+    }),
+  ).resolves.toBeUndefined();
+  expect(setModel).toHaveBeenCalledOnce();
+});

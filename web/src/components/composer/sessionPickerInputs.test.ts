@@ -11,7 +11,6 @@ import { useSessionPickerInputs } from "./sessionPickerInputs";
 const hostProbe = vi.hoisted(() => ({
   options: undefined as NativeModelOption[] | undefined,
   harness: "",
-  isFetching: false,
   isError: false,
   isFetched: false,
   refetch: vi.fn(),
@@ -22,7 +21,6 @@ vi.mock("@/hooks/useHosts", () => ({
     hostProbe.harness = harness;
     return {
       data: hostProbe.options,
-      isFetching: hostProbe.isFetching,
       isError: hostProbe.isError,
       isFetched: hostProbe.isFetched,
       refetch: hostProbe.refetch,
@@ -48,7 +46,6 @@ afterEach(() => {
   useChatStore.setState(initialState, true);
   hostProbe.options = undefined;
   hostProbe.harness = "";
-  hostProbe.isFetching = false;
   hostProbe.isError = false;
   hostProbe.isFetched = false;
   hostProbe.refetch.mockClear();
@@ -137,34 +134,25 @@ it("exposes the active host catalog's loading, failure, and retry", () => {
     harness: "codex-native",
     labels: {},
   } as Session;
-  hostProbe.isFetching = true;
   const { result, rerender } = renderHook(() => useSessionPickerInputs(undefined, session));
   expect(result.current.modelCatalogStatus).toBe("loading");
-  hostProbe.isFetching = false;
   hostProbe.isError = true;
   hostProbe.isFetched = true;
   rerender();
   expect(result.current.modelCatalogStatus).toBe("error");
   act(() => result.current.onRetryModelCatalog?.());
   expect(hostProbe.refetch).toHaveBeenCalledOnce();
-  hostProbe.isFetching = true;
-  rerender();
-  expect(result.current.modelCatalogStatus).toBe("error");
-  // A retry without cached data resets TanStack's error flag while fetching.
+  // A retry without cached data resets TanStack's error flag; the probe stays
+  // failed until data arrives.
   hostProbe.isError = false;
   rerender();
   expect(result.current.modelCatalogStatus).toBe("error");
-  hostProbe.isFetching = false;
   hostProbe.options = [];
-  rerender();
-  expect(result.current.modelCatalogStatus).toBe("ready");
-  hostProbe.isFetching = true;
   rerender();
   expect(result.current.modelCatalogStatus).toBe("ready");
   hostProbe.isError = true;
   rerender();
   expect(result.current.modelCatalogStatus).toBe("error");
-  hostProbe.isFetching = false;
   hostProbe.isError = false;
   hostProbe.options = ACTIVE_OPTIONS;
   rerender();

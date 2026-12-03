@@ -260,7 +260,13 @@ import { useSlashCompletion } from "@/hooks/useSlashCompletion";
 import { useSlashArgumentStage } from "@/hooks/useSlashArgumentStage";
 import { SlashArgumentMenu, slashArgumentOptionId } from "@/components/SlashArgumentMenu";
 import { pickListInputProps } from "@/lib/listNavigationKeys";
-import { modelPickerRows } from "@/lib/modelPickerRows";
+import {
+  MODEL_RESET_KEYWORDS,
+  MODEL_RESET_REFUSAL,
+  modelPickerRows,
+  resetArgumentHint,
+} from "@/lib/modelPickerRows";
+import type { CatalogStatus } from "@/lib/slashArgumentStage";
 import { changeSessionModel } from "@/components/composer/changeSessionModel";
 import {
   INVENTORY_HARNESS_IDS,
@@ -1467,7 +1473,7 @@ interface MainAgentSurfaceProps {
   modelPickerKind: NativeModelPickerKind | null;
   /** Runner-owned model picker rows for native sessions. */
   codexModelOptions: readonly NativeModelOption[];
-  modelCatalogStatus?: "loading" | "error" | "ready";
+  modelCatalogStatus?: CatalogStatus;
   onRetryModelCatalog?: () => void;
   inferenceConfigured?: boolean;
   inferenceError?: string | null;
@@ -2221,7 +2227,7 @@ interface ComposerProps {
   modelPickerKind: NativeModelPickerKind | null;
   /** Runner-owned model picker rows for native sessions. */
   codexModelOptions: readonly NativeModelOption[];
-  modelCatalogStatus?: "loading" | "error" | "ready";
+  modelCatalogStatus?: CatalogStatus;
   onRetryModelCatalog?: () => void;
   inferenceConfigured?: boolean;
   inferenceError?: string | null;
@@ -3871,11 +3877,9 @@ function ComposerImpl(
           );
           return true;
         }
-        const reset = ["default", "off", "reset"].includes(target.toLowerCase());
+        const reset = MODEL_RESET_KEYWORDS.includes(target.toLowerCase());
         if (reset && !supportsModelReset) {
-          setCommandError(
-            "This session does not support resetting the model. Choose a model with /model <name>.",
-          );
+          setCommandError(MODEL_RESET_REFUSAL);
           return true;
         }
         dirtyRef.current = true;
@@ -4240,11 +4244,11 @@ function ComposerImpl(
   const longerModelSkill =
     matchingModelSkill !== null && matchingModelSkill.command !== fullText.trim().split(/\s+/)[0];
   // One gate for both opening the inline list and intercepting bare "/model":
-  // the CodeMirror editor must be the rendered engine, and the draft must be a
-  // plain, sendable, focused composer state.
+  // the CodeMirror editor must be the rendered engine and the draft a plain,
+  // sendable composer state; focus gates only the opening, below.
   const canOfferModelChoices =
     conversationId !== null &&
-    showModel &&
+    showModels &&
     tailTextareaNode !== null &&
     !isComposerTextarea(tailTextareaNode) &&
     !isReadOnly &&
@@ -4266,16 +4270,18 @@ function ComposerImpl(
     allowOpen: canOfferModelChoices && inputFocused,
     targetRef: textareaRef,
     onChoose: (row) => {
-      if (
-        !canOfferModelChoices ||
-        row.disabled ||
-        configBusyRef.current ||
-        useChatStore.getState().pendingModelChange !== null
-      )
+      // The picker's apply and the menu's own guards re-check busy state here.
+      if (configBusyRef.current || useChatStore.getState().pendingModelChange !== null) return;
+      setCommandError(null);
+      // The checked row is the model already applied: completing it empties
+      // the draft like a sent command without touching the session again.
+      if (row.checked) {
+        dirtyRef.current = true;
+        clearComposerAfterSend(false);
         return;
+      }
       configBusyRef.current = true;
       setConfigBusy(true);
-      setCommandError(null);
       const sourceSessionId = conversationId;
       const sourceText = fullText;
       // The choice applies like a sent command: the draft empties now, so a
@@ -4320,6 +4326,11 @@ function ComposerImpl(
     },
   });
   const argumentListId = useId();
+  // A filter that reads as the handler's reset keyword gets a hint about the
+  // reset Enter runs, not "as typed".
+  const argumentTypedHint = argumentStage.stage
+    ? resetArgumentHint(argumentStage.stage.filter, supportsModelReset)
+    : null;
   // Complete the token at the caret; inline suggestions only insert skills.
   const slashCompletion = useSlashCompletion({
     text: value,
@@ -4334,11 +4345,7 @@ function ComposerImpl(
     mobileEnterCompletes: false,
     escapeClearsOnlyWithContent: true,
     allowOpen:
-      inputFocused &&
-      draft.quotes.length === 0 &&
-      files.length === 0 &&
-      !argumentStage.active &&
-      !longerModelSkill,
+      inputFocused && draft.quotes.length === 0 && files.length === 0 && !argumentStage.active,
     onSelect: applyMenuSelection,
     onTabComplete: completeMenuSelection,
     clearText: () => setValue(""),
@@ -4584,17 +4591,6 @@ function ComposerImpl(
     )
       return;
 
-    // An inline model change in flight: "/model <name>" waits rather than
-    // racing it with the builtin handler below, and bare "/model" is taken
-    // after it. Anything else still sends, on any engine.
-    if (
-      canOfferModelChoices &&
-      cmd === "/model" &&
-      (skill === null || skill.command === parts[0]) &&
-      !carriesMessageContext(draft, files, sendContext) &&
-      (configBusyRef.current || useChatStore.getState().pendingModelChange !== null)
-    )
-      return;
     // Bare "/model" on the inline path fills the draft with the command so the
     // choice list opens in the editor, instead of sending (no telemetry yet).
     if (
@@ -4608,6 +4604,16 @@ function ComposerImpl(
       setCommandError(null);
       return;
     }
+    // An inline model change in flight: "/model <name>" waits rather than
+    // racing it with the builtin handler below. Anything else still sends,
+    // on any engine.
+    if (
+      canOfferModelChoices &&
+      cmd === "/model" &&
+      (skill === null || skill.command === parts[0]) &&
+      (configBusyRef.current || useChatStore.getState().pendingModelChange !== null)
+    )
+      return;
 
     // A send is actually happening: report it for both pointer clicks (which
     // reach here via the form submit) and Enter-key sends. Placed after the
@@ -5304,6 +5310,8 @@ function ComposerImpl(
                   title="Choose a model for this session"
                   activeIndex={argumentStage.index}
                   pending={configBusy || pendingModelChange !== null}
+                  typedHint={argumentTypedHint}
+                  errorText={inferenceError}
                   onChoose={argumentStage.choose}
                 />
               )}

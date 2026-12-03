@@ -426,6 +426,20 @@ function textarea() {
   return screen.getByLabelText("Message the agent") as HTMLTextAreaElement;
 }
 
+/** The composer target an editor element hosts, failing the test when it's gone. */
+function targetOf(editor: HTMLElement) {
+  const target = composerTargetOf(editor);
+  if (target === null) throw new Error("The composer input is not mounted");
+  return target;
+}
+
+/** Submits the composer's form, failing the test when it's gone. */
+function submitComposerForm(editor: HTMLElement) {
+  const form = editor.closest("form");
+  if (form === null) throw new Error("The composer form is not mounted");
+  fireEvent.submit(form);
+}
+
 /** An onSend that queues every message, as ChatPage does while the agent works. */
 function enqueueFromComposer(text: string, files?: File[], replyDraft?: StoredReplyDraft) {
   useChatStore.getState().enqueueMessage(text, files, replyDraft);
@@ -7155,29 +7169,6 @@ describe("Composer placeholder", () => {
 // Future — a message posted then just sits queued and unread until the card
 // is answered. These tests pin the composer lock that surfaces that state.
 describe("Composer pending elicitation", () => {
-  /**
-   * A real ElicitationBlock (no mocks) matching the shape the BlockStream
-   * reducer emits for `response.elicitation_request` — the same blocks the
-   * composer's pending-elicitation selector scans.
-   */
-  function elicitationBlock(overrides: Partial<ElicitationBlock> = {}): ElicitationBlock {
-    return {
-      type: "elicitation",
-      ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "resp_1", itemId: null },
-      elicitationId: "elic_1",
-      targetSessionId: null,
-      message: "Allow shell command?",
-      phase: "tool_call",
-      policyName: "ask-before-shell",
-      contentPreview: "{}",
-      requestedSchema: {},
-      url: null,
-      status: "pending",
-      response: null,
-      ...overrides,
-    };
-  }
-
   beforeEach(() => {
     setComposerState({ conversationId: "conv_test", skills: [] });
   });
@@ -7246,33 +7237,6 @@ describe("Composer pending elicitation", () => {
     const isWorking = computeIsWorking("waiting");
     render(<Composer {...composerProps({ isWorking, status: "streaming" })} />);
     expect(screen.getByRole("button", { name: "Interrupt" })).toBeEnabled();
-  });
-
-  it("does not offer model choices while an elicitation is pending", async () => {
-    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
-    onTestFinished(() => {
-      cleanup();
-      resetCodeMirrorComposerLoadForTests();
-    });
-    clearSessionDrafts();
-    onTestFinished(clearSessionDrafts);
-    useChatStore.setState({ blocks: [elicitationBlock()] });
-    renderComposerWith(
-      composerProps({
-        showModels: true,
-        modelPickerKind: "codex",
-        codexModelOptions: [{ id: "one" }],
-      }),
-      codeMirrorServerInfo,
-    );
-    const editor = await editorReady();
-    act(() => {
-      composerTargetOf(editor)!.focus();
-      insertComposerText(composerTargetOf(editor)!, "/model ");
-    });
-    expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
-    fireEvent.keyDown(editor, { key: "Enter" });
-    expect(composerTargetOf(editor)!.value).toBe("/model ");
   });
 
   it("unlocks once the elicitation is responded", () => {
@@ -11220,6 +11184,29 @@ function setComposerState(
   });
 }
 
+/**
+ * A real ElicitationBlock (no mocks) matching the shape the BlockStream
+ * reducer emits for `response.elicitation_request` — the same blocks the
+ * composer's pending-elicitation selector scans.
+ */
+function elicitationBlock(overrides: Partial<ElicitationBlock> = {}): ElicitationBlock {
+  return {
+    type: "elicitation",
+    ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "resp_1", itemId: null },
+    elicitationId: "elic_1",
+    targetSessionId: null,
+    message: "Allow shell command?",
+    phase: "tool_call",
+    policyName: "ask-before-shell",
+    contentPreview: "{}",
+    requestedSchema: {},
+    url: null,
+    status: "pending",
+    response: null,
+    ...overrides,
+  };
+}
+
 describe("Composer attachment picker", () => {
   afterEach(() => {
     cleanup();
@@ -11366,6 +11353,22 @@ describe("Composer with the CodeMirror release flag on", () => {
       { id: "one", displayName: "One" },
       { id: "default", displayName: "Catalog default" },
     ];
+    // A Fusion family whose default combo the label formatter can resolve.
+    const fusionDescriptor = {
+      default: "fusion-fable-medium-swe2medium",
+      combos: [
+        {
+          modelUid: "fusion-fable-medium-swe2medium",
+          lead: "claude-fable-5.1",
+          leadLabel: "Claude Fable 5.1",
+          effort: "medium",
+          fast: false,
+          sidekick: "swe-2-medium",
+          sidekickLabel: "SWE-2 Medium",
+          priority: false,
+        },
+      ],
+    };
     let previousState: ChatState;
     beforeEach(() => {
       previousState = useChatStore.getState();
@@ -11398,31 +11401,78 @@ describe("Composer with the CodeMirror release flag on", () => {
       });
       const view = renderComposerWith(props, codeMirrorInfo);
       const editor = await editorReady();
-      act(() => composerTargetOf(editor)!.focus());
+      act(() => targetOf(editor).focus());
       return { editor, props, ...view };
     }
     const type = (editor: HTMLElement, text: string) =>
-      act(() => insertComposerText(composerTargetOf(editor)!, text));
-
-    it("opens while typing with the checked row highlighted and applies it directly", async () => {
-      const { editor } = await modelComposer();
-      type(editor, "/model ");
-      expect(editor).toHaveAttribute("role", "combobox");
-      expect(document.getElementById(editor.getAttribute("aria-controls")!)).toHaveAttribute(
-        "role",
-        "listbox",
+      act(() => insertComposerText(targetOf(editor), text));
+    /** A setModel the test holds in flight, with its release. */
+    function pendingSetModel() {
+      let finish!: () => void;
+      const setModel = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finish = resolve;
+          }),
       );
+      return { setModel, settle: () => act(async () => finish()) };
+    }
+    /** A setModel whose first call the test rejects, with the rejection. */
+    function rejectingSetModel() {
+      let reject!: (error: Error) => void;
+      const setModel = vi.fn().mockImplementationOnce(
+        () =>
+          new Promise<void>((_, rejectPromise) => {
+            reject = rejectPromise;
+          }),
+      );
+      return { setModel, refuse: () => act(async () => reject(new Error("Model refused"))) };
+    }
+
+    it("opens while typing and applies an exact-id row directly", async () => {
+      const { editor } = await modelComposer();
+      type(editor, "/model default");
+      expect(editor).toHaveAttribute("role", "combobox");
+      const controlsId = editor.getAttribute("aria-controls");
+      expect(controlsId).toBeTruthy();
+      expect(document.getElementById(controlsId ?? "")).toHaveAttribute("role", "listbox");
       expect(editor).toHaveAttribute(
         "aria-activedescendant",
-        screen.getByTestId("slash-argument-option-one").id,
+        screen.getByTestId("slash-argument-option-default").id,
       );
       fireEvent.keyDown(editor, { key: "Enter" });
       await waitFor(() =>
-        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("one", {
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("default", {
           expectConfirmation: true,
         }),
       );
-      await waitFor(() => expect(composerTargetOf(editor)!.value).toBe(""));
+      await waitFor(() => expect(targetOf(editor).value).toBe(""));
+    });
+    it("applies nothing when Enter confirms the already-checked Fusion row", async () => {
+      const setEffort = vi.fn().mockResolvedValue(undefined);
+      setComposerState({ sessionModelOverride: "fusion-fable-medium-swe2medium", setEffort });
+      const fusion = {
+        id: "fusion",
+        displayName: "Fusion",
+        fusion: fusionDescriptor,
+      };
+      const { editor } = await modelComposer({
+        modelPickerKind: "devin",
+        codexModelOptions: [fusion],
+      });
+      type(editor, "/model");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
+      expect(editor).toHaveAttribute(
+        "aria-activedescendant",
+        screen.getByTestId("slash-argument-option-fusion").id,
+      );
+      // The checked row is the model already applied: confirming it is a
+      // completion, not a re-send that would clear effort or re-confirm.
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
+      expect(setEffort).not.toHaveBeenCalled();
+      expect(targetOf(editor).value).toBe("");
     });
     it("applies configured reset and Fusion rows as their resolved values", async () => {
       const { editor, unmount } = await modelComposer({
@@ -11441,48 +11491,60 @@ describe("Composer with the CodeMirror release flag on", () => {
       const fusion = {
         id: "fusion",
         displayName: "Fusion",
-        fusion: { default: "fusion-a-sidekick-b", combos: [] },
+        fusion: fusionDescriptor,
       };
       const next = await modelComposer({ modelPickerKind: "devin", codexModelOptions: [fusion] });
       type(next.editor, "/model fusion");
       fireEvent.keyDown(next.editor, { key: "Enter" });
       await waitFor(() =>
-        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("fusion-a-sidekick-b", {
-          expectConfirmation: false,
-        }),
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith(
+          "fusion-fable-medium-swe2medium",
+          { expectConfirmation: false },
+        ),
       );
     });
     it("empties the draft on choose so a second Enter does not apply again", async () => {
       const { editor } = await modelComposer();
-      type(editor, "/model one");
+      type(editor, "/model default");
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(useChatStore.getState().setModel).toHaveBeenCalledOnce();
-      expect(composerTargetOf(editor)!.value).toBe("");
+      expect(targetOf(editor).value).toBe("");
       fireEvent.keyDown(editor, { key: "Enter" });
-      fireEvent.submit(editor.closest("form")!);
+      submitComposerForm(editor);
       expect(useChatStore.getState().setModel).toHaveBeenCalledOnce();
     });
-    it("waits for an in-flight change instead of applying a retyped /model argument", async () => {
-      let finish!: () => void;
-      const setModel = vi.fn(
-        () =>
-          new Promise<void>((resolve) => {
-            finish = resolve;
-          }),
+    it("opens the disabled list with its pending note for bare /model while a change is in flight", async () => {
+      const { setModel, settle } = pendingSetModel();
+      setComposerState({ setModel });
+      const { editor } = await modelComposer();
+      type(editor, "/model default");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(setModel).toHaveBeenCalledOnce();
+      type(editor, "/model");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      const menu = screen.getByTestId("slash-argument-menu");
+      expect(within(menu).getByTestId("slash-argument-option-one")).toHaveAttribute(
+        "aria-disabled",
+        "true",
       );
+      expect(within(menu).getByRole("status")).toHaveTextContent("Applying a change…");
+      await settle();
+    });
+    it("waits for an in-flight change instead of applying a retyped /model argument", async () => {
+      const { setModel, settle } = pendingSetModel();
       setComposerState({ setModel });
       const { editor, props } = await modelComposer();
-      type(editor, "/model one");
+      type(editor, "/model default");
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(setModel).toHaveBeenCalledOnce();
       // A filter with no exact row falls through to submit, which waits
       // rather than racing the change with the builtin "/model <name>" path.
       type(editor, "/model tw");
       fireEvent.keyDown(editor, { key: "Enter" });
-      fireEvent.submit(editor.closest("form")!);
+      submitComposerForm(editor);
       expect(setModel).toHaveBeenCalledOnce();
       expect(props.onSend).not.toHaveBeenCalled();
-      await act(async () => finish());
+      await settle();
     });
     it("leaves modified arrows to the editor without recalling history while the list is open", async () => {
       const historyKey = "omnigent:prompt-history:model-session";
@@ -11491,18 +11553,16 @@ describe("Composer with the CodeMirror release flag on", () => {
       const { editor } = await modelComposer();
       fireEvent.keyDown(editor, { key: "ArrowUp" });
       await waitFor(() => expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument());
-      await waitFor(() =>
-        expect(composerTargetOf(editor)!.selectionStart).toBe("/model one".length),
-      );
+      await waitFor(() => expect(targetOf(editor).selectionStart).toBe("/model one".length));
       fireEvent.keyDown(editor, { key: "ArrowDown", shiftKey: true });
-      expect(composerTargetOf(editor)!.value).toBe("/model one");
+      expect(targetOf(editor).value).toBe("/model one");
     });
     it("opens the list when Enter completes bare /model", async () => {
       const { editor } = await modelComposer();
       type(editor, "/model");
       fireEvent.keyDown(editor, { key: "Enter" });
-      expect(composerTargetOf(editor)!.value).toBe("/model ");
-      expect(composerTargetOf(editor)!.selectionStart).toBe("/model ".length);
+      expect(targetOf(editor).value).toBe("/model ");
+      expect(targetOf(editor).selectionStart).toBe("/model ".length);
       expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
     });
     it("intercepts bare submit after blur, restores focus and emits no send telemetry", async () => {
@@ -11511,10 +11571,10 @@ describe("Composer with the CodeMirror release flag on", () => {
       onTestFinished(() => setOmnigentHostConfig({}));
       const { editor } = await modelComposer();
       type(editor, "/model");
-      act(() => composerTargetOf(editor)!.blur());
-      fireEvent.submit(editor.closest("form")!);
-      expect(composerTargetOf(editor)!.value).toBe("/model ");
-      expect(composerTargetOf(editor)!.selectionStart).toBe("/model ".length);
+      act(() => targetOf(editor).blur());
+      submitComposerForm(editor);
+      expect(targetOf(editor).value).toBe("/model ");
+      expect(targetOf(editor).selectionStart).toBe("/model ".length);
       expect(editor).toHaveFocus();
       expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
       expect(
@@ -11525,7 +11585,6 @@ describe("Composer with the CodeMirror release flag on", () => {
       const { editor } = await modelComposer({ codexModelOptions: [{ id: "gpt-5-codex" }] });
       type(editor, "/model gpt-5");
       const menu = screen.getByTestId("slash-argument-menu");
-      expect(editor).not.toHaveAttribute("aria-activedescendant");
       expect(within(menu).getByRole("status")).toHaveTextContent("uses “gpt-5” as typed");
       fireEvent.keyDown(editor, { key: "Enter" });
       await waitFor(() =>
@@ -11538,7 +11597,6 @@ describe("Composer with the CodeMirror release flag on", () => {
       useChatStore.setState({ llmModel: "retired" });
       const { editor } = await modelComposer();
       type(editor, "/model retired");
-      expect(editor).not.toHaveAttribute("aria-activedescendant");
       fireEvent.keyDown(editor, { key: "Enter" });
       await waitFor(() =>
         expect(useChatStore.getState().setModel).toHaveBeenCalledWith("retired", {
@@ -11550,69 +11608,69 @@ describe("Composer with the CodeMirror release flag on", () => {
       useChatStore.setState({ llmModel: "retired" });
       const { editor } = await modelComposer();
       type(editor, "/model ");
-      expect(editor).not.toHaveAttribute("aria-activedescendant");
       fireEvent.keyDown(editor, { key: "Enter" });
       await waitFor(() =>
         expect(screen.getByTestId("composer-agent-config-menu")).toBeInTheDocument(),
       );
       expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
     });
-    it("restores the draft and reports a failed change inline in its session", async () => {
-      let reject!: (error: Error) => void;
-      const setModel = vi.fn().mockImplementationOnce(
-        () =>
-          new Promise<void>((_, rejectPromise) => {
-            reject = rejectPromise;
-          }),
+    it("describes the reset a keyword filter runs instead of offering it as typed", async () => {
+      const { editor } = await modelComposer({ codexModelOptions: [{ id: "gpt-5-codex" }] });
+      type(editor, "/model off");
+      const menu = screen.getByTestId("slash-argument-menu");
+      expect(within(menu).getByRole("status")).toHaveTextContent("does not support resetting");
+      expect(
+        within(menu).getByRole("option", { name: /does not support resetting/ }),
+      ).toBeVisible();
+      fireEvent.keyDown(editor, { key: "Enter" });
+      // Enter still hands the keyword to the handler, which refuses without
+      // reset support — exactly what the hint said.
+      await waitFor(() =>
+        expect(
+          screen.getByText(
+            "This session does not support resetting the model. Choose a model with /model <name>.",
+          ),
+        ).toBeVisible(),
       );
+    });
+    it("restores the draft and reports a failed change inline in its session", async () => {
+      const { setModel, refuse } = rejectingSetModel();
       setComposerState({ setModel });
       const { editor } = await modelComposer();
-      type(editor, "/model one");
+      type(editor, "/model default");
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(setModel).toHaveBeenCalledOnce();
-      expect(composerTargetOf(editor)!.value).toBe("");
-      await act(async () => reject(new Error("Model refused")));
+      expect(targetOf(editor).value).toBe("");
+      await refuse();
       expect(screen.getByText("Model refused")).toBeVisible();
-      await waitFor(() => expect(composerTargetOf(editor)!.value).toBe("/model one"));
+      await waitFor(() => expect(targetOf(editor).value).toBe("/model default"));
     });
     it("keeps a newer draft when the change fails after new typing", async () => {
-      let reject!: (error: Error) => void;
-      const setModel = vi.fn().mockImplementationOnce(
-        () =>
-          new Promise<void>((_, rejectPromise) => {
-            reject = rejectPromise;
-          }),
-      );
+      const { setModel, refuse } = rejectingSetModel();
       setComposerState({ setModel });
       const { editor } = await modelComposer();
-      type(editor, "/model one");
+      type(editor, "/model default");
       fireEvent.keyDown(editor, { key: "Enter" });
       type(editor, "a newer message");
-      await act(async () => reject(new Error("Model refused")));
+      await refuse();
       expect(screen.getByText("Model refused")).toBeVisible();
-      expect(composerTargetOf(editor)!.value).toBe("a newer message");
+      expect(targetOf(editor).value).toBe("a newer message");
     });
     it("reports a failure after a session switch as a toast and restores that session's draft", async () => {
-      let reject!: (error: Error) => void;
-      const setModel = vi.fn().mockImplementationOnce(
-        () =>
-          new Promise<void>((_, rejectPromise) => {
-            reject = rejectPromise;
-          }),
-      );
+      const { setModel, refuse } = rejectingSetModel();
       setComposerState({ setModel });
       const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
       onTestFinished(() => toastError.mockRestore());
       const { editor } = await modelComposer();
-      type(editor, "/model one");
+      type(editor, "/model default");
       fireEvent.keyDown(editor, { key: "Enter" });
       await waitFor(() => expect(setModel).toHaveBeenCalledOnce());
       act(() => useChatStore.setState({ conversationId: "another-session" }));
-      await waitFor(() => expect(composerTargetOf(editor)!.value).toBe(""));
-      await act(async () => reject(new Error("Model refused")));
+      await waitFor(() => expect(targetOf(editor).value).toBe(""));
+      await refuse();
       expect(toastError).toHaveBeenCalledWith("Model refused");
       act(() => useChatStore.setState({ conversationId: "model-session" }));
-      await waitFor(() => expect(composerTargetOf(editor)!.value).toBe("/model one"));
+      await waitFor(() => expect(targetOf(editor).value).toBe("/model default"));
     });
     it("keeps the list closed and submits the skill when a longer skill matches /model's first words", async () => {
       const onSend = vi.fn();
@@ -11634,7 +11692,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
       expect(onSend).not.toHaveBeenCalled();
       first.unmount();
-      setComposerState({ skills: [] });
+      setComposerState({ skills: [], llmModel: null });
       const second = await modelComposer({
         onSend,
         onSendSlashCommand,
@@ -11650,6 +11708,19 @@ describe("Composer with the CodeMirror release flag on", () => {
         }),
       );
       expect(onSendSlashCommand).toHaveBeenCalledTimes(1);
+    });
+    it("still offers the slash menu for a following token when a longer skill matches", async () => {
+      setComposerState({
+        sessionHarness: "claude-sdk",
+        skills: [{ name: "model one", description: "Custom model command" }],
+      });
+      const { editor } = await modelComposer({
+        modelPickerKind: "configured",
+        codexModelOptions: [{ id: "one" }],
+      });
+      type(editor, "/model one /");
+      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+      expect(screen.getByTestId("slash-command-menu")).toBeInTheDocument();
     });
     it("offers no list for an unsaved chat and falls back to the settings modal", async () => {
       setComposerState({ conversationId: null });
@@ -11683,6 +11754,14 @@ describe("Composer with the CodeMirror release flag on", () => {
       type(editor, "/model ");
       expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
     });
+    it("does not offer model choices while an elicitation is pending", async () => {
+      useChatStore.setState({ blocks: [elicitationBlock()] });
+      const { editor } = await modelComposer();
+      type(editor, "/model ");
+      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(targetOf(editor).value).toBe("/model ");
+    });
     it("closes choices while an @-mention listing is pending", async () => {
       workspaceFilesFixture.isLoading = true;
       onTestFinished(() => {
@@ -11703,14 +11782,18 @@ describe("Composer with the CodeMirror release flag on", () => {
       const { editor } = await modelComposer();
       type(editor, "/model ");
       expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
-      fireEvent.change(document.querySelector('input[type="file"]')!, {
+      const fileInput = document.querySelector('input[type="file"]');
+      if (fileInput === null) throw new Error("The file input is not mounted");
+      fireEvent.change(fileInput, {
         target: { files: [new File(["text"], "note.txt", { type: "text/plain" })] },
       });
       expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
     });
     it("does not offer choices for a quoted document", async () => {
       const { editor, ref, props } = await modelComposer();
-      act(() => ref.current!.appendReplyQuote("A quote"));
+      const handle = ref.current;
+      if (handle === null) throw new Error("The composer handle is not mounted");
+      act(() => handle.appendReplyQuote("A quote"));
       type(editor, "/model ");
       expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
       fireEvent.keyDown(editor, { key: "Enter" });
@@ -11720,7 +11803,7 @@ describe("Composer with the CodeMirror release flag on", () => {
         expect.anything(),
       );
     });
-    it("shows the announced error alongside disabled rows when no retry applies", async () => {
+    it("shows the session's inference error alongside disabled rows when no retry applies", async () => {
       const { editor } = await modelComposer({
         modelPickerKind: "configured",
         inferenceConfigured: true,
@@ -11729,10 +11812,8 @@ describe("Composer with the CodeMirror release flag on", () => {
       });
       type(editor, "/model ");
       const menu = screen.getByTestId("slash-argument-menu");
-      expect(within(menu).getByRole("status")).toHaveTextContent("Couldn’t load the choices.");
-      expect(
-        within(menu).getByRole("option", { name: "Couldn’t load the choices." }),
-      ).toBeVisible();
+      expect(within(menu).getByRole("status")).toHaveTextContent("Unavailable");
+      expect(within(menu).getByRole("option", { name: "Unavailable" })).toBeVisible();
       expect(screen.queryByTestId("slash-argument-retry")).toBeNull();
     });
     it("shows loading and an explicitly navigated Retry", async () => {
@@ -11755,7 +11836,6 @@ describe("Composer with the CodeMirror release flag on", () => {
           </TooltipProvider>
         </CapabilitiesProvider>,
       );
-      expect(editor).not.toHaveAttribute("aria-activedescendant");
       const retryRow = screen.getByTestId("slash-argument-retry");
       expect(
         within(screen.getByTestId("slash-argument-menu")).getByRole("status"),

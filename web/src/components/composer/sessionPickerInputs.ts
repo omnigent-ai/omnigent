@@ -24,6 +24,7 @@ import {
   smartRoutingSourceFor,
 } from "@/lib/smartRoutingAvailability";
 import type { NativeModelOption, Session } from "@/lib/types";
+import type { CatalogStatus } from "@/lib/slashArgumentStage";
 import { useChatStore, type ConversationState } from "@/store/chatStore";
 
 /** Server-info as consumers see it: the probe's result, or "loading". */
@@ -186,7 +187,7 @@ export interface SessionPickerInputs {
   effortLevels: readonly string[];
   showEffort: boolean;
   codexModelOptions: readonly NativeModelOption[];
-  modelCatalogStatus?: "loading" | "error" | "ready";
+  modelCatalogStatus?: CatalogStatus;
   onRetryModelCatalog?: () => void;
   modelLabelOptions: readonly NativeModelOption[];
   modelsFromLaunchPreview: boolean;
@@ -198,7 +199,7 @@ function modelCatalogStatus(
   hasAvailableRows: boolean,
   probeApplies: boolean,
   probe: { isError: boolean; isFetched: boolean; data: readonly NativeModelOption[] | undefined },
-): "loading" | "error" | "ready" {
+): CatalogStatus {
   if (hasAvailableRows || !probeApplies) return "ready";
   if (probe.isError) return "error";
   if (probe.data !== undefined) return "ready";
