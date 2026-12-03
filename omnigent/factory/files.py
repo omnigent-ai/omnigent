@@ -271,7 +271,10 @@ def save_file(
     if len(json.dumps(metadata).encode("utf-8")) > MAX_STORED_VALUE_BYTES:
         raise _invalid("The file title and description are too large to store")
     lifecycle = factory.file_lifecycle
-    lifecycle.recover(caller.project.id, artifact_store)
+    try:
+        lifecycle.recover(caller.project.id, artifact_store)
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning("Project file recovery deferred: %s", type(exc).__name__)
     stored = lifecycle.register(
         caller.project.id,
         filename=_filename(upload.filename),
@@ -497,6 +500,8 @@ def delete_file(factory: FactoryRuntime, caller: FactoryCaller, file_id: str) ->
     _require_agent_artifact(caller, stored, "delete")
     try:
         removed = _remove(factory, caller.project.id, stored.id)
+    except OmnigentError:
+        raise
     except Exception as exc:
         raise OmnigentError(
             "File cleanup is incomplete; retry deletion", code=ErrorCode.CONFLICT

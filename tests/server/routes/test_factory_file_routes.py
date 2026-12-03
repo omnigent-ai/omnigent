@@ -86,6 +86,53 @@ def _ok(response: httpx.Response) -> Any:
     return response.json()
 
 
+async def test_upload_continues_after_opportunistic_recovery_page_failure(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, app, project_id = board
+
+    def fail_page(*_args: Any, **_kwargs: Any) -> list[str]:
+        raise OSError("Recovery read unavailable")
+
+    monkeypatch.setattr(app.state.factory.file_lifecycle, "_page", fail_page)
+    saved = _created(await _upload(client, f"/v1/projects/{project_id}/files"))
+    stored = app.state.factory.file_store.get(
+        saved["id"], session_id=files.files_scope(project_id)
+    )
+    assert stored is not None and _blobs(app).get(saved["id"]) == b"# Notes"
+
+
+async def test_saturated_upload_retains_recoverable_failed_compensation(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, app, project_id = board
+    lifecycle = app.state.factory.file_lifecycle
+    artifacts = _blobs(app)
+    held = 0
+    while lifecycle._publications.acquire(blocking=False):
+        held += 1
+
+    def fail_delete(_key: str) -> None:
+        raise OSError("Storage unavailable")
+
+    try:
+        with monkeypatch.context() as failure:
+            failure.setattr(artifacts, "delete", fail_delete)
+            result = await _upload(client, f"/v1/projects/{project_id}/files")
+            assert result.status_code == 409 and "Too many file uploads" in result.text
+        assert lifecycle._page(project_id, "active", limit=1) == []
+        assert lifecycle._page(project_id, "pending", limit=1) == []
+        retained = lifecycle._page(project_id, "deleting", limit=2)
+        assert len(retained) == 1
+        assert not artifacts.exists(retained[0])
+    finally:
+        for _ in range(held):
+            lifecycle._publications.release()
+    lifecycle.recover(project_id, artifacts)
+    assert app.state.factory.file_store.get(retained[0]) is None
+    assert not artifacts.exists(retained[0])
+
+
 async def test_project_files_upload_list_get_and_delete(board: Any, db_uri: str) -> None:
     client, app, project_id = board
     url = f"/v1/projects/{project_id}/files"
@@ -500,6 +547,11 @@ async def test_missing_storage_retains_project_with_existing_files(
     factory = app.state.factory
     original = getattr(factory, missing)
     setattr(factory, missing, None)
+    refused = await client.delete(
+        f"/v1/projects/{project_id}/files/{saved['id']}", headers=AS_ALICE
+    )
+    assert refused.status_code == 400, refused.text
+    assert "doesn't keep project files" in refused.text
     result = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
     assert result.status_code == 409, result.text
     setattr(factory, missing, original)
