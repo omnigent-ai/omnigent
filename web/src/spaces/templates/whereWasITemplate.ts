@@ -544,9 +544,9 @@ ${SPACE_KIT_HELPERS}
   var LIVE_PAGES_PER_POLL = 3;
   // pending: the sessions waiting for the viewer's answer, kept current by Omnigent while live
   // status is on (null until it first reports); stopPending ends that. Omnigent knows only the
-  // sessions it has loaded, so its report adds to the polls; answered says when a session it
-  // reported stopped waiting, which overrides a poll read before then.
-  var live = { on: false, timer: null, seen: dict(), last: dict(), cursor: null, polling: false, error: '', pending: null, answered: dict(), stopPending: null };
+  // sessions it has loaded, so its report adds to the polls: a session leaving it may have been
+  // answered or only unloaded, so that reads the sessions again (repoll) rather than deciding.
+  var live = { on: false, timer: null, seen: dict(), last: dict(), cursor: null, polling: false, repoll: false, error: '', pending: null, stopPending: null };
   var renderQueued = false;
   var viewDirty = true;
   var previewSeeded = false;
@@ -1000,7 +1000,7 @@ ${SPACE_KIT_HELPERS}
     live.walk = (live.walk || 0) + 1;
     if (live.stopPending) { live.stopPending(); live.stopPending = null; }
     live.pending = null;
-    live.answered = dict();
+    live.repoll = false;
     if (on) {
       pollLive();
       live.timer = setInterval(pollLive, 20000);
@@ -1016,7 +1016,6 @@ ${SPACE_KIT_HELPERS}
     (function read(cursor) {
       var params = { limit: 100 };
       if (cursor) params.after = cursor;
-      // A reading is as old as its request: one answered while it was in flight stays answered.
       var at = Date.now();
       client.sessions.list(params).then(function (page) {
         if (walk !== live.walk) { live.polling = false; return; }
@@ -1037,6 +1036,8 @@ ${SPACE_KIT_HELPERS}
         if (next && pages < LIVE_PAGES_PER_POLL) { read(next); return; }
         live.polling = false;
         schedule();
+        // A read asked for while this one ran starts now, so it reads after what asked for it.
+        if (live.repoll) { live.repoll = false; pollLive(); }
       }, function (error) {
         live.polling = false;
         if (walk !== live.walk) return;
@@ -1055,17 +1056,20 @@ ${SPACE_KIT_HELPERS}
     live.stopPending = client.sessions.onPendingInputChange(function (items) {
       var pending = dict();
       (items || []).forEach(function (item) { if (item && typeof item.sessionId === 'string') pending[item.sessionId] = item; });
-      var now = Date.now();
-      Object.keys(live.pending || {}).forEach(function (sessionId) {
-        if (!owns(pending, sessionId)) live.answered[sessionId] = now;
-      });
-      Object.keys(pending).forEach(function (sessionId) { delete live.answered[sessionId]; });
+      var left = Object.keys(live.pending || {}).some(function (sessionId) { return !owns(pending, sessionId); });
       live.pending = pending;
       schedule();
+      if (left) repollLive();
     }, function () {
       // Without it, the polls still say which sessions need input. The handle stays, so turning
       // live status off still removes the listener.
     });
+  }
+  // Reads the sessions again now, or as soon as the read in flight ends.
+  function repollLive() {
+    if (!live.on) return;
+    if (live.polling) { live.repoll = true; return; }
+    pollLive();
   }
   // What the live poll last saw of a session, with when, or null when it hasn't seen it.
   function liveSeen(sessionId) {
@@ -1082,9 +1086,7 @@ ${SPACE_KIT_HELPERS}
     var seen = liveSeen(sessionId);
     if (!seen) return 'unchecked';
     var session = seen.session;
-    // A poll read before Omnigent saw the session answered is out of date.
-    var answeredAt = owns(live.answered, sessionId) ? live.answered[sessionId] : 0;
-    if (session.needsInput && seen.at > answeredAt) return 'needs_input';
+    if (session.needsInput) return 'needs_input';
     if (session.status === 'running' || session.backgroundWork) return 'running';
     return session.status;
   }

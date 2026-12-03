@@ -11,6 +11,7 @@ import { XIcon } from "lucide-react";
 
 import { PendingApprovalCard, useApprovalVerdicts } from "@/components/approvals/pendingApprovals";
 import { Button } from "@/components/ui/button";
+import { OWNS_COMMAND_ENTER_ATTRIBUTE } from "@/hooks/useApproveHotkey";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import type { InboxItem } from "@/lib/inbox";
 import { spaceComposerPosition, type SpaceSelectionRect } from "@/lib/spaceComposerDock";
@@ -138,6 +139,8 @@ export function SpacePendingInputPopover({
       ref={frameRef}
       role="dialog"
       tabIndex={-1}
+      // The shell's Cmd/Ctrl+Enter would answer the open chat's prompt, past the cards' delay.
+      {...{ [OWNS_COMMAND_ENTER_ATTRIBUTE]: "" }}
       aria-label={`Answer ${title}`}
       data-testid="space-pending-input-popover"
       onKeyDown={(event) => {

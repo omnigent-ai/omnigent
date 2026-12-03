@@ -1162,17 +1162,21 @@ describe("where was I tasks", () => {
     expect(card()?.querySelector(".live-dot")?.getAttribute("data-live")).toBe("needs_input");
   });
 
-  it("keeps a session answered when a poll that started before the answer arrives after it", async () => {
+  it("reads the sessions again when one leaves Omnigent's report, and goes by that newer read", async () => {
     let lateReply: (page: unknown) => void = () => undefined;
     let calls = 0;
     const { emit, ready, setPendingInput, pendingListenerCount } = startRadar({
       pendingInput: true,
       listSessions: () => {
         calls += 1;
-        // The first poll's reply is held until after Omnigent reports the answer.
-        return new Promise((resolve) => {
-          lateReply = resolve;
-        });
+        // The first poll's reply is held until after Omnigent's report changes; the read the
+        // change asks for finds the session answered.
+        if (calls === 1) {
+          return new Promise((resolve) => {
+            lateReply = resolve;
+          });
+        }
+        return Promise.resolve({ items: [{ id: "s1", status: "idle", needsInput: false }] });
       },
     });
     await waitFor(() => expect(ready()).toBe(true));
@@ -1185,23 +1189,50 @@ describe("where was I tasks", () => {
     await waitFor(() => expect(calls).toBe(1));
     setPendingInput([{ sessionId: "s1", kind: "question", count: 1, since: 1 }]);
     await waitFor(() => expect(card()?.textContent).toContain("Awaiting response"));
-    // Answered, then the poll that read it waiting before the answer finally replies.
-    await new Promise((resolve) => {
-      setTimeout(resolve, 5);
-    });
+    // It leaves the report while the first poll is still out: that poll's older reading comes
+    // back first, then the read the change asked for.
     setPendingInput([]);
     lateReply({ items: [{ id: "s1", status: "idle", needsInput: true }] });
 
+    await waitFor(() => expect(calls).toBe(2));
     await waitFor(() => expect(card()?.textContent).toContain("Idle"));
     expect(card()?.textContent).not.toContain("Awaiting response");
   });
 
+  it("keeps a session waiting when it only left Omnigent's report, as the next read confirms", async () => {
+    let calls = 0;
+    const { emit, ready, setPendingInput, pendingListenerCount } = startRadar({
+      pendingInput: true,
+      // Still waiting on every read: it was unloaded from the sidebar, not answered.
+      listSessions: () => {
+        calls += 1;
+        return Promise.resolve({ items: [{ id: "s1", status: "idle", needsInput: true }] });
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+    await waitFor(() => expect(button("Show live status")).toBeDefined());
+    const card = () => document.querySelector('.session[data-omnigent-label="Ramp checkout flag"]');
+
+    button("Show live status")?.click();
+    await waitFor(() => expect(pendingListenerCount()).toBe(1));
+    setPendingInput([{ sessionId: "s1", kind: "permission", count: 1, since: 1 }]);
+    await waitFor(() => expect(card()?.querySelector("button.answer")).not.toBeNull());
+    const before = calls;
+
+    setPendingInput([]);
+    await waitFor(() => expect(calls).toBeGreaterThan(before));
+    expect(card()?.textContent).toContain("Awaiting response");
+    // Omnigent no longer has it loaded, so it can't show its answer UI.
+    expect(card()?.querySelector("button.answer")).toBeNull();
+  });
+
   it("shows Awaiting response with Answer while Omnigent says a session waits, and Answer asks Omnigent to show it", async () => {
+    let waiting = true;
     const { emit, ready, setPendingInput, pendingListenerCount, shown } = startRadar({
       pendingInput: true,
-      // The poll still says it needs input after the answer; Omnigent's report wins.
       listSessions: () =>
-        Promise.resolve({ items: [{ id: "s1", status: "idle", needsInput: true }] }),
+        Promise.resolve({ items: [{ id: "s1", status: "idle", needsInput: waiting }] }),
     });
     await waitFor(() => expect(ready()).toBe(true));
     emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
@@ -1218,10 +1249,12 @@ describe("where was I tasks", () => {
     answer.click();
     expect(shown).toEqual([{ sessionId: "s1", anchor: answer }]);
 
-    // Answered anywhere: Omnigent's next report drops it at once, ahead of the next poll.
+    // Answered anywhere: Omnigent's report drops it, and the read that asks for confirms it
+    // without waiting for the next poll.
+    waiting = false;
     setPendingInput([]);
     await waitFor(() => expect(card()?.querySelector("button.answer")).toBeNull());
-    expect(card()?.textContent).not.toContain("Awaiting response");
+    await waitFor(() => expect(card()?.textContent).not.toContain("Awaiting response"));
 
     // Turning live status off stops listening.
     button("Live status on")?.click();

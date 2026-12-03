@@ -1,8 +1,9 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import type { Conversation } from "@/hooks/useConversations";
 import * as viewport from "@/hooks/useIsMobileViewport";
 import type { InboxItem } from "@/lib/inbox";
@@ -12,6 +13,7 @@ import {
   useLocalElicitationResolutions,
 } from "@/lib/localElicitationResolutions";
 import * as sessionsApi from "@/lib/sessionsApi";
+import { useChatStore } from "@/store/chatStore";
 
 import { SpacePendingInputPopover } from "./SpacePendingInputPopover";
 
@@ -136,6 +138,31 @@ describe("SpacePendingInputPopover", () => {
     );
     // The local overlay holds the answer, so the sidebar, the Inbox and the space drop it now.
     await waitFor(() => expect(screen.getByTestId("answered")).toHaveTextContent("eli_1"));
+  });
+
+  it("keeps the shell's Cmd/Ctrl+Enter from answering anything while it is open", async () => {
+    const submitApproval = vi.fn();
+    const previous = useChatStore.getState();
+    // The open chat has its own plain approval waiting.
+    useChatStore.setState({
+      blocks: [{ type: "elicitation", elicitationId: "e_chat", status: "pending" }],
+      submitApproval,
+    } as never);
+    try {
+      renderHook(() => useApproveHotkey(false));
+      renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+
+      fireEvent.keyDown(document.activeElement as Element, { key: "Enter", ctrlKey: true });
+      const approveButton = await screen.findByRole("button", {
+        name: /^(Accept|Approve|Allow)/,
+      });
+      fireEvent.keyDown(approveButton, { key: "Enter", ctrlKey: true });
+
+      expect(submitApproval).not.toHaveBeenCalled();
+      expect(sessionsApi.approve).not.toHaveBeenCalled();
+    } finally {
+      useChatStore.setState(previous, true);
+    }
   });
 
   it("holds Enter and Space on its controls until armed", async () => {
