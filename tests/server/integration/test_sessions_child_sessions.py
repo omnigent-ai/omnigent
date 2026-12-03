@@ -2036,7 +2036,7 @@ async def test_multipart_create_with_parent_links_child(
         assert snap.json()["labels"][ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
         assert (
             snap.json()["terminal_launch_args"]
-            == PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
+            == PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
         )
 
     listing = await client.get(f"/v1/sessions/{parent['id']}/child_sessions")

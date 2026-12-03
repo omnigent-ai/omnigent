@@ -22,6 +22,26 @@ from omnigent.stores.conversation_store import (
 ROLE = {PROJECT_IDENTITY_LABEL_KEY: "reviewer"}
 
 
+@pytest.mark.parametrize("mode", [None, "default", "normal"])
+@pytest.mark.parametrize(
+    ("harness", "expected_mode"),
+    [("codex-native", "approve-for-me"), ("claude-native", "default")],
+)
+def test_role_defaults_keep_approval_review(
+    harness: str, mode: str | None, expected_mode: str
+) -> None:
+    expected = PERMISSION_LAUNCH_ARGS[harness][expected_mode]
+    assert role_permission_args(harness, mode) == expected
+    assert role_relaunch_args(harness, ROLE, None) == expected
+
+
+@pytest.mark.parametrize("mode", ["ask-for-approval", "approve-for-me", "read-only"])
+def test_explicit_codex_role_modes_survive_relaunch(mode: str) -> None:
+    expected = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
+    assert role_permission_args("codex-native", mode) == expected
+    assert role_relaunch_args("codex-native", ROLE, expected) == expected
+
+
 @pytest.mark.parametrize("harness", [agent.harness for agent in NATIVE_CODING_AGENTS])
 def test_native_default_is_explicit_or_refused(harness: str) -> None:
     if harness in {"claude-native", "codex-native"}:
@@ -32,6 +52,8 @@ def test_native_default_is_explicit_or_refused(harness: str) -> None:
     else:
         with pytest.raises(OmnigentError, match="explicit"):
             role_permission_args(harness, None)
+        with pytest.raises(OmnigentError, match="explicit"):
+            role_relaunch_args(harness, ROLE, None)
 
 
 @pytest.mark.parametrize(
@@ -184,7 +206,8 @@ async def test_codex_reports_persist_explicit_role_permissions(
         store,
     )
     store.update_conversation.assert_called_once_with(
-        session.id, terminal_launch_args=role_permission_args("codex-native", mode)
+        session.id,
+        terminal_launch_args=role_permission_args("codex-native", mode or "ask-for-approval"),
     )
     if mode is None:
         store.set_labels.assert_not_called()

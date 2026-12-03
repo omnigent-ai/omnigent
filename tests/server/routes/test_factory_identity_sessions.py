@@ -251,7 +251,14 @@ async def test_with_the_flag_off_the_identity_is_ignored_without_a_factory_query
     # Exactly as before: the project's defaults apply, and nothing marks the session.
     assert (session["agent_id"], session["workspace"]) == (PROJECT_AGENT_ID, "/work/p")
     assert PROJECT_IDENTITY_LABEL_KEY not in session["labels"]
-    assert not [s for s in statements if "project_identities" in s]
+    assert not [
+        s
+        for s in statements
+        if any(
+            table in s
+            for table in ("project_identit", "project_ticket", "project_shares", "beta_factory")
+        )
+    ]
     identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
     assert identity is not None and identity.active_session_id is None
 
@@ -268,7 +275,14 @@ async def test_a_project_without_factory_refuses_an_identity_session_without_a_f
             headers=HEADERS,
         )
     assert response.status_code == 400
-    assert not [s for s in statements if "project_identities" in s]
+    assert not [
+        s
+        for s in statements
+        if any(
+            table in s
+            for table in ("project_identit", "project_ticket", "project_shares", "beta_factory")
+        )
+    ]
     # An ordinary session in that project is unaffected.
     plain = await client.post("/v1/sessions", json={"project_id": project_id}, headers=HEADERS)
     assert plain.status_code == 201, plain.text
@@ -821,7 +835,7 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
             "--ask-for-approval",
             "on-request",
             "-c",
-            'approvals_reviewer="user"',
+            'approvals_reviewer="auto_review"',
         ]
         assert (
             role_relaunch_args("codex-native", session.labels, session.terminal_launch_args)
