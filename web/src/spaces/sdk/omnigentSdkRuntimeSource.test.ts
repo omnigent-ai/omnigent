@@ -1504,6 +1504,26 @@ describe("omnigent SDK selection reports", () => {
     expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
   });
 
+  it("reports the final selection of a mouse gesture once, when the release comes after a changing selection", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    doc.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    selectText(doc, selection, "Quarterly");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(selectionReports(hostPort)).toEqual(["Quarterly"]);
+
+    selectText(doc, selection, "Quarterly signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new Event("pointerup", { bubbles: true }));
+    doc.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual(["Quarterly", "Quarterly signups climbed"]);
+  });
+
   it("does not repeat a selection while the page keeps reporting the same one", async () => {
     const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
     const { hostPort } = await connected(runtime);
@@ -1609,6 +1629,39 @@ describe("omnigent SDK selection reports", () => {
     doc.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", shiftKey: false, bubbles: true }));
     await vi.advanceTimersByTimeAsync(400);
     expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("does not bring back a dismissed selection when scrolling continues after the viewer's input window", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new Event("touchmove", { bubbles: true }));
+    doc.dispatchEvent(new Event("scroll"));
+    // Momentum scrolling goes on after the last touch move, past the input window.
+    await vi.advanceTimersByTimeAsync(600);
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(400);
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort).filter((text) => text !== "")).toEqual([]);
+  });
+
+  it("dismisses the actions when the viewer presses Shift+Space to scroll", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new KeyboardEvent("keydown", { key: " ", shiftKey: true, bubbles: true }));
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual([""]);
   });
 
   it("reports a selection the viewer makes after scrolling", async () => {

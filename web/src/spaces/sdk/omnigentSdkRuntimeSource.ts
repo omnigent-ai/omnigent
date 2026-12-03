@@ -292,8 +292,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     document.addEventListener(
       'keydown',
       function (event) {
-        // Shift or Ctrl with a navigation key extends a selection instead of scrolling.
-        var extendsSelection = event.shiftKey || event.ctrlKey || event.metaKey || event.altKey;
+        // Shift with a navigation key extends a selection; Shift+Space still scrolls.
+        var extendsSelection = event.shiftKey && event.key !== ' ';
         if (!extendsSelection && VIEWER_SCROLL_KEYS.indexOf(event.key) !== -1) noteViewerScroll();
       },
       true
@@ -322,19 +322,16 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     document.addEventListener(
       'scroll',
       function () {
-        var selected = window.getSelection ? window.getSelection() : null;
-        var selecting = Boolean(selected) && !selected.isCollapsed;
         if (Date.now() - viewerScrolledAt <= VIEWER_SCROLL_WINDOW_MS) {
           // The viewer scrolled: dismiss the actions, and drop a report still waiting for its pause.
           clearTimeout(selectionTimer);
           selectionTimer = null;
           sendSelection(null);
-        } else if (selecting) {
-          // Auto-scroll moves the selection's rectangle; report it again once the selection settles.
-          scheduleSelectionReport(SELECTION_PAUSE_MS);
-        } else {
+        } else if (selectionTimer === null) {
+          // Nothing is waiting: a scroll dismisses, and later scrolls never bring a dismissed selection back.
           sendSelection(null);
         }
+        // Otherwise a selection change is waiting for its pause and reports at its new position.
       },
       true
     );
