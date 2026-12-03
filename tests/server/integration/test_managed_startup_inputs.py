@@ -19,6 +19,7 @@ import pytest_asyncio
 from fastapi import FastAPI
 from starlette.datastructures import Headers
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.entities.conversation import ErrorData, MessageData, NewConversationItem
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
@@ -945,6 +946,10 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
     env = startup_env
     session_id = await _create(env)
     entry = _bind(env, session_id)
+    pending_id = pending_inputs.record(
+        session_id, [{"type": "input_text", "text": _TEXT}], stable_id=entry.id
+    )
+    assert [item["pending_id"] for item in pending_inputs.snapshot_for(session_id)] == [pending_id]
     settle = env.conv_store.settle_pending_inputs
     late_inputs: list[str] = []
 
@@ -973,6 +978,8 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
     monkeypatch.setattr(env.conv_store, "settle_pending_inputs", claim_before_cleanup)
     startup = env.app.state.startup_inputs
     await startup.cancel(session_id)
+    assert pending_inputs.snapshot_for(session_id) == []
+    assert set(startup._receipt_watches) == {(current_workspace_id(), session_id, entry.id)}
     assert len(late_inputs) == 1
     assert env.conv_store.get_item(session_id, late_inputs[0]) is None
     assert [item.id for item in env.conv_store.list_pending_inputs(session_id)] == [entry.id]
@@ -981,7 +988,7 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
     assert await startup.snapshot(session_id) == ([], [])
     await startup.shutdown()
     monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
-    await startup._expire_unconfirmed(session_id, entry.id, entry.id)
+    await startup._expire_unconfirmed(session_id, entry.id, pending_id)
     assert env.conv_store.list_pending_inputs(session_id) == []
     assert await startup.snapshot(session_id) == ([], [])
 
