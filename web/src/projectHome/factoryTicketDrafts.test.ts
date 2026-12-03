@@ -1,13 +1,22 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { dropFactoryDrafts, useFactoryDraft } from "./factoryTicketDrafts";
+import { ApiError } from "@/lib/sessionsApi";
+import {
+  clearFactoryDraftsForTests,
+  dropDraftsOnRefusal,
+  dropFactoryDrafts,
+  useFactoryDraft,
+} from "./factoryTicketDrafts";
 
 const person = vi.hoisted(() => ({
   owner: "ann@example.com",
   known: true,
   listeners: new Set<() => void>(),
 }));
-vi.mock("@/lib/workspaceDraftOwner", () => ({ useWorkspaceDraftOwner: () => person.owner }));
+vi.mock("@/lib/workspaceDraftOwner", () => ({
+  useWorkspaceDraftOwner: () => person.owner,
+  draftOwner: () => person.owner,
+}));
 vi.mock("@/lib/identity", () => ({
   getIdentityStatus: () =>
     person.known ? { kind: "signedIn", userId: person.owner } : { kind: "unknown" },
@@ -28,7 +37,7 @@ afterEach(() => {
   person.owner = "ann@example.com";
   person.known = true;
   person.listeners.clear();
-  sessionStorage.clear();
+  clearFactoryDraftsForTests();
 });
 
 const stored = () => Object.keys(sessionStorage).filter((key) => key.includes("factory-tickets"));
@@ -51,6 +60,74 @@ describe("Factory ticket drafts", () => {
     expect(reloaded.result.current[0]).toBe("Half a thought");
     expect(Object.keys(localStorage)).toEqual([]);
     act(() => result.current[1]("   "));
+    expect(stored()).toEqual([]);
+  });
+
+  it("saves a change made after the form closed, as a post that lands late does", () => {
+    const { result, unmount } = renderHook(() =>
+      useFactoryDraft("project-1", "ticket-1", "comment"),
+    );
+    act(() => result.current[1]("Posting this"));
+    unmount();
+    result.current[1]((current) => (current === "Posting this" ? "" : current));
+    expect(stored()).toEqual([]);
+  });
+
+  it("drops only the viewer's drafts when they're refused a project", () => {
+    const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => anns.result.current[1]("Ann's draft"));
+    person.owner = "sam@example.com";
+    const sams = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => sams.result.current[1]("Sam's draft"));
+    dropFactoryDrafts("project-1");
+    expect(stored()).toHaveLength(1);
+    person.owner = "ann@example.com";
+    expect(
+      renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment")).result.current[0],
+    ).toBe("Ann's draft");
+  });
+
+  it("drops the drafts of whoever was refused, even once someone else is signed in", () => {
+    const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => anns.result.current[1]("Ann's draft"));
+    person.owner = "sam@example.com";
+    const sams = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => sams.result.current[1]("Sam's draft"));
+    // Ann's read was refused after Sam signed in in this window.
+    dropDraftsOnRefusal(new ApiError("No", 403, null), "ann@example.com", "project-1");
+    expect(
+      renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment")).result.current[0],
+    ).toBe("Sam's draft");
+    // An expired sign-in keeps the drafts.
+    dropDraftsOnRefusal(new ApiError("Expired", 401, null), "sam@example.com", "project-1");
+    expect(stored()).toHaveLength(1);
+  });
+
+  it("doesn't let a queued save of moved text undo a newer edit", () => {
+    person.owner = "(signed out)";
+    person.known = false;
+    const { result } = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => result.current[1]("Typed early"));
+    // Sign-in settles and the person posts in the same moment, before effects run.
+    act(() => {
+      signInSettles("ann@example.com");
+      result.current[1]("");
+    });
+    expect(result.current[0]).toBe("");
+    expect(stored()).toEqual([]);
+  });
+
+  it("lands an update made just before sign-in settled on the person's draft", () => {
+    person.owner = "(signed out)";
+    person.known = false;
+    const { result } = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => result.current[1]("Hello"));
+    // A post's success handler kept the update from before sign-in settled.
+    const beforeSignIn = result.current[1];
+    signInSettles("ann@example.com");
+    expect(stored()).toHaveLength(1);
+    act(() => beforeSignIn((current) => (current === "Hello" ? "" : current)));
+    expect(result.current[0]).toBe("");
     expect(stored()).toEqual([]);
   });
 

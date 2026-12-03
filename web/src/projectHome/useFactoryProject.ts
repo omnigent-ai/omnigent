@@ -1,4 +1,3 @@
-import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useProjects } from "@/hooks/useConversations";
 import { isFeatureEnabled } from "@/lib/capabilities";
@@ -10,7 +9,8 @@ import {
   listSharedFactoryProjects,
 } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
-import { dropFactoryDrafts } from "./factoryTicketDrafts";
+import { draftOwner } from "@/lib/workspaceDraftOwner";
+import { dropDraftsOnRefusal } from "./factoryTicketDrafts";
 
 /** Probe shared projects only when the server can serve an enabled Factory owner. */
 export function useFactoryFeature(): boolean {
@@ -49,6 +49,20 @@ async function findSharedProject(
   return findSharedProject(projectName, page.next_cursor, cursors, projectId);
 }
 
+/**
+ * A project's Factory settings, as every view of them reads them, so a refusal (403 or 404)
+ * drops the unsent ticket text of whoever made the read, even after a switch of person.
+ */
+export async function readFactorySettings(projectId: string) {
+  const owner = draftOwner();
+  try {
+    return await getFactorySettings(projectId);
+  } catch (error) {
+    dropDraftsOnRefusal(error, owner, projectId);
+    throw error;
+  }
+}
+
 /** Resolve the name-based project route, then let the server decide its Factory opt-in. */
 export function useFactoryProject(projectName: string): {
   projectId: string | null;
@@ -83,7 +97,7 @@ export function useFactoryProject(projectName: string): {
   const candidateId = ownId ?? (lookShared && !sharedAmbiguous ? shared.data : null) ?? null;
   const settings = useQuery({
     queryKey: factoryKeys.settings(candidateId ?? ""),
-    queryFn: () => getFactorySettings(candidateId!),
+    queryFn: () => readFactorySettings(candidateId!),
     enabled: featureOn && candidateId !== null,
     retry: false,
     staleTime: 30_000,
@@ -91,11 +105,6 @@ export function useFactoryProject(projectName: string): {
   const unavailable = settings.error instanceof ApiError && settings.error.status === 404;
   const denied =
     settings.error instanceof ApiError && [401, 403, 404].includes(settings.error.status);
-  // A project the viewer is refused keeps no unsent ticket text; an expired sign-in keeps it.
-  const refused = settings.error instanceof ApiError && [403, 404].includes(settings.error.status);
-  useEffect(() => {
-    if (refused && candidateId !== null) dropFactoryDrafts(candidateId);
-  }, [refused, candidateId]);
   return {
     owner: ownProject !== undefined,
     projectId: featureOn && settings.data !== undefined && !denied ? candidateId : null,

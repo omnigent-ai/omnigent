@@ -33,20 +33,38 @@ export function inCode(text: string, at: number): boolean {
   return line.replace(INLINE_CODE, " ").includes("`");
 }
 
-/** The active roles *query* names, those starting with it first. */
+/** The active roles *query* names: one it names exactly first, then those starting with it. */
 export function roleSuggestions(
   roles: readonly ProjectIdentity[],
   query: string,
 ): ProjectIdentity[] {
   const needle = query.toLocaleLowerCase();
-  const active = roles.filter(
-    (role) => !role.retired && role.name.toLocaleLowerCase().includes(needle),
-  );
-  const starts = (role: ProjectIdentity) => role.name.toLocaleLowerCase().startsWith(needle);
-  return [...active.filter(starts), ...active.filter((role) => !starts(role))].slice(
-    0,
-    MAX_SUGGESTIONS,
-  );
+  const rank = (role: ProjectIdentity) => {
+    const name = role.name.toLocaleLowerCase();
+    if (name === needle) return 0;
+    return name.startsWith(needle) ? 1 : 2;
+  };
+  return roles
+    .filter((role) => !role.retired && role.name.toLocaleLowerCase().includes(needle))
+    .map((role, index) => ({ role, index, rank: rank(role) }))
+    .sort((left, right) => left.rank - right.rank || left.index - right.index)
+    .map(({ role }) => role)
+    .slice(0, MAX_SUGGESTIONS);
+}
+
+/**
+ * How much of the mention at *start* lies after the caret at *end*: the rest of a role name it
+ * already spells out, spaces included, else the rest of the word.
+ */
+export function mentionRest(text: string, start: number, end: number, names: readonly string[]) {
+  const written = text.slice(start + 1).toLocaleLowerCase();
+  const spelled = names
+    .map((name) => name.toLocaleLowerCase())
+    .filter((name) => written.startsWith(name) && !/[\w]/.test(written.charAt(name.length)))
+    .map((name) => start + 1 + name.length - end)
+    .filter((length) => length > 0);
+  if (spelled.length > 0) return Math.max(...spelled);
+  return /^[^\s@,.;:!?)]*/.exec(text.slice(end))![0].length;
 }
 
 /** *text* with the mention at *start*..*end* replaced by *name*, and where the caret goes. */
@@ -57,7 +75,8 @@ export function insertRoleMention(
   name: string,
 ): { text: string; caret: number } {
   const after = text.slice(end);
-  const inserted = `@${name}${after.startsWith(" ") ? "" : " "}`;
+  // A space follows, unless one is already there or punctuation ends the mention.
+  const inserted = `@${name}${/^[\s,.;:!?)]/.test(after) ? "" : " "}`;
   return { text: text.slice(0, start) + inserted + after, caret: start + inserted.length };
 }
 
@@ -77,14 +96,19 @@ export const RoleMentionTextarea = forwardRef<HTMLTextAreaElement, RoleMentionTe
     const listId = useId();
     const [caret, setCaret] = useState<number | null>(null);
     const [active, setActive] = useState(0);
-    // The mention someone closed with Escape stays closed until they start another.
-    const [dismissedAt, setDismissedAt] = useState<number | null>(null);
+    // The mention someone closed or completed: where it starts and what it had then. It stays
+    // closed while it only extends that text, through a blur, and opens once it's changed.
+    const [dismissed, setDismissed] = useState<{ start: number; query: string } | null>(null);
     const [pendingCaret, setPendingCaret] = useState<number | null>(null);
     const names = roles.filter((role) => !role.retired).map((role) => role.name);
     const found = caret === null ? null : detectMentionAt(value, caret, names);
     const mention = found && !inCode(value, found.start) ? found : null;
-    // A mention someone closed or completed stays closed until they start another.
-    if (mention?.start !== dismissedAt && dismissedAt !== null) setDismissedAt(null);
+    const changed =
+      dismissed !== null &&
+      (value[dismissed.start] !== "@" ||
+        (mention?.start === dismissed.start &&
+          !mention.query.toLocaleLowerCase().startsWith(dismissed.query.toLocaleLowerCase())));
+    if (changed) setDismissed(null);
     const suggestions = mention ? roleSuggestions(roles, mention.query) : [];
     // A mention that names a role exactly is finished: alone, or typed with a space after it,
     // which a longer role starting with the same name mustn't take over.
@@ -94,7 +118,10 @@ export const RoleMentionTextarea = forwardRef<HTMLTextAreaElement, RoleMentionTe
     );
     const finished = named && (suggestions.length === 1 || typed !== typed.trimEnd());
     const open =
-      mention !== null && suggestions.length > 0 && !finished && dismissedAt !== mention.start;
+      mention !== null &&
+      suggestions.length > 0 &&
+      !finished &&
+      !(dismissed !== null && !changed && dismissed.start === mention.start);
     const highlighted = Math.min(active, suggestions.length - 1);
     const list = useRef<HTMLUListElement>(null);
     useLayoutEffect(() => {
@@ -113,15 +140,15 @@ export const RoleMentionTextarea = forwardRef<HTMLTextAreaElement, RoleMentionTe
     }
     function choose(role: ProjectIdentity) {
       if (!mention) return;
-      // The rest of a word the caret sits in goes too, so "@Eng|ineer" doesn't keep "ineer".
-      const rest = /^[^\s@]*/.exec(value.slice(mention.end))![0].length;
+      // The rest of the mention after the caret goes too, so "@Eng|ineer 2" keeps no "ineer 2".
+      const rest = mentionRest(value, mention.start, mention.end, names);
       const next = insertRoleMention(value, mention.start, mention.end + rest, role.name);
       onValueChange(next.text);
       setCaret(next.caret);
       setPendingCaret(next.caret);
       setActive(0);
       // A longer role that starts with this one's name can't take the finished mention over.
-      setDismissedAt(mention.start);
+      setDismissed({ start: mention.start, query: role.name });
     }
     function keyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
       if (open && !isImeCompositionKeyEvent(event)) {
@@ -131,7 +158,10 @@ export const RoleMentionTextarea = forwardRef<HTMLTextAreaElement, RoleMentionTe
           setActive((highlighted + step + suggestions.length) % suggestions.length);
           return;
         }
-        if ((event.key === "Enter" && !event.metaKey && !event.ctrlKey) || event.key === "Tab") {
+        const picks =
+          (event.key === "Enter" && !event.metaKey && !event.ctrlKey) ||
+          (event.key === "Tab" && !event.shiftKey);
+        if (picks) {
           event.preventDefault();
           choose(suggestions[highlighted]);
           return;
@@ -140,7 +170,7 @@ export const RoleMentionTextarea = forwardRef<HTMLTextAreaElement, RoleMentionTe
           // Closes the suggestions only, not the panel around the comment box.
           event.preventDefault();
           event.stopPropagation();
-          setDismissedAt(mention.start);
+          setDismissed({ start: mention.start, query: mention.query });
           return;
         }
       }

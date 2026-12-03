@@ -1,11 +1,12 @@
 import { useState } from "react";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import {
   RoleMentionTextarea,
   inCode,
   insertRoleMention,
+  mentionRest,
   roleSuggestions,
 } from "./FactoryRoleMentions";
 
@@ -39,6 +40,12 @@ describe("role mentions", () => {
       "Code Reviewer",
     ]);
     expect(roleSuggestions(roles, "")).toHaveLength(3);
+    // A role the query names exactly comes first, ahead of longer names listed before it.
+    const longerFirst = [role("Engineer Lead"), role("Engineer")];
+    expect(roleSuggestions(longerFirst, "engineer").map((each) => each.name)).toEqual([
+      "Engineer",
+      "Engineer Lead",
+    ]);
   });
 
   it("replaces the typed mention with the role's name and a space, and puts the caret after it", () => {
@@ -50,6 +57,14 @@ describe("role mentions", () => {
       text: "Thanks @Engineer ",
       caret: 17,
     });
+    // Punctuation after the mention keeps its place, with no space before it.
+    expect(insertRoleMention("Ask @eng, please", 4, 8, "Engineer").text).toBe(
+      "Ask @Engineer, please",
+    );
+    const names = ["Engineer", "Engineer 2"];
+    expect(mentionRest("Ask @Eng, please", 4, 8, names)).toBe(0);
+    expect(mentionRest("Ask @Engin.", 4, 8, names)).toBe(2);
+    expect(mentionRest("Ask @Engineer 2 now", 4, 8, names)).toBe(7);
   });
 
   it("finds code, closed or still open, where the server reads no mentions", () => {
@@ -73,8 +88,6 @@ function Box({ roles, initial = "" }: { roles: ProjectIdentity[]; initial?: stri
   );
 }
 
-afterEach(() => cleanup());
-
 describe("the role mention box", () => {
   const roles = [role("Engineer"), role("Engineer 2"), role("Lead")];
 
@@ -92,6 +105,67 @@ describe("the role mention box", () => {
     fireEvent.change(box, { target: { value: "Thanks @Engineer " } });
     expect(screen.queryByRole("listbox")).toBeNull();
     fireEvent.change(box, { target: { value: "Thanks @Engineer 2" } });
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("replaces the whole role name the caret sits in, spaces included", () => {
+    render(<Box roles={roles} initial="Ask @Engineer 2 now" />);
+    const box = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Comment" });
+    box.focus();
+    box.setSelectionRange(8, 8);
+    fireEvent.select(box);
+    fireEvent.click(screen.getByRole("option", { name: /^Engineer$/ }));
+    expect(box).toHaveValue("Ask @Engineer now");
+  });
+
+  it("picks a role typed out in full, even when a longer role starting with it comes first", () => {
+    render(<Box roles={[role("Engineer Lead"), role("Engineer")]} />);
+    const box = screen.getByRole("textbox", { name: "Comment" });
+    fireEvent.change(box, { target: { value: "Ask @Engineer" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(box).toHaveValue("Ask @Engineer ");
+  });
+
+  it("suggests nothing for a mention inside code", () => {
+    render(<Box roles={roles} />);
+    const box = screen.getByRole("textbox", { name: "Comment" });
+    fireEvent.change(box, { target: { value: "Run `npm test @en" } });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    // The same mention outside code is suggested.
+    fireEvent.change(box, { target: { value: "Run `npm test` @en" } });
+    expect(screen.getByRole("listbox", { name: "Roles to mention" })).toBeInTheDocument();
+  });
+
+  it("picks with Tab, but lets Shift+Tab move focus back", () => {
+    render(<Box roles={roles} />);
+    const box = screen.getByRole("textbox", { name: "Comment" });
+    fireEvent.change(box, { target: { value: "Ask @le" } });
+    fireEvent.keyDown(box, { key: "Tab", shiftKey: true });
+    expect(box).toHaveValue("Ask @le");
+    fireEvent.keyDown(box, { key: "Tab" });
+    expect(box).toHaveValue("Ask @Lead ");
+  });
+
+  it("offers roles again once someone changes a mention they picked", () => {
+    render(<Box roles={roles} />);
+    const box = screen.getByRole("textbox", { name: "Comment" });
+    fireEvent.change(box, { target: { value: "Ask @le" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(box).toHaveValue("Ask @Lead ");
+    fireEvent.change(box, { target: { value: "Ask @e" } });
+    expect(screen.getByRole("listbox", { name: "Roles to mention" })).toBeInTheDocument();
+  });
+
+  it("keeps suggestions someone closed closed when they come back to the box", () => {
+    render(<Box roles={roles} />);
+    const box = screen.getByRole("textbox", { name: "Comment" });
+    fireEvent.change(box, { target: { value: "Ask @e" } });
+    fireEvent.keyDown(box, { key: "Escape" });
+    fireEvent.blur(box);
+    fireEvent.select(box);
+    expect(screen.queryByRole("listbox")).toBeNull();
+    // Typing on in the same mention keeps it closed too.
+    fireEvent.change(box, { target: { value: "Ask @eng" } });
     expect(screen.queryByRole("listbox")).toBeNull();
   });
 

@@ -20,6 +20,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useViewerId } from "@/hooks/useViewerId";
+import { draftOwner } from "@/lib/workspaceDraftOwner";
 import {
   commentOnTicket,
   factoryKeys,
@@ -50,7 +51,7 @@ import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
 import { submitOnCommandEnter } from "./factoryFormKeys";
-import { dropFactoryDrafts, useFactoryDraft } from "./factoryTicketDrafts";
+import { dropDraftsOnRefusal, dropFactoryDrafts, useFactoryDraft } from "./factoryTicketDrafts";
 
 const NO_RELATED: string[] = [];
 const NO_ROLES: ProjectIdentity[] = [];
@@ -149,18 +150,20 @@ export function FactoryTicketPanel({
   }, [projectId, ticketId, client, setEditing, setTitle, setDescription]);
   const ticketQuery = useQuery({
     queryKey: factoryKeys.ticket(projectId, ticketId),
-    queryFn: () => getTicket(projectId, ticketId),
+    queryFn: async () => {
+      // Whoever reads the ticket is whose unsent comment a refusal drops, even after a switch.
+      const owner = draftOwner();
+      try {
+        return await getTicket(projectId, ticketId);
+      } catch (error) {
+        dropDraftsOnRefusal(error, owner, projectId, ticketId);
+        throw error;
+      }
+    },
     enabled: !unavailable,
   });
   const accessLost =
     ticketQuery.error instanceof ApiError && [401, 403, 404].includes(ticketQuery.error.status);
-  // A ticket the viewer is refused keeps no unsent comment. An expired sign-in (401) keeps it
-  // for the person to post once they're back.
-  const refused =
-    ticketQuery.error instanceof ApiError && [403, 404].includes(ticketQuery.error.status);
-  useEffect(() => {
-    if (refused) dropFactoryDrafts(projectId, ticketId);
-  }, [refused, projectId, ticketId]);
   const commentBox = useRef<HTMLTextAreaElement>(null);
   const ticket = unavailable || accessLost ? undefined : ticketQuery.data;
   if (!ticket) {
@@ -526,7 +529,7 @@ function TicketActivity({
   );
   function post(event: FormEvent) {
     event.preventDefault();
-    // Ctrl/Cmd+Enter submits without the button, so a post in flight holds the next.
+    // Ctrl/Cmd+Enter submits even while the button is disabled, so a pending post is checked here.
     if (text.trim() && !comment.isPending) comment.mutate(text.trim());
   }
   return (

@@ -617,7 +617,7 @@ describe("Factory ticket details", () => {
     fireEvent.click(await screen.findByRole("option", { name: /Engineer/ }));
     expect(box).toHaveValue("@Lead and @Engineer ");
     // In code the server reads no mentions, so none are suggested.
-    fireEvent.change(box, { target: { value: "Quote `@en" } });
+    fireEvent.change(box, { target: { value: "Quote `code @en" } });
     expect(screen.queryByRole("listbox")).toBeNull();
   });
 
@@ -637,6 +637,12 @@ describe("Factory ticket details", () => {
     await waitFor(() => expect(writes(recorded, "POST", `${TICKET}/comments`)).toHaveLength(1));
     fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
     fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    // Long enough for a second post's request to go out, had one been made.
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
     expect(writes(recorded, "POST", `${TICKET}/comments`)).toHaveLength(1);
     await act(async () => {
       finish([200, { ticket: ticket(), comment: {} }]);
