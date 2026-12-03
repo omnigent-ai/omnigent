@@ -220,14 +220,18 @@ async function answerChangeCheck(
   await vi.advanceTimersByTimeAsync(0);
 }
 
-/** Lets the feed run `count` periodic checks of 3 s each, answering each with no change. */
-async function answerPeriodicChecks(hostPort: FakePort, count: number): Promise<void> {
+/** Lets the feed run `count` periodic checks, `stepMs` apart, answering each with no change. */
+async function answerPeriodicChecks(
+  hostPort: FakePort,
+  count: number,
+  stepMs = 3_000,
+): Promise<void> {
   if (count === 0) {
     return;
   }
-  await vi.advanceTimersByTimeAsync(3_000);
+  await vi.advanceTimersByTimeAsync(stepMs);
   await answerChangeCheck(hostPort, { ...RESYNC_ANSWER, resync: false, changed: [] });
-  return answerPeriodicChecks(hostPort, count - 1);
+  return answerPeriodicChecks(hostPort, count - 1, stepMs);
 }
 
 /** Answers every list read the frame has sent so far with an empty page. */
@@ -947,6 +951,24 @@ describe("omnigent SDK runtime", () => {
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
         await vi.advanceTimersByTimeAsync(1_000);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+      });
+
+      it("re-reads within the safety interval even with a long watch interval in a hidden tab", async () => {
+        const hiddenClient = await connected(
+          loadRuntime({ document: { visibilityState: "hidden" } as Document }),
+        );
+        hiddenClient.client.data
+          .collection("cards")
+          .watch(() => undefined, { intervalMs: 120_000 });
+        await answerChangeCheck(hiddenClient.hostPort);
+        await answerListReads(hiddenClient.hostPort);
+
+        // Hidden checks run every 15 s; answer each with no change, so the feed stays live.
+        await answerPeriodicChecks(hiddenClient.hostPort, 3, 15_000);
+        await vi.advanceTimersByTimeAsync(14_000);
+        expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.list")).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.list")).toHaveLength(2);
       });
 
       it("stops a watch refused for good while a change for it is pending, even after a resync", async () => {

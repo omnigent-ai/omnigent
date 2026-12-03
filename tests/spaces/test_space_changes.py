@@ -276,6 +276,36 @@ def test_a_write_that_crashes_after_its_note_leaves_a_harmless_extra_change(
     assert call(owner, app, "get", "catalog", id="c1") is None
 
 
+def test_a_reader_that_consumes_a_note_before_its_commit_misses_the_change(
+    spaces: Fixture,
+) -> None:
+    """The known race: the feed can be read past a note before its write commits.
+
+    The write is still delivered by the 60 s safety read (a list), not by the change feed.
+    """
+    owner = spaces.service(1)
+    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+    start = changes(owner, app)["cursor"]
+    seen_mid_write: dict = {}
+
+    def reader_between_note_and_commit(path: str) -> None:
+        if path.startswith("data/catalog/") and path.endswith("00000001.json"):
+            seen_mid_write["answer"] = advance(owner, app, start)
+            seen_mid_write["cursor"] = seen_mid_write["answer"]["cursor"]
+
+    spaces.store.before_create = reader_between_note_and_commit
+    try:
+        call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+    finally:
+        spaces.store.before_create = None
+
+    assert seen_mid_write["answer"]["changed"] == ["catalog"]
+    # Advanced past the note: the feed does not report the write again.
+    assert advance(owner, app, seen_mid_write["cursor"])["changed"] == []
+    # The record is there, so a full list (the safety read) recovers it.
+    assert call(owner, app, "get", "catalog", id="c1") is not None
+
+
 def test_notes_are_numbered_in_order_and_the_end_is_found(tmp_path) -> None:
     store = LocalSpaceStore(str(tmp_path / "spaces"))
     space = store.create("alice@example.com", "Board")

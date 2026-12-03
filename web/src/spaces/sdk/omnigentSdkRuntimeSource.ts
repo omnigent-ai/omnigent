@@ -640,9 +640,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           var hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
           timer = setTimeout(poll, hidden ? Math.min(delay * 5, LIMITS.maxWatchIntervalMs) : delay);
         }
-        // While the change feed answers, the watch reads on a change, and otherwise at the safety interval.
-        function watchIntervalMs() {
-          return changeFeed.state === 'live' ? Math.max(intervalMs, CHANGE_SAFETY_MS) : intervalMs;
+        // While the change feed answers, a watch reads on a change, and at least every CHANGE_SAFETY_MS
+        // whatever its interval or the tab's visibility, so a write the feed missed is re-read in time.
+        function scheduleSafetyRead() {
+          if (!active) {
+            return;
+          }
+          clearTimeout(timer);
+          timer = setTimeout(poll, CHANGE_SAFETY_MS);
         }
         function poll() {
           if (!active || stopped) {
@@ -672,8 +677,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               if (dirty) {
                 dirty = false;
                 poll();
+              } else if (changeFeed.state === 'live') {
+                scheduleSafetyRead();
               } else {
-                schedule(watchIntervalMs());
+                schedule(intervalMs);
               }
             },
             function (error) {

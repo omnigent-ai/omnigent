@@ -1,12 +1,4 @@
-"""E2E: a record written through the API reaches an open space without waiting for its timer.
-
-The space's watch asks for a read every 15 s, so without the change feed a new record
-shows up only after the timer, and with it the record shows up on the next change check
-(about 3 s). The page is a minimal published revision, not a template, so the timer is
-the one this test sets. The record is written through the same space RPC the frame uses.
-
-No LLM runs; the server is the one the pending-input E2E uses.
-"""
+"""E2E: a record written through the API reaches an open space before the 15 s fallback poll."""
 
 from __future__ import annotations
 
@@ -94,6 +86,7 @@ def _write_note(base: str, space_id: str, revision_id: str, text: str) -> None:
     assert resp.status_code == 200, resp.text
 
 
+@pytest.mark.min_server_version("0.25.0")
 @pytest.mark.timeout(300)
 def test_a_record_written_through_the_api_reaches_an_open_space_within_seconds(
     page: Page, spaces_server: str
