@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -18,7 +19,7 @@ from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_session_updates_ws import _recv_until
 from tests.server.routes.test_session_updates_ws import fast_rescan as fast_rescan
 from tests.server.test_factory_access import AS_ALICE, AS_BOB, _app, _shares
-from tests.server.test_project_access_provider import ALICE
+from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
 
 
 def _next_ticket(socket: Any, *, deadline: float | None = None) -> dict[str, Any]:
@@ -57,21 +58,40 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
 ) -> None:
     app, client, project, ticket = board
     _shares(db_uri, project, LEVEL_READ)
+    session_id = _seed_session(db_uri, BOB)
+    sessions = app.state.factory._sessions
     if not remote:
         # The writer wake must deliver even with no useful rescan interval.
         monkeypatch.setattr(session_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
     watch = {
         "type": "watch",
-        "session_ids": [],
+        "session_ids": [session_id],
         "tickets": [{"project_id": project, "ticket_id": ticket}],
     }
     actor = EventActor(user_id=ALICE)
     with client.websocket_connect("/v1/sessions/updates", headers=AS_BOB) as socket:
         socket.send_json(watch)
-        assert socket.receive_json() == {"type": "snapshot", "items": []}
+        snapshot = _recv_until(socket, {"snapshot"}, deadline=time.monotonic() + 15)
+        assert [item["id"] for item in snapshot["items"]] == [session_id]
         initial = _next_ticket(socket)
         deadline = None if remote else time.monotonic() + 15
         if remote:
+            sessions.update_conversation(session_id, title="Changed session")
+            changed_session = _recv_until(socket, {"changed"}, deadline=time.monotonic() + 15)
+            assert [(item["id"], item["title"]) for item in changed_session["items"]] == [
+                (session_id, "Changed session")
+            ]
+            original_get = sessions.get_conversations
+            failed_read = threading.Event()
+
+            def unavailable(ids: list[str]) -> dict[str, Any]:
+                if session_id in ids:
+                    failed_read.set()
+                    raise RuntimeError("Session read unavailable")
+                return original_get(ids)
+
+            monkeypatch.setattr(sessions, "get_conversations", unavailable)
+            assert failed_read.wait(timeout=15)
             # An independent store writes the shared DB without this runtime's wake.
             SqlAlchemyProjectTicketStore(db_uri).edit_ticket(
                 project,
@@ -90,6 +110,20 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
             assert response.status_code == 200, response.text
         changed = _next_ticket(socket, deadline=deadline)
         assert changed == {**initial, "position": initial["position"] + 1}
+        if remote:
+            _shares(db_uri, project, None)
+            assert _next_ticket(socket) == {
+                "type": "ticket_removed",
+                "project_id": project,
+                "ticket_id": ticket,
+            }
+            monkeypatch.setattr(sessions, "get_conversations", original_get)
+            sessions.update_conversation(session_id, title="Recovered session")
+            recovered = _recv_until(socket, {"changed"}, deadline=time.monotonic() + 15)
+            assert [(item["id"], item["title"]) for item in recovered["items"]] == [
+                (session_id, "Recovered session")
+            ]
+            _shares(db_uri, project, LEVEL_READ)
     with client.websocket_connect("/v1/sessions/updates", headers=AS_BOB) as socket:
         socket.send_json(watch)
         assert _next_ticket(socket) == changed

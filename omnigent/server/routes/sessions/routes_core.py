@@ -3922,7 +3922,6 @@ def register_core_routes(
                 async with emit_lock:
                     try:
                         await _emit_deltas()
-                        await _emit_extension()
                     except WebSocketDisconnect:
                         # The client went away mid-send — the normal terminal
                         # condition. Propagate so the stream tears down and the
@@ -3940,6 +3939,7 @@ def register_core_routes(
                             "session-updates delta tick failed; retrying next interval",
                             exc_info=True,
                         )
+                    await _emit_extension()
 
         async def _discovery() -> None:
             """Push sessions newly made accessible to this user — created,
