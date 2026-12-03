@@ -48,6 +48,12 @@ _stores: dict[tuple[str, str | None], SessionPullRequestStore] = {}
 _stores_lock = threading.Lock()
 
 
+def cached_database_urls() -> set[str]:
+    """Return a snapshot of cached database URLs for test cleanup."""
+    with _stores_lock:
+        return {url for key in _stores for url in key if url is not None}
+
+
 def clear_store_cache(database_uri: str) -> None:
     """Forget cached stores that use a database being closed."""
     with _stores_lock:

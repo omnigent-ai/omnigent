@@ -124,6 +124,12 @@ _stores: dict[str, UserSettingsStore] = {}
 _stores_lock = threading.Lock()
 
 
+def cached_database_urls() -> set[str]:
+    """Return a snapshot of cached database URLs for test cleanup."""
+    with _stores_lock:
+        return set(_stores)
+
+
 def clear_store_cache(database_uri: str) -> None:
     """Forget the cached store for a database being closed."""
     with _stores_lock:

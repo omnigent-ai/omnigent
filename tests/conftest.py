@@ -7,11 +7,15 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Generator
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 import pytest
+from sqlalchemy import Engine, event
+from sqlalchemy.engine import Connection
 
 try:
     import resource as _resource  # POSIX-only; absent on Windows.
@@ -786,13 +790,35 @@ def _cached_database_uris() -> set[str]:
         module = sys.modules.get(name)
         if module is None:
             continue
-        with module._stores_lock:
-            keys = list(module._stores)
-        for key in keys:
-            # Some caches key a store by a tuple that starts with the database URL.
-            parts = key if isinstance(key, tuple) else (key,)
-            database_uris.update(part for part in parts if isinstance(part, str))
+        database_uris.update(module.cached_database_urls())
     return database_uris
+
+
+_relative_sqlite_paths: WeakKeyDictionary[Engine, Path] = WeakKeyDictionary()
+_relative_sqlite_paths_lock = threading.Lock()
+
+
+@event.listens_for(Engine, "engine_connect")
+def _record_relative_sqlite_path(connection: Connection) -> None:
+    """Remember the opened file when a test uses a relative SQLite URL."""
+    engine = connection.engine
+    database = engine.url.database
+    if (
+        engine.dialect.name != "sqlite"
+        or not database
+        or database == ":memory:"
+        or Path(database).is_absolute()
+    ):
+        return
+    with _relative_sqlite_paths_lock:
+        if engine in _relative_sqlite_paths:
+            return
+        # The driver knows the file's absolute path even if the test has changed directory.
+        with contextlib.closing(connection.connection.cursor()) as cursor:
+            cursor.execute("PRAGMA database_list")
+            for _, name, filename in cursor.fetchall():
+                if name == "main" and filename:
+                    _relative_sqlite_paths[engine] = Path(filename).resolve()
 
 
 def _release_test_databases(test_dir: Path) -> None:
@@ -810,6 +836,8 @@ def _release_test_databases(test_dir: Path) -> None:
     from sqlalchemy.exc import ArgumentError
 
     root = test_dir.resolve()
+    with _relative_sqlite_paths_lock:
+        relative_paths = {str(engine.url): path for engine, path in _relative_sqlite_paths.items()}
 
     def in_test_dir(database_uri: str) -> bool:
         try:
@@ -819,7 +847,8 @@ def _release_test_databases(test_dir: Path) -> None:
         database = url.database
         if url.get_backend_name() != "sqlite" or not database or database == ":memory:":
             return False
-        return Path(database).resolve().is_relative_to(root)
+        path = relative_paths.get(database_uri, Path(database).resolve())
+        return path.is_relative_to(root)
 
     for database_uri in sorted(filter(in_test_dir, _cached_database_uris())):
         _clear_cached_database_stores(database_uri)

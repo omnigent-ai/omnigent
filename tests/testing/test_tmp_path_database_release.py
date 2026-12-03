@@ -9,7 +9,7 @@ import pytest
 import sqlalchemy as sa
 
 from omnigent.db import utils as db_utils
-from omnigent.server import session_pull_requests, workflows
+from omnigent.server import session_journal, session_pull_requests, workflows
 from omnigent.stores import user_settings_store
 
 
@@ -72,3 +72,73 @@ def test_teardown_releases_the_test_directory_even_when_teardown_fails(
     with pytest.raises(StopIteration):
         without_tmp_path.send(None)
     assert released == [tmp_path]
+
+
+@pytest.mark.parametrize(
+    "module", [session_pull_requests, session_journal, workflows, user_settings_store]
+)
+def test_cached_database_urls_returns_a_snapshot(
+    module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_uri = "sqlite:///app.db"
+    other_uri = "sqlite:///other.db"
+    keys = (
+        [(database_uri, other_uri), (database_uri, None)]
+        if module is session_pull_requests
+        else [database_uri, other_uri]
+    )
+    monkeypatch.setattr(module, "_stores", dict.fromkeys(keys, object()))
+
+    urls = module.cached_database_urls()
+    assert urls == {database_uri, other_uri}
+    module.clear_store_cache(database_uri)
+    assert urls == {database_uri, other_uri}
+    assert database_uri not in module.cached_database_urls()
+
+
+@pytest.mark.parametrize("store_only", [False, True])
+@pytest.mark.parametrize("inside", [False, True])
+def test_release_matches_relative_databases_after_changing_directory(
+    root_conftest: ModuleType,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    store_only: bool,
+    inside: bool,
+) -> None:
+    database_uri = "sqlite:///relative.db"
+    database_dir = tmp_path if inside else tmp_path_factory.mktemp("outside")
+    # A matching filename alone does not prove that the engine uses this file.
+    (tmp_path / "relative.db").touch()
+    with monkeypatch.context() as changed_directory:
+        changed_directory.chdir(database_dir)
+        engine = sa.create_engine(database_uri)
+        with engine.connect() as connection:
+            connection.exec_driver_sql("SELECT 1")
+    pool = engine.pool
+    if not store_only:
+        monkeypatch.setitem(db_utils._engine_cache, database_uri, engine)
+    monkeypatch.setitem(workflows._stores, database_uri, SimpleNamespace(engine=engine))
+
+    try:
+        root_conftest._release_test_databases(tmp_path)
+
+        assert (database_uri in workflows._stores) is not inside
+        if not store_only:
+            assert (database_uri in db_utils._engine_cache) is not inside
+            assert (engine.pool is not pool) is inside
+    finally:
+        engine.dispose()
+
+
+def test_pytest_registers_the_teardown_wrapper(
+    root_conftest: ModuleType, pytestconfig: pytest.Config
+) -> None:
+    implementations = pytestconfig.pluginmanager.hook.pytest_runtest_teardown.get_hookimpls()
+    matches = [
+        implementation
+        for implementation in implementations
+        if implementation.function is root_conftest.pytest_runtest_teardown_release_databases
+    ]
+    assert len(matches) == 1
+    assert matches[0].wrapper
