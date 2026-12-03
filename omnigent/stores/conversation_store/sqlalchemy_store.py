@@ -6362,9 +6362,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             SqlConversationLabel.workspace_id == workspace_id,
             SqlConversationLabel.key == label_key,
         )
-        operation = "runner_has_conversation_label"
         if self._conv_engine is self._engine:
-            with self._session(operation) as session:
+            with self._session("runner_has_conversation_label") as session:
                 return (
                     session.execute(
                         select(SqlConversationMetadata.id)
@@ -6394,11 +6393,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             page = bindings.order_by(SqlConversationMetadata.id).limit(page_size)
             if after is not None:
                 page = page.where(SqlConversationMetadata.id > after)
-            with self._session(operation) as session:
+            with self._session("runner_has_conversation_label") as session:
                 ids = list(session.execute(page).scalars())
             if not ids:
                 return False
-            with self._conv_session(operation) as session:
+            with self._conv_session("runner_has_conversation_label") as session:
                 if (
                     session.execute(
                         labels.where(SqlConversationLabel.conversation_id.in_(ids)).limit(1)
