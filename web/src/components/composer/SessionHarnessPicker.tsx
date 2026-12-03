@@ -64,6 +64,7 @@ export function SessionHarnessPicker({
   busy,
   busyRef,
   setBusy,
+  beginBusy,
   agentName,
   harnessLabel,
   showModels,
@@ -88,7 +89,13 @@ export function SessionHarnessPicker({
   appearance?: "composer" | "header";
   busy: boolean;
   busyRef: { current: boolean };
-  setBusy: (busy: boolean) => void;
+  setBusy?: (busy: boolean) => void;
+  /**
+   * Opens a busy flight and returns the closure that ends it, so each apply
+   * owns its flight even when the caller scopes busy per session. Without it,
+   * apply keeps the caller's busy flag and ref through setBusy/busyRef.
+   */
+  beginBusy?: () => () => void;
   agentName: string | null;
   harnessLabel: string | null;
   showModels: boolean;
@@ -209,8 +216,13 @@ export function SessionHarnessPicker({
   }, [conversationId, cancelCycle]);
   const apply = async (change: () => Promise<unknown>, wakesSession = false) => {
     if (disabled || busyRef.current || pendingModelChange !== null) return;
-    busyRef.current = true;
-    setBusy(true);
+    // A tracked flight is scoped to the session it started in; without a
+    // tracker the caller's local busy flag and ref keep the old behavior.
+    const endFlight = beginBusy?.();
+    if (endFlight === undefined) {
+      busyRef.current = true;
+      setBusy?.(true);
+    }
     setStartingSession(wakesSession);
     try {
       await change();
@@ -220,8 +232,11 @@ export function SessionHarnessPicker({
       // the user should hear about.
       if (error instanceof ModelFollowUpError) toast.error(error.message);
     } finally {
-      busyRef.current = false;
-      setBusy(false);
+      endFlight?.();
+      if (endFlight === undefined) {
+        busyRef.current = false;
+        setBusy?.(false);
+      }
       setStartingSession(false);
     }
   };

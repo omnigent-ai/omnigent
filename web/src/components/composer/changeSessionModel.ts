@@ -69,7 +69,16 @@ export async function changeSessionModel(
     effortFailure = cause;
   }
   if (costRoutingEligible && routingOn) {
-    if (currentConversationId() !== sourceSessionId) return;
+    if (currentConversationId() !== sourceSessionId) {
+      // The recorded effort refusal still reports, even though routing is
+      // moot after the session moved on.
+      if (effortFailure !== undefined)
+        throw new ModelFollowUpError(
+          "The model applied, but clearing the effort failed.",
+          effortFailure,
+        );
+      return;
+    }
     try {
       await store.setCostControlMode("off", ...target);
     } catch (cause) {

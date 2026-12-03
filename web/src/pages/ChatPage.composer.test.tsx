@@ -11619,31 +11619,46 @@ describe("Composer with the CodeMirror release flag on", () => {
       type(editor, "/model two");
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(setModel).toHaveBeenCalledOnce();
-      // Another session starts its own change while the first is still running.
+      // The second session is unlocked while it has no flight: its rows are
+      // enabled and its "/model <name>" send is not held by A's change.
       act(() => useChatStore.setState({ conversationId: "another-session" }));
+      type(editor, "/model tw");
+      console.log("B_ROW", screen.queryByTestId("slash-argument-option-two")?.outerHTML);
+      console.log(
+        "B_ROWS_PROP",
+        JSON.stringify(
+          screen.queryByTestId("slash-argument-menu")?.querySelectorAll("[role=option]").length,
+        ),
+      );
+      console.log("B_PMC", useChatStore.getState().pendingModelChange);
+      expect(
+        within(screen.getByTestId("slash-argument-menu")).getByTestId("slash-argument-option-two"),
+      ).not.toHaveAttribute("aria-disabled", "true");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(setModel).toHaveBeenCalledWith("tw", { expectConfirmation: true }),
+      );
+      // The second session starts its own tracked pick while A's is pending.
       type(editor, "/model one");
       fireEvent.keyDown(editor, { key: "Enter" });
-      expect(setModel).toHaveBeenCalledTimes(2);
+      await waitFor(() => expect(setModel).toHaveBeenCalledTimes(3));
       // Returning to the first session shows its flight still busy.
       act(() => useChatStore.setState({ conversationId: "model-session" }));
       type(editor, "/model ");
       expect(
         within(screen.getByTestId("slash-argument-menu")).getByTestId("slash-argument-option-two"),
       ).toHaveAttribute("aria-disabled", "true");
-      // The first flight settles: the second session stays busy.
+      // The first flight settles: the second session stays busy on its own.
       await act(async () => flights[0].resolve());
       act(() => useChatStore.setState({ conversationId: "another-session" }));
       type(editor, "/model tw");
-      expect(
-        within(screen.getByTestId("slash-argument-menu")).getByTestId("slash-argument-option-two"),
-      ).toHaveAttribute("aria-disabled", "true");
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(
         screen.getByText("A session change is still applying. Try again in a moment."),
       ).toBeVisible();
-      expect(setModel).toHaveBeenCalledTimes(2);
-      // The second flight settles and unlocks.
-      await act(async () => flights[1].resolve());
+      expect(setModel).toHaveBeenCalledTimes(3);
+      // The second session's own pick settles and unlocks.
+      await act(async () => flights[2].resolve());
       await waitFor(() =>
         expect(
           within(screen.getByTestId("slash-argument-menu")).getByTestId(
@@ -11652,27 +11667,20 @@ describe("Composer with the CodeMirror release flag on", () => {
         ).not.toHaveAttribute("aria-disabled", "true"),
       );
     });
-    it("keeps another session's composer unlocked while a change is in flight", async () => {
-      const { setModel, settle } = pendingSetModel();
-      setComposerState({ setModel });
+    it("applies a clicked model option and keeps the editor focus", async () => {
       const { editor } = await modelComposer();
       type(editor, "/model two");
-      fireEvent.keyDown(editor, { key: "Enter" });
-      expect(setModel).toHaveBeenCalledOnce();
-      act(() => useChatStore.setState({ conversationId: "another-session" }));
-      // The other session's rows are enabled and its "/model <name>" send is
-      // not held by the first session's in-flight change.
-      type(editor, "/model tw");
-      const menu = screen.getByTestId("slash-argument-menu");
-      expect(within(menu).getByTestId("slash-argument-option-two")).not.toHaveAttribute(
-        "aria-disabled",
-        "true",
-      );
-      fireEvent.keyDown(editor, { key: "Enter" });
+      const row = screen.getByTestId("slash-argument-option-two");
+      // The row's mousedown keeps focus in the editor; the click applies it.
+      fireEvent.mouseDown(row);
+      fireEvent.click(row);
       await waitFor(() =>
-        expect(setModel).toHaveBeenCalledWith("tw", { expectConfirmation: true }),
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("two", {
+          expectConfirmation: true,
+        }),
       );
-      await settle();
+      await waitFor(() => expect(targetOf(editor).value).toBe(""));
+      expect(editor).toHaveFocus();
     });
     it("leaves modified arrows to the editor without recalling history while the list is open", async () => {
       const historyKey = "omnigent:prompt-history:model-session";

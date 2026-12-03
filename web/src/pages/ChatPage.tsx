@@ -2941,7 +2941,8 @@ function ComposerImpl(
   const claudePermissionMode = useChatStore((s) => s.claudePermissionMode);
   const codexApprovalMode = useChatStore((s) => s.codexApprovalMode);
   // A config change (model pick, permission mode) is busy only for the session
-  // it started in, so another session's composer stays unlocked meanwhile.
+  // it started in — while this composer stays mounted, where the counts live —
+  // so another session's composer stays unlocked meanwhile.
   const configFlightCountsRef = useRef(new Map<string | null, number>());
   const [, setConfigFlightsVersion] = useState(0);
   const beginConfigChange = (session: string | null) => {
@@ -5581,7 +5582,7 @@ function ComposerImpl(
                     appearance={isMobile ? "header" : "composer"}
                     busy={configBusy}
                     busyRef={configBusyRef}
-                    setBusy={setConfigBusy}
+                    beginBusy={() => beginConfigChange(useChatStore.getState().conversationId)}
                     openNonce={pickerOpenNonce}
                     modelPickerShortcutEnabled={modelPickerHotkeyEnabled}
                     renderIcon={(icon) => (

@@ -174,6 +174,14 @@ it.each([
   { name: "a multi-token id the handler would split", row: row("two words") },
   { name: "a row whose applied value differs from its id", row: row("primary", { value: null }) },
   { name: "a reset-keyword id the handler applies as a reset", row: row("off") },
+  {
+    name: "the synthetic Default row",
+    row: {
+      ...row("default", { value: null, checked: true }),
+      kind: "default" as const,
+      id: null,
+    },
+  },
 ])("Tab is a consumed no-op over $name", ({ row: noFillRow }) => {
   const setText = vi.fn();
   const view = stage({ rows: [noFillRow], setText });
@@ -215,14 +223,10 @@ it("leaves a reset-keyword filter to the handler until the user navigates onto a
   expect(view.result.current.handleKey(key("Enter"), intent)).toBe(true);
   expect(onChoose).toHaveBeenCalledWith(expect.objectContaining({ id: "default" }), "default");
 });
-it("Default Tab is a consumed no-op; Escape lasts only until draft or session changes", () => {
-  const setText = vi.fn();
+it("Escape dismissal lasts only until the draft or session changes", () => {
   const view = stage({
     rows: [{ ...row("default", { value: null, checked: true }), kind: "default", id: null }],
-    setText,
   });
-  expect(view.result.current.handleKey(key("Tab"), intent)).toBe(true);
-  expect(setText).not.toHaveBeenCalled();
   act(() => void view.result.current.handleKey(key("Escape"), intent));
   expect(view.result.current.open).toBe(false);
   view.rerender({ text: "/model o", draftKey: "a" });
