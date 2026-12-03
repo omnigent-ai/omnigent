@@ -4270,7 +4270,7 @@ function ComposerImpl(
     allowOpen: canOfferModelChoices && inputFocused,
     targetRef: textareaRef,
     onChoose: (row) => {
-      // The picker's apply and the menu's own guards re-check busy state here.
+      // Re-check busy state here, as the picker's apply does.
       if (configBusyRef.current || useChatStore.getState().pendingModelChange !== null) return;
       setCommandError(null);
       // The checked row is the model already applied: completing it empties

@@ -4,6 +4,11 @@ import { isFusionModelUid } from "@/lib/devinFusion";
 import type { NativeModelOption } from "@/lib/types";
 import { useChatStore } from "@/store/chatStore";
 
+/**
+ * Applies the model and its follow-ups, resolving to whether the follow-ups
+ * (effort reset, routing off) landed — a refusal leaves the model applied but
+ * tells the caller to skip its own follow-ups, as the picker's apply did.
+ */
 export async function changeSessionModel(
   modelId: string | null,
   {
@@ -25,7 +30,7 @@ export async function changeSessionModel(
     routingOn: boolean;
     nextEffort?: string;
   },
-) {
+): Promise<boolean> {
   const currentConversationId = () => sessionId ?? useChatStore.getState().conversationId;
   const sourceSessionId = currentConversationId();
   const store = useChatStore.getState();
@@ -35,7 +40,7 @@ export async function changeSessionModel(
       (modelPickerKind === "claude" || modelPickerKind === "codex") && !modelsFromLaunchPreview,
     ...(sessionId === undefined ? {} : { sessionId }),
   });
-  if (currentConversationId() !== sourceSessionId) return;
+  if (currentConversationId() !== sourceSessionId) return false;
   try {
     if (
       selectedEffort !== null &&
@@ -53,5 +58,7 @@ export async function changeSessionModel(
   } catch {
     // The model itself applied; a refused follow-up is the picker's silent
     // no-op too, so neither surface may read the pick as a total failure.
+    return false;
   }
+  return true;
 }

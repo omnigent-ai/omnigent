@@ -60,6 +60,38 @@ it("keeps a model change applied when a follow-up refuses, as the picker's apply
       costRoutingEligible: false,
       routingOn: false,
     }),
-  ).resolves.toBeUndefined();
+  ).resolves.toBe(false);
   expect(setModel).toHaveBeenCalledOnce();
+});
+
+it("reports whether its follow-ups landed, so a cycle can skip its own effort change", async () => {
+  const setModel = vi.fn().mockResolvedValue(undefined);
+  useChatStore.setState({ conversationId: "one", setModel });
+  await expect(
+    changeSessionModel("two", {
+      modelPickerKind: "codex",
+      selectedEffort: null,
+      codexModelOptions: [],
+      costRoutingEligible: false,
+      routingOn: false,
+    }),
+  ).resolves.toBe(true);
+  let finish!: () => void;
+  const slowSetModel = vi.fn(
+    () =>
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  useChatStore.setState({ conversationId: "one", setModel: slowSetModel });
+  const pending = changeSessionModel("two", {
+    modelPickerKind: "codex",
+    selectedEffort: null,
+    codexModelOptions: [],
+    costRoutingEligible: false,
+    routingOn: false,
+  });
+  useChatStore.setState({ conversationId: "two" });
+  finish();
+  await expect(pending).resolves.toBe(false);
 });

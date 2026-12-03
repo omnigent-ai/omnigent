@@ -85,9 +85,7 @@ describe("model picker row projection", () => {
 
 describe("reset keyword hints", () => {
   it("describes the reset a filter keyword runs instead of using it as typed", () => {
-    expect(resetArgumentHint("Default", true)).toBe(
-      "↵ resets the model to its default · ↓ to choose",
-    );
+    expect(resetArgumentHint("Default", true)).toBe("↵ resets the model to its default");
     expect(resetArgumentHint("off", false)).toBe(
       "↵ This session does not support resetting the model. Choose a model with /model <name>.",
     );

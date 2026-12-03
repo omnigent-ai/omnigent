@@ -9,10 +9,10 @@ export const MODEL_RESET_KEYWORDS: readonly string[] = ["default", "off", "reset
 export const MODEL_RESET_REFUSAL =
   "This session does not support resetting the model. Choose a model with /model <name>.";
 
-/** The hint for a filter that reads as a reset keyword, or null when it reads as a model name. */
+/** What Enter does with a filter that reads as a reset keyword, or null for a model name. */
 export function resetArgumentHint(filter: string, supportsReset: boolean): string | null {
   if (!MODEL_RESET_KEYWORDS.includes(filter.toLowerCase())) return null;
-  if (supportsReset) return "↵ resets the model to its default · ↓ to choose";
+  if (supportsReset) return "↵ resets the model to its default";
   return `↵ ${MODEL_RESET_REFUSAL}`;
 }
 

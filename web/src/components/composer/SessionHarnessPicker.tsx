@@ -435,7 +435,10 @@ export function SessionHarnessPicker({
     }
     cancelCycle();
     void apply(async () => {
-      if (modelChanged) await changeModel(draft.model!.id, effort);
+      if (modelChanged) {
+        const followUpsLanded = await changeModel(draft.model!.id, effort);
+        if (!followUpsLanded) return;
+      }
       if (draft.sessionId !== currentConversationId()) return;
       if (effortChanged) await useChatStore.getState().setEffort(effort, ...target);
     }, modelChanged && modelPickWakesSession);

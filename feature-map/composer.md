@@ -187,7 +187,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   unavailable while disconnected, and an incomplete catalog.
 - `inline-model-menu`: in the main chat's CodeMirror editor, `/model ` filters
   the same rows as the settings picker; submitting bare `/model` opens the list.
-  Enter applies a highlighted choice; Tab fills its catalog ID without applying.
+  The list appears only for sessions whose settings picker has a model section.
+  Enter applies a highlighted choice, and Enter on the current choice just
+  closes the list; Tab fills its catalog ID without applying, except the
+  `default`/`off`/`reset` ids the built-in handler reads as resets.
   Escape closes the list until the draft changes. A failed catalog load offers Retry.
   The textarea keeps the existing bare `/model` settings modal.
 - `command-and-shell-tint`: in the main chat, side chats, Canvas grid cells

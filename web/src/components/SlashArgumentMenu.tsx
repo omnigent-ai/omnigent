@@ -86,7 +86,9 @@ export function SlashArgumentMenu({
   let hint: string | null = null;
   if (pending && (status !== "ready" || showRows)) hint = PENDING_TEXT;
   else if (!pending && stage.filter && activeIndex < 0 && showRows)
-    hint = typedHint ?? `↵ uses “${stage.filter}” as typed · ↓ to choose`;
+    hint = typedHint
+      ? `${typedHint} · ↓ to choose`
+      : `↵ uses “${stage.filter}” as typed · ↓ to choose`;
   return (
     <div
       data-testid="slash-argument-menu"

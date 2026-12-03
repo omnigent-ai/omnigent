@@ -11351,6 +11351,7 @@ describe("Composer with the CodeMirror release flag on", () => {
   describe("inline model choices", () => {
     const models = [
       { id: "one", displayName: "One" },
+      { id: "two", displayName: "Two" },
       { id: "default", displayName: "Catalog default" },
     ];
     // A Fusion family whose default combo the label formatter can resolve.
@@ -11431,18 +11432,18 @@ describe("Composer with the CodeMirror release flag on", () => {
 
     it("opens while typing and applies an exact-id row directly", async () => {
       const { editor } = await modelComposer();
-      type(editor, "/model default");
+      type(editor, "/model two");
       expect(editor).toHaveAttribute("role", "combobox");
       const controlsId = editor.getAttribute("aria-controls");
       expect(controlsId).toBeTruthy();
       expect(document.getElementById(controlsId ?? "")).toHaveAttribute("role", "listbox");
       expect(editor).toHaveAttribute(
         "aria-activedescendant",
-        screen.getByTestId("slash-argument-option-default").id,
+        screen.getByTestId("slash-argument-option-two").id,
       );
       fireEvent.keyDown(editor, { key: "Enter" });
       await waitFor(() =>
-        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("default", {
+        expect(useChatStore.getState().setModel).toHaveBeenCalledWith("two", {
           expectConfirmation: true,
         }),
       );
@@ -11505,7 +11506,7 @@ describe("Composer with the CodeMirror release flag on", () => {
     });
     it("empties the draft on choose so a second Enter does not apply again", async () => {
       const { editor } = await modelComposer();
-      type(editor, "/model default");
+      type(editor, "/model two");
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(useChatStore.getState().setModel).toHaveBeenCalledOnce();
       expect(targetOf(editor).value).toBe("");
@@ -11517,7 +11518,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       const { setModel, settle } = pendingSetModel();
       setComposerState({ setModel });
       const { editor } = await modelComposer();
-      type(editor, "/model default");
+      type(editor, "/model two");
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(setModel).toHaveBeenCalledOnce();
       type(editor, "/model");
@@ -11534,7 +11535,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       const { setModel, settle } = pendingSetModel();
       setComposerState({ setModel });
       const { editor, props } = await modelComposer();
-      type(editor, "/model default");
+      type(editor, "/model two");
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(setModel).toHaveBeenCalledOnce();
       // A filter with no exact row falls through to submit, which waits
@@ -11637,19 +11638,19 @@ describe("Composer with the CodeMirror release flag on", () => {
       const { setModel, refuse } = rejectingSetModel();
       setComposerState({ setModel });
       const { editor } = await modelComposer();
-      type(editor, "/model default");
+      type(editor, "/model two");
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(setModel).toHaveBeenCalledOnce();
       expect(targetOf(editor).value).toBe("");
       await refuse();
       expect(screen.getByText("Model refused")).toBeVisible();
-      await waitFor(() => expect(targetOf(editor).value).toBe("/model default"));
+      await waitFor(() => expect(targetOf(editor).value).toBe("/model two"));
     });
     it("keeps a newer draft when the change fails after new typing", async () => {
       const { setModel, refuse } = rejectingSetModel();
       setComposerState({ setModel });
       const { editor } = await modelComposer();
-      type(editor, "/model default");
+      type(editor, "/model two");
       fireEvent.keyDown(editor, { key: "Enter" });
       type(editor, "a newer message");
       await refuse();
@@ -11662,7 +11663,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
       onTestFinished(() => toastError.mockRestore());
       const { editor } = await modelComposer();
-      type(editor, "/model default");
+      type(editor, "/model two");
       fireEvent.keyDown(editor, { key: "Enter" });
       await waitFor(() => expect(setModel).toHaveBeenCalledOnce());
       act(() => useChatStore.setState({ conversationId: "another-session" }));
@@ -11670,7 +11671,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       await refuse();
       expect(toastError).toHaveBeenCalledWith("Model refused");
       act(() => useChatStore.setState({ conversationId: "model-session" }));
-      await waitFor(() => expect(targetOf(editor).value).toBe("/model default"));
+      await waitFor(() => expect(targetOf(editor).value).toBe("/model two"));
     });
     it("keeps the list closed and submits the skill when a longer skill matches /model's first words", async () => {
       const onSend = vi.fn();
