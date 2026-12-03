@@ -793,6 +793,41 @@ async def test_with_several_reviewers_review_goes_to_the_first_one_only(board: _
 
 
 @pytest.mark.asyncio
+async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) -> None:
+    project = board.project()
+    board.lead(project)
+    first = board.role(project, "First reviewer")
+    second = board.role(project, "Second reviewer")
+    worker = board.session(project)
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: [first.id, second.id]}
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
+    reviewing, also_listed = first.active_session_id, second.active_session_id
+    assert reviewing is not None and also_listed is not None
+    ticket = board.ticket(project, worker, reviewing, also_listed)
+    tickets.update_ticket(board.factory, board.agent(project, worker), ticket, stage_id="review")
+    await board.worker.run_pass()
+    assert board.sent.to() == [reviewing]
+    # A worker's comment still goes to the first reviewer, but the second reviewer's
+    # doesn't, just as the first reviewer's own comments don't.
+    board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
+    board.comment(project, ticket, "Second opinion: looks fine.", by=also_listed)
+    await board.worker.run_pass()
+    assert board.states(project, ticket)[1] == NOTIFICATION_DIGEST
+    # The first reviewer's reply goes to the worker, not to the other reviewer, even
+    # though the other reviewer commented last.
+    board.comment(project, ticket, "One blocking finding.", by=reviewing)
+    await board.worker.run_pass()
+    _handoff, relayed, replied = board.sent.turns
+    assert relayed.session_id == reviewing and "Ready: commit abc1234." in relayed.text
+    assert replied.session_id == worker and "One blocking finding." in replied.text
+    assert also_listed not in board.sent.to()
+    assert not any("Second opinion" in turn.text for turn in board.sent.turns)
+
+
+@pytest.mark.asyncio
 async def test_linked_sessions_outside_the_project_or_its_owner_are_skipped(
     board: _Board, caplog: pytest.LogCaptureFixture
 ) -> None:
