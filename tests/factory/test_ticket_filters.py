@@ -94,7 +94,7 @@ def _fill(tickets: SqlAlchemyProjectTicketStore, project: str, **kwargs: Any) ->
     [
         (writer, kind, expected)
         for writer in ("create", "update", "edit", "move")
-        for kind, expected in (("bug", "bug"), ("customer_note", None), ("none", None))
+        for kind, expected in (("bug", "bug"), ("customer_note", None), ("none", "none"))
     ]
     + [("create", kind, None) for kind in ("private prose", "Bug", "a" * 65)],
 )
@@ -106,7 +106,7 @@ def test_every_writer_only_projects_allowlisted_kinds(
     expected: str | None,
 ) -> None:
     if kind == "none":
-        with tickets._session_immediate("reserve_null_lane") as session:
+        with tickets._session_immediate("configure_literal_kind") as session:
             row = session.get(SqlProject, (0, project))
             row.config = encode_config(
                 {
@@ -128,8 +128,8 @@ def test_every_writer_only_projects_allowlisted_kinds(
         requested_by=requested_by,
     )
     if kind == "none" and writer != "create":
-        with tickets._session_immediate("seed_old_null_lane") as session:
-            session.execute(update(SqlProjectTicket).values(owner_id=None, kind="none"))
+        with tickets._session_immediate("seed_old_literal_projection") as session:
+            session.execute(update(SqlProjectTicket).values(owner_id=None, kind=None))
     if writer == "update":
         tickets.update_ticket(project, ticket, actor=ACTOR, labels=labels)
     elif writer == "edit":
@@ -189,14 +189,14 @@ def test_owner_filter_id_preserves_canonical_identity(
     "value,expected",
     [
         ("bug", True),
-        ("none", False),
+        ("none", True),
         ("Bug", False),
         ("", False),
         ("a" * 64, True),
         ("a" * 65, False),
     ],
 )
-def test_kind_id_reserves_the_null_lane(value: str, expected: bool) -> None:
+def test_kind_id_requires_valid_syntax(value: str, expected: bool) -> None:
     assert is_kind_id(value) is expected
 
 
@@ -217,8 +217,9 @@ def test_removing_labels_clears_columns_and_person_assignees_have_no_role(
     assert _columns(tickets, project, ticket) == (OWNER, None, None)
 
 
+@pytest.mark.parametrize("unlisted_kind", ["bug", "none"])
 def test_custom_kind_list_is_used_by_writer_and_fill(
-    tickets: SqlAlchemyProjectTicketStore, project: str
+    tickets: SqlAlchemyProjectTicketStore, project: str, unlisted_kind: str
 ) -> None:
     with tickets._session_immediate("custom_kinds") as session:
         row = session.get(SqlProject, (0, project))
@@ -228,7 +229,9 @@ def test_custom_kind_list_is_used_by_writer_and_fill(
         )
     ticket = _create(tickets, project, [{"key": "kind", "value": "incident"}])
     assert _columns(tickets, project, ticket)[2] == "incident"
-    tickets.update_ticket(project, ticket, actor=ACTOR, labels=[{"key": "kind", "value": "bug"}])
+    tickets.update_ticket(
+        project, ticket, actor=ACTOR, labels=[{"key": "kind", "value": unlisted_kind}]
+    )
     assert _columns(tickets, project, ticket)[2] is None
     assert project_kinds({"factory": {"kinds": ["incident", "private prose", 1]}}) == {"incident"}
     assert project_kinds({"factory": {"kinds": "bug"}}) == set()
@@ -258,13 +261,13 @@ def test_projection_write_avoids_extra_flush_and_unused_project_read(
 
 @pytest.mark.parametrize(
     "kind,expected",
-    [("feature", "feature"), ("off_list_id", None), ("customer prose", None), ("none", None)],
+    [("feature", "feature"), ("off_list_id", None), ("customer prose", None), ("none", "none")],
 )
 def test_fill_repairs_populated_stale_values_and_keeps_labels(
     tickets: SqlAlchemyProjectTicketStore, project: str, kind: str, expected: str | None
 ) -> None:
     if kind == "none":
-        with tickets._session_immediate("reserve_fill_null_lane") as session:
+        with tickets._session_immediate("configure_fill_literal_kind") as session:
             row = session.get(SqlProject, (0, project))
             row.config = encode_config({"factory": {"enabled": True, "kinds": ["none"]}})
     labels = [{"key": "kind", "value": kind}, {"key": "assignee", "value": f"identity:{ROLE}"}]
@@ -278,7 +281,7 @@ def test_fill_repairs_populated_stale_values_and_keeps_labels(
             update(SqlProjectTicket).values(
                 owner_id=None if kind == "none" else "old",
                 assignee_id="b" * 32,
-                kind="none" if kind == "none" else "old",
+                kind=None if kind == "none" else "old",
             )
         )
     result = _fill(tickets, project)

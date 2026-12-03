@@ -15,8 +15,8 @@ _KIND_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
 
 def is_kind_id(value: str) -> bool:
-    """Whether a kind can identify a lane; ``none`` is reserved for SQL NULL."""
-    return value != "none" and _KIND_ID.fullmatch(value) is not None
+    """Whether a kind has the syntax required for a project-listed ID."""
+    return _KIND_ID.fullmatch(value) is not None
 
 
 def project_kinds(config: Mapping[str, Any]) -> frozenset[str]:
