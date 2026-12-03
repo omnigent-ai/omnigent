@@ -21,6 +21,25 @@ import pytest
 
 from omnigent import resume_dispatch
 
+
+@pytest.fixture(autouse=True)
+def ensured_backends(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """
+    Stub the host-daemon start so a remote dispatch never spawns a daemon.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: Servers the dispatcher ensured a backend for, in call order.
+    """
+    ensured: list[str] = []
+
+    def _ensure(server: str) -> str:
+        ensured.append(server)
+        return server
+
+    monkeypatch.setattr("omnigent.cli._ensure_backend", _ensure)
+    return ensured
+
+
 # ── run_resume — top-level entry ──────────────────────────
 
 
@@ -122,6 +141,42 @@ def test_dispatch_by_runtime_claude_native_remote_routes_to_wrapper(
     assert captured["server"] == "https://example.com"
     # No leaking claude args; the wrapper builds its own.
     assert captured["extra_args"] == ()
+
+
+def test_dispatch_by_runtime_remote_ensures_host_daemon_before_wrapper(
+    monkeypatch: pytest.MonkeyPatch,
+    ensured_backends: list[str],
+) -> None:
+    """
+    Remote resume ⇒ the host daemon is ensured before the wrapper attaches.
+
+    The wrapper attaches through this machine's host daemon. ``omnigent
+    claude`` ensures it first; resume calls the wrapper directly, so on a
+    machine with no daemon running it would wait for a host that never starts.
+    """
+    monkeypatch.setattr(
+        resume_dispatch,
+        "_read_wrapper_label_remote",
+        lambda *, server, conv_id: "claude-code-native-ui",
+    )
+    ensured_when_run: list[list[str]] = []
+
+    def _capture(**kwargs: Any) -> None:
+        """
+        Record which backends were ensured when the wrapper ran.
+
+        :param kwargs: Wrapper kwargs.
+        """
+        ensured_when_run.append(list(ensured_backends))
+
+    monkeypatch.setattr("omnigent.harnesses.claude_native.main.run_claude_native", _capture)
+
+    resume_dispatch._dispatch_by_runtime(
+        target="4e92b5a0c0ee6db3f874f9c4a3f855a5",
+        server="https://example.com/",
+    )
+
+    assert ensured_when_run == [["https://example.com"]]
 
 
 def test_dispatch_by_runtime_opencode_native_routes_to_wrapper(
