@@ -133,9 +133,10 @@ async def require_codex_child_model_available(
     only for an unbound launch, which the server has no model list for. An
     undecided or failed check admits the child; its launch still falls back.
     """
+    model = requested_model.strip() if requested_model is not None else None
     if (
-        requested_model is None
-        or conversation.model_override != requested_model
+        not model
+        or conversation.model_override != model
         or native_terminal_name(harness) != "codex"
         or configured_snapshot(conversation.inference_snapshot)
     ):
@@ -151,7 +152,7 @@ async def require_codex_child_model_available(
         response = await runner_client.post(
             f"/v1/sessions/{conversation.id}/codex-model-availability",
             json={
-                "model": requested_model,
+                "model": model,
                 "terminal_launch_args": conversation.terminal_launch_args or [],
             },
             timeout=_CODEX_MODEL_AVAILABILITY_TIMEOUT_S,
@@ -170,8 +171,8 @@ async def require_codex_child_model_available(
     models = (
         [model for model in listed if isinstance(model, str)] if isinstance(listed, list) else []
     )
+    offered = f" Available models: {', '.join(models)}." if models else ""
     raise OmnigentError(
-        f"Model {requested_model!r} is not available for this agent's Codex launch. "
-        f"Available models: {', '.join(models)}.",
+        f"Model {model!r} is not available for this agent's Codex launch.{offered}",
         code=ErrorCode.INVALID_INPUT,
     )

@@ -1030,6 +1030,7 @@ async def test_session_model_availability_checks_the_launch_list(
     available: bool | None,
     models: list[str],
     codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The runner answers from the list its launch would use, and only a live miss is False."""
     from omnigent.inference_config import inference_config_scope
@@ -1049,6 +1050,14 @@ async def test_session_model_availability_checks_the_launch_list(
         assert session_id == _SESSION_ID
         return harness.agent_spec
 
+    resolve_launch = codex_app.resolve_native_codex_launch
+    launch_args: list[list[str]] = []
+
+    def record_launch(**kwargs: Any) -> codex_app.NativeCodexLaunch:
+        launch_args.append(list(kwargs["terminal_launch_args"]))
+        return resolve_launch(**kwargs)
+
+    monkeypatch.setattr(codex_app, "resolve_native_codex_launch", record_launch)
     app = create_runner_app(
         process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
         spec_resolver=resolve,
@@ -1062,11 +1071,12 @@ async def test_session_model_availability_checks_the_launch_list(
         with inference_config_scope(binding if bound else {}):
             response = await runner.post(
                 f"/v1/sessions/{_SESSION_ID}/codex-model-availability",
-                json={"model": pick, "terminal_launch_args": []},
+                json={"model": pick, "terminal_launch_args": ["--profile", "work"]},
             )
 
     assert response.status_code == 200, response.text
     assert response.json() == {"available": available, "models": models}
+    assert launch_args == ([] if bound else [["--profile", "work"]])
     assert harness.builds == []
     assert harness.resets == []
     assert harness.notices == []

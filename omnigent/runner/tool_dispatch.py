@@ -4500,7 +4500,10 @@ async def _upload_config_bundle(
         return json.dumps({"error": "access_denied", "config_path": config_path})
     if resp.status_code >= 400:
         return json.dumps(
-            {"error": f"sys_session_create returned {resp.status_code}", "detail": resp.text[:200]}
+            {
+                "error": f"sys_session_create returned {resp.status_code}",
+                "detail": resp.text[:1000],
+            }
         )
     data: _JsonObject = resp.json()
     return data
