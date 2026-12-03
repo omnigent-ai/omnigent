@@ -25,12 +25,8 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlAgent, Uuid16
 from omnigent.db.utils import clear_engine_cache, get_or_create_engine
-from tests.db.test_migration_scheduled_tasks import (
-    _migrate_on_one_connection,
-)
-from tests.db.test_migration_scheduled_tasks import (
-    dispatch_migration_engine as dispatch_migration_engine,
-)
+from tests._helpers.migrations import scratch_migration_engine
+from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _PREVIOUS = "84d572255c16"
 _REVISION = "b6331f2646e7"
@@ -65,6 +61,18 @@ def db_engine(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Engine
     finally:
         engine.dispose()
         clear_engine_cache()
+
+
+@pytest.fixture
+def dispatch_migration_engine(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Engine]:
+    """Keep the shared worker database at head while testing an earlier revision."""
+    with scratch_migration_engine(
+        tmp_path / "agents.db", request.param, root_uri=os.environ.get("OMNIGENT_TEST_DB_URI")
+    ) as engine:
+        try:
+            yield engine
+        finally:
+            clear_engine_cache()
 
 
 _PREVIOUS_SCHEMA = pytest.mark.parametrize(
@@ -220,6 +228,15 @@ def test_upgrade_completes_after_a_failed_attempt(
         if leftover != "column":
             conn.execute(sa.text(f"CREATE INDEX {_INDEX} ON agents ({', '.join(_INDEX_COLUMNS)})"))
         if leftover == "invalid_index":
+            conn.execute(sa.text("CREATE SCHEMA other"))
+            conn.execute(sa.text("CREATE TABLE other.unrelated (value int)"))
+            conn.execute(sa.text(f"CREATE INDEX {_INDEX} ON other.unrelated (value)"))
+            conn.execute(
+                sa.text(
+                    "UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(:name)"
+                ),
+                {"name": f"other.{_INDEX}"},
+            )
             conn.execute(
                 sa.text(
                     "UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(:name)"
@@ -241,6 +258,19 @@ def test_upgrade_completes_after_a_failed_attempt(
                 sa.text("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"),
                 {"name": _INDEX},
             ).scalar_one()
+            if leftover == "invalid_index":
+                assert (
+                    conn.execute(
+                        sa.text(
+                            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"
+                        ),
+                        {"name": f"other.{_INDEX}"},
+                    ).scalar_one()
+                    is False
+                )
+                assert sa.inspect(conn).get_indexes("unrelated", schema="other")[0][
+                    "column_names"
+                ] == ["value"]
     assert revision == _REVISION
 
 
