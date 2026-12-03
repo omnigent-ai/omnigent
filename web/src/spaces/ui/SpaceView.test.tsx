@@ -125,6 +125,28 @@ describe("a space beside a session", () => {
     expect(onReload).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps the page the viewer is using, with its notice, when a refresh of it fails", async () => {
+    renderView();
+    await screen.findByTestId("space-frame");
+    let fail: (error: Error) => void = () => {};
+    vi.mocked(getSpaceContent).mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        fail = reject;
+      }),
+    );
+    act(() => frameProps?.onRevisionChanged());
+    const input = await useFrame();
+    await act(async () => {
+      fail(new Error("upstream exploded"));
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
+    expect(screen.queryByText("Couldn’t load the space")).toBeNull();
+    expect(screen.getByLabelText("Frame input")).toBe(input);
+    expect(screen.getByText(/New version available\./)).toBeVisible();
+  });
+
   it("shows the error and Retry when refreshing the page fails, though its old content is still there", async () => {
     renderView();
     await screen.findByTestId("space-frame");

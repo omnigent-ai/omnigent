@@ -905,7 +905,7 @@ def test_reclaiming_capacity_looks_at_a_bounded_number_of_records(tmp_path: Path
             docs.create("cards", f"c{created:03d}", {"n": created}, f"create-{created}", ACTOR)
             created += 1
     # A create can be refused before the limit, so the message must not name it.
-    assert str(refused.value) == "collection is full: delete records to make room"
+    assert str(refused.value) == "collection has no free slot for this record"
     for n in range(created):
         record = docs.get("cards", f"c{n:03d}")
         assert record is not None
