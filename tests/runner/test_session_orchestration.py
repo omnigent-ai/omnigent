@@ -1018,6 +1018,8 @@ async def test_independent_create_files_a_named_project(placement, named_by, ser
             return httpx.Response(200, json=server_info)
         if path == f"/v1/projects/{_PROJECT_ID}":
             return httpx.Response(200, json={"id": _PROJECT_ID, "name": "Triage"})
+        if path == "/v1/projects/new/filing-check":
+            return httpx.Response(204)
         if path == "/v1/projects" and request.method == "GET":
             found = [{"id": _PROJECT_ID, "name": "Triage"}] if named_by == "existing_name" else []
             return httpx.Response(200, json={"data": [{"id": "other", "name": "Other"}, *found]})
@@ -1042,7 +1044,11 @@ async def test_independent_create_files_a_named_project(placement, named_by, ser
     assert "error" not in result, result
     lookup = {
         "existing_name": [("GET", "/v1/projects")],
-        "new_name": [("GET", "/v1/projects"), ("POST", "/v1/projects")],
+        "new_name": [
+            ("GET", "/v1/projects"),
+            ("GET", "/v1/projects/new/filing-check"),
+            ("POST", "/v1/projects"),
+        ],
     }[named_by]
     calls = [(r.method, r.url.path) for r in requests if r.url.path != "/v1/info"]
     # The handle's project name is read by id after the create.
@@ -1052,7 +1058,9 @@ async def test_independent_create_files_a_named_project(placement, named_by, ser
     assert requests[0].url.path == "/v1/info"
     if named_by == "new_name":
         # The server checks the calling session before it creates the project.
+        checked = next(r for r in requests if r.url.path == "/v1/projects/new/filing-check")
         created = next(r for r in requests if r.method == "POST" and r.url.path == "/v1/projects")
+        assert checked.headers[ORCHESTRATION_SOURCE_HEADER] == "manager"
         assert created.headers[ORCHESTRATION_SOURCE_HEADER] == "manager"
     create = next(r for r in requests if r.url.path == "/v1/sessions/orchestrated")
     body = json.loads(create.content)

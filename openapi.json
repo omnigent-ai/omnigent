@@ -29036,6 +29036,21 @@
         ]
       }
     },
+    "/v1/projects/new/filing-check": {
+      "get": {
+        "description": "Whether the caller may file a session into a project it creates now.\n\nRuns the session-create scope check against a project id no project has yet,\nand creates nothing. A tool asks before it creates a project to file into, so a\nrefused filing leaves no empty project behind.\n\n**Returns:** 204 when the filing would be allowed.\n\n**Raises**\n\n- `OmnigentError` \u2014 The same refusal the filing would get, e.g. 403 for an agent filed in another project.",
+        "operationId": "check_new_project_filing_v1_projects_new_filing_check_get",
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Check New Project Filing",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
     "/v1/projects/order": {
       "get": {
         "description": "Read the caller's custom order.",

@@ -626,7 +626,11 @@ async def test_project_tools_list_and_file_running_sessions(auth_client, peers, 
         auth_client, source, "sys_session_update", session_id=target["id"], project="Follow-ups"
     )
     assert "only use the project its session is filed in" in refused["error"]
+    assert "project_created" not in refused
     assert store.get_conversation(target["id"]).project_id == existing_id
+    # The refusal comes before anything is created, so no empty project is left behind.
+    projects = (await _project_tool(auth_client, source, "sys_project_list"))["projects"]
+    assert "Follow-ups" not in {project["name"] for project in projects}
     filtered = await _project_tool(auth_client, source, "sys_project_list", project="Release prep")
     assert {row["session_id"] for row in filtered["sessions"]} == {source["id"], target["id"]}
     again = await _project_tool(
@@ -651,6 +655,27 @@ async def test_project_tools_list_and_file_running_sessions(auth_client, peers, 
     )
     assert moved.status_code == 200, moved.text
     assert store.get_conversation(target["id"]).project_id == elsewhere
+
+
+@_ONE_ENVIRONMENT
+async def test_the_new_project_filing_check_answers_without_creating_anything(
+    auth_client, peers, db_uri
+):
+    source, _, _ = peers
+    as_person = {"X-Forwarded-Email": "alice", RUNNER_TUNNEL_TOKEN_HEADER: ""}
+    check = "/v1/projects/new/filing-check"
+    as_agent = {ORCHESTRATION_SOURCE_HEADER: source["id"]}
+
+    # A person, and an agent whose session isn't filed, may file into a new project.
+    assert (await auth_client.get(check, headers=as_person)).status_code == 204
+    assert (await auth_client.get(check, headers=as_agent)).status_code == 204
+
+    await _file(auth_client, db_uri, source["id"], await _project(auth_client, "Home"))
+    refused = await auth_client.get(check, headers=as_agent)
+    assert refused.status_code == 403, refused.text
+    assert "only use the project its session is filed in" in refused.text
+    listed = await auth_client.get("/v1/projects", headers=as_person)
+    assert [project["name"] for project in listed.json()["data"]] == ["Home"]
 
 
 @_ONE_ENVIRONMENT

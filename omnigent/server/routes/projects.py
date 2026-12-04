@@ -22,7 +22,7 @@ import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, Response
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.entities import Project
@@ -637,6 +637,26 @@ def create_projects_router(
                 conversations=conversation_store,
                 projects=project_store,
             )
+
+    @router.get("/projects/new/filing-check", status_code=204)
+    async def check_new_project_filing(request: Request) -> Response:
+        """Whether the caller may file a session into a project it creates now.
+
+        Runs the session-create scope check against a project id no project has yet,
+        and creates nothing. A tool asks before it creates a project to file into, so a
+        refused filing leaves no empty project behind.
+
+        :returns: 204 when the filing would be allowed.
+        :raises OmnigentError: The same refusal the filing would get, e.g. 403 for an
+            agent filed in another project.
+        """
+        require_user(request, auth_provider)
+        scope = getattr(request.app.state, "agent_session_scope", None)
+        if scope is not None:
+            await asyncio.to_thread(
+                scope.project_for_create, request, None, uuid.uuid4().hex, True
+            )
+        return Response(status_code=204)
 
     @router.post("/projects")
     async def create_project(

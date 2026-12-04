@@ -49,7 +49,8 @@ async def resolve_project_id(
 
     Matches the web picker: an exact name match wins, otherwise the project is
     created, and a create that loses a race to the same name (409) reuses the
-    winner's project.
+    winner's project. Before creating, it asks the server whether the caller may
+    file into a new project, so a filing that would be refused creates nothing.
 
     :param client: HTTP client pointed at the Omnigent server.
     :param name: The project name, e.g. ``"nightly triage"``.
@@ -71,6 +72,10 @@ async def resolve_project_id(
     existing = await find()
     if existing is not None:
         return existing, False
+    check = await client.get("/v1/projects/new/filing-check", headers=headers, timeout=30.0)
+    # An older server without the check still refuses the filing itself.
+    if check.status_code >= 400 and check.status_code not in (404, 405):
+        raise ValueError(_refusal(check))
     created = await client.post(
         "/v1/projects", json={"name": trimmed}, headers=headers, timeout=30.0
     )

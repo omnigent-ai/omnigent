@@ -713,13 +713,23 @@ class _ProjectsClient(_RecordingClient):
         projects: list[dict[str, str]],
         *,
         create_status: int = 200,
+        check_status: int = 204,
         info: _Resp | None = None,
     ) -> None:
         super().__init__(info=info)
         self.projects = projects
         self.create_status = create_status
+        self.check_status = check_status
 
-    async def get(self, url: str, *, timeout: object = None) -> _Resp:
+    async def get(
+        self, url: str, *, headers: dict[str, str] | None = None, timeout: object = None
+    ) -> _Resp:
+        if url == "/v1/projects/new/filing-check":
+            self.calls.append(("GET", url, None))
+            if self.check_status >= 400:
+                refusal = {"error": {"message": "An agent can only use its own project"}}
+                return _Resp(status_code=self.check_status, body=refusal)
+            return _Resp(status_code=self.check_status)
         if url != "/v1/projects":
             return await super().get(url, timeout=timeout)
         self.calls.append(("GET", url, None))
@@ -779,6 +789,20 @@ async def test_project_name_is_sent_as_the_resolved_project_id(
     assert url.startswith("/v1/scheduled-tasks")
     assert body is not None and body["project_id"] == filed_into
     assert "project_name" not in body
+
+
+@pytest.mark.asyncio
+async def test_a_refused_filing_check_creates_no_project_and_sends_no_task() -> None:
+    client = _ProjectsClient([], check_status=403)
+    out = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_create",
+        json.dumps({**_REVIEW_FIELDS, "project_name": "Elsewhere"}),
+        server_client=client,
+    )
+    assert "An agent can only use its own project" in json.loads(out)["error"]
+    assert ("POST", "/v1/projects") not in [(verb, url) for verb, url, _ in client.calls]
+    assert not [url for _, url, _ in client.calls if url.startswith("/v1/scheduled-tasks")]
+    assert client.projects == []
 
 
 @pytest.mark.asyncio
