@@ -78,8 +78,10 @@ export function FactoryProjectPrMetrics({
   const rebuild = useMutation({
     mutationFn: () => rebuildFactoryMergedPrs(projectId),
     onMutate: () => client.cancelQueries({ queryKey: mergedKey, exact: true }),
-    // A refused or interrupted rebuild may have made the stored marker incomplete.
-    onSettled: () => client.resetQueries({ queryKey: mergedKey, exact: true }),
+    // Recheck an interrupted marker without delaying publication of a refusal.
+    onSettled: () => {
+      void client.resetQueries({ queryKey: mergedKey, exact: true });
+    },
   });
   const refused = denied(merged.error) || denied(stats.error) || denied(rebuild.error);
   useEffect(() => {
