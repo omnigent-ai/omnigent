@@ -766,12 +766,16 @@ describe("Factory project spend", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry spend" }));
     await screen.findByRole("button", { name: /Approximate spend/ });
     expect(reads()).toBe(4);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(reads()).toBe(5);
     fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
     await screen.findByText("Elsewhere");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(120_000);
     });
-    expect(reads()).toBe(4);
+    expect(reads()).toBe(5);
   });
 });
 
