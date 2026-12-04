@@ -1321,6 +1321,19 @@ def test_ticket_pages_and_multi_field_writes_use_one_cipher_batch(
     events = store.list_events(project, ticket.id)
     assert len(events.items) == 2
     assert cipher.calls == [("decrypt", 0, 2)]
+    for number in range(2):
+        store.append_event(
+            project, ticket.id, kind="output", payload={"file": number}, actor=PERSON
+        )
+    cipher.calls.clear()
+    outputs = store.list_events_of_kind(project, ticket.id, "output", limit=1)
+    assert [item.payload for item in outputs.items] == [{"file": 1}]
+    assert outputs.next_cursor is not None
+    assert cipher.calls == [("decrypt", 0, 2)]
+    remaining = store.list_events_of_kind(
+        project, ticket.id, "output", after=outputs.next_cursor, limit=1
+    )
+    assert [item.payload for item in remaining.items] == [{"file": 0}]
     cipher.damage = 0
     caplog.clear()
     with pytest.raises(envelope.EnvelopeDecodeError):

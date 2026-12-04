@@ -312,6 +312,11 @@ def create_projects_router(
                         code=ErrorCode.CONFLICT,
                     )
                 cleanup_users = await asyncio.to_thread(factory.project_cleanup_users, project)
+                if not await asyncio.to_thread(factory.prepare_project_deletion, project):
+                    raise OmnigentError(
+                        "Project cleanup is incomplete; retry deletion",
+                        code=ErrorCode.CONFLICT,
+                    )
         deleted = await asyncio.to_thread(project_store.delete, project_id, user_id=user_id)
         if not deleted:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)

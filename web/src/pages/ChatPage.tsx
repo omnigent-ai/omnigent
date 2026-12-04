@@ -117,6 +117,7 @@ import {
   returnPendingInitialPrompt,
   isTempConvId,
   retryConversationLoad,
+  sendHandedOffPrompt,
   type ChatState,
   type PendingInitialPrompt,
   type PendingUserMessage,
@@ -637,6 +638,10 @@ export function ChatPage() {
   const dispatchFirstMessage = useCallback(
     (prompt: PendingInitialPrompt, agent: string) => {
       if (!effectiveConvId) return;
+      if (prompt.pendingTempId !== undefined) {
+        sendHandedOffPrompt(effectiveConvId, prompt, agent);
+        return;
+      }
       const { send, sendSlashCommand } = useChatStore.getState();
       dispatchInitialPrompt(
         prompt,
@@ -1237,8 +1242,9 @@ export function ChatPage() {
       isTempConvId(effectiveConvId) &&
       activeConversationId !== null &&
       !isTempConvId(activeConversationId);
+    // A first message held on screen, such as a handed-off launch's, stays up through the load.
     if (
-      loadingConversation ||
+      (loadingConversation && !hasPendingInitialMessage) ||
       (activeConversationId !== effectiveConvId && !promotingTempConversation)
     )
       return <HydratingPlaceholder />;

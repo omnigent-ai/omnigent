@@ -67,6 +67,11 @@ SLACK_TS = external_id("slack_ts", r"[0-9]{1,12}\.[0-9]{1,8}", "1700000000.00010
 #: A session id in its public form, kept as an opaque token and never parsed.
 SESSION_ID = external_id("session_id", "[0-9A-Za-z_-]{1,64}", "0e5d2c9a7b8f4e3d9c1a2b3c4d5e6f70")
 
+#: An opaque id for one reply from a deployment's reply tool.
+REPLY_ID = external_id("reply_id", "[0-9a-z-]{1,64}", "reply-0e5d2c9a7b8f")
+#: An hourly marker prefix, padded so that keys sort by UTC hour.
+HOUR = KeyPart("hour", "h[0-9]{7}", "h0500000")
+
 
 @dataclass(frozen=True)
 class KeyFormat:
@@ -227,9 +232,18 @@ DOC_KINDS: dict[str, DocKind] = {
     "line_stats": DocKind(code=104, cap=5_000, key=key_format(GIT_SHA)),
     # A project's link to one Slack channel; its payload names the channel.
     "slack_binding": DocKind(code=105, cap=50, key=key_format(ID)),
-    # Binding, then the thread's or message's Slack timestamp.
+    # Binding, then the thread's Slack timestamp.
     "slack_thread": DocKind(code=106, cap=10_000, key=key_format(ID, SLACK_TS), ttl_days=30),
-    "slack_msg": DocKind(code=107, cap=20_000, key=key_format(ID, SLACK_TS), ttl_days=30),
+    # Two documents per reply, enough for 20 replies an hour over 30 days.
+    "slack_msg": DocKind(
+        code=107,
+        cap=30_000,
+        key=one_of(
+            key_format(literal("r"), REPLY_ID),
+            key_format(HOUR, SLACK_ID, SLACK_TS, REPLY_ID),
+        ),
+        ttl_days=30,
+    ),
     "mandate_proposal": DocKind(code=108, cap=50, key=key_format(ID)),
     # Keyed by the sha256 of the memory's path; the path is in the payload.
     "memory": DocKind(code=110, cap=1_000, key=key_format(HASH)),

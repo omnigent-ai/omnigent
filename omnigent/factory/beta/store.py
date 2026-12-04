@@ -116,6 +116,7 @@ from omnigent.factory.beta.kinds import (
     WorkQueue,
     key_format,
 )
+from omnigent.factory.beta.kpi_models import parse_revision
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
@@ -188,6 +189,14 @@ _T = TypeVar("_T")
 
 class BetaStoreError(ValueError):
     """A beta read or write the store refuses."""
+
+
+class BetaRevisionConflictError(BetaStoreError):
+    """A revision changed since the caller read it."""
+
+
+class _KpiHeadAdvanced(BetaRevisionConflictError):
+    """A missing KPI head appeared; replay the transaction before choosing a revision."""
 
 
 class BetaUnreadableCounterError(BetaStoreError):
@@ -339,6 +348,15 @@ class Claimed:
     """
 
     took_over: bool
+
+
+@dataclass(frozen=True)
+class DocReservation:
+    """Whether a document was created, already existed, or met a full marker prefix."""
+
+    created: bool
+    existing: dict[str, Any] | None = None
+    full: str | None = None
 
 
 @dataclass(frozen=True)
@@ -743,6 +761,10 @@ class SqlAlchemyBetaFactoryStore:
         """Close the beta pool's connections."""
         self._engine.dispose()
 
+    def now(self) -> float:
+        """The store's clock, used for feature timestamps as well as expiry."""
+        return self._clock()
+
     def get_user_scope(self, user_id: str | None) -> str | None:
         """Read the caller's stored scope, without creating one when it is missing.
 
@@ -808,11 +830,22 @@ class SqlAlchemyBetaFactoryStore:
 
     # ── Documents ───────────────────────────────────────────────────────────
 
-    def put_doc(self, project_id: str, kind: str, key: str, payload: dict[str, Any]) -> bool:
+    def put_doc(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        insert_only: bool = False,
+    ) -> bool:
         """Write a document, replacing one with the same key; ``False`` when gated off.
 
         A new key counts toward its kind's cap and :data:`PROJECT_DOC_CAP`. A claim, or
         a kind that holds one, is refused; :meth:`put_with_claim` writes those.
+
+        With ``insert_only``, an existing key is left untouched and returns False.
+        A concurrent insert replays the transaction and checks the key again.
 
         :raises BetaRateLimitError: When this pod's rate for (project, kind) is spent.
         :raises BetaCapError: When a new key would pass a cap. Don't retry it in a loop.
@@ -829,15 +862,131 @@ class SqlAlchemyBetaFactoryStore:
         self._take_write(workspace, project, kind, spec)
         now = int(self._clock())
 
-        def write(session: Session) -> None:
-            self._upsert(session, workspace, project, spec, raw_key, now, payload)
+        def write(session: Session) -> bool:
+            if (
+                insert_only
+                and session.execute(
+                    select(SqlBetaFactoryDoc.updated_at)
+                    .where(*_doc_pk(workspace, project, spec.code, raw_key))
+                    .with_for_update()
+                ).first()
+                is not None
+            ):
+                return False
+            self._upsert(
+                session, workspace, project, spec, raw_key, now, payload, insert_only=insert_only
+            )
+            return True
 
         try:
-            self._write("put_doc", write)
+            return self._write("put_doc", write)
         except BetaCapError as exc:
             _logger.warning("Refused a beta document over its cap: %s", exc)
             raise
-        return True
+
+    def append_kpi_revision(
+        self,
+        project_id: str,
+        head_key: str,
+        payload: dict[str, Any],
+        *,
+        base_revision: int | None = None,
+        replace_unreadable: bool = False,
+    ) -> dict[str, Any] | None:
+        """Append a KPI revision and advance its head in one transaction.
+
+        Lock the head before choosing the revision. A race to create the first head
+        retries the transaction, including the optional base revision check. Caps,
+        malformed heads and failed writes leave both documents unchanged.
+        """
+        project = _project(project_id)
+        head_spec = _doc_kind("kpi_head", project)
+        head_raw = _key(head_spec, head_key)
+        kind = "kpi_rev" if head_key == "project" else "role_kpi_rev"
+        spec = _doc_kind(kind, project)
+        _require_version(payload)
+        if base_revision is not None and (type(base_revision) is not int or base_revision < 0):
+            raise BetaStoreError("base_revision must be a non-negative integer")
+        if type(replace_unreadable) is not bool or (replace_unreadable and base_revision is None):
+            raise BetaStoreError("Replacing unreadable KPIs requires an explicit base_revision")
+        if not self._gate(project):
+            return None
+        workspace, now = current_workspace_id(), int(self._clock())
+        for name, item in ((kind, spec), ("kpi_head", head_spec)):
+            self._take_write(workspace, project, name, item)
+
+        def write(session: Session) -> dict[str, Any]:
+            row = session.execute(
+                select(*_DOC_COLUMNS)
+                .where(*_doc_pk(workspace, project, head_spec.code, head_raw))
+                .with_for_update()
+            ).first()
+            revision = 0
+            if row is not None:
+                doc = self._doc(project, "kpi_head", row)
+                if (
+                    doc is None
+                    or doc.payload.get("v") != 1
+                    or type(doc.payload.get("revision")) is not int
+                    or not 1 <= doc.payload["revision"] < 10**18
+                ):
+                    raise BetaStoreError("The KPI head cannot be read safely")
+                revision = doc.payload["revision"]
+            if base_revision is not None and base_revision != revision:
+                raise BetaRevisionConflictError("The KPIs changed; read them before saving again")
+            if revision:
+                current_key = str(revision) if kind == "kpi_rev" else f"{head_key}:{revision}"
+                current_row = session.execute(
+                    select(*_DOC_COLUMNS).where(
+                        *_doc_pk(workspace, project, spec.code, _key(spec, current_key))
+                    )
+                ).first()
+                current_doc = (
+                    self._doc(project, kind, current_row) if current_row is not None else None
+                )
+                if parse_revision(
+                    current_doc.payload if current_doc is not None else None, revision
+                ) is None and not (replace_unreadable and base_revision == revision):
+                    raise BetaRevisionConflictError(
+                        "The current KPI definitions cannot be read; set replace_unreadable=true "
+                        "with base_revision equal to the current revision to replace them"
+                    )
+            revision += 1
+            key = str(revision) if kind == "kpi_rev" else f"{head_key}:{revision}"
+            raw = _key(spec, key)
+            if (
+                session.execute(
+                    select(SqlBetaFactoryDoc.updated_at).where(
+                        *_doc_pk(workspace, project, spec.code, raw)
+                    )
+                ).first()
+                is not None
+            ):
+                if (
+                    row is None
+                    and session.execute(
+                        select(SqlBetaFactoryDoc.updated_at)
+                        .where(*_doc_pk(workspace, project, head_spec.code, head_raw))
+                        .with_for_update()
+                    ).first()
+                    is not None
+                ):
+                    raise _KpiHeadAdvanced("The KPIs changed; read them before saving again")
+                raise BetaStoreError("The next KPI revision already exists")
+            saved = {**payload, "revision": revision, "created_at": now}
+            self._upsert(session, workspace, project, spec, raw, now, saved, insert_only=True)
+            self._upsert(
+                session,
+                workspace,
+                project,
+                head_spec,
+                head_raw,
+                now,
+                {"v": 1, "revision": revision},
+            )
+            return saved
+
+        return self._write("append_kpi_revision", write)
 
     def get_doc(self, project_id: str, kind: str, key: str) -> Doc | None:
         """The document, or ``None`` when missing, permanently damaged or gated off.
@@ -946,6 +1095,93 @@ class SqlAlchemyBetaFactoryStore:
             return True
 
         return self._write("delete_doc", write)
+
+    def reserve_doc(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        marker: str,
+        limits: Sequence[tuple[str, int]],
+    ) -> DocReservation | None:
+        """Reserve a new key and its marker atomically, under the kind counter's lock.
+
+        An existing key returns its payload without writing. Each ``(prefix, most)``
+        limit counts marker keys only, bounded to ``most + 1`` rows. A full prefix
+        returns without writing either document. Both new documents count toward
+        the normal caps and expire under the kind's TTL. A closed gate returns None.
+        """
+        project = _project(project_id)
+        spec = _doc_kind(kind, project)
+        raw_key, raw_marker = _key(spec, key), _key(spec, marker)
+        _refuse_paired(kind)
+        _require_version(payload)
+        if raw_key == raw_marker:
+            raise BetaStoreError("a reservation's marker needs a key of its own")
+        for prefix, most in limits:
+            if not prefix or not _KEY_PREFIX.fullmatch(prefix) or not marker.startswith(prefix):
+                raise BetaStoreError("each limit counts a prefix of the marker's key")
+            if type(most) is not int or not 0 < most <= PAGE_MAX:
+                raise BetaStoreError(f"a limit allows from 1 to {PAGE_MAX} documents")
+        if not self._gate(project):
+            return None
+        workspace, now = current_workspace_id(), int(self._clock())
+        self._take_write(workspace, project, kind, spec)
+        pk = _doc_pk(workspace, project, spec.code, raw_key)
+
+        def write(session: Session) -> DocReservation:
+            self._lock_kind(session, workspace, project, spec, now)
+            row = session.execute(select(_RAW_DOC_PAYLOAD).where(*pk)).first()
+            if row is not None:
+                return DocReservation(created=False, existing=_readable(row[0]))
+            for prefix, most in limits:
+                if self._key_count(session, workspace, project, spec, prefix, most + 1) >= most:
+                    return DocReservation(created=False, full=prefix)
+            self._upsert(session, workspace, project, spec, raw_key, now, payload, exists=False)
+            self._upsert(session, workspace, project, spec, raw_marker, now, {"v": 1})
+            return DocReservation(created=True)
+
+        return self._write("reserve_doc", write)
+
+    def update_doc(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        change: Callable[[dict[str, Any]], dict[str, Any] | None],
+    ) -> bool:
+        """Change an existing payload under its row lock, keeping its original expiry.
+
+        The callback may run again after a transaction retry and must have no other
+        effect. None leaves the document alone. Missing or damaged documents are
+        left untouched. Returns whether it changed a document; False when gated off.
+        """
+        project = _project(project_id)
+        spec = _doc_kind(kind, project)
+        raw_key = _key(spec, key)
+        _refuse_paired(kind)
+        if not self._gate(project):
+            return False
+        workspace, now = current_workspace_id(), int(self._clock())
+        self._take_write(workspace, project, kind, spec)
+        pk = _doc_pk(workspace, project, spec.code, raw_key)
+
+        def write(session: Session) -> bool:
+            current = _locked_payload(session, pk)
+            if not current:
+                return False
+            changed = change(current)
+            if changed is None:
+                return False
+            _require_version(changed)
+            session.execute(
+                update(SqlBetaFactoryDoc).where(*pk).values(payload=changed, updated_at=now)
+            )
+            return True
+
+        return self._write("update_doc", write)
 
     # ── Documents that hold a workspace-wide claim ──────────────────────────
 
@@ -2391,15 +2627,19 @@ class SqlAlchemyBetaFactoryStore:
         now: int,
         payload: dict[str, Any],
         *,
+        insert_only: bool = False,
         exists: bool | None = None,
     ) -> None:
-        """Replace *key*'s document without reading its payload, counting a new key.
+        """Write a document, counting new keys.
 
+        :param insert_only: Insert without looking up or replacing an existing row.
         :param exists: Whether the caller found the row when it locked it; ``None``
-            looks the row up here.
+            looks the row up here unless *insert_only* is set.
         """
         pk = _doc_pk(workspace, project, spec.code, key)
-        if exists is None:
+        if insert_only:
+            exists = False
+        elif exists is None:
             found = session.execute(
                 select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
             ).first()
@@ -2422,6 +2662,40 @@ class SqlAlchemyBetaFactoryStore:
                 **values,
             )
         )
+
+    def _lock_kind(
+        self, session: Session, workspace: int, project: str, spec: DocKind, now: int
+    ) -> None:
+        """Lock the kind counter, creating it at zero if this is its first write."""
+        key = spec.code.to_bytes(2, "big")
+        pk = _doc_pk(workspace, project, COUNTER_KIND_CODE, key)
+        found = session.execute(
+            select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
+        ).first()
+        if found is None:
+            # A competing insert loses its unique-key race and _write retries it.
+            self._move_counter(session, workspace, project, key, 0, spec.cap, now)
+
+    @staticmethod
+    def _key_count(
+        session: Session, workspace: int, project: str, spec: DocKind, prefix: str, limit: int
+    ) -> int:
+        """Count a bounded primary-key range without loading any payloads."""
+        docs = SqlBetaFactoryDoc
+        rows = session.execute(
+            select(docs.doc_key)
+            .prefix_with(_HINT, dialect="mysql")
+            .with_hint(docs, "FORCE INDEX (PRIMARY)", "mysql")
+            .where(
+                docs.workspace_id == workspace,
+                docs.project_id == project,
+                docs.kind == spec.code,
+                docs.doc_key >= prefix.encode(),
+                docs.doc_key < _past_prefix(prefix),
+            )
+            .limit(limit)
+        )
+        return len(rows.all())
 
     def _count(
         self,
@@ -2581,7 +2855,7 @@ class SqlAlchemyBetaFactoryStore:
         for attempt in (0, 1):
             try:
                 return run_write_transaction(self._session_immediate, operation, callback)
-            except IntegrityError:
+            except (IntegrityError, _KpiHeadAdvanced):
                 if attempt:
                     raise
             except EnvelopeSizeError as exc:
