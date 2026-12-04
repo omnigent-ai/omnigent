@@ -7,6 +7,7 @@ import time
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -160,8 +161,9 @@ def test_costs_keep_their_workspace_and_day_and_a_full_buffer_drops_the_rest(
     for root in ("other", "third"):
         buffer.add(_delta(project, 1.0, root=root))
     buffer.add(_delta(project, float("nan")))
+    buffer.add(_delta(project, 1e308))
     buffer.add(_delta(project, 1.0, root="not a session id"))
-    assert buffer.dropped == 4
+    assert buffer.dropped == 5
     assert sum("Dropped Factory cost" in record.message for record in caplog.records) == 1
     # Flushed the next day, each total still goes to the day it was buffered.
     clock.now += 86_400
@@ -235,9 +237,13 @@ def test_a_shared_members_cost_counts_while_the_project_owner_has_factory_on(
         runtime._may_be_enabled = lambda: False
     buffer = CostBuffer(runtime, clock=clock, start=False)
     runtime._stores["cost_buffer"] = buffer
-    # The session hook checks the session's own owner before its callbacks run, so this
-    # cost goes to the callback directly.
-    cost.record(runtime, _delta(project, 0.25, owner="shared-member"))
+    # The hook checks the project owner's flag; the member's flag stays off.
+    event = _delta(project, 0.25, owner="shared-member")
+    if case == "counted":
+        runtime.start_beta_hooks()
+        runtime.cost_delta(event.conversation, event.owner_id, event.delta_usd)
+    else:
+        cost.record(runtime, event)
     with recorded_statements(db_uri, engines=[store._engine]) as statements:
         written = buffer.flush()
     key = total_key(day_of(clock.now), "root")
@@ -289,33 +295,28 @@ def test_totals_past_the_write_rate_wait_for_the_next_flush(
 
 
 def test_costs_that_arrive_during_a_flush_keep_the_buffer_within_its_limit(
-    runtime: FactoryRuntime,
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    clock: FakeClock,
-    monkeypatch: pytest.MonkeyPatch,
+    project: str, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The write rate allows two totals, and two other totals use it up. The clock stays
-    # still until the end, so each flush until then defers every total it takes.
-    slow = replace(COST_DAY, writes_per_second=1.0, burst=2)
-    monkeypatch.setitem(kinds.DOC_KINDS, "cost_day", slow)
-    day = day_of(clock.now)
-    store.add_to_totals(project, "cost_day", {total_key(day, r): 1 for r in "xy"}, field="micros")
+    runtime: Any = SimpleNamespace()
     buffer = CostBuffer(runtime, capacity=2, clock=clock, start=False)
-    add_to_totals = store.add_to_totals
+    written: list[dict[str, int]] = []
+
+    def save(_workspace: int, _project: str, amounts: dict[str, int]) -> Additions:
+        written.append(dict(amounts))
+        return Additions(added=tuple(amounts))
 
     def flush_while_costs_arrive(*roots: str) -> int:
-        """Flush, and add a cost of one micro-dollar for each root while the write waits."""
+        """Defer the flush while costs for existing and new totals arrive."""
         entered, release = threading.Event(), threading.Event()
 
-        def blocked(project_id: str, kind: str, amounts: Any, *, field: str) -> Any:
+        def blocked(_workspace: int, _project: str, amounts: dict[str, int]) -> Additions:
             entered.set()
             assert release.wait(10)
-            return add_to_totals(project_id, kind, amounts, field=field)
+            return Additions(deferred=tuple(amounts))
 
-        monkeypatch.setattr(store, "add_to_totals", blocked)
-        written: list[int] = []
-        running = threading.Thread(target=lambda: written.append(buffer.flush()))
+        monkeypatch.setattr(buffer, "_write", blocked)
+        results: list[int] = []
+        running = threading.Thread(target=lambda: results.append(buffer.flush()))
         running.start()
         try:
             assert entered.wait(10)
@@ -324,26 +325,66 @@ def test_costs_that_arrive_during_a_flush_keep_the_buffer_within_its_limit(
         finally:
             release.set()
             running.join(timeout=10)
-            monkeypatch.setattr(store, "add_to_totals", add_to_totals)
+            monkeypatch.setattr(buffer, "_write", save)
         assert not running.is_alive()
-        return written[0]
+        return results[0]
 
     def held() -> dict[str, int]:
         return {total.root: micros for total, micros in buffer._totals.items()}
 
     buffer.add(_delta(project, 0.000001, root="a"))
     buffer.add(_delta(project, 0.000001, root="b"))
-    # The flush holds both totals, so the two new totals that arrive meanwhile don't fit
-    # and are counted. A cost for a total the flush holds is still added.
     assert flush_while_costs_arrive("c", "d", "a") == 0
     assert held() == {"a": 2, "b": 1} and buffer.dropped == 2
-    # Doing it again doesn't grow the buffer either.
     assert flush_while_costs_arrive("e", "f") == 0
     assert held() == {"a": 2, "b": 1} and buffer.dropped == 4
-    clock.now += 2
     assert buffer.flush() == 2 and held() == {}
-    micros = [_micros(store, project, total_key(day, root)) for root in "abcdef"]
-    assert micros == [2, 1, None, None, None, None]
+    day = day_of(clock.now)
+    assert written == [{total_key(day, "a"): 2, total_key(day, "b"): 1}]
+
+
+def test_periodic_flush_continues_after_a_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    runtime: Any = SimpleNamespace()
+    buffer = CostBuffer(runtime, start=False)
+    stops = iter((False, False, True))
+    calls: list[int] = []
+
+    def flush() -> int:
+        calls.append(len(calls) + 1)
+        if len(calls) == 1:
+            raise RuntimeError("temporary flush failure")
+        return 0
+
+    monkeypatch.setattr(buffer._stop, "wait", lambda _seconds: next(stops))
+    monkeypatch.setattr(buffer, "flush", flush)
+    buffer._run()
+    assert calls == [1, 2]
+    assert "A Factory cost flush failed" in caplog.text
+
+
+def test_flush_splits_one_more_than_the_batch_limit_without_losing_amounts(
+    project: str, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime: Any = SimpleNamespace()
+    buffer = CostBuffer(runtime, clock=clock, start=False)
+    batches: list[dict[str, int]] = []
+
+    def save(_workspace: int, _project: str, amounts: dict[str, int]) -> Additions:
+        batches.append(dict(amounts))
+        return Additions(added=tuple(amounts))
+
+    monkeypatch.setattr(buffer, "_write", save)
+    expected = {}
+    for index in range(ADD_MAX + 1):
+        root = f"root-{index}"
+        buffer.add(_delta(project, (index + 1) / 1_000_000, root=root))
+        expected[total_key(day_of(clock.now), root)] = index + 1
+    assert buffer.flush() == ADD_MAX + 1
+    assert [len(batch) for batch in batches] == [ADD_MAX, 1]
+    assert {key: micros for batch in batches for key, micros in batch.items()} == expected
+    assert buffer.flush() == 0 and buffer.dropped == 0
 
 
 def test_the_registered_callback_buffers_integer_micros_for_the_flush(
@@ -362,13 +403,19 @@ def test_the_registered_callback_buffers_integer_micros_for_the_flush(
 
 
 def test_shutdown_writes_what_is_buffered(
-    runtime: FactoryRuntime, store: SqlAlchemyBetaFactoryStore, project: str
+    runtime: FactoryRuntime,
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    clock.now = day_of(clock.now) * 86_400
+    monkeypatch.setattr(cost, "CostBuffer", lambda runtime: CostBuffer(runtime, clock=clock))
     runtime.start_beta_hooks()
     runtime.cost_delta(_delta(project).conversation, None, 0.25)
     buffer = runtime._stores["cost_buffer"]
     assert isinstance(buffer, CostBuffer) and buffer._thread.is_alive()
-    day = day_of(time.time())
+    day = day_of(clock.now)
     runtime.close()
     assert not buffer._thread.is_alive()
     assert _micros(store, project, total_key(day, "root")) == 250_000
@@ -382,42 +429,46 @@ def test_shutdown_writes_what_is_buffered(
 
 
 def test_a_flush_running_at_shutdown_and_the_last_flush_write_each_amount_once(
-    runtime: FactoryRuntime,
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    clock: FakeClock,
-    monkeypatch: pytest.MonkeyPatch,
+    project: str, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    runtime: Any = SimpleNamespace()
     buffer = CostBuffer(runtime, clock=clock, start=False)
-    entered, release = threading.Event(), threading.Event()
-    add_to_totals = store.add_to_totals
+    entered, release, closing_entered = threading.Event(), threading.Event(), threading.Event()
     calls: list[dict[str, int]] = []
 
-    def blocked(project_id: str, kind: str, amounts: Any, *, field: str) -> Any:
+    def blocked(_workspace: int, _project: str, amounts: dict[str, int]) -> Additions:
         calls.append(dict(amounts))
         if len(calls) == 1:
             entered.set()
             assert release.wait(10)
-        return add_to_totals(project_id, kind, amounts, field=field)
+        return Additions(added=tuple(amounts))
 
-    monkeypatch.setattr(store, "add_to_totals", blocked)
+    monkeypatch.setattr(buffer, "_write", blocked)
     buffer.add(_delta(project, 0.000001))
     running = threading.Thread(target=buffer.flush)
     running.start()
     assert entered.wait(10)
-    # Costs that arrive during that flush are left for the next one.
     buffer.add(_delta(project, 0.000002))
+    flush = buffer.flush
+
+    def final_flush() -> int:
+        closing_entered.set()
+        return flush()
+
+    monkeypatch.setattr(buffer, "flush", final_flush)
     closing = threading.Thread(target=buffer.close)
     closing.start()
-    closing.join(timeout=0.3)
-    assert closing.is_alive(), "the last flush waits for the running one"
-    release.set()
-    running.join(timeout=10)
-    closing.join(timeout=10)
+    try:
+        assert closing_entered.wait(10)
+        closing.join(timeout=0.3)
+        assert closing.is_alive(), "the last flush waits for the running one"
+    finally:
+        release.set()
+        running.join(timeout=10)
+        closing.join(timeout=10)
     assert not running.is_alive() and not closing.is_alive()
     key = total_key(day_of(clock.now), "root")
     assert calls == [{key: 1}, {key: 2}]
-    assert _micros(store, project, key) == 3
 
 
 def test_a_callback_waiting_for_the_store_lock_cannot_restart_a_closed_buffer(
@@ -472,7 +523,13 @@ def test_two_servers_adding_to_one_total_lose_neither_addition(
     )
     if existing:
         store.add_to_totals(project, "cost_day", {key: 1}, field="micros")
-    locked, release = threading.Event(), threading.Event()
+    locked, release, attempted = threading.Event(), threading.Event(), threading.Event()
+
+    def before_second_write(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if threading.current_thread().name == "second-cost-writer" and (
+            "beta_factory_docs" in statement or "BEGIN IMMEDIATE" in statement
+        ):
+            attempted.set()
 
     def pause_after_the_locked_read(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
         if not locked.is_set() and "FROM beta_factory_docs" in statement:
@@ -488,12 +545,16 @@ def test_two_servers_adding_to_one_total_lose_neither_addition(
             results[name] = exc
 
     sa.event.listen(store._engine, "after_cursor_execute", pause_after_the_locked_read)
+    sa.event.listen(other._engine, "before_cursor_execute", before_second_write)
     try:
         first = threading.Thread(target=add, args=("first", store, 100))
         first.start()
         assert locked.wait(10)
-        second = threading.Thread(target=add, args=("second", other, 20))
+        second = threading.Thread(
+            target=add, args=("second", other, 20), name="second-cost-writer"
+        )
         second.start()
+        assert attempted.wait(10)
         second.join(timeout=0.3)
         if existing:
             assert second.is_alive(), "the second server waits for the first one's lock"
@@ -503,6 +564,7 @@ def test_two_servers_adding_to_one_total_lose_neither_addition(
     finally:
         release.set()
         sa.event.remove(store._engine, "after_cursor_execute", pause_after_the_locked_read)
+        sa.event.remove(other._engine, "before_cursor_execute", before_second_write)
         other.close()
     assert results == {"first": Additions(added=(key,)), "second": Additions(added=(key,))}
     assert _micros(store, project, key) == 120 + int(existing)

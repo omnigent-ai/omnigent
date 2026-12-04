@@ -19,7 +19,7 @@ from fastapi import FastAPI
 
 from omnigent.db.account_authority import account_authority_scope, current_account_user
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, MessageData, NewConversationItem
 from omnigent.factory.beta import tools as beta_tools
 from omnigent.factory.notifications import FactoryNotifications
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
@@ -550,8 +550,16 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
     runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
-    from omnigent.factory.ticket_store import EventActor
-    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.factory.ticket_store import (
+        NOTIFICATION_BATCH_PENDING,
+        NOTIFICATION_QUEUED,
+        EventActor,
+        notification_batch,
+    )
+    from omnigent.stores.conversation_store import (
+        PENDING_INPUT_RESPONSE_ID,
+        PROJECT_IDENTITY_LABEL_KEY,
+    )
 
     class OwnerFlags(FeatureFlags):
         def enabled(self, feature: Feature) -> bool:
@@ -563,13 +571,13 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
             return super().enabled_for(feature, user_id)
 
     workers: list[FactoryNotifications] = []
-    delivered: list[str] = []
+    delivered: list[tuple[str, str | None, str, str]] = []
 
     async def idle(worker: FactoryNotifications) -> None:
         workers.append(worker)
 
     async def deliver(session: Conversation, text: str, **kwargs: Any) -> bool:
-        delivered.append(session.id)
+        delivered.append((session.id, kwargs["automatic"], text, kwargs["stable_id"]))
         return True
 
     monkeypatch.setattr(FactoryNotifications, "_run", idle)
@@ -579,6 +587,7 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
     async with app.router.lifespan_context(app):
         await asyncio.sleep(0)
         [worker] = workers
+        actual_deliver = worker._deliver
         monkeypatch.setattr(worker, "_deliver", deliver)
         factory = app.state.factory
         project_id = "1234567890abcdef1234567890abcdef"
@@ -586,15 +595,19 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
         store = SqlAlchemyConversationStore(db_uri)
         session = store.create_conversation(
-            project_id=project_id, labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+            project_id=project_id,
+            labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+            agent_id=uuid.uuid4().hex,
+            runner_id="factory-runner",
         )
         assert factory.identities.set_active_session(project_id, LEAD_IDENTITY_UUID, session.id)
-        factory.tickets.create_ticket(
+        ticket = factory.tickets.create_ticket(
             project_id,
             title="Check the fix",
             description="",
             stage_id="open",
             actor=EventActor(None),
+            payload={"title": "Check the fix"},
             events=[("comment", {"text": "@Lead please check"})],
         )
         assert factory_enabled(app.state.feature_flags) is False
@@ -605,4 +618,83 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         assert statements == [] and delivered == []
         app.state.factory_background_gate = True
         await worker.run_pass()
-        assert delivered == [session.id]
+        assert len(delivered) == 1 and delivered[0][1] is None
+        assert "@Lead please check" in delivered[0][2]
+        assert all(
+            "notification_batch" not in event.payload
+            for event in factory.tickets.list_events(project_id, ticket.id).items
+        )
+        app.state.feature_flags = OwnerFlags(frozenset({Feature.FACTORY_DIGEST_WRITES}))
+        await worker.run_pass()
+        mention_handoff, creation_digest = delivered
+        assert mention_handoff[:2] == (session.id, None)
+        assert "@Lead please check" in mention_handoff[2]
+        assert creation_digest[:2] == (session.id, "ticket_update")
+        assert "Ticket activity for you as the project's router" in creation_digest[2]
+        assert "Check the fix" in creation_digest[2]
+        assert mention_handoff[3] and creation_digest[3]
+        assert mention_handoff[3] != creation_digest[3]
+        await worker.run_pass()
+        replica = FactoryNotifications(factory, deliver)
+        await replica.run_pass()
+        assert delivered == [mention_handoff, creation_digest]
+
+        # Exercise the real Factory adapter with a reachable router and a full saved queue.
+        monkeypatch.setattr(worker, "_deliver", actual_deliver)
+        monkeypatch.setattr(app.state, "tunnel_registry", {"factory-runner": object()})
+        inputs = app.state.session_inputs
+        assert inputs is not None
+
+        async def hold(*_args):
+            await asyncio.Future()
+
+        monkeypatch.setattr(inputs, "dispatch", hold)
+        store.append(
+            session.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    stable_id=f"{number:032x}",
+                    status="in_progress",
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": "Waiting"}]
+                    ),
+                )
+                for number in range(100)
+            ],
+        )
+        waiting = factory.tickets.create_ticket(
+            project_id,
+            title="Wait for capacity",
+            description="",
+            stage_id="open",
+            actor=EventActor(None),
+            payload={"title": "Wait for capacity"},
+        )
+        await worker.run_pass()
+        [event] = factory.tickets.list_events(project_id, waiting.id).items
+        assert event.notification_state == NOTIFICATION_BATCH_PENDING
+        batch = notification_batch(event)
+        assert store.get_item(session.id, batch.input_id) is None
+        assert len(store.list_pending_inputs(session.id)) == 100
+        store.append(
+            session.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="received",
+                    stable_id="0" * 32,
+                    replaces_pending_id="0" * 32,
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": "Waiting"}]
+                    ),
+                )
+            ],
+        )
+        retry = FactoryNotifications(factory, actual_deliver, batch_writes_enabled=lambda: True)
+        await retry.run_pass()
+        [settled] = factory.tickets.list_events(project_id, waiting.id).items
+        assert settled.notification_state == NOTIFICATION_QUEUED
+        saved = store.get_item(session.id, batch.input_id)
+        assert saved is not None and saved.data.startup_options.automatic == "ticket_update"

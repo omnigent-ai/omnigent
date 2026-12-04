@@ -496,7 +496,8 @@ guide](../modal/README.md#git-credentials-private-repositories).
   pause/resume lifecycle because the workspace survives and Omnigent can
   wake it on the next message. Daytona's 15-minute provider default is
   disabled in Omnigent instead, because Daytona auto-stop would otherwise
-  kill the host between turns.
+  kill the host between turns; `sandbox.daytona.auto_stop_minutes` opts in
+  to a longer Daytona idle stop.
 - **Managed resume.** Paused or stopped server-managed Islo sandboxes can
   resume in place under the same sandbox id and workspace. Session delete
   still deletes the sandbox. This resume path is what wakes a 15-minute

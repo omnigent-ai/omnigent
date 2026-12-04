@@ -63,6 +63,7 @@ import {
 import { conversationDisplayLabel, UNTITLED_CONVERSATION_LABEL } from "./sidebarNav";
 import { useSessionAgent } from "@/hooks/useAgents";
 import { useOpenSessionRow } from "@/hooks/useOpenSessionRow";
+import { useStableCallback } from "@/hooks/useStableCallback";
 import type { Session, SessionStatus } from "@/lib/types";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import { useFloatingComposerSupport } from "@/hooks/useFloatingComposerSupport";
@@ -2391,6 +2392,9 @@ function AppShellImpl() {
   // embedded build we claim the chord ahead of any host-page ⌘K listener.
   // Bound here where the palette's open-state lives.
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  // The palette only calls these from events; one identity keeps the memoized overlays still.
+  const paletteToggleLeftSidebar = useStableCallback(toggleLeftSidebar);
+  const paletteToggleRightPanel = useStableCallback(toggleRightPanel);
   const [sessionSearch, setSessionSearch] = useState(false);
   // The palette replaces the theme and feature-flag pickers rather than stacking on them.
   useEffect(() => {
@@ -4201,8 +4205,8 @@ function AppShellImpl() {
             sessionSearch={sessionSearch}
             commandPaletteOpen={commandPaletteOpen}
             setCommandPaletteOpen={setCommandPaletteOpen}
-            toggleLeftSidebar={toggleLeftSidebar}
-            toggleRightPanel={toggleRightPanel}
+            toggleLeftSidebar={paletteToggleLeftSidebar}
+            toggleRightPanel={paletteToggleRightPanel}
             goToSession={handleGoToSession}
             gridRoute={gridRoute}
             serverConversationId={serverConversationId}

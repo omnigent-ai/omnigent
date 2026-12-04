@@ -37,10 +37,12 @@ from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     ManagedStartupInputs,
     StartupInputContext,
+    restore_pending_inputs,
     wake_startup_worker,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
@@ -1112,6 +1114,32 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
         retry = await env.client.post(f"/v1/sessions/{session_id}/events", json=event)
         assert retry.json() == response.json()
         texts.append(text)
+    from starlette.datastructures import Headers
+
+    stable_id = "a" * 32
+    automatic_text = "Automatic ticket activity"
+    automatic = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "stable_id": stable_id,
+            "content": [{"type": "input_text", "text": automatic_text}],
+        },
+    )
+    for _ in range(2):
+        await env.app.state.startup_inputs.enqueue(
+            session_id,
+            automatic,
+            user_id="local",
+            headers=Headers(),
+            first=False,
+            automatic="ticket_update",
+        )
+    texts.append(automatic_text)
+    pending = env.conv_store.list_pending_inputs(session_id)
+    assert len(pending) == len(texts)
+    assert pending[-1].id == stable_id and pending[-1].created_by == "local"
+    assert pending[-1].data.startup_options.automatic == "ticket_update"
     snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["host_id"] is None and snapshot["runner_id"] is None
     assert [item["content"][-1]["text"] for item in snapshot["pending_inputs"]] == texts
@@ -1649,7 +1677,7 @@ async def test_registration_timeout_fences_prompt_before_provider_hint(
         name="late-host",
         user_id="local",
         token="launch-token",
-        token_expires_at=2**31,
+        token_expires_at=2**31 - 1,
         provider=fake.provider,
         sandbox_id="late-sandbox",
     )
@@ -1881,6 +1909,61 @@ async def test_refused_input_does_not_hold_back_the_next_one(
         assert env.conv_store.list_pending_inputs(session_id) == []
     finally:
         await runner.aclose()
+
+
+@pytest.mark.parametrize("same_item_id", [False, True])
+async def test_restore_does_not_requeue_an_input_received_after_listing(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, same_item_id: bool
+) -> None:
+    """A receipt that commits before restore records its list result stays settled."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation(agent_id=uuid4().hex).id
+    stable_id = uuid4().hex
+    data = MessageData(role="user", content=_INPUT["data"]["content"])
+    store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                stable_id=stable_id,
+                status="incomplete",
+                data=data,
+            )
+        ],
+    )
+    pending_id = pending_inputs.record(session_id, _INPUT["data"]["content"], stable_id=stable_id)
+    list_pending = store.list_pending_inputs
+
+    def receipt_after_listing(session_id: str):
+        items = list_pending(session_id)
+        assert len(items) == 1 and items[0].status == "incomplete"
+        drained = pending_inputs.resolve_oldest(session_id, hold=True)
+        assert drained is not None
+        store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="received",
+                    stable_id=stable_id if same_item_id else uuid4().hex,
+                    replaces_pending_id=stable_id,
+                    data=data,
+                )
+            ],
+        )
+        pending_inputs.release(session_id, drained)
+        assert list_pending(session_id) == []
+        assert pending_inputs.snapshot_for(session_id) == []
+        return items
+
+    monkeypatch.setattr(store, "list_pending_inputs", receipt_after_listing)
+    try:
+        await restore_pending_inputs(store, session_id)
+        assert list_pending(session_id) == []
+        assert pending_inputs.snapshot_for(session_id) == []
+    finally:
+        pending_inputs.resolve(session_id, pending_id)
 
 
 async def test_native_receipt_wakes_the_host_worker(

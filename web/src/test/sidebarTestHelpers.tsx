@@ -30,9 +30,11 @@ export function renderSidebar(
     info?: ServerInfo;
     /** Rendered inside the router after the sidebar, e.g. a location probe. */
     children?: ReactNode;
+    queryClient?: QueryClient;
   } = {},
 ) {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const qc =
+    props.queryClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const info =
     props.info ??
     (props.features ? { ...FALLBACK_SERVER_INFO, features: props.features } : "loading");

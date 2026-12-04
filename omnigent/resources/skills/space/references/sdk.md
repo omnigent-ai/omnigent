@@ -304,8 +304,9 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
 
 ## Behaviour
 
-- **Watching a collection.** `watch` polls the first page every `intervalMs` (default 2000, at least 1000) and
-  calls the listener with `loading`, then `live`. A `live` snapshot marked `cached: true` is the page an earlier
+- **Watching a collection.** `watch` re-reads the first page when its collection changes (checked every few
+  seconds) and at least every 60 s. `intervalMs` (default 2000, at least 1000) is the polling cadence on hosts
+  without change checks. It calls the listener with `loading`, then `live`. A `live` snapshot marked `cached: true` is the page an earlier
   load read: show it at once, and let the fresh read replace it. Do not create or change records because
   something is missing from it. After failed reads `status` is `reconnecting` or `stale`, and the last items stay.
   `watch` is not an async iterator.

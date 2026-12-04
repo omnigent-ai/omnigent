@@ -432,10 +432,28 @@ const PAGE_SCRIPT = `
   const revision = (key, doc) => key === "eval" ? null : doc && doc.value.plan ? doc.value.plan.revision ?? null : null;
   const binding = (key, doc) => recordBinding(doc, revision(key, doc));
   const sameBinding = (key, original, doc) => sameRecordBinding(original, doc, revision(key, doc));
+  // Stopped only when this page's newest check has finished AND a read of the queue started after
+  // that finish still shows it evaluating. A verdict saved meanwhile is loaded and shown instead.
+  const stopChecks = new Map();
+  function checkStopped(queue) {
+    const last = tools.latestAction(["evaluate_queue"], (action) => !action.params || !action.params.queue_id || action.params.queue_id === queue.id);
+    if (!last || OPEN.includes(last.status)) return false;
+    const key = queue.id + ":" + last.id;
+    if (!stopChecks.has(key)) {
+      stopChecks.set(key, "pending");
+      cols.queues.get(queue.id).then((fresh) => {
+        if (fresh && fresh.value.stage === "evaluating") stopChecks.set(key, "stopped");
+        else { stopChecks.set(key, "moved"); if (fresh) setLocal("queues", fresh); }
+        scheduleRender();
+      }, () => { stopChecks.delete(key); setTimeout(scheduleRender, 1000); });
+    }
+    return stopChecks.get(key) === "stopped";
+  }
   function preStartRetryBlock(key, original) {
     const doc = current();
     if (original && !sameBinding(key, original, doc)) return "The target or plan changed.";
-    const allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
+    if (key === "eval" && doc && doc.value.stage === "evaluating" && !checkStopped(doc)) return "The check is still running, or its status is not known yet.";
+    const allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
     const evaluationRecovery = key === "eval" && unresolved.has(key) && doc && doc.value.stage === "planned";
     if (!doc || (!allowed.includes(doc.value.stage) && !evaluationRecovery)) return "The queue moved past this step.";
     if (["eval", "rev", "go"].some((other) => other !== key && busy.has(other))) return "Another request is being sent.";
@@ -459,7 +477,8 @@ const PAGE_SCRIPT = `
     const bound = pre ? original || binding(key, current()) : null;
     if (pre && (!sameBinding(key, bound, current()) || protectedBusy())) return Promise.resolve(null);
     if (pre) {
-      const doc = current(), allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
+      const doc = current(), allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
+      if (key === "eval" && doc.value.stage === "evaluating" && !checkStopped(doc)) { errs.set(key, { message: "The check is still running, or its status is not known yet." }); scheduleRender(); return Promise.resolve(null); }
       if (!allowed.includes(doc.value.stage) || (["go", "rev"].includes(key) && (!doc.value.plan || !isNum(doc.value.plan.revision) || doc.value.plan.revision < 1))) { errs.set(key, { message: "Review the current plan before continuing." }); scheduleRender(); return Promise.resolve(null); }
     }
     return tools.act(key, name, params, undefined, after, false, bound);
@@ -656,6 +675,8 @@ const PAGE_SCRIPT = `
       if (pre) {
         if (v.stage === "new" || v.stage === "not_feasible") out.push(h("section", { class: "card stack" }, h("h3", {}, "Check the queue"), h("p", {}, "Check tracker access, repository, test command, and a sample issue before planning."), field("context", { multiline: true, placeholder: "Repository, query, test command, or context (optional)", "data-omnigent-requires": "action" }), h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending, onclick: () => request("eval", "evaluate_queue", Object.assign({ queue_id: c.id }, (drafts.context || "").trim() ? { context: drafts.context.trim() } : {}), undefined, binding("eval", c)) }, "Evaluate")));
         if (v.stage === "planned") out.push(h("section", { class: "card stack attn-soft attn-target" }, h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && isNum(v.plan.revision) ? " · revision " + v.plan.revision : "")), badge("Waiting for your go", "warn")), (!v.plan || !isNum(v.plan.revision) || v.plan.revision < 1) ? h("p", { class: "error" }, "This plan needs a revision before it can be approved or revised. Ask the agent to update it.") : null, h("p", { class: "t" }, v.plan && v.plan.summary || "Review the plan before starting."), v.plan && v.plan.markdown ? md(v.plan.markdown) : null, v.plan && isNum(v.plan.interval_s) ? h("p", {}, "Schedule: " + cadence(v.plan.interval_s)) : null, h("h4", {}, "Your call"), field("feedback", { multiline: true, placeholder: "Feedback, or leave blank and press Go", "data-omnigent-requires": "action" }), h("div", { class: "row" }, h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision) || v.plan.revision < 1, onclick: () => { const text = (drafts.feedback || "").trim(); const params = { queue_id: c.id }; if (v.plan && isNum(v.plan.revision)) params.plan_revision = v.plan.revision; if (text) params.note = text; return request("go", "start_queue", params, () => addFeedback(c, text || "Go", "go", "feedback"), binding("go", c)); } }, "Go: start the burndown"), h("button", { type: "button", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision) || v.plan.revision < 1, onclick: () => { const text = (drafts.feedback || "").trim(); if (!text) { errs.set("rev", { message: "Enter feedback before revising the plan." }); scheduleRender(); return; } return request("rev", "revise_plan", { queue_id: c.id, plan_revision: v.plan && v.plan.revision, feedback: text }, () => addFeedback(c, text, "feedback", "feedback"), binding("rev", c)); } }, "Revise plan"), discardControl(c, pending))));
+        if (v.stage === "evaluating" && !pending && !checkStopped(c)) out.push(h("p", { class: "sub small-text", role: "status" }, "The check is still running, or its status is not known yet."));
+        if (v.stage === "evaluating" && !pending && checkStopped(c)) out.push(h("section", { class: "card stack attn-soft" }, h("h3", {}, "The check did not finish"), h("p", {}, "No check is running, and this queue has no verdict yet. Check again, with anything the agent missed."), field("context", { multiline: true, placeholder: "Repository, query, test command, or context (optional)", "data-omnigent-requires": "action" }), h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", onclick: () => request("eval", "evaluate_queue", Object.assign({ queue_id: c.id }, (drafts.context || "").trim() ? { context: drafts.context.trim() } : {}), undefined, binding("eval", c)) }, "Check again")));
         if (["new", "not_feasible"].includes(v.stage)) out.push(discardControl(c, pending));
         out.push(errLine("discard"));
       } else {
@@ -702,13 +723,21 @@ export const BUG_BURNDOWN_GUIDE = [
   "",
   "Scan recent session titles and short histories; write up to five distinct repository and label/filter pairs to `suggestions`, each with `title`, `description`, `query` (repository and filter), and `status: open`, plus evidence. Ask for missing information instead of guessing. For the selected queue check that the issue tracker is readable using connected tools and MCP servers, the repository is available, its test command runs, and a sample matching issue has enough detail to attempt reproduction. Running the existing test command in a disposable local environment is allowed; make no tracked or shared changes. Record structured `feasibility.check_details` entries with `label`, `status` (pass, warn or fail) and a concise `note`; retain `checks` for legacy text-only checks. If a required check fails set stage `not_feasible`, explain blockers and ask for input; otherwise save `query` and feasibility and draft a plan with query, priority order, parallelism, cadence (default 86400 seconds, minimum 120), test command and what counts as a behavior change. Bump plan.revision and set `planned`. Accept feedback before Go.",
   "",
+  "## When an action fails",
+  "",
+  "If an action cannot finish, report `failed` with the reason as its summary and leave the queue in a state the page can act on. The page shows the summary, and offers Check again or a different queue when no verdict was written, so a session that ends mid-way does not leave the person stuck.",
+  "",
+  "- `evaluate_queue`: restore the stage it had before (`new`, or `not_feasible` for a re-check) and set `status_note` to the reason. Leave an earlier `plan` as it was.",
+  "- `revise_plan`: leave the plan and its revision unchanged. The person's feedback stays in the queue's feedback, so they can send it again.",
+  "- `start_queue`: if the burndown was not started, leave stage `planned` and omit `owner_session_id` and `owner_space_id` if you wrote them. If it is running, keep stage `draining`, set `status_note` to what failed, and let the timers wake the loop.",
+  "",
   "## Ownership, copies and timers",
   "",
   "Before Go, while the queue is new, evaluating, planned or not_feasible with no owner, the receiving space session asks pre-start questions itself; it updates evaluation or plan with the answer, bumps a changed plan revision and moves the task on without starting work. On Go conditionally claim owner_session_id and owner_space_id together and set stage `draining`; verify sys_session_get_info. Only the owning space session may control the queue or own its timers. Verify the loop is its direct child; refuse another owner without messaging or cancelling its timers.",
   "",
-  "If owner_space_id is set and differs from this space, adopt the copy without messaging the source loop or cancelling its timers. Clear queue_timer_id and stall_timer_id without sys_timer_cancel. Clear copied task session IDs with if_version, return running tasks to todo, and block in-flight work, asking in this space's session whether to continue locally or leave it to the original. Conditionally claim the copy for this session and space, setting draining to paused; on conflict reread and refuse if another session claimed it. A missing owner_space_id alone does not prove a copy. Resume creates this space's loop and timers; Pause or Stop needs no source loop.",
+  "If owner_space_id is set and differs from this space, adopt the copy without messaging the source loop or cancelling its timers. Omit queue_timer_id and stall_timer_id from the record without sys_timer_cancel. Clear copied task session IDs with if_version, return running tasks to todo, and block in-flight work, asking in this space's session whether to continue locally or leave it to the original. Conditionally claim the copy for this session and space, setting draining to paused; on conflict reread and refuse if another session claimed it. A missing owner_space_id alone does not prove a copy. Resume creates this space's loop and timers; Pause or Stop needs no source loop.",
   "",
-  "The space session owns both repeating timers. On Go or Resume set sys_timer_set with seconds equal to the approved plan interval_s and repeat true, save its timer_id as queue_timer_id, and set the separate hourly stall timer below. A timer wakes this space session, which sends the loop a request to check for matching issues, avoiding overlapping checks. If sys_timer_set is unavailable, the result says durable false, this is not a top-level session, or the interval is below 120 seconds, record the limitation in status_note and ask the person how to schedule; never claim a durable schedule. Pause and Stop cancel only this session's timers and clear their IDs. Do not add a second schedule via automation.",
+  "The space session owns both repeating timers. On Go or Resume set sys_timer_set with seconds equal to the approved plan interval_s and repeat true, save its timer_id as queue_timer_id, and set the separate hourly stall timer below. A timer wakes this space session, which sends the loop a request to check for matching issues, avoiding overlapping checks. If sys_timer_set is unavailable, the result says durable false, this is not a top-level session, or the interval is below 120 seconds, record the limitation in status_note and ask the person how to schedule; never claim a durable schedule. Pause and Stop cancel only this session's timers and omit their IDs from the record. Do not add a second schedule via automation.",
   "",
   "## Loop and approval",
   "",

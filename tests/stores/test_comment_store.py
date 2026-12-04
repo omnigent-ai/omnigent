@@ -925,3 +925,28 @@ def test_pr_anchor_persists_through_comment_lifecycle(store: SqlAlchemyCommentSt
     deleted = store.delete(comment.id, session_id)
     assert deleted is not None
     assert deleted.anchor_metadata == anchor
+
+
+def test_delete_conversation_batch_bounds_each_transaction(
+    store: SqlAlchemyCommentStore,
+) -> None:
+    """Each batch deletes at most *limit* of one conversation's comments."""
+    conversation = "c7d2e9f0a1b2c3d4e5f6a7b8c9d0e1f2"
+    other = "d8e3f0a1b2c3d4e5f6a7b8c9d0e1f2a3"
+    for index in range(3):
+        store.add(
+            conversation_id=conversation,
+            path="a.md",
+            body=str(index),
+            start_index=0,
+            end_index=1,
+        )
+    kept = store.add(conversation_id=other, path="a.md", body="kept", start_index=0, end_index=1)
+
+    deleted = [store.delete_conversation_batch(conversation, limit=2) for _ in range(3)]
+
+    assert deleted == [2, 1, 0]
+    assert store.list_for_conversation(conversation) == []
+    assert store.list_for_conversation(other) == [kept]
+    with pytest.raises(ValueError):
+        store.delete_conversation_batch(conversation, limit=0)

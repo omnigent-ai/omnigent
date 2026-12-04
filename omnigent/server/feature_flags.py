@@ -76,6 +76,7 @@ class Feature(StrEnum):
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     FACTORY = "factory"
+    FACTORY_DIGEST_WRITES = "factory_digest_writes"
 
 
 class FeatureIntent(StrEnum):
@@ -473,6 +474,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.29.0",
     ),
     FeatureDefinition(
+        feature=Feature.FACTORY_DIGEST_WRITES,
+        description=(
+            "Reserve Factory ticket digests only after every reader sharing the database "
+            "hides notification_batch metadata. Keep compatible readers during rollback "
+            "until writers are fenced and all manifests are removed"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.FACTORY,
         description="Factory projects (beta): ticket boards, sharing and the project Lead",
         owner="server",
@@ -554,6 +566,11 @@ def factory_enabled(features: FeatureFlags) -> bool:
     read, so call this inside the scope of the user it is for.
     """
     return deployment_gate_enabled(lambda: features.enabled(Feature.FACTORY), "factory")
+
+
+def factory_may_be_enabled(features: FeatureFlags) -> bool:
+    """Whether Factory could be on for any identity in this deployment, failing closed."""
+    return deployment_gate_enabled(lambda: features.may_be_enabled(Feature.FACTORY), "factory")
 
 
 def harness_install_enabled(gate: HarnessInstallGate) -> bool:

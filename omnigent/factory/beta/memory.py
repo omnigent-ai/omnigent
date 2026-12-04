@@ -61,7 +61,13 @@ class MemoryWrite(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
     path: str = Field(description="Memory path under /project/ or /identities/<role>/")
-    text: str = Field(description="Replacement text, at most 16 KB in UTF-8. Never save secrets.")
+    text: str = Field(
+        description=(
+            "Replacement text, at most 16,384 UTF-8 bytes. The stored payload must also fit "
+            "16,383 bytes, including encryption overhead. A write that exceeds either limit "
+            "is refused and keeps the previous entry. Never save secrets."
+        )
+    )
 
 
 class MemoryRead(BaseModel):

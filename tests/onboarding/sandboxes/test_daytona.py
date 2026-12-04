@@ -230,10 +230,14 @@ class _FakeSandbox:
         self.stop_calls: list[float | None] = []
         self.start_waits: list[float | None] = []
         self.stop_waits: list[float | None] = []
+        self.auto_stop_interval: int = 0
         self.autostop_intervals: list[int] = []
         # Exception ``set_autostop_interval`` raises (models a
         # provider rejection), or ``None`` for normal configuration.
         self.autostop_raises: Exception | None = None
+        self.activity_refreshes: int = 0
+        # Exception ``refresh_activity`` raises, or ``None`` for a normal refresh.
+        self.refresh_activity_raises: Exception | None = None
 
     def refresh_data(self) -> None:
         """Record the state refresh."""
@@ -272,7 +276,14 @@ class _FakeSandbox:
         """Record the configured idle auto-stop interval."""
         if self.autostop_raises is not None:
             raise self.autostop_raises
+        self.auto_stop_interval = interval
         self.autostop_intervals.append(interval)
+
+    def refresh_activity(self) -> None:
+        """Record a reset of the idle auto-stop timer."""
+        if self.refresh_activity_raises is not None:
+            raise self.refresh_activity_raises
+        self.activity_refreshes += 1
 
 
 @dataclass
@@ -402,6 +413,7 @@ def _install_fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
                 )
             )
             sandbox = _FakeSandbox(f"dt-new-{len(state.create_calls)}")
+            sandbox.auto_stop_interval = params.auto_stop_interval
             state.sandboxes[sandbox.id] = sandbox
             return sandbox
 
@@ -1042,10 +1054,11 @@ def test_keep_alive_disables_autostop(fake_daytona: _FakeDaytonaState) -> None:
     launcher = DaytonaSandboxLauncher()
     sandbox_id = launcher.provision("a")
 
-    launcher.keep_alive(sandbox_id)
+    assert launcher.keep_alive(sandbox_id) is None
 
     # 0 = disabled; any other value re-enables the idle reaper.
     assert fake_daytona.sandboxes[sandbox_id].autostop_intervals == [0]
+    assert fake_daytona.sandboxes[sandbox_id].activity_refreshes == 0
 
 
 def test_keep_alive_soft_fails_on_provider_rejection(
@@ -1060,11 +1073,59 @@ def test_keep_alive_soft_fails_on_provider_rejection(
     sandbox_id = launcher.provision("a")
     fake_daytona.sandboxes[sandbox_id].autostop_raises = _FakeDaytonaError("nope")
 
-    launcher.keep_alive(sandbox_id)  # must not raise
+    # Must not raise; False tells the managed keepalive loop the call failed.
+    assert launcher.keep_alive(sandbox_id) is False
 
     # The warning names the failure so the user knows the idle-stop
     # risk exists; silence would hide it until the host vanished.
     assert "could not disable idle auto-stop" in capsys.readouterr().out
+
+
+def test_auto_stop_minutes_lets_idle_sandboxes_stop(fake_daytona: _FakeDaytonaState) -> None:
+    """
+    With ``auto_stop_minutes`` set, sandboxes are created with that idle
+    auto-stop, and keep_alive resets the idle timer instead of disabling it.
+    """
+    launcher = DaytonaSandboxLauncher(auto_stop_minutes=60)
+    sandbox_id = launcher.provision("a")
+
+    assert launcher.keep_alive(sandbox_id) is None
+
+    [create] = fake_daytona.create_calls
+    assert create.params.auto_stop_interval == 60
+    sandbox = fake_daytona.sandboxes[sandbox_id]
+    assert sandbox.activity_refreshes == 1
+    assert sandbox.autostop_intervals == []
+
+
+@pytest.mark.parametrize(("existing", "expected"), [(20, 60), (75, 75), (0, 0)])
+def test_keep_alive_protects_existing_auto_stop_after_cadence_change(
+    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch, existing: int, expected: int
+) -> None:
+    """A slower keepalive extends only positive timers below the new safety floor."""
+    monkeypatch.setenv("OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S", "1800")
+    launcher = DaytonaSandboxLauncher(auto_stop_minutes=90)
+    sandbox_id = launcher.provision("a")
+    # The provider's effective timer can differ from the launcher's cached handle.
+    sandbox = _FakeSandbox(sandbox_id)
+    sandbox.auto_stop_interval = existing
+    fake_daytona.sandboxes[sandbox_id] = sandbox
+
+    assert launcher.keep_alive(sandbox_id) is None
+    assert sandbox.auto_stop_interval == expected
+    assert sandbox.activity_refreshes == 1
+
+
+def test_auto_stop_keep_alive_soft_fails_on_refresh_rejection(
+    fake_daytona: _FakeDaytonaState, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A rejected activity refresh warns and reports ``False`` instead of raising."""
+    launcher = DaytonaSandboxLauncher(auto_stop_minutes=60)
+    sandbox_id = launcher.provision("a")
+    fake_daytona.sandboxes[sandbox_id].refresh_activity_raises = _FakeDaytonaError("nope")
+
+    assert launcher.keep_alive(sandbox_id) is False
+    assert "could not keep sandbox" in capsys.readouterr().out
 
 
 # ── put / wheel_install_command ─────────────────────────────

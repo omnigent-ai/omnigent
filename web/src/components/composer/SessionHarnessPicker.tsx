@@ -3,7 +3,7 @@ import {
   HarnessPickerConfigRow,
   HarnessPickerConfigPage,
 } from "@/components/composer/HarnessPicker";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { WandSparklesIcon } from "lucide-react";
 import { CompactShortcutKeys } from "@/components/KeyboardShortcut";
 import { ComposerConfigTooltipRows } from "@/components/composer/ComposerControls";
@@ -63,7 +63,7 @@ function hasSessionConfig({
   return showModels || showEffort;
 }
 
-export function SessionHarnessPicker({
+export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   sessionId,
   appearance = "composer",
   busy,
@@ -621,7 +621,7 @@ export function SessionHarnessPicker({
       {picker}
     </>
   );
-}
+});
 
 /**
  * Label/value rows summarizing the session's live run-config, for the gear

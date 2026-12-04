@@ -40,7 +40,7 @@ OPT_IN = ("PUT", "/v1/projects/{project_id}/factory")
 # Cleanup stays available with flags off; lifecycle tests cover its separate gate.
 CLEANUP = ("POST", "/v1/projects/{project_id}/tickets:delete-all")
 # Every other table a Factory route could touch while gated off.
-GATED_TABLES = (*FACTORY_TABLES, "beta_factory_", "factory_seen")
+GATED_TABLES = (*FACTORY_TABLES, "beta_factory_", "factory_seen", "files")
 
 
 @pytest_asyncio.fixture
