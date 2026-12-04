@@ -193,16 +193,29 @@ def _read_databrickscfg(profile: str | None = None) -> DatabricksCredentials | N
     return DatabricksCredentials(host=host, token=auth.removeprefix("Bearer "))
 
 
+# Model Serving containers authenticate through these, with no config file.
+_MODEL_SERVING_ENV_VARS = frozenset(
+    {
+        "IS_IN_DB_MODEL_SERVING_ENV",
+        "IS_IN_DATABRICKS_MODEL_SERVING_ENV",
+        "DB_MODEL_SERVING_HOST_URL",
+    }
+)
+
+
 def _ambient_databricks_config_present() -> bool:
     """Return whether the SDK has any source to resolve a workspace from.
 
-    The SDK learns a workspace host only from the config file or a
-    ``DATABRICKS_*`` environment variable (including the runtime's own), so
-    with neither it cannot resolve credentials.
+    The SDK learns a workspace host only from the config file, a
+    ``DATABRICKS_*`` environment variable (including the runtime's own), or
+    the Model Serving environment, so with none it cannot resolve credentials.
 
     :returns: ``True`` when the config file exists or such a variable is set.
     """
-    if any(name.startswith("DATABRICKS_") and value for name, value in os.environ.items()):
+    if any(
+        value and (name.startswith("DATABRICKS_") or name in _MODEL_SERVING_ENV_VARS)
+        for name, value in os.environ.items()
+    ):
         return True
     try:
         return _databrickscfg_path().exists()

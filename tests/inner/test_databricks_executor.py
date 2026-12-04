@@ -1307,6 +1307,47 @@ def test_a_databricks_config_file_alone_consults_the_sdk(
     assert creds.token == "from-file"
 
 
+@pytest.mark.parametrize(
+    "serving_env",
+    [
+        {"IS_IN_DB_MODEL_SERVING_ENV": "true"},
+        {"IS_IN_DATABRICKS_MODEL_SERVING_ENV": "true"},
+        {"DB_MODEL_SERVING_HOST_URL": "https://serving.example.com"},
+    ],
+)
+def test_model_serving_environment_alone_consults_the_sdk(
+    tmp_path: _Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clean_databricks_env: None,
+    serving_env: dict[str, str],
+) -> None:
+    """Model Serving credentials come with no config file and no ``DATABRICKS_*`` variable."""
+    from omnigent.inner.databricks_executor import _resolve_databricks_auth
+
+    for name in [name for name in os.environ if name.startswith("DATABRICKS_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name, value in serving_env.items():
+        monkeypatch.setenv(name, value)
+
+    class _Config:
+        host = "https://serving.example.com"
+
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def authenticate(self) -> dict[str, str]:
+            return {"Authorization": "Bearer from-serving"}
+
+    monkeypatch.setattr(_sdk_config_mod, "Config", _Config)
+
+    creds = _read_databrickscfg(None)
+    assert creds is not None
+    assert creds.token == "from-serving"
+    _auth, resolved_host = _resolve_databricks_auth(None)
+    assert resolved_host == "https://serving.example.com"
+
+
 def test_read_databrickscfg_oauth_profile_returns_fresh_bearer(
     tmp_path: _Path,
     monkeypatch: pytest.MonkeyPatch,
