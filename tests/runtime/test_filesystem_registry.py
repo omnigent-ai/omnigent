@@ -16,6 +16,8 @@ import logging
 import os
 import subprocess
 import threading
+import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,10 +27,12 @@ import pytest
 
 from omnigent.runtime.filesystem_registry import (
     _CURSOR_PLUMBING_PATHS,
+    SLOW_REPOSITORY_COOLOFF_S,
     AgentEditFilesystemRegistry,
     GitFilesystemRegistry,
     GitStatusUnavailable,
     MultiRepositoryFilesystemRegistry,
+    SkippedRepository,
     _count_untracked_lines,
     _git_timeout_seconds,
     _normalize_path,
@@ -1848,6 +1852,95 @@ def test_multi_repo_requires_runner_and_surfaces_failed_repository(tmp_path: Pat
         registry.list_changed_files("session", limit=100)
     with pytest.raises(GitStatusUnavailable, match="Repository 'broken': git status exited"):
         registry.with_git_runner(_trusted_test_git).list_changed_files("session", limit=100)
+
+
+def _two_repositories(tmp_path: Path) -> None:
+    """A fast repository and a slow one, each with one modified file."""
+    for name in ("fast", "slow"):
+        repo = tmp_path / name
+        repo.mkdir()
+        _init_git_with_commit(repo, "file.txt", "original\n")
+        (repo / "file.txt").write_text("changed\n")
+
+
+def _slow_repository_git(calls: list[Path]) -> Callable[..., subprocess.CompletedProcess[bytes]]:
+    """Run Git for the test repositories, timing out in the one named ``slow``."""
+
+    def run_git(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        calls.append(cwd)
+        if cwd.name == "slow":
+            raise subprocess.TimeoutExpired(["git", *argv], timeout)
+        return _trusted_test_git(argv, cwd, timeout)
+
+    return run_git
+
+
+def test_multi_repo_skips_a_slow_repository_and_leaves_it_out_for_a_while(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repository that runs past its limit is skipped and not re-scanned until the cool-off."""
+    _two_repositories(tmp_path)
+    registry = MultiRepositoryFilesystemRegistry(tmp_path)
+    registry.record_change("slow/file.txt", "modified", "session")
+    calls: list[Path] = []
+    reader = registry.with_git_runner(_slow_repository_git(calls))
+
+    records = reader.list_changed_files("session", limit=100)
+    # The fast repository's change, and the agent's own edit inside the skipped one.
+    assert {record["path"] for record in records} == {"fast/file.txt", "slow/file.txt"}
+    assert reader.skipped_repositories == [
+        SkippedRepository("slow", "Took over 2 s to scan; skipped for a while")
+    ]
+    assert tmp_path / "slow" in calls
+
+    calls.clear()
+    again = registry.with_git_runner(_slow_repository_git(calls))
+    assert {r["path"] for r in again.list_changed_files("session", limit=100)} == {
+        "fast/file.txt",
+        "slow/file.txt",
+    }
+    assert again.skipped_repositories == [
+        SkippedRepository("slow", "Too slow to scan; skipped for a while")
+    ]
+    assert tmp_path / "slow" not in calls
+
+    later = time.monotonic() + SLOW_REPOSITORY_COOLOFF_S + 1
+    monkeypatch.setattr("omnigent.runtime.filesystem_registry.time.monotonic", lambda: later)
+    calls.clear()
+    registry.with_git_runner(_slow_repository_git(calls)).list_changed_files("session", limit=100)
+    assert tmp_path / "slow" in calls
+
+
+def test_multi_repo_out_of_budget_skips_without_marking_the_repository_slow(
+    tmp_path: Path,
+) -> None:
+    """When the whole request's time runs out, the rest are skipped but tried next time."""
+    _two_repositories(tmp_path)
+    registry = MultiRepositoryFilesystemRegistry(tmp_path)
+    reader = registry.with_git_runner(_trusted_test_git)
+    reader._scan_deadline = time.monotonic() - 1
+
+    assert reader.list_changed_files("session", limit=100) == []
+    assert [repository.name for repository in reader.skipped_repositories] == ["fast", "slow"]
+    assert {repository.reason for repository in reader.skipped_repositories} == {
+        "Ran out of the 8 s scan time"
+    }
+    fresh = registry.with_git_runner(_trusted_test_git)
+    assert {r["path"] for r in fresh.list_changed_files("session", limit=100)} == {
+        "fast/file.txt",
+        "slow/file.txt",
+    }
+    assert fresh.skipped_repositories == []
+
+
+def test_multi_repo_fast_repositories_report_no_skips(tmp_path: Path) -> None:
+    _two_repositories(tmp_path)
+    reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+    assert {r["path"] for r in reader.list_changed_files("session", limit=100)} == {
+        "fast/file.txt",
+        "slow/file.txt",
+    }
+    assert reader.skipped_repositories == []
 
 
 def test_git_line_counts_modified(tmp_path: Path) -> None:

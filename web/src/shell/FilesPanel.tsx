@@ -21,6 +21,7 @@ import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHeal
 import { useChatStore } from "@/store/chatStore";
 import {
   PathUnreachableError,
+  type SkippedRepository,
   joinBrowseLocation,
   relativizeToWorkspace,
   useWorkspaceChangedFiles,
@@ -102,6 +103,36 @@ export function fileListStatus(list: QueryStatus, environment: QueryStatus) {
     isError: list.isError || (waiting && environment.isError),
     error: list.error ?? (waiting ? environment.error : null),
   };
+}
+
+// ---------------------------------------------------------------------------
+// SkippedRepositoriesNote
+// ---------------------------------------------------------------------------
+
+/** "a", "a and b", "a, b and c". */
+function joinNames(names: string[]): string {
+  if (names.length <= 1) return names.join("");
+  return `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+
+/** One line naming repositories whose changes aren't listed because they were too slow to scan. */
+export function SkippedRepositoriesNote({
+  repositories,
+}: {
+  repositories: SkippedRepository[] | undefined;
+}) {
+  if (!repositories?.length) return null;
+  const names = repositories.map((repository) => repository.name);
+  return (
+    <p
+      className="px-2 py-1 text-muted-foreground text-xs"
+      title={repositories
+        .map((repository) => `${repository.name}: ${repository.reason}`)
+        .join("\n")}
+    >
+      Changes in {joinNames(names)} aren't listed: too slow to scan.
+    </p>
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -698,6 +729,9 @@ export function FilesPanel({
         onScroll={handleScroll}
       >
         {showAsleepHint && <RunnerAsleepHint sandboxOffline waking={sandboxWaking} />}
+        {!showAsleepHint && (
+          <SkippedRepositoriesNote repositories={changedQuery.data?.skippedRepositories} />
+        )}
         {!showAsleepHint && flatView && (
           <FlatFileList
             files={changedQuery.data?.data}

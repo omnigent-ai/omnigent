@@ -133,6 +133,39 @@ class GitStatusUnavailable(RuntimeError):
         self.reason = reason
 
 
+class RepositoryScanTimedOut(GitStatusUnavailable):
+    """One repository's Git reads ran out of time in a multi-repository changes scan.
+
+    :param reason: What ran out, for the skipped-repositories note.
+    :param budget_exhausted: ``True`` when the whole request's budget ran out rather
+        than this repository's own limit, so the repository isn't marked slow.
+    """
+
+    def __init__(self, reason: str, *, budget_exhausted: bool = False) -> None:
+        super().__init__(reason)
+        self.budget_exhausted = budget_exhausted
+
+
+@dataclasses.dataclass(frozen=True)
+class SkippedRepository:
+    """A repository a multi-repository changes scan left out, and why.
+
+    :param name: The repository's folder name under the workspace, e.g. ``"big-repo"``.
+    :param reason: Why it was left out, e.g. ``"Took over 2 s to scan"``.
+    """
+
+    name: str
+    reason: str
+
+
+# A multi-repository changes request reads every repository within this total.
+REPOSITORIES_SCAN_BUDGET_S = 8.0
+# One repository gets at most this long; one that runs past it is left out for a while.
+REPOSITORY_SCAN_LIMIT_S = 2.0
+# How long a repository that ran past its limit is left out before it's scanned again.
+SLOW_REPOSITORY_COOLOFF_S = 600.0
+
+
 # Filename patterns for ephemeral process artifacts that should never appear in
 # the Files panel regardless of .gitignore rules.  These are write-temp files
 # produced by editors, package managers, and system tools (not real source
@@ -1654,14 +1687,36 @@ class GitFilesystemRegistry(FilesystemRegistry):
         return counts
 
 
+_SLOW_REPOSITORY_REASON = "Too slow to scan; skipped for a while"
+
+
+def _scan_timed_out(limit_s: float | None, budget_exhausted: bool) -> RepositoryScanTimedOut:
+    if budget_exhausted or limit_s is None:
+        return RepositoryScanTimedOut(
+            f"Ran out of the {REPOSITORIES_SCAN_BUDGET_S:g} s scan time", budget_exhausted=True
+        )
+    return RepositoryScanTimedOut(f"Took over {limit_s:g} s to scan; skipped for a while")
+
+
 class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
     """Compose sibling Git readers with observations outside those repositories.
 
     Discovered repositories run Git through the session's OS environment, never
     directly in the host process. Results are read afresh, including after restart.
+    A repository whose Git reads run past :data:`REPOSITORY_SCAN_LIMIT_S` is left out
+    of change scans for :data:`SLOW_REPOSITORY_COOLOFF_S`, so the others still answer.
     """
 
     _run_repository_git: GitCommandRunner | None = None
+    _scan_deadline: float | None = None
+
+    def __init__(self, watch_path: Path) -> None:
+        super().__init__(watch_path)
+        # Repository root -> monotonic time until which change scans leave it out.
+        # Shared by every per-request copy from with_git_runner.
+        self._slow_repositories: dict[str, float] = {}
+        # The repositories this reader's last list_changed_files left out.
+        self.skipped_repositories: list[SkippedRepository] = []
 
     def needs_snapshot(self, path: str) -> bool:
         return self._owner(path) is None and super().needs_snapshot(path)
@@ -1674,17 +1729,9 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
     def with_git_runner(self, run_git: GitCommandRunner) -> MultiRepositoryFilesystemRegistry:
         """Bind one request's executor while sharing the existing fallback history."""
         reader = copy.copy(self)
-        deadline = time.monotonic() + 8
-
-        def bounded_run(
-            argv: list[str], cwd: Path, timeout: float
-        ) -> subprocess.CompletedProcess[bytes]:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise GitStatusUnavailable("Repository changes exceeded the eight-second budget")
-            return run_git(argv, cwd, min(timeout, remaining))
-
-        reader._run_repository_git = bounded_run
+        reader._run_repository_git = run_git
+        reader._scan_deadline = time.monotonic() + REPOSITORIES_SCAN_BUDGET_S
+        reader.skipped_repositories = []
         return reader
 
     def _repository_roots(self) -> dict[str, Path]:
@@ -1720,13 +1767,39 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         root = self._cwd / parts[0]
         return (parts[0], root) if not root.is_symlink() and (root / ".git").exists() else None
 
-    def _reader(self, root: Path) -> GitFilesystemRegistry:
-        if self._run_repository_git is None:
+    def _reader(self, root: Path, *, limit_s: float | None = None) -> GitFilesystemRegistry:
+        """A Git reader for *root*, bounded by this request's budget and *limit_s*."""
+        run_git = self._run_repository_git
+        if run_git is None:
             raise GitStatusUnavailable(
                 "Multi-repository changes require the session runner; reconnect to refresh"
             )
+        budget_deadline = self._scan_deadline
+        own_deadline = time.monotonic() + limit_s if limit_s is not None else None
+
+        def bounded_run(
+            argv: list[str], cwd: Path, timeout: float
+        ) -> subprocess.CompletedProcess[bytes]:
+            now = time.monotonic()
+            deadlines = [d for d in (budget_deadline, own_deadline) if d is not None]
+            if not deadlines:
+                return run_git(argv, cwd, timeout)
+            deadline = min(deadlines)
+            # The whole request's budget, not this repository, is what's running out.
+            budget_bound = deadline == budget_deadline and deadline != own_deadline
+            remaining = deadline - now
+            if remaining <= 0:
+                raise _scan_timed_out(limit_s, budget_bound)
+            bounded = min(timeout, remaining)
+            try:
+                return run_git(argv, cwd, bounded)
+            except subprocess.TimeoutExpired as exc:
+                if bounded < timeout:
+                    raise _scan_timed_out(limit_s, budget_bound) from exc
+                raise
+
         # Child readers do not start optional Git configuration writes.
-        return GitFilesystemRegistry(root, root, run_git=self._run_repository_git)
+        return GitFilesystemRegistry(root, root, run_git=bounded_run)
 
     @staticmethod
     def _prefix(record: dict[str, Any], root: str) -> dict[str, Any]:
@@ -1738,21 +1811,46 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
 
     def list_changed_files(self, conversation_id: str, *, limit: int) -> list[dict[str, Any]]:
         roots = self._repository_roots()
-        records = self._list_observed_files(conversation_id, limit=10_001, excluded_roots=roots)
+        scanned: dict[str, Path] = {}
+        skipped: list[SkippedRepository] = []
+        git_records: list[dict[str, Any]] = []
         untracked: set[str] = set()
         for prefix, root in sorted(roots.items()):
+            name = prefix or root.name
+            if self._slow_repositories.get(str(root), 0.0) > time.monotonic():
+                skipped.append(SkippedRepository(name, _SLOW_REPOSITORY_REASON))
+                continue
             try:
-                repository_records, repository_untracked = self._reader(root)._list_git_changes()
+                reader = self._reader(root, limit_s=REPOSITORY_SCAN_LIMIT_S)
+                repository_records, repository_untracked = reader._list_git_changes()
+            except RepositoryScanTimedOut as exc:
+                if not exc.budget_exhausted:
+                    self._slow_repositories[str(root)] = (
+                        time.monotonic() + SLOW_REPOSITORY_COOLOFF_S
+                    )
+                    _logger.warning(
+                        "Leaving repository %s out of change scans for %.0fs: %s",
+                        root,
+                        SLOW_REPOSITORY_COOLOFF_S,
+                        exc.reason,
+                    )
+                skipped.append(SkippedRepository(name, exc.reason))
+                continue
             except GitStatusUnavailable as exc:
-                raise GitStatusUnavailable(
-                    f"Repository {prefix or root.name!r}: {exc.reason}"
-                ) from exc
-            records.extend(self._prefix(record, prefix) for record in repository_records)
+                raise GitStatusUnavailable(f"Repository {name!r}: {exc.reason}") from exc
+            scanned[prefix] = root
+            git_records.extend(self._prefix(record, prefix) for record in repository_records)
             untracked.update(
                 f"{prefix}/{path}" if prefix else path for path in repository_untracked
             )
-            if len(records) > 10_000:
+            if len(git_records) > 10_000:
                 raise GitStatusUnavailable("Workspace exceeds 10000 changed files")
+        # The agent's own edits inside a skipped repository still show from its history.
+        records = self._list_observed_files(conversation_id, limit=10_001, excluded_roots=scanned)
+        records.extend(git_records)
+        if len(records) > 10_000:
+            raise GitStatusUnavailable("Workspace exceeds 10000 changed files")
+        self.skipped_repositories = skipped
         records.sort(key=lambda record: (record["modified_at"] or 0, record["path"]), reverse=True)
         records = records[:limit]
         _count_untracked_lines(self._cwd, records, untracked)

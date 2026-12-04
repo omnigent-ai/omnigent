@@ -405,6 +405,38 @@ describe("FilesPanel header role", () => {
   });
 });
 
+describe("FilesPanel skipped repositories", () => {
+  it("names the repositories whose changes were too slow to scan", () => {
+    renderPanel({
+      conversationId: "conv_skipped_repos",
+      files: [],
+      flatView: true,
+      changedFiles: [changedFile("fast/file.txt")],
+    });
+    expect(screen.queryByText(/too slow to scan/)).toBeNull();
+
+    useChangedFilesMock.mockReturnValue({
+      ...changedFilesResult([changedFile("fast/file.txt")]),
+      data: {
+        available: true,
+        data: [changedFile("fast/file.txt")],
+        skippedRepositories: [
+          { name: "big", reason: "Took over 2 s to scan; skipped for a while" },
+          { name: "huge", reason: "Too slow to scan; skipped for a while" },
+        ],
+      },
+    } as unknown as ReturnType<typeof useWorkspaceChangedFiles>);
+    cleanup();
+    render(panelAt("conv_skipped_repos", { flatView: true }));
+    const note = screen.getByText("Changes in big and huge aren't listed: too slow to scan.");
+    expect(note).toHaveAttribute(
+      "title",
+      "big: Took over 2 s to scan; skipped for a while\nhuge: Too slow to scan; skipped for a while",
+    );
+    expect(screen.getByText("file.txt")).toBeInTheDocument();
+  });
+});
+
 describe("FilesPanel hidden-files toggle icon", () => {
   // The icon previews the action the toggle will perform.
   it("shows a slashed eye when clicking will hide hidden files", () => {
