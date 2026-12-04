@@ -123,6 +123,64 @@ def permission_mode_launch_options(
     return list(args) or None, labels
 
 
+async def role_source_launch_options(
+    source: Conversation,
+    agent: Any,
+    permission_mode: str | None,
+    agent_cache: Any,
+    *,
+    harness_override: str | None = None,
+    preserve_source_permissions: bool = False,
+) -> tuple[list[str] | None, dict[str, str]] | None:
+    """Validate role-derived scheduled copies before persistence or dispatch.
+
+    Source snapshots retain validated stored arguments; runs use the task mode.
+    """
+    from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
+    from omnigent.factory.role_launch import (
+        require_role_labels,
+        role_permission_args,
+        role_relaunch_args,
+        role_requires_approval,
+    )
+    from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+
+    if not role_requires_approval(source.labels):
+        return None
+    require_role_labels(source.labels)
+    if agent is None:
+        raise OmnigentError("The role's automation agent is missing", code=ErrorCode.INVALID_INPUT)
+    await asyncio.to_thread(
+        require_cached_agent_keeps_approval,
+        agent_cache,
+        agent,
+        "This role's automation",
+        harness_override=harness_override,
+    )
+    harness = (
+        canonicalize_harness(harness_override) or harness_override
+        if harness_override
+        else await scheduled_agent_harness(agent, agent_cache)
+    )
+    if harness is None:
+        raise OmnigentError(
+            "Cannot resolve the role's automation harness", code=ErrorCode.INVALID_INPUT
+        )
+    args = (
+        role_relaunch_args(harness, source.labels, source.terminal_launch_args)
+        if preserve_source_permissions
+        else role_permission_args(harness, permission_mode)
+    )
+    labels = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}
+    label = _REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness)
+    if label is not None:
+        for mode, canonical in PERMISSION_LAUNCH_ARGS.get(harness, {}).items():
+            if canonical == args:
+                labels[label] = mode
+                break
+    return args, labels
+
+
 def launch_args_contain(args: Sequence[str], needle: Sequence[str]) -> bool:
     """Whether *needle* appears in *args* as consecutive items."""
     width = len(needle)

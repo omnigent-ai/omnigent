@@ -310,7 +310,7 @@ describe("SplitPanesMainView", () => {
       const splitOnScreen = useSplitOnScreen(conversationId);
       return (
         <>
-          {!splitOnScreen && <ChatPaneStrip conversationId={conversationId} />}
+          {!splitOnScreen && <ChatPaneStrip conversationId={conversationId} overChat={false} />}
           <View conversationId={conversationId} cards />
         </>
       );

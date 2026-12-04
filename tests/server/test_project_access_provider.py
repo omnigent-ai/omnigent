@@ -16,10 +16,12 @@ from fastapi import FastAPI
 
 from omnigent.entities import Project
 from omnigent.errors import OmnigentError
+from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import FeatureFlags, resolve_feature_flags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -152,7 +154,10 @@ for _name in _PROVIDER_METHODS:
 
 
 def _build_app(
-    db_uri: str, tmp_path: Path, provider: ProjectAccessProvider | None, features: str = ""
+    db_uri: str,
+    tmp_path: Path,
+    provider: ProjectAccessProvider | None,
+    features: str | FeatureFlags = "",
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -164,20 +169,24 @@ def _build_app(
         project_store=SqlAlchemyProjectStore(db_uri),
         permission_store=SqlAlchemyPermissionStore(db_uri),
         auth_provider=UnifiedAuthProvider(source="header"),
-        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+        feature_flags=(
+            features
+            if isinstance(features, FeatureFlags)
+            else resolve_feature_flags({"OMNIGENT_FEATURES": features})
+        ),
         project_access_provider=provider,
     )
 
 
-def test_create_app_defaults_to_the_default_provider(
+def test_create_app_caps_the_project_shares_provider_or_an_injected_one(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
-    assert isinstance(
-        _build_app(db_uri, tmp_path, None).state.project_access_provider,
-        DefaultProjectAccessProvider,
-    )
+    default = _build_app(db_uri, tmp_path, None).state.project_access_provider
+    assert isinstance(default, SharingPolicyProvider)
+    assert isinstance(default.inner, SqlProjectShareProvider)
     provider = _RecordingProvider()
-    assert _build_app(db_uri, tmp_path, provider).state.project_access_provider is provider
+    installed = _build_app(db_uri, tmp_path, provider).state.project_access_provider
+    assert isinstance(installed, SharingPolicyProvider) and installed.inner is provider
 
 
 def _seed_session(db_uri: str, owner: str) -> str:

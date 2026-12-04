@@ -30,6 +30,11 @@ class _AllowlistFlags(FeatureFlags):
             return _current_user.get() == "pilot@example.com"
         return super().enabled(feature)
 
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        if feature is Feature.FACTORY:
+            return user_id == "pilot@example.com"
+        return feature in self.enabled_features
+
 
 def _build_app(db_uri: str, tmp_path: Path, feature_flags: FeatureFlags) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
@@ -62,19 +67,38 @@ async def test_factory_gate_follows_the_deployment_flags(
 
 
 @pytest.mark.asyncio
-async def test_factory_gate_is_evaluated_in_the_current_users_scope(
+async def test_factory_owner_gate_is_independent_of_the_current_users_scope(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
     app = _build_app(db_uri, tmp_path, _AllowlistFlags())
 
-    # Background work sets the project owner's scope before asking.
+    # The request gate follows its scope; owner checks use the explicit identity.
     for user, expected in (("pilot@example.com", True), ("other@example.com", False)):
         token = _current_user.set(user)
         try:
-            assert app.state.factory_enabled_for(user) is expected
+            assert app.state.factory_enabled_for("pilot@example.com") is True
+            assert app.state.factory_enabled_for("other@example.com") is False
             info = await _info_features(app)
         finally:
             _current_user.reset(token)
         assert info["factory"] is expected
     # Without a user scope, the gate stays closed.
     assert app.state.factory_enabled_for(None) is False
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_ambient_only_and_failing_owner_flag_providers_fail_closed(
+    runtime_init: None, db_uri: str, tmp_path: Path, raises: bool
+) -> None:
+    class AmbientOnlyFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return True
+
+    class FailingOwnerFlags(AmbientOnlyFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            raise RuntimeError("flag provider unavailable")
+
+    flags = FailingOwnerFlags() if raises else AmbientOnlyFlags()
+    app = _build_app(db_uri, tmp_path, flags)
+    assert flags.enabled(Feature.FACTORY)
+    assert app.state.factory_enabled_for("owner@example.com") is False

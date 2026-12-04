@@ -12,6 +12,7 @@ from omnigent.runner.identity import (
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import Feature
+from omnigent.server.permissions import project_shares_input
 from omnigent.server.schemas import SessionStartupInput
 from omnigent.server.sharing_settings import peer_session_messaging_enabled
 from omnigent.stores.conversation_store import (
@@ -97,7 +98,9 @@ def require_owned_session(
         if private:
             # Child access comes from the root. Read-only viewers, including the
             # public grant, cannot add input, so they cannot steer other sessions.
-            if _shared_with_editors(current.id, user_id, permissions):
+            if _shared_with_editors(current.id, user_id, permissions) or project_shares_input(
+                user_id, current
+            ):
                 raise OmnigentError(
                     "Sessions shared with edit access cannot send messages, launch "
                     "independent sessions or organize other sessions and projects",

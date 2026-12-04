@@ -8,6 +8,8 @@ export const SPACE_SDK_VERSION = 1;
 /** Window messages exchanged before the per-mount MessagePort exists. */
 export const SPACE_HELLO_MESSAGE_TYPE = "omnigentSpace:hello";
 export const SPACE_CONNECT_MESSAGE_TYPE = "omnigentSpace:connect";
+/** Sent by the frame as its document is about to leave the page; the host stops the frame. */
+export const SPACE_LEAVING_MESSAGE_TYPE = "omnigentSpace:leaving";
 
 /**
  * Budgets enforced by both sides. The server is the authorization boundary; these only
@@ -50,7 +52,18 @@ export const SPACE_DATA_METHODS = [
   "data.v1.replace",
   "data.v1.delete",
 ] as const;
-export const SPACE_SESSION_METHODS = ["sessions.v1.list"] as const;
+/**
+ * `sessions.v1.pendingInput` says which of the viewer's sessions wait for their answer (a question
+ * or a permission approval), and with `subscribe` keeps telling the frame as that changes.
+ * `sessions.v1.showPendingInput` asks Omnigent to show a session's own answer UI beside an element,
+ * after a click in the space. Omnigent draws that UI and takes the answer itself: space code never
+ * sees the question, its options or the answer, and has no way to answer.
+ */
+export const SPACE_SESSION_METHODS = [
+  "sessions.v1.list",
+  "sessions.v1.pendingInput",
+  "sessions.v1.showPendingInput",
+] as const;
 /**
  * Open an Omnigent page. They need no capability: the page is one the viewer could open by
  * URL, nothing starts until the viewer acts on it, and the host opens it only right after a
@@ -102,6 +115,8 @@ export const SPACE_METHOD_CAPABILITY: Record<SpaceMethod, SpaceCapability | null
   "data.v1.replace": "data.write",
   "data.v1.delete": "data.write",
   "sessions.v1.list": "sessions.read",
+  "sessions.v1.pendingInput": "sessions.read",
+  "sessions.v1.showPendingInput": "sessions.read",
   "navigation.v1.newSession": null,
   "navigation.v1.openSession": null,
   "navigation.v1.newAutomation": null,
@@ -178,6 +193,8 @@ export interface SpaceWireError {
   message: string;
   /** The server's request ID, for support; not part of the message a space shows. */
   requestId?: string;
+  /** Set on a failed change whose response was lost or failed on the server: it may have been applied. */
+  mayHaveApplied?: boolean;
 }
 
 /** Context the host sends once per port. Contains no credentials, URLs, or routing parameters. */
@@ -259,8 +276,47 @@ export interface SpaceAgentStartingMessage {
   starting: boolean;
 }
 
+/** What a session waits for the viewer to answer. */
+export type SpacePendingInputKind = "question" | "permission" | "other";
+
+/** One of the viewer's sessions waiting for their answer, as a space sees it: never the content. */
+export interface SpacePendingInputItem {
+  sessionId: string;
+  /** The oldest waiting prompt's kind. */
+  kind: SpacePendingInputKind;
+  /** How many prompts wait. */
+  count: number;
+  /** When the session last changed, on the clock `sessions.v1.list` reports `updatedAt` in. */
+  since: number;
+}
+
+/** The sessions waiting for the viewer's answer changed, after `sessions.v1.pendingInput` subscribed. */
+export interface SpacePendingInputEventMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "sessions.pendingInput";
+  items: SpacePendingInputItem[];
+}
+
+/**
+ * The answer UI that `sessions.v1.showPendingInput` opened (named by its `token`) closed;
+ * `answered` says whether the session no longer waits for the viewer.
+ */
+export interface SpacePendingInputClosedMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "sessions.pendingInputClosed";
+  token: string;
+  answered: boolean;
+}
+
 export type SpaceFrameMessage = SpaceRequestMessage | SpaceCancelMessage;
-export type SpaceHostMessage = SpaceInitMessage | SpaceResponseMessage | SpaceAgentStartingMessage;
+export type SpaceHostMessage =
+  | SpaceInitMessage
+  | SpaceResponseMessage
+  | SpaceAgentStartingMessage
+  | SpacePendingInputEventMessage
+  | SpacePendingInputClosedMessage;
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 

@@ -10,6 +10,8 @@ import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { PaneLoading } from "@/components/PageLoading";
 import { GridSessionsProvider, useGridSessions } from "@/grid/GridSessionsContext";
 import { GridWorkspace } from "@/grid/GridWorkspace";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { PullRequestLinkHost } from "@/shell/pullRequestLinks/PullRequestLinkHost";
 import {
   LazyFileActionHost,
   LazyGoToFileHost,
@@ -636,10 +638,15 @@ function AppShellImpl() {
   // With tabs enabled, links, pages and shells open there. The session ref stays null
   // until a new session has its real id: there are no tabs to open in before that.
   const tabsSidebar = useTabsSidebar();
+  // Pull Requests v2 shows each pull request in its own sidebar tab, and gives chat PR links a menu.
+  const pullRequestsV2 = usePullRequestsV2();
   const floatingPanes = useFloatingPanes();
   const floatingPanesShown = useFloatingPanesShown();
   const panesView = usePanesView();
-  const splitOnScreen = useSplitOnScreen(conversationId);
+  // The panes view shows the incoming session's panes from the store's switch, before the route
+  // commits; its column switches with them, so they never paint in the outgoing session's card.
+  const columnConversationId = panesView ? headerConversationId : conversationId;
+  const splitOnScreen = useSplitOnScreen(columnConversationId);
   const tabsModeRef = useRef(false);
   tabsModeRef.current = tabsSidebar;
   const tabsSessionRef = useRef<string | null>(null);
@@ -3234,6 +3241,7 @@ function AppShellImpl() {
         : undefined,
     [canShare, shareableFilePath, serverConversationId],
   );
+  const showsPullRequestTabs = pullRequestsV2 && !!serverConversationId;
   const fileViewerContextValue = useMemo(
     () => ({
       openFile: openFileViewer,
@@ -3241,6 +3249,7 @@ function AppShellImpl() {
       guardFileNavigation,
       openGithubTab,
       showPullRequests,
+      showsPullRequestTabs,
       openFolder: showFilesPanel ? openFolderInFiles : undefined,
       isChangedPath,
       conversationId,
@@ -3254,6 +3263,7 @@ function AppShellImpl() {
       guardFileNavigation,
       openGithubTab,
       showPullRequests,
+      showsPullRequestTabs,
       showFilesPanel,
       openFolderInFiles,
       isChangedPath,
@@ -3368,11 +3378,21 @@ function AppShellImpl() {
   // card then; marking it "terminal" takes the chat card's styling off, as the Terminal view's does.
   const panesDrawCards = floatingPanesShown && panesView && splitOnScreen;
   let mainColumnView: "chat" | "terminal" | undefined;
-  if (conversationId) mainColumnView = panesDrawCards ? "terminal" : "chat";
+  if (columnConversationId) mainColumnView = panesDrawCards ? "terminal" : "chat";
+  // The column's session's own labels and view, also while a warm switch is pending.
+  const columnPending = columnConversationId !== conversationId;
+  const columnTerminalFirst = columnPending
+    ? { ...header.activeConv?.labels, ...header.activeSession?.labels }["omnigent.ui"] ===
+      "terminal"
+    : terminalFirst;
   // A terminal-first chat's card has a row of its own, which takes the Chat/Terminal switch
   // wherever the cards float. A sidebar shell in the main view has no switch to hold.
   const chatPaneStrip =
-    floatingPanesShown && !!conversationId && terminalFirst && !isShellView && !panesDrawCards;
+    floatingPanesShown &&
+    !!columnConversationId &&
+    columnTerminalFirst &&
+    !(isShellView && !columnPending) &&
+    !panesDrawCards;
   const shellViewTargetAvailable =
     isShellView && terminals.some((terminal) => terminalTabKey(terminal) === panelInitialKey);
 
@@ -3538,6 +3558,8 @@ function AppShellImpl() {
           </Suspense>
         </RenderErrorBoundary>
       )}
+      {/* Runs links asked for from chat PR link menus, even after the menu closes. */}
+      {pullRequestsV2 && <PullRequestLinkHost />}
       {/* Mounted only for a tabs sidebar session, so without the flag nothing runs. */}
       {tabsSidebar && serverConversationId && (
         <Suspense fallback={null}>
@@ -3719,7 +3741,9 @@ function AppShellImpl() {
                     isChildSession={header.isChildSession}
                     subAgentName={header.activeSession?.subAgentName ?? null}
                     conversationId={headerConversationId}
-                    workspaceConversationId={conversationId ?? null}
+                    workspaceConversationId={columnConversationId ?? null}
+                    // The switch reads the routed session's view, so it waits for the route.
+                    viewToggleHidden={columnPending}
                     workingDirectory={
                       header.activeSession?.workspace ?? header.activeConv?.workspace
                     }
@@ -3825,11 +3849,12 @@ function AppShellImpl() {
                   className="relative flex min-h-0 min-w-0 flex-1 flex-col"
                   data-flyout-boundary=""
                   data-shell-header={extensionOwnsHeader ? "hidden" : "visible"}
-                  data-session-id={conversationId}
+                  data-session-id={columnConversationId}
                   data-chat-pane-strip={chatPaneStrip ? "" : undefined}
+                  data-chat-pane-strip-over-chat={chatPaneStrip && !panelOpen ? "" : undefined}
                 >
-                  {chatPaneStrip && conversationId && (
-                    <ChatPaneStrip conversationId={conversationId} />
+                  {chatPaneStrip && columnConversationId && (
+                    <ChatPaneStrip conversationId={columnConversationId} overChat={!panelOpen} />
                   )}
                   <SubagentPanelOpenerContext.Provider value={openSubagentInPanel}>
                     <RenderErrorBoundary name="this page" resetKey={location.pathname}>
