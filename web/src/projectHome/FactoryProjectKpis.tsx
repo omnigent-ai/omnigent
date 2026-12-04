@@ -32,6 +32,7 @@ import type { TeamAccess } from "./FactoryTeamDialog";
 
 const MAX_KPIS = 6;
 type Draft = Omit<FactoryKpi, "target"> & { key: string; target: string };
+type EditableKpis = FactoryKpis & { revision: number };
 
 function draft(kpi?: FactoryKpi): Draft {
   return {
@@ -55,7 +56,7 @@ export function FactoryProjectKpis({
   access: TeamAccess;
 }) {
   const [open, setOpen] = useState(false);
-  const [editing, setEditing] = useState<FactoryKpis | null>(null);
+  const [editing, setEditing] = useState<EditableKpis | null>(null);
   const [rows, setRows] = useState<Draft[]>([]);
   const busy = useIsMutating({ mutationKey: [...factoryKeys.kpis(projectId), "edit"] }) > 0;
   const kpis = useQuery({
@@ -76,6 +77,7 @@ export function FactoryProjectKpis({
   }, [denied]);
   if (denied) return null;
   const current = kpis.data;
+  const revision = current?.revision;
   return (
     <Dialog
       open={open}
@@ -147,12 +149,12 @@ export function FactoryProjectKpis({
             <p className="text-xs text-muted-foreground">
               Definitions only. Measured values and trends are not shown here.
             </p>
-            {access.owner && Number.isSafeInteger(current.revision) && (
+            {access.owner && typeof revision === "number" && Number.isSafeInteger(revision) && (
               <Button
                 variant="outline"
                 onClick={() => {
                   setRows(current.kpis.length ? current.kpis.map(draft) : [draft()]);
-                  setEditing(current);
+                  setEditing({ ...current, revision });
                 }}
               >
                 {current.kpis.length ? "Edit KPIs" : "Add KPIs"}
@@ -173,7 +175,7 @@ function KpiEditor({
   onClose,
 }: {
   projectId: string;
-  current: FactoryKpis;
+  current: EditableKpis;
   rows: Draft[];
   setRows: Dispatch<SetStateAction<Draft[]>>;
   onClose: () => void;
@@ -196,6 +198,8 @@ function KpiEditor({
     onSuccess: acceptDefinitions,
   });
   const refused = save.error instanceof ApiError && save.error.status === 409;
+  const unreadable =
+    save.error instanceof ApiError && save.error.code === "kpi_definitions_unreadable";
   const busy = save.isPending || reload.isPending;
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -246,8 +250,10 @@ function KpiEditor({
       {save.error && (
         <p role="alert" className="text-sm text-destructive">
           {writeErrorMessage(save.error)}
-          {refused &&
-            " If definitions changed, discard this draft and reload before saving again. Otherwise retry when the reported limit is resolved."}
+          {unreadable
+            ? " Saved definitions are preserved. Discard this draft and reload."
+            : refused &&
+              " If definitions changed, discard this draft and reload before saving again. Otherwise retry when the reported limit is resolved."}
         </p>
       )}
       {reload.error && (

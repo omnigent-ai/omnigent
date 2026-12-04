@@ -1115,99 +1115,126 @@ describe("Factory project KPI definitions", () => {
     ]);
   });
 
-  it.each([400, 403, 409, 422, 503])(
-    "keeps the draft and shows a refused save (%s)",
-    async (status) => {
-      const message =
-        status === 400
+  it.each([
+    [400, "invalid_input"],
+    [403, "refused"],
+    [409, "refused"],
+    [409, "kpi_definitions_unreadable"],
+    [422, "refused"],
+    [503, "refused"],
+  ] as const)("keeps the draft and shows a refused save (%s/%s)", async (status, code) => {
+    const message =
+      code === "kpi_definitions_unreadable"
+        ? "Saved KPI definitions cannot be read"
+        : status === 400
           ? "KPI stored payload is at most 16,383 bytes; shorten the definitions before saving"
           : status === 409
             ? "KPI document cap reached"
             : status === 422
               ? "Value error, KPI names must be unique"
               : "Cannot save these definitions";
-      let refused = true;
-      const definitions =
-        status === 422 ? [measured, { ...measured, name: "Second KPI" }] : [measured];
-      const recorded = serve({
-        owned: true,
-        level: LEVEL_MANAGE,
-        betaAvailable: true,
-        override: (method, path, body) =>
-          path !== kpisPath
-            ? undefined
-            : method === "PUT"
-              ? refused
-                ? [
-                    status,
-                    status === 422
-                      ? { detail: [{ loc: ["body"], msg: message, type: "value_error" }] }
-                      : { error: { code: status === 400 ? "invalid_input" : "refused", message } },
-                  ]
-                : [200, { revision: 2, kpis: (body as { kpis: typeof definitions }).kpis }]
-              : [200, { revision: 1, kpis: definitions }],
-      });
-      renderHome(true);
-      fireEvent.click(await screen.findByRole("button", { name: "KPIs · Beta" }));
-      fireEvent.click(await screen.findByRole("button", { name: "Edit KPIs" }));
-      fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
-        target: { value: "Keep this draft" },
-      });
-      if (status === 422)
-        fireEvent.change(screen.getByRole("textbox", { name: "KPI 2 name" }), {
-          target: { value: " KEEP this DRAFT " },
-        });
-      fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
-      expect(await screen.findByRole("alert")).toHaveTextContent(
-        status === 403 ? `You can't do this: ${message}` : message,
-      );
-      expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("Keep this draft");
-      expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(1);
-      if (status === 400 || status === 409 || status === 422) {
-        refused = false;
-        if (status !== 409)
-          fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
-            target: { value: "Corrected definition" },
-          });
-        fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
-        await screen.findByRole("heading", {
-          name: status === 409 ? "Keep this draft" : "Corrected definition",
-        });
-        const writes = recorded.filter(({ method }) => method === "PUT");
-        expect(writes).toHaveLength(2);
-        if (status === 409)
-          expect(writes.map(({ body }) => body)).toEqual([
-            { base_revision: 1, kpis: [{ ...measured, name: "Keep this draft" }] },
-            { base_revision: 1, kpis: [{ ...measured, name: "Keep this draft" }] },
-          ]);
-      }
-    },
-  );
-
-  it("retries an unavailable read and preserves unreadable definitions without offering replacement", async () => {
-    let failed = true;
+    let refused = true;
+    let headUnreadable = false;
+    const definitions =
+      status === 422 ? [measured, { ...measured, name: "Second KPI" }] : [measured];
     const recorded = serve({
       owned: true,
       level: LEVEL_MANAGE,
       betaAvailable: true,
-      override: (_method, path) =>
-        path === kpisPath
-          ? failed
-            ? [503, {}]
-            : [200, { revision: 4, kpis: [], readable: false }]
-          : undefined,
+      override: (method, path, body) => {
+        if (path !== kpisPath) return undefined;
+        if (method !== "PUT")
+          return [
+            200,
+            headUnreadable
+              ? { revision: null, kpis: [], readable: false, unreadable_reason: "unsupported_head" }
+              : { revision: 1, kpis: definitions },
+          ];
+        if (refused) {
+          headUnreadable = code === "kpi_definitions_unreadable";
+          return [
+            status,
+            status === 422
+              ? { detail: [{ loc: ["body"], msg: message, type: "value_error" }] }
+              : { error: { code, message } },
+          ];
+        }
+        return [200, { revision: 2, kpis: (body as { kpis: typeof definitions }).kpis }];
+      },
     });
     renderHome(true);
     fireEvent.click(await screen.findByRole("button", { name: "KPIs · Beta" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("KPI definitions unavailable");
-    failed = false;
-    fireEvent.click(screen.getByRole("button", { name: "Retry KPIs" }));
-    await screen.findByText(
-      "These saved KPI definitions cannot be read. They have been preserved.",
+    fireEvent.click(await screen.findByRole("button", { name: "Edit KPIs" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
+      target: { value: "Keep this draft" },
+    });
+    if (status === 422)
+      fireEvent.change(screen.getByRole("textbox", { name: "KPI 2 name" }), {
+        target: { value: " KEEP this DRAFT " },
+      });
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      status === 403 ? `You can't do this: ${message}` : message,
     );
-    expect(screen.queryByRole("button", { name: "Add KPIs" })).toBeNull();
-    expect(recorded.some(({ method }) => method === "PUT")).toBe(false);
+    expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("Keep this draft");
+    expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(1);
+    if (code === "kpi_definitions_unreadable") {
+      fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));
+      await screen.findByText(
+        "These saved KPI definitions cannot be read. They have been preserved.",
+      );
+      expect(screen.queryByRole("button", { name: "Add KPIs" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Edit KPIs" })).toBeNull();
+      expect(screen.queryByRole("textbox", { name: "KPI 1 name" })).toBeNull();
+      expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(1);
+      return;
+    }
+    if (status === 400 || status === 409 || status === 422) {
+      refused = false;
+      if (status !== 409)
+        fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
+          target: { value: "Corrected definition" },
+        });
+      fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+      await screen.findByRole("heading", {
+        name: status === 409 ? "Keep this draft" : "Corrected definition",
+      });
+      const writes = recorded.filter(({ method }) => method === "PUT");
+      expect(writes).toHaveLength(2);
+      if (status === 409)
+        expect(writes.map(({ body }) => body)).toEqual([
+          { base_revision: 1, kpis: [{ ...measured, name: "Keep this draft" }] },
+          { base_revision: 1, kpis: [{ ...measured, name: "Keep this draft" }] },
+        ]);
+    }
   });
+
+  it.each([
+    { revision: 4, kpis: [], readable: false },
+    { revision: null, kpis: [], readable: false, unreadable_reason: "unsupported_head" },
+  ])(
+    "retries an unavailable read and preserves unreadable definitions without offering replacement ($revision)",
+    async (definitions) => {
+      let failed = true;
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        override: (_method, path) =>
+          path === kpisPath ? (failed ? [503, {}] : [200, definitions]) : undefined,
+      });
+      renderHome(true);
+      fireEvent.click(await screen.findByRole("button", { name: "KPIs · Beta" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("KPI definitions unavailable");
+      failed = false;
+      fireEvent.click(screen.getByRole("button", { name: "Retry KPIs" }));
+      await screen.findByText(
+        "These saved KPI definitions cannot be read. They have been preserved.",
+      );
+      expect(screen.queryByRole("button", { name: "Add KPIs" })).toBeNull();
+      expect(recorded.some(({ method }) => method === "PUT")).toBe(false);
+    },
+  );
 
   it.each([
     { status: 401, cached: true },
