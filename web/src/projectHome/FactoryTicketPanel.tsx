@@ -74,14 +74,16 @@ export function FactoryTicketPanel({
 } & TicketPanelLayoutProps) {
   const client = useQueryClient();
   // Removals arrive through the activity's watch, which pauses under a chat, so the
-  // ticket is read again once the chat closes.
+  // ticket and the pull requests linked meanwhile are read again once the chat closes.
   const wasPaused = useRef(activityPaused);
   useEffect(() => {
     if (wasPaused.current && !activityPaused) {
-      void client.invalidateQueries({
-        queryKey: factoryKeys.ticket(projectId, ticketId),
-        exact: true,
-      });
+      for (const queryKey of [
+        factoryKeys.ticket(projectId, ticketId),
+        factoryKeys.ticketPullRequests(projectId, ticketId),
+      ]) {
+        void client.invalidateQueries({ queryKey, exact: true });
+      }
     }
     wasPaused.current = activityPaused;
   }, [activityPaused, client, projectId, ticketId]);

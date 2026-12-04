@@ -142,6 +142,9 @@ export const factoryKeys = {
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
+  /** The ticket's linked pull requests, under its `ticket` key. */
+  ticketPullRequests: (projectId: string, ticketId: string) =>
+    ["factory", projectId, "ticket", ticketId, "pull-requests"] as const,
   /** Every ticket's query, as a prefix of each `ticket` key. */
   tickets: (projectId: string) => ["factory", projectId, "ticket"] as const,
 };

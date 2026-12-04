@@ -1806,13 +1806,19 @@ describe("Factory board retained state", () => {
           request.method === "GET" &&
           request.path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
       ).length;
+    const pullRequestReads = () =>
+      recorded.filter((request) => request.path.endsWith(`/${TICKET_ID}/pull-requests`)).length;
     const readsUnderChat = ticketReads();
+    await waitFor(() => expect(pullRequestReads()).toBeGreaterThan(0));
+    const pullRequestReadsUnderChat = pullRequestReads();
     fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
     await waitFor(() =>
       expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
     );
-    // Closing the chat reads the ticket again, as a removal during it wasn't watched.
+    // Closing the chat reads the ticket again, as a removal during it wasn't watched, and
+    // the pull requests the chat's work may have linked.
     expect(ticketReads()).toBeGreaterThan(readsUnderChat);
+    await waitFor(() => expect(pullRequestReads()).toBeGreaterThan(pullRequestReadsUnderChat));
   });
 
   it("keeps Escape inside a comment draft, and closes the panel when pressed outside text entry", async () => {

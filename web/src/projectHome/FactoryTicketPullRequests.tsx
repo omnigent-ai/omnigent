@@ -33,7 +33,7 @@ export function FactoryTicketPullRequests({
   ticketId: string;
 }) {
   const linked = useInfiniteQuery({
-    queryKey: [...factoryKeys.ticket(projectId, ticketId), "pull-requests"],
+    queryKey: factoryKeys.ticketPullRequests(projectId, ticketId),
     queryFn: ({ pageParam }) =>
       listTicketPullRequests(projectId, ticketId, pageParam).catch((error: unknown) => {
         if (isMissing(error)) return NO_LINKS;

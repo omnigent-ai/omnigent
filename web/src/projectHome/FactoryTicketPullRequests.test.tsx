@@ -158,7 +158,7 @@ describe("FactoryTicketPullRequests", () => {
     urls = [OPEN, MERGED];
     act(() => {
       void client.invalidateQueries({
-        queryKey: [...factoryKeys.ticket(PROJECT_ID, TICKET_ID), "pull-requests"],
+        queryKey: factoryKeys.ticketPullRequests(PROJECT_ID, TICKET_ID),
         exact: true,
       });
     });
@@ -190,7 +190,7 @@ describe("FactoryTicketPullRequests", () => {
     fail = true;
     await act(async () => {
       await client.refetchQueries({
-        queryKey: [...factoryKeys.ticket(PROJECT_ID, TICKET_ID), "pull-requests"],
+        queryKey: factoryKeys.ticketPullRequests(PROJECT_ID, TICKET_ID),
         exact: true,
       });
     });
