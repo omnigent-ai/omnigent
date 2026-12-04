@@ -634,10 +634,17 @@ describe("Factory activity paging", () => {
   });
 
   it("starts on the newest page and prepends an earlier page in time order", async () => {
+    const output: TicketEvent = {
+      ...entry(3),
+      kind: "output",
+      payload: { type: "pull_request", url: "https://github.com/example/repo/pull/7" },
+    };
     fetchEvents
       .mockResolvedValueOnce({ data: [entry(5), entry(4)], next_cursor: "4:cursor" })
-      .mockResolvedValueOnce({ data: [entry(3), entry(2)], next_cursor: "2:cursor" });
-    open();
+      .mockResolvedValueOnce({ data: [output, entry(2)], next_cursor: "2:cursor" });
+    const { client } = open();
+    const pullRequests = factoryKeys.ticketPullRequests("project", "ticket");
+    client.setQueryData(pullRequests, { pages: [], pageParams: [] });
     await screen.findByText("Comment 5");
     expect(
       screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
@@ -653,6 +660,8 @@ describe("Factory activity paging", () => {
       screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
     ).toEqual(["2", "3", "4", "5"]);
     expect(screen.queryByText("Show newer activity")).not.toBeInTheDocument();
+    // The earlier page's output is already listed, so it doesn't read the pull requests again.
+    expect(client.getQueryState(pullRequests)?.isInvalidated).toBe(false);
   });
 
   it("requires another scroll between automatic pages and stops at the end", async () => {

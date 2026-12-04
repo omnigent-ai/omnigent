@@ -338,7 +338,11 @@ function ProjectHomeActionsMenu({
       </DropdownMenu>
       {dialogs}
       {editingStages !== null && editingStages === stagesProjectId && (
-        <FactoryStagesDialog projectId={editingStages} onClose={() => setEditingStages(null)} />
+        <FactoryStagesDialog
+          projectId={editingStages}
+          owner={factory.owner}
+          onClose={() => setEditingStages(null)}
+        />
       )}
     </div>
   );
