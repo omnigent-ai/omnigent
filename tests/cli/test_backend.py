@@ -736,6 +736,55 @@ def test_ensure_host_daemon_heals_offline_tunnel(
     assert "args" in captured  # fresh daemon spawned
 
 
+@pytest.mark.parametrize("replacement", ["config drift", "offline tunnel"])
+def test_host_daemon_replacement_keeps_local_https(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, replacement: str
+) -> None:
+    """Replacing the daemon/server unit keeps HTTPS for a later plain
+    ``omnigent start``, although stopping the server deletes its HTTPS record."""
+    from omnigent.host import local_server
+
+    captured: dict[str, object] = {}
+    _patch_daemon_spawn(monkeypatch, tmp_path, captured)
+    for name in (
+        "_LOCAL_SERVER_PID_PATH",
+        "_LOCAL_SERVER_SIG_PATH",
+        "_LOCAL_SERVER_BASE_PATH_PATH",
+        "_LOCAL_SERVER_LOG_REF_PATH",
+        "_LOCAL_SERVER_HTTPS_PORT_PATH",
+    ):
+        monkeypatch.setattr(local_server, name, tmp_path / name.lower())
+    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "")
+    monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS")
+    https_sidecar = tmp_path / "_local_server_https_port_path"
+    https_sidecar.write_text("6768\n")
+    https_signature = cli.server_config_signature()
+    _write_daemon_registry_record(
+        tmp_path,
+        pid=4242,
+        target="local",
+        mode="local",
+        server_url=None,
+        log_path=str(tmp_path / "daemon.log"),
+        started_at=1_000_000,
+        config_sig="stale-signature-0000" if replacement == "config drift" else https_signature,
+        resolved_server_url="http://127.0.0.1:8123",
+    )
+    monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: True)
+    monkeypatch.setattr(cli.time, "time", lambda: 1_000_100.0)
+    monkeypatch.setattr(cli, "_daemon_tunnel_recovers", lambda record, **_kw: False)
+    monkeypatch.setattr(cli, "_record_daemon_stop_requested", lambda record, **_kw: None)
+    monkeypatch.setattr(cli, "_terminate_daemon", lambda record, **_kw: "stopped")
+
+    _ensure_host_daemon(None)
+
+    assert not https_sidecar.exists()
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env["OMNIGENT_LOCAL_HTTPS"] == "1"
+    assert env[cli.DAEMON_CONFIG_SIG_ENV_VAR] == https_signature
+
+
 def test_ensure_host_daemon_young_offline_daemon_not_torn_down(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

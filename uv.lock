@@ -3361,11 +3361,13 @@ dependencies = [
     { name = "certifi" },
     { name = "claude-agent-sdk" },
     { name = "click" },
+    { name = "cryptography" },
     { name = "fastapi" },
     { name = "filelock" },
     { name = "frizbee" },
     { name = "ftfy" },
     { name = "httpx" },
+    { name = "hypercorn" },
     { name = "json5" },
     { name = "jsonschema" },
     { name = "keyring" },
@@ -3462,10 +3464,6 @@ e2b = [
 hindsight = [
     { name = "hindsight-client" },
 ]
-https = [
-    { name = "cryptography" },
-    { name = "hypercorn" },
-]
 islo = [
     { name = "islo" },
 ]
@@ -3531,7 +3529,6 @@ dev = [
     { name = "filelock" },
     { name = "grpcio-tools" },
     { name = "hindsight-client" },
-    { name = "hypercorn" },
     { name = "moto", extra = ["s3"], marker = "extra != 'extra-8-omnigent-antigravity' or extra == 'extra-8-omnigent-cwsandbox' or extra == 'extra-8-omnigent-modal' or extra == 'group-8-omnigent-dev' or extra == 'group-8-omnigent-lint'" },
     { name = "nimble-python" },
     { name = "pre-commit" },
@@ -3563,7 +3560,6 @@ test = [
     { name = "connectrpc" },
     { name = "filelock" },
     { name = "hindsight-client" },
-    { name = "hypercorn" },
     { name = "moto", extra = ["s3"] },
     { name = "nimble-python" },
     { name = "pytest" },
@@ -3600,7 +3596,7 @@ requires-dist = [
     { name = "claude-agent-sdk", specifier = ">=0.1.62" },
     { name = "click", specifier = ">=8.0,<10" },
     { name = "connectrpc", marker = "extra == 'workspace-api'", specifier = ">=0.13,<0.14" },
-    { name = "cryptography", marker = "extra == 'https'", specifier = ">=42" },
+    { name = "cryptography", specifier = ">=42" },
     { name = "cursor-sdk", marker = "extra == 'cursor'", specifier = ">=0.1.7" },
     { name = "cwsandbox", marker = "extra == 'cwsandbox'", specifier = ">=0.24,<1" },
     { name = "databricks-ai-bridge", marker = "extra == 'databricks'", specifier = ">=0.19" },
@@ -3619,7 +3615,7 @@ requires-dist = [
     { name = "hindsight-client", marker = "extra == 'hindsight'", specifier = ">=0.4.0" },
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "hvac", marker = "extra == 'vault'", specifier = ">=2,<3" },
-    { name = "hypercorn", marker = "extra == 'https'", specifier = ">=0.17,<1" },
+    { name = "hypercorn", specifier = ">=0.17,<1" },
     { name = "islo", marker = "extra == 'islo'", specifier = ">=0.3.5,<0.4" },
     { name = "json5", specifier = ">=0.10,<1" },
     { name = "jsonschema", specifier = ">=4.20,<5" },
@@ -3683,7 +3679,7 @@ requires-dist = [
     { name = "websockets", specifier = ">=10.4,<15" },
     { name = "zstandard", specifier = ">=0.22,<1" },
 ]
-provides-extras = ["claude-sdk", "openai-agents", "cockroachdb", "all", "https", "bedrock", "kms", "s3", "vertex", "modal", "daytona", "blaxel", "boxlite", "microsandbox", "cwsandbox", "e2b", "islo", "openshell", "workspace-api", "kubernetes", "lambda-microvm", "vault", "tracing", "agents-sdk", "antigravity", "copilot", "dictation", "cursor", "hindsight", "nimble", "slack", "postgres", "databricks", "loadtest"]
+provides-extras = ["claude-sdk", "openai-agents", "cockroachdb", "all", "bedrock", "kms", "s3", "vertex", "modal", "daytona", "blaxel", "boxlite", "microsandbox", "cwsandbox", "e2b", "islo", "openshell", "workspace-api", "kubernetes", "lambda-microvm", "vault", "tracing", "agents-sdk", "antigravity", "copilot", "dictation", "cursor", "hindsight", "nimble", "slack", "postgres", "databricks", "loadtest"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -3693,7 +3689,6 @@ dev = [
     { name = "filelock", specifier = ">=3.0" },
     { name = "grpcio-tools", specifier = ">=1.68,<=1.81.1" },
     { name = "hindsight-client", specifier = ">=0.4.0" },
-    { name = "hypercorn", specifier = ">=0.17,<1" },
     { name = "moto", extras = ["s3"], specifier = ">=5,<6" },
     { name = "nimble-python", specifier = ">=1.2.0,<2" },
     { name = "pre-commit", specifier = ">=3.5" },
@@ -3725,7 +3720,6 @@ test = [
     { name = "connectrpc", specifier = ">=0.13,<0.14" },
     { name = "filelock", specifier = ">=3.0" },
     { name = "hindsight-client", specifier = ">=0.4.0" },
-    { name = "hypercorn", specifier = ">=0.17,<1" },
     { name = "moto", extras = ["s3"], specifier = ">=5,<6" },
     { name = "nimble-python", specifier = ">=1.2.0,<2" },
     { name = "pytest", specifier = ">=7.0" },

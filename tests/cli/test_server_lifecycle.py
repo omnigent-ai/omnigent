@@ -511,11 +511,14 @@ def test_server_status_reports_the_https_origin(monkeypatch: pytest.MonkeyPatch)
     assert json.loads(as_json.output)["https_url"] == "https://127.0.0.1:6768"
 
 
-@pytest.mark.parametrize(("flag", "expected"), [("--https", "1"), ("--no-https", "0")])
+@pytest.mark.parametrize(
+    ("flags", "expected"), [(["--https"], "1"), (["--no-https"], "0"), ([], None)]
+)
 def test_start_https_flag_sets_the_local_opinion(
-    monkeypatch: pytest.MonkeyPatch, flag: str, expected: str
+    monkeypatch: pytest.MonkeyPatch, flags: list[str], expected: str | None
 ) -> None:
-    """The flag reaches the daemon and server spawn through the environment."""
+    """The flag reaches the daemon and server spawn through the environment;
+    without one, no opinion is set and the running server's choice holds."""
     monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "")
     monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS")
     monkeypatch.setattr("omnigent.cli._resolve_host_server", lambda server: None)
@@ -528,31 +531,10 @@ def test_start_https_flag_sets_the_local_opinion(
 
     monkeypatch.setattr("omnigent.cli._run_background_host", _fake_background_host)
 
-    result = CliRunner().invoke(cli, ["start", flag, "--no-open"])
+    result = CliRunner().invoke(cli, ["start", *flags, "--no-open"])
 
     assert result.exit_code == 0, result.output
     assert seen == [expected]
-
-
-def test_start_without_https_flag_keeps_the_running_choice(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "")
-    monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS")
-    monkeypatch.setattr("omnigent.cli._resolve_host_server", lambda server: None)
-    seen: list[str | None] = []
-
-    def _fake_background_host(server: str | None, **_kwargs: object) -> None:
-        import os
-
-        seen.append(os.environ.get("OMNIGENT_LOCAL_HTTPS"))
-
-    monkeypatch.setattr("omnigent.cli._run_background_host", _fake_background_host)
-
-    result = CliRunner().invoke(cli, ["start", "--no-open"])
-
-    assert result.exit_code == 0, result.output
-    assert seen == [None]
 
 
 def test_start_https_rejects_a_remote_server(monkeypatch: pytest.MonkeyPatch) -> None:

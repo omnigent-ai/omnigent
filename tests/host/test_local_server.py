@@ -842,6 +842,24 @@ def test_register_then_clear_local_server_round_trip(
     assert not pid_file.exists()
     assert not sig_file.exists()
 
+    # A server with an HTTPS listener records its port for status and the
+    # browser origin, and clearing removes that record too.
+    https_file = _patch_https_sidecar(monkeypatch, tmp_path)
+    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "1")
+    local_server.register_local_server(8000, https_port=8001)
+    assert https_file.read_text().strip() == "8001"
+    monkeypatch.setattr(
+        local_server, "local_server_url_if_healthy", lambda: "http://127.0.0.1:8000"
+    )
+    assert local_server.local_server_status().https_url == "https://127.0.0.1:8001"
+    local_server.clear_local_server_record()
+    assert not https_file.exists()
+
+    # Re-registering as plain HTTP removes a stale HTTPS record.
+    https_file.write_text("8001\n")
+    local_server.register_local_server(8000)
+    assert not https_file.exists()
+
 
 def test_register_local_server_stamps_matching_sig(
     monkeypatch: pytest.MonkeyPatch,
@@ -2094,30 +2112,3 @@ def test_browser_origin_uses_https_only_for_the_local_server(
     assert conversation_url("http://127.0.0.1:6767", "conv_1") == (
         "https://127.0.0.1:6768/c/conv_1"
     )
-
-
-def test_register_and_clear_round_trip_the_https_sidecar(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    sidecar = _patch_https_sidecar(monkeypatch, tmp_path)
-    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", tmp_path / "local_server.pid")
-    monkeypatch.setattr(local_server, "_LOCAL_SERVER_SIG_PATH", tmp_path / "local_server.sig")
-    monkeypatch.setattr(
-        local_server, "_LOCAL_SERVER_LOG_REF_PATH", tmp_path / "local_server.logpath"
-    )
-    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "1")
-
-    local_server.register_local_server(6767, https_port=6768)
-    assert sidecar.read_text().strip() == "6768"
-    monkeypatch.setattr(
-        local_server, "local_server_url_if_healthy", lambda: "http://127.0.0.1:6767"
-    )
-    assert local_server.local_server_status().https_url == "https://127.0.0.1:6768"
-
-    local_server.clear_local_server_record()
-    assert not sidecar.exists()
-
-    # Re-registering as plain HTTP removes a stale HTTPS sidecar.
-    sidecar.write_text("6768\n")
-    local_server.register_local_server(6767)
-    assert not sidecar.exists()

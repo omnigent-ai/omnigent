@@ -34,9 +34,6 @@ LOCAL_HTTPS_ENV_VAR = "OMNIGENT_LOCAL_HTTPS"
 #: Preferred HTTPS port for the managed local server, next to the plain 6767.
 DEFAULT_LOCAL_HTTPS_PORT = 6768
 
-#: Optional extra that installs the HTTP/2 server.
-HTTPS_EXTRA = "https"
-
 _LOOPBACK_DNS_NAMES = ("localhost",)
 _LOOPBACK_IP_ADDRESSES = ("127.0.0.1", "::1")
 _CA_VALIDITY = datetime.timedelta(days=3650)
@@ -95,22 +92,6 @@ def parse_https_opinion(raw: str | None) -> bool | None:
 def https_opinion_from_env() -> bool | None:
     """Return this invocation's HTTPS opinion from :data:`LOCAL_HTTPS_ENV_VAR`."""
     return parse_https_opinion(os.environ.get(LOCAL_HTTPS_ENV_VAR))
-
-
-def require_https_support() -> None:
-    """Fail with the install command when the optional HTTP/2 server is missing.
-
-    :raises click.ClickException: If ``hypercorn`` cannot be imported.
-    """
-    try:
-        import hypercorn  # noqa: F401
-    except ImportError as exc:
-        from omnigent.onboarding.extra_install import extra_install_display
-
-        raise click.ClickException(
-            "Serving HTTPS needs the optional `https` extra. Install it with:\n"
-            f"  {extra_install_display(HTTPS_EXTRA)}"
-        ) from exc
 
 
 def https_url(port: int) -> str:

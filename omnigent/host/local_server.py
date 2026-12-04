@@ -196,6 +196,16 @@ def _resolve_effective_https() -> bool:
     return _read_local_server_https_port() is not None
 
 
+def pin_local_https_choice() -> None:
+    """Make the current HTTPS choice this process's explicit opinion.
+
+    Call before tearing down the local server: stopping it deletes the sticky
+    record, and a replacement spawned later in this invocation (directly or by
+    its host daemon) must keep the same choice.
+    """
+    os.environ[LOCAL_HTTPS_ENV_VAR] = "1" if _resolve_effective_https() else "0"
+
+
 def server_config_signature(*, include_features: bool = True) -> str:
     """
     Compute a signature of the server-affecting config for one invocation.
@@ -742,9 +752,8 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
     # Resolved before a drift stop clears the sidecars this falls back to.
     desired_https = _resolve_effective_https()
     if desired_https:
-        from omnigent.host.local_https import ensure_local_certificate, require_https_support
+        from omnigent.host.local_https import ensure_local_certificate
 
-        require_https_support()
         ensure_local_certificate()
     reused = local_server_url_if_healthy()
     if reused is not None:

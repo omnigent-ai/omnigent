@@ -115,6 +115,7 @@ from omnigent.host.local_server import (
     local_server_status,
     local_server_still_serves,
     local_server_url_if_healthy,
+    pin_local_https_choice,
     server_config_signature,
     stop_local_omnigent_server,
     stop_untracked_local_server,
@@ -3183,6 +3184,7 @@ def _terminate_host_unit(record: _HostDaemonRecord, *, reason: str) -> None:
     with contextlib.suppress(click.ClickException):
         _terminate_daemon(record, force=True)
     if record.mode == "local":
+        pin_local_https_choice()
         stop_local_omnigent_server()
 
 
@@ -4821,8 +4823,8 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
     help=(
         "Also serve the Web UI over HTTPS with HTTP/2 on this loopback port, "
         "using a local certificate (see `omnigent https trust`). Browsers then "
-        "share one connection instead of HTTP/1.1's six per origin. Needs the "
-        "`https` extra. `omnigent start --https` sets this up for you."
+        "share one connection instead of HTTP/1.1's six per origin. "
+        "`omnigent start --https` sets this up for you."
     ),
 )
 @click.pass_context
@@ -5434,17 +5436,14 @@ def _apply_local_https_opinion(https: bool, resolved_server: str | None) -> None
     :param resolved_server: Target from :func:`_resolve_host_server`; a
         non-empty value is a remote server.
     :raises click.UsageError: When a remote server is targeted.
-    :raises click.ClickException: When ``--https`` lacks the ``https`` extra.
     """
-    from omnigent.host.local_https import LOCAL_HTTPS_ENV_VAR, require_https_support
+    from omnigent.host.local_https import LOCAL_HTTPS_ENV_VAR
 
     if resolved_server:
         flag = "--https" if https else "--no-https"
         raise click.UsageError(
             f"{flag} applies to the local server only; {resolved_server} manages its own TLS."
         )
-    if https:
-        require_https_support()
     os.environ[LOCAL_HTTPS_ENV_VAR] = "1" if https else "0"
 
 
@@ -5454,7 +5453,6 @@ def _validate_server_https_port(host: str, *, background: bool) -> None:
     :param host: Bind interface, e.g. ``"127.0.0.1"``.
     :param background: Whether ``--background`` was passed.
     :raises click.UsageError: For ``--background`` or a non-loopback host.
-    :raises click.ClickException: When the ``https`` extra is not installed.
     """
     if background:
         raise click.UsageError(
@@ -5466,9 +5464,6 @@ def _validate_server_https_port(host: str, *, background: bool) -> None:
             "--https-port uses a certificate for localhost only; bind --host 127.0.0.1, "
             "or put a TLS reverse proxy in front of a server on another interface."
         )
-    from omnigent.host.local_https import require_https_support
-
-    require_https_support()
 
 
 def _bind_https_listener(
@@ -5699,7 +5694,7 @@ def server_status(json_output: bool) -> None:
         "port (6768 by default) so many open conversations stream at once "
         "without stalling. Runners and the CLI keep the plain port. Stays on "
         "until --no-https or `omnigent stop`. Run `omnigent https trust` once "
-        "so browsers accept the local certificate. Needs the `https` extra."
+        "so browsers accept the local certificate."
     ),
 )
 def start(
@@ -10255,12 +10250,10 @@ def _host_web_ui_origin(server_url: str) -> str:
         ``"http://127.0.0.1:6767"``.
     :returns: e.g. ``"https://127.0.0.1:6768"`` or ``"http://127.0.0.1:6767/proxy/6767"``.
     """
-    from omnigent.host.local_https import https_url
-    from omnigent.host.local_server import local_server_base_path, local_server_https_port
+    from omnigent.host.local_server import local_server_base_path, local_server_browser_origin
     from omnigent.util.server_url import display_server_url
 
-    https_port = local_server_https_port(server_url)
-    web_url = https_url(https_port) if https_port is not None else display_server_url(server_url)
+    web_url = display_server_url(local_server_browser_origin(server_url))
     # A local server started with --base-path serves the UI under that prefix;
     # opening the bare root renders blank (BrowserRouter basename mismatch).
     # No-op for a remote --server or an unconfigured/root local server.

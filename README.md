@@ -486,8 +486,7 @@ Omnigent tabs can stall each other. Serving the UI over HTTP/2 multiplexes
 every tab on one connection:
 
 ```bash
-uv tool install "omnigent[https]"   # or: pip install "omnigent[https]"
-omnigent https trust                # trust the local certificate once
+omnigent https trust   # trust the local certificate once
 omnigent start --https
 ```
 

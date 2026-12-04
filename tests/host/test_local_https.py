@@ -282,18 +282,3 @@ def test_parse_https_opinion(raw: str | None, expected: bool | None) -> None:
 def test_parse_https_opinion_rejects_unknown_values() -> None:
     with pytest.raises(click.ClickException, match="OMNIGENT_LOCAL_HTTPS"):
         local_https.parse_https_opinion("maybe")
-
-
-def test_missing_https_extra_names_the_install_command(monkeypatch: pytest.MonkeyPatch) -> None:
-    import builtins
-
-    real_import = builtins.__import__
-
-    def _import(name: str, *args: object, **kwargs: object) -> object:
-        if name == "hypercorn":
-            raise ImportError("No module named 'hypercorn'")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", _import)
-    with pytest.raises(click.ClickException, match=r"omnigent\[https\]"):
-        local_https.require_https_support()

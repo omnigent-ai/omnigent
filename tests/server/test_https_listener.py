@@ -11,6 +11,7 @@ import asyncio
 import ssl
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
@@ -23,19 +24,22 @@ from omnigent.host.local_https import ensure_local_certificate
 from omnigent.server.graceful_shutdown import ShutdownSignalingServer
 from omnigent.server.https_listener import HttpsListener
 
-pytest.importorskip("hypercorn")
-
 _STREAMS = 8
 
 
 def _app() -> FastAPI:
+    lifespan_events: list[str] = []
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[dict[str, str]]:
+        lifespan_events.append("startup")
         yield {"marker": "from-uvicorn-lifespan"}
+        lifespan_events.append("shutdown")
 
     app = FastAPI(lifespan=lifespan)
     release = asyncio.Event()
     app.state.release = release
+    app.state.lifespan_events = lifespan_events
 
     @app.get("/state")
     async def state(request: Request) -> dict[str, str]:
@@ -52,9 +56,18 @@ def _app() -> FastAPI:
     return app
 
 
-async def _start(
-    tmp_path: Path, app: FastAPI
-) -> tuple[ShutdownSignalingServer, asyncio.Task[None], int, ssl.SSLContext]:
+@dataclass
+class _Serving:
+    server: ShutdownSignalingServer
+    task: asyncio.Task[None]
+    https_port: int
+    plain_port: int
+    verify: ssl.SSLContext
+
+
+@asynccontextmanager
+async def _serving(tmp_path: Path, app: FastAPI) -> AsyncIterator[_Serving]:
+    """Run uvicorn with the HTTPS listener beside it; always shut both down."""
     files = ensure_local_certificate(tmp_path / "tls")
     listener = HttpsListener(
         app,
@@ -70,54 +83,76 @@ async def _start(
     )
     server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
     task = asyncio.create_task(server.serve())
-    for _ in range(200):
-        if server.started:
-            break
-        await asyncio.sleep(0.02)
-    assert server.started
-    return server, task, listener.port, ssl.create_default_context(cafile=str(files.ca_cert_path))
+    try:
+        for _ in range(200):
+            if server.started:
+                break
+            await asyncio.sleep(0.02)
+        assert server.started
+        yield _Serving(
+            server=server,
+            task=task,
+            https_port=listener.port,
+            plain_port=server.servers[0].sockets[0].getsockname()[1],
+            verify=ssl.create_default_context(cafile=str(files.ca_cert_path)),
+        )
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(task, 15)
+        listener.close()
 
 
 async def test_https_listener_multiplexes_sse_streams_over_http2(tmp_path: Path) -> None:
     app = _app()
-    server, task, port, verify = await _start(tmp_path, app)
-    base_url = f"https://127.0.0.1:{port}"
-    try:
+    async with _serving(tmp_path, app) as serving:
         async with httpx.AsyncClient(
-            http2=True, trust_env=False, verify=verify, base_url=base_url
+            http2=True,
+            trust_env=False,
+            verify=serving.verify,
+            base_url=f"https://127.0.0.1:{serving.https_port}",
+            limits=httpx.Limits(max_connections=1),
         ) as client:
             state = await client.get("/state")
             assert state.http_version == "HTTP/2"
             assert state.json() == {"marker": "from-uvicorn-lifespan"}
 
             # More concurrent streams than HTTP/1.1's six-per-origin budget,
-            # all open at once on one connection.
+            # all open at once on the client's single connection.
             async with contextlib_nested(client, _STREAMS) as first_events:
                 assert first_events == [b"data: open"] * _STREAMS
                 assert (await client.get("/state")).status_code == 200
                 app.state.release.set()
-    finally:
-        server.should_exit = True
-        await asyncio.wait_for(task, 15)
+
+        # The plain listener keeps serving the same app for hosts and the CLI.
+        async with httpx.AsyncClient(trust_env=False) as plain:
+            response = await plain.get(f"http://127.0.0.1:{serving.plain_port}/state")
+            assert response.json() == {"marker": "from-uvicorn-lifespan"}
+    # Both listeners share one lifespan run.
+    assert app.state.lifespan_events == ["startup", "shutdown"]
 
 
 async def test_shutdown_completes_while_an_https_stream_is_open(tmp_path: Path) -> None:
     app = _app()
-    server, task, port, verify = await _start(tmp_path, app)
-    async with httpx.AsyncClient(
-        http2=True, trust_env=False, verify=verify, base_url=f"https://127.0.0.1:{port}"
-    ) as client:
-        async with client.stream("GET", "/stream") as response:
-            assert response.http_version == "HTTP/2"
-            first = await response.aiter_lines().__anext__()
-            assert first == "data: open"
-            server.should_exit = True
-            # The held stream must not keep the server alive past the
-            # graceful window plus margin.
-            await asyncio.wait_for(task, 15)
-    with pytest.raises(httpx.ConnectError):
-        async with httpx.AsyncClient(http2=True, trust_env=False, verify=verify) as client:
-            await client.get(f"https://127.0.0.1:{port}/state")
+    async with _serving(tmp_path, app) as serving:
+        async with httpx.AsyncClient(
+            http2=True,
+            trust_env=False,
+            verify=serving.verify,
+            base_url=f"https://127.0.0.1:{serving.https_port}",
+        ) as client:
+            async with client.stream("GET", "/stream") as response:
+                assert response.http_version == "HTTP/2"
+                first = await response.aiter_lines().__anext__()
+                assert first == "data: open"
+                serving.server.should_exit = True
+                # The held stream must not keep the server alive past the
+                # graceful window plus margin.
+                await asyncio.wait_for(serving.task, 15)
+        with pytest.raises(httpx.ConnectError):
+            async with httpx.AsyncClient(
+                http2=True, trust_env=False, verify=serving.verify
+            ) as client:
+                await client.get(f"https://127.0.0.1:{serving.https_port}/state")
 
 
 @asynccontextmanager
