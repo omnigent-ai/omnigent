@@ -1212,9 +1212,9 @@ feature overrides cannot enable unavailable ticket routes.
   test drives a touch drag: in a narrow window open the drawer, press and hold a
   row, drop it on another row of its list, and expect the new order without the
   session opening. A fork's slot below its source has web unit coverage only:
-  `web/src/shell/sidebarNav.test.ts` (lists, groups and nests) and
-  `web/src/shell/Sidebar.test.tsx` (a Custom-order folder, and Updated left
-  unchanged).
+  `web/src/shell/sidebarNav.test.ts` (lists, groups, nests and the cutoff
+  second) and `web/src/shell/Sidebar.test.tsx` (a Custom-order folder, a fork
+  made in the cutoff second, and Updated left unchanged).
 - **`title-instructions`:**
   `tests/e2e_ui/sessions/test_session_title_instructions_setting.py` saves and
   clears the field in the browser, then checks the next Claude SDK session's

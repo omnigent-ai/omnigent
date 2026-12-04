@@ -1112,6 +1112,28 @@ describe("Custom order", () => {
     ).toBeNull();
     expect(place({ unlisted: "s1" })).toBeNull();
 
+    // A fork made in the cutoff second sorts with history, below its source; it still moves up.
+    const cutoffRows = [row("fork", 100), row("s1", 1), row("s2", 2), row("h1", 50)];
+    const cutoffList = sortConversations(
+      cutoffRows,
+      null,
+      null,
+      "updated_at",
+      customSortOrder(order),
+    );
+    expect(ids(cutoffList)).toEqual(["s1", "s2", "fork", "h1"]);
+    expect(
+      placeForksBelowSources(
+        order,
+        cutoffRows,
+        [cutoffList],
+        null,
+        new Map([["fork", "s1"]]),
+        null,
+        null,
+      )?.ids,
+    ).toEqual(["s1", "fork", "s2"]);
+
     // A nested source puts the fork below its whole nest.
     const family = { id: "origin", representative_id: "n1", pinned: false };
     const nestOrder = { base: "updated" as const, since: 100, ids: ["s1", "origin"] };

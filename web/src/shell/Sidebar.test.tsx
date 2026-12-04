@@ -12,7 +12,11 @@ import { conversationPage } from "@/test/sidebarMockHelpers";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
 import { rememberForkSource, takeListedForkSources } from "@/lib/forkSources";
-import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
+import {
+  clearRecentlyCreated,
+  markRecentlyCreated,
+  PINNED_LABEL_KEY,
+} from "@/lib/sessionListCache";
 import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import * as sessionsApi from "@/lib/sessionsApi";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
@@ -3593,6 +3597,40 @@ describe("Sidebar project Show more", () => {
     expect(localStorage.getItem("omnigent:sidebar-view")).toBeNull();
     // Used up once listed, so switching to Custom later doesn't move the fork.
     expect(takeListedForkSources(() => true).size).toBe(0);
+  });
+
+  it("saves a fork made in Custom's cutoff second right below its source", () => {
+    localStorage.setItem(
+      "omnigent:sidebar-view",
+      JSON.stringify({
+        ordering: "custom",
+        custom: { base: "updated", since: 1000, ids: ["conv_filed_0", "conv_filed_1"] },
+      }),
+    );
+    projectsMock.push("Customer X");
+    projectSessionsMock.current["Customer X"] = filedSessions(2);
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    const { refresh } = renderGroupingSidebar();
+    toggleFolder();
+
+    // Created in the cutoff second, so its timestamp sorts it with the history below.
+    const fork = conv("conv_fork", "Claude Code", {
+      labels: { omni_project: "Customer X" },
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    markRecentlyCreated(fork);
+    onTestFinished(clearRecentlyCreated);
+    rememberForkSource("conv_fork", "conv_filed_0");
+    mockConversations([conv("conv_unfiled", "Claude Code"), fork]);
+    refresh();
+
+    const placed = ["conv_filed_0", "conv_fork", "conv_filed_1"];
+    expect(folderRowIds()).toEqual(placed);
+    expect(JSON.parse(localStorage.getItem("omnigent:sidebar-view")!).custom.ids).toEqual(placed);
+    cleanup();
+    renderGroupingSidebar();
+    expect(folderRowIds()).toEqual(placed);
   });
 
   it("lists the configured number of sessions per Show more click until none remain", () => {
