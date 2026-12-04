@@ -137,7 +137,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   }
   return (
     <>
-      <ProjectBoardSearch label={searchLabel} />
+      <ProjectBoardSearch label={searchLabel} factory={projectId !== null} />
       {createAction}
       {isMobile && <ProjectHomeActions projectName={projectName} />}
     </>
@@ -338,21 +338,32 @@ function ProjectHomeActionsMenu({
       </DropdownMenu>
       {dialogs}
       {editingStages !== null && editingStages === stagesProjectId && (
-        <FactoryStagesDialog projectId={editingStages} onClose={() => setEditingStages(null)} />
+        <FactoryStagesDialog
+          projectId={editingStages}
+          owner={factory.owner}
+          onClose={() => setEditingStages(null)}
+        />
       )}
     </div>
   );
 }
 
 /** Filters the board to matching cards. Desktop only; the phone header has no room. */
-export function ProjectBoardSearch({ label = "Filter sessions" }: { label?: string }) {
+export function ProjectBoardSearch({
+  label = "Filter sessions",
+  factory = false,
+}: {
+  label?: string;
+  /** Factory's primary board search gets the room available beside its create action. */
+  factory?: boolean;
+}) {
   const isMobile = useIsMobileViewport();
   const query = useProjectBoardSearchStore((state) => state.query);
   const setQuery = useProjectBoardSearchStore((state) => state.setQuery);
   const inputRef = useRef<HTMLInputElement>(null);
   if (isMobile) return null;
   return (
-    <div className="relative w-56">
+    <div className={cn("relative", factory ? "w-72 lg:w-96" : "w-56")}>
       <SearchIcon
         aria-hidden
         className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"

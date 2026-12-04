@@ -152,6 +152,15 @@ export interface OmnigentHostConfig {
    */
   serverIdentity?: string;
   /**
+   * Whether the sidebar keeps a copy of the viewer's session list in browser
+   * storage, shown after a reload while the list can't be loaded. Saved and
+   * read only when `serverIdentity` (or the standalone origin) and the viewer
+   * are known. The viewer comes from `GET /v1/me`, so the copy covers a failing
+   * session list, not a server that can't answer that request either.
+   * Only an explicit `false` disables it, which also removes any saved copy.
+   */
+  persistSessionList?: boolean;
+  /**
    * Maps an web API path (always starting with `/v1`, `/health`, or
    * `/api/...`) to a `Response`. The host implementation is responsible for
    * prefixing the real API base and attaching auth (e.g. the monolith's
@@ -249,6 +258,11 @@ export function getOmnigentServerIdentity(): string | null {
   // backends behind one origin and must provide an explicit stable identity.
   if (hostConfig.fetcher) return null;
   return typeof window === "undefined" ? "server" : window.location.origin;
+}
+
+/** Whether the session list may be saved in browser storage (see `persistSessionList`). */
+export function getOmnigentPersistSessionList(): boolean {
+  return hostConfig.persistSessionList !== false;
 }
 
 export function setOmnigentHostConfig(config: OmnigentHostConfig): void {
