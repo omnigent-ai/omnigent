@@ -426,6 +426,16 @@ def test_refresh_refuses_gate_interruptions_and_retries(
     tickets.update_ticket(
         runtime, FactoryCaller(None, entity, LEVEL_MANAGE), replacement, stage_id="open"
     )
+    marker_before = store.get_doc(project, "merged_prs_refresh", "refresh")
+    runtime.settings.update(project, actor_user_id=None, changes={"enabled": False})
+    assert _project(runtime, project) is not None
+    with recorded_statements(engines=[store._engine]) as closed_statements:
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            refresh(runtime, entity)
+    assert closed_statements == []
+    runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
+    assert _project(runtime, project) is not None
+    assert store.get_doc(project, "merged_prs_refresh", "refresh") == marker_before
     method = "list_docs" if gate_phase == "inventory" else "delete_doc_by_raw_key"
     original = getattr(store, method)
     interrupted = []
@@ -832,6 +842,14 @@ def test_record_keeps_existing_counts_and_validates_the_whole_batch(
 
     second = {**COUNTS, "sha": "d" * 40}
     batch = {"stats": [COUNTS, {**COUNTS, "added": 4}, second]}
+    runtime.settings.update(project, actor_user_id=None, changes={"enabled": False})
+    assert _project(runtime, project) is not None
+    with recorded_statements(engines=[runtime.beta._engine]) as closed_statements:
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            record(runtime, project, batch)
+    assert closed_statements == []
+    runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
+    assert _project(runtime, project) is not None
     attempted: list[str] = []
 
     def refuse_second(*args: Any, **kwargs: Any) -> bool:
@@ -990,7 +1008,7 @@ def test_refresh_status_reader_rejects_invalid_payloads(change: dict[str, Any]) 
 
 
 def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
-    runtime: FactoryRuntime, project: str
+    runtime: FactoryRuntime, project: str, db_uri: str
 ) -> None:
     name = f"pr-metrics:{project}"
     assert runtime.beta.acquire_lease(name, "other-server", 300) == {}
@@ -1004,6 +1022,8 @@ def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
     runtime.beta.release_lease(name, "next-server", completed=True)
 
     with workspace_scope(7):
+        SqlAlchemyProjectStore(db_uri).create(project, "PR board", None)
+        runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
         with pr_metrics._writer(runtime, project) as (_check, lease):
             assert runtime.beta.put_doc(project, "line_stats", SHA, {"v": 1}, lease=lease)
     assert runtime.beta.get_doc(project, "line_stats", SHA) is None
