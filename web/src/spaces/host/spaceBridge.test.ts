@@ -122,6 +122,66 @@ describe("startSpaceBridge", () => {
     );
   });
 
+  it("sends a change check with its cursor and answers with the moved collections", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({
+      cursor: "c1.app-1.3.0",
+      changed: ["cards"],
+      resync: false,
+      more: true,
+    });
+    const { port } = start({ callRpc });
+
+    port.fromFrame(request("r1", "data.v1.changes", { since: "c1.app-1.2.0" }));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toEqual({
+        v: 1,
+        kind: "response",
+        id: "r1",
+        ok: true,
+        result: { cursor: "c1.app-1.3.0", changed: ["cards"], resync: false, more: true },
+      }),
+    );
+    expect(callRpc).toHaveBeenCalledWith(
+      "data.v1.changes",
+      { since: "c1.app-1.2.0" },
+      expect.any(AbortSignal),
+    );
+  });
+
+  it("sends a first change check with no cursor, and refuses unknown parameters", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({
+      cursor: "c1.app-1.0.0",
+      changed: [],
+      resync: true,
+      more: false,
+    });
+    const { port } = start({ callRpc });
+
+    port.fromFrame(request("r1", "data.v1.changes", {}));
+    port.fromFrame(request("r2", "data.v1.changes", { collection: "cards" }));
+
+    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+    expect(callRpc).toHaveBeenCalledWith("data.v1.changes", {}, expect.any(AbortSignal));
+    expect(port.responseFor("r2")).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_ARGUMENT" },
+    });
+  });
+
+  it("answers a malformed change check as an internal error rather than passing it on", async () => {
+    const callRpc = vi
+      .fn<CallRpc>()
+      .mockResolvedValue({ cursor: "c1.app-1.0.0", changed: "cards" });
+    const { port } = start({ callRpc });
+
+    port.fromFrame(request("r1", "data.v1.changes", {}));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code: "INTERNAL" } }),
+    );
+  });
+
   it("sends a replace with its expected version and operation ID in the route shape", async () => {
     const callRpc = vi.fn<CallRpc>().mockResolvedValue(serverDocument);
     const { port } = start({ callRpc });

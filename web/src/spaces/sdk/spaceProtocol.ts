@@ -48,6 +48,7 @@ export type SpaceCapability = "data.read" | "data.write" | "sessions.read";
 export const SPACE_DATA_METHODS = [
   "data.v1.get",
   "data.v1.list",
+  "data.v1.changes",
   "data.v1.create",
   "data.v1.replace",
   "data.v1.delete",
@@ -111,6 +112,7 @@ export type SpaceMethod =
 export const SPACE_METHOD_CAPABILITY: Record<SpaceMethod, SpaceCapability | null> = {
   "data.v1.get": "data.read",
   "data.v1.list": "data.read",
+  "data.v1.changes": "data.read",
   "data.v1.create": "data.write",
   "data.v1.replace": "data.write",
   "data.v1.delete": "data.write",
