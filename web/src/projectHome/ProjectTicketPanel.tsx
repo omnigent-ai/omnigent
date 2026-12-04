@@ -114,6 +114,7 @@ import {
 import { ActingFor, PersonAvatar, PersonName, RequesterName } from "./TicketActor";
 import { TicketSessionAvatar, TicketSessionLink } from "./TicketSessionLink";
 import {
+  githubCommitBase,
   TicketError,
   TicketLabels,
   TicketShipStatusBadge,
@@ -131,7 +132,7 @@ import {
   useTicketDraft,
   writeTicketDraft,
 } from "./ticketTextDrafts";
-import { useProjectAgentSession } from "./useProjectAgentSession";
+import { useProjectAgentSession, useProjectRecord } from "./useProjectAgentSession";
 import { useContentWidth } from "./boardLaneLayout";
 import { externalUrl, linkLabel, linkType } from "./externalLinks";
 import {
@@ -608,6 +609,8 @@ function TicketDetails({
   const lifecycle = useTicketLifecycleEnabled();
   const configuration = useTicketStages(projectId);
   const stages = configuration.data?.stages ?? [];
+  // The project's record is already polled by the page; this reads the same cache.
+  const repositoryUrl = useProjectRecord(projectId).data?.config?.repository?.url ?? null;
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
   const chatSessionId = searchParams.get("session");
@@ -732,16 +735,18 @@ function TicketDetails({
       }}
     />
   );
-  // A merged ticket's commits are upstream; a cancelled one's never went there.
+  // A merged ticket's commits are upstream in the project's repository; a cancelled one's
+  // never went there. Without a GitHub repository on the project the SHA stays plain.
   const ticketStage = stages.find((stage) => stage.id === ticket.stage_id);
   const merged = ticketStage?.is_complete === true && !isCancelledStage(ticketStage);
+  const commitBase = merged ? githubCommitBase(repositoryUrl) : null;
   const labelControls = (className?: string) => (
     <>
       {ticket.labels.length > 0 && (
         <TicketLabels
           labels={ticket.labels}
           waitingOn={ticket.waiting_on}
-          upstream={merged}
+          commitBase={commitBase}
           className={className}
         />
       )}

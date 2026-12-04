@@ -25,13 +25,16 @@ export function TicketLabels({
   labels: allLabels,
   compact = false,
   waitingOn,
-  upstream = false,
+  commitBase = null,
   className,
 }: {
   labels: TicketLabel[];
   compact?: boolean;
-  /** The ticket's commits are upstream (it's merged), so its sign-off SHAs can link there. */
-  upstream?: boolean;
+  /**
+   * Where the ticket's sign-off commits can be opened, from {@link githubCommitBase}: set only
+   * once they're upstream (the ticket is merged) and the project names its GitHub repository.
+   */
+  commitBase?: string | null;
   /** Who the ask waits on; null hides an answered ask's tag, undefined keeps the generic one. */
   waitingOn?: TicketWaitingOn | null;
   /** Extra layout classes, e.g. `contents` to flow the chips into the parent's row. */
@@ -87,7 +90,7 @@ export function TicketLabels({
             label={label}
             approvedSha={approvedSha}
             compact={compact}
-            upstream={upstream}
+            commitBase={commitBase}
           />
         ) : (
           <TicketLabelBadge key={label.key} label={label} compact={compact} />
@@ -109,8 +112,18 @@ export const APPROVED_LABEL_KEY = "approved";
 export const KIND_LABEL_KEY = "kind";
 export const VERIFIED_LABEL_KEY = "verified";
 const FULL_SHA = /^[0-9a-f]{40}$/;
-/** Where merged tickets' commits live: the project's upstream repository on GitHub. */
-const UPSTREAM_COMMIT_URL = "https://github.com/omnigent-ai/omnigent/commit/";
+/**
+ * The commit URL prefix for a project's GitHub repository, e.g.
+ * `https://github.com/acme/widgets/commit/`, from its `https://` or `git@` URL; null for any
+ * other host or an unreadable URL, so a commit link never guesses where the code lives.
+ */
+export function githubCommitBase(repositoryUrl: string | null | undefined): string | null {
+  const match =
+    /^(?:https:\/\/github\.com\/|git@github\.com:)([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(
+      repositoryUrl?.trim() ?? "",
+    );
+  return match ? `https://github.com/${match[1]}/${match[2]}/commit/` : null;
+}
 
 /** `approved` and `verified` name the exact commit they sign off. */
 function isGateLabel(label: TicketLabel): label is TicketLabel & { value: string } {
@@ -134,14 +147,14 @@ function GateShaBadge({
   label,
   approvedSha,
   compact,
-  upstream,
+  commitBase,
 }: {
   label: TicketLabel & { value: string };
   approvedSha: string | null;
   /** On a card the icon names the gate; the key and the mismatch note move to the tooltip. */
   compact: boolean;
-  /** The commit has been pushed upstream, so its short SHA links to it there. */
-  upstream: boolean;
+  /** The commit URL prefix once the commit is upstream, else null for a plain SHA. */
+  commitBase: string | null;
 }) {
   const verified = label.key === VERIFIED_LABEL_KEY;
   // Verification is for one commit; a newer approval means it no longer covers the head.
@@ -177,9 +190,9 @@ function GateShaBadge({
         <>
           {label.key}
           {/* Before it's merged the commit isn't upstream yet, so a link there would 404. */}
-          {upstream && !stale ? (
+          {commitBase && !stale ? (
             <a
-              href={`${UPSTREAM_COMMIT_URL}${label.value}`}
+              href={`${commitBase}${label.value}`}
               target="_blank"
               rel="noreferrer"
               title="Open this commit on GitHub"

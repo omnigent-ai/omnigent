@@ -1071,6 +1071,35 @@ describe("Project ticket board", () => {
     initial_stage_id: "open",
   };
 
+  it("links a merged ticket's commit only when the project names its GitHub repository", async () => {
+    const sha = "6f3cdf49105bdf8aae5adc2723b3362162665fcb";
+    vi.mocked(api.getTicketStages).mockResolvedValue(structuredClone(END_STAGES));
+    ticket = { ...ticket, stage_id: "merged", labels: [{ key: "approved", value: sha }] };
+    const panel = () =>
+      renderBoard(
+        <ProjectTicketPanel
+          projectName="Shipping"
+          ticketId="ticket"
+          onClose={vi.fn()}
+          onCreated={vi.fn()}
+        />,
+      );
+    // The default project has no repository, so the SHA stays plain text.
+    panel();
+    await screen.findByTestId("ticket-gate-approved");
+    expect(screen.queryByRole("link", { name: /^Open commit/ })).toBeNull();
+    cleanup();
+    vi.mocked(projectsApi.getProject).mockResolvedValue({
+      id: "project",
+      name: "Shipping",
+      config: { repository: { url: "https://github.com/acme/widgets.git" } },
+    });
+    panel();
+    expect(
+      await screen.findByRole("link", { name: "Open commit 6f3cdf4 on GitHub" }),
+    ).toHaveAttribute("href", `https://github.com/acme/widgets/commit/${sha}`);
+  });
+
   it("folds several end stages into one Finished strip with their split", async () => {
     vi.mocked(api.getTicketStages).mockResolvedValue(structuredClone(END_STAGES));
     const finished = [

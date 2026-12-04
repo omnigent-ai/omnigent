@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { TicketLabels } from "./TicketControls";
+import { githubCommitBase, TicketLabels } from "./TicketControls";
 import { blockedCount, blockingLabel } from "./TicketShipBlocker";
 
 const APPROVED = "6f3cdf49105bdf8aae5adc2723b3362162665fcb";
@@ -26,7 +26,7 @@ describe("gate labels", () => {
     expect(verified).not.toHaveTextContent("≠ approved");
   });
 
-  it("links a merged ticket's sign-off SHAs to their upstream commit, and only then", () => {
+  it("links a merged ticket's sign-off SHAs to the project's commit, and only then", () => {
     const labels = [
       { key: "approved", value: APPROVED },
       { key: "verified", value: APPROVED },
@@ -35,14 +35,11 @@ describe("gate labels", () => {
     // Before it's merged the commit isn't upstream, so a link would 404.
     expect(screen.queryAllByRole("link")).toHaveLength(0);
     unmount();
-    render(<TicketLabels labels={labels} upstream />);
+    render(<TicketLabels labels={labels} commitBase="https://github.com/acme/widgets/commit/" />);
     const links = screen.getAllByRole("link", { name: "Open commit 6f3cdf4 on GitHub" });
     expect(links).toHaveLength(2);
     for (const link of links) {
-      expect(link).toHaveAttribute(
-        "href",
-        `https://github.com/omnigent-ai/omnigent/commit/${APPROVED}`,
-      );
+      expect(link).toHaveAttribute("href", `https://github.com/acme/widgets/commit/${APPROVED}`);
       expect(link).toHaveAttribute("target", "_blank");
       expect(link).toHaveTextContent(/^6f3cdf4$/);
     }
@@ -50,13 +47,17 @@ describe("gate labels", () => {
 
   it("leaves the SHA plain on a card and on a stale verification, even when merged", () => {
     const { unmount } = render(
-      <TicketLabels compact upstream labels={[{ key: "verified", value: APPROVED }]} />,
+      <TicketLabels
+        compact
+        commitBase="https://github.com/acme/widgets/commit/"
+        labels={[{ key: "verified", value: APPROVED }]}
+      />,
     );
     expect(screen.queryAllByRole("link")).toHaveLength(0);
     unmount();
     render(
       <TicketLabels
-        upstream
+        commitBase="https://github.com/acme/widgets/commit/"
         labels={[
           { key: "approved", value: APPROVED },
           { key: "verified", value: OLDER },
@@ -65,6 +66,27 @@ describe("gate labels", () => {
     );
     expect(screen.getAllByRole("link")).toHaveLength(1);
     expect(screen.getByTestId("ticket-gate-verified").querySelector("a")).toBeNull();
+  });
+
+  it("reads the commit base only from a GitHub repository URL", () => {
+    for (const url of [
+      "https://github.com/acme/widgets",
+      "https://github.com/acme/widgets.git",
+      "https://github.com/acme/widgets/",
+      "git@github.com:acme/widgets.git",
+    ])
+      expect(githubCommitBase(url)).toBe("https://github.com/acme/widgets/commit/");
+    // Any other host, a deeper path or no repository at all keeps the SHA plain.
+    for (const url of [
+      null,
+      undefined,
+      "",
+      "https://gitlab.com/acme/widgets",
+      "https://github.com/acme",
+      "https://github.com/acme/widgets/tree/main",
+      "/srv/repos/widgets",
+    ])
+      expect(githubCommitBase(url)).toBeNull();
   });
 
   it("flags a verification that no longer matches the approved commit", () => {
