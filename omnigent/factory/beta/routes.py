@@ -33,6 +33,7 @@ from omnigent.factory.beta.memory import (
 from omnigent.factory.beta.store import (
     BetaCapError,
     BetaRateLimitError,
+    BetaRevisionConflictError,
     BetaStoreError,
     BetaUnreadableCounterError,
     cipher_unavailable,
@@ -138,6 +139,8 @@ class BetaRoute(APIRoute):
         async def handle(request: Request) -> Response:
             try:
                 return await handler(request)
+            except BetaRevisionConflictError as exc:
+                return _refusal(409, ErrorCode.CONFLICT, str(exc))
             except BetaCapError as exc:
                 what = (
                     "documents of all kinds" if exc.limit == "total" else f"{exc.limit} documents"
@@ -246,6 +249,7 @@ ROUTES: list[Callable[[APIRouter, BetaGate], None]] = [memory_routes, telemetry_
 def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
     """Mount every beta feature's routes on *app*. Runs no query."""
     from omnigent.factory.beta.cost import add_routes as add_cost_routes
+    from omnigent.factory.beta.kpis import add_routes as add_kpi_routes
     from omnigent.factory.beta.mandates import add_routes as add_mandate_routes
     from omnigent.factory.beta.slack_link import add_routes as add_slack_link_routes
 
@@ -254,6 +258,7 @@ def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
     add_mandate_routes(router, gate)
     add_slack_link_routes(router, gate)
     add_cost_routes(router, gate)
+    add_kpi_routes(router, gate)
     for add_routes in ROUTES:
         add_routes(router, gate)
     app.include_router(router)
