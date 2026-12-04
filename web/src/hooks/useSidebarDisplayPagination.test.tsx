@@ -100,6 +100,23 @@ it("pages by listed rows, keeping unlisted rows with the listed row before them"
     useSidebarDisplayPagination(familyRows, "project", 1, false, fetch, 3, isListed),
   );
   expect(revealed.result.current.rows).toEqual([0, 1, 2, 3, 4]);
+
+  // Trailing unlisted rows are not cached listed rows, so Show more fetches; fetched
+  // unlisted rows join the listed row before them without using the page.
+  const fetchPage = vi.fn();
+  const paged = renderHook(
+    ({ data }) => useSidebarDisplayPagination(data, "project", 2, true, fetchPage, -1, isListed),
+    { initialProps: { data: rows.slice(0, 4) } },
+  );
+  expect(paged.result.current.rows).toEqual([0, 1, 2, 3]);
+  act(() => paged.result.current.loadMore());
+  expect(fetchPage).toHaveBeenCalledTimes(1);
+  paged.rerender({ data: rows.slice(0, 11) });
+  expect(paged.result.current.rows).toEqual(familyRows);
+  expect(paged.result.current.hasMore).toBe(true);
+  act(() => paged.result.current.loadMore());
+  expect(fetchPage).toHaveBeenCalledTimes(1);
+  expect(paged.result.current.rows).toEqual(rows.slice(0, 11));
 });
 
 it.each([undefined, false, 0, -1, 1.5, Infinity] as const)(
