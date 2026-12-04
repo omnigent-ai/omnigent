@@ -6,7 +6,7 @@ route consults the injected provider.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -36,8 +36,10 @@ from omnigent.stores.project_store.access import (
     LEVEL_READ,
     MAX_LEVELS_BATCH,
     DefaultProjectAccessProvider,
+    Grant,
     Page,
     ProjectAccessProvider,
+    ProjectGrantCleanup,
     session_level_via_project,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -94,6 +96,7 @@ def test_default_provider_gives_the_owner_manage_and_nobody_else_a_level() -> No
     provider = DefaultProjectAccessProvider()
 
     assert isinstance(provider, ProjectAccessProvider)
+    assert isinstance(provider, ProjectGrantCleanup)
     assert provider.level(_project(ALICE), ALICE) == LEVEL_MANAGE
     assert provider.level(_project(ALICE), BOB) is None
     assert provider.level(_project(ALICE), None) is None
@@ -141,6 +144,40 @@ class _RecordingProvider(DefaultProjectAccessProvider):
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+
+
+class _StructuralProvider:
+    """An owner-only provider implementing the original access contract."""
+
+    def __init__(self) -> None:
+        self.inner = DefaultProjectAccessProvider()
+
+    def level(self, project: Project, user_id: str | None) -> int | None:
+        return self.inner.level(project, user_id)
+
+    def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
+        return self.inner.levels(project_ids, user_id)
+
+    def shared_with_me(self, user_id: str, *, after: str | None, limit: int) -> Page[str]:
+        return self.inner.shared_with_me(user_id, after=after, limit=limit)
+
+    def grants(self, project: Project, *, after: str | None, limit: int) -> Page[Grant]:
+        return self.inner.grants(project, after=after, limit=limit)
+
+    def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
+        self.inner.grant(project, user_id, level, actor=actor)
+
+    def revoke(self, project: Project, user_id: str, *, actor: str) -> None:
+        self.inner.revoke(project, user_id, actor=actor)
+
+    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+        return self.inner.session_levels(user_id, session_ids)
+
+    def on_project_created(self, project: Project) -> None:
+        self.inner.on_project_created(project)
+
+    def on_project_deleted(self, project: Project) -> None:
+        self.inner.on_project_deleted(project)
 
 
 def _recording(name: str) -> Callable[..., Any]:
@@ -213,6 +250,37 @@ def test_project_delete_uses_the_registered_provider_with_factory_off(
         assert projects.delete(project.id, user_id=ALICE)
     assert statements and not any("project_shares" in sql for sql in statements)
     assert provider.calls == ["cleanup_project_grants"]
+
+
+@pytest.mark.asyncio
+async def test_structural_provider_without_cleanup_supports_project_delete(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    provider = _StructuralProvider()
+    assert not hasattr(provider, "cleanup_project_grants")
+    assert isinstance(provider, ProjectAccessProvider)
+    assert not isinstance(provider, ProjectGrantCleanup)
+    projects = SqlAlchemyProjectStore(db_uri)
+    app = _build_app(db_uri, tmp_path, provider, "-factory", project_store=projects)
+    project = projects.create("c" * 32, "Delete", ALICE)
+    with projects._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.id == project.id)
+            .values(config='{"factory":{}}')
+        )
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            with recorded_statements(engines=[projects._engine]) as statements:
+                response = await client.delete(
+                    f"/v1/projects/{project.id}", headers={"X-Forwarded-Email": ALICE}
+                )
+        assert response.status_code == 200, response.text
+        assert projects.get(project.id, user_id=ALICE) is None
+        assert statements and not any("project_shares" in sql for sql in statements)
+    finally:
+        app.state.factory.close()
 
 
 def _seed_session(db_uri: str, owner: str) -> str:

@@ -50,6 +50,7 @@ __all__ = [
     "Grant",
     "Page",
     "ProjectAccessProvider",
+    "ProjectGrantCleanup",
     "session_level_via_project",
 ]
 
@@ -98,7 +99,7 @@ class Grant:
 
 @runtime_checkable
 class ProjectAccessProvider(Protocol):
-    """Pluggable project access and grant cleanup when a project is deleted.
+    """Pluggable project access, consulted only while ``factory`` is on for the caller.
 
     The owner's MANAGE comes from ``projects.user_id`` and isn't a grant: providers
     don't store it, :meth:`grants` never lists it, and nobody can revoke or lower it.
@@ -157,15 +158,19 @@ class ProjectAccessProvider(Protocol):
         """Drop provider state for a deleted project."""
         ...
 
+
+@runtime_checkable
+class ProjectGrantCleanup(Protocol):
+    """Optional grant cleanup within the project deletion transaction."""
+
     def cleanup_project_grants(self, project: Project, *, session: Session) -> bool:
         """Clean up one batch of grants in the project deletion transaction.
 
         Return True when finished. False commits the batch and asks the caller to
         retry deletion. This hook must tolerate transaction retries; external
-        side effects belong in :meth:`on_project_deleted` after the commit.
+        side effects belong in the provider's ``on_project_deleted`` after the commit.
         """
-        del project, session
-        return True
+        ...
 
 
 def _check_page_limit(limit: int) -> None:
