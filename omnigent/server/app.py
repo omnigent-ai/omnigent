@@ -233,6 +233,7 @@ from omnigent.stores import (
     ConversationStore,
     FileStore,
 )
+from omnigent.stores.assistant_mail_store import AssistantMailStore
 from omnigent.stores.assistant_profile_store import AssistantProfileStore
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
@@ -2123,6 +2124,7 @@ def create_app(
     scheduled_task_dispatch: ScheduledTaskDispatchHooks | None = None,
     scheduled_task_scheduler_config: ScheduledTaskSchedulerConfig | None = None,
     inbox_item_store: InboxItemStore | None = None,
+    assistant_mail_store: AssistantMailStore | None = None,
     user_inbox: DeploymentGate | None = None,
     proactive_agent: DeploymentGate | None = None,
     host_session_recovery: DeploymentGate = False,
@@ -2160,6 +2162,8 @@ def create_app(
     :param comment_store: Store for per-conversation review comments.
     :param inbox_item_store: Store for agent-posted Inbox items; ``None`` leaves
         the Inbox item routes unmounted.
+    :param assistant_mail_store: Store for people's assistant mailboxes; ``None``
+        leaves the ``/v1/assistant`` routes unmounted and the doorbell off.
     :param policy_store: Store for server-persisted policies
         (session-scoped and server-wide defaults). ``None``
         disables both the session policy and default policy
@@ -2868,6 +2872,10 @@ def create_app(
 
         # A session hears when a message it sent another session never reached that agent.
         undelivered_notice.install(app_inst)
+        # Rings people's assistants for new mail and notes replies that never came.
+        assistant_mailbox = getattr(app_inst.state, "assistant_mailbox", None)
+        if assistant_mailbox is not None:
+            assistant_mailbox.start()
         # Waiting messages in the pending index count toward a session's queue time.
         session_queue_stats.install()
         if scheduled_task_store is not None:
@@ -2911,6 +2919,8 @@ def create_app(
                 await project_ticket_notifications.stop()
             session_pull_requests.install_refresher(None)
             undelivered_notice.uninstall()
+            if assistant_mailbox is not None:
+                await assistant_mailbox.stop()
             if scheduled_task_store is not None:
                 from omnigent.server.scheduled import run_release
 
@@ -5003,6 +5013,12 @@ def create_app(
         # Still report the list, so admin chrome shows even if promotion failed.
         return {"user_id": user_id, "is_admin": flagged or listed}
 
+    def _register_session_event_dispatch(handler: Any) -> None:
+        # Server-side senders, such as the assistant's sends, use the handler too.
+        app.state.session_event_dispatch = handler
+        if factory_inputs is not None:
+            factory_inputs.dispatch = handler
+
     app.include_router(
         create_sessions_router(
             conversation_store,
@@ -5038,11 +5054,7 @@ def create_app(
             project_store=project_store,
             background_title_coordinator=background_title_coordinator,
             pull_request_refresher=pull_request_refresher,
-            register_startup_dispatch=lambda handler: (
-                setattr(factory_inputs, "dispatch", handler)
-                if factory_inputs is not None
-                else None
-            ),
+            register_startup_dispatch=_register_session_event_dispatch,
             register_initial_file_upload=lambda handler: setattr(
                 app.state, "initial_file_upload", handler
             ),
@@ -5204,6 +5216,38 @@ def create_app(
         prefix="/v1",
         tags=["workflows"],
     )
+    if assistant_mail_store is not None:
+        from omnigent.server.assistant_mailbox import (
+            AssistantMailbox,
+            make_runner_ring,
+            make_session_busy_check,
+        )
+        from omnigent.server.assistant_sessions import assistant_sessions
+        from omnigent.server.routes.assistant_mail import create_assistant_mail_router
+
+        app.state.assistant_mailbox = AssistantMailbox(
+            assistant_mail_store,
+            sessions=lambda: assistant_sessions(app),
+            ring=make_runner_ring(
+                app_state=app.state,
+                conversation_store=conversation_store,
+                agent_store=agent_store,
+                runner_router=runner_router,
+                file_store=file_store,
+                artifact_store=artifact_store,
+            ),
+            is_busy=make_session_busy_check(conversation_store),
+        )
+        app.include_router(
+            create_assistant_mail_router(
+                app.state.assistant_mailbox,
+                conversation_store,
+                permission_store=permission_store,
+                auth_provider=auth_provider,
+            ),
+            prefix="/v1",
+            tags=["assistant"],
+        )
     if inbox_item_store is not None:
         app.include_router(
             create_inbox_items_router(

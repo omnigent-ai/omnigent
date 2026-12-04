@@ -1,0 +1,441 @@
+"""Otto's mailbox service: inbound mail, delivery notices, and the doorbell sweeper.
+
+Everything addressed to a person's assistant that isn't the person lands in the
+mailbox (:class:`~omnigent.stores.assistant_mail_store.AssistantMailStore`). The
+doorbell wakes the assistant with one fixed hidden line, never the mail itself;
+the mail reaches the model only through ``assistant_mail``, which marks it read.
+
+The sweeper looks at every mailbox whose ``ring_due_at`` has come, one replica at a
+time (the store's claim is a compare-and-set):
+
+- nothing unread and due → schedule the next ring, if any;
+- the assistant is busy (a turn running, or an approval or question open) → look
+  again in :data:`BUSY_RECHECK_SECONDS`, without counting a ring;
+- otherwise ring. A ring that isn't read is retried after
+  :data:`RE_RING_AFTER_SECONDS`; after :data:`MAX_RINGS` rings the assistant is
+  marked unreachable, which puts "Otto couldn't be reached" in Needs you, and a
+  probe rings once every :data:`UNREACHABLE_PROBE_SECONDS` until a read clears it.
+
+The same loop writes "no reply yet" notices for sends whose reply deadline passed.
+Nothing is ever resent on the assistant's behalf.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
+from datetime import UTC, datetime
+from typing import Any
+
+from omnigent.db.db_models import workspace_scope
+from omnigent.db.utils import now_epoch
+from omnigent.entities.assistant_mail import (
+    AssistantMail,
+    DueMailbox,
+    InboundResult,
+    MailKind,
+    MailSender,
+    OverdueReply,
+)
+from omnigent.server.assistant_sessions import AssistantSessions, NoAssistantSessions
+from omnigent.server.schemas import SessionEventInput
+from omnigent.stores.assistant_mail_store import AssistantMailStore
+
+_logger = logging.getLogger(__name__)
+
+# The doorbell: a fixed, hidden line. The mail itself never rides in it.
+DOORBELL_TEXT = "You have new mail. Read it with assistant_mail."
+SWEEP_INTERVAL_SECONDS = 5.0
+# A claimed doorbell comes back to the sweeper after this, should its replica die.
+CLAIM_LEASE_SECONDS = 120
+BUSY_RECHECK_SECONDS = 15
+# A running status unchanged this long is taken as stale, as the scheduler's busy skip does.
+BUSY_STALE_SECONDS = 10 * 60
+NO_SESSION_RECHECK_SECONDS = 3600
+# How long each ring may go unread before the next: the first ring and three re-rings.
+RE_RING_AFTER_SECONDS = (600, 1200, 2400, 2400)
+MAX_RINGS = len(RE_RING_AFTER_SECONDS)
+UNREACHABLE_PROBE_SECONDS = 3600
+_SWEEP_PAGE = 100
+
+# Rings the assistant's session: ``(session_id, owner) -> accepted``.
+Ring = Callable[[str, str], Awaitable[bool]]
+# Whether a session has a turn running or an approval or question open.
+IsBusy = Callable[[str], Awaitable[bool]]
+
+
+def doorbell_event() -> SessionEventInput:
+    """The doorbell: a hidden user message, so it starts a turn but never renders."""
+    return SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "is_meta": True,
+            "content": [{"type": "input_text", "text": DOORBELL_TEXT}],
+        },
+    )
+
+
+def _when(epoch_seconds: int) -> str:
+    return f"{datetime.fromtimestamp(epoch_seconds, UTC):%Y-%m-%d %H:%M} UTC"
+
+
+def refused_notice_text(target_session_id: str, reason: str, detail: str | None) -> str:
+    """A refused send's notice: what failed, and that nothing will be resent."""
+    if reason == "archived":
+        what = (
+            f"Your message to session {target_session_id} wasn't sent: that session is archived."
+        )
+    else:
+        what = f"Your message to session {target_session_id} wasn't sent"
+        what += f": {detail}" if detail else "."
+    return f"{what} Nothing was resent. Offer the person a resend if it still matters."
+
+
+def undelivered_notice_text(target_session_id: str, pending_id: str) -> str:
+    """The relay's "not delivered" notice for one of the assistant's sends."""
+    return (
+        f"Your message to session {target_session_id} (pending_id {pending_id}) was queued, "
+        "but that session's agent never received it. Nothing was resent. Offer the person a "
+        "resend if it still matters."
+    )
+
+
+def overdue_notice_text(send: AssistantMail) -> str:
+    """The "no reply yet" notice for a send whose deadline passed."""
+    target = send.sender.name or f"session {send.sender.session_id}"
+    due = f", due by {_when(send.reply_by)}" if send.reply_by else ""
+    return (
+        f"No reply yet from {target} to your message of {_when(send.created_at)}{due} "
+        f"(thread {send.thread_id}). Nothing was resent."
+    )
+
+
+class AssistantMailbox:
+    """The server side of Otto's mailbox: what writes to it and what rings for it."""
+
+    def __init__(
+        self,
+        store: AssistantMailStore,
+        *,
+        sessions: Callable[[], AssistantSessions],
+        ring: Ring,
+        is_busy: IsBusy,
+        clock: Callable[[], int] = now_epoch,
+    ) -> None:
+        """
+        :param sessions: Returns the installed :class:`AssistantSessions`; read on every
+            use, so the implementation can be swapped after startup.
+        :param ring: Sends the doorbell to a session.
+        :param is_busy: Whether a session is busy and must not be rung yet.
+        :param clock: Unix epoch seconds; tests pass a fake.
+        """
+        self.store = store
+        self._sessions = sessions
+        self._ring = ring
+        self._is_busy = is_busy
+        self._clock = clock
+        self._task: asyncio.Task[None] | None = None
+
+    @property
+    def sessions(self) -> AssistantSessions:
+        return self._sessions() or NoAssistantSessions()
+
+    # ── Writes from the rest of the server ─────────────
+
+    async def deliver_inbound(
+        self,
+        owner: str,
+        sender_session_id: str,
+        text: str,
+        *,
+        kind: MailKind = "message",
+        refs: Sequence[dict[str, Any]] | None = None,
+        thread_id: str | None = None,
+        sender_name: str | None = None,
+        sender_project_id: str | None = None,
+    ) -> InboundResult:
+        """Put a message another session sent the owner's assistant in its mailbox.
+
+        Called where session messages to the assistant are diverted, instead of
+        queuing a chat turn. The caller has already verified the sender is the
+        owner's session. A sender over its hourly limit is held, not refused.
+        """
+        sender = MailSender(
+            session_id=sender_session_id, name=sender_name, project_id=sender_project_id
+        )
+        result = await asyncio.to_thread(
+            self.store.append_inbound,
+            owner,
+            sender,
+            text,
+            kind=kind,
+            refs=refs,
+            thread_id=thread_id,
+        )
+        if result.held:
+            _logger.info(
+                "Held a message from session %s for %s's assistant: over the hourly limit",
+                sender_session_id,
+                owner,
+            )
+        return result
+
+    async def notice_refused_send(
+        self,
+        owner: str,
+        *,
+        send: AssistantMail,
+        reason: str,
+        detail: str | None,
+    ) -> InboundResult:
+        """Write the notice for a send that was refused before anything was queued."""
+        target = send.sender.session_id or ""
+        return await asyncio.to_thread(
+            self.store.append_notice,
+            owner,
+            reason=reason,
+            text=refused_notice_text(target, reason, detail),
+            dedupe_key=f"refused:{send.seq}",
+            counterpart_session_id=send.sender.session_id,
+            thread_id=send.thread_id,
+        )
+
+    async def notice_undelivered(
+        self, owner: str, *, target_session_id: str, pending_id: str
+    ) -> InboundResult:
+        """Write the notice for a queued send the relay settled as never delivered."""
+        return await asyncio.to_thread(
+            self.store.notice_undelivered,
+            owner,
+            pending_id=pending_id,
+            target_session_id=target_session_id,
+            text=undelivered_notice_text(target_session_id, pending_id),
+        )
+
+    async def needs_you(self, owner: str) -> list[dict[str, Any]]:
+        """The mailbox's Needs-you items for *owner*: "Otto couldn't be reached" while it lasts."""
+        state = await asyncio.to_thread(self.store.doorbell, owner)
+        if state is None or state.unreachable_at is None:
+            return []
+        return [
+            {
+                "kind": "assistant_unreachable",
+                "title": "Otto couldn't be reached",
+                "since": state.unreachable_at,
+                "ring_attempts": state.ring_attempts,
+                "session_id": state.session_id,
+            }
+        ]
+
+    # ── The sweeper ───────────────────────────────────
+
+    def start(self) -> None:
+        """Run the sweeper on the current event loop until :meth:`stop`."""
+        if self._task is None:
+            self._task = asyncio.create_task(self._run(), name="assistant-mailbox-sweeper")
+
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    async def _run(self) -> None:
+        while True:
+            try:
+                await self.tick()
+            except Exception:
+                _logger.exception("The assistant mailbox sweep failed; it will run again")
+            await asyncio.sleep(SWEEP_INTERVAL_SECONDS)
+
+    async def tick(self) -> None:
+        """One sweep: due doorbells, then overdue replies."""
+        now = self._clock()
+        for due in await asyncio.to_thread(self.store.due_mailboxes, now, limit=_SWEEP_PAGE):
+            try:
+                await self._look(due)
+            except Exception:
+                _logger.exception(
+                    "Could not ring %s's assistant; the sweep will retry", due.owner_user_id
+                )
+        overdue = await asyncio.to_thread(self.store.overdue_replies, now, limit=_SWEEP_PAGE)
+        for reply in overdue:
+            try:
+                await self._notice_overdue(reply)
+            except Exception:
+                _logger.exception(
+                    "Could not write the overdue-reply notice for %s's send %s",
+                    reply.owner_user_id,
+                    reply.seq,
+                )
+
+    async def _look(self, due: DueMailbox) -> None:
+        with workspace_scope(due.workspace_id):
+            await self._look_in_scope(due)
+
+    async def _look_in_scope(self, due: DueMailbox) -> None:
+        owner = due.owner_user_id
+        claim = await asyncio.to_thread(
+            self.store.claim_doorbell,
+            owner,
+            observed_due_at=due.ring_due_at,
+            lease_seconds=CLAIM_LEASE_SECONDS,
+        )
+        if claim is None:
+            return
+
+        async def release(**changes: Any) -> None:
+            await asyncio.to_thread(
+                self.store.release_doorbell, owner, claimed_at=claim.claimed_at, **changes
+            )
+
+        now = claim.claimed_at
+        if not claim.has_due:
+            await release(ring_due_at=None)
+            return
+        attempts = claim.before.ring_attempts
+        unreachable = claim.before.unreachable_at is not None
+        if attempts >= MAX_RINGS and not unreachable:
+            _logger.warning(
+                "%s's assistant didn't answer %d rings; marking it unreachable", owner, attempts
+            )
+            await release(ring_due_at=now + UNREACHABLE_PROBE_SECONDS, unreachable=True)
+            return
+        session_id = await asyncio.to_thread(self.sessions.session_for, owner)
+        if session_id is None:
+            await release(ring_due_at=now + NO_SESSION_RECHECK_SECONDS)
+            return
+        if await self._is_busy(session_id):
+            await release(ring_due_at=now + BUSY_RECHECK_SECONDS)
+            return
+        try:
+            accepted = await self._ring(session_id, owner)
+        except Exception:
+            _logger.warning("Ringing %s's assistant failed", owner, exc_info=True)
+            accepted = False
+        attempts = min(attempts + 1, MAX_RINGS)
+        wait = UNREACHABLE_PROBE_SECONDS if unreachable else RE_RING_AFTER_SECONDS[attempts - 1]
+        await release(
+            ring_due_at=now + wait,
+            ring_attempts=attempts,
+            in_flight=accepted,
+            session_id=session_id,
+        )
+
+    async def _notice_overdue(self, reply: OverdueReply) -> None:
+        with workspace_scope(reply.workspace_id):
+            await asyncio.to_thread(
+                self.store.notice_overdue,
+                reply.owner_user_id,
+                reply.seq,
+                observed_due_at=reply.reply_due_at,
+                text_for=overdue_notice_text,
+            )
+
+
+def make_session_busy_check(
+    conversation_store: Any, *, clock: Callable[[], int] = now_epoch
+) -> IsBusy:
+    """Busy as the scheduler means it: a turn running, or an approval or question open.
+
+    A session that still shows a turn running but hasn't changed in
+    :data:`BUSY_STALE_SECONDS` isn't held for: its status is likely stale, and holding
+    would keep the doorbell from ever counting a ring. An open approval or question
+    always holds, since a ring must never land on it.
+    """
+    from omnigent.server.routes._sessions.helpers import _session_status_from_cache
+
+    async def is_busy(session_id: str) -> bool:
+        activity = await asyncio.to_thread(conversation_store.get_session_activity, [session_id])
+        session = activity.get(session_id)
+        if session is None:
+            return False
+        if session.runner_id is not None and session.pending_elicitation_count:
+            return True
+        running = _session_status_from_cache(session_id, session.live_status) == "running"
+        return running and clock() - session.updated_at < BUSY_STALE_SECONDS
+
+    return is_busy
+
+
+def make_runner_ring(
+    *,
+    app_state: Any,
+    conversation_store: Any,
+    agent_store: Any,
+    runner_router: Any,
+    file_store: Any,
+    artifact_store: Any,
+) -> Ring:
+    """Ring a session the way a durable timer wakes one.
+
+    Wakes the runner through the ladder a message uses (live runner, relaunch on its
+    host, or wake its managed sandbox), checks the doorbell against the session's
+    input policies as a timer's wake is checked, and sends it as a hidden message.
+    A refusal anywhere returns ``False`` rather than leaving a note in the chat; the
+    sweeper counts it as an unanswered ring.
+    """
+
+    async def ring(session_id: str, owner: str) -> bool:
+        from omnigent.server.routes.sessions import (
+            _build_actor,
+            _dispatch_session_event_to_runner,
+            _ensure_runner_session_initialized,
+            _evaluate_input_policy,
+            ensure_runner_connected,
+        )
+
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is None or conv.archived:
+            return False
+        event = doorbell_event()
+        if conv.agent_id is not None and agent_store is not None:
+            verdict = await _evaluate_input_policy(
+                None,
+                conv.id,
+                conv,
+                event,
+                conversation_store,
+                agent_store,
+                runner_router,
+                actor=_build_actor(owner),
+                file_store=file_store,
+                artifact_store=artifact_store,
+            )
+            if verdict is not None:
+                _logger.warning(
+                    "A policy refused the doorbell for session %s: %s",
+                    session_id,
+                    verdict.get("reason"),
+                )
+                return False
+        runner_client, conv = await ensure_runner_connected(
+            session_id=conv.id,
+            conv=conv,
+            app_state=app_state,
+            conversation_store=conversation_store,
+            runner_router=runner_router,
+            unattended=True,
+        )
+        if runner_client is None:
+            return False
+        await _ensure_runner_session_initialized(conv.id, conv, runner_client, conversation_store)
+        result = await _dispatch_session_event_to_runner(
+            conv.id,
+            conv,
+            event,
+            conversation_store,
+            runner_client,
+            agent_name=None,
+            file_store=file_store,
+            artifact_store=artifact_store,
+            created_by=owner,
+            runner_router=runner_router,
+        )
+        return bool(result.accepted)
+
+    return ring

@@ -3385,6 +3385,184 @@ class SqlInboxItem(OmnigentBase):
     )
 
 
+# Largest stored assistant-mail envelope, the per-value limit. The store shortens a
+# row's text until its envelope, cipher overhead included, fits.
+ASSISTANT_MAIL_MAX_STORED_BYTES = MAX_STORED_VALUE_BYTES
+# A mailbox owner's user id, compared exactly on MySQL, whose default collation
+# ignores case and accents and would let two people share one mailbox.
+_ASSISTANT_OWNER = String(128).with_variant(
+    MySQLVarchar(128, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql"
+)
+
+
+class SqlAssistantMailbox(OmnigentBase):
+    """
+    One person's assistant mailbox: its ``seq`` counter and its doorbell's state.
+
+    Appends lock this row to allocate ``seq``, so one owner's rows are numbered in
+    write order. The doorbell sweeper finds mailboxes by ``ring_due_at`` and claims
+    one by moving that value, so a single replica rings it at a time.
+
+    :param owner_user_id: The person whose assistant reads the mailbox.
+    :param next_seq: The ``seq`` the next row gets.
+    :param session_id: The assistant session the doorbell last rang (relates to
+        ``conversations.id``; no DB foreign key, Rule R032).
+    :param ring_due_at: When the sweeper should next look, or NULL when nothing waits.
+    :param ring_started_at: When the ring now in flight went out, or NULL.
+    :param ring_attempts: Rings sent since the last read.
+    :param unreachable_at: When the doorbell gave up; NULL while the assistant is
+        reachable.
+    """
+
+    __tablename__ = "assistant_mailboxes"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    owner_user_id: Mapped[str] = mapped_column(_ASSISTANT_OWNER, primary_key=True)
+    next_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    ring_due_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    ring_started_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    ring_attempts: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    unreachable_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        # SQLite enforces neither declared lengths nor types; these bound what it stores.
+        CheckConstraint(
+            "length(CAST(owner_user_id AS BLOB)) <= 512",
+            name="ck_assistant_mailboxes_owner_bytes",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "typeof(workspace_id) = 'integer'",
+            name="ck_assistant_mailboxes_workspace_id_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "session_id IS NULL OR length(CAST(session_id AS BLOB)) = 16",
+            name="ck_assistant_mailboxes_session_id_uuid",
+        ).ddl_if(callable_=_on_sqlite_family),
+        # The sweeper's global discovery of mailboxes due a look.
+        Index(
+            "ix_assistant_mailboxes_ring_due",
+            "ring_due_at",
+            "workspace_id",
+            "owner_user_id",
+        ),
+    )
+
+
+class SqlAssistantMail(OmnigentBase):
+    """
+    One row of a person's assistant mailbox: mail for the assistant, or its own send.
+
+    What the row says is one storage envelope (``content``): ``text``, ``sender``
+    (``name``, ``project_id``), ``refs``, and for notices and sends ``reason``,
+    ``pending_id``, ``expects_reply`` and ``reply_by``. The other columns order,
+    route and deduplicate rows.
+
+    :param owner_user_id: The mailbox's owner.
+    :param seq: Position in the mailbox, from ``assistant_mailboxes.next_seq``.
+    :param kind: ``ASSISTANT_MAIL_KIND`` code.
+    :param thread_id: The conversation the row belongs to.
+    :param counterpart_session_id: The session that sent it, or that a send or
+        notice is about; NULL for server-written rows like reminders.
+    :param held: 1 when the per-sender limit held the row back, else 0.
+    :param dedupe_key: Set on rows that must be written once, e.g. a notice for one
+        undelivered message; unique per owner.
+    :param deliver_at: When the row becomes readable.
+    :param read_at: When a read returned it; sends are written read.
+    :param reply_due_at: A send's open reply deadline; NULL once replied to or
+        noticed as overdue.
+    :param replied_at: When the other session replied to a send.
+    """
+
+    __tablename__ = "assistant_mail"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    owner_user_id: Mapped[str] = mapped_column(_ASSISTANT_OWNER, primary_key=True)
+    seq: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    kind: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    thread_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    counterpart_session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    content: Mapped[dict[str, Any]] = mapped_column(
+        EnvelopedJSON(max_stored_bytes=ASSISTANT_MAIL_MAX_STORED_BYTES), nullable=False
+    )
+    held: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    dedupe_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    deliver_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    read_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    reply_due_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    replied_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("kind IN (1, 2, 3, 4, 5, 6)", name="ck_assistant_mail_kind"),
+        CheckConstraint("held IN (0, 1)", name="ck_assistant_mail_held"),
+        CheckConstraint(
+            "length(CAST(owner_user_id AS BLOB)) <= 512",
+            name="ck_assistant_mail_owner_bytes",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "dedupe_key IS NULL OR length(CAST(dedupe_key AS BLOB)) <= 512",
+            name="ck_assistant_mail_dedupe_key_bytes",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "length(CAST(content AS BLOB)) <= 16383",
+            name="ck_assistant_mail_content_bytes",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "typeof(workspace_id) = 'integer'",
+            name="ck_assistant_mail_workspace_id_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "typeof(seq) = 'integer'",
+            name="ck_assistant_mail_seq_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "length(CAST(thread_id AS BLOB)) = 16",
+            name="ck_assistant_mail_thread_id_uuid",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "counterpart_session_id IS NULL OR length(CAST(counterpart_session_id AS BLOB)) = 16",
+            name="ck_assistant_mail_counterpart_uuid",
+        ).ddl_if(callable_=_on_sqlite_family),
+        # Unread rows due for reading, for a read and the next ring time.
+        Index(
+            "ix_assistant_mail_unread",
+            "workspace_id",
+            "owner_user_id",
+            "read_at",
+            "deliver_at",
+        ),
+        # One sender's recent rows, for its hourly limit and its open thread.
+        Index(
+            "ix_assistant_mail_counterpart",
+            "workspace_id",
+            "owner_user_id",
+            "counterpart_session_id",
+            "created_at",
+        ),
+        # The sweeper's global discovery of overdue replies.
+        Index(
+            "ix_assistant_mail_reply_due",
+            "reply_due_at",
+            "workspace_id",
+            "owner_user_id",
+            "seq",
+        ),
+        Index(
+            "uq_assistant_mail_dedupe_key",
+            "workspace_id",
+            "owner_user_id",
+            "dedupe_key",
+            unique=True,
+        ),
+    )
+
+
 class SqlScheduledTaskShare(OmnigentBase):
     """
     SQLAlchemy model for the ``scheduled_task_shares`` table.

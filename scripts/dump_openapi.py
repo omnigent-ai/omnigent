@@ -345,6 +345,7 @@ def _build_app_with_stub_stores() -> Any:
     from omnigent.server.app import create_app
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
     from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.assistant_mail_store import AssistantMailStore
     from omnigent.stores.assistant_profile_store import AssistantProfileStore
     from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
     from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -384,6 +385,7 @@ def _build_app_with_stub_stores() -> Any:
         project_store=SqlAlchemyProjectStore(db_uri),
         scheduled_task_store=SqlAlchemyScheduledTaskStore(db_uri),
         inbox_item_store=SqlAlchemyInboxItemStore(db_uri),
+        assistant_mail_store=AssistantMailStore(db_uri),
         proactive_agent_settings_store=ProactiveAgentSettingsStore(db_uri),
         assistant_profile_store=AssistantProfileStore(db_uri),
         # The release feature is off by default; the spec documents the routes anyway.

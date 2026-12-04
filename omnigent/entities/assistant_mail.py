@@ -1,0 +1,223 @@
+"""Otto's mailbox: everything addressed to a person's assistant that isn't the person.
+
+Agents' messages, the server's delivery notices for Otto's own sends, reminders,
+nudges and the morning brief all become rows in one durable, per-owner mailbox.
+Otto reads them with ``assistant_mail``; the server rings a hidden doorbell to
+start a turn when there's something new. A row counts as delivered only once a
+read returns it (``read_at``), never when a runner merely accepted the doorbell.
+Otto's own sends are rows too (kind ``"sent"``), so a thread reads in one place.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+# What a row is. ``sent`` is Otto's own outgoing message; every other kind is mail for it.
+MailKind = Literal["message", "notice", "reminder", "nudge", "brief", "sent"]
+INBOUND_KINDS: frozenset[str] = frozenset({"message", "notice", "reminder", "nudge", "brief"})
+
+# Why the server wrote a delivery notice for one of Otto's sends.
+NoticeReason = Literal["refused", "archived", "undelivered", "no_reply"]
+NOTICE_REASONS: frozenset[str] = frozenset({"refused", "archived", "undelivered", "no_reply"})
+
+# Full text kept per row; the model sees at most MAIL_TEXT_MODEL_CHARS of it.
+MAIL_TEXT_MAX_CHARS = 32_000
+MAIL_TEXT_MODEL_CHARS = 4_000
+DEDUPE_KEY_MAX_CHARS = 128
+# Inbound messages one sender may put in a mailbox per rolling hour before the rest
+# are held: stored, but summarised instead of shown or rung for.
+SENDER_MESSAGES_PER_HOUR = 30
+# Sends to one session after the person last spoke in Otto's chat before the loop
+# guard refuses more.
+LOOP_GUARD_SENDS = 5
+# Default reply deadline for a send that expects a reply.
+DEFAULT_REPLY_WITHIN_SECONDS = 4 * 3600
+MAX_REPLY_WITHIN_SECONDS = 7 * 24 * 3600
+# An inbound message from a session joins Otto's newest open thread with it if
+# Otto wrote to it within this window; otherwise it starts a new thread.
+THREAD_JOIN_SECONDS = 7 * 24 * 3600
+READ_PAGE_MAX = 50
+
+
+class MailboxError(Exception):
+    """Base class for mailbox refusals a caller turns into an error response."""
+
+
+class LoopGuardError(MailboxError):
+    """Otto has sent too many messages to one session since the person last spoke."""
+
+
+class UnknownThreadError(MailboxError):
+    """A send named a thread this mailbox doesn't have."""
+
+
+@dataclass(frozen=True)
+class MailSender:
+    """Who a row came from or went to, as the mailbox recorded it.
+
+    :param session_id: The other session, e.g. a project's Lead; ``None`` for
+        server-written rows such as reminders.
+    :param name: A display name for it, e.g. ``"acme Lead"``, when known.
+    :param project_id: The project that session is filed in, when known.
+    """
+
+    session_id: str | None = None
+    name: str | None = None
+    project_id: str | None = None
+
+
+@dataclass(frozen=True)
+class AssistantMail:
+    """One mailbox row.
+
+    :param seq: Position in the owner's mailbox, allocated in write order; reads
+        return rows in ``seq`` order.
+    :param kind: See :data:`MailKind`.
+    :param thread_id: The conversation this row belongs to, 32 hex characters.
+    :param sender: The other side of the row.
+    :param text: The full text, at most :data:`MAIL_TEXT_MAX_CHARS`.
+    :param refs: References the row carries, e.g. ``[{"ticket": "T-12"}]``.
+    :param created_at: When the row was written, Unix epoch seconds.
+    :param deliver_at: When it becomes readable; later than ``created_at`` only for
+        reminders and other scheduled rows.
+    :param read_at: When a read returned it to Otto, or ``None`` while unread.
+    :param held: Whether the per-sender limit held it back.
+    :param reason: A notice's :data:`NoticeReason`.
+    :param pending_id: For ``sent`` rows and their notices, the session-message
+        ``pending_id`` the send returned, when it was queued.
+    :param expects_reply: For ``sent`` rows, whether Otto asked for a reply.
+    :param reply_by: For ``sent`` rows that expect a reply, the deadline.
+    :param replied_at: For ``sent`` rows, when the other session replied.
+    """
+
+    seq: int
+    kind: MailKind
+    thread_id: str
+    sender: MailSender
+    text: str
+    created_at: int
+    deliver_at: int
+    read_at: int | None = None
+    held: bool = False
+    refs: list[dict[str, Any]] = field(default_factory=list)
+    reason: str | None = None
+    pending_id: str | None = None
+    expects_reply: bool = False
+    reply_by: int | None = None
+    replied_at: int | None = None
+
+
+@dataclass(frozen=True)
+class HeldSummary:
+    """Messages one sender sent past its hourly limit, summarised for a read.
+
+    :param sender: Who sent them.
+    :param count: How many were held.
+    :param first_seq: The first held row's ``seq``.
+    :param last_seq: The last held row's ``seq``.
+    """
+
+    sender: MailSender
+    count: int
+    first_seq: int
+    last_seq: int
+
+
+@dataclass(frozen=True)
+class MailRead:
+    """One read of the mailbox.
+
+    :param mail: The rows returned, in ``seq`` order, held rows left out.
+    :param held: Held rows returned by this read, summarised per sender.
+    :param next_since: Pass as ``since`` to read only rows after these.
+    :param more: Whether more readable rows wait after this page.
+    """
+
+    mail: list[AssistantMail]
+    held: list[HeldSummary]
+    next_since: int
+    more: bool
+
+
+@dataclass(frozen=True)
+class InboundResult:
+    """What became of one inbound row.
+
+    :param seq: The row's position.
+    :param thread_id: The thread it joined.
+    :param held: Whether the per-sender limit held it.
+    :param deduplicated: Whether a row with the same dedupe key already existed;
+        ``seq`` is then that row's.
+    """
+
+    seq: int
+    thread_id: str
+    held: bool = False
+    deduplicated: bool = False
+
+
+@dataclass(frozen=True)
+class DoorbellState:
+    """The doorbell's state for one owner.
+
+    :param owner_user_id: The mailbox's owner.
+    :param ring_due_at: When the sweeper next looks at this mailbox, or ``None`` when
+        nothing is waiting.
+    :param ring_started_at: When the ring now in flight went out, or ``None``.
+    :param ring_attempts: Rings sent since the last read.
+    :param unreachable_at: When the doorbell gave up, or ``None`` while Otto is
+        reachable; cleared by the next read.
+    :param session_id: The Otto session the doorbell last rang.
+    """
+
+    owner_user_id: str
+    ring_due_at: int | None
+    ring_started_at: int | None
+    ring_attempts: int
+    unreachable_at: int | None
+    session_id: str | None
+
+
+@dataclass(frozen=True)
+class DoorbellClaim:
+    """One replica's claim on a doorbell, for one look.
+
+    :param before: The state before the claim.
+    :param has_due: Whether any unread, unheld row is readable now.
+    :param claimed_at: The claim's time; the release that follows must match it.
+    """
+
+    before: DoorbellState
+    has_due: bool
+    claimed_at: int
+
+
+@dataclass(frozen=True)
+class DueMailbox:
+    """A mailbox the doorbell sweeper should look at now.
+
+    :param workspace_id: Its workspace.
+    :param owner_user_id: Its owner.
+    :param ring_due_at: The value the sweeper saw; its claim is conditioned on it.
+    """
+
+    workspace_id: int
+    owner_user_id: str
+    ring_due_at: int
+
+
+@dataclass(frozen=True)
+class OverdueReply:
+    """A send whose reply deadline has passed without a reply.
+
+    :param workspace_id: Its workspace.
+    :param owner_user_id: Its mailbox's owner.
+    :param seq: The ``sent`` row.
+    :param reply_due_at: The deadline the sweeper saw; its claim is conditioned on it.
+    """
+
+    workspace_id: int
+    owner_user_id: str
+    seq: int
+    reply_due_at: int

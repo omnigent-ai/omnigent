@@ -6,7 +6,8 @@ Several low-cardinality closed-set columns (``conversations.kind``,
 ``hosts.status``, ``agents.kind``, ``scheduled_tasks.state``,
 ``scheduled_tasks.execution_target``,
 ``scheduled_task_runs.status``, ``session_journal_entries.kind``,
-``inbox_items.status``, ``memories.actor_type``) are stored as integer codes
+``inbox_items.status``, ``memories.actor_type``, ``assistant_mail.kind``) are
+stored as integer codes
 rather than their string names — smaller rows and a tighter ``CHECK`` than a free ``VARCHAR``.
 The string names remain the
 contract for entities, the HTTP API, the web client, and the SDKs; the
@@ -176,6 +177,17 @@ INBOX_ITEM_STATUS: dict[str, int] = {
     "read": 2,
     "done": 3,
     "dismissed": 4,
+}
+
+# What an ``assistant_mail`` row is. The column's CHECK lists these codes, so a new
+# kind also needs a migration.
+ASSISTANT_MAIL_KIND: dict[str, int] = {
+    "message": 1,
+    "notice": 2,
+    "reminder": 3,
+    "nudge": 4,
+    "brief": 5,
+    "sent": 6,
 }
 
 # Whose memory a ``memories`` row is. The column's CHECK lists these codes, so a
@@ -480,3 +492,13 @@ def encode_memory_actor_type(name: str) -> int:
 def decode_memory_actor_type(code: int) -> str:
     """Decode a ``memories.actor_type`` int code to its name."""
     return _decode(MEMORY_ACTOR_TYPE, code, field="memories.actor_type")
+
+
+def encode_assistant_mail_kind(name: str) -> int:
+    """Encode an ``assistant_mail.kind`` name to its int code."""
+    return _encode(ASSISTANT_MAIL_KIND, name, field="assistant_mail.kind")
+
+
+def decode_assistant_mail_kind(code: int) -> str:
+    """Decode an ``assistant_mail.kind`` int code to its name."""
+    return _decode(ASSISTANT_MAIL_KIND, code, field="assistant_mail.kind")

@@ -202,6 +202,7 @@ class ToolManager:
         self._register_scheduled_task_tools()
         self._register_journal_tools()
         self._register_user_inbox_tools()
+        self._register_assistant_tools()
         self._register_memory_tools()
         self._register_space_tools()
         self._register_browser_tools()
@@ -274,6 +275,19 @@ class ToolManager:
             return
         for tool in (SysUserInboxPostTool(), SysUserInboxListTool()):
             self._tools[tool.name()] = tool
+
+    def _register_assistant_tools(self) -> None:
+        """Register the assistant mailbox tools for agents that opt in.
+
+        Off by default: ``tool_groups.assistant: true`` offers ``assistant_mail`` and
+        ``assistant_send``. The server answers them only for the person's assistant.
+        """
+        if not self._spec.tool_groups.assistant:
+            return
+        from omnigent.tools.builtins.assistant_mail import ASSISTANT_MAIL_TOOLS
+
+        for tool_class in ASSISTANT_MAIL_TOOLS:
+            self._tools[tool_class.name()] = tool_class()
 
     def _register_memory_tools(self) -> None:
         """

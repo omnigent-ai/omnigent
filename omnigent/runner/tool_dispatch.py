@@ -515,11 +515,19 @@ _SPACE_TOOLS = SPACE_TOOL_NAMES
 # Priority 5l.2: Owner Inbox — the runner proxies /v1/inbox/items. Registered
 # only for agents that opt into ``tool_groups.user_inbox``.
 _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
+# The assistant's mailbox — the runner proxies /v1/assistant. Registered only for
+# agents that opt into ``tool_groups.assistant``; the server checks the caller.
+_ASSISTANT_TOOLS = frozenset({"assistant_mail", "assistant_send"})
 
 # Priority 5l.3: Long-term memory — proxied to the server's /v1/memory routes, which
 # decide whose memory it is. Proxy them only for memory-enabled specs; otherwise
 # an agent's own tool may use these names.
 _MEMORY_TOOLS = MEMORY_TOOL_NAMES
+
+
+def _assistant_tool_on(agent_spec: object) -> bool:
+    """Whether *agent_spec* opts into the assistant tools, so the names mean them."""
+    return bool(getattr(getattr(agent_spec, "tool_groups", None), "assistant", False))
 
 
 def _memory_tool_on(agent_spec: object, tool_name: str) -> bool:
@@ -9004,6 +9012,15 @@ async def execute_tool(
             )
         elif tool_name in _USER_INBOX_TOOLS:
             output = await _execute_user_inbox_tool(
+                tool_name,
+                arguments,
+                server_client=server_client,
+                conversation_id=conversation_id,
+            )
+        elif tool_name in _ASSISTANT_TOOLS and _assistant_tool_on(agent_spec):
+            from omnigent.runner.assistant_tools import execute_assistant_tool
+
+            output = await execute_assistant_tool(
                 tool_name,
                 arguments,
                 server_client=server_client,
