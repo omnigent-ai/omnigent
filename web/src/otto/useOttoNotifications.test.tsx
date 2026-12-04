@@ -13,13 +13,15 @@ import {
   getOttoNotificationPrefs,
   getOttoStatus,
   listNeedsYou,
+  saveOttoNotificationPrefs,
 } from "./ottoApi";
 import { playOttoChime } from "./ottoChime";
-import { DEFAULT_OTTO_NOTIFICATION_PREFS } from "./ottoNotifications";
+import { DEFAULT_OTTO_NOTIFICATION_PREFS, deviceTimeZone } from "./ottoNotifications";
 import { OTTO_QUERY_KEYS } from "./ottoQueries";
 import { OTTO_INFO } from "./testUtils";
 import { useOttoNotifications } from "./useOttoNotifications";
 import type * as OttoApiModule from "./ottoApi";
+import type * as OttoNotificationsModule from "./ottoNotifications";
 
 vi.mock("sonner", () => ({ toast: vi.fn() }));
 vi.mock("@/lib/browserNotifications", () => ({ showNotification: vi.fn() }));
@@ -29,6 +31,11 @@ vi.mock("./ottoApi", async (importOriginal) => ({
   getOttoStatus: vi.fn(),
   listNeedsYou: vi.fn(),
   getOttoNotificationPrefs: vi.fn(),
+  saveOttoNotificationPrefs: vi.fn(),
+}));
+vi.mock("./ottoNotifications", async (importOriginal) => ({
+  ...(await importOriginal<typeof OttoNotificationsModule>()),
+  deviceTimeZone: vi.fn(() => "UTC"),
 }));
 
 const STATUS: OttoStatus = {
@@ -65,7 +72,7 @@ function setup(path = "/") {
 }
 
 /** The workday afternoon of Wednesday 2026-12-02, outside quiet hours. */
-const WORKDAY = new Date(2026, 11, 2, 14, 0);
+const WORKDAY = new Date(Date.UTC(2026, 11, 2, 14, 0));
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -73,11 +80,13 @@ beforeEach(() => {
   vi.mocked(getOttoStatus).mockResolvedValue(STATUS);
   vi.mocked(listNeedsYou).mockResolvedValue({ items: [], hasMore: false });
   vi.mocked(getOttoNotificationPrefs).mockResolvedValue(DEFAULT_OTTO_NOTIFICATION_PREFS);
+  vi.mocked(saveOttoNotificationPrefs).mockImplementation(async (prefs) => prefs);
 });
 
 afterEach(() => {
   vi.useRealTimers();
   vi.clearAllMocks();
+  vi.mocked(deviceTimeZone).mockReturnValue("UTC");
 });
 
 async function arrive(queryClient: QueryClient, items: NeedsYouItem[]) {
@@ -137,6 +146,37 @@ describe("Otto's notifications in the app", () => {
     );
     expect(showNotification).not.toHaveBeenCalled();
     expect(playOttoChime).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends this device's time zone once while the server still reads the hours in UTC", async () => {
+    vi.mocked(deviceTimeZone).mockReturnValue("Europe/London");
+    const queryClient = setup();
+    await waitFor(() =>
+      expect(saveOttoNotificationPrefs).toHaveBeenCalledWith(
+        {
+          ...DEFAULT_OTTO_NOTIFICATION_PREFS,
+          quietHours: { ...DEFAULT_OTTO_NOTIFICATION_PREFS.quietHours, timezone: "Europe/London" },
+        },
+        expect.anything(),
+      ),
+    );
+    queryClient.setQueryData(OTTO_QUERY_KEYS.notificationPrefs, DEFAULT_OTTO_NOTIFICATION_PREFS);
+    await Promise.resolve();
+    expect(saveOttoNotificationPrefs).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a zone the server already has", async () => {
+    vi.mocked(deviceTimeZone).mockReturnValue("Europe/London");
+    vi.mocked(getOttoNotificationPrefs).mockResolvedValue({
+      ...DEFAULT_OTTO_NOTIFICATION_PREFS,
+      quietHours: { ...DEFAULT_OTTO_NOTIFICATION_PREFS.quietHours, timezone: "Asia/Tokyo" },
+    });
+    const queryClient = setup();
+    await waitFor(() =>
+      expect(queryClient.getQueryData(OTTO_QUERY_KEYS.notificationPrefs)).toBeDefined(),
+    );
+    await Promise.resolve();
+    expect(saveOttoNotificationPrefs).not.toHaveBeenCalled();
   });
 
   it("doesn't notify on Otto's page while the person is looking at it", async () => {

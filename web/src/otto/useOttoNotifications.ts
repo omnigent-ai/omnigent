@@ -10,10 +10,12 @@ import { useLocation, useNavigate, useRebasePath } from "@/lib/routing";
 import { playOttoChime } from "./ottoChime";
 import {
   DEFAULT_OTTO_NOTIFICATION_PREFS,
+  DEFAULT_TIMEZONE,
   INITIAL_NOTIFIER_STATE,
   type OttoNotification,
   type OttoNotificationPrefs,
   OTTO_PAGE_PATH,
+  deviceTimeZone,
   isQuietTime,
   notificationChannels,
   planOttoNotifications,
@@ -23,6 +25,7 @@ import {
   useOttoEnabled,
   useOttoNotificationPrefs,
   useOttoStatus,
+  useSaveOttoNotificationPrefs,
 } from "./ottoQueries";
 
 /** How often held notifications are rechecked, so they go out when quiet hours end. */
@@ -75,6 +78,19 @@ export function useOttoNotifications(): void {
   }, [enabled]);
 
   const prefs = prefsQuery.data ?? DEFAULT_OTTO_NOTIFICATION_PREFS;
+  const { mutate: savePrefs } = useSaveOttoNotificationPrefs();
+  const zoneSent = useRef(false);
+
+  // The server reads quiet hours in UTC until it knows the person's zone; send this device's once.
+  useEffect(() => {
+    const stored = prefsQuery.data;
+    if (!enabled || !stored || zoneSent.current) return;
+    zoneSent.current = true;
+    const device = deviceTimeZone();
+    if (stored.quietHours.timezone === DEFAULT_TIMEZONE && device !== DEFAULT_TIMEZONE) {
+      savePrefs({ ...stored, quietHours: { ...stored.quietHours, timezone: device } });
+    }
+  }, [enabled, prefsQuery.data, savePrefs]);
   const onOtto = pathname === rebasePath(OTTO_PAGE_PATH);
 
   useEffect(() => {

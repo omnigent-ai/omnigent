@@ -27,6 +27,7 @@ import {
   DEFAULT_OTTO_NOTIFICATION_PREFS,
   type DesktopAlerts,
   type OttoNotificationPrefs,
+  deviceTimeZone,
 } from "./ottoNotifications";
 import {
   useOttoEnabled,
@@ -76,7 +77,11 @@ export function OttoNotificationsGroup() {
   const save = useSaveOttoNotificationPrefs();
   if (!enabled) return null;
   const prefs = prefsQuery.data ?? DEFAULT_OTTO_NOTIFICATION_PREFS;
-  const update = (change: Partial<OttoNotificationPrefs>) => save.mutate({ ...prefs, ...change });
+  // A change made here is made on this device, so its hours follow this device's zone.
+  const update = (change: Partial<OttoNotificationPrefs>) => {
+    const next = { ...prefs, ...change };
+    save.mutate({ ...next, quietHours: { ...next.quietHours, timezone: deviceTimeZone() } });
+  };
   const updateQuiet = (change: Partial<OttoNotificationPrefs["quietHours"]>) =>
     update({ quietHours: { ...prefs.quietHours, ...change } });
 
@@ -191,6 +196,9 @@ export function OttoNotificationsGroup() {
               </SelectContent>
             </Select>
           </div>
+          <p className="text-sm text-muted-foreground" data-testid="otto-quiet-hours-zone">
+            {`Times are in ${prefs.quietHours.timezone}.`}
+          </p>
         </SettingsItem>
         {save.isError && (
           <p role="alert" className="text-sm text-destructive">

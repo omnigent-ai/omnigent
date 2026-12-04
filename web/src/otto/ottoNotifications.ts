@@ -11,6 +11,29 @@ export interface QuietHours {
   /** Working hours on weekdays, as whole hours 0–23; outside them, and on weekends, is quiet. */
   startHour: number;
   endHour: number;
+  /** IANA zone the hours are read in, such as "Europe/London". */
+  timezone: string;
+}
+
+/** The server reads the hours in UTC until the person's zone is sent. */
+export const DEFAULT_TIMEZONE = "UTC";
+
+/** This device's zone, or UTC where the browser doesn't say. */
+export function deviceTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || DEFAULT_TIMEZONE;
+  } catch {
+    return DEFAULT_TIMEZONE;
+  }
+}
+
+function isTimeZone(value: unknown): value is string {
+  if (typeof value !== "string" || value === "") return false;
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone: value }).resolvedOptions().timeZone !== "";
+  } catch {
+    return false;
+  }
 }
 
 export interface OttoNotificationPrefs {
@@ -24,7 +47,7 @@ export const DEFAULT_OTTO_NOTIFICATION_PREFS: OttoNotificationPrefs = {
   toasts: true,
   sound: false,
   desktop: "needs_you",
-  quietHours: { enabled: true, startHour: 9, endHour: 18 },
+  quietHours: { enabled: true, startHour: 9, endHour: 18, timezone: DEFAULT_TIMEZONE },
 };
 
 /** `GET /v1/assistant/notifications`; `PATCH` takes any subset (proposed). */
@@ -32,7 +55,7 @@ export interface OttoNotificationPrefsWire {
   toasts: boolean;
   sound: boolean;
   desktop: DesktopAlerts;
-  quiet_hours: { enabled: boolean; start_hour: number; end_hour: number };
+  quiet_hours: { enabled: boolean; start_hour: number; end_hour: number; timezone: string };
 }
 
 const DESKTOP_CHOICES: readonly DesktopAlerts[] = ["needs_you", "all", "off"];
@@ -58,6 +81,7 @@ export function notificationPrefsFromWire(
       enabled: typeof quiet?.enabled === "boolean" ? quiet.enabled : fallback.quietHours.enabled,
       startHour: hourOr(quiet?.start_hour, fallback.quietHours.startHour),
       endHour: hourOr(quiet?.end_hour, fallback.quietHours.endHour),
+      timezone: isTimeZone(quiet?.timezone) ? quiet.timezone : fallback.quietHours.timezone,
     },
   };
 }
@@ -71,18 +95,48 @@ export function notificationPrefsToWire(prefs: OttoNotificationPrefs): OttoNotif
       enabled: prefs.quietHours.enabled,
       start_hour: prefs.quietHours.startHour,
       end_hour: prefs.quietHours.endHour,
+      timezone: prefs.quietHours.timezone,
     },
   };
 }
 
-/** Quiet outside weekday working hours, and all weekend, while quiet hours are on. */
+const WEEKDAY_INDEX: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+/** The weekday (0 is Sunday) and hour at `now` in `timezone`. */
+function dayAndHourIn(timezone: string, now: Date): { day: number; hour: number } {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: timezone,
+      weekday: "short",
+      hour: "numeric",
+      hourCycle: "h23",
+    }).formatToParts(now);
+    const weekday = parts.find((part) => part.type === "weekday")?.value ?? "";
+    const hour = Number(parts.find((part) => part.type === "hour")?.value);
+    if (weekday in WEEKDAY_INDEX && Number.isInteger(hour)) {
+      return { day: WEEKDAY_INDEX[weekday], hour: hour % 24 };
+    }
+  } catch {
+    // An unknown zone reads as UTC below.
+  }
+  return { day: now.getUTCDay(), hour: now.getUTCHours() };
+}
+
+/** Quiet outside weekday working hours, and all weekend, in the person's zone. */
 export function isQuietTime(quietHours: QuietHours, now: Date): boolean {
   if (!quietHours.enabled) return false;
-  const day = now.getDay();
+  const { day, hour } = dayAndHourIn(quietHours.timezone, now);
   if (day === 0 || day === 6) return true;
   const { startHour, endHour } = quietHours;
   if (startHour === endHour) return false;
-  const hour = now.getHours();
   const working =
     startHour < endHour ? hour >= startHour && hour < endHour : hour >= startHour || hour < endHour;
   return !working;

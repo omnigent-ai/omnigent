@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getNotificationPermission } from "@/lib/browserNotifications";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { getOttoNotificationPrefs, saveOttoNotificationPrefs } from "./ottoApi";
-import { DEFAULT_OTTO_NOTIFICATION_PREFS } from "./ottoNotifications";
+import { DEFAULT_OTTO_NOTIFICATION_PREFS, deviceTimeZone } from "./ottoNotifications";
 import { OTTO_ALERTS_BLOCKED, OttoNotificationsGroup } from "./OttoNotificationSettings";
 import { renderWithOtto } from "./testUtils";
 import type * as BrowserNotificationsModule from "@/lib/browserNotifications";
@@ -37,7 +37,11 @@ describe("Otto's notification settings", () => {
     fireEvent.click(sound);
     await waitFor(() =>
       expect(saveOttoNotificationPrefs).toHaveBeenCalledWith(
-        { ...DEFAULT_OTTO_NOTIFICATION_PREFS, sound: true },
+        {
+          ...DEFAULT_OTTO_NOTIFICATION_PREFS,
+          sound: true,
+          quietHours: { ...DEFAULT_OTTO_NOTIFICATION_PREFS.quietHours, timezone: deviceTimeZone() },
+        },
         expect.anything(),
       ),
     );
@@ -53,7 +57,7 @@ describe("Otto's notification settings", () => {
   it("disables the hours while quiet hours are off", async () => {
     vi.mocked(getOttoNotificationPrefs).mockResolvedValue({
       ...DEFAULT_OTTO_NOTIFICATION_PREFS,
-      quietHours: { enabled: false, startHour: 8, endHour: 17 },
+      quietHours: { enabled: false, startHour: 8, endHour: 17, timezone: "Europe/London" },
     });
     renderWithOtto(<OttoNotificationsGroup />);
     await waitFor(() =>
@@ -62,6 +66,9 @@ describe("Otto's notification settings", () => {
       ),
     );
     expect(screen.getByRole("combobox", { name: "Working hours start" })).toBeDisabled();
+    expect(screen.getByTestId("otto-quiet-hours-zone")).toHaveTextContent(
+      "Times are in Europe/London.",
+    );
   });
 
   it("says when the browser blocks Otto's alerts", async () => {

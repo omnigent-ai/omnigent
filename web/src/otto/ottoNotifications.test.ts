@@ -141,9 +141,9 @@ describe("Otto's notifications", () => {
 });
 
 describe("quiet hours", () => {
-  const hours = { enabled: true, startHour: 9, endHour: 18 };
-  // Wednesday 2026-12-02.
-  const at = (day: number, hour: number) => new Date(2026, 11, day, hour, 30);
+  const hours = { enabled: true, startHour: 9, endHour: 18, timezone: "UTC" };
+  // Wednesday 2026-12-02, in UTC.
+  const at = (day: number, hour: number) => new Date(Date.UTC(2026, 11, day, hour, 30));
 
   it("are quiet outside weekday working hours and all weekend", () => {
     expect(isQuietTime(hours, at(2, 10))).toBe(false);
@@ -154,11 +154,22 @@ describe("quiet hours", () => {
   });
 
   it("handle working hours that cross midnight, and turning them off", () => {
-    const night = { enabled: true, startHour: 22, endHour: 6 };
+    const night = { enabled: true, startHour: 22, endHour: 6, timezone: "UTC" };
     expect(isQuietTime(night, at(2, 23))).toBe(false);
     expect(isQuietTime(night, at(2, 3))).toBe(false);
     expect(isQuietTime(night, at(2, 12))).toBe(true);
     expect(isQuietTime({ ...hours, enabled: false }, at(5, 3))).toBe(false);
+  });
+
+  it("read the hours in the person's zone, not the device's", () => {
+    const newYork = { ...hours, timezone: "America/New_York" };
+    // 15:30 UTC is 10:30 in New York; 13:30 UTC is 08:30 there.
+    expect(isQuietTime(newYork, at(2, 15))).toBe(false);
+    expect(isQuietTime(newYork, at(2, 13))).toBe(true);
+    // Saturday 01:30 UTC is still Friday evening in New York, which is outside working hours.
+    expect(isQuietTime(newYork, at(5, 1))).toBe(true);
+    // 15:30 UTC on Saturday is a weekend there too.
+    expect(isQuietTime(newYork, at(5, 15))).toBe(true);
   });
 });
 
@@ -169,14 +180,19 @@ describe("preferences", () => {
       notificationPrefsFromWire({
         toasts: false,
         desktop: "loud" as never,
-        quiet_hours: { enabled: false, start_hour: 25, end_hour: 17 },
+        quiet_hours: { enabled: false, start_hour: 25, end_hour: 17, timezone: "Mars/Olympus" },
       }),
     ).toEqual({
       toasts: false,
       sound: false,
       desktop: "needs_you",
-      quietHours: { enabled: false, startHour: 9, endHour: 17 },
+      quietHours: { enabled: false, startHour: 9, endHour: 17, timezone: "UTC" },
     });
+    expect(
+      notificationPrefsFromWire({
+        quiet_hours: { enabled: true, start_hour: 8, end_hour: 16, timezone: "Europe/London" },
+      }).quietHours.timezone,
+    ).toBe("Europe/London");
   });
 
   it("send desktop alerts for Needs you by default, and Otto's messages only when chosen", () => {
