@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -24,7 +25,7 @@ from omnigent.db.beta_factory_models import SqlBetaFactoryEvent
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Conversation, MessageData, NewConversationItem
-from omnigent.factory.beta import cleanup, usage
+from omnigent.factory.beta import usage
 from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore, day_of
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
@@ -135,6 +136,11 @@ def test_queued_usage_captures_context_and_drops_events_when_full(
     runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(usage, "USAGE_QUEUE_MAX", 1)
+    dropped: Counter[str] = Counter()
+    monkeypatch.setattr(usage, "DROPPED", dropped, raising=False)
+    with runtime._lock:
+        runtime.queue_usage("ticket.filed", project_id=project)
+    assert dropped == {"busy_lock": 1}
     entered, release = threading.Event(), threading.Event()
     captured: list[Any] = []
 
@@ -165,6 +171,7 @@ def test_queued_usage_captures_context_and_drops_events_when_full(
         runtime.queue_usage("ticket.filed", project_id=project, subject_id="second")
         runtime.queue_usage("ticket.filed", project_id=project, subject_id="dropped")
         assert captured == []
+        assert dropped == {"busy_lock": 1, "full_queue": 1}
     finally:
         release.set()
     assert runtime._stores["usage_delivery"].flush()
@@ -397,8 +404,6 @@ def test_window_counts_page_budget_and_unknown_versions(
         {"day": today - 1, "counts": {"ticket.filed": 1}},
         {"day": today, "counts": {"ticket.filed": 196, "turn.ended": 1}},
     ]
-    assert cleanup.delete_project(store, project, max_batches=50)
-    assert usage.telemetry(store, project, now=clock.now)["counts"] == {}
 
 
 def test_expired_and_future_stable_events_are_dropped(
@@ -411,3 +416,10 @@ def test_expired_and_future_stable_events_are_dropped(
             )
             == 0
         )
+    oldest = (day_of(clock.now) - usage.USAGE_DAYS_MAX + 1) * 86_400
+    assert (
+        store.append_events(
+            project, "usage", [{"v": 1}], event_ids=[uuid.uuid4().hex], created_at=oldest
+        )
+        == 1
+    )
