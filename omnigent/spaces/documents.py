@@ -1041,7 +1041,7 @@ class ImmutableDocumentStore:
             # write is still pending. A crash in between is covered by the periodic re-read.
             try:
                 self._changes.note(ref.collection)
-            except Conflict:
+            except StoreError:
                 # The write is committed; its change is left to the periodic re-read.
                 _log.warning(
                     "could not note a committed change in %s", ref.collection, exc_info=True

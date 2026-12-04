@@ -431,6 +431,26 @@ def test_a_note_retries_past_a_slot_another_writer_took_first(
     )
 
 
+def test_a_damaged_change_entry_does_not_fail_a_committed_write(
+    spaces: Fixture, clock: list[float]
+) -> None:
+    owner = spaces.service(1)
+    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+    files = spaces.root / "spaces" / app["id"] / "files"
+    entry = ChangeLog(spaces.store.space_files(app["id"]), "data")._path(
+        ChangeLog.current_bucket(), 1
+    )
+    (files / entry).parent.mkdir(parents=True)
+    (files / entry).write_bytes(b"not json")
+
+    created = call(
+        owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1"
+    )
+
+    assert created["id"] == "c1"
+    assert call(owner, app, "get", "catalog", id="c1") is not None
+
+
 def test_a_note_that_loses_every_slot_after_the_commit_does_not_fail_the_write(
     spaces: Fixture,
 ) -> None:
