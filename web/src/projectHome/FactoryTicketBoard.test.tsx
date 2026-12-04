@@ -810,6 +810,7 @@ describe("Factory ticket board levels", () => {
       created_at: 1_700_000_200,
     };
     let linked = false;
+    let listingReads = 0;
     const page = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
     serve({
       owned: true,
@@ -817,14 +818,19 @@ describe("Factory ticket board levels", () => {
       override: (_method, path) => {
         if (path === `${ticketPath}/events`)
           return [200, page(linked ? [...events, output] : events)];
-        if (path === `${ticketPath}/pull-requests`)
+        if (path === `${ticketPath}/pull-requests`) {
+          listingReads += 1;
           return [200, page(linked ? [{ url: pullRequest }] : [])];
+        }
         return undefined;
       },
     });
     renderHome(true, "/projects/Payments", { push: true });
     const panel = await openTicketCard();
     await within(panel).findByText("Seen on staging too.");
+    // The ticket's first listing has no pull requests, so it shows no section.
+    await waitFor(() => expect(listingReads).toBe(1));
+    await act(async () => {});
     expect(within(panel).queryByRole("region", { name: "Pull requests" })).toBeNull();
     // The agent's output arrives live; its pull request shows without reopening the ticket.
     linked = true;
