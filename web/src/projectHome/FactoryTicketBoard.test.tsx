@@ -57,7 +57,7 @@ const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
 const NEW_TICKET_ID = "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb";
 // Every Factory route a project home could call; none may be called while it's off.
-const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b/;
+const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/telemetry\b/;
 
 interface Recorded {
   method: string;
@@ -950,6 +950,15 @@ describe("Factory project insights", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
     await screen.findByRole("region", { name: "Work started" });
     const reads = () => recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
+    fireEvent.click(
+      within(
+        screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
+      ).getByRole("button", { name: "Close" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Work started" })).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Insights · Beta" }));
+    await screen.findByRole("region", { name: "Work started" });
+    expect(reads()).toBe(1);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(59_000);
     });
