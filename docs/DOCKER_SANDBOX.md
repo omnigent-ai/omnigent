@@ -105,8 +105,10 @@ credential and control-socket denials still apply.
 The agent sees only the admitted Unix endpoint and private writable Docker
 configuration. Active Linux sandboxes reserve and hide the control directory,
 including before any engine starts. Controls live in the account's private
-`~/.omnigent/docker` directory, resolved from the account database independently
-of worker HOME overrides. Writable ancestors are pinned before masks are applied,
+`~/.omnigent-docker` directory, resolved from the account database independently
+of worker HOME overrides and existing `~/.omnigent` permissions. The Linux account
+must have an existing home whose parents cannot be written by other users.
+Writable ancestors are pinned before masks are applied,
 so a broad grant cannot rename a parent and move the mask. Unsafe ownership,
 writable parents, or symlinks refuse startup. The home path must leave room for Docker's Unix socket names within the
 kernel's path limit. Ambient host Docker Unix sockets are masked

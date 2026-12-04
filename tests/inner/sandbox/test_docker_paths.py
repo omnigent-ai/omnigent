@@ -25,29 +25,31 @@ def account_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def test_control_root_reserves_a_private_account_directory(account_home: Path) -> None:
-    control = account_home / ".omnigent" / "docker"
+    control = account_home / ".omnigent-docker"
     assert docker_control_root() == control
     assert ensure_docker_control_root() == control
-    for directory in [control.parent, control]:
-        assert directory.stat().st_uid == os.getuid()
-        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert control.stat().st_uid == os.getuid()
+    assert stat.S_IMODE(control.stat().st_mode) == 0o700
     assert ensure_docker_control_root() == control
 
 
-def test_control_root_accepts_owned_readable_parents(account_home: Path) -> None:
+@pytest.mark.parametrize("application_mode", [0o755, 0o775])
+def test_control_root_is_independent_of_application_permissions(
+    account_home: Path, application_mode: int
+) -> None:
     account_home.chmod(0o755)
     application = account_home / ".omnigent"
     application.mkdir()
-    application.chmod(0o755)
-    assert ensure_docker_control_root() == application / "docker"
-    assert stat.S_IMODE(application.stat().st_mode) == 0o755
+    application.chmod(application_mode)
+    assert ensure_docker_control_root() == account_home / ".omnigent-docker"
+    assert stat.S_IMODE(application.stat().st_mode) == application_mode
 
 
 @pytest.mark.parametrize("worker", ["runner", "native"])
 def test_control_root_is_identical_in_workers_with_isolated_homes(
     tmp_path: Path, worker: str
 ) -> None:
-    expected = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".omnigent" / "docker"
+    expected = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".omnigent-docker"
     isolated_home = tmp_path / worker
     environment = {
         **os.environ,
@@ -82,7 +84,7 @@ def test_control_root_rejects_an_ambiguous_account_home(
         docker_control_root()
 
 
-@pytest.mark.parametrize("component", ["home", "application", "control"])
+@pytest.mark.parametrize("component", ["home", "control"])
 @pytest.mark.parametrize(
     "kind", ["symlink", "file", "group-writable", "world-writable", "foreign"]
 )
@@ -92,7 +94,6 @@ def test_control_root_rejects_unsafe_precreated_components(
     control = docker_control_root()
     directory = {
         "home": account_home,
-        "application": control.parent,
         "control": control,
     }[component]
     directory.parent.mkdir(parents=True, exist_ok=True)
@@ -159,4 +160,4 @@ def test_control_root_rejects_unsafe_ancestors_above_the_home(
         monkeypatch.setattr(Path, "lstat", foreign_owner)
     with pytest.raises(OSError, match="safe, owned parent"):
         ensure_docker_control_root()
-    assert not (account_home / ".omnigent").exists()
+    assert not docker_control_root().exists()

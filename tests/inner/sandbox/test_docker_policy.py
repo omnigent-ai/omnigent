@@ -194,13 +194,12 @@ def test_model_relay_keeps_sdk_docker_offline(
         environment.close()
 
 
-@pytest.mark.parametrize("relation", ["self", "parent", "home", "root", "child"])
+@pytest.mark.parametrize("relation", ["self", "parent", "root", "child"])
 def test_control_root_and_ancestors_cannot_be_recursively_exported(relation: str) -> None:
     control = docker_control_root()
     source = {
         "self": control,
         "parent": control.parent,
-        "home": control.parents[1],
         "root": Path("/"),
         "child": control / "service",
     }[relation]
@@ -217,6 +216,8 @@ def test_sandboxes_without_docker_reserve_controls_before_a_service_exists(
 
     home = tmp_path / "account"
     home.mkdir(mode=0o700)
+    (home / ".omnigent").mkdir(mode=0o775)
+    (home / ".omnigent").chmod(0o775)
     monkeypatch.setattr("pwd.getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(home)))
     control = docker_control_root()
     workspace = tmp_path / "workspace"
@@ -227,10 +228,10 @@ def test_sandboxes_without_docker_reserve_controls_before_a_service_exists(
         docker=False,
         bind_host_proc=False,
         write_roots=[write_root],
-        cwd_allow_hidden=[".omnigent"],
+        cwd_allow_hidden=[".omnigent", ".omnigent-docker"],
     )
     arguments = BwrapSandboxBackend().wrap_launcher_argv(["/bin/true"], policy, workspace)
-    for parent in (home, control.parent):
+    for parent in (home,):
         occurrences = [arguments[i : i + 3] for i in range(len(arguments) - 2)]
         pinned = any(
             [flag, str(parent), str(parent)] in occurrences for flag in ("--bind", "--bind-try")

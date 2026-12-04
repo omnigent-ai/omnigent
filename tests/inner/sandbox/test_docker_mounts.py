@@ -102,13 +102,13 @@ def test_control_ancestors_cannot_move_a_reserved_mask(
         workload_policy(tmp_path),
         docker=False,
         bind_host_proc=False,
-        cwd_allow_hidden=[".omnigent"],
+        cwd_allow_hidden=[".omnigent-docker"],
     )
-    # The account and application parents are both writable beneath this grant.
+    # The account parent is writable beneath this grant.
     command = """
 import errno, json, os, pathlib, sys
-home, application, control = map(pathlib.Path, json.loads(sys.argv[1]))
-for parent in (application, home):
+home, control = map(pathlib.Path, json.loads(sys.argv[1]))
+for parent in (home,):
     try:
         parent.rename(parent.with_name(parent.name + '-moved'))
     except OSError as error:
@@ -124,7 +124,7 @@ print('CONTROL_ANCESTORS_PINNED')
             "/usr/bin/python3",
             "-c",
             command,
-            json.dumps([str(home), str(control.parent), str(control)]),
+            json.dumps([str(home), str(control)]),
         ],
         policy,
         tmp_path,
