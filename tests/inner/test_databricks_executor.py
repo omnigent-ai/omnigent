@@ -1,6 +1,7 @@
 """Tests for DatabricksExecutor with a mock OpenAI client."""
 
 import asyncio
+import builtins
 import datetime as dt
 import json
 import os
@@ -1272,6 +1273,15 @@ def test_no_ambient_databricks_source_skips_the_sdk(
         raise AssertionError("the SDK was consulted with nothing to resolve")
 
     monkeypatch.setattr(_sdk_config_mod, "Config", _unexpected_config)
+    real_import = builtins.__import__
+
+    def _import_without_the_sdk(name: str, *args: Any, **kwargs: Any) -> Any:
+        # The import is the cost being avoided, so it must not even be attempted.
+        if name.startswith("databricks.sdk"):
+            raise AssertionError(f"{name} was imported with nothing to resolve")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _import_without_the_sdk)
 
     assert _read_databrickscfg(None) is None
     assert _read_databrickscfg("dev") is None
