@@ -2,7 +2,7 @@
 // when, its options as buttons, a way into the comment box, and the ask's evidence.
 // Answering posts an ordinary comment, which the server routes as the answer.
 
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { type RefObject, useId, useLayoutEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { PlayIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -23,9 +23,13 @@ import { type useProjectPersonaLookup, usePersonaForSession } from "./usePersona
 const EVIDENCE_LIMIT = 3;
 const OPTION_MAX_LENGTH = 60;
 
+/** The text without its inline images, which the ask's evidence row shows instead. */
+function withoutImages(markdown: string): string {
+  return markdown.replace(/!\[[^\]]*\]\([^)]*\)/g, "");
+}
+
 function plain(markdown: string): string {
-  return markdown
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+  return withoutImages(markdown)
     .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/[*_`#>]/g, "")
     .replace(/\s+/g, " ")
@@ -216,27 +220,56 @@ function askWithTitle(title: string, question: string): string {
   return `${name}:${opensBlock ? "\n\n" : " "}${question}`;
 }
 
+/** Whether a clamped element cuts its text off, measured again as it resizes. */
+function useCutOff(ref: RefObject<HTMLElement | null>, collapsed: boolean, text: string) {
+  const [cutOff, setCutOff] = useState(false);
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element || !collapsed) return;
+    const measure = () => setCutOff(element.scrollHeight > element.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [ref, collapsed, text]);
+  return cutOff;
+}
+
+function ShowMoreButton({
+  expanded,
+  controls,
+  onToggle,
+}: {
+  expanded: boolean;
+  controls: string;
+  onToggle: () => void;
+}) {
+  return (
+    <Button
+      type="button"
+      variant="link"
+      size="sm"
+      className="h-auto px-0 py-0.5 text-xs font-medium text-foreground/80 hover:text-foreground"
+      aria-controls={controls}
+      aria-expanded={expanded}
+      onClick={onToggle}
+    >
+      {expanded ? "Show less" : "Show more"}
+    </Button>
+  );
+}
+
 /**
  * Someone else's ask, in grey: three lines, then "Show more" opens the whole question in
  * place, links and paragraphs included. A short ask shows no button.
  */
 function WaitingOnAsk({ title, question }: { title: string; question: string }) {
   const [expanded, setExpanded] = useState(false);
-  const [clamped, setClamped] = useState(false);
   const textRef = useRef<HTMLParagraphElement>(null);
   const contentId = useId();
   const summary = plain(question);
-  // Whether three lines cut the ask off, measured again as the panel resizes.
-  useLayoutEffect(() => {
-    const text = textRef.current;
-    if (!text || expanded) return;
-    const measure = () => setClamped(text.scrollHeight > text.clientHeight + 1);
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(text);
-    return () => observer.disconnect();
-  }, [summary, expanded]);
+  const cutOff = useCutOff(textRef, !expanded, summary);
   return (
     <div
       role="region"
@@ -256,18 +289,41 @@ function WaitingOnAsk({ title, question }: { title: string; question: string }) 
           </p>
         )}
       </div>
-      {(clamped || expanded) && (
-        <Button
-          type="button"
-          variant="link"
-          size="sm"
-          className="h-auto px-0 py-0.5 text-xs font-medium text-foreground/80 hover:text-foreground"
-          aria-controls={contentId}
-          aria-expanded={expanded}
-          onClick={() => setExpanded(!expanded)}
-        >
-          {expanded ? "Show less" : "Show more"}
-        </Button>
+      {(cutOff || expanded) && (
+        <ShowMoreButton
+          expanded={expanded}
+          controls={contentId}
+          onToggle={() => setExpanded(!expanded)}
+        />
+      )}
+    </div>
+  );
+}
+
+/** The question asked of the viewer: six lines, then "Show more" for the rest of a long ask. */
+function AskQuestion({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const contentId = useId();
+  const cutOff = useCutOff(bodyRef, !expanded, text);
+  return (
+    <div>
+      <div
+        id={contentId}
+        ref={bodyRef}
+        data-testid="ticket-decision-question"
+        className={cn(!expanded && "line-clamp-6")}
+      >
+        <TicketMarkdown className="text-[15px] font-semibold text-foreground [&_li]:font-semibold [&_p]:font-semibold">
+          {text}
+        </TicketMarkdown>
+      </div>
+      {(cutOff || expanded) && (
+        <ShowMoreButton
+          expanded={expanded}
+          controls={contentId}
+          onToggle={() => setExpanded(!expanded)}
+        />
       )}
     </div>
   );
@@ -331,7 +387,7 @@ export function TicketDecisionBox({
   if (whom?.kind !== "you") {
     if (!question || !whom) return null;
     // The server's question stops at 500 characters; the ask's own comment has all of it.
-    const fullAsk = askText.replace(/!\[[^\]]*\]\([^)]*\)/g, "").trim();
+    const fullAsk = withoutImages(askText).trim();
     return <WaitingOnAsk title={whom.title} question={fullAsk || question} />;
   }
 
@@ -340,7 +396,8 @@ export function TicketDecisionBox({
   const options = signOffOffered && !isQuestion ? [] : decisionOptions(askText || question);
   const evidence = askEvidence(askText);
   const recommendation = askRecommendation(askText || question, options);
-  let questionText = questionStem(question, options.length > 0);
+  // The server's question stops at 500 characters; the ask's own comment has all of it.
+  let questionText = questionStem(askText || question, options.length > 0);
   if (recommendation)
     questionText = questionText
       .split("\n")
@@ -369,9 +426,7 @@ export function TicketDecisionBox({
         </span>
       </p>
       {questionText ? (
-        <TicketMarkdown className="text-[15px] font-semibold text-foreground [&_li]:font-semibold [&_p]:font-semibold">
-          {questionText}
-        </TicketMarkdown>
+        <AskQuestion text={questionText} />
       ) : (
         <p className="text-[15px] font-medium text-foreground">
           This ticket needs your response; see the latest comment.

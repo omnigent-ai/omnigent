@@ -92,6 +92,8 @@ function renderBox(
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  // The layout spies some tests set on HTMLElement must not reach the next test.
+  vi.restoreAllMocks();
 });
 
 describe("decisionOptions", () => {
@@ -321,7 +323,6 @@ describe("TicketDecisionBox", () => {
     fireEvent.click(less);
     expect(within(box).getByRole("button", { name: "Show more" })).toBeInTheDocument();
     expect(within(box).queryByRole("link")).toBeNull();
-    vi.restoreAllMocks();
   });
 
   it("keeps a list-first ask's list when opened", () => {
@@ -339,7 +340,6 @@ describe("TicketDecisionBox", () => {
         .getAllByRole("listitem")
         .map((item) => item.textContent),
     ).toEqual(["Ship it today", "Wait for the release"]);
-    vi.restoreAllMocks();
   });
 
   it("reads the whole ask from its comment, past the server's 500 characters", async () => {
@@ -365,6 +365,53 @@ describe("TicketDecisionBox", () => {
     const box = screen.getByTestId("ticket-decision-waiting");
     await waitFor(() => expect(box).toHaveTextContent("The last line says what to do."));
     expect(within(box).queryByRole("img")).toBeNull();
+  });
+
+  it("gives the person asked the whole long question, past six lines behind Show more", async () => {
+    const long = `${"The overnight gaps matter here. ".repeat(20)}So: should we turn the sink back on?`;
+    vi.mocked(listTicketEvents).mockResolvedValueOnce({
+      data: [
+        {
+          id: "e1",
+          ticket_id: "t1",
+          position: 4,
+          kind: "comment",
+          user_id: "owner@example.com",
+          session_id: "lead-session",
+          agent_id: "agent",
+          created_at: 1,
+          payload: { text: `${long}\n\n1. Yes\n2. No\n\nReply with 1 or 2.` },
+        },
+      ],
+      has_more: false,
+      last_position: 4,
+    });
+    // jsdom has no layout: the six-line body reports more text than it shows.
+    const sixLines = (element: HTMLElement, full: number) =>
+      element.classList.contains("line-clamp-6") ? full : 0;
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return sixLines(this, 300);
+    });
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return sixLines(this, 135);
+    });
+    const handlers = renderBox("owner@example.com", waiting({ question: long.slice(0, 500) }));
+    const question = screen.getByTestId("ticket-decision-question");
+    await waitFor(() => expect(question).toHaveTextContent("should we turn the sink back on?"));
+    // The choices stay buttons, out of the question's text.
+    expect(question).not.toHaveTextContent("Reply with");
+    const more = screen.getByRole("button", { name: "Show more" });
+    expect(more).toHaveAttribute("aria-controls", question.id);
+    fireEvent.click(more);
+    expect(question).not.toHaveClass("line-clamp-6");
+    fireEvent.click(screen.getByRole("button", { name: "Show less" }));
+    expect(question).toHaveClass("line-clamp-6");
+    fireEvent.click(screen.getByRole("button", { name: /^1\. Yes/ }));
+    expect(handlers.onAnswer).toHaveBeenCalledWith("Decision: 1. Yes");
   });
 
   it("stays hidden on an older server that sends no question", () => {
