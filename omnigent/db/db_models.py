@@ -437,6 +437,41 @@ class SqlAssistantProfile(OmnigentBase):
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
+class SqlAssistantNeedsYouOpen(OmnigentBase):
+    """
+    SQLAlchemy model for the ``assistant_needs_you_open`` table.
+
+    The Needs-you items a person's list held at its last complete read, so metrics can tell
+    when one clears. Rows are written only when the list changes; no content is kept.
+
+    :param owner_user_id: The person, e.g. ``"alice@example.com"``. Compared exactly.
+    :param item_key: The item's id, hashed to a fixed width.
+    :param kind: The item's kind, e.g. ``"decision"``.
+    :param waiting_since: When the item's source started waiting, epoch seconds.
+    :param listed_at: When a read first listed the item, epoch seconds.
+    """
+
+    __tablename__ = "assistant_needs_you_open"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    owner_user_id: Mapped[str] = mapped_column(
+        String(128).with_variant(
+            MySQLVarchar(128, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql"
+        ),
+        primary_key=True,
+    )
+    item_key: Mapped[str] = mapped_column(String(32), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    waiting_since: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    listed_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
 class SqlPreference(OmnigentBase):
     """Named user preferences, scoped to a workspace and stored as opaque JSON."""
 

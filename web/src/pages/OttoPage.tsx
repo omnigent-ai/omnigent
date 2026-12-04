@@ -14,6 +14,7 @@ import { ActivityDrawer } from "@/otto/ActivityDrawer";
 import { NeedsYouList, NeedsYouPanel } from "@/otto/NeedsYouPanel";
 import { OttoAlertsBlockedNote } from "@/otto/OttoNotificationSettings";
 import { OttoChatEntries, OttoComposer, OttoGreeting } from "@/otto/OttoChatView";
+import { markOttoOpened } from "@/otto/ottoApi";
 import { useMarkOttoSeen, useOttoItems, useOttoStatus, useSendToOtto } from "@/otto/ottoQueries";
 import { toOttoChatEntries } from "@/otto/ottoChat";
 
@@ -81,6 +82,11 @@ export function OttoPage() {
   useEffect(() => {
     if (focused && unread && newestItemId !== null) markSeen(newestItemId);
   }, [focused, unread, newestItemId, markSeen]);
+
+  // Counts the visit for Otto's metrics.
+  useEffect(() => {
+    void markOttoOpened();
+  }, []);
 
   useEffect(() => {
     const scroller = scrollRef.current;

@@ -12,6 +12,7 @@ from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.server.assistant_metrics import AssistantMetrics
 from omnigent.server.assistant_project_reads import resolve_project, ticket_exists
 from omnigent.server.assistant_settings import (
     MAX_FLAGS,
@@ -75,9 +76,13 @@ def owner_needs_you(
     limit: int,
     now: int,
     assistant_mail: AssistantMailStore | None = None,
+    metrics: AssistantMetrics | None = None,
 ) -> NeedsYouPage:
     """The person's Needs you list: the sources, with their flags and mailbox items, minus
-    what they snoozed. *owner* is canonical and keys both the settings and the mailbox."""
+    what they snoozed. *owner* is canonical and keys both the settings and the mailbox.
+
+    :param metrics: Sees the full list before snoozes, so a snoozed item isn't counted as cleared.
+    """
     settings = profiles.get_settings(owner) if profiles is not None else {}
     page = read_needs_you(
         user_id,
@@ -90,6 +95,8 @@ def owner_needs_you(
         assistant_owner=owner,
         flags=flagged_refs(settings),
     )
+    if metrics is not None:
+        metrics.observe_needs_you(owner, page, now)
     return _hide_snoozed(page, snoozes_of(settings), now, limit)
 
 

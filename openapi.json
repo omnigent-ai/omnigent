@@ -24977,6 +24977,57 @@
         ]
       }
     },
+    "/v1/assistant/metrics": {
+      "get": {
+        "operationId": "read_metrics_v1_assistant_metrics_get",
+        "parameters": [
+          {
+            "description": "7d or 30d, in UTC days, as on the Summary page.",
+            "in": "query",
+            "name": "window",
+            "required": false,
+            "schema": {
+              "default": "7d",
+              "description": "7d or 30d, in UTC days, as on the Summary page.",
+              "enum": [
+                "7d",
+                "30d"
+              ],
+              "title": "Window",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Read Metrics V1 Assistant Metrics Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Metrics",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
     "/v1/assistant/needs-you": {
       "get": {
         "operationId": "get_needs_you_v1_assistant_needs_you_get",
@@ -25137,6 +25188,20 @@
           }
         },
         "summary": "Patch Notifications",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
+    "/v1/assistant/opened": {
+      "post": {
+        "operationId": "opened_v1_assistant_opened_post",
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Opened",
         "tags": [
           "assistant"
         ]

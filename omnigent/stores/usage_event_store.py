@@ -30,12 +30,45 @@ EVENT_PROPERTIES: dict[str, frozenset[str]] = {
     "board.read": frozenset({"action"}),
     # One priced turn's cost in micro-dollars, so spend can be split by when it happened.
     "cost.recorded": frozenset({"micros"}),
+    # Otto's events carry no project; user_id is the person Otto works for.
+    "assistant.opened": frozenset(),
+    "assistant.message.sent": frozenset(),
+    "assistant.needs_you.cleared": frozenset(
+        {"kind", "wait_seconds", "listed_seconds", "read_gap_seconds"}
+    ),
+    "assistant.needs_you.snoozed": frozenset({"kind", "choice"}),
+    "assistant.flag.raised": frozenset(),
+    "assistant.flag.resolved": frozenset(),
+    "assistant.flag.dismissed": frozenset(),
+    "assistant.notifications.quieter": frozenset(
+        {"changed", "toasts", "sound", "desktop", "quiet_hours"}
+    ),
+    "assistant.notifications.louder": frozenset(
+        {"changed", "toasts", "sound", "desktop", "quiet_hours"}
+    ),
 }
 #: Role fields an edit may name; their values are never stored.
 ROLE_FIELDS = frozenset({"name", "instructions", "agent_id", "model", "effort", "scope"})
 #: What another project's Lead read of a board.
 BOARD_READ_ACTIONS = frozenset({"list", "get", "comments", "stages"})
 SURFACES = CLIENT_SURFACES | {"agent", "unknown"}
+#: The enumerated values Otto's event properties may take; anything else is dropped.
+NEEDS_YOU_KINDS = frozenset(
+    {"decision", "approval", "blocked", "reminder", "flagged", "unreachable"}
+)
+SNOOZE_CHOICES = frozenset({"hour", "tomorrow", "next_week"})
+NOTIFICATION_FIELDS = frozenset({"toasts", "sound", "desktop", "quiet_hours"})
+DESKTOP_MODES = frozenset({"needs_you", "all", "off"})
+_SWITCH_VALUES = frozenset({"on", "off"})
+_SECONDS_PROPERTIES = frozenset({"wait_seconds", "listed_seconds", "read_gap_seconds"})
+_ENUMERATED_PROPERTIES: dict[str, frozenset[str]] = {
+    "kind": NEEDS_YOU_KINDS,
+    "choice": SNOOZE_CHOICES,
+    "desktop": DESKTOP_MODES,
+    "toasts": _SWITCH_VALUES,
+    "sound": _SWITCH_VALUES,
+    "quiet_hours": _SWITCH_VALUES,
+}
 
 
 @dataclass(frozen=True)
@@ -48,6 +81,19 @@ class UsageEvent:
     subject_id: str | None
     props: dict[str, Any]
     created_at: int
+
+
+def _to_event(row: SqlUsageEvent) -> UsageEvent:
+    return UsageEvent(
+        row.name,
+        row.project_id,
+        row.user_id,
+        row.session_id,
+        row.surface,
+        row.subject_id,
+        row.props or {},
+        row.created_at,
+    )
 
 
 def _hex(value: str | None) -> str | None:
@@ -67,9 +113,18 @@ def clean_properties(name: str, props: dict[str, Any] | None) -> dict[str, Any] 
                 cleaned[key] = fields
         elif key == "action" and value in BOARD_READ_ACTIONS:
             cleaned[key] = value
-        elif key == "micros" and isinstance(value, int) and not isinstance(value, bool):
+        elif (key == "micros" and isinstance(value, int) and not isinstance(value, bool)) or (
+            key in _SECONDS_PROPERTIES and isinstance(value, int) and not isinstance(value, bool)
+        ):
             if value >= 0:
                 cleaned[key] = value
+        elif key in _ENUMERATED_PROPERTIES and isinstance(value, str):
+            if value in _ENUMERATED_PROPERTIES[key]:
+                cleaned[key] = value
+        elif key == "changed" and isinstance(value, (list, tuple, set, frozenset)):
+            changed = sorted({field for field in value if field in NOTIFICATION_FIELDS})
+            if changed:
+                cleaned[key] = changed
     return cleaned or None
 
 
@@ -142,17 +197,23 @@ class UsageEventStore:
             if since_epoch is not None:
                 stmt = stmt.where(SqlUsageEvent.created_at >= since_epoch)
             return [
-                UsageEvent(
-                    row.name,
-                    row.project_id,
-                    row.user_id,
-                    row.session_id,
-                    row.surface,
-                    row.subject_id,
-                    row.props or {},
-                    row.created_at,
-                )
-                for row in session.scalars(stmt.order_by(SqlUsageEvent.created_at))
+                _to_event(row) for row in session.scalars(stmt.order_by(SqlUsageEvent.created_at))
+            ]
+
+    def projectless_events(
+        self, *, since_epoch: int | None, names: Iterable[str]
+    ) -> list[UsageEvent]:
+        """The workspace's events of the given names that belong to no project, oldest first."""
+        with self._session("list_projectless_usage_events") as session:
+            stmt = select(SqlUsageEvent).where(
+                SqlUsageEvent.workspace_id == current_workspace_id(),
+                SqlUsageEvent.project_id.is_(None),
+                SqlUsageEvent.name.in_(tuple(names)),
+            )
+            if since_epoch is not None:
+                stmt = stmt.where(SqlUsageEvent.created_at >= since_epoch)
+            return [
+                _to_event(row) for row in session.scalars(stmt.order_by(SqlUsageEvent.created_at))
             ]
 
     def sessions_with_events(

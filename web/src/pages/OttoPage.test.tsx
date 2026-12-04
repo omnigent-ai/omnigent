@@ -10,6 +10,7 @@ import {
   getOttoStatus,
   listNeedsYou,
   listOttoItems,
+  markOttoOpened,
   markOttoSeen,
   sendToOtto,
   snoozeNeedsYou,
@@ -25,6 +26,7 @@ vi.mock("@/otto/ottoApi", async (importOriginal) => ({
   getOttoStatus: vi.fn(),
   listNeedsYou: vi.fn(),
   listOttoItems: vi.fn(),
+  markOttoOpened: vi.fn(),
   markOttoSeen: vi.fn(),
   sendToOtto: vi.fn(),
   snoozeNeedsYou: vi.fn(),
@@ -85,6 +87,7 @@ const tool = (name: string, args: unknown) =>
 beforeEach(() => {
   vi.mocked(getOttoStatus).mockResolvedValue(status());
   vi.mocked(listNeedsYou).mockResolvedValue({ items: [], hasMore: false });
+  vi.mocked(markOttoOpened).mockResolvedValue();
   vi.mocked(markOttoSeen).mockResolvedValue();
   vi.mocked(listOttoItems).mockResolvedValue([]);
   vi.mocked(sendToOtto).mockResolvedValue();
@@ -114,6 +117,12 @@ describe("Otto's first run", () => {
 
     fireEvent.click(within(greeting).getByRole("button", { name: "What needs me?" }));
     await waitFor(() => expect(sendToOtto).toHaveBeenCalledWith("otto-1", "What needs me?"));
+  });
+
+  it("counts one visit when the page opens", async () => {
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    await screen.findByLabelText("Message Otto");
+    expect(markOttoOpened).toHaveBeenCalledTimes(1);
   });
 
   it("says it's getting ready while its session starts", async () => {

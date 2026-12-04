@@ -164,6 +164,7 @@ from omnigent.server.request_ids import new_request_id
 from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes.assistant import create_assistant_router
 from omnigent.server.routes.assistant_messages import create_assistant_messages_router
+from omnigent.server.routes.assistant_metrics import create_assistant_metrics_router
 from omnigent.server.routes.assistant_workspace import create_assistant_workspace_router
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.comments import create_comments_router
@@ -5342,6 +5343,15 @@ def create_app(
             prefix="/v1",
             tags=["assistant"],
         )
+        app.include_router(
+            create_assistant_metrics_router(
+                conversations=conversation_store,
+                permissions=permission_store,
+                auth_provider=auth_provider,
+            ),
+            prefix="/v1",
+            tags=["assistant"],
+        )
     if comment_store is not None:
         app.include_router(
             create_comments_router(
@@ -5561,6 +5571,13 @@ def create_app(
                 from omnigent.server.usage_events import set_turn_cost_store
 
                 set_turn_cost_store(app.state.usage_events)
+                if assistant_profile_store is not None:
+                    from omnigent.server.assistant_metrics import AssistantMetrics
+                    from omnigent.stores.assistant_metrics_store import AssistantMetricsStore
+
+                    app.state.assistant_metrics = AssistantMetrics(
+                        AssistantMetricsStore(usage_location), app
+                    )
             kpi_location = getattr(project_store, "storage_location", None)
             if kpi_location:
                 from omnigent.server.routes.project_kpis import create_project_kpis_router

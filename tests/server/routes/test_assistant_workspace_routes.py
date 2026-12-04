@@ -29,6 +29,16 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
+from omnigent.server.assistant_metrics import (
+    FLAG_DISMISSED,
+    FLAG_RAISED,
+    FLAG_RESOLVED,
+    NEEDS_YOU_CLEARED,
+    NEEDS_YOU_SNOOZED,
+    NOTIFICATIONS_LOUDER,
+    NOTIFICATIONS_QUIETER,
+    item_key,
+)
 from omnigent.server.assistant_settings import MAX_FLAGS, MAX_SNOOZES
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -140,6 +150,11 @@ async def _agent_flag_project(ws: Workspace, project_id: str, reason: str) -> di
     return flagged.json()
 
 
+def _otto_events(ws: Workspace, *names: str) -> list[Any]:
+    """Otto's metrics events, oldest first."""
+    return ws.app.state.usage_events.projectless_events(since_epoch=None, names=names)
+
+
 async def _needs_you_ids(ws: Workspace) -> list[str]:
     listed = await ws.client.get(NEEDS_YOU_PATH, headers=_as(ALICE))
     assert listed.status_code == 200, listed.text
@@ -178,6 +193,13 @@ async def test_a_partial_patch_changes_only_its_fields_and_is_kept(workspace: Wo
     }
     again = await workspace.client.get(SETTINGS_PATH, headers=_as(ALICE))
     assert again.json() == patched.json()
+    # Turning sound on is louder; the time zone alone isn't counted.
+    [change] = _otto_events(workspace, NOTIFICATIONS_QUIETER, NOTIFICATIONS_LOUDER)
+    assert (change.name, change.user_id, change.props["changed"]) == (
+        NOTIFICATIONS_LOUDER,
+        ALICE,
+        ["sound"],
+    )
 
 
 async def test_a_bad_value_is_a_400_and_changes_nothing(workspace: Workspace) -> None:
@@ -219,6 +241,24 @@ async def test_the_agent_can_change_notifications_for_its_person(workspace: Work
     assert changed.json()["quiet_hours"]["enabled"] is False
     person_view = await workspace.client.get(SETTINGS_PATH, headers=_as(ALICE))
     assert person_view.json()["desktop"] == "all"
+    [change] = _otto_events(workspace, NOTIFICATIONS_QUIETER, NOTIFICATIONS_LOUDER)
+    assert (change.name, change.surface, change.props["changed"]) == (
+        NOTIFICATIONS_LOUDER,
+        "agent",
+        ["desktop", "quiet_hours"],
+    )
+
+    quieter = await workspace.client.patch(
+        SETTINGS_PATH, json={"toasts": False}, headers=_as(ALICE)
+    )
+    assert quieter.status_code == 200, quieter.text
+    assert _otto_events(workspace, NOTIFICATIONS_QUIETER)[0].props == {
+        "changed": ["toasts"],
+        "toasts": "off",
+        "sound": "off",
+        "desktop": "all",
+        "quiet_hours": "off",
+    }
 
 
 # Agent authority
@@ -534,6 +574,15 @@ async def test_a_flag_is_a_stable_needs_you_item_and_unflag_removes_it(
         headers=_as(ALICE, workspace.otto),
     )
     assert gone.status_code == 404
+    # Re-flagging with a new reason isn't a second flag; the read after unflag sees it clear.
+    events = _otto_events(workspace, FLAG_RAISED, FLAG_RESOLVED, FLAG_DISMISSED, NEEDS_YOU_CLEARED)
+    assert [(event.name, event.subject_id) for event in events] == [
+        (FLAG_RAISED, item_key(first["id"])),
+        (FLAG_RESOLVED, item_key(first["id"])),
+        (NEEDS_YOU_CLEARED, item_key(first["id"])),
+    ]
+    assert events[2].props["kind"] == "flagged"
+    assert {event.user_id for event in events} == {ALICE}
 
 
 async def test_needs_you_lists_flags_with_the_mailboxs_reminders_and_unreachable(
@@ -585,6 +634,10 @@ async def test_an_unflag_outcome_is_resolved_or_dismissed_and_nothing_else(
 
     assert dismissed.json()["outcome"] == "dismissed"
     assert bad.status_code == 400
+    assert [event.subject_id for event in _otto_events(workspace, FLAG_DISMISSED)] == [
+        item_key(flag["id"])
+    ]
+    assert _otto_events(workspace, FLAG_RESOLVED) == []
 
 
 async def test_a_flag_refuses_a_target_the_person_cannot_read(workspace: Workspace) -> None:
@@ -672,6 +725,13 @@ async def test_a_snooze_hides_an_item_until_its_time_passes(
     assert snoozed.json() == {"id": item, "until": until, "choice": "hour"}
     assert item not in await _needs_you_ids(workspace)
     assert status.json()["needs_you_count"] == 0
+    [snooze] = _otto_events(workspace, NEEDS_YOU_SNOOZED)
+    assert (snooze.subject_id, snooze.props) == (
+        item_key(item),
+        {"kind": "flagged", "choice": "hour"},
+    )
+    # A snoozed item is still waiting on the person, so it hasn't cleared.
+    assert _otto_events(workspace, NEEDS_YOU_CLEARED) == []
 
     _clock(monkeypatch, until)
     assert item in await _needs_you_ids(workspace)

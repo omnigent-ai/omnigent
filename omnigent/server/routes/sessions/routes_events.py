@@ -114,6 +114,7 @@ from omnigent.server.agent_session_scope import (
     require_session_scope,
     visible_sessions,
 )
+from omnigent.server.assistant_metrics import MESSAGE_SENT, record_assistant_event_async
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -361,6 +362,7 @@ from omnigent.session_event_batch import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
+    ASSISTANT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
@@ -386,6 +388,7 @@ from omnigent.telemetry.request_headers import (
 from omnigent.telemetry.request_headers import (
     parse_installation_id_header as _tel_parse_installation_id,
 )
+from omnigent.telemetry.surface import resolve_client_surface
 from omnigent.tools.client_specified import parse_client_side_tool_specs
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
@@ -1810,6 +1813,16 @@ def register_events_routes(
                 project_id=conv.project_id,
                 user_id=user_id or RESERVED_USER_LOCAL,
                 session_id=session_id,
+            )
+        assistant_owner = conv.labels.get(ASSISTANT_LABEL_KEY) if human_input else None
+        if assistant_owner:
+            # The label is server-owned and its value is the canonical owner Otto works for.
+            await record_assistant_event_async(
+                request.app,
+                MESSAGE_SENT,
+                assistant_owner,
+                session_id=session_id,
+                surface=resolve_client_surface(request.headers),
             )
         if human_input and await asyncio.to_thread(
             _is_session_owner,

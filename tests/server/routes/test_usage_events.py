@@ -52,6 +52,40 @@ def test_store_keeps_only_enumerated_fields_and_prunes_old_events(db_uri: str) -
     ] == ["message.sent"]
 
 
+def test_ottos_events_keep_only_enumerated_values_and_read_without_a_project(db_uri: str) -> None:
+    store = UsageEventStore(db_uri)
+    store.record(
+        "assistant.needs_you.cleared",
+        user_id=OWNER,
+        subject_id="k" * 32,
+        props={"kind": "decision", "wait_seconds": 90, "listed_seconds": -1, "title": "secret"},
+        created_at=1000,
+    )
+    store.record(
+        "assistant.notifications.quieter",
+        user_id=OWNER,
+        surface="agent",
+        props={"changed": ["toasts", "start_hour"], "toasts": "off", "desktop": "loud"},
+        created_at=1001,
+    )
+    store.record("assistant.needs_you.snoozed", user_id=OWNER, props={"kind": ["decision"]})
+    store.record("message.sent", project_id=PROJECT, user_id=OWNER, created_at=1002)
+
+    cleared, quieter, snoozed = store.projectless_events(
+        since_epoch=None,
+        names=[
+            "assistant.needs_you.cleared",
+            "assistant.notifications.quieter",
+            "assistant.needs_you.snoozed",
+            "message.sent",
+        ],
+    )
+    assert cleared.props == {"kind": "decision", "wait_seconds": 90}
+    assert quieter.props == {"changed": ["toasts"], "toasts": "off"}
+    assert snoozed.props == {}
+    assert store.projectless_events(since_epoch=1001, names=["assistant.needs_you.cleared"]) == []
+
+
 def test_cost_reads_return_only_the_asked_sessions_turns(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -13,6 +13,17 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Body, Depends, Query, Request
 
 from omnigent.db.utils import now_epoch
+from omnigent.server.assistant_metrics import (
+    FLAG_OUTCOME_EVENTS,
+    FLAG_RAISED,
+    NEEDS_YOU_SNOOZED,
+    assistant_metrics,
+    item_key,
+    item_kind,
+    notification_change,
+    record_assistant_event,
+    record_assistant_event_async,
+)
 from omnigent.server.assistant_needs_you import (
     add_flag,
     owner_needs_you,
@@ -30,6 +41,8 @@ from omnigent.server.assistant_project_reads import (
 )
 from omnigent.server.assistant_settings import (
     NOTIFICATIONS_KEY,
+    flag_id,
+    flags_of,
     merge_notifications,
     notifications_settings,
     validate_flag_body,
@@ -49,6 +62,7 @@ from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
 from omnigent.stores.assistant_profile_store import AssistantProfileStore
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.project_ticket_store import ProjectTicketStore
+from omnigent.telemetry.surface import resolve_client_surface
 
 _PROJECT_REFERENCE_MAX_CHARS = 200
 _CURSOR_MAX_CHARS = 200
@@ -80,16 +94,27 @@ def create_assistant_workspace_router(
     def factory_of(request: Request) -> Any:
         return getattr(request.app.state, "factory", None)
 
-    async def set_notifications(owner: str, body: Any) -> dict[str, Any]:
+    async def set_notifications(
+        request: Request, owner: str, body: Any, *, surface: str
+    ) -> dict[str, Any]:
         changes = validate_notifications(body)
         if not changes:
             return notifications_settings(await asyncio.to_thread(profiles.get_settings, owner))
+        before: dict[str, Any] = {}
 
         def change(settings: dict[str, Any]) -> dict[str, Any]:
+            before.update(notifications_settings(settings))
             return {**settings, NOTIFICATIONS_KEY: merge_notifications(settings, changes)}
 
         stored = await asyncio.to_thread(profiles.update_settings, owner, change)
-        return notifications_settings(stored)
+        after = notifications_settings(stored)
+        recorded = notification_change(before, after)
+        if recorded is not None:
+            name, props = recorded
+            await record_assistant_event_async(
+                request.app, name, owner, surface=surface, props=props
+            )
+        return after
 
     @router.get("/assistant/notifications")
     async def read_notifications(request: Request) -> dict[str, Any]:
@@ -102,7 +127,9 @@ def create_assistant_workspace_router(
         request: Request, body: Annotated[Any, Body()]
     ) -> dict[str, Any]:
         _, owner = person_owner(request, auth_provider)
-        return await set_notifications(owner, body)
+        return await set_notifications(
+            request, owner, body, surface=resolve_client_surface(request.headers)
+        )
 
     @router.post("/assistant/needs-you/{item_id:path}/snooze")
     async def snooze(
@@ -112,9 +139,18 @@ def create_assistant_workspace_router(
         item = validate_item_id(item_id)
         now = now_epoch()
         until, choice = validate_snooze(body, now=now)
-        return await asyncio.to_thread(
+        snoozed = await asyncio.to_thread(
             snooze_item, profiles, owner, item, until=until, choice=choice, now=now
         )
+        await record_assistant_event_async(
+            request.app,
+            NEEDS_YOU_SNOOZED,
+            owner,
+            surface=resolve_client_surface(request.headers),
+            subject_id=item_key(item),
+            props={"kind": item_kind(item), "choice": choice},
+        )
+        return snoozed
 
     @router.get("/assistant/agent/overview")
     async def agent_overview(request: Request) -> dict[str, Any]:
@@ -199,6 +235,7 @@ def create_assistant_workspace_router(
             assistant_mail=getattr(
                 getattr(request.app.state, "assistant_mailbox", None), "store", None
             ),
+            metrics=assistant_metrics(request.app),
         )
         return {
             "object": "assistant.needs_you",
@@ -232,6 +269,11 @@ def create_assistant_workspace_router(
                 permission_store=permissions,
                 factory=factory,
             )
+            item_id = flag_id(kind, target_id)
+            already_flagged = any(
+                existing.get("id") == item_id
+                for existing in flags_of(profiles.get_settings(owner))
+            )
             record = add_flag(
                 profiles,
                 owner,
@@ -241,6 +283,14 @@ def create_assistant_workspace_router(
                 reason=reason,
                 now=now,
             )
+            if not already_flagged:
+                record_assistant_event(
+                    request.app,
+                    FLAG_RAISED,
+                    owner,
+                    surface="agent",
+                    subject_id=item_key(record.id),
+                )
             return {
                 "object": "assistant.flag",
                 "id": record.id,
@@ -263,6 +313,13 @@ def create_assistant_workspace_router(
         )
         item_id, outcome = validate_unflag(body)
         await asyncio.to_thread(remove_flag, profiles, owner, item_id)
+        await record_assistant_event_async(
+            request.app,
+            FLAG_OUTCOME_EVENTS[outcome],
+            owner,
+            surface="agent",
+            subject_id=item_key(item_id),
+        )
         return {"object": "assistant.unflag", "id": item_id, "outcome": outcome}
 
     @router.patch("/assistant/agent/notifications")
@@ -276,6 +333,6 @@ def create_assistant_workspace_router(
             conversations=conversations,
             permissions=permissions,
         )
-        return await set_notifications(owner, body)
+        return await set_notifications(request, owner, body, surface="agent")
 
     return router

@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, StrictStr
 from omnigent.db.utils import now_epoch
 from omnigent.entities.conversation import Conversation, ConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.assistant_metrics import AssistantMetrics, assistant_metrics
 from omnigent.server.assistant_needs_you import owner_needs_you
 from omnigent.server.assistant_provisioning import AssistantStart, ensure_assistant_session
 from omnigent.server.assistant_sessions import ASSISTANT_TELL_ORIGIN, assistant_owner_id
@@ -207,7 +208,11 @@ def create_assistant_router(
         )
 
     def _needs_you_count(
-        user_id: str | None, owner: str, factory: Any, assistant_mail: Any = None
+        user_id: str | None,
+        owner: str,
+        factory: Any,
+        assistant_mail: Any = None,
+        metrics: AssistantMetrics | None = None,
     ) -> int:
         if project_store is None or ticket_store is None:
             return 0
@@ -222,6 +227,7 @@ def create_assistant_router(
             limit=NEEDS_YOU_LIMIT_DEFAULT,
             now=now_epoch(),
             assistant_mail=assistant_mail,
+            metrics=metrics,
         )
         return len(page.items)
 
@@ -269,6 +275,7 @@ def create_assistant_router(
             getattr(request.app.state, "factory", None),
             # The mailbox's items count too: due reminders and "Otto couldn't be reached".
             getattr(getattr(request.app.state, "assistant_mailbox", None), "store", None),
+            assistant_metrics(request.app),
         )
         if start.session_id is None:
             state: OttoState = "offline" if start.offline_reason is not None else "starting"

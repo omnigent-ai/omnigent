@@ -228,6 +228,16 @@ export async function markOttoSeen(itemId: string): Promise<void> {
   if (!res.ok) throw await apiErrorFromResponse(res);
 }
 
+/** `POST /v1/assistant/opened`: the person opened Otto's page, counted for Otto's metrics. The
+ * server keeps one a day, and a failure is ignored so it never gets in the person's way. */
+export async function markOttoOpened(): Promise<void> {
+  try {
+    await authenticatedFetch("/v1/assistant/opened", { method: "POST" });
+  } catch {
+    // Not counting a visit is fine.
+  }
+}
+
 /** `POST /v1/assistant/needs-you/{id}/snooze {until, choice}`; `until` is epoch seconds. */
 export async function snoozeNeedsYou(
   itemId: string,

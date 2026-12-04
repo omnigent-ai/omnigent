@@ -13,6 +13,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Query, Request
 
 from omnigent.db.utils import now_epoch
+from omnigent.server.assistant_metrics import assistant_metrics
 from omnigent.server.assistant_needs_you import owner_needs_you
 from omnigent.server.assistant_sessions import assistant_owner_id
 from omnigent.server.auth import AuthProvider
@@ -58,6 +59,7 @@ def create_needs_you_router(
             assistant_mail=getattr(
                 getattr(request.app.state, "assistant_mailbox", None), "store", None
             ),
+            metrics=assistant_metrics(request.app),
         )
         return page.view()
 

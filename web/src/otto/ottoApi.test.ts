@@ -11,6 +11,7 @@ import {
   listOttoItems,
   needsYouFromWire,
   needsYouListFromWire,
+  markOttoOpened,
   markOttoSeen,
   ottoStatusFromWire,
   saveOttoNotificationPrefs,
@@ -245,6 +246,17 @@ describe("the live client", () => {
     expect(url).toBe("/v1/assistant/notifications");
     expect(init?.method).toBe("PATCH");
     expect(JSON.parse(String(init?.body))).toEqual({ sound: true, quiet_hours: { start_hour: 8 } });
+  });
+
+  it("counts a visit to Otto's page, and ignores a failure", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(new Response(null, { status: 204 }));
+    await markOttoOpened();
+    const [url, init] = vi.mocked(authenticatedFetch).mock.calls[0];
+    expect(url).toBe("/v1/assistant/opened");
+    expect(init).toMatchObject({ method: "POST" });
+
+    vi.mocked(authenticatedFetch).mockRejectedValue(new TypeError("offline"));
+    await expect(markOttoOpened()).resolves.toBeUndefined();
   });
 
   it("snoozes an item until a time, in epoch seconds, with the choice made", async () => {
