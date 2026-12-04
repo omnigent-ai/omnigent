@@ -561,7 +561,8 @@ export function useSpaceRailTabState(
     }
     attemptsRef.current.count += 1;
     if (mobile) {
-      fullScreenKeepsSidebarRef.current = requested.keepSidebar;
+      // A sheet a request opened without full screen keeps the sidebar where it is.
+      fullScreenKeepsSidebarRef.current = requested.maximize ? requested.keepSidebar : true;
       choose(requested.key, true);
       return undefined;
     }

@@ -15,6 +15,7 @@ import os
 import secrets
 
 import httpx
+import pytest
 from playwright.sync_api import Page, expect
 
 from tests._helpers.session import post_session_bundle
@@ -185,45 +186,28 @@ def _workspace_toolbar_open_sidebar(page: Page):
     return page.get_by_role("toolbar", name="Workspace tabs").get_by_label("Open sidebar")
 
 
-def test_a_full_screen_space_survives_narrowing_and_widening_the_window(
-    page: Page, spaces_server: str
+@pytest.mark.parametrize(
+    ("start", "then"),
+    [
+        pytest.param(_DESKTOP, [_PHONE, _DESKTOP], id="desktop-first"),
+        pytest.param(_PHONE, [_DESKTOP, _PHONE], id="phone-first"),
+    ],
+)
+def test_a_full_screen_space_survives_crossing_the_phone_breakpoint(
+    page: Page, spaces_server: str, start: dict[str, int], then: list[dict[str, int]]
 ) -> None:
+    """Each resize keeps the space shown and the URL naming it; desktop shows the open sidebar."""
     base = spaces_server
-    space_id, session_id = _space_with_session(base, "Breakpoint desktop first")
-    page.set_viewport_size(_DESKTOP)
-    page.goto(f"{base}/c/{session_id}?space={space_id}")
+    space_id, session_id = _space_with_session(base, f"Breakpoint {start['width']}")
+    url = f"{base}/c/{session_id}?space={space_id}"
+    page.set_viewport_size(start)
+    page.goto(url)
+    for viewport in then:
+        expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
+        expect(page).to_have_url(url, timeout=_UI_MS)
+        page.set_viewport_size(viewport)
+        if viewport == _DESKTOP:
+            # The desktop panel is full screen: its sidebar is closed behind it.
+            expect(_workspace_toolbar_open_sidebar(page)).to_be_visible(timeout=_UI_MS)
     expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
-    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
-
-    # Narrowing past the breakpoint: the space covers the session as the phone's sheet.
-    page.set_viewport_size(_PHONE)
-    expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
-    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
-
-    # Widening back: the space is full screen on the desktop again, and the URL still names it.
-    page.set_viewport_size(_DESKTOP)
-    expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
-    expect(_workspace_toolbar_open_sidebar(page)).to_be_visible(timeout=_UI_MS)
-    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
-
-
-def test_a_phone_sheet_space_stays_full_screen_when_widened_and_narrowed_again(
-    page: Page, spaces_server: str
-) -> None:
-    base = spaces_server
-    space_id, session_id = _space_with_session(base, "Breakpoint phone first")
-    page.set_viewport_size(_PHONE)
-    page.goto(f"{base}/c/{session_id}?space={space_id}")
-    expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
-    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
-
-    # Widening: the sheet's space becomes the desktop's full screen space.
-    page.set_viewport_size(_DESKTOP)
-    expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
-    expect(_workspace_toolbar_open_sidebar(page)).to_be_visible(timeout=_UI_MS)
-    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
-
-    # Narrowing again: the space is the phone's sheet once more, still named by the URL.
-    page.set_viewport_size(_PHONE)
-    expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
-    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
+    expect(page).to_have_url(url, timeout=_UI_MS)

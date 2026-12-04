@@ -691,6 +691,22 @@ describe("space tabs in a session's side panel", () => {
     expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1");
   });
 
+  it("keeps the sidebar when a phone's sheet opened by a plain request carries to the desktop", async () => {
+    const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1" });
+    await screen.findByRole("tab", { name: "Board" });
+    fireEvent.click(screen.getByRole("tab", { name: "Board" }));
+
+    rerender(<Rail conversationId="conv_1" mobile />);
+    act(() => requestSpaceRailTab("conv_1", "space:1"));
+    const drawer = await screen.findByTestId("space-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+
+    rerender(<Rail conversationId="conv_1" />);
+    await waitFor(() =>
+      expect(screen.getByLabelText("full screen")).toHaveTextContent("yes, with the sidebar"),
+    );
+  });
+
   it("carries a full screen the panel's own control started across a layout change", async () => {
     const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" />, {
       path: "/c/conv_1",
