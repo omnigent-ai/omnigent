@@ -210,7 +210,7 @@ function AssigneeBadge({ name }: { name: string }) {
       title={`Assigned to ${name}`}
       aria-label={`Assigned to ${name}`}
       data-testid="ticket-assignee"
-      className="h-5 min-w-0 max-w-36 shrink gap-1 rounded-full border-primary/40 bg-primary/10 px-1.5 py-0 text-xs font-medium text-primary"
+      className="h-5 min-w-0 max-w-36 shrink gap-1 rounded-full border-transparent bg-primary/10 px-1.5 py-0 text-xs font-medium text-primary"
     >
       <UserRoundIcon className="size-3 shrink-0" />
       <span className="truncate">{name}</span>

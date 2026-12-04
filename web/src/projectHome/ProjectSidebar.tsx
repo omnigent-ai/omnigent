@@ -1,6 +1,6 @@
 import { ProjectPanelLayout } from "./ProjectPanelLayout";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
-import { CalendarClockIcon, FolderOpenIcon, PlugIcon, UsersIcon } from "lucide-react";
+import { CalendarClockIcon, FolderOpenIcon, UsersIcon } from "lucide-react";
 import { useId, useRef } from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSearchParams, useReplaceSearchParams } from "@/lib/routing";
@@ -10,13 +10,11 @@ import { useProjectRecord } from "./useProjectAgentSession";
 import { projectOrchestratorPath } from "./projectHomeNavigation";
 import { ProjectAutomations } from "./ProjectAutomations";
 import { ProjectFilesView } from "./ProjectFilesView";
-import { ProjectTicketSources } from "./ProjectTicketSources";
 import { useTicketProject } from "./useProjectTickets";
 
 const PROJECT_PANELS = [
   { id: "files", label: "Files", Icon: FolderOpenIcon },
   { id: "automations", label: "Automations", Icon: CalendarClockIcon },
-  { id: "sources", label: "Source connections", Icon: PlugIcon },
   { id: "team", label: "Agent team", Icon: UsersIcon },
 ] as const;
 type ProjectPanel = (typeof PROJECT_PANELS)[number]["id"];
@@ -107,13 +105,6 @@ export function ProjectSidebar({ projectName }: { projectName: string }) {
             )}
             {active.id === "automations" && (
               <ProjectAutomations projectId={projectId ?? null} inline />
-            )}
-            {active.id === "sources" && (
-              <ProjectTicketSources
-                projectId={projectId ?? null}
-                projectName={projectName}
-                inline
-              />
             )}
           </ProjectPanelLayout>
         </section>

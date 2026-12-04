@@ -3057,3 +3057,30 @@ main[data-shell-header="hidden"] .extension-view-status {
   background-color: oklch(from var(--brand-accent) min(l, 0.5) c h);
   color: white;
 }
+
+@keyframes ticket-input-wave {
+  0%,
+  25%,
+  100% {
+    transform: rotate(0deg);
+  }
+  5%,
+  15% {
+    transform: rotate(12deg);
+  }
+  10%,
+  20% {
+    transform: rotate(-8deg);
+  }
+}
+
+.ticket-input-hand {
+  transform: rotate(0deg);
+  transform-origin: 50% 100%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ticket-input-hand {
+    animation: ticket-input-wave 4s ease-in-out infinite;
+  }
+}

@@ -23,6 +23,7 @@ import {
   ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  HandIcon,
   MessageSquareIcon,
   PlusIcon,
   XIcon,
@@ -79,9 +80,9 @@ import {
 const NO_TICKET_FILTER: string[] = [];
 const NOT_NEW = () => false;
 const TICKET_CARD_SURFACE_CLASS =
-  "flex min-w-0 flex-col gap-1.5 rounded-xl border border-border bg-card p-3 text-ui text-foreground shadow-[0_3px_5px_-3px_rgb(var(--ui-shadow-neutral-rgb)/0.1),0_6px_20px_-14px_rgb(var(--ui-shadow-neutral-rgb)/0.12)]";
+  "flex min-w-0 flex-col gap-2 rounded-xl border border-border bg-card p-3 text-ui text-foreground shadow-[0_2px_4px_-3px_rgb(var(--ui-shadow-neutral-rgb)/0.1),0_4px_14px_-11px_rgb(var(--ui-shadow-neutral-rgb)/0.1)]";
 const LANE_DIVIDER_CLASS =
-  "before:pointer-events-none before:absolute before:inset-y-0 before:-left-1.5 before:w-px before:bg-border-weak first:before:hidden";
+  "before:pointer-events-none before:absolute before:inset-y-0 before:-left-2 before:w-px before:bg-border-weak first:before:hidden";
 const LANE_STAGE_BADGE_CLASS = "h-6 rounded-md px-2.5";
 
 // Whether a card is new since the viewer last opened the board (see useNewTicketsOnOpen).
@@ -359,7 +360,7 @@ function TicketBoard({
             role="region"
             aria-label={`${projectName} ticket board`}
             data-testid="project-ticket-board"
-            className="flex min-h-0 flex-1 gap-3 overflow-x-auto px-[calc(0.5rem-1px)] pt-1 pb-4"
+            className="mb-3 flex min-h-0 flex-1 gap-4 rounded-xl overflow-x-auto px-[calc(0.5rem-1px)] pb-4"
           >
             {stages.map((stage) => (
               <TicketColumn
@@ -579,7 +580,7 @@ function GroupedTicketBoard({
   return (
     <div
       data-testid="ticket-board-lanes"
-      className="min-h-0 flex-1 overflow-auto px-[calc(0.5rem-1px)] pb-4"
+      className="mb-3 min-h-0 flex-1 rounded-xl overflow-auto px-[calc(0.5rem-1px)] pb-4"
       style={{ paddingBottom: overlayClearance }}
     >
       {stages.map((stage) => (
@@ -596,7 +597,7 @@ function GroupedTicketBoard({
           // Opaque and above the cards, whose corner icons stack within their own card. Its top
           // padding is here, not on the scroller, so no card shows above it while scrolled.
           data-testid="ticket-board-lane-header"
-          className="sticky top-0 z-20 grid items-center gap-3 bg-background pt-1 pb-1"
+          className="sticky top-0 z-20 grid items-center gap-4 bg-background pb-1"
           style={columns}
         >
           {shownStages.map((stage) =>
@@ -623,7 +624,7 @@ function GroupedTicketBoard({
               <h2
                 key={stage.id}
                 className={cn(
-                  "group/stage relative flex items-center justify-between border-b border-border-weak px-2 pt-2 pb-3 text-sm font-medium text-muted-foreground",
+                  "group/stage relative flex items-center justify-between px-2 pt-3 pb-3 text-sm font-medium text-muted-foreground",
                   LANE_DIVIDER_CLASS,
                   phoneStageId && "sr-only",
                 )}
@@ -702,7 +703,7 @@ function GroupedTicketBoard({
                 </button>
               </h3>
               {open && (
-                <div className="grid gap-3 px-2 pb-2" style={columns}>
+                <div className="grid gap-4 px-2 pb-2" style={columns}>
                   {shownStages.map((stage) =>
                     isStrip(stage) ? (
                       <LaneStripCell
@@ -746,7 +747,7 @@ function GroupedTicketBoard({
           </p>
         )}
         {moreToLoad && (
-          <div className="grid gap-3" style={columns}>
+          <div className="grid gap-4" style={columns}>
             {shownStages.map((stage) =>
               !isStrip(stage) && loads[stage.id]?.hasNextPage ? (
                 <Button
@@ -893,7 +894,7 @@ function LaneCell({
       ref={setNodeRef}
       aria-label={stage.name}
       className={cn(
-        "relative flex min-h-12 min-w-0 flex-col gap-3 rounded-xl border border-transparent p-0.5 transition-colors",
+        "relative flex min-h-12 min-w-0 flex-col gap-2 rounded-xl border border-transparent p-0.5 transition-colors",
         LANE_DIVIDER_CLASS,
         tickets.length === 0 && "border-dashed border-muted-foreground/25",
         dragging && "border-dashed border-muted-foreground/50",
@@ -1118,9 +1119,8 @@ function TicketColumn({
       aria-label={stage.name}
       hidden={phone !== undefined && !phone.shown}
       className={cn(
-        "group/lane relative flex min-w-52 flex-1 basis-0 flex-col rounded-xl border border-transparent px-2 pt-2 transition-colors",
+        "group/lane relative flex min-w-52 flex-1 basis-0 flex-col rounded-xl border border-transparent px-2 pt-3 transition-colors",
         !phone && LANE_DIVIDER_CLASS,
-        phone && "bg-muted/30",
         dragging && "border-dashed border-muted-foreground/50",
         dragging && isOver && "border-primary bg-primary/10",
         phone && !phone.shown && "hidden",
@@ -1158,9 +1158,9 @@ function TicketColumn({
           )}
         </span>
       </h2>
-      {!phone && <div aria-hidden className="my-3 shrink-0 border-t border-border-weak" />}
+      {!phone && <div aria-hidden className="my-1.5 shrink-0" />}
       <div
-        className="-mx-2 flex min-h-0 flex-1 flex-col gap-3 overflow-x-hidden overflow-y-auto px-2 pt-0.5 pb-2"
+        className="-mx-2 flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto px-2 pt-0.5 pb-2"
         style={{ paddingBottom: overlayClearance }}
       >
         {projectId && filteredTickets === undefined && query.isPending ? (
@@ -1266,10 +1266,6 @@ function TicketCard({
           TICKET_CARD_SURFACE_CLASS,
           "text-left outline-none transition-colors hover:border-primary/70 hover:bg-primary/5 hover:ring-2 hover:ring-primary/20 focus-visible:bg-primary/5 focus-visible:ring-2 focus-visible:ring-ring",
           related && "border-muted-foreground/50",
-          // Cards waiting on the viewer stand out in a lane, until they answer.
-          needsWhom(ticket.waiting_on, getCurrentUserId())?.kind === "you" &&
-            // Important: dark mode's glass-card rule resets every card border.
-            "border-l-4! border-l-brand-accent!",
           selected && "border-primary ring-1 ring-primary/20",
         )}
       >
@@ -1302,12 +1298,30 @@ function TicketCardContent({
   const playful = usePlayfulTouches();
   const showDone = playful && delivered && isRecentlyFinishedForViewer(ticket, now.getTime());
   const isNew = useContext(NewTicketContext)(ticket);
+  const needsYourInput = needsWhom(ticket.waiting_on, getCurrentUserId())?.kind === "you";
+  const cardLabels = needsYourInput
+    ? ticket.labels.filter((label) => label.key !== "needs-human")
+    : ticket.labels;
   return (
     <>
       <div className="flex items-start gap-2">
         <div className="min-w-0 flex-1">
-          <TicketNumberLabel number={ticket.number} className="mb-0.5" />
-          <h3 className="text-ui leading-snug font-medium wrap-anywhere">{ticket.title}</h3>
+          <div className="mb-0.5 flex items-center gap-2">
+            {needsYourInput && (
+              <Badge
+                data-testid="needs-you"
+                aria-label="Needs your input"
+                title="Needs your input"
+                className="grid size-[22px] shrink-0 place-items-center rounded-full border-transparent bg-brand-accent p-0 text-white [&>svg]:size-[15px]!"
+              >
+                <HandIcon aria-hidden className="ticket-input-hand size-[15px] text-white" />
+              </Badge>
+            )}
+            <TicketNumberLabel number={ticket.number} className="text-sm" />
+          </div>
+          <h3 className="line-clamp-2 text-ui leading-snug font-medium wrap-anywhere">
+            {ticket.title}
+          </h3>
         </div>
         {isNew && (
           <span
@@ -1326,8 +1340,8 @@ function TicketCardContent({
       </div>
       <TicketShipBlocker projectId={ticket.project_id} ticketId={ticket.id} variant="card" />
       <TicketApprovalBadge ticket={ticket} />
-      {ticket.labels.length > 0 && (
-        <TicketLabels labels={ticket.labels} compact waitingOn={ticket.waiting_on} />
+      {cardLabels.length > 0 && (
+        <TicketLabels labels={cardLabels} compact waitingOn={ticket.waiting_on} />
       )}
       <TicketStatusLine ticket={ticket} />
       <div className="flex items-center justify-between gap-2 text-sm text-muted-foreground">

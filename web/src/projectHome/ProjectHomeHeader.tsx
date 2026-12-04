@@ -36,7 +36,7 @@ import { SessionMenuHeader } from "@/shell/SessionMenuHeader";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
 import { projectHomePath, projectRulesPath } from "./projectHomeNavigation";
 import { useProjectTicketsEnabled, useTicketStagesEnabled } from "./useProjectTickets";
-import { ProjectBoardActions } from "./ProjectBoardActions";
+import { ProjectBoardActions, ProjectViewTools } from "./ProjectBoardActions";
 import { ProjectDescriptionDialog } from "./ProjectDescriptionDialog";
 import { useViewerId } from "@/hooks/useViewerId";
 import {
@@ -134,6 +134,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   if (tickets && isPhone) return <ProjectHomeActions projectName={projectName} />;
   return (
     <>
+      {tickets && <ProjectViewTools projectName={projectName} />}
       <ProjectHomeActions projectName={projectName} />
       {tickets ? (
         <ProjectBoardActions
@@ -337,11 +338,11 @@ export function ProjectEditStagesButton({ projectName }: { projectName: string }
           <Button
             ref={trigger}
             variant="ghost"
-            size="icon-sm"
             aria-label="Edit stages"
             onClick={() => setEditing(true)}
           >
-            <PencilIcon />
+            <PencilIcon className="size-3.5" aria-hidden />
+            <span className="text-optical">Edit stages</span>
           </Button>
         </TooltipTrigger>
         <TooltipContent side="bottom">Edit stages</TooltipContent>

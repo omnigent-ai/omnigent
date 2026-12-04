@@ -69,6 +69,7 @@ function renderSources(
   info: typeof INFO | "loading" = INFO,
   projectId: string | null = "proj_1",
   inline = false,
+  iconOnly = false,
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   clients.push(client);
@@ -82,7 +83,11 @@ function renderSources(
                 <ProjectTicketSources projectId={projectId} projectName="Shipping" inline />
               </ProjectPanelLayout>
             ) : (
-              <ProjectTicketSources projectId={projectId} projectName="Shipping" />
+              <ProjectTicketSources
+                projectId={projectId}
+                projectName="Shipping"
+                iconOnly={iconOnly}
+              />
             )}
             <CurrentPage />
           </CapabilitiesProvider>
@@ -459,4 +464,22 @@ it("keeps source actions in the shared header while switching between connection
   expect(screen.getByRole("button", { name: "Jira board" })).toBeVisible();
   await userEvent.click(within(header).getByRole("button", { name: "Back to linked sources" }));
   expect(screen.getByRole("list", { name: "Source automations" })).toBeVisible();
+});
+
+it("opens the Connections dropdown on provider choices and retains access to linked connections", async () => {
+  mockSources([sourceRecord("jira", "jira", "OPS")]);
+  renderSources(INFO, "proj_1", false, true);
+  const trigger = screen.getByRole("button", { name: "Connections" });
+  expect(trigger.querySelector(".lucide-plug")).not.toBeNull();
+  expect(trigger).toHaveTextContent("Connections");
+  await waitFor(() => expect(trigger).toHaveAttribute("title", "Source connections: 1 linked"));
+  await userEvent.click(trigger);
+  const provider = screen.getByRole("button", { name: "Jira board" });
+  expect(provider).toHaveAccessibleDescription("Filter a project or board with JQL");
+  expect(screen.getByRole("button", { name: "Slack channel" })).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "View connections (1)" }));
+  expect(screen.getByRole("list", { name: "Source automations" })).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Add source" }));
+  await userEvent.click(screen.getByRole("button", { name: "Jira board" }));
+  expect(await screen.findByRole("dialog", { name: "New automation" })).toBeVisible();
 });

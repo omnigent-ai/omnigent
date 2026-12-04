@@ -7,7 +7,7 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { cn } from "@/lib/utils";
+import { buttonVariants } from "@/components/ui/button";
 import { BOARD_GROUPINGS, GROUPING_LABELS, type BoardGrouping } from "./boardGrouping";
 
 /** "Group" menu for the board toolbar: splits the board into swim lanes, or not. */
@@ -24,13 +24,7 @@ export function BoardGroupMenu({
       <DropdownMenuTrigger
         data-testid="ticket-board-group"
         aria-label={grouped ? `Group: ${GROUPING_LABELS[grouping]}` : "Group tickets into lanes"}
-        className={cn(
-          "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-[13px] font-medium whitespace-nowrap ring-1 transition-colors ring-inset focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-          // Neutral when on, so it doesn't read as a view chip in the brand accent.
-          grouped
-            ? "bg-accent text-foreground ring-foreground/30"
-            : "text-muted-foreground ring-border hover:bg-accent hover:text-foreground",
-        )}
+        className={buttonVariants({ variant: "ghost" })}
       >
         <Rows3Icon className="size-3.5" aria-hidden />
         <span className="text-optical">

@@ -1,5 +1,5 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
-import { create } from "zustand";
+import { ProjectTicketSources } from "./ProjectTicketSources";
+import { useRef, type ReactNode } from "react";
 import { MessageCirclePlusIcon, PlusIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -29,6 +29,11 @@ export function ProjectBoardActions({
   const isMobile = useIsMobileViewport();
   const navigate = useNavigate();
   const [search] = useSearchParams();
+  const { projectId, projects } = useTicketProject(projectName);
+  const connections =
+    !projects.isLoading && !projects.isError ? (
+      <ProjectTicketSources projectId={projectId} projectName={projectName} iconOnly />
+    ) : null;
   // New ticket also closes an open project file.
   const newTicketSearch = new URLSearchParams(search);
   newTicketSearch.delete(PROJECT_FILE_PARAM);
@@ -36,7 +41,6 @@ export function ProjectBoardActions({
   // A modal dialog's overlay covers these buttons; pressing one closes it, then acts.
   const newTicketRef = useRef<HTMLAnchorElement>(null);
   useClickThroughDialog(newTicketRef, () => navigate(newTicket));
-  const toolsElsewhere = useViewToolsHostStore((state) => state.hosts > 0);
   if (phoneRow)
     return (
       <div
@@ -46,7 +50,12 @@ export function ProjectBoardActions({
         aria-label="Project actions"
       >
         <div className="ml-auto flex items-center gap-1">
-          <NewTicketButtons newTicket={newTicket} newSessionPath={newSessionPath} touch />
+          <NewTicketButtons
+            newTicket={newTicket}
+            newSessionPath={newSessionPath}
+            before={connections}
+            touch
+          />
         </div>
       </div>
     );
@@ -58,6 +67,7 @@ export function ProjectBoardActions({
     >
       {isMobile ? (
         <>
+          {connections}
           {children}
           <Button asChild size="icon">
             <Link ref={newTicketRef} to={newTicket} aria-label="New ticket">
@@ -66,10 +76,11 @@ export function ProjectBoardActions({
           </Button>
         </>
       ) : (
-        <>
-          {!toolsElsewhere && <ProjectViewTools projectName={projectName} host={false} />}
-          <NewTicketButtons newTicket={newTicket} newSessionPath={newSessionPath} />
-        </>
+        <NewTicketButtons
+          newTicket={newTicket}
+          newSessionPath={newSessionPath}
+          before={connections}
+        />
       )}
     </div>
   );
@@ -80,10 +91,12 @@ function NewTicketButtons({
   newTicket,
   newSessionPath,
   touch = false,
+  before,
 }: {
   newTicket: string;
   newSessionPath: string;
   touch?: boolean;
+  before?: ReactNode;
 }) {
   const navigate = useNavigate();
   const newTicketRef = useRef<HTMLAnchorElement>(null);
@@ -92,12 +105,18 @@ function NewTicketButtons({
   useClickThroughDialog(newSessionRef, () => navigate(newSessionPath));
   return (
     <div className="flex shrink-0 items-center gap-2" role="group" aria-label="Create">
-      <Button asChild variant="outline" className={touch ? "h-10" : undefined}>
-        <Link ref={newSessionRef} to={newSessionPath} data-testid="project-new-session-button">
-          <MessageCirclePlusIcon />
-          New Session
+      <Button asChild variant="outline" size="icon" className={touch ? "size-10" : undefined}>
+        <Link
+          ref={newSessionRef}
+          to={newSessionPath}
+          aria-label="New Session"
+          title="New Session"
+          data-testid="project-new-session-button"
+        >
+          <MessageCirclePlusIcon aria-hidden />
         </Link>
       </Button>
+      {before}
       <Button asChild className={touch ? "h-10" : undefined}>
         <Link ref={newTicketRef} to={newTicket}>
           <PlusIcon />
@@ -108,34 +127,9 @@ function NewTicketButtons({
   );
 }
 
-interface ViewToolsHostState {
-  hosts: number;
-  setHosts: (update: (hosts: number) => number) => void;
-}
-
-/** How many view toolbars hold the tools; with none (a full-page ticket) the top bar keeps them. */
-const useViewToolsHostStore = create<ViewToolsHostState>((set) => ({
-  hosts: 0,
-  setHosts: (update) => set((state) => ({ hosts: update(state.hosts) })),
-}));
-
-/** The week's cost at the view toolbar's right end on desktop. */
-export function ProjectViewTools({
-  projectName,
-  host = true,
-}: {
-  projectName: string;
-  /** The toolbar's copy; the top bar's fallback copy passes false. */
-  host?: boolean;
-}) {
+/** The week's cost and divider before the project header actions. */
+export function ProjectViewTools({ projectName }: { projectName: string }) {
   const { projectId, projects } = useTicketProject(projectName);
-  const setHosts = useViewToolsHostStore((state) => state.setHosts);
-  // Before paint, so the tools never show in both places.
-  useLayoutEffect(() => {
-    if (!host) return;
-    setHosts((hosts) => hosts + 1);
-    return () => setHosts((hosts) => hosts - 1);
-  }, [host, setHosts]);
   if (projects.isLoading || projects.isError) return null;
   return (
     <>

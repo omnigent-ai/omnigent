@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { HandIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
 import { useViewerId } from "@/hooks/useViewerId";
@@ -118,7 +119,7 @@ export function TicketBoardRequesterFilter({
 
 const CHIP =
   "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-[13px] font-medium whitespace-nowrap ring-1 transition-colors ring-inset focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none";
-const CHIP_OFF = "text-muted-foreground ring-border hover:bg-accent hover:text-foreground";
+const CHIP_OFF = "text-foreground ring-border hover:bg-accent hover:text-foreground";
 
 /**
  * The view toolbar's chips: one view at a time, in the brand accent, then the Yours toggle,
@@ -142,7 +143,7 @@ function RequesterFilterChips({
   const viewerId = useViewerId();
   const allActive = !needsYou?.active && !needsInput?.active && !stalled?.active;
   const viewChip = (selected: boolean) =>
-    cn(CHIP, selected ? "bg-brand-accent/10 text-brand-accent ring-brand-accent/35" : CHIP_OFF);
+    cn(CHIP, selected ? "bg-brand-accent/10 text-foreground ring-brand-accent/35" : CHIP_OFF);
   return (
     <div
       role="group"
@@ -167,6 +168,7 @@ function RequesterFilterChips({
           onClick={needsYou.onSelect}
           className={viewChip(needsYou.active)}
         >
+          <HandIcon aria-hidden className="size-3.5 text-muted-foreground" />
           <span className="text-optical">Needs you ({needsYou.count})</span>
         </button>
       )}
@@ -191,8 +193,7 @@ function RequesterFilterChips({
           onClick={stalled.onSelect}
           className={cn(
             viewChip(stalled.active),
-            !stalled.active &&
-              "text-amber-800 ring-amber-500/40 hover:text-amber-800 dark:text-amber-300 dark:hover:text-amber-300",
+            !stalled.active && "text-foreground ring-amber-500/40 hover:text-foreground",
           )}
         >
           <span className="text-optical">Stalled ({stalled.count})</span>

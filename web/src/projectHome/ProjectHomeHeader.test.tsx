@@ -88,13 +88,20 @@ vi.mock("./ProjectTicketSources", () => ({
   ProjectTicketSources: ({
     projectId,
     projectName,
+    iconOnly,
   }: {
     projectId: string | null;
     projectName: string;
+    iconOnly?: boolean;
   }) => (
     <section aria-label="Project sources">
-      <button type="button" data-project-id={projectId} data-project-name={projectName}>
-        Connect source
+      <button
+        type="button"
+        aria-label={iconOnly ? "Connections" : "Connect source"}
+        data-project-id={projectId}
+        data-project-name={projectName}
+      >
+        {iconOnly ? "Connections" : "Connect source"}
       </button>
     </section>
   ),
@@ -242,20 +249,28 @@ describe("ProjectHomeTitle", () => {
     const actions = within(header).getByRole("group", { name: "Project actions" });
     expect(within(actions).queryByRole("link", { name: "Lead" })).toBeNull();
     expect(screen.queryByTestId("project-identity-roster")).toBeNull();
-    // Source connections live in the project sidebar.
-    expect(within(actions).queryByRole("button", { name: "Connect source" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Connect source" })).toBeNull();
+    // The connection picker sits immediately after New Session.
+    expect(within(actions).getByRole("button", { name: "Connections" })).toHaveAttribute(
+      "data-project-id",
+      "project-2",
+    );
+    const create = within(actions).getByRole("group", { name: "Create" });
+    expect(
+      [...create.querySelectorAll("button,a")].map(
+        (item) => item.getAttribute("aria-label") || item.textContent?.trim(),
+      ),
+    ).toEqual(["New Session", "Connections", "New ticket"]);
     expect(within(actions).getByRole("link", { name: "New Session" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "More ways to start" })).toBeNull();
     expect(within(actions).getByRole("link", { name: "New ticket" })).toBeVisible();
   });
 
-  it("leaves source connections out of the top bar", () => {
+  it("keeps source connections in the header when there is no view toolbar", () => {
     renderNavigation("board", true, false, false);
     const actions = within(screen.getByRole("banner")).getByRole("group", {
       name: "Project actions",
     });
-    expect(within(actions).queryByRole("button", { name: "Connect source" })).toBeNull();
+    expect(within(actions).getByRole("button", { name: "Connections" })).toBeVisible();
   });
 
   it("keeps all project actions accessible in the phone header", () => {

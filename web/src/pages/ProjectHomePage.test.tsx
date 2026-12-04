@@ -306,6 +306,7 @@ describe("ProjectHomePage views", () => {
     );
     expect(screen.getByText("Summary body")).toBeVisible();
     expect(within(tools).queryByRole("tab", { name: "Rules" })).toBeNull();
+    expect(within(tools).queryByRole("tab", { name: "Source connections" })).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "Rules" }));
     expect(screen.getByText("Rules body")).toBeVisible();
     expect(screen.getByRole("tabpanel", { name: "Files" })).toBeVisible();
