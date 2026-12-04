@@ -54,6 +54,12 @@ def _ddl(statements: list[str]) -> list[str]:
     return [statement for statement in normalized if _DDL.match(statement)]
 
 
+def _current_revisions(engine: Engine) -> tuple[str, ...]:
+    """Applied revisions; a fork's own migration branch may sit beside the chain under test."""
+    current = _get_current_db_revision(engine)
+    return current if isinstance(current, tuple) else (current,)
+
+
 def _fail_before_stamp(*_: Any, **__: Any) -> None:
     raise RuntimeError("injected failure before the version stamp")
 
@@ -198,7 +204,7 @@ def test_upgrade_makes_owner_ids_exact_on_mysql_and_changes_nothing_elsewhere(
             _migrate_on_one_connection(engine, _REVISION)
         assert _ddl(statements) == []
         assert _shape(engine) == before
-        assert _get_current_db_revision(engine) == _REVISION
+        assert _REVISION in _current_revisions(engine)
         return
 
     # Before the revision, the table's default collation merges each pair.
@@ -214,7 +220,7 @@ def test_upgrade_makes_owner_ids_exact_on_mysql_and_changes_nothing_elsewhere(
     with recorded_statements(engines=[engine]) as statements:
         _migrate_on_one_connection(engine, _REVISION)
     assert _ddl(statements) == [_ALTER_EXACT]
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _REVISION in _current_revisions(engine)
     assert _collations(engine) == (_EXACT, table_collation)
     owner_id = next(column for column in _columns(engine, _TABLE) if column[0] == "owner_id")
     assert owner_id == ("owner_id", "varchar(256)", "utf8mb4", _EXACT, "YES", None, "")
@@ -269,7 +275,7 @@ def test_upgrade_succeeds_on_retry_after_a_failure_that_follows_the_alter(
             pytest.raises(RuntimeError, match="injected"),
         ):
             _migrate_on_one_connection(engine, _REVISION)
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _PREVIOUS in _current_revisions(engine)
     if engine.dialect.name == "mysql":
         # MySQL commits DDL at once, so the ALTER stays applied without a stamp.
         assert _ddl(statements) == [_ALTER_EXACT]
@@ -281,7 +287,7 @@ def test_upgrade_succeeds_on_retry_after_a_failure_that_follows_the_alter(
     with recorded_statements(engines=[engine]) as statements:
         _migrate_on_one_connection(engine, _REVISION)
     assert _ddl(statements) == []
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _REVISION in _current_revisions(engine)
     if engine.dialect.name == "mysql":
         assert _collations(engine)[0] == _EXACT
         assert _matches(engine, project, "pat@example.com") == ["pat@example.com"]
@@ -305,7 +311,7 @@ def test_downgrade_restores_the_default_collation_and_succeeds_on_retry(
             pytest.raises(RuntimeError, match="injected"),
         ):
             _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _REVISION in _current_revisions(engine)
     if engine.dialect.name == "mysql":
         assert _ddl(statements) == [_ALTER_DEFAULT]
         assert _collations(engine) == original_collations
@@ -315,7 +321,7 @@ def test_downgrade_restores_the_default_collation_and_succeeds_on_retry(
     with recorded_statements(engines=[engine]) as statements:
         _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
     assert _ddl(statements) == []
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _PREVIOUS in _current_revisions(engine)
     assert _shape(engine) == before
     if engine.dialect.name == "mysql":
         assert _collations(engine) == original_collations
@@ -328,6 +334,6 @@ def test_downgrade_restores_the_default_collation_and_succeeds_on_retry(
 
     # The upgrade works again after a downgrade.
     _migrate_on_one_connection(engine, _REVISION)
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _REVISION in _current_revisions(engine)
     if engine.dialect.name == "mysql":
         assert _matches(engine, project, "pat@example.com") == ["pat@example.com"]
