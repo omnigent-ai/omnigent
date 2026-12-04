@@ -2919,7 +2919,20 @@ describe("Factory board retained state", () => {
   });
 
   it("doesn't read or mark a ticket's activity while a chat covers it", async () => {
-    const recorded = serve({ owned: true, level: LEVEL_EDIT });
+    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) => {
+        if (path === `${ticketPath}/pull-requests`) {
+          const linked = [{ url: "https://github.com/example/repo/pull/7" }];
+          return [200, { object: "list", data: linked, next_cursor: null }];
+        }
+        if (path === `${ticketPath}/pull-requests/status`)
+          return [200, { object: "list", data: [] }];
+        return undefined;
+      },
+    });
     renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&chat=lead-1`);
     expect(await screen.findByTestId("project-session-panel")).toHaveTextContent("lead-1");
     expect(await screen.findByTestId("factory-ticket-panel")).not.toBeVisible();
@@ -2942,17 +2955,22 @@ describe("Factory board retained state", () => {
       ).length;
     const pullRequestReads = () =>
       recorded.filter((request) => request.path.endsWith(`/${TICKET_ID}/pull-requests`)).length;
+    const statusReads = () =>
+      recorded.filter((request) => request.path.endsWith("/pull-requests/status")).length;
     const readsUnderChat = ticketReads();
     await waitFor(() => expect(pullRequestReads()).toBeGreaterThan(0));
+    await waitFor(() => expect(statusReads()).toBeGreaterThan(0));
     const pullRequestReadsUnderChat = pullRequestReads();
+    const statusReadsUnderChat = statusReads();
     fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
     await waitFor(() =>
       expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
     );
-    // Closing the chat reads the ticket again, as a removal during it wasn't watched, and
-    // the pull requests the chat's work may have linked.
+    // Closing the chat reads the ticket again, as a removal during it wasn't watched, the
+    // pull requests the chat's work may have linked, and what GitHub now shows of them.
     expect(ticketReads()).toBeGreaterThan(readsUnderChat);
     await waitFor(() => expect(pullRequestReads()).toBeGreaterThan(pullRequestReadsUnderChat));
+    await waitFor(() => expect(statusReads()).toBeGreaterThan(statusReadsUnderChat));
   });
 
   it("keeps Escape inside a comment draft, and closes the panel when pressed outside text entry", async () => {

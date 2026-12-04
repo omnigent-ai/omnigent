@@ -148,7 +148,11 @@ export interface TicketSession {
   involvement: string | null;
 }
 
-/** One linked pull request's live GitHub state, read as the viewer and up to a minute old. */
+/**
+ * One linked pull request's GitHub state as the viewer saw it: read when the ticket opens (reusing
+ * one from the last minute), when its page's links change, and when a chat over it closes. The
+ * server may answer with its own read from the last minute, or five without a GitHub account.
+ */
 export interface TicketPullRequestStatus {
   url: string;
   state: "OPEN" | "CLOSED" | "MERGED";
@@ -222,6 +226,9 @@ export const factoryKeys = {
   /** The ticket's linked pull requests, under its `ticket` key. */
   ticketPullRequests: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId, "pull-requests"] as const,
+  /** Every page's pull request statuses, outside the `ticket` key so its writes don't read GitHub. */
+  ticketPullRequestStatuses: (projectId: string, ticketId: string) =>
+    ["factory", projectId, "pull-request-status", ticketId] as const,
   /** Every ticket's query, as a prefix of each `ticket` key. */
   tickets: (projectId: string) => ["factory", projectId, "ticket"] as const,
 };
