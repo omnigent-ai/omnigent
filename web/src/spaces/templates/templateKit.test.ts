@@ -1261,7 +1261,7 @@ describe("task and conversation helpers", () => {
 describe("task guide sections", () => {
   it("preserves the full Hill climber guide byte-for-byte", () => {
     expect(createHash("sha256").update(HILL_CLIMBER_GUIDE).digest("hex")).toBe(
-      "31c454cd9d57d86cb6a8b0a280cf03a9db7590544669307bd2ce18f741cb86ea",
+      "b67cf5b6ef2e0514a0ff24dc45ce0d6f1865b0902d3ee7c34c4534e759b8b6b9",
     );
   });
 

@@ -2535,3 +2535,83 @@ describe("hill climber page order and counts", () => {
     expect(document.body.textContent).toContain("Restored suggestion");
   });
 });
+
+describe("hill climber plan step ideas", () => {
+  it("shows the proposed ideas before Go, and adds the person's idea there", async () => {
+    const created: unknown[] = [];
+    const { load, ready } = startClimber({
+      createHook: async (name, value, options, create) => {
+        if (name === "hypotheses") created.push(JSON.parse(JSON.stringify(value)));
+        return create(value, options);
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: PLANNED },
+      hypotheses: {
+        h1: {
+          climb_id: "c1",
+          title: "Batch run lookups",
+          status: "proposed",
+          source: "agent",
+          order: 1,
+        },
+        h2: { climb_id: "c1", title: "Index runs", status: "proposed", source: "agent", order: 2 },
+      },
+    });
+
+    await waitFor(() => expect(document.body.textContent).toContain("Batch run lookups"));
+    expect(document.body.textContent).toContain("Index runs");
+    expect(button("Go: start climbing")).toBeDefined();
+    expect(document.querySelector('[data-omnigent-ref="hypotheses/h1"]')).not.toBeNull();
+
+    typeInto("#hyp-new", "Stream the JSON instead");
+    button("Add")?.click();
+    await waitFor(() =>
+      expect(
+        created.filter((value) => (value as { source?: string }).source === "user"),
+      ).toHaveLength(1),
+    );
+    expect(created.find((value) => (value as { source?: string }).source === "user")).toMatchObject(
+      {
+        climb_id: "c1",
+        title: "Stream the JSON instead",
+        status: "proposed",
+        source: "user",
+      },
+    );
+    await waitFor(() => expect(document.body.textContent).toContain("Stream the JSON instead"));
+    expect(document.querySelector("#hyp-new")).toHaveProperty("value", "");
+  });
+
+  it("lists the person's idea ahead of the agent's proposals in the plan step", async () => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: PLANNED },
+      hypotheses: {
+        h1: { climb_id: "c1", title: "Agent first", status: "proposed", source: "agent", order: 1 },
+        h2: {
+          climb_id: "c1",
+          title: "Your idea",
+          status: "proposed",
+          source: "user",
+          order: 1700000000000,
+        },
+      },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Your idea"));
+    const planned = [...document.querySelectorAll('[data-omnigent-ref^="hypotheses/"]')].map(
+      (element) => element.getAttribute("data-omnigent-ref"),
+    );
+    expect(planned).toEqual(["hypotheses/h2", "hypotheses/h1"]);
+  });
+
+  it("keeps the person's ideas when the plan is revised, and says so in the revision action", () => {
+    const revise = HILL_CLIMBER_REVISION.actions?.find((action) => action.name === "revise_plan");
+    expect(revise?.description).toMatch(/keeping every `user` idea/);
+    expect(HILL_CLIMBER_GUIDE).toMatch(
+      /3\. `planned`: the page shows the plan with the proposed hypotheses/,
+    );
+  });
+});
