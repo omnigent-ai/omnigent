@@ -276,6 +276,25 @@ def test_grok_row_passes_through_its_api_key(monkeypatch: pytest.MonkeyPatch) ->
     assert "UNRELATED_API_KEY" not in child_env
 
 
+def test_muse_row_passes_through_meta_api_key() -> None:
+    """Muse's documented headless auth variable must reach its ACP subprocess.
+
+    Muse Code supports browser sign-in, but headless/CI use is documented through
+    META_API_KEY. The deny-by-default ACP spawn env drops that variable unless
+    the catalog row names it explicitly.
+    """
+    row = ACP_CLI_HARNESSES["muse"]
+    assert row.args == ("acp",)
+    assert "muse-code" in row.aliases
+    assert "META_API_KEY" in row.install.auth_hint
+
+    env = _build_acp_cli_spawn_env(_spec("muse"), harness="muse")
+    argv = shlex.split(env["HARNESS_ACP_COMMAND"])
+    assert Path(argv[0]).name == "muse"
+    assert argv[1:] == ["acp"]
+    assert "META_API_KEY" in env["HARNESS_ACP_ENV_PASSTHROUGH"].split(",")
+
+
 # ---------------------------------------------------------------------------
 # Per-row registration (parametrized over the real catalog)
 # ---------------------------------------------------------------------------

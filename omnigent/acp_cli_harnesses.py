@@ -127,4 +127,23 @@ ACP_CLI_HARNESSES: dict[str, AcpCliHarness] = {
         args=("acp",),
         omnigent_mcp=False,
     ),
+    # Muse Code (https://dev.meta.ai/products/muse-code) drives ``muse acp``.
+    # Ships through Meta's curl installer and authenticates through browser
+    # sign-in or META_API_KEY for headless runs; Omnigent stores no credential.
+    "muse": AcpCliHarness(
+        install=HarnessInstallSpec(
+            "Muse Code",
+            "muse",
+            None,
+            login_args=("login",),
+            install_hint="curl -fsSL https://dev.meta.ai/install.sh | bash",
+            auth_hint=(
+                "run `muse login` (browser sign-in) or forward META_API_KEY "
+                "with `OMNIGENT_RUNNER_ENV_PASSTHROUGH=META_API_KEY`"
+            ),
+        ),
+        args=("acp",),
+        aliases=("muse-code",),
+        env_passthrough=("META_API_KEY",),
+    ),
 }

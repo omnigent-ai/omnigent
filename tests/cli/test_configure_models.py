@@ -1801,6 +1801,7 @@ def test_overview_lists_all_harnesses_in_priority_order(isolated_config, monkeyp
         "Devin",
         "Grok Build",
         "Jcode",
+        "Muse Code",
         "Copilot",
         "Kiro",
         "Kimi Code",
@@ -2203,16 +2204,17 @@ def test_overview_truncates_long_status_for_narrow_terminal(isolated_config, mon
         ("8", "_manage_qwen_harness"),
         ("9", "_manage_goose_harness"),
         # 10 is Devin's NATIVE row (devin-native), in the slot its builtin ACP
-        # row used to hold. The ACP path is deprecated (not offered), so 11-12
-        # are the remaining builtin ACP CLI rows (Grok Build, Jcode; sorted by
-        # id); every row after them sits one lower.
+        # row used to hold. The ACP path is deprecated (not offered), so 11-13
+        # are the remaining builtin ACP CLI rows (Grok Build, Jcode, Muse Code;
+        # sorted by id); every row after them sits one lower.
         ("10", "_manage_devin_harness"),
         ("11", "_show_acp_cli_harness"),
         ("12", "_show_acp_cli_harness"),
-        ("13", "_manage_copilot_harness"),
-        ("14", "_manage_kiro_harness"),
-        ("15", "_manage_kimi_harness"),
-        ("17", "_add_acp_agent"),
+        ("13", "_show_acp_cli_harness"),
+        ("14", "_manage_copilot_harness"),
+        ("15", "_manage_kiro_harness"),
+        ("16", "_manage_kimi_harness"),
+        ("18", "_add_acp_agent"),
     ],
 )
 def test_overview_dispatches_to_correct_manager(

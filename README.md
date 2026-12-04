@@ -4,7 +4,7 @@
 
 ### The open-source meta-harness for all your AI agents.
 
-Omnigent is an open-source **meta-harness** that gives you a common orchestration layer over Claude Code, Codex, Cursor, OpenCode, Goose, Antigravity, GitHub Copilot, Devin, Kiro, Qwen Code, Kimi Code, Grok Build, Jcode, Hermes, Pi, OpenAI Agents / Open Responses, and the agents you write yourself: swap or combine harnesses without rewriting, enforce policies and sandboxing, and collaborate in real time from any device — terminal, browser, phone, or the native desktop app.
+Omnigent is an open-source **meta-harness** that gives you a common orchestration layer over Claude Code, Codex, Cursor, OpenCode, Goose, Antigravity, GitHub Copilot, Devin, Kiro, Qwen Code, Kimi Code, Grok Build, Jcode, Muse Code, Hermes, Pi, OpenAI Agents / Open Responses, and the agents you write yourself: swap or combine harnesses without rewriting, enforce policies and sandboxing, and collaborate in real time from any device — terminal, browser, phone, or the native desktop app.
 
 [![PyPI version](https://img.shields.io/pypi/v/omnigent.svg)](https://pypi.org/project/omnigent/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/omnigent-ai/omnigent/blob/main/LICENSE)
@@ -31,7 +31,7 @@ Omnigent lets you:
 
 - **🤖 Supervise multiple agents.** Mix Claude Code, Codex, Cursor, OpenCode,
   Goose, Antigravity, GitHub Copilot, Devin, Kiro, Qwen Code, Kimi Code, Grok
-  Build, Jcode, Hermes, Pi, OpenAI Agents / Open Responses, and custom agents
+  Build, Jcode, Muse Code, Hermes, Pi, OpenAI Agents / Open Responses, and custom agents
   (defined in YAML) together in the same session. Ask one agent to review another's work, or split a task across
   agents that are each good at different things.
 
@@ -384,7 +384,7 @@ Using OpenClaw? See the [OpenClaw integration guide](docs/openclaw.md) to import
 its coding agents or drive a live OpenClaw Gateway session over ACP.
 
 <details>
-<summary>Grok Build and Jcode</summary>
+<summary>Grok Build, Jcode, and Muse Code</summary>
 
 Two more coding agents are built in but have no `omnigent <name>` launcher of
 their own, because each ships a CLI that owns its own login or provider
@@ -400,6 +400,11 @@ omnigent run --harness grok           # 'grok-build' also works
 curl -fsSL https://jcode.sh/install | bash
 # configure a provider in ~/.jcode/config.toml
 omnigent run --harness jcode
+
+# Muse Code (Meta)
+curl -fsSL https://dev.meta.ai/install.sh | bash
+muse login                           # browser sign-in; META_API_KEY works headlessly
+omnigent run --harness muse          # 'muse-code' also works
 ```
 
 Both speak the [Agent Client Protocol](https://agentclientprotocol.com) over
@@ -413,9 +418,10 @@ forwards the agent's `model`. Jcode's ACP server ignores session-scoped MCP
 servers, so Omnigent's MCP tools are not offered to it.
 
 Use the vendor login or explicitly forward an API key. The builtin Grok row
-declares `XAI_API_KEY` for runner-to-Grok forwarding. Host-to-runner forwarding
-still requires `OMNIGENT_RUNNER_ENV_PASSTHROUGH=XAI_API_KEY`; exporting the key
-in your host shell alone does not reach a host-managed runner. Custom `acp:`
+declares `XAI_API_KEY`, and the Muse row declares `META_API_KEY`, for
+runner-to-vendor forwarding. Host-to-runner forwarding still requires
+`OMNIGENT_RUNNER_ENV_PASSTHROUGH=XAI_API_KEY` (or `META_API_KEY`); exporting the
+key in your host shell alone does not reach a host-managed runner. Custom `acp:`
 agents can declare their own passthrough variables.
 
 </details>
@@ -797,7 +803,7 @@ executor:
                                # goose-native, kiro-native, antigravity,
                                # antigravity-native, copilot, devin-native,
                                # qwen, qwen-native, kimi, kimi-native, hermes,
-                               # hermes-native, pi, pi-native, grok, jcode,
+                               # hermes-native, pi, pi-native, grok, jcode, muse,
                                # openai-agents, open-responses, acp:<slug>
 
 tools:
