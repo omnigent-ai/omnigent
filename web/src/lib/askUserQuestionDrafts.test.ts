@@ -1,4 +1,3 @@
-// @vitest-environment node
 import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 import { parseAskUserQuestionPreview, type ClaudeQuestion } from "./askUserQuestion";
