@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { useAppWindowFocused } from "@/lib/windowFocus";
 import { ActivityDrawer } from "@/otto/ActivityDrawer";
 import { NeedsYouList, NeedsYouPanel } from "@/otto/NeedsYouPanel";
+import { OttoAlertsBlockedNote } from "@/otto/OttoNotificationSettings";
 import { OttoChatEntries, OttoComposer, OttoGreeting } from "@/otto/OttoChatView";
 import { useMarkOttoSeen, useOttoItems, useOttoStatus, useSendToOtto } from "@/otto/ottoQueries";
 import { toOttoChatEntries } from "@/otto/ottoChat";
@@ -174,6 +175,7 @@ export function OttoPage() {
           {announcement}
         </div>
         <div className="flex flex-col gap-2 px-4 pb-4 md:px-6">
+          <OttoAlertsBlockedNote className="text-sm text-muted-foreground" />
           {isMobile && (
             <Button
               variant="outline"

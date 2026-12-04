@@ -64,6 +64,7 @@ const SHOWN: SettingsAvailability = {
   sessionTitleInstructions: true,
   floatingPanes: true,
   proactiveAgent: true,
+  assistant: true,
 };
 const HIDDEN: SettingsAvailability = {
   globalShortcut: false,
@@ -80,6 +81,7 @@ const HIDDEN: SettingsAvailability = {
   sessionTitleInstructions: false,
   floatingPanes: false,
   proactiveAgent: false,
+  assistant: false,
 };
 
 const targets = settingsSearchTargets(
@@ -268,6 +270,8 @@ describe("availability", () => {
     ["project-kanban-board", "projectKanban"],
     ["session-title-instructions", "sessionTitleInstructions"],
     ["proactive-agent", "proactiveAgent"],
+    ["otto-toasts", "assistant"],
+    ["otto-quiet-hours", "assistant"],
     ["widen-window-for-right-sidebar", "widenWindowForRightSidebar"],
     ["pane-corners", "floatingPanes"],
   ] as const)("offers the catalog's %s only where %s is on", (id, gate) => {

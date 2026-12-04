@@ -28,6 +28,7 @@ describe("Otto wire shapes", () => {
         needs_you_count: -2,
         unread: true,
         unread_item_id: "m9",
+        unread_preview: "  The Lead replied.  ",
         first_run: false,
       }),
     ).toEqual({
@@ -37,6 +38,7 @@ describe("Otto wire shapes", () => {
       needsYouCount: 0,
       unread: true,
       unreadItemId: "m9",
+      unreadPreview: "The Lead replied.",
       firstRun: false,
     });
   });

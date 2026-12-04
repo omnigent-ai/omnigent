@@ -196,6 +196,8 @@ export interface SettingsAvailability {
   floatingPanes: boolean;
   /** The server offers the proactive agent. */
   proactiveAgent: boolean;
+  /** The server offers Otto, the person's assistant. */
+  assistant: boolean;
 }
 
 export interface SettingsEntry {

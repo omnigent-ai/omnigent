@@ -402,6 +402,9 @@ const OMNI_ADVISOR_PROMPT: SettingsRoute = {
   url: "/v1/proactive-agent/prompt",
   body: { prompt: "Be useful.", default_prompt: "Be useful.", overridden: false },
 };
+const OTTO_OFF =
+  "Shows only where the server offers Otto; the web › Otto offered scenario checks it.";
+const OTTO_ROWS = ["otto-toasts", "otto-sound", "otto-desktop-alerts", "otto-quiet-hours"];
 const FLOATING_PANES_UNAVAILABLE =
   "Shows only where sidebar v2 or floating panes is on; the web › sidebar v2 scenario checks it.";
 const APPEARANCE_HIDES = { "pane-corners": FLOATING_PANES_UNAVAILABLE };
@@ -415,6 +418,7 @@ const GENERAL_WEB_HIDES = {
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
+  ...Object.fromEntries(OTTO_ROWS.map((id) => [id, OTTO_OFF])),
 };
 const TITLES_LOADED = "0 / 500 characters";
 const TITLES_SAVED = "16 / 500 characters";
@@ -694,6 +698,16 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     scenario: "web",
     ready: [TITLES_LOADED],
     hides: GENERAL_WEB_HIDES,
+    states: { "session-title-instructions": ["loaded"] },
+  },
+  {
+    section: "general",
+    scenario: "web › Otto offered",
+    info: { features: { ...SERVER_INFO.features, assistant: true } },
+    ready: [TITLES_LOADED, { row: "otto-quiet-hours" }],
+    hides: Object.fromEntries(
+      Object.entries(GENERAL_WEB_HIDES).filter(([id]) => !OTTO_ROWS.includes(id)),
+    ),
     states: { "session-title-instructions": ["loaded"] },
   },
   {

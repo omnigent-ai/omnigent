@@ -49,6 +49,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const projectKanban = isFeatureEnabled(info, "project_kanban");
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
   const proactiveAgent = loaded?.proactive_agent_available === true;
+  const assistant = isFeatureEnabled(info, "assistant");
   const floatingPanes = usePaneCorners().available;
   return useMemo(
     () => ({
@@ -65,6 +66,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       projectKanban,
       sessionTitleInstructions,
       proactiveAgent,
+      assistant,
       floatingPanes,
     }),
     [
@@ -82,6 +84,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       projectKanban,
       sessionTitleInstructions,
       proactiveAgent,
+      assistant,
       floatingPanes,
     ],
   );

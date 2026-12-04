@@ -81,6 +81,7 @@ import {
 import { useTheme } from "next-themes";
 import { PageScroll } from "@/components/PageScroll";
 import { SettingsGroup } from "@/components/SettingsGroup";
+import { OttoNotificationsGroup } from "@/otto/OttoNotificationSettings";
 import { SettingsLabel } from "@/components/SettingsLabel";
 import { ProactiveAgentSettingControl } from "@/components/ProactiveAgentSettingControl";
 import { LOCAL_CLI_ENTRY } from "@/pages/settings/search/catalog/cli";
@@ -2364,6 +2365,7 @@ function GeneralSection() {
           <TerminalClipboardControl />
         </SettingsGroup>
         <ProactiveAgentGroup />
+        <OttoNotificationsGroup />
         {supportsBrowser() && (
           <SettingsGroup title="Links" testId="settings-group-links">
             <OpenLinksInAppControl />

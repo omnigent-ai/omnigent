@@ -6,6 +6,12 @@
 import type { ConversationItem } from "@/lib/conversationItems";
 import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
+import {
+  type OttoNotificationPrefs,
+  type OttoNotificationPrefsWire,
+  notificationPrefsFromWire,
+  notificationPrefsToWire,
+} from "./ottoNotifications";
 
 /** Whether Otto's session can take a turn right now. */
 export type OttoState = "ready" | "starting" | "working" | "offline";
@@ -20,6 +26,8 @@ export interface OttoStatus {
   unread: boolean;
   /** Id of Otto's newest unread message, so a second one is told apart from the first. */
   unreadItemId: string | null;
+  /** First line of that unread message, for a notification's body. */
+  unreadPreview: string | null;
   /** Otto hasn't talked with the person yet, so the page greets them. */
   firstRun: boolean;
 }
@@ -51,6 +59,7 @@ export interface OttoStatusWire {
   needs_you_count: number;
   unread: boolean;
   unread_item_id?: string | null;
+  unread_preview?: string | null;
   first_run: boolean;
 }
 
@@ -110,6 +119,7 @@ export function ottoStatusFromWire(wire: OttoStatusWire): OttoStatus {
     needsYouCount: Math.max(0, wire.needs_you_count),
     unread: wire.unread,
     unreadItemId: wire.unread ? (wire.unread_item_id ?? null) : null,
+    unreadPreview: wire.unread_preview?.trim() || null,
     firstRun: wire.first_run,
   };
 }
@@ -186,6 +196,30 @@ export async function sendToOtto(sessionId: string, text: string): Promise<void>
     type: "message",
     data: { role: "user", content: [{ type: "input_text", text }] },
   });
+}
+
+const PREFS_STORAGE_KEY = "omnigent:otto-notification-prefs";
+
+function readStoredPrefs(): Partial<OttoNotificationPrefsWire> | null {
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as Partial<OttoNotificationPrefsWire>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `GET /v1/assistant/notifications`. The stub keeps them in this browser. */
+export async function getOttoNotificationPrefs(): Promise<OttoNotificationPrefs> {
+  return notificationPrefsFromWire(readStoredPrefs());
+}
+
+/** `PATCH /v1/assistant/notifications`; returns what was saved. */
+export async function saveOttoNotificationPrefs(
+  prefs: OttoNotificationPrefs,
+): Promise<OttoNotificationPrefs> {
+  window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(notificationPrefsToWire(prefs)));
+  return prefs;
 }
 
 /** `POST /v1/assistant/seen {item_id}`: the person has seen the chat up to this item. The

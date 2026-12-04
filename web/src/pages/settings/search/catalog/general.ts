@@ -160,6 +160,62 @@ export const PROACTIVE_AGENT_ENTRY = settingsEntry({
   presence: { retry: { states: ["could not load"] } },
 });
 
+/** Hours offered for the start and end of Otto's working hours, as the selects name them. */
+export const OTTO_HOUR_LABELS: readonly string[] = Array.from(
+  { length: 24 },
+  (_, hour) => `${String(hour).padStart(2, "0")}:00`,
+);
+
+export const OTTO_TOASTS_ENTRY = settingsEntry({
+  id: "otto-toasts",
+  section: "general",
+  available: (availability) => availability.assistant,
+  label: "Show Otto's notifications in the app",
+  description:
+    "A short message in the corner of the window when something needs you or Otto has something for you.",
+  keywords: ["otto", "assistant", "notifications", "toast", "needs you"],
+});
+
+export const OTTO_SOUND_ENTRY = settingsEntry({
+  id: "otto-sound",
+  section: "general",
+  available: (availability) => availability.assistant,
+  label: "Play a sound for Otto's notifications",
+  description: "A soft chime with each of Otto's notifications.",
+  keywords: ["otto", "assistant", "notifications", "sound", "chime"],
+});
+
+export const OTTO_DESKTOP_ENTRY = settingsEntry({
+  id: "otto-desktop-alerts",
+  section: "general",
+  available: (availability) => availability.assistant,
+  label: "Otto's desktop alerts",
+  description:
+    "Alerts from your browser or the desktop app, even while Omnigent is in the background.",
+  keywords: ["otto", "assistant", "notifications", "desktop", "browser", "alerts"],
+  // As the select names them.
+  choices: ["Needs you only", "Needs you and Otto's messages", "Off"],
+});
+
+export const OTTO_QUIET_HOURS_ENTRY = settingsEntry({
+  id: "otto-quiet-hours",
+  section: "general",
+  available: (availability) => availability.assistant,
+  label: "Quiet hours for Otto",
+  description:
+    "Outside your working hours on weekdays, and all weekend, Otto holds its notifications until the hours end. Reminders you set still notify.",
+  keywords: [
+    "otto",
+    "assistant",
+    "notifications",
+    "quiet hours",
+    "do not disturb",
+    "working hours",
+  ],
+  parts: { start: "Working hours start", end: "Working hours end" },
+  partChoices: { start: OTTO_HOUR_LABELS, end: OTTO_HOUR_LABELS },
+});
+
 /** The desktop app's shortcut that brings it forward; a row only desktop builds show. */
 export const GLOBAL_SHORTCUT_ENTRY = settingsEntry({
   id: "global-shortcut",
@@ -254,6 +310,10 @@ export const GENERAL_SETTINGS = [
   BROWSER_AGENT_TOOLS_ENTRY,
   TRUSTED_REMOTE_HOSTS_ENTRY,
   PROACTIVE_AGENT_ENTRY,
+  OTTO_TOASTS_ENTRY,
+  OTTO_SOUND_ENTRY,
+  OTTO_DESKTOP_ENTRY,
+  OTTO_QUIET_HOURS_ENTRY,
 
   GLOBAL_SHORTCUT_ENTRY,
   FLOATING_COMPOSER_SHORTCUT_ENTRY,

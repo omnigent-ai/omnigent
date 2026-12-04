@@ -1,0 +1,149 @@
+import { renderHook, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ReactNode } from "react";
+import { MemoryRouter } from "react-router-dom";
+import { toast } from "sonner";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { showNotification } from "@/lib/browserNotifications";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import {
+  type NeedsYouItem,
+  type OttoStatus,
+  getOttoNotificationPrefs,
+  getOttoStatus,
+  listNeedsYou,
+} from "./ottoApi";
+import { playOttoChime } from "./ottoChime";
+import { DEFAULT_OTTO_NOTIFICATION_PREFS } from "./ottoNotifications";
+import { OTTO_QUERY_KEYS } from "./ottoQueries";
+import { OTTO_INFO } from "./testUtils";
+import { useOttoNotifications } from "./useOttoNotifications";
+import type * as OttoApiModule from "./ottoApi";
+
+vi.mock("sonner", () => ({ toast: vi.fn() }));
+vi.mock("@/lib/browserNotifications", () => ({ showNotification: vi.fn() }));
+vi.mock("./ottoChime", () => ({ playOttoChime: vi.fn() }));
+vi.mock("./ottoApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof OttoApiModule>()),
+  getOttoStatus: vi.fn(),
+  listNeedsYou: vi.fn(),
+  getOttoNotificationPrefs: vi.fn(),
+}));
+
+const STATUS: OttoStatus = {
+  sessionId: "otto-1",
+  state: "ready",
+  offlineReason: null,
+  needsYouCount: 0,
+  unread: false,
+  unreadPreview: null,
+  firstRun: false,
+};
+
+const decision: NeedsYouItem = {
+  id: "T-14",
+  kind: "decision",
+  title: "Choose a branch base",
+  where: "web-app · T-14",
+  waitingSinceMs: 0,
+  why: null,
+  href: "/tickets/T-14",
+};
+
+function setup(path = "/") {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={queryClient}>
+      <CapabilitiesProvider info={OTTO_INFO}>
+        <MemoryRouter initialEntries={[path]}>{children}</MemoryRouter>
+      </CapabilitiesProvider>
+    </QueryClientProvider>
+  );
+  renderHook(() => useOttoNotifications(), { wrapper });
+  return queryClient;
+}
+
+/** The workday afternoon of Wednesday 2026-12-02, outside quiet hours. */
+const WORKDAY = new Date(2026, 11, 2, 14, 0);
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(WORKDAY);
+  vi.mocked(getOttoStatus).mockResolvedValue(STATUS);
+  vi.mocked(listNeedsYou).mockResolvedValue({ items: [], hasMore: false });
+  vi.mocked(getOttoNotificationPrefs).mockResolvedValue(DEFAULT_OTTO_NOTIFICATION_PREFS);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.clearAllMocks();
+});
+
+async function arrive(queryClient: QueryClient, items: NeedsYouItem[]) {
+  await waitFor(() => expect(listNeedsYou).toHaveBeenCalled());
+  await waitFor(() => expect(queryClient.getQueryData(OTTO_QUERY_KEYS.needsYou)).toBeDefined());
+  queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, { items, hasMore: false });
+}
+
+describe("Otto's notifications in the app", () => {
+  it("toasts and alerts once for a new Needs-you item, and opens it", async () => {
+    const queryClient = setup();
+    await arrive(queryClient, [decision]);
+    await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
+    expect(toast).toHaveBeenCalledWith("Otto · Choose a branch base", {
+      id: "otto:needs-you:T-14",
+      description: "web-app · T-14",
+      action: { label: "Open", onClick: expect.any(Function) },
+    });
+    expect(showNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Otto · Choose a branch base",
+        tag: "omnigent:otto:needs-you:T-14",
+        navigatePath: "/tickets/T-14",
+      }),
+    );
+    expect(playOttoChime).not.toHaveBeenCalled();
+
+    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, {
+      items: [{ ...decision }],
+      hasMore: false,
+    });
+    await Promise.resolve();
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(showNotification).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Otto's own messages off the desktop by default, and chimes when asked", async () => {
+    vi.mocked(getOttoNotificationPrefs).mockResolvedValue({
+      ...DEFAULT_OTTO_NOTIFICATION_PREFS,
+      sound: true,
+    });
+    const queryClient = setup();
+    await waitFor(() => expect(queryClient.getQueryData(OTTO_QUERY_KEYS.status)).toBeDefined());
+    await waitFor(() =>
+      expect(queryClient.getQueryData(OTTO_QUERY_KEYS.notificationPrefs)).toBeDefined(),
+    );
+    queryClient.setQueryData(OTTO_QUERY_KEYS.status, {
+      ...STATUS,
+      unread: true,
+      unreadPreview: "The Lead replied.",
+    });
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(
+        "Otto",
+        expect.objectContaining({ description: "The Lead replied." }),
+      ),
+    );
+    expect(showNotification).not.toHaveBeenCalled();
+    expect(playOttoChime).toHaveBeenCalledTimes(1);
+  });
+
+  it("doesn't notify on Otto's page while the person is looking at it", async () => {
+    const queryClient = setup("/otto");
+    await arrive(queryClient, [decision]);
+    await Promise.resolve();
+    expect(toast).not.toHaveBeenCalled();
+    expect(showNotification).not.toHaveBeenCalled();
+  });
+});

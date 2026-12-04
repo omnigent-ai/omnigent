@@ -74,6 +74,7 @@ beforeEach(() => {
     needsYouCount: 0,
     unread: false,
     unreadItemId: null,
+    unreadPreview: null,
     firstRun: false,
   });
   vi.mocked(listNeedsYou).mockResolvedValue({ items: [], hasMore: false });

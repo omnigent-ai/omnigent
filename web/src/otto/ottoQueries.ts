@@ -11,8 +11,10 @@ import {
   type SnoozeChoice,
   getOttoStatus,
   listNeedsYou,
+  getOttoNotificationPrefs,
   listOttoItems,
   markOttoSeen,
+  saveOttoNotificationPrefs,
   sendToOtto,
   snoozeNeedsYou,
   snoozeUntil,
@@ -23,6 +25,7 @@ export const OTTO_QUERY_KEYS = {
   needsYou: ["otto", "needs-you"] as const,
   items: (sessionId: string) => ["otto", "items", sessionId] as const,
   activity: (filter: ActivityFilter) => ["otto", "activity", filter] as const,
+  notificationPrefs: ["otto", "notification-prefs"] as const,
 };
 
 /** Otto is off unless the server advertises the `assistant` feature. */
@@ -126,5 +129,23 @@ export function useOttoActivity(filter: ActivityFilter, enabled: boolean) {
     initialPageParam: null as number | null,
     getNextPageParam: (page) => page.nextBefore ?? undefined,
     enabled,
+  });
+}
+
+/** The person's preferences for Otto's notifications. */
+export function useOttoNotificationPrefs() {
+  const enabled = useOttoEnabled();
+  return useQuery({
+    queryKey: OTTO_QUERY_KEYS.notificationPrefs,
+    queryFn: getOttoNotificationPrefs,
+    enabled,
+  });
+}
+
+export function useSaveOttoNotificationPrefs() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: saveOttoNotificationPrefs,
+    onSuccess: (saved) => queryClient.setQueryData(OTTO_QUERY_KEYS.notificationPrefs, saved),
   });
 }
