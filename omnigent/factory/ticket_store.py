@@ -97,6 +97,8 @@ HANDOFF_PAYLOAD_KEY = "notification_handoff"
 #: Where an event's payload stores its actor's level cap (see :attr:`EventActor.level_cap`).
 #: Only the store reads and writes it, so no reader of an event's payload sees it.
 ACTOR_LEVEL_CAP_PAYLOAD_KEY = "actor_level_cap"
+# Readers must hide this key before digest workers begin writing frozen manifests.
+BATCH_PAYLOAD_KEY = "notification_batch"
 #: Every delivery state. The outbox reads and writes only these, so an outbox read runs
 #: at most one query for each of them.
 NOTIFICATION_STATES = frozenset(
@@ -277,6 +279,15 @@ class TicketEvent:
     payload: dict[str, Any]
     created_at: int
     notification_state: int
+
+
+def public_event_payload(event: TicketEvent) -> dict[str, Any]:
+    """An activity payload without the notification worker's private metadata."""
+    return {
+        key: value
+        for key, value in event.payload.items()
+        if key not in (HANDOFF_PAYLOAD_KEY, BATCH_PAYLOAD_KEY, ACTOR_LEVEL_CAP_PAYLOAD_KEY)
+    }
 
 
 @dataclass(frozen=True)
@@ -1275,6 +1286,50 @@ class SqlAlchemyProjectTicketStore:
             *(column.desc() if newest_first else column for column in order)
         ).limit(limit + 1)
         with self._session("list_ticket_events") as session:
+            rows = select_envelope_rows(session, stmt, SqlProjectTicketEvent)
+        page = rows[:limit]
+        next_cursor = f"{page[-1].position}:{page[-1].id}" if len(rows) > limit and page else None
+        return Page([_event(row, self._session_ids) for row in page], next_cursor)
+
+    def list_events_of_kind(
+        self,
+        project_id: str,
+        ticket_id: str,
+        kind: str,
+        *,
+        after: str | None = None,
+        limit: int = 50,
+    ) -> Page[TicketEvent]:
+        """A ticket's events of *kind*, newest first.
+
+        Served by ``ix_project_ticket_events_kind``.
+        """
+        _check_kinds([kind])
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None:
+            return Page([])
+        limit = _page_limit(limit, EVENT_PAGE_MAX)
+        workspace_id, project, ticket = key
+        stmt = select(SqlProjectTicketEvent).where(
+            SqlProjectTicketEvent.workspace_id == workspace_id,
+            SqlProjectTicketEvent.project_id == project,
+            SqlProjectTicketEvent.ticket_id == ticket,
+            SqlProjectTicketEvent.kind == EVENT_KINDS[kind],
+        )
+        if after is not None:
+            position, last_id = _split_cursor(after, 2)
+            stmt = stmt.where(
+                keyset_after(
+                    self._dialect,
+                    (SqlProjectTicketEvent.position, SqlProjectTicketEvent.id),
+                    (_cursor_int(position, bits=32), _require_id(last_id, "cursor")),
+                    descending=True,
+                )
+            )
+        stmt = stmt.order_by(
+            SqlProjectTicketEvent.position.desc(), SqlProjectTicketEvent.id.desc()
+        ).limit(limit + 1)
+        with self._session("list_ticket_events_of_kind") as session:
             rows = select_envelope_rows(session, stmt, SqlProjectTicketEvent)
         page = rows[:limit]
         next_cursor = f"{page[-1].position}:{page[-1].id}" if len(rows) > limit and page else None
