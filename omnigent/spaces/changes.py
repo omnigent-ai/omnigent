@@ -3,16 +3,16 @@
 Each store root a data read or write goes through keeps create-only entries under
 ``<root>/.changes/<bucket>/``. A bucket is a 10 s wall-clock window and holds at most
 :data:`CHANGE_PER_BUCKET` entries, numbered from 1; an entry names the collection a write
-moved. A write notes its entry before the revision commits, so a crash in between leaves
-an extra read, never a commit no reader can learn of. A write finds the end of its own
-bucket with a fixed number of probes, so its cost does not grow with the history.
+moved. A write notes its entry after its revision commits, so a reader never moves past a
+note whose write is still pending. A crash between the commit and the note leaves the change
+to the periodic re-read. A write finds the end of its own bucket with a fixed number of
+probes, so its cost does not grow with the history.
 
 A reader asks "what moved since my cursor?". It reads the buckets from its cursor (less
-:data:`CHANGE_LAG_BUCKETS`, so writes stamped with a slightly late clock, or committed after
-an earlier read, are seen again) up to the current bucket, and answers with the collection
-names. Each read examines a bounded number of entries; a cursor further behind than
-:data:`CHANGE_RETENTION_BUCKETS`, or a read that would examine more than :data:`CHANGE_PAGE`
-entries, gets ``resync``.
+:data:`CHANGE_LAG_BUCKETS`, so writes stamped with a slightly late clock are seen again) up to
+the current bucket, and answers with the collection names. Each read examines a bounded number
+of entries; a cursor further behind than :data:`CHANGE_RETENTION_BUCKETS`, or a read that
+would examine more than :data:`CHANGE_PAGE` entries, gets ``resync``.
 
 Entries are not removed, so the log grows with writes, as revisions already do.
 """

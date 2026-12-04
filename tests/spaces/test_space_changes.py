@@ -318,7 +318,7 @@ def test_a_second_replica_over_the_same_store_sees_the_write(spaces: Fixture) ->
     assert advance(second, app, start)["changed"] == ["catalog"]
 
 
-def test_a_write_that_crashes_after_its_note_leaves_a_harmless_extra_change(
+def test_a_write_that_fails_before_its_revision_commits_leaves_no_change(
     spaces: Fixture,
 ) -> None:
     owner = spaces.service(1)
@@ -334,35 +334,29 @@ def test_a_write_that_crashes_after_its_note_leaves_a_harmless_extra_change(
         call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
     spaces.store.before_create = None
 
-    # The note survived the crash, so a reader is not left believing nothing moved.
-    assert advance(owner, app, start)["changed"] == ["catalog"]
+    # A change is noted only after its commit, so nothing is noted for this write.
+    assert advance(owner, app, start)["changed"] == []
     assert call(owner, app, "get", "catalog", id="c1") is None
 
 
-def test_a_reader_that_consumes_a_note_before_its_commit_still_sees_the_change(
-    spaces: Fixture,
-) -> None:
-    """The race that a note-before-commit allows: the reader reads past the note before the
-    write commits. The next read re-checks the bucket the note is in, so the write is reported.
-    """
+def test_a_change_is_noted_only_after_its_revision_commits(spaces: Fixture) -> None:
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
     start = changes(owner, app)["cursor"]
-    seen_mid_write: dict = {}
+    seen_at_note: dict = {}
 
-    def reader_between_note_and_commit(path: str) -> None:
-        if path.startswith("data/catalog/") and path.endswith("00000001.json"):
-            seen_mid_write["answer"] = advance(owner, app, start)
-            seen_mid_write["cursor"] = seen_mid_write["answer"]["cursor"]
+    def check_commit_before_note(path: str) -> None:
+        if "/.changes/" in path:
+            seen_at_note["committed"] = call(owner, app, "get", "catalog", id="c1") is not None
 
-    spaces.store.before_create = reader_between_note_and_commit
+    spaces.store.before_create = check_commit_before_note
     try:
         call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
     finally:
         spaces.store.before_create = None
 
-    assert seen_mid_write["answer"]["changed"] == ["catalog"]
-    assert advance(owner, app, seen_mid_write["cursor"])["changed"] == ["catalog"]
+    assert seen_at_note["committed"] is True
+    assert advance(owner, app, start)["changed"] == ["catalog"]
 
 
 def test_notes_in_one_bucket_are_read_back(tmp_path, clock: list[float]) -> None:
@@ -437,28 +431,26 @@ def test_a_note_retries_past_a_slot_another_writer_took_first(
     )
 
 
-def test_a_write_whose_change_note_loses_every_slot_is_refused_and_can_be_retried(
+def test_a_note_that_loses_every_slot_after_the_commit_does_not_fail_the_write(
     spaces: Fixture,
 ) -> None:
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+    start = changes(owner, app)["cursor"]
 
     def every_slot_taken(path: str) -> None:
         if "/.changes/" in path:
             raise Conflict("slot taken by another writer", reason="concurrent_write")
 
     spaces.store.before_create = every_slot_taken
-    with pytest.raises(Conflict) as refused:
+    try:
         call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
-    spaces.store.before_create = None
+    finally:
+        spaces.store.before_create = None
 
-    assert refused.value.reason == "concurrent_write"
-    # The refused write committed no revision.
-    assert call(owner, app, "get", "catalog", id="c1") is None
-    # Once the slots are free, the same write goes through and is reported.
-    start = changes(owner, app)["cursor"]
-    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
-    assert advance(owner, app, start)["changed"] == ["catalog"]
+    # The write committed; its change is not noted, so the periodic re-read is what delivers it.
+    assert call(owner, app, "get", "catalog", id="c1") is not None
+    assert advance(owner, app, start)["changed"] == []
 
 
 def test_tracking_is_opt_in_so_other_roots_keep_no_change_log(tmp_path) -> None:

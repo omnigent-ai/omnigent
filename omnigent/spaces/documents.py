@@ -104,6 +104,7 @@ import contextlib
 import copy
 import hashlib
 import json
+import logging
 import math
 import posixpath
 import re
@@ -141,6 +142,8 @@ __all__ = [
     "compute_envelope_digest",
     "generate_document_id",
 ]
+
+_log = logging.getLogger(__name__)
 
 FORMAT_VERSION: Final = 1
 
@@ -1017,10 +1020,6 @@ class ImmutableDocumentStore:
         if kind not in _GONE:
             body["value"] = copy.deepcopy(value)
         body["digest"] = compute_envelope_digest(body)
-        if self._changes is not None and kind in _CHANGING:
-            # Noted before the revision commits: a crash in between leaves an entry for a
-            # write that never landed, which costs one extra read.
-            self._changes.note(ref.collection)
         if head is None:
             # Listed in the collection's order before it exists: an entry whose record never
             # got this first revision names no record and pages skip it.
@@ -1037,6 +1036,16 @@ class ImmutableDocumentStore:
             ) from None
         if kind == _CREATE:
             self._index_create(ref, operation_id, number)
+        if self._changes is not None and kind in _CHANGING:
+            # Noted once the revision is committed, so a reader never passes a note whose
+            # write is still pending. A crash in between is covered by the periodic re-read.
+            try:
+                self._changes.note(ref.collection)
+            except Conflict:
+                # The write is committed; its change is left to the periodic re-read.
+                _log.warning(
+                    "could not note a committed change in %s", ref.collection, exc_info=True
+                )
         return self._result(ref, self._parse_revision(ref, body, number))
 
     @contextlib.contextmanager

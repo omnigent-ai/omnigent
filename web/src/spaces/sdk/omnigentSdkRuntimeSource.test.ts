@@ -319,6 +319,25 @@ async function succeedReadsWhileChecksFail(hostPort: FakePort, ticks: number): P
   return succeedReadsWhileChecksFail(hostPort, ticks - 1);
 }
 
+/** Advances in 1 s ticks: every list read fails, and each tick brings a change or a resync. */
+async function failReadsWhileChangesArrive(hostPort: FakePort, ticks: number): Promise<void> {
+  if (ticks === 0) {
+    return;
+  }
+  await vi.advanceTimersByTimeAsync(1_000);
+  const notice =
+    ticks % 2 === 0
+      ? { ...RESYNC_ANSWER, resync: false, changed: ["cards"] }
+      : { ...RESYNC_ANSWER, resync: true, changed: [] };
+  answerLatest(hostPort, "data.v1.changes", { ok: true, result: notice });
+  answerLatest(hostPort, "data.v1.list", {
+    ok: false,
+    error: { code: "UNAVAILABLE", message: "down" },
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  return failReadsWhileChangesArrive(hostPort, ticks - 1);
+}
+
 /** Answers every list read the frame has sent so far with an empty page. */
 async function answerListReads(hostPort: FakePort) {
   for (const request of requestsWithMethod(hostPort, "data.v1.list")) {
@@ -1166,6 +1185,16 @@ describe("omnigent SDK runtime", () => {
 
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(reads + 1);
       });
+      it("keeps a failing watch's retry backoff while changes and resyncs keep arriving", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
+        await answerChangeCheck(hostPort);
+        // Every list read fails. Each second a matching change or a resync arrives.
+        await failReadsWhileChangesArrive(hostPort, 15);
+
+        // Backed-off retries (2 s, 4 s, 8 s after each failure) make at most four reads in 15 s.
+        expect(requestsWithMethod(hostPort, "data.v1.list").length).toBeLessThanOrEqual(4);
+      });
+
       it("keeps the 60 s safety read while every change check fails and every list read succeeds", async () => {
         client.data.collection("cards").watch(() => undefined, { intervalMs: 120_000 });
         await answerChangeCheck(hostPort);

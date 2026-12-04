@@ -694,6 +694,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             dirty = true;
             return;
           }
+          dirty = false;
           inFlight = true;
           controller = new AbortController();
           call('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, undefined, true).then(
@@ -744,10 +745,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               emit();
               if (terminal) {
                 stopAfterTerminalError();
-              } else if (dirty) {
-                dirty = false;
-                poll();
               } else {
+                // A change that arrived meanwhile is read at the retry, not before it.
                 schedule(Math.min(intervalMs * Math.pow(2, failures), LIMITS.maxWatchBackoffMs));
               }
             }
@@ -765,6 +764,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           deferred: false,
           poll: function () {
             if (stopped) {
+              return;
+            }
+            // A failing watch reads at its retry, so a change only marks it to be read then.
+            if (failures > 0) {
+              dirty = true;
               return;
             }
             clearTimeout(timer);
