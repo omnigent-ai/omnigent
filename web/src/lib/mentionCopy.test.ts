@@ -23,19 +23,33 @@ afterEach(() => {
 });
 
 describe("mention copy matching and invalidation", () => {
-  const record = { copiedText: "Ask\n@Planning session", text: "Ask @Planning session", chips: [] };
+  const record = {
+    copiedText: "Ask\n@Planning\u00a0session",
+    text: "Ask @Planning\u00a0session",
+    chips: [],
+  };
+  const normalized = {
+    ...record,
+    copiedText: "Ask\n@Planning session",
+    text: "Ask @Planning session",
+  };
 
   it.each([
     ["Ask\r\n@Planning session", true],
-    ["Ask\r@Planning session", true],
+    ["Ask\r@Planning\u00a0session", true],
     ["Ask @Planning session", false],
     ["Ask\n@Planning  session", false],
     ["Ask\n@Planning\tsession", false],
     ["Ask\n@Planningsession", false],
   ])("matches only normalized line endings and NBSP in %s", (text, matches) => {
     rememberMentionCopy(record);
-    expect(matchMentionCopy(record.copiedText)).toBe(record);
-    expect(matchMentionCopy(text)).toBe(matches ? record : null);
+    expect(matchMentionCopy(record.copiedText)).toEqual(normalized);
+    expect(matchMentionCopy(text)).toEqual(matches ? normalized : null);
+  });
+
+  it("normalizes recorded line endings before matching", () => {
+    rememberMentionCopy({ ...record, copiedText: "Ask\r\n@Planning session" });
+    expect(matchMentionCopy("Ask\n@Planning session")).toEqual(normalized);
   });
 
   it.each(["copy", "cut"])("clears a later unrecorded %s even when propagation stops", (type) => {
@@ -46,7 +60,7 @@ describe("mention copy matching and invalidation", () => {
     document.body.append(parent);
     parent.addEventListener(type, (event) => event.stopImmediatePropagation(), true);
     rememberMentionCopy(record);
-    expect(matchMentionCopy(record.copiedText)).toBe(record);
+    expect(matchMentionCopy(record.copiedText)).toEqual(normalized);
     target.dispatchEvent(new Event(type, { bubbles: true }));
     expect(matchMentionCopy(record.copiedText)).toBeNull();
   });
@@ -80,7 +94,7 @@ describe("mention copy matching and invalidation", () => {
         },
       );
       rememberMentionCopy(record);
-      expect(matchMentionCopy(record.copiedText)).toBe(record);
+      expect(matchMentionCopy(record.copiedText)).toEqual(normalized);
       const pending = copy(record.copiedText);
       expect(write).toHaveBeenCalledOnce();
       expect(matchMentionCopy(record.copiedText)).toBeNull();
@@ -88,10 +102,10 @@ describe("mention copy matching and invalidation", () => {
       document.body.append(target);
       target.addEventListener("copy", () => rememberMentionCopy(record));
       target.dispatchEvent(new Event("copy", { bubbles: true }));
-      expect(matchMentionCopy(record.copiedText)).toBe(record);
+      expect(matchMentionCopy(record.copiedText)).toEqual(normalized);
       finish();
       await pending;
-      expect(matchMentionCopy(record.copiedText)).toBe(record);
+      expect(matchMentionCopy(record.copiedText)).toEqual(normalized);
     },
   );
 });

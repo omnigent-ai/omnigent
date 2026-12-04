@@ -25,6 +25,7 @@ import {
 import { useArchivedSessions } from "./useScopeCache";
 import { useAgentCatalog, useAvailableAgents, useSessionAgents } from "./useAvailableAgents";
 import { useDirectorySessions } from "./useDirectorySessions";
+import { useFindSessionMention } from "./useSessionMentionEntries";
 
 const viewer = vi.hoisted(() => ({ id: null as string | null }));
 vi.mock("./useViewerId", () => ({ useViewerId: () => viewer.id }));
@@ -91,6 +92,36 @@ it("shares the two scope requests across consumers and includes old pins once", 
   expect(result.current.data.inboxCount).toBe(4);
   await act(async () => result.current.data.registerFolder("project", null));
   expect(result.current.data.inboxCount).toBe(3);
+});
+
+it("reads loaded session updates without rerendering the mention lookup", async () => {
+  let renders = 0;
+  const { result } = renderHook(
+    () => {
+      renders += 1;
+      return useFindSessionMention(null);
+    },
+    { wrapper },
+  );
+  expect(result.current("mine")).toBeUndefined();
+  await waitFor(() => expect(result.current("mine")?.title).toBe("mine"));
+  act(() => {
+    client.setQueryData<ScopeCacheData>(
+      ["conversations", "", false, null, "mine"],
+      (data) =>
+        data && {
+          ...data,
+          pages: data.pages.map((page) => ({
+            ...page,
+            data: page.data.map((item) =>
+              item.id === "mine" ? { ...item, title: "Updated" } : item,
+            ),
+          })),
+        },
+    );
+  });
+  await waitFor(() => expect(result.current("mine")?.title).toBe("Updated"));
+  expect(renders).toBe(1);
 });
 
 it("excludes cached shared rows when disabled and keeps inbox policy separate", async () => {

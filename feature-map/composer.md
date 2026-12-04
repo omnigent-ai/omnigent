@@ -31,8 +31,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   sessions, a new-session handoff, a recovered send) keeps its tray files, and
   chips come back as plain `@name` text. Session and file mentions copied from a
   user message or the editor restore in this tab when the pasted text matches
-  exactly (except line endings and nonbreaking spaces); changed text, a later
-  copy without mentions in this tab, or pasting in another tab stays plain.
+  exactly (except line endings and nonbreaking spaces); a later copy in this
+  window replaces the record, sessions not loaded in the sidebar or the
+  destination's children stay plain, and records do not cross tabs. Copies
+  outside this window, including other apps, iframes, the Electron
+  browser pane and native Electron writes, are not observed, so identical text
+  can still restore the recorded chips.
 - `reply-quote-cards`: with the CodeMirror editor (see `codemirror-input`),
   selecting text in a chat message and choosing **Reply** quotes it in the main
   chat's one editor, each quote a card on a line of its own. Arrow keys step over a card, and the caret never rests on one. Backspace

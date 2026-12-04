@@ -38,6 +38,7 @@ import type * as ChatStoreModule from "@/store/chatStore";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 import type * as UseConversationsModule from "@/hooks/useConversations";
+import type * as UseSidebarDataModule from "@/hooks/useSidebarData";
 import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import { gridCellComposerKey, useChatStore, type ChatState } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
@@ -111,6 +112,7 @@ const mentionListing = vi.hoisted(() => ({
   rootLoading: false,
   environmentLoading: false,
   searchHits: [] as unknown[],
+  loadedSessions: [] as unknown[],
   declaredHarnesses: new Set<string>(["claude-sdk"]),
   workspaceQueries: [] as { owner?: string; enabled?: boolean }[],
   environmentQueries: [] as { owner?: string; enabled?: boolean }[],
@@ -119,6 +121,13 @@ const mentionListing = vi.hoisted(() => ({
   childOwners: [] as unknown[],
   searchEnabled: [] as boolean[],
   catalogEnabled: [] as boolean[],
+}));
+vi.mock("@/hooks/useSidebarData", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseSidebarDataModule>()),
+  useLoadedConversationsGetter: () => () => ({
+    rows: mentionListing.loadedSessions as UseConversationsModule.Conversation[],
+    isLoading: false,
+  }),
 }));
 vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
   ...(await importOriginal<typeof UseWorkspaceChangedFilesModule>()),
@@ -3470,6 +3479,7 @@ describe("grid cell @-mention picker", () => {
     mentionListing.rootEntries = [src, readme];
     mentionListing.rootLoading = false;
     mentionListing.searchHits = [fixSession];
+    mentionListing.loadedSessions = [fixSession];
     mentionListing.declaredHarnesses = new Set(["claude-sdk"]);
     mentionListing.workspaceQueries = [];
     mentionListing.environmentQueries = [];
@@ -3482,6 +3492,7 @@ describe("grid cell @-mention picker", () => {
   });
   afterEach(() => {
     clearSessionDrafts();
+    mentionListing.loadedSessions = [];
     resetCodeMirrorComposerLoadForTests();
   });
 
@@ -3806,7 +3817,7 @@ describe("grid cell @-mention picker", () => {
     expect(mentionListing.workspaceQueries.some((query) => query.enabled === true)).toBe(false);
   });
 
-  it("pastes a copied prompt back in a grid cell with its session tag as a chip, and sends its marker", async () => {
+  it("restores a session tag in a grid cell and sends its marker", async () => {
     resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
     // The copied text's chip covers "@Fix CI"; the space after it stays plain text.
     const copied = "@Fix CI ";
@@ -3853,7 +3864,6 @@ describe("grid cell @-mention picker", () => {
 
   it("pastes a copied prompt back as plain text in a side chat outside a grid cell", async () => {
     resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
-    // The same record restores a session chip in a grid cell; a plain side chat keeps the text.
     const copied = "@Fix CI ";
     rememberMentionCopy({
       copiedText: copied,

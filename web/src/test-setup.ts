@@ -22,7 +22,7 @@ afterEach(() => {
   pollFocus.resetGitHubPollFocusForTests();
   pollIdle.resetGitHubPollIdleForTests();
   // The copy record is module state too, so a copy never reaches the next test.
-  mentionCopy.rememberMentionCopy(null);
+  mentionCopy.clearMentionCopy();
 });
 
 // Tooltip surfaces intentionally wait 1s; leave enough margin for async queries

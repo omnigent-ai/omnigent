@@ -1,4 +1,5 @@
-/** Only chips recorded in this tab can be restored, and only for the recorded plain text. */
+// Only chips recorded in this tab can be restored, and only for the recorded plain text.
+
 export interface MentionCopyChip {
   start: number;
   end: number;
@@ -6,15 +7,22 @@ export interface MentionCopyChip {
 }
 
 export interface MentionCopyRecord {
+  /** Normalized text/plain placed on the clipboard. */
   copiedText: string;
+  /** Clean text to insert, with chip offsets into it. */
   text: string;
   chips: MentionCopyChip[];
 }
 
 let latestCopy: MentionCopyRecord | null = null;
+const normalizeCopy = (text: string) => text.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
 
-export function rememberMentionCopy(record: MentionCopyRecord | null): void {
-  latestCopy = record;
+export function rememberMentionCopy(record: MentionCopyRecord): void {
+  latestCopy = {
+    ...record,
+    copiedText: normalizeCopy(record.copiedText),
+    text: record.text.replace(/\u00a0/g, " "),
+  };
 }
 
 export function clearMentionCopy(): void {
@@ -27,12 +35,8 @@ if (typeof window !== "undefined") {
   window.addEventListener("cut", clearMentionCopy, true);
 }
 
-const normalizeCopy = (text: string) => text.replace(/\r\n?/g, "\n").replace(/ /g, " ");
-
 export function matchMentionCopy(text: string): MentionCopyRecord | null {
-  return latestCopy && normalizeCopy(text) === normalizeCopy(latestCopy.copiedText)
-    ? latestCopy
-    : null;
+  return latestCopy && normalizeCopy(text) === latestCopy.copiedText ? latestCopy : null;
 }
 
 // Chrome adds whitespace around inline-flex pills; count the other characters to map DOM offsets.
@@ -148,11 +152,7 @@ export function transcriptMentionCopy(
 
 export function recordTranscriptMentionCopy(container: Element): void {
   const selection = window.getSelection();
-  if (!selection || selection.isCollapsed || selection.rangeCount !== 1) {
-    clearMentionCopy();
-    return;
-  }
-  rememberMentionCopy(
-    transcriptMentionCopy(selection.toString(), selection.getRangeAt(0), container),
-  );
+  if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return;
+  const record = transcriptMentionCopy(selection.toString(), selection.getRangeAt(0), container);
+  if (record) rememberMentionCopy(record);
 }
