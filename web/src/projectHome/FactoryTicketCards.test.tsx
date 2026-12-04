@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Ticket } from "@/lib/factoryApi";
-import { TicketCards } from "./FactoryTicketCards";
+import { TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 
 afterEach(cleanup);
 
@@ -61,10 +61,24 @@ describe("TicketCards", () => {
   });
 
   it("highlights related cards on both hover and keyboard focus", () => {
-    renderCards([
-      ticket("one", { title: "Parent ticket", related_ids: ["two"] }),
-      ticket("two", { title: "Related ticket" }),
-    ]);
+    render(
+      <MemoryRouter>
+        <TicketCardRelationsProvider>
+          <TicketCards
+            tickets={[ticket("one", { title: "Parent ticket", related_ids: ["two"] })]}
+            unread={[]}
+            selectedTicketId={null}
+            emptyLabel="No parent"
+          />
+          <TicketCards
+            tickets={[ticket("two", { title: "Related ticket" })]}
+            unread={[]}
+            selectedTicketId={null}
+            emptyLabel="No relation"
+          />
+        </TicketCardRelationsProvider>
+      </MemoryRouter>,
+    );
     const parent = screen.getByRole("link", { name: "Open ticket: Parent ticket" });
     const related = screen.getByRole("link", { name: "Open ticket: Related ticket" });
 

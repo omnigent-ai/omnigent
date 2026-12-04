@@ -51,7 +51,7 @@ import { FactoryProjectActions } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
-import { TicketCard, TicketCards } from "./FactoryTicketCards";
+import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { LaneTabs } from "./LaneTabs";
 import { useProjectComposerStore } from "./ProjectHomeHeader";
@@ -273,42 +273,44 @@ function FactoryProjectHome({
           expanded ? "hidden" : ticketId !== null ? "hidden md:flex" : "flex",
         )}
       >
-        <FactoryTicketBoard
-          projectId={projectId}
-          projectName={projectName}
-          stages={stages}
-          initialStageId={initialStageId}
-          canEdit={canEditBoard(level)}
-          groupings={ticketGroupings(settings.data)}
-          groupingsReported={settings.data.ticket_filter_groups !== undefined}
-          searchQuery={searchQuery}
-          selectedTicketId={ticketId}
-          betaViews={
-            settings.data.beta_available === true ? (
-              <>
-                <FactoryProjectSpend projectId={projectId} />
-                <FactoryProjectInsights projectId={projectId} />
-              </>
-            ) : null
-          }
-          teamButton={
-            <FactoryTeamButton
-              projectId={projectId}
-              projectName={projectName}
-              settings={settings.data}
-              access={teamAccess(owner, level)}
-            />
-          }
-          shareButton={
-            <FactoryShareButton
-              projectId={projectId}
-              projectName={projectName}
-              owner={owner}
-              level={level}
-            />
-          }
-          overlayClearance={overlayClearance}
-        />
+        <TicketCardRelationsProvider>
+          <FactoryTicketBoard
+            projectId={projectId}
+            projectName={projectName}
+            stages={stages}
+            initialStageId={initialStageId}
+            canEdit={canEditBoard(level)}
+            groupings={ticketGroupings(settings.data)}
+            groupingsReported={settings.data.ticket_filter_groups !== undefined}
+            searchQuery={searchQuery}
+            selectedTicketId={ticketId}
+            betaViews={
+              settings.data.beta_available === true ? (
+                <>
+                  <FactoryProjectSpend projectId={projectId} />
+                  <FactoryProjectInsights projectId={projectId} />
+                </>
+              ) : null
+            }
+            teamButton={
+              <FactoryTeamButton
+                projectId={projectId}
+                projectName={projectName}
+                settings={settings.data}
+                access={teamAccess(owner, level)}
+              />
+            }
+            shareButton={
+              <FactoryShareButton
+                projectId={projectId}
+                projectName={projectName}
+                owner={owner}
+                level={level}
+              />
+            }
+            overlayClearance={overlayClearance}
+          />
+        </TicketCardRelationsProvider>
         {composer}
       </div>
       {ticketId !== null && (

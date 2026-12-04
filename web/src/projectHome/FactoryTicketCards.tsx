@@ -1,4 +1,11 @@
-import { useState, type ComponentProps, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useMemo,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { useDraggable } from "@dnd-kit/core";
 import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
@@ -24,6 +31,30 @@ export interface TicketCardsProps {
   emptyAction?: ReactNode;
 }
 
+interface TicketCardRelations {
+  hovered: Ticket | null;
+  setHovered: (ticket: Ticket | null) => void;
+  focused: Ticket | null;
+  setFocused: (ticket: Ticket | null) => void;
+}
+
+const TicketCardRelationsContext = createContext<TicketCardRelations | null>(null);
+
+/** Shares hover and focus relations between cards in different stage lanes. */
+export function TicketCardRelationsProvider({ children }: { children: ReactNode }) {
+  const [hovered, setHovered] = useState<Ticket | null>(null);
+  const [focused, setFocused] = useState<Ticket | null>(null);
+  const relations = useMemo(
+    () => ({ hovered, setHovered, focused, setFocused }),
+    [hovered, focused],
+  );
+  return (
+    <TicketCardRelationsContext.Provider value={relations}>
+      {children}
+    </TicketCardRelationsContext.Provider>
+  );
+}
+
 /** A lane or grouped cell's cards, with presentation shared by every board view. */
 export function TicketCards({
   tickets,
@@ -36,16 +67,16 @@ export function TicketCards({
   emptyLabel,
   emptyAction,
 }: TicketCardsProps) {
-  const [hoveredId, setHoveredId] = useState<string | null>(null);
-  const [focusedId, setFocusedId] = useState<string | null>(null);
-  const activeId = hoveredId ?? focusedId;
-  const activeTicket = tickets.find((ticket) => ticket.id === activeId);
-  const relatedIds = new Set(activeTicket?.related_ids ?? []);
-  if (activeId !== null) {
-    for (const ticket of tickets) {
-      if (ticket.related_ids?.includes(activeId)) relatedIds.add(ticket.id);
-    }
-  }
+  const sharedRelations = useContext(TicketCardRelationsContext);
+  const [localHovered, setLocalHovered] = useState<Ticket | null>(null);
+  const [localFocused, setLocalFocused] = useState<Ticket | null>(null);
+  const relations = sharedRelations ?? {
+    hovered: localHovered,
+    setHovered: setLocalHovered,
+    focused: localFocused,
+    setFocused: setLocalFocused,
+  };
+  const activeTicket = relations.hovered ?? relations.focused;
   if (tickets.length === 0) {
     return (
       <div className="flex flex-col items-start gap-1">
@@ -62,9 +93,13 @@ export function TicketCards({
           unread: unread.includes(ticket.id),
           cancelled,
           selected: ticket.id === selectedTicketId,
-          related: relatedIds.has(ticket.id),
-          onHover: setHoveredId,
-          onFocus: setFocusedId,
+          related:
+            activeTicket !== null &&
+            activeTicket.id !== ticket.id &&
+            (activeTicket.related_ids?.includes(ticket.id) === true ||
+              ticket.related_ids?.includes(activeTicket.id) === true),
+          onHover: relations.setHovered,
+          onFocus: relations.setFocused,
         };
         return (
           <li key={ticket.id}>
@@ -118,8 +153,8 @@ export interface TicketCardProps {
   cancelled: boolean;
   selected: boolean;
   related?: boolean;
-  onHover?: (id: string | null) => void;
-  onFocus?: (id: string | null) => void;
+  onHover?: (ticket: Ticket | null) => void;
+  onFocus?: (ticket: Ticket | null) => void;
   linkRef?: (element: HTMLElement | null) => void;
   linkProps?: Omit<ComponentProps<"a">, "ref" | "href">;
   dragging?: boolean;
@@ -148,9 +183,9 @@ export function TicketCard({
       data-testid="factory-ticket-card"
       data-cancelled={cancelled ? "" : undefined}
       data-related-highlight={related || undefined}
-      onMouseEnter={() => onHover?.(ticket.id)}
+      onMouseEnter={() => onHover?.(ticket)}
       onMouseLeave={() => onHover?.(null)}
-      onFocus={() => onFocus?.(ticket.id)}
+      onFocus={() => onFocus?.(ticket)}
       onBlur={() => onFocus?.(null)}
       className={cn(
         "flex flex-col gap-2 rounded-xl border bg-card p-3 text-left shadow-xs outline-none transition-colors",
