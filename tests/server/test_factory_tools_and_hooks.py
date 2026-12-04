@@ -19,7 +19,8 @@ from fastapi import FastAPI
 
 from omnigent.db.account_authority import account_authority_scope, current_account_user
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.entities import Conversation, MessageData, NewConversationItem
+from omnigent.entities import Conversation
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import tools as beta_tools
 from omnigent.factory.notifications import FactoryNotifications
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
@@ -556,10 +557,7 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         EventActor,
         notification_batch,
     )
-    from omnigent.stores.conversation_store import (
-        PENDING_INPUT_RESPONSE_ID,
-        PROJECT_IDENTITY_LABEL_KEY,
-    )
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
     class OwnerFlags(FeatureFlags):
         def enabled(self, feature: Feature) -> bool:
@@ -639,59 +637,36 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         await replica.run_pass()
         assert delivered == [mention_handoff, creation_digest]
 
-        # Exercise the real Factory adapter with a reachable router and a full saved queue.
+        # Keep the adapter's retry contract here; real capacity is tested at the service layer.
         monkeypatch.setattr(worker, "_deliver", actual_deliver)
         monkeypatch.setattr(app.state, "tunnel_registry", {"factory-runner": object()})
         inputs = app.state.session_inputs
         assert inputs is not None
+        enqueue = inputs.enqueue
 
-        async def hold(*_args):
-            await asyncio.Future()
+        async def refuse(*_args, **_kwargs):
+            raise OmnigentError("Input was not saved", code=ErrorCode.CONFLICT)
 
-        monkeypatch.setattr(inputs, "dispatch", hold)
-        store.append(
-            session.id,
-            [
-                NewConversationItem(
-                    type="message",
-                    response_id=PENDING_INPUT_RESPONSE_ID,
-                    stable_id=f"{number:032x}",
-                    status="in_progress",
-                    data=MessageData(
-                        role="user", content=[{"type": "input_text", "text": "Waiting"}]
-                    ),
-                )
-                for number in range(100)
-            ],
-        )
+        monkeypatch.setattr(inputs, "enqueue", refuse)
         waiting = factory.tickets.create_ticket(
             project_id,
-            title="Wait for capacity",
+            title="Wait for acceptance",
             description="",
             stage_id="open",
             actor=EventActor(None),
-            payload={"title": "Wait for capacity"},
+            payload={"title": "Wait for acceptance"},
         )
         await worker.run_pass()
         [event] = factory.tickets.list_events(project_id, waiting.id).items
         assert event.notification_state == NOTIFICATION_BATCH_PENDING
         batch = notification_batch(event)
         assert store.get_item(session.id, batch.input_id) is None
-        assert len(store.list_pending_inputs(session.id)) == 100
-        store.append(
-            session.id,
-            [
-                NewConversationItem(
-                    type="message",
-                    response_id="received",
-                    stable_id="0" * 32,
-                    replaces_pending_id="0" * 32,
-                    data=MessageData(
-                        role="user", content=[{"type": "input_text", "text": "Waiting"}]
-                    ),
-                )
-            ],
-        )
+
+        async def hold(*_args):
+            await asyncio.Future()
+
+        monkeypatch.setattr(inputs, "enqueue", enqueue)
+        monkeypatch.setattr(inputs, "dispatch", hold)
         retry = FactoryNotifications(factory, actual_deliver, batch_writes_enabled=lambda: True)
         await retry.run_pass()
         [settled] = factory.tickets.list_events(project_id, waiting.id).items
