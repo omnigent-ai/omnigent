@@ -11,7 +11,6 @@ import logging
 import random
 import re
 import threading
-import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -25,7 +24,7 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 import omnigent
 from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
 from omnigent.db.utils import get_or_create_engine
-from omnigent.factory.beta import hooks, kinds, routes, tools, workers
+from omnigent.factory.beta import cost, hooks, kinds, routes, tools, workers
 from omnigent.factory.beta.cost import total_key
 from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.memory import (
@@ -271,16 +270,20 @@ def test_beta_routes_stay_out_of_the_public_api_reference(
 
 @pytest.mark.asyncio
 async def test_the_spend_route_needs_read_access_and_returns_integer_micros(
-    make: Any, db_uri: str
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, client, project, _ = await make("factory", opted_in=True, people=True)
+    clock = FakeClock()
+    clock.now = day_of(clock.now) * 86_400
+    monkeypatch.setattr(cost.time, "time", clock)
+    monkeypatch.setattr(app.state.factory.beta, "_clock", clock)
     url = f"/v1/projects/{project}/factory/beta/spend"
     bob = {"X-Forwarded-Email": BOB}
     assert (await client.get(url, headers=bob)).status_code == 404
     entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
     assert entity is not None
     SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
-    key = total_key(day_of(time.time()), "root")
+    key = total_key(day_of(clock.now), "root")
     app.state.factory.beta.add_to_totals(project, "cost_day", {key: 123}, field="micros")
     response = await client.get(url, headers=bob)
     assert response.status_code == 200

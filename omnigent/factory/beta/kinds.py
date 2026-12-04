@@ -216,8 +216,7 @@ DOC_KINDS: dict[str, DocKind] = {
     "merged_prs_refresh": DocKind(code=113, cap=1, key=key_format(literal("refresh"))),
 }
 
-#: Feature event streams by name. Code 101 stays reserved: it held cost deltas, before
-#: ``cost_day`` documents kept the totals in place. Never give it to another stream.
+#: Feature event streams by name. Code 101 is retired; never reuse it.
 EVENT_STREAMS: dict[str, EventStream] = {
     "usage": EventStream(code=100, ttl_days=30),
     "slack_audit": EventStream(code=102, ttl_days=90),
