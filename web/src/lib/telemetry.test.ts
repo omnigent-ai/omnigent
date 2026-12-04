@@ -1,3 +1,5 @@
+import { render } from "@testing-library/react";
+import { createElement, StrictMode, useLayoutEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 // Mock the OpenTelemetry SDK so the test is deterministic and free of
@@ -5,8 +7,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 // hoisted `vi.mock` factories run.
 const m = vi.hoisted(() => {
   const register = vi.fn();
+  const span = { end: vi.fn(), setAttribute: vi.fn() };
   return {
     register,
+    span,
+    startSpan: vi.fn(() => span),
     registerInstrumentations: vi.fn(),
     // Constructor-style mock (normal function, not arrow) so `new
     // WebTracerProvider(...)` works and exposes `.register`.
@@ -21,6 +26,10 @@ const m = vi.hoisted(() => {
     resourceFromAttributes: vi.fn(() => ({})),
   };
 });
+
+vi.mock("@opentelemetry/api", () => ({
+  trace: { getTracer: () => ({ startSpan: m.startSpan }) },
+}));
 
 vi.mock("@opentelemetry/instrumentation", () => ({
   registerInstrumentations: m.registerInstrumentations,
@@ -104,4 +113,51 @@ describe("initBrowserTelemetry", () => {
       url: "http://localhost:4318/v1/traces",
     });
   });
+});
+
+describe("boot tracing", () => {
+  it("does not create boot spans without the opt-in provider", async () => {
+    vi.stubEnv("VITE_OTEL_EXPORTER_OTLP_ENDPOINT", "");
+    const telemetry = await import("./telemetry");
+    telemetry.initBrowserTelemetry();
+    telemetry.startBrowserFirstCommit()();
+    telemetry.startBrowserBootProbe("identity")("timeout");
+    expect(m.startSpan).not.toHaveBeenCalled();
+  });
+
+  it("measures navigation to first commit and ignores repeated layout effects", async () => {
+    vi.stubEnv("VITE_OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318");
+    const telemetry = await import("./telemetry");
+    telemetry.initBrowserTelemetry();
+    const committed = telemetry.startBrowserFirstCommit();
+    expect(m.startSpan).toHaveBeenCalledWith("ui.boot.first_commit", {
+      startTime: performance.timeOrigin,
+    });
+    expect(m.span.end).not.toHaveBeenCalled();
+    function Shell() {
+      useLayoutEffect(committed, []);
+      return null;
+    }
+    render(createElement(StrictMode, null, createElement(Shell)));
+    expect(m.span.end).toHaveBeenCalledTimes(1);
+    expect(m.WebTracerProvider).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["identity", "server_info"] as const)(
+    "records only the %s deadline outcome",
+    async (probe) => {
+      vi.stubEnv("VITE_OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318");
+      const telemetry = await import("./telemetry");
+      telemetry.initBrowserTelemetry();
+      const finished = telemetry.startBrowserBootProbe(probe);
+      expect(m.startSpan).toHaveBeenCalledWith("ui.boot.probe", {
+        attributes: { "boot.probe": probe },
+      });
+      expect(m.span.end).not.toHaveBeenCalled();
+      finished("timeout");
+      finished("resolved");
+      expect(m.span.setAttribute).toHaveBeenCalledExactlyOnceWith("boot.outcome", "timeout");
+      expect(m.span.end).toHaveBeenCalledTimes(1);
+    },
+  );
 });

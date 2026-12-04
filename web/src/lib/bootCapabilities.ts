@@ -35,35 +35,49 @@ export function isBootFallbackInfo(info: ServerInfo | "loading"): boolean {
 /** How long a boot probe may stall before its fallback stands in. */
 export const BOOT_PROBE_TIMEOUT_MS = 1500;
 
+export type BootProbeOutcome = "resolved" | "rejected" | "timeout";
+
 /**
- * Race a boot probe against a timeout so first paint never waits on a
- * stalled server: whichever settles first wins, and `fallback` stands in
- * when the probe is too slow. The timer is cleared once the probe settles
- * so a fast boot doesn't leave a pending handle behind (which would hold
- * the event loop open in tests).
+ * Return the probe or its deadline fallback, observing only the winning outcome.
+ * A resolved probe may contain a caller-handled failure, so it is not an HTTP
+ * success signal. Late results remain available through the original promise.
  */
 export function withBootTimeout<T>(
   settled: Promise<T>,
   fallback: T,
   timeoutMs = BOOT_PROBE_TIMEOUT_MS,
+  onOutcome?: (outcome: BootProbeOutcome) => void,
 ): Promise<T> {
   let timeout: ReturnType<typeof setTimeout>;
-  const timer = new Promise<T>((resolve) => {
-    timeout = setTimeout(() => resolve(fallback), timeoutMs);
+  const timer = new Promise<{ value: T; outcome: BootProbeOutcome }>((resolve) => {
+    timeout = setTimeout(() => resolve({ value: fallback, outcome: "timeout" }), timeoutMs);
   });
   void settled.then(
     () => clearTimeout(timeout),
     () => clearTimeout(timeout),
   );
-  return Promise.race([settled, timer]);
+  return Promise.race([
+    settled.then((value) => ({ value, outcome: "resolved" as const })),
+    timer,
+  ]).then(
+    ({ value, outcome }) => {
+      onOutcome?.(outcome);
+      return value;
+    },
+    (error: unknown) => {
+      onOutcome?.("rejected");
+      throw error;
+    },
+  );
 }
 
 export function createBootServerInfo(
   settled: Promise<ServerInfo>,
   timeoutMs = BOOT_PROBE_TIMEOUT_MS,
+  onOutcome?: (outcome: BootProbeOutcome) => void,
 ): { initial: Promise<ServerInfo>; settled: Promise<ServerInfo> } {
   return {
-    initial: withBootTimeout(settled, SERVER_INFO_OFFLINE_FALLBACK, timeoutMs),
+    initial: withBootTimeout(settled, SERVER_INFO_OFFLINE_FALLBACK, timeoutMs, onOutcome),
     settled,
   };
 }

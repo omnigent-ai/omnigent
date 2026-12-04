@@ -12,6 +12,8 @@
 // is a no-op — no provider, no patched fetch, zero overhead — so production
 // builds without a collector are unaffected.
 
+import { trace } from "@opentelemetry/api";
+import type { BootProbeOutcome } from "./bootCapabilities";
 import { ZoneContextManager } from "@opentelemetry/context-zone";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";
 import { registerInstrumentations } from "@opentelemetry/instrumentation";
@@ -77,4 +79,35 @@ export function initBrowserTelemetry(): void {
  */
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Navigation start to the first React layout effect; this is not a paint or app-ready signal. */
+export function startBrowserFirstCommit(): () => void {
+  if (!initialized) return () => {};
+  const span = trace.getTracer("omni-web.boot").startSpan("ui.boot.first_commit", {
+    startTime: performance.timeOrigin,
+  });
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    span.end();
+  };
+}
+
+/** Probe invocation to its deadline result. Resolved includes the caller's handled failures. */
+export function startBrowserBootProbe(
+  probe: "identity" | "server_info",
+): (outcome: BootProbeOutcome) => void {
+  if (!initialized) return () => {};
+  const span = trace.getTracer("omni-web.boot").startSpan("ui.boot.probe", {
+    attributes: { "boot.probe": probe },
+  });
+  let ended = false;
+  return (outcome) => {
+    if (ended) return;
+    ended = true;
+    span.setAttribute("boot.outcome", outcome);
+    span.end();
+  };
 }
