@@ -52,6 +52,57 @@ def test_store_keeps_only_enumerated_fields_and_prunes_old_events(db_uri: str) -
     ] == ["message.sent"]
 
 
+def test_cost_reads_return_only_the_asked_sessions_turns(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores import usage_event_store
+
+    # Small batches, so the session filter spans several queries.
+    monkeypatch.setattr(usage_event_store, "_SESSION_BATCH", 2)
+    store = UsageEventStore(db_uri)
+    sessions = [f"{index:x}" * 32 for index in range(1, 6)]
+    for at, session_id in enumerate(sessions, start=100):
+        store.record(
+            "cost.recorded",
+            project_id=PROJECT,
+            session_id=session_id,
+            props={"micros": at},
+            created_at=at,
+        )
+    # Not counted: no session, another event name, another project, before the window.
+    store.record("cost.recorded", project_id=PROJECT, props={"micros": 9}, created_at=200)
+    store.record("message.sent", project_id=PROJECT, session_id=sessions[0], created_at=200)
+    store.record(
+        "cost.recorded",
+        project_id="c" * 32,
+        session_id=sessions[0],
+        props={"micros": 9},
+        created_at=200,
+    )
+    store.record(
+        "cost.recorded",
+        project_id=PROJECT,
+        session_id=sessions[1],
+        props={"micros": 9},
+        created_at=5,
+    )
+    # A turn whose cost wasn't recorded counts as 0.
+    store.record("cost.recorded", project_id=PROJECT, session_id=sessions[4], created_at=300)
+
+    assert store.sessions_with_events(PROJECT, "cost.recorded", since_epoch=50) == set(sessions)
+    assert store.sessions_with_events(PROJECT, "cost.recorded", since_epoch=104) == {sessions[4]}
+    every = store.session_micros(PROJECT, "cost.recorded", since_epoch=50)
+    assert sorted(every) == sorted(
+        [(session_id, at, at) for at, session_id in enumerate(sessions, start=100)]
+        + [(sessions[4], 300, 0)]
+    )
+    asked = [sessions[0], sessions[2], sessions[3], sessions[2]]
+    assert sorted(
+        store.session_micros(PROJECT, "cost.recorded", since_epoch=50, session_ids=asked)
+    ) == [(sessions[0], 100, 100), (sessions[2], 102, 102), (sessions[3], 103, 103)]
+    assert store.session_micros(PROJECT, "cost.recorded", since_epoch=50, session_ids=[]) == []
+
+
 async def test_recording_points_feed_telemetry(
     multi_user_client: httpx.AsyncClient,  # noqa: F811 - imported fixture
     multi_user_app: FastAPI,  # noqa: F811 - imported fixture

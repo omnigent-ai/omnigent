@@ -244,17 +244,13 @@ def attributed_ticket_spend(
     since = day_start(since_day)
     activity = tickets.session_ticket_events(project_id, user_id=user_id, since_epoch=since)
     links = tickets.ticket_session_links(project_id, user_id=user_id)
-    turns = (
-        []
+    # Which sessions logged turn costs; only the ticket's root families' turns are read below.
+    costed = (
+        set()
         if usage is None
-        else [
-            (event.session_id, event.created_at, int((event.props or {}).get("micros") or 0))
-            for event in usage.events(project_id, since_epoch=since, names=(COST_EVENT,))
-            if event.session_id
-        ]
+        else usage.sessions_with_events(project_id, COST_EVENT, since_epoch=since)
     )
-    sessions = {session_id for _, session_id, _ in [*activity, *links]} | set(linked)
-    sessions.update(session_id for session_id, _, _ in turns)
+    sessions = {session_id for _, session_id, _ in [*activity, *links]} | set(linked) | costed
     found = conversations.get_conversations(sorted(sessions)) if sessions else {}
     root_of = {
         session_id: conversation.root_conversation_id or session_id
@@ -275,6 +271,13 @@ def attributed_ticket_spend(
         )
         if root_id in touched
     ]
+    # Turns only split recorded spend, so without spend rows there's nothing to read.
+    family = [session_id for session_id in costed if root(session_id) in touched]
+    turns = (
+        usage.session_micros(project_id, COST_EVENT, since_epoch=since, session_ids=family)
+        if usage is not None and rows and family
+        else []
+    )
     histories = tickets.stage_histories(project_id, user_id=user_id)
     return ticket_spend_by_root(
         ticket_id,
@@ -283,7 +286,7 @@ def attributed_ticket_spend(
         [event for event in activity if root(event[1]) in touched],
         [link for link in links if root(link[1]) in touched],
         finished_at(histories),
-        [turn for turn in turns if root(turn[0]) in touched],
+        turns,
         finished_spans(histories),
     )
 

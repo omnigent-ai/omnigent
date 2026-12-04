@@ -73,6 +73,11 @@ def clean_properties(name: str, props: dict[str, Any] | None) -> dict[str, Any] 
     return cleaned or None
 
 
+# Session IDs per query when reading chosen sessions' events, well under every
+# backend's bound-parameter limit.
+_SESSION_BATCH = 500
+
+
 class UsageEventStore:
     """Appends, reads and prunes usage events."""
 
@@ -148,6 +153,66 @@ class UsageEventStore:
                     row.created_at,
                 )
                 for row in session.scalars(stmt.order_by(SqlUsageEvent.created_at))
+            ]
+
+    def sessions_with_events(
+        self, project_id: str, name: str, *, since_epoch: int | None
+    ) -> set[str]:
+        """The sessions with a *name* event in the project since *since_epoch*."""
+        with self._session("list_project_usage_event_sessions") as session:
+            stmt = select(SqlUsageEvent.session_id).where(
+                SqlUsageEvent.workspace_id == current_workspace_id(),
+                SqlUsageEvent.project_id == _hex(project_id),
+                SqlUsageEvent.name == name,
+                SqlUsageEvent.session_id.is_not(None),
+            )
+            if since_epoch is not None:
+                stmt = stmt.where(SqlUsageEvent.created_at >= since_epoch)
+            return {str(session_id) for session_id in session.scalars(stmt.distinct())}
+
+    def session_micros(
+        self,
+        project_id: str,
+        name: str,
+        *,
+        since_epoch: int | None,
+        session_ids: Iterable[str] | None = None,
+    ) -> list[tuple[str, int, int]]:
+        """``(session_id, created_at, micros)`` for each of the project's *name* events since
+        *since_epoch* that has a session, from its ``micros`` property (0 without one).
+
+        Reads only the columns that needs; with *session_ids*, only those sessions' events.
+        """
+        wanted = None if session_ids is None else sorted(set(session_ids))
+        if wanted is not None and not wanted:
+            return []
+        stmt = select(
+            SqlUsageEvent.session_id, SqlUsageEvent.created_at, SqlUsageEvent.props
+        ).where(
+            SqlUsageEvent.workspace_id == current_workspace_id(),
+            SqlUsageEvent.project_id == _hex(project_id),
+            SqlUsageEvent.name == name,
+            SqlUsageEvent.session_id.is_not(None),
+        )
+        if since_epoch is not None:
+            stmt = stmt.where(SqlUsageEvent.created_at >= since_epoch)
+        batches: list[Any] = (
+            [stmt]
+            if wanted is None
+            else [
+                stmt.where(
+                    SqlUsageEvent.session_id.in_(
+                        [_hex(session_id) for session_id in wanted[start : start + _SESSION_BATCH]]
+                    )
+                )
+                for start in range(0, len(wanted), _SESSION_BATCH)
+            ]
+        )
+        with self._session("list_project_usage_micros") as session:
+            return [
+                (str(session_id), int(created_at), int((props or {}).get("micros") or 0))
+                for batch in batches
+                for session_id, created_at, props in session.execute(batch)
             ]
 
     def first_event_at(self) -> int | None:

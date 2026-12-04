@@ -794,6 +794,7 @@ async def test_a_tickets_cost_is_only_the_turns_spent_on_it_not_its_linked_sessi
     project_client: httpx.AsyncClient,  # noqa: F811 - imported fixture
     project_app: Any,  # noqa: F811 - imported fixture
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A long-running role session works A, then B: each ticket's cost is its own turns.
 
@@ -869,11 +870,14 @@ async def test_a_tickets_cost_is_only_the_turns_spent_on_it_not_its_linked_sessi
     b = await ticket("B", [(designer, "d-secret", 14)], finish=16)
     conversations = SqlAlchemyConversationStore(db_uri)
     usage = project_app.state.usage_events
+    # A sub-agent of the designer's chat helps with B: its turn counts for its root.
+    helper = conversations.create_conversation(parent_conversation_id=designer).id
     for session, hour, usd in (
         (designer, 1, 50.0),  # Before either ticket: neither gets it.
         (designer, 3, 3.0),
         (reviewer, 5, 0.5),
         (designer, 15, 2.0),
+        (helper, 15, 1.0),
     ):
         usage.record(
             "cost.recorded",
@@ -882,25 +886,36 @@ async def test_a_tickets_cost_is_only_the_turns_spent_on_it_not_its_linked_sessi
             props={"micros": int(usd * 1_000_000)},
             created_at=at(hour),
         )
-    conversations.add_session_daily_cost(designer, "2026-06-10", 55.0)
+    conversations.add_session_daily_cost(designer, "2026-06-10", 56.0)
     conversations.add_session_daily_cost(reviewer, "2026-06-10", 0.5)
     # Each session's own running total, which the badge used to show whole.
     conversations.set_session_usage(designer, {"total_cost_usd": 55.0})
     conversations.set_session_usage(reviewer, {"total_cost_usd": 0.5})
 
+    # Only the ticket's own root families' turns are read, not the whole project's.
+    asked: list[list[str]] = []
+    read_turns = usage.session_micros
+
+    def recording_reads(*args: Any, **kwargs: Any) -> list[tuple[str, int, int]]:
+        if kwargs.get("session_ids") is not None:
+            asked.append(sorted(kwargs["session_ids"]))
+        return read_turns(*args, **kwargs)
+
+    monkeypatch.setattr(usage, "session_micros", recording_reads)
     cost_a = (await project_client.get(f"{path}/tickets/{a}/cost")).json()
     cost_b = (await project_client.get(f"{path}/tickets/{b}/cost")).json()
+    assert asked == [sorted([designer, helper, reviewer]), sorted([designer, helper])]
     assert cost_a["cost_usd"] == 3.5
     assert {row["session_id"]: row["cost_usd"] for row in cost_a["sessions"]} == {
         designer: 3.0,
         reviewer: 0.5,
     }
-    assert cost_b["cost_usd"] == 2.0
-    assert cost_b["sessions"] == [{"session_id": designer, "cost_usd": 2.0, "nested": False}]
+    assert cost_b["cost_usd"] == 3.0
+    assert cost_b["sessions"] == [{"session_id": designer, "cost_usd": 3.0, "nested": False}]
     assert (cost_a["session_count"], cost_b["session_count"]) == (2, 1)
     # The same turns as telemetry's spend by ticket, over all time.
     telemetry = (await project_client.get(f"{path}/telemetry", params={"window": "all"})).json()
     by_ticket = {
         row["ticket_id"]: row["spend_usd"] for row in telemetry["spend"]["by_ticket"]["tickets"]
     }
-    assert (by_ticket[a], by_ticket[b]) == (3.5, 2.0)
+    assert (by_ticket[a], by_ticket[b]) == (3.5, 3.0)

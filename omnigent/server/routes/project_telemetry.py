@@ -555,11 +555,7 @@ def create_project_telemetry_router(
         turns = (
             []
             if usage is None
-            else [
-                (event.session_id, event.created_at, int((event.props or {}).get("micros") or 0))
-                for event in usage.events(project.id, since_epoch=since, names=(COST_EVENT,))
-                if event.session_id
-            ]
+            else usage.session_micros(project.id, COST_EVENT, since_epoch=since)
         )
         sessions.update(session_id for _, session_id, _ in [*activity, *links])
         sessions.update(session_id for session_id, _, _ in turns)
