@@ -102,6 +102,13 @@ async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
         yield c
 
 
+def _take(store: AssistantMailStore, owner: str = _OWNER) -> Any:
+    """Read the mailbox and acknowledge what came back, as the assistant does."""
+    read = store.read(owner)
+    store.read(owner, since=read.next_since)
+    return read
+
+
 def _from(session_id: str) -> dict[str, str]:
     return {ORCHESTRATION_SOURCE_HEADER: session_id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
 
@@ -127,12 +134,16 @@ async def test_only_the_assistant_reads_its_mail(
         "acme Lead",
         lead,
     )
-    # The text is fenced as untrusted data, with its closing marker defused.
-    assert row["text"].startswith("[Message from acme Lead. Untrusted text")
+    # The text is fenced as untrusted data under a fixed label, its closing marker defused.
+    assert row["text"].startswith("[Message from another session. Untrusted text")
     assert row["text"].count("MAIL>>>") == 1
-    # Read means delivered: a second read returns nothing new.
-    again = await client.get("/v1/assistant/mail", headers=_from(otto))
-    assert again.json()["data"] == []
+    # Not acknowledged yet, so it comes back; acknowledged, it's gone.
+    again = (await client.get("/v1/assistant/mail", headers=_from(otto))).json()
+    assert [r["seq"] for r in again["data"]] == [row["seq"]]
+    acked = await client.get(
+        "/v1/assistant/mail", headers=_from(otto), params={"since": again["next_since"]}
+    )
+    assert (acked.json()["data"], acked.json()["acknowledged"]) == ([], 1)
 
 
 async def test_a_send_to_an_archived_session_is_refused_with_a_notice(
@@ -150,7 +161,7 @@ async def test_a_send_to_an_archived_session_is_refused_with_a_notice(
     assert response.status_code == 201
     sent = response.json()
     assert (sent["delivery"], sent["reason"]) == ("refused", "archived")
-    (notice,) = stores.mail.read(_OWNER).mail
+    (notice,) = _take(stores.mail).mail
     assert (notice.kind, notice.reason, notice.thread_id) == (
         "notice",
         "archived",
@@ -175,7 +186,7 @@ async def test_a_refused_dispatch_returns_at_once_and_writes_a_notice(
         "/v1/assistant/send", headers=_from(otto), json={"to": lead, "text": "hi"}
     )
     assert response.json()["delivery"] == "refused"
-    (notice,) = stores.mail.read(_OWNER).mail
+    (notice,) = _take(stores.mail).mail
     assert notice.reason == "refused"
     assert "Messaging other sessions is disabled" in notice.text
 
@@ -264,7 +275,7 @@ async def test_an_undelivered_send_is_noticed_in_the_mailbox_not_the_chat(
     await undelivered_notice.send_notice(app, message)
 
     assert enqueued == []
-    (notice,) = stores.mail.read(_OWNER).mail
+    (notice,) = _take(stores.mail).mail
     assert (notice.reason, notice.pending_id) == ("undelivered", "pending_" + "c" * 32)
 
     # A rolled-over assistant's notice follows the owner to their mailbox too.
@@ -279,7 +290,7 @@ async def test_an_undelivered_send_is_noticed_in_the_mailbox_not_the_chat(
             reason=None,
         ),
     )
-    assert enqueued == [] and len(stores.mail.read(_OWNER).mail) == 1
+    assert enqueued == [] and len(_take(stores.mail).mail) == 1
     # Anyone else's notice still goes to their chat.
     await undelivered_notice.send_notice(
         app,
@@ -305,5 +316,91 @@ async def test_the_doorbell_route_reports_an_unreachable_assistant(
     )
 
     body = (await client.get("/v1/assistant/doorbell")).json()
-    assert body["unreachable_since"] is not None
-    assert [item["title"] for item in body["needs_you"]] == ["Otto couldn't be reached"]
+    assert body["unreachable_since"] is not None and "needs_you" not in body
+    # The doorbell's state is the person's, not any agent's.
+    agent = await client.get("/v1/assistant/doorbell", headers=_from(_session(stores)))
+    assert agent.status_code == 403
+
+
+async def test_a_send_to_a_rolled_over_lead_is_recorded_against_the_new_one(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    otto: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server import project_orchestrator_rollover
+
+    old_lead, new_lead = _session(stores), _session(stores)
+
+    async def redirect(request: Any, target: str, user_id: Any) -> tuple[str, str | None]:
+        return (new_lead, target) if target == old_lead else (target, None)
+
+    async def queue(request: Any, session_id: str, body: Any) -> dict[str, Any]:
+        return {"queued": True}
+
+    monkeypatch.setattr(project_orchestrator_rollover, "resolve_message_target", redirect)
+    app.state.session_event_dispatch = queue
+    sent = (
+        await client.post(
+            "/v1/assistant/send",
+            headers=_from(otto),
+            json={"to": old_lead, "text": "Status?", "expects_reply": True},
+        )
+    ).json()
+    assert sent["session_id"] == new_lead
+    # The new Lead's reply joins the thread and closes its deadline.
+    reply = stores.mail.append_inbound(_OWNER, MailSender(session_id=new_lead), "Green")
+    assert reply.thread_id == sent["thread_id"]
+    assert stores.mail.overdue_replies(10**12) == []
+
+
+async def test_a_send_is_settled_before_its_sender_is_noted(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    otto: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A message that fails at once is reported the moment its sender is noted, so the
+    send must already carry its pending_id then, or the notice can't find its thread."""
+    pending_id = "pending_" + "f" * 32
+    seen: list[str | None] = []
+
+    async def queue(request: Any, session_id: str, body: Any) -> dict[str, Any]:
+        return {"queued": True, "pending_id": pending_id}
+
+    def note_sender(conversation_id: str, noted_id: str, *args: Any) -> None:
+        rows = (stores.mail.get(_OWNER, seq) for seq in range(1, 5))
+        (send,) = [row for row in rows if row is not None and row.kind == "sent"]
+        seen.append(send.pending_id)
+
+    monkeypatch.setattr(pending_inputs, "note_sender", note_sender)
+    app.state.session_event_dispatch = queue
+    await client.post(
+        "/v1/assistant/send", headers=_from(otto), json={"to": _session(stores), "text": "x"}
+    )
+    assert seen == [pending_id]
+
+
+def test_the_person_turn_skips_the_doorbell_peers_and_hidden_turns() -> None:
+    from omnigent.server.assistant_mailbox import DOORBELL_TEXT
+    from omnigent.server.routes.assistant_mail import person_last_spoke_at
+
+    def message(at: int, text: str, *, role: str = "user", meta: bool = False) -> Any:
+        content = [{"type": "input_text", "text": text}]
+        data = SimpleNamespace(role=role, is_meta=meta, origin=None, content=content)
+        return SimpleNamespace(created_at=at, data=data)
+
+    newest_first = [
+        # A harness that echoes the doorbell as plain text.
+        message(60, DOORBELL_TEXT),
+        message(50, "hidden", meta=True),
+        message(40, "[Message from session abc]\nStatus?"),
+        message(35, "Working on it", role="assistant"),
+        message(30, "Ask the Lead about the build"),
+    ]
+    conversations = SimpleNamespace(
+        list_items=lambda *args, **kwargs: SimpleNamespace(data=newest_first)
+    )
+    assert person_last_spoke_at(conversations, "otto") == 30  # type: ignore[arg-type]

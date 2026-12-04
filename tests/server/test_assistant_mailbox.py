@@ -69,6 +69,13 @@ class _Bell:
         return self.busy
 
 
+def _take(store: AssistantMailStore, owner: str = _OWNER) -> Any:
+    """Read the mailbox and acknowledge what came back, as the assistant does."""
+    read = store.read(owner)
+    store.read(owner, since=read.next_since)
+    return read
+
+
 @pytest.fixture()
 def clock() -> _Clock:
     return _Clock()
@@ -147,7 +154,7 @@ async def test_one_ring_in_flight_until_the_assistant_reads(
     await mailbox.tick()
     assert len(bell.rings) == 1
 
-    read = store.read(_OWNER)
+    read = _take(store)
     assert len(read.mail) == 2
     # Mail after the read rings straight away again.
     await mailbox.notice_undelivered(_OWNER, target_session_id=_LEAD, pending_id="pending_3")
@@ -172,18 +179,21 @@ async def test_unread_rings_are_retried_then_the_assistant_is_unreachable(
     await mailbox.tick()
     assert len(bell.rings) == MAX_RINGS
     (item,) = await mailbox.needs_you(_OWNER)
-    assert (item["kind"], item["title"], item["since"]) == (
+    assert (item["id"], item["kind"], item["title"], item["waiting_since"], item["href"]) == (
         "assistant_unreachable",
+        "unreachable",
         "Otto couldn't be reached",
         clock.now,
+        "/otto",
     )
+    assert item["refs"] == {"session": _OTTO}
 
     # A probe rings once an hour while unreachable; a read clears the item.
     clock.now += UNREACHABLE_PROBE_SECONDS
     await mailbox.tick()
     assert len(bell.rings) == MAX_RINGS + 1
     assert await mailbox.needs_you(_OWNER) != []
-    store.read(_OWNER)
+    _take(store)
     assert await mailbox.needs_you(_OWNER) == []
 
 
@@ -253,7 +263,7 @@ async def test_a_missed_reply_deadline_writes_one_notice_and_rings(
     clock.now += 3600
     await mailbox.tick()
     await mailbox.tick()
-    (notice,) = store.read(_OWNER).mail
+    (notice,) = _take(store).mail
     assert (notice.kind, notice.reason, notice.thread_id) == ("notice", "no_reply", send.thread_id)
     assert notice.text.startswith("No reply yet from acme Lead")
     assert "Nothing was resent" in notice.text
@@ -267,7 +277,7 @@ async def test_held_messages_do_not_ring(
 
     for _ in range(SENDER_MESSAGES_PER_HOUR):
         await mailbox.deliver_inbound(_OWNER, _LEAD, "x")
-    store.read(_OWNER)
+    _take(store)
     held = await mailbox.deliver_inbound(_OWNER, _LEAD, "one too many")
     assert held.held
     clock.now += MESSAGE_DEBOUNCE_SECONDS
@@ -352,3 +362,86 @@ async def test_the_busy_check_holds_for_turns_and_open_prompts(
     conversations = SimpleNamespace(get_session_activity=lambda ids: {_OTTO: activity})
     is_busy = mailbox_module.make_session_busy_check(conversations, clock=lambda: now)
     assert await is_busy(_OTTO) is busy
+
+
+async def test_a_ring_that_outlasts_its_timeout_counts_and_ends_in_its_claim(
+    store: AssistantMailStore, clock: _Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow wake can't outlive the claim, so a second replica can't ring beside it."""
+    monkeypatch.setattr(mailbox_module, "RING_TIMEOUT_SECONDS", 0.05)
+
+    async def hang(session_id: str, owner: str) -> bool:
+        await asyncio.sleep(5)
+        return True
+
+    async def idle(session_id: str) -> bool:
+        return False
+
+    installed = _Sessions()
+    mailbox = AssistantMailbox(
+        store, sessions=lambda: installed, ring=hang, is_busy=idle, clock=clock
+    )
+    await mailbox.notice_undelivered(_OWNER, target_session_id=_LEAD, pending_id="pending_1")
+    await mailbox.tick()
+    state = store.doorbell(_OWNER)
+    assert state is not None
+    assert (state.ring_attempts, state.ring_started_at) == (1, None)
+    assert mailbox_module.CLAIM_LEASE_SECONDS > mailbox_module.RING_TIMEOUT_SECONDS
+
+
+async def test_a_session_busy_by_the_time_its_runner_wakes_is_held_not_counted(
+    store: AssistantMailStore, clock: _Clock
+) -> None:
+    async def turned_busy(session_id: str, owner: str) -> bool:
+        raise mailbox_module.RingDeferred(session_id)
+
+    async def idle(session_id: str) -> bool:
+        return False
+
+    installed = _Sessions()
+    mailbox = AssistantMailbox(
+        store, sessions=lambda: installed, ring=turned_busy, is_busy=idle, clock=clock
+    )
+    await mailbox.notice_undelivered(_OWNER, target_session_id=_LEAD, pending_id="pending_1")
+    await mailbox.tick()
+    state = store.doorbell(_OWNER)
+    assert state is not None
+    assert (state.ring_attempts, state.ring_due_at) == (0, clock.now + BUSY_RECHECK_SECONDS)
+
+
+async def test_the_runner_ring_checks_busy_again_before_sending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes import sessions as routes
+
+    sent: list[Any] = []
+    conv = SimpleNamespace(id=_OTTO, archived=False, agent_id=None)
+
+    async def connected(**kwargs: Any) -> tuple[object, Any]:
+        return object(), conv
+
+    async def initialized(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    async def dispatch(*args: Any, **kwargs: Any) -> Any:
+        sent.append(args)
+        return SimpleNamespace(accepted=True)
+
+    async def busy(session_id: str) -> bool:
+        return True
+
+    monkeypatch.setattr(routes, "ensure_runner_connected", connected)
+    monkeypatch.setattr(routes, "_ensure_runner_session_initialized", initialized)
+    monkeypatch.setattr(routes, "_dispatch_session_event_to_runner", dispatch)
+    ring = make_runner_ring(
+        app_state=None,
+        conversation_store=SimpleNamespace(get_conversation=lambda session_id: conv),
+        agent_store=None,
+        runner_router=None,
+        file_store=None,
+        artifact_store=None,
+        is_busy=busy,
+    )
+    with pytest.raises(mailbox_module.RingDeferred):
+        await ring(_OTTO, _OWNER)
+    assert sent == []

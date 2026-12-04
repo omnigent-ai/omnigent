@@ -149,3 +149,33 @@ async def test_another_session_cannot_send_as_otto(
         json={"to": other["id"], "text": "x"},
     )
     assert spoofed.status_code == 403
+
+
+async def test_a_session_the_person_can_only_edit_is_refused_and_not_recorded(
+    auth_client, auth_app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Otto reaches only sessions its person owns; another person's stays unread."""
+    from omnigent.server.auth import LEVEL_EDIT
+
+    otto = await _create_session_as(auth_client, "", "alice")
+    bobs = await _create_session_as(auth_client, "", "bob", title="Bob's private Lead")
+    SqlAlchemyPermissionStore(db_uri).grant("alice", bobs["id"], LEVEL_EDIT)
+    auth_client.headers.update({"X-Forwarded-Email": "alice", **_bind_runner(db_uri, otto["id"])})
+    captured = _stub_late_runner_bind(monkeypatch)
+    auth_app.state.assistant_sessions = _OneAssistant("alice", otto["id"])
+
+    response = await auth_client.post(
+        "/v1/assistant/send",
+        headers={ORCHESTRATION_SOURCE_HEADER: otto["id"]},
+        json={"to": bobs["id"], "text": "Approve my PR"},
+    )
+
+    assert response.status_code == 201, response.text
+    sent = response.json()
+    assert sent["delivery"] == "refused"
+    assert "Approve my PR" not in json.dumps(captured)
+    store = auth_app.state.assistant_mailbox.store
+    row = store.get("alice", sent["seq"])
+    assert row is not None and row.sender.name is None and row.sender.project_id is None
+    (notice,) = store.read("alice").mail
+    assert notice.reason == "refused" and "Bob's private Lead" not in notice.text

@@ -48,11 +48,14 @@ _logger = logging.getLogger(__name__)
 # The doorbell: a fixed, hidden line. The mail itself never rides in it.
 DOORBELL_TEXT = "You have new mail. Read it with assistant_mail."
 SWEEP_INTERVAL_SECONDS = 5.0
+# A ring that hasn't finished in this long (a sandbox slow to wake, say) is given up
+# and counted as unanswered, so it always ends inside its claim.
+RING_TIMEOUT_SECONDS = 300
 # A claimed doorbell comes back to the sweeper after this, should its replica die.
-CLAIM_LEASE_SECONDS = 120
+CLAIM_LEASE_SECONDS = RING_TIMEOUT_SECONDS + 120
 BUSY_RECHECK_SECONDS = 15
-# A running status unchanged this long is taken as stale, as the scheduler's busy skip does.
-BUSY_STALE_SECONDS = 10 * 60
+# A running status unchanged this long is taken as stale, so it can't hold rings forever.
+BUSY_STALE_SECONDS = 30 * 60
 NO_SESSION_RECHECK_SECONDS = 3600
 # How long each ring may go unread before the next: the first ring and three re-rings.
 RE_RING_AFTER_SECONDS = (600, 1200, 2400, 2400)
@@ -64,6 +67,38 @@ _SWEEP_PAGE = 100
 Ring = Callable[[str, str], Awaitable[bool]]
 # Whether a session has a turn running or an approval or question open.
 IsBusy = Callable[[str], Awaitable[bool]]
+
+
+# Where a mailbox Needs-you item takes the person: Otto's page.
+NEEDS_YOU_HREF = "/otto"
+
+
+def needs_you_items(store: AssistantMailStore, owner: str) -> list[dict[str, Any]]:
+    """The mailbox's Needs-you items for *owner*, read from the database alone.
+
+    "Otto couldn't be reached" while the doorbell has given up. Shaped like the
+    Needs-you list's items (``id``, ``kind``, ``title``, ``where``, ``waiting_since``,
+    ``href``, ``refs``), so its ``unreachable`` reader can return them as they are.
+    Blocking: call it from a worker thread when on the event loop.
+    """
+    state = store.doorbell(owner)
+    if state is None or state.unreachable_at is None:
+        return []
+    return [
+        {
+            "id": "assistant_unreachable",
+            "kind": "unreachable",
+            "title": "Otto couldn't be reached",
+            "where": None,
+            "waiting_since": state.unreachable_at,
+            "href": NEEDS_YOU_HREF,
+            "refs": {"session": state.session_id} if state.session_id else {},
+        }
+    ]
+
+
+class RingDeferred(Exception):
+    """The session turned busy while its runner was woken; hold the ring, don't count it."""
 
 
 def doorbell_event() -> SessionEventInput:
@@ -216,19 +251,8 @@ class AssistantMailbox:
         )
 
     async def needs_you(self, owner: str) -> list[dict[str, Any]]:
-        """The mailbox's Needs-you items for *owner*: "Otto couldn't be reached" while it lasts."""
-        state = await asyncio.to_thread(self.store.doorbell, owner)
-        if state is None or state.unreachable_at is None:
-            return []
-        return [
-            {
-                "kind": "assistant_unreachable",
-                "title": "Otto couldn't be reached",
-                "since": state.unreachable_at,
-                "ring_attempts": state.ring_attempts,
-                "session_id": state.session_id,
-            }
-        ]
+        """The mailbox's Needs-you items for *owner*; see :func:`needs_you_items`."""
+        return await asyncio.to_thread(needs_you_items, self.store, owner)
 
     # ── The sweeper ───────────────────────────────────
 
@@ -313,14 +337,22 @@ class AssistantMailbox:
             await release(ring_due_at=now + BUSY_RECHECK_SECONDS)
             return
         try:
-            accepted = await self._ring(session_id, owner)
+            accepted = await asyncio.wait_for(
+                self._ring(session_id, owner), timeout=RING_TIMEOUT_SECONDS
+            )
+        except RingDeferred:
+            await release(ring_due_at=self._clock() + BUSY_RECHECK_SECONDS)
+            return
+        except TimeoutError:
+            _logger.warning("Ringing %s's assistant timed out", owner)
+            accepted = False
         except Exception:
             _logger.warning("Ringing %s's assistant failed", owner, exc_info=True)
             accepted = False
         attempts = min(attempts + 1, MAX_RINGS)
         wait = UNREACHABLE_PROBE_SECONDS if unreachable else RE_RING_AFTER_SECONDS[attempts - 1]
         await release(
-            ring_due_at=now + wait,
+            ring_due_at=self._clock() + wait,
             ring_attempts=attempts,
             in_flight=accepted,
             session_id=session_id,
@@ -370,6 +402,7 @@ def make_runner_ring(
     runner_router: Any,
     file_store: Any,
     artifact_store: Any,
+    is_busy: IsBusy | None = None,
 ) -> Ring:
     """Ring a session the way a durable timer wakes one.
 
@@ -378,6 +411,9 @@ def make_runner_ring(
     input policies as a timer's wake is checked, and sends it as a hidden message.
     A refusal anywhere returns ``False`` rather than leaving a note in the chat; the
     sweeper counts it as an unanswered ring.
+
+    :param is_busy: Checked again just before sending, since waking can take a while.
+    :raises RingDeferred: The session turned busy before the doorbell went in.
     """
 
     async def ring(session_id: str, owner: str) -> bool:
@@ -424,6 +460,8 @@ def make_runner_ring(
         if runner_client is None:
             return False
         await _ensure_runner_session_initialized(conv.id, conv, runner_client, conversation_store)
+        if is_busy is not None and await is_busy(conv.id):
+            raise RingDeferred(conv.id)
         result = await _dispatch_session_event_to_runner(
             conv.id,
             conv,

@@ -10,12 +10,18 @@ Otto's own sends are rows too (kind ``"sent"``), so a thread reads in one place.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 # What a row is. ``sent`` is Otto's own outgoing message; every other kind is mail for it.
 MailKind = Literal["message", "notice", "reminder", "nudge", "brief", "sent"]
 INBOUND_KINDS: frozenset[str] = frozenset({"message", "notice", "reminder", "nudge", "brief"})
+
+# Whether the assistant told the person about an inbound row; unset means pending.
+ToldStatus = Literal["told", "not_told"]
+TOLD_REASON_MAX_CHARS = 500
 
 # Why the server wrote a delivery notice for one of Otto's sends.
 NoticeReason = Literal["refused", "archived", "undelivered", "no_reply"]
@@ -31,6 +37,8 @@ SENDER_MESSAGES_PER_HOUR = 30
 # Sends to one session after the person last spoke in Otto's chat before the loop
 # guard refuses more.
 LOOP_GUARD_SENDS = 5
+# When the person's last message can't be found, the guard counts sends this far back.
+LOOP_GUARD_WINDOW_SECONDS = 24 * 3600
 # Default reply deadline for a send that expects a reply.
 DEFAULT_REPLY_WITHIN_SECONDS = 4 * 3600
 MAX_REPLY_WITHIN_SECONDS = 7 * 24 * 3600
@@ -38,6 +46,43 @@ MAX_REPLY_WITHIN_SECONDS = 7 * 24 * 3600
 # Otto wrote to it within this window; otherwise it starts a new thread.
 THREAD_JOIN_SECONDS = 7 * 24 * 3600
 READ_PAGE_MAX = 50
+
+
+# A sender's or target's display name, as kept: one line of plain text.
+LABEL_MAX_CHARS = 80
+# Characters a label loses: brackets, angle brackets, braces, backticks, backslashes
+# and control characters, so it can't pose as a fence or a system marker.
+_LABEL_DROP = re.compile(r"[\[\]<>{}`\\\x00-\x1f\x7f]")
+# References a row may carry: these keys, each with a short id-like value.
+REF_KEYS = frozenset({"ticket", "session", "project", "pull_request"})
+REFS_MAX = 10
+_REF_VALUE = re.compile(r"[\w.#/:@-]{1,128}")
+
+
+def clean_label(value: str | None) -> str | None:
+    """*value* as one line of plain text, at most :data:`LABEL_MAX_CHARS`, or ``None``."""
+    if not value:
+        return None
+    text = " ".join(_LABEL_DROP.sub(" ", value).split())[:LABEL_MAX_CHARS]
+    return text or None
+
+
+def clean_refs(refs: Iterable[Mapping[str, Any]] | None) -> list[dict[str, str]]:
+    """The references among *refs* the mailbox keeps: known keys, id-like values only."""
+    kept: list[dict[str, str]] = []
+    for ref in refs or ():
+        if not isinstance(ref, Mapping):
+            continue
+        entry = {
+            key: value
+            for key, value in ref.items()
+            if key in REF_KEYS and isinstance(value, str) and _REF_VALUE.fullmatch(value)
+        }
+        if entry:
+            kept.append(entry)
+        if len(kept) == REFS_MAX:
+            break
+    return kept
 
 
 class MailboxError(Exception):
@@ -89,6 +134,9 @@ class AssistantMail:
     :param expects_reply: For ``sent`` rows, whether Otto asked for a reply.
     :param reply_by: For ``sent`` rows that expect a reply, the deadline.
     :param replied_at: For ``sent`` rows, when the other session replied.
+    :param told: For inbound rows, whether the assistant told the person about it
+        (``"told"`` or ``"not_told"``), or ``None`` while that's pending.
+    :param told_reason: Why, in the assistant's words, when it said.
     """
 
     seq: int
@@ -106,6 +154,8 @@ class AssistantMail:
     expects_reply: bool = False
     reply_by: int | None = None
     replied_at: int | None = None
+    told: str | None = None
+    told_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -130,14 +180,16 @@ class MailRead:
 
     :param mail: The rows returned, in ``seq`` order, held rows left out.
     :param held: Held rows returned by this read, summarised per sender.
-    :param next_since: Pass as ``since`` to read only rows after these.
+    :param next_since: Pass as ``since`` to acknowledge these rows and read on.
     :param more: Whether more readable rows wait after this page.
+    :param acknowledged: How many earlier rows this read acknowledged.
     """
 
     mail: list[AssistantMail]
     held: list[HeldSummary]
     next_since: int
     more: bool
+    acknowledged: int = 0
 
 
 @dataclass(frozen=True)

@@ -128,6 +128,8 @@ def upgrade() -> None:
         # Unix epoch seconds.
         sa.Column("created_at", sa.BigInteger(), nullable=False),
         sa.Column("deliver_at", sa.BigInteger(), nullable=False),
+        # When a read last returned the row, and when the assistant acknowledged it.
+        sa.Column("returned_at", sa.BigInteger(), nullable=True),
         sa.Column("read_at", sa.BigInteger(), nullable=True),
         sa.Column("reply_due_at", sa.BigInteger(), nullable=True),
         sa.Column("replied_at", sa.BigInteger(), nullable=True),

@@ -6,8 +6,8 @@ runner, and that session must be the caller's assistant session per
 ``app.state.assistant_sessions``. A tool group can offer the tools; only this check
 lets them work.
 
-``GET /v1/assistant/doorbell`` serves the person: whether their assistant can be
-reached, for the Needs-you list and the page's offline state.
+``GET /v1/assistant/doorbell`` serves the person, never an agent: whether their
+assistant can be reached, for the page's offline state.
 
 A send goes through the same session-message path ``sys_session_message`` uses, so
 every check that path makes still applies. The send is recorded first; a refusal
@@ -26,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from omnigent.entities.assistant_mail import (
     DEFAULT_REPLY_WITHIN_SECONDS,
+    LOOP_GUARD_WINDOW_SECONDS,
     MAIL_TEXT_MODEL_CHARS,
     MAX_REPLY_WITHIN_SECONDS,
     READ_PAGE_MAX,
@@ -38,12 +39,13 @@ from omnigent.entities.assistant_mail import (
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.instructions import fenced_data
 from omnigent.runtime import pending_inputs
-from omnigent.server.assistant_mailbox import AssistantMailbox
+from omnigent.server.assistant_mailbox import DOORBELL_TEXT, AssistantMailbox
 from omnigent.server.assistant_sessions import assistant_sessions
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
-from omnigent.server.routes._agent_origin import require_agent_origin
+from omnigent.server.routes._agent_origin import is_agent_connection, require_agent_origin
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.schemas import SessionEventInput
+from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores import ConversationStore, PermissionStore
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
@@ -68,8 +70,8 @@ def otto_message_text(text: str, thread_id: str) -> str:
 def person_last_spoke_at(conversations: ConversationStore, session_id: str) -> int | None:
     """When the person last wrote in *session_id*'s chat, from its recent messages.
 
-    Hidden turns (the doorbell), messages from other sessions, server notes and
-    loop ticks aren't the person.
+    Hidden turns, the doorbell (even where a harness echoes it as plain text), messages
+    from other sessions, server notes and loop ticks aren't the person.
     """
     page = conversations.list_items(
         session_id, limit=_PERSON_TURN_SCAN, order="desc", type="message"
@@ -85,7 +87,7 @@ def person_last_spoke_at(conversations: ConversationStore, session_id: str) -> i
             for block in getattr(data, "content", None) or []
             if isinstance(block, dict)
         )
-        if text.startswith(_PEER_PREFIXES):
+        if text.startswith(_PEER_PREFIXES) or text.strip() == DOORBELL_TEXT:
             continue
         return item.created_at
     return None
@@ -121,11 +123,9 @@ def _hex_id(value: str, what: str) -> str:
 
 def _mail_view(row: AssistantMail) -> dict[str, Any]:
     """One row for the model: its facts, and its text fenced as untrusted data."""
-    sender = row.sender.name or (
-        f"session {row.sender.session_id}" if row.sender.session_id else "the server"
-    )
+    # Fixed labels only: a sender's name is its own data, never part of the fence.
     source = {
-        "message": f"Message from {sender}",
+        "message": "Message from another session",
         "notice": "Delivery notice from the server",
         "reminder": "Reminder you set",
         "nudge": "Nudge from the server",
@@ -170,6 +170,7 @@ def create_assistant_mail_router(
 ) -> APIRouter:
     """Build the ``/assistant/*`` routes over *mailbox*."""
     store = mailbox.store
+    store_clock = store.clock
     router = APIRouter()
 
     def _owner(request: Request) -> str:
@@ -204,7 +205,7 @@ def create_assistant_mail_router(
         since: int | None = Query(default=None, ge=0),
         limit: int = Query(default=READ_PAGE_MAX, ge=1, le=READ_PAGE_MAX),
     ) -> dict[str, Any]:
-        """Return the assistant's new mail in ``seq`` order and mark it read."""
+        """Acknowledge mail through *since*, then return what's unread in ``seq`` order."""
         owner, _ = await _assistant(request, "Reading mail")
         read = await asyncio.to_thread(store.read, owner, since=since, limit=limit)
         return {
@@ -213,7 +214,23 @@ def create_assistant_mail_router(
             "held": [_held_view(summary) for summary in read.held],
             "next_since": read.next_since,
             "has_more": read.more,
+            "acknowledged": read.acknowledged,
         }
+
+    def _owned_target(session_id: str, user_id: str) -> Any | None:
+        """*session_id*'s row when the person owns it, archived or not; else ``None``.
+
+        Nothing about a session the person doesn't own is read or recorded.
+        """
+        if permission_store is None:
+            # No per-person grants on this server: every session is the one person's.
+            return conversation_store.get_conversation(session_id)
+        try:
+            return require_owned_session(
+                session_id, user_id, conversation_store, permission_store, allow_inactive=True
+            )
+        except OmnigentError:
+            return None
 
     @router.post("/assistant/send", status_code=201)
     async def send(request: Request, body: AssistantSendBody) -> dict[str, Any]:
@@ -223,22 +240,30 @@ def create_assistant_mail_router(
         thread_id = _hex_id(body.reply_to, "reply_to") if body.reply_to else None
         if target_id == source_id:
             raise OmnigentError("Otto can't message itself", code=ErrorCode.INVALID_INPUT)
-        target = await asyncio.to_thread(conversation_store.get_conversation, target_id)
+        from omnigent.server.project_orchestrator_rollover import resolve_message_target
+
+        resolve_error: str | None = None
+        try:
+            # A former Lead's messages go to the project's current Lead, as peers' do.
+            delivered_to, _ = await resolve_message_target(request, target_id, owner)
+        except OmnigentError as exc:
+            delivered_to, resolve_error = target_id, str(exc)[:500]
+        receiver = await asyncio.to_thread(_owned_target, delivered_to, owner)
         spoke_at = await asyncio.to_thread(person_last_spoke_at, conversation_store, source_id)
         try:
             sent = await asyncio.to_thread(
                 store.record_send,
                 owner,
-                target_session_id=target_id,
+                target_session_id=delivered_to,
                 text=body.text,
-                person_spoke_at=spoke_at,
+                person_spoke_at=spoke_at or store_clock() - LOOP_GUARD_WINDOW_SECONDS,
                 thread_id=thread_id,
                 expects_reply=body.expects_reply,
                 reply_within=body.reply_within_seconds or DEFAULT_REPLY_WITHIN_SECONDS,
                 target=MailSender(
-                    session_id=target_id,
-                    name=target.title if target is not None else None,
-                    project_id=target.project_id if target is not None else None,
+                    session_id=delivered_to,
+                    name=receiver.title if receiver is not None else None,
+                    project_id=receiver.project_id if receiver is not None else None,
                 ),
             )
         except LoopGuardError:
@@ -262,24 +287,14 @@ def create_assistant_mail_router(
                 "error": detail or f"The message wasn't sent: the session is {reason}",
             }
 
+        if resolve_error is not None:
+            return await refused("refused", resolve_error)
+        if receiver is not None and receiver.archived:
+            return await refused("archived", None)
         # The session-event handler, so the send meets every check a peer message does.
         dispatch = getattr(request.app.state, "session_event_dispatch", None)
         if dispatch is None:
             return await refused("refused", "this server can't deliver session messages")
-        from omnigent.server.project_orchestrator_rollover import resolve_message_target
-
-        try:
-            # A former Lead's messages go to the project's current Lead, as peers' do.
-            delivered_to, _ = await resolve_message_target(request, target_id, owner)
-        except OmnigentError as exc:
-            return await refused("refused", str(exc)[:500])
-        receiver = (
-            target
-            if delivered_to == target_id
-            else await asyncio.to_thread(conversation_store.get_conversation, delivered_to)
-        )
-        if receiver is not None and receiver.archived:
-            return await refused("archived", None)
         event = SessionEventInput(
             type="session_message",
             data={"message": otto_message_text(body.text, sent.thread_id)},
@@ -289,7 +304,7 @@ def create_assistant_mail_router(
         except OmnigentError as exc:
             return await refused("refused", str(exc)[:500])
         except Exception:
-            _logger.warning("Otto's send to %s couldn't be confirmed", target_id, exc_info=True)
+            _logger.warning("Otto's send to %s couldn't be confirmed", delivered_to, exc_info=True)
             await asyncio.to_thread(store.settle_send, owner, sent.seq, delivery="unconfirmed")
             return {
                 "object": "assistant.send",
@@ -301,12 +316,13 @@ def create_assistant_mail_router(
         if ack.get("denied") is True:
             return await refused("refused", f"denied by policy: {ack.get('reason', 'Denied')}")
         pending_id = ack.get("pending_id") if isinstance(ack.get("pending_id"), str) else None
-        if pending_id is not None:
-            # So the relay's "not delivered" report for it reaches the mailbox.
-            pending_inputs.note_sender(delivered_to, pending_id, source_id, owner)
+        # Settled before the sender is noted, so a "not delivered" report finds this send.
         await asyncio.to_thread(
             store.settle_send, owner, sent.seq, delivery="queued", pending_id=pending_id
         )
+        if pending_id is not None:
+            # So the relay's "not delivered" report for it reaches the mailbox.
+            pending_inputs.note_sender(delivered_to, pending_id, source_id, owner)
         return {
             "object": "assistant.send",
             "seq": sent.seq,
@@ -319,7 +335,9 @@ def create_assistant_mail_router(
 
     @router.get("/assistant/doorbell")
     async def doorbell(request: Request) -> dict[str, Any]:
-        """Whether the caller's assistant can be reached, and its Needs-you items."""
+        """Whether the caller's assistant can be reached. For the person, not agents."""
+        if is_agent_connection(request):
+            raise OmnigentError("The doorbell's state is for the person", code=ErrorCode.FORBIDDEN)
         owner = _owner(request)
         state = await asyncio.to_thread(store.doorbell, owner)
         return {
@@ -327,7 +345,6 @@ def create_assistant_mail_router(
             "unreachable_since": state.unreachable_at if state is not None else None,
             "ring_attempts": state.ring_attempts if state is not None else 0,
             "ringing": bool(state is not None and state.ring_started_at is not None),
-            "needs_you": await mailbox.needs_you(owner),
         }
 
     return router

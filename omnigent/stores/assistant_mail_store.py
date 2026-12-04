@@ -14,16 +14,18 @@ Doorbell rules this store keeps (the sweeper in
   scheduled row at its ``deliver_at``. Held rows never ring.
 - ``ring_started_at`` marks a claim or a ring in flight. While it's set, appends
   leave ``ring_due_at`` alone, so a second ring can't start beside it.
-- A read resets the doorbell: attempts, in-flight ring and unreachable mark.
+- Delivery is at least once. A read returns unread rows and leaves them unread; the
+  next read acknowledges them by ``seq``. Returned, unacknowledged rows hold the
+  doorbell like a ring in flight; acknowledging everything resets it.
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import func, select, update
+from sqlalchemy import CursorResult, func, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -51,6 +53,7 @@ from omnigent.entities.assistant_mail import (
     READ_PAGE_MAX,
     SENDER_MESSAGES_PER_HOUR,
     THREAD_JOIN_SECONDS,
+    TOLD_REASON_MAX_CHARS,
     AssistantMail,
     DoorbellClaim,
     DoorbellState,
@@ -62,12 +65,17 @@ from omnigent.entities.assistant_mail import (
     MailRead,
     MailSender,
     OverdueReply,
+    ToldStatus,
     UnknownThreadError,
+    clean_label,
+    clean_refs,
 )
 
 # An agent message waits this long before ringing, so a burst costs one turn.
 MESSAGE_DEBOUNCE_SECONDS = 60
-# Unread rows the next-ring computation looks at; more than this rings now anyway.
+# Returned mail not acknowledged within this long gets the doorbell again.
+ACK_WAIT_SECONDS = 600
+# Soonest-due unread rows the next-ring computation looks at.
 _NEXT_RING_SCAN = 500
 _SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
 _SENT = encode_assistant_mail_kind("sent")
@@ -111,7 +119,7 @@ def _fit(content: dict[str, Any]) -> dict[str, Any]:
 
 
 def _sender_content(sender: MailSender) -> dict[str, Any]:
-    return {"name": sender.name, "project_id": sender.project_id}
+    return {"name": clean_label(sender.name), "project_id": sender.project_id}
 
 
 def _to_mail(row: SqlAssistantMail) -> AssistantMail:
@@ -137,6 +145,8 @@ def _to_mail(row: SqlAssistantMail) -> AssistantMail:
         expects_reply=bool(content.get("expects_reply")),
         reply_by=content.get("reply_by"),
         replied_at=row.replied_at,
+        told=(content.get("told") or {}).get("status"),
+        told_reason=(content.get("told") or {}).get("reason"),
     )
 
 
@@ -170,6 +180,10 @@ class AssistantMailStore:
         self._write_session = make_named_managed_session_maker(
             engine, query_name_prefix="omnigent.assistant_mail_store", immediate=True
         )
+
+    def clock(self) -> int:
+        """The store's current time, Unix epoch seconds."""
+        return self._clock()
 
     # ── Locking and allocation ────────────────────────
 
@@ -260,7 +274,11 @@ class AssistantMailStore:
         ).first()
 
     def _next_ring_at(self, session: Session, owner: str) -> int | None:
-        """The earliest ring any unread row wants, scheduled rows included."""
+        """The earliest ring any unread, unheld row wants, scheduled rows included.
+
+        A row's ring is its ``deliver_at`` or at most :data:`MESSAGE_DEBOUNCE_SECONDS`
+        after it, so the soonest-due rows hold the earliest ring.
+        """
         rows = session.execute(
             select(
                 SqlAssistantMail.kind,
@@ -272,7 +290,9 @@ class AssistantMailStore:
                 SqlAssistantMail.workspace_id == current_workspace_id(),
                 SqlAssistantMail.owner_user_id == owner,
                 SqlAssistantMail.read_at.is_(None),
+                SqlAssistantMail.held == 0,
             )
+            .order_by(SqlAssistantMail.deliver_at)
             .limit(_NEXT_RING_SCAN)
         ).all()
         times = [
@@ -350,7 +370,7 @@ class AssistantMailStore:
                 content={
                     "text": text,
                     "sender": _sender_content(sender),
-                    "refs": list(refs or []),
+                    "refs": clean_refs(refs),
                 },
                 now=now,
                 held=held,
@@ -456,7 +476,7 @@ class AssistantMailStore:
                 kind=kind,
                 thread_id=_new_thread_id(),
                 counterpart_session_id=None,
-                content={"text": text, "refs": list(refs or [])},
+                content={"text": text, "refs": clean_refs(refs)},
                 now=now,
                 deliver_at=deliver_at,
                 dedupe_key=dedupe_key,
@@ -610,13 +630,20 @@ class AssistantMailStore:
     def read(
         self, owner: str, *, since: int | None = None, limit: int = READ_PAGE_MAX
     ) -> MailRead:
-        """Return readable rows in ``seq`` order and stamp them read.
+        """Acknowledge rows through *since*, then return unread rows in ``seq`` order.
 
-        A read is the assistant answering the doorbell, so it also resets the doorbell
-        and schedules the next ring for whatever is still unread.
+        Delivery is at least once: a returned row stays unread, and comes back on the
+        next read, until a later read acknowledges it by passing a ``since`` at or past
+        its ``seq``. Only rows a read returned can be acknowledged, so a row that came
+        due meanwhile is never taken as seen. ``read_at`` is the acknowledgement.
 
-        :param since: Return rows after this ``seq``, read or not; ``None`` returns the
-            unread ones.
+        Returned, unacknowledged rows hold the doorbell like a ring in flight, so it
+        rings again after :data:`ACK_WAIT_SECONDS` if no acknowledgement comes. Once
+        everything returned is acknowledged, the doorbell resets, its attempts too. Any
+        read shows the assistant is reachable, so it clears the unreachable mark.
+
+        :param since: The ``next_since`` of the read being acknowledged; ``None``
+            acknowledges nothing.
         :param limit: Rows per read, at most :data:`READ_PAGE_MAX`.
         """
         limit = max(1, min(limit, READ_PAGE_MAX))
@@ -624,27 +651,45 @@ class AssistantMailStore:
 
         def write(session: Session) -> MailRead:
             box = self._lock_mailbox(session, owner, now)
-            statement = select(SqlAssistantMail).where(
+            unread = (
                 SqlAssistantMail.workspace_id == current_workspace_id(),
                 SqlAssistantMail.owner_user_id == owner,
                 SqlAssistantMail.kind.in_(_INBOUND_CODES),
-                SqlAssistantMail.deliver_at <= now,
+                SqlAssistantMail.read_at.is_(None),
             )
-            if since is None:
-                statement = statement.where(SqlAssistantMail.read_at.is_(None))
-            else:
-                statement = statement.where(SqlAssistantMail.seq > since)
+            acked = 0
+            if since is not None:
+                result = cast(
+                    CursorResult[tuple[object]],
+                    session.execute(
+                        update(SqlAssistantMail)
+                        .where(
+                            *unread,
+                            SqlAssistantMail.returned_at.is_not(None),
+                            SqlAssistantMail.seq <= since,
+                        )
+                        .values(read_at=now)
+                    ),
+                )
+                acked = result.rowcount
+            # Every unread due row, including one that came due with a lower seq after
+            # an earlier read; what was acknowledged above is no longer unread.
+            statement = select(SqlAssistantMail).where(*unread, SqlAssistantMail.deliver_at <= now)
             rows = list(session.scalars(statement.order_by(SqlAssistantMail.seq).limit(limit + 1)))
             more, rows = len(rows) > limit, rows[:limit]
             for row in rows:
-                if row.read_at is None:
-                    row.read_at = now
-            box.ring_attempts = 0
-            box.ring_started_at = None
+                row.returned_at = now
             box.unreachable_at = None
             box.updated_at = now
-            session.flush()
-            box.ring_due_at = self._next_ring_at(session, owner)
+            if rows:
+                # Awaiting the acknowledgement, as a ring in flight awaits its read.
+                box.ring_started_at = now
+                box.ring_due_at = now + ACK_WAIT_SECONDS
+            else:
+                session.flush()
+                box.ring_attempts = 0
+                box.ring_started_at = None
+                box.ring_due_at = self._next_ring_at(session, owner)
             held: dict[str | None, list[SqlAssistantMail]] = {}
             for row in rows:
                 if row.held:
@@ -658,17 +703,46 @@ class AssistantMailStore:
                 )
                 for group in held.values()
             ]
-            next_since = (
-                rows[-1].seq if rows else (since if since is not None else box.next_seq - 1)
-            )
+            next_since = max([row.seq for row in rows] + [since or 0])
             return MailRead(
                 mail=[_to_mail(row) for row in rows if not row.held],
                 held=summaries,
                 next_since=next_since,
                 more=more,
+                acknowledged=acked,
             )
 
         return run_write_transaction(self._write_session, "read_mail", write)
+
+    def note_told(
+        self, owner: str, seqs: Sequence[int], *, status: ToldStatus, reason: str | None = None
+    ) -> int:
+        """Record whether the assistant told the person about inbound rows, and why.
+
+        Only inbound rows take a note; a later note replaces an earlier one.
+
+        :returns: How many rows were noted.
+        """
+        if not seqs:
+            return 0
+        now = self._clock()
+        note = {"status": status, "reason": (reason or "")[:TOLD_REASON_MAX_CHARS] or None}
+
+        def write(session: Session) -> int:
+            self._lock_mailbox(session, owner, now)
+            rows = session.scalars(
+                select(SqlAssistantMail).where(
+                    SqlAssistantMail.workspace_id == current_workspace_id(),
+                    SqlAssistantMail.owner_user_id == owner,
+                    SqlAssistantMail.seq.in_(sorted(set(seqs))[:READ_PAGE_MAX]),
+                    SqlAssistantMail.kind.in_(_INBOUND_CODES),
+                )
+            ).all()
+            for row in rows:
+                row.content = _fit({**row.content, "told": {**note, "at": now}})
+            return len(rows)
+
+        return run_write_transaction(self._write_session, "note_mail_told", write)
 
     def get(self, owner: str, seq: int) -> AssistantMail | None:
         """One row by ``seq``, or ``None``."""

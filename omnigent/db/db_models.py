@@ -3471,7 +3471,9 @@ class SqlAssistantMail(OmnigentBase):
     :param dedupe_key: Set on rows that must be written once, e.g. a notice for one
         undelivered message; unique per owner.
     :param deliver_at: When the row becomes readable.
-    :param read_at: When a read returned it; sends are written read.
+    :param returned_at: When a read last returned it, which lets a later read
+        acknowledge it.
+    :param read_at: When the assistant acknowledged it; sends are written read.
     :param reply_due_at: A send's open reply deadline; NULL once replied to or
         noticed as overdue.
     :param replied_at: When the other session replied to a send.
@@ -3494,6 +3496,7 @@ class SqlAssistantMail(OmnigentBase):
     dedupe_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     deliver_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    returned_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     read_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     reply_due_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     replied_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

@@ -5225,6 +5225,7 @@ def create_app(
         from omnigent.server.assistant_sessions import assistant_sessions
         from omnigent.server.routes.assistant_mail import create_assistant_mail_router
 
+        assistant_busy = make_session_busy_check(conversation_store)
         app.state.assistant_mailbox = AssistantMailbox(
             assistant_mail_store,
             sessions=lambda: assistant_sessions(app),
@@ -5235,8 +5236,9 @@ def create_app(
                 runner_router=runner_router,
                 file_store=file_store,
                 artifact_store=artifact_store,
+                is_busy=assistant_busy,
             ),
-            is_busy=make_session_busy_check(conversation_store),
+            is_busy=assistant_busy,
         )
         app.include_router(
             create_assistant_mail_router(

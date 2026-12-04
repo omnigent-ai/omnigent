@@ -78,12 +78,13 @@ def test_keys_indexes_and_no_foreign_keys(db_engine: Engine) -> None:
         "owner_user_id",
     ]
     mail_indexes = {i["name"]: i for i in inspector.get_indexes("assistant_mail")}
-    assert set(mail_indexes) == {
+    # At least these; later revisions may add more.
+    assert {
         "ix_assistant_mail_unread",
         "ix_assistant_mail_counterpart",
         "ix_assistant_mail_reply_due",
         "uq_assistant_mail_dedupe_key",
-    }
+    } <= set(mail_indexes)
     assert mail_indexes["uq_assistant_mail_dedupe_key"]["unique"]
     assert not mail_indexes["ix_assistant_mail_unread"]["unique"]
     for table in _TABLES:
@@ -124,9 +125,11 @@ def test_checks_refuse_out_of_range_values(db_engine: Engine, values: dict[str, 
 
 
 def test_one_head_after_this_revision(tmp_path: Path) -> None:
-    """This revision is the single head, so startup migrations stay linear."""
+    """The migrations keep a single head, and this revision is on its line."""
     config = _build_alembic_config(f"sqlite:///{tmp_path / 'heads.db'}")
-    assert ScriptDirectory.from_config(config).get_heads() == [_REVISION]
+    script = ScriptDirectory.from_config(config)
+    (head,) = script.get_heads()
+    assert _REVISION in {revision.revision for revision in script.walk_revisions("base", head)}
 
 
 def test_downgrade_drops_the_tables_and_upgrade_restores_them(tmp_path: Path) -> None:
