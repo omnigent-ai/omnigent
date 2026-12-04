@@ -36,7 +36,7 @@ describe("mention copy matching and invalidation", () => {
 
   it.each([
     ["Ask\r\n@Planning session", true],
-    ["Ask\r@Planning\u00a0session", true],
+    ["Ask\r@Planning\u00a0session", false],
     ["Ask @Planning session", false],
     ["Ask\n@Planning  session", false],
     ["Ask\n@Planning\tsession", false],
@@ -47,9 +47,12 @@ describe("mention copy matching and invalidation", () => {
     expect(matchMentionCopy(text)).toEqual(matches ? normalized : null);
   });
 
-  it("normalizes recorded line endings before matching", () => {
+  it("normalizes recorded CRLF but preserves standalone CR", () => {
     rememberMentionCopy({ ...record, copiedText: "Ask\r\n@Planning session" });
     expect(matchMentionCopy("Ask\n@Planning session")).toEqual(normalized);
+    rememberMentionCopy({ ...record, copiedText: "Ask\r@Planning session" });
+    expect(matchMentionCopy("Ask\r@Planning session")).not.toBeNull();
+    expect(matchMentionCopy("Ask\n@Planning session")).toBeNull();
   });
 
   it.each(["copy", "cut"])("clears a later unrecorded %s even when propagation stops", (type) => {
@@ -152,23 +155,24 @@ describe("transcriptMentionCopy", () => {
     ]);
   });
 
-  it("requires the entire label, including selections ending inside the first and last pill", () => {
-    const { container, range } = message(
-      `${pill(session, "@Planning session")} and ${pill(file, "@README.md")}`,
-    );
-    const labels = container.querySelectorAll("span");
-    const first = labels[0]!.firstChild!;
-    const last = labels[1]!.firstChild!;
-    range.setStart(first, 0);
-    range.setEnd(last, last.textContent!.length);
-    const copied = "@Planning session\n and \n@README.md";
-    expect(
-      transcriptMentionCopy(copied, range, container)?.chips.map((chip) => chip.marker),
-    ).toEqual([session, file]);
-    range.setStart(first, 1);
-    range.setEnd(last, 5);
-    expect(transcriptMentionCopy("Planning session and @READ", range, container)).toBeNull();
-  });
+  it.each([
+    ["both complete", 0, 10, "@Planning session\n and \n@README.md", [session, file]],
+    ["first partial", 1, 10, "Planning session\n and \n@README.md", [file]],
+    ["last partial", 0, 5, "@Planning session\n and \n@READ", [session]],
+    ["both partial", 1, 5, "Planning session and @READ", null],
+  ] as const)(
+    "records whole labels with %s",
+    (_case, firstOffset, lastOffset, copied, expected) => {
+      const { container, range } = message(
+        `${pill(session, "@Planning session")} and ${pill(file, "@README.md")}`,
+      );
+      const labels = container.querySelectorAll("span");
+      range.setStart(labels[0]!.firstChild!, firstOffset);
+      range.setEnd(labels[1]!.firstChild!, lastOffset);
+      const record = transcriptMentionCopy(copied, range, container);
+      expect(record?.chips.map((chip) => chip.marker) ?? null).toEqual(expected);
+    },
+  );
 
   it("rejects a label mismatch even if its non-space characters match", () => {
     const { container, range } = message(pill(session, "@Planning session"));

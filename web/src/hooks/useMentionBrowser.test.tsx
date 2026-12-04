@@ -828,14 +828,22 @@ describe("mention copy", () => {
       { fileMentionsEnabled: false, findSession: undefined },
       record,
       clipboard(text),
+      false,
     ],
-    ["reply quotes", { hasReplyQuotes: true }, record, clipboard(text)],
-    ["file paste", {}, record, clipboard(text, [new File(["x"], "x.png", { type: "image/png" })])],
+    ["reply quotes", { hasReplyQuotes: true }, record, clipboard(text), false],
+    [
+      "file paste",
+      {},
+      record,
+      clipboard(text, [new File(["x"], "x.png", { type: "image/png" })]),
+      false,
+    ],
     [
       "file list without items",
       {},
       record,
       { ...clipboard(text), files: [new File(["x"], "x.png")] } as unknown as DataTransfer,
+      false,
     ],
     [
       "file item without a file",
@@ -845,43 +853,32 @@ describe("mention copy", () => {
         ...clipboard(text),
         items: [{ kind: "file", getAsFile: () => null }],
       } as unknown as DataTransfer,
+      false,
     ],
-    ["large text", {}, largeRecord, clipboard(large)],
-    ["different text", {}, record, clipboard(`${text}!`)],
-  ])("declines %s without changing the draft or tags", (_reason, options, copy, data) => {
+    ["large text", {}, largeRecord, clipboard(large), false],
+    ["different text", {}, record, clipboard(`${text}!`), false],
+    ["refused insertion", {}, record, clipboard(text), true],
+  ])("declines %s without changing the draft or tags", (_reason, options, copy, data, locked) => {
     rememberMentionCopy(copy);
     expect(matchMentionCopy(copy.copiedText)).toEqual(copy);
-    const target = renderOnInput("@Other ", options, { files: [], sessions: [otherSession] });
+    const target = renderOnInput(
+      "@Other ",
+      options,
+      { files: [], sessions: [otherSession] },
+      locked,
+    );
     expect(paste(target, data)).toBe(false);
     expect(target.input.value).toBe("@Other ");
     expect(target.result.current.mentionedSessions).toEqual([otherSession]);
   });
 
-  it("leaves existing tags and text unchanged when insertion is refused", () => {
-    rememberMentionCopy(record);
-    const target = renderOnInput("@Other ", {}, { files: [], sessions: [otherSession] }, true);
-    expect(paste(target)).toBe(false);
-    expect(target.input.value).toBe("@Other ");
-    expect(target.result.current.mentionedSessions).toEqual([otherSession]);
-  });
-
-  it.each(["../secret.md", "notes/../../secret.md", "notes\\..\\secret.md", "~/notes.md"])(
-    "rejects path %s",
-    (path) => {
-      const copied = `@${path}`;
-      rememberMentionCopy({
-        copiedText: copied,
-        text: copied,
-        chips: [{ start: 0, end: copied.length, marker: marker(path) }],
-      });
-      const target = renderOnInput();
-      expect(paste(target, clipboard(copied))).toBe(false);
-      expect(target.input.value).toBe("");
-    },
-  );
-
-  it("allows two dots within a file name", () => {
-    const path = "notes/a..b";
+  it.each([
+    ["../secret.md", false],
+    ["notes/../../secret.md", false],
+    ["notes\\..\\secret.md", false],
+    ["~/notes.md", false],
+    ["notes/a..b", true],
+  ])("applies file eligibility to %s", (path, eligible) => {
     const copied = `@${path}`;
     rememberMentionCopy({
       copiedText: copied,
@@ -889,9 +886,11 @@ describe("mention copy", () => {
       chips: [{ start: 0, end: copied.length, marker: marker(path) }],
     });
     const target = renderOnInput();
-    expect(paste(target, clipboard(copied))).toBe(true);
-    expect(target.input.value).toBe(copied);
-    expect(target.result.current.mentionedItems).toEqual([{ path, isDir: false, token: copied }]);
+    expect(paste(target, clipboard(copied))).toBe(eligible);
+    expect(target.input.value).toBe(eligible ? copied : "");
+    expect(target.result.current.mentionedItems).toEqual(
+      eligible ? [{ path, isDir: false, token: copied }] : [],
+    );
   });
 
   it("does not turn a file containing a session marker into a session tag", () => {

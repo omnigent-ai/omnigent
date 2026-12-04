@@ -15,7 +15,7 @@ export interface MentionCopyRecord {
 }
 
 let latestCopy: MentionCopyRecord | null = null;
-const normalizeCopy = (text: string) => text.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
+const normalizeCopy = (text: string) => text.replace(/\r\n/g, "\n").replace(/\u00a0/g, " ");
 
 export function rememberMentionCopy(record: MentionCopyRecord): void {
   latestCopy = {
