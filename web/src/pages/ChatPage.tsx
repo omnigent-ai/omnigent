@@ -4460,9 +4460,9 @@ function ComposerImpl(
     // guard so guarded no-ops don't emit, matching the disabled Send button.
     trackClick("chat.composer.send", "button");
 
-    // A generic (non-Codex) side chat forks the conversation and runs it on the
-    // SAME host/sandbox as the source (no new sandbox), then opens it as a rail
-    // tab; the typed text seeds the new side chat's composer so it isn't fired
+    // A generic (non-Codex) `/side <question>` forks the conversation and runs it on
+    // the SAME host/sandbox as the source (no new sandbox), then opens it as a rail
+    // tab; the question seeds the new side chat's composer so it isn't fired
     // at a still-launching runner. Codex forks in-process instead (its /side
     // reaches the runner as plaintext).
     const openGenericSideChat = (question: string) => {
@@ -4560,8 +4560,11 @@ function ComposerImpl(
         );
         return;
       }
-      // A bare Codex /side needs a draft tab: the native fork requires a question.
-      if (trimmed === "/side" && usesNativeSideChatFork(sessionHarness) && showSide) {
+      // A bare /side opens an empty draft tab; Codex's native fork needs the question first.
+      const isBareSide = usesNativeSideChatFork(sessionHarness)
+        ? trimmed === "/side"
+        : opensGenericSideChat && parts.length === 1;
+      if (isBareSide && showSide) {
         runCommand(() => {
           const sourceId = useChatStore.getState().conversationId;
           if (sourceId === null) return;
