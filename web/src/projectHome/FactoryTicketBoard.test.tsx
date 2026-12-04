@@ -718,6 +718,7 @@ describe("Factory project spend", () => {
       expect(recorded.some(({ path }) => path.includes("/telemetry"))).toBe(false);
       expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull();
       expect(screen.queryByRole("button", { name: "KPI values · Beta" })).toBeNull();
+      expect(recorded.some(({ path }) => path.includes("/kpis/values"))).toBe(false);
     },
   );
 
@@ -911,6 +912,7 @@ describe("Factory project insights", () => {
     renderHome(false, undefined, { factoryAvailable: true });
     const button = await screen.findByRole("button", { name: "Insights · Beta" });
     expect(screen.getByRole("button", { name: "KPI values · Beta" })).toBeInTheDocument();
+    expect(recorded.some(({ path }) => path.includes("/kpis/values"))).toBe(false);
     expect(recorded.some(({ path }) => path.startsWith(telemetryPath))).toBe(false);
     fireEvent.click(button);
     const dialog = await screen.findByRole("dialog", {
@@ -937,6 +939,7 @@ describe("Factory project insights", () => {
       recorded.filter(({ path }) => path.startsWith(telemetryPath)).map(({ path }) => path),
     ).toEqual([`${telemetryPath}?days=7`]);
     expect(within(dialog).queryByRole("textbox")).toBeNull();
+    expect(recorded.some(({ path }) => path.includes("/kpis/values"))).toBe(false);
   });
 
   it.each([undefined, "unreadable_events", "scan_limit"])(

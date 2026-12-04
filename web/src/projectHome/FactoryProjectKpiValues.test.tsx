@@ -66,12 +66,14 @@ function setup(reply: (url: URL) => Reply | Promise<Reply>, cached?: FactoryKpiV
   );
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   if (cached) client.setQueryData(factoryKeys.kpiValues(PROJECT, 7), cached);
-  render(
-    <QueryClientProvider client={client}>
-      <FactoryProjectKpiValues projectId={PROJECT} />
-    </QueryClientProvider>,
-  );
-  return { client, requests };
+  const mount = () =>
+    render(
+      <QueryClientProvider client={client}>
+        <FactoryProjectKpiValues projectId={PROJECT} />
+      </QueryClientProvider>,
+    );
+  const view = mount();
+  return { client, requests, unmount: view.unmount, mount };
 }
 
 afterEach(() => {
@@ -101,7 +103,7 @@ it("reads lazily and displays server target results, UTC daily values and collec
       trend: null,
     }),
   ]);
-  data.approximation_reasons = ["lossy_spend_collection", "additional_collection_limit"];
+  data.approximation_reasons.push("additional_collection_limit");
   const { requests } = setup(() => [200, data]);
   expect(requests).toEqual([]);
   fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
@@ -119,13 +121,15 @@ it("reads lazily and displays server target results, UTC daily values and collec
   expect(screen.getByRole("region", { name: "Latency" })).toHaveTextContent("Sample size: 4");
   expect(screen.getByText("Spend may miss usage.")).toBeInTheDocument();
   expect(screen.getByText("additional collection limit")).toBeInTheDocument();
-  expect(screen.queryByText("Merged PRs come from saved records.")).toBeNull();
+  expect(screen.getByText("Merged PRs come from saved records.")).toBeInTheDocument();
+  expect(screen.getByText("PRs without a recorded merge date are excluded.")).toBeInTheDocument();
   await act(async () => {});
   expect(requests).toEqual([`${PATH}?days=7`]);
 });
 
 it("keeps unavailable and unmeasured metrics distinct from zero and reports partial sources", async () => {
   const data = values([
+    metric({ name: "Zero", value: 0, target: null, status: "no_data", by_day: [], trend: null }),
     metric({
       name: "PRs",
       metric: "merged_prs",
@@ -155,6 +159,10 @@ it("keeps unavailable and unmeasured metrics distinct from zero and reports part
   expect(prs).toHaveTextContent("No value");
   expect(prs).toHaveTextContent("Unavailable");
   expect(prs).toHaveTextContent("snapshot changed");
+  expect(within(prs).queryByText("0", { exact: true })).toBeNull();
+  const zero = screen.getByRole("region", { name: "Zero" });
+  expect(within(zero).getByText("0", { exact: true })).toBeInTheDocument();
+  expect(zero).not.toHaveTextContent("No value");
   expect(screen.getByRole("region", { name: "Quality" })).toHaveTextContent("Not measured");
   expect(screen.getByRole("region", { name: "Quality" })).toHaveTextContent(
     "Requires a customer survey",
@@ -185,42 +193,65 @@ it("loads a different window without presenting the old window as its result", a
 it.each([401, 403, 404])(
   "hides cached values and the trigger after a %i refusal",
   async (status) => {
-    const { client } = setup(() => [status, { error: { message: "Unavailable" } }], values());
+    let failed = true;
+    const { client, requests, unmount, mount } = setup(
+      () => (failed ? [status, { error: { message: "Unavailable" } }] : [200, values()]),
+      values(),
+    );
     fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
     await screen.findByRole("region", { name: "Shipped" });
-    await act(async () => {
-      await client.invalidateQueries({ queryKey: factoryKeys.kpiValues(PROJECT, 7), exact: true });
-    });
+    fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(screen.queryByRole("button", { name: "KPI values · Beta" })).toBeNull();
     expect(screen.queryByText("Shipped")).toBeNull();
+    unmount();
+    mount();
+    await act(async () => {});
+    expect(screen.queryByRole("button", { name: "KPI values · Beta" })).toBeNull();
+    expect(screen.queryByText("Shipped")).toBeNull();
+    expect(requests).toEqual([`${PATH}?days=30`]);
+    failed = false;
+    await act(async () => {
+      await client.fetchQuery({ queryKey: factoryKeys.kpiValues(PROJECT, 7), staleTime: 0 });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "KPI values · Beta" }));
+    expect(await screen.findByRole("region", { name: "Shipped" })).toBeInTheDocument();
   },
 );
 
 it("shows a lifetime-history refusal distinctly and hides cached metrics", async () => {
-  const { client } = setup(
-    () => [
-      409,
-      {
-        error: {
-          code: "kpi_history_limit",
-          message: "Project history exceeds the KPI lifetime event budget",
-        },
-      },
-    ],
+  let failed = true;
+  setup(
+    () =>
+      failed
+        ? [
+            409,
+            {
+              error: {
+                code: "kpi_history_limit",
+                message: "Project history exceeds the KPI lifetime event budget",
+              },
+            },
+          ]
+        : [200, values([metric({ name: "Recovered" })])],
     values(),
   );
   fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
   await screen.findByRole("region", { name: "Shipped" });
-  await act(async () => {
-    await client.invalidateQueries({ queryKey: factoryKeys.kpiValues(PROJECT, 7), exact: true });
-  });
+  fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "history is too large to calculate KPI values yet",
   );
   expect(screen.getByRole("alert")).toHaveTextContent("a shorter window will not resolve it");
   expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
   expect(screen.queryByText("No KPI values returned for this project.")).toBeNull();
+  fireEvent.change(screen.getByLabelText("Window"), { target: { value: "7" } });
+  expect(screen.getByRole("alert")).toHaveTextContent("a shorter window will not resolve it");
+  expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
+  failed = false;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh values" }));
+  expect(await screen.findByRole("region", { name: "Recovered" })).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 it("preserves a successful read during a transient failure and permits an explicit retry", async () => {
@@ -229,7 +260,7 @@ it("preserves a successful read during a transient failure and permits an explic
     () =>
       failed
         ? [503, { error: { message: "Retry later" } }]
-        : [200, values([metric({ name: "Recovered" })])],
+        : [200, { ...values([metric({ name: "Recovered" })]), approximation_reasons: [] }],
     values(),
   );
   fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
@@ -244,4 +275,6 @@ it("preserves a successful read during a transient failure and permits an explic
   fireEvent.click(screen.getByRole("button", { name: "Refresh values" }));
   expect(await screen.findByRole("region", { name: "Recovered" })).toBeInTheDocument();
   expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
+  expect(screen.queryByText("Spend may miss usage.")).toBeNull();
+  expect(screen.queryByText("Merged PRs come from saved records.")).toBeNull();
 });
