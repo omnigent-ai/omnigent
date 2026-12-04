@@ -80,6 +80,8 @@ os.environ.setdefault("OMNIGENT_LOCAL_SINGLE_USER", "1")
 # (stores, in-memory registries) and read it back at once. The cache's own tests
 # pass a time limit explicitly.
 os.environ.setdefault("OMNIGENT_POLL_CACHE_TTL_S", "0")
+# Likewise for the reads behind /health's session liveness.
+os.environ.setdefault("OMNIGENT_HEALTH_LIVENESS_TTL_S", "0")
 
 from omnigent.db.utils import _engine_cache, _engine_lock, get_or_create_engine  # noqa: E402
 from omnigent.runtime.filesystem_registry import GitFilesystemRegistry  # noqa: E402

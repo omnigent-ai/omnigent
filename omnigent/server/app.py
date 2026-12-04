@@ -115,6 +115,7 @@ from omnigent.server.feature_flags import (
     harness_install_enabled,
     resolve_feature_flags,
 )
+from omnigent.server.health_liveness_cache import HealthLivenessReads
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.server.mcp_gateway import McpGatewayBackend
@@ -3865,7 +3866,11 @@ def create_app(
             sid, SessionLiveness(runner_online=True, host_online=None)
         )
 
-    def _bulk_session_liveness(ids: list[str]) -> dict[str, SessionLiveness]:
+    health_liveness_reads = HealthLivenessReads()
+
+    def _bulk_session_liveness(
+        ids: list[str], *, kept_reads: bool = False
+    ) -> dict[str, SessionLiveness]:
         """
         Bulk strict-liveness check with a fixed, small number of SQL
         queries.
@@ -3904,13 +3909,20 @@ def create_app(
 
         :param ids: Session/conversation ids to check, e.g.
             ``["conv_abc123", "conv_def456"]``.
+        :param kept_reads: Reuse database reads up to a couple of seconds
+            old (:class:`HealthLivenessReads`); only the polled ``/health``
+            route passes ``True``.
         :returns: Mapping ``session_id -> SessionLiveness``. Ids with
             no conversation row default to
             ``SessionLiveness(runner_online=True, host_online=None)``
             (mirrors the legacy single-session path, which treated a
             missing row as reachable).
         """
-        connectivity = conversation_store.get_session_connectivity(ids)
+        connectivity = (
+            health_liveness_reads.connectivity(ids, conversation_store.get_session_connectivity)
+            if kept_reads
+            else conversation_store.get_session_connectivity(ids)
+        )
         # One consistent clock for the whole batch's freshness checks.
         liveness_now = int(time.time())
 
@@ -3932,7 +3944,11 @@ def create_app(
         host_ids_to_check = {
             conn.host_id for conn in connectivity.values() if conn.host_id is not None
         }
-        online_hosts = _bulk_hosts_online(list(host_ids_to_check))
+        online_hosts = (
+            health_liveness_reads.hosts_online(host_ids_to_check, _bulk_hosts_online)
+            if kept_reads and host_store is not None
+            else _bulk_hosts_online(list(host_ids_to_check))
+        )
         host_versions = _bulk_host_versions(list(host_ids_to_check))
         host_project_tools = _bulk_host_project_tools(list(host_ids_to_check))
         result: dict[str, SessionLiveness] = {}
@@ -4017,7 +4033,13 @@ def create_app(
         # them (a trivial conversation load queued for seconds). See
         # ``_bulk_session_liveness`` for the query-count reduction.
         all_ids = ([session_id] if session_id is not None else []) + batch_ids
-        liveness = await asyncio.to_thread(_bulk_session_liveness, all_ids) if all_ids else {}
+        # The poll re-asks every second or two, so it may reuse reads a couple of seconds
+        # old (see health_liveness_cache); this server's runner tunnels are checked live.
+        liveness = (
+            await asyncio.to_thread(_bulk_session_liveness, all_ids, kept_reads=True)
+            if all_ids
+            else {}
+        )
         # Missing ids default to reachable / no-host, matching the bulk
         # lookup's own missing-row terminal.
         _missing = SessionLiveness(runner_online=True, host_online=None)

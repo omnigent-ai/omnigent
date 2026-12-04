@@ -245,6 +245,52 @@ def _build_liveness_app(
 
 
 @pytest.mark.asyncio
+async def test_health_reuses_liveness_reads_briefly_but_sees_this_servers_tunnels_at_once(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tunnel dropping here shows on the next poll; a host going stale within the TTL."""
+    from omnigent.stores.host_store import HostStore
+
+    monkeypatch.setenv("OMNIGENT_HEALTH_LIVENESS_TTL_S", "1.5")
+    wired = _build_liveness_app(db_uri, tmp_path)
+    host = "2fd786c75c03cfbbec099a6820c08b62"
+    conv = wired.conversation_store.create_conversation(
+        runner_id="rnr_flip", host_id=host, workspace="/tmp/ws"
+    )
+    _register_live_runner(wired.app, "rnr_flip")
+    reads: list[list[str]] = []
+    read_connectivity = wired.conversation_store.get_session_connectivity
+
+    def counted(ids: list[str]) -> Any:
+        reads.append(ids)
+        return read_connectivity(ids)
+
+    monkeypatch.setattr(wired.conversation_store, "get_session_connectivity", counted)
+    transport = httpx.ASGITransport(app=wired.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+
+        async def poll() -> dict[str, Any]:
+            resp = await c.get(f"/health?session_ids={conv.id}")
+            assert resp.status_code == 200
+            return resp.json()["sessions"][conv.id]
+
+        first = await poll()
+        assert (first["runner_online"], first["host_online"]) == (True, True)
+        wired.app.state.tunnel_registry.deregister("rnr_flip")
+        dropped = await poll()
+        assert dropped["runner_online"] is False
+        assert len(reads) == 1  # the second poll reused the row
+
+        HostStore(db_uri).set_offline(host)
+        assert (await poll())["host_online"] is True  # still within the TTL
+        await asyncio.sleep(1.6)  # custom-lint: disable=sleep-then-assert -- outlasts the TTL
+        assert (await poll())["host_online"] is False
+        assert len(reads) == 2
+
+
+@pytest.mark.asyncio
 async def test_health_batch_reports_strict_runner_and_host_liveness(
     db_uri: str,
     tmp_path: Path,
