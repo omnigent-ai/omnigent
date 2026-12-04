@@ -17,12 +17,14 @@ import statistics
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from functools import cache
 from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from omnigent.factory.beta import kpis
+from omnigent.factory.assignees import assigned_identity
+from omnigent.factory.beta import kpis, pr_metrics
 from omnigent.factory.beta.cost import SPEND_DAYS_MAX, total_key
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.kpi_models import ProjectKpi
@@ -159,6 +161,26 @@ def _tickets(
         )
         remaining_links -= len(links) - previous_links + skipped["ticket_links"] - before
     return tickets, histories, links
+
+
+def _refresh_marker(
+    runtime: "FactoryRuntime", project: str, skipped: Counter[str]
+) -> dict[str, Any] | None:
+    """Validate snapshot metadata using the same contract as the PR reader."""
+    markers = _pages(
+        runtime.beta.list_docs,
+        1,
+        skipped=skipped,
+        project_id=project,
+        kind="merged_prs_refresh",
+    )
+    status = pr_metrics._refresh_status(markers[0]) if markers else None
+    if markers and status is None:
+        skipped["merged_prs_refresh"] += 1
+    if status is not None and not status.get("generation"):
+        # Legacy markers cannot prove that a document read belongs to one refresh.
+        status["complete"] = False
+    return status
 
 
 def _spend_rows(
@@ -349,11 +371,12 @@ def values(
             source="tickets",
             project_id=project,
         )
+        identity_id = role.id
         role_tickets = {
             ticket.id
             for ticket in tickets
             if any(
-                label.get("key") == "assignee" and label.get("value") == role.name
+                label.get("key") == "assignee" and assigned_identity(label.get("value")) == role.id
                 for label in ticket.labels
             )
         }
@@ -375,14 +398,7 @@ def values(
         series["spend_usd"] = [(day, root, amount) for root, day, amount in spend_rows]
     refresh = None
     if "merged_prs" in measurable:
-        markers = _pages(
-            runtime.beta.list_docs,
-            1,
-            skipped=skipped,
-            project_id=project,
-            kind="merged_prs_refresh",
-        )
-        refresh = markers[0].payload if markers else None
+        refresh = _refresh_marker(runtime, project, skipped)
         if not refresh or refresh.get("v") != 1 or refresh.get("complete") is not True:
             reasons["merged_prs"] = "The merged PR snapshot has not finished refreshing."
         else:
@@ -394,6 +410,14 @@ def values(
                 project_id=project,
                 kind="merged_prs",
             )
+            latest = _refresh_marker(runtime, project, skipped)
+            if (
+                latest is None
+                or latest.get("complete") is not True
+                or latest.get("generation") != refresh.get("generation")
+            ):
+                refresh = {**refresh, "complete": False}
+                reasons["merged_prs"] = "The merged PR snapshot changed while it was being read."
             if identity_id is not None:
                 sessions = _sessions(
                     runtime,
@@ -413,11 +437,16 @@ def values(
                 at = doc.payload.get("merged_at")
                 ticket_ids = doc.payload.get("ticket_ids", [])
                 session_id = doc.payload.get("session_id")
+                ticket_count = doc.payload.get(
+                    "ticket_count", len(ticket_ids) if isinstance(ticket_ids, list) else 0
+                )
                 if (
                     (at is not None and type(at) is not int)
                     or (session_id is not None and not isinstance(session_id, str))
                     or not isinstance(ticket_ids, list)
                     or not all(isinstance(key, str) for key in ticket_ids)
+                    or type(ticket_count) is not int
+                    or ticket_count < len(ticket_ids)
                 ):
                     skipped["merged_prs"] += 1
                     continue
@@ -425,18 +454,37 @@ def values(
                     set(ticket_ids) & (role_tickets or set())
                     or doc.payload.get("session_id") in (role_sessions or set())
                 ):
+                    if (
+                        ticket_count > len(ticket_ids)
+                        and at is not None
+                        and earliest <= day_of(at) <= last
+                    ):
+                        reasons["merged_prs"] = (
+                            "The ticket sample cannot establish complete role membership."
+                        )
                     continue
                 if at is not None:
                     series["merged_prs"].append((day_of(at), doc.key, None))
 
+    # Daily points reuse one partition; window aggregates still deduplicate tickets
+    # across days and compute percentiles from the full selected sample.
+    daily: dict[str, dict[int, list[tuple[int, str, float | None]]]] = {}
+    for metric, items in series.items():
+        buckets: dict[int, list[tuple[int, str, float | None]]] = defaultdict(list)
+        for item in items:
+            buckets[item[0]].append(item)
+        daily[metric] = buckets
+
+    @cache
     def measure(metric: str, start: int, end: int) -> tuple[float | None, int | None]:
         if metric in reasons or metric == "none":
             return None, None
         if metric == "spend_per_finished_ticket_usd":
-            count, _ = _aggregate("tickets_shipped", series["tickets_shipped"], start, end)
-            spend, _ = _aggregate("spend_usd", series["spend_usd"], start, end)
+            count, _ = measure("tickets_shipped", start, end)
+            spend, _ = measure("spend_usd", start, end)
             return (round((spend or 0) / count, 2) if count else None), int(count or 0)
-        return _aggregate(metric, series[metric], start, end)
+        items = daily[metric].get(start, []) if start == end else series[metric]
+        return _aggregate(metric, items, start, end)
 
     rows = []
     for kpi in parsed:
@@ -485,7 +533,7 @@ def values(
         "role_scope": None
         if identity_id is None
         else (
-            "Current assignee names and root-session role labels; "
+            "Current assignee identity IDs and root-session role labels; "
             "historical ownership is not reconstructed."
         ),
     }
