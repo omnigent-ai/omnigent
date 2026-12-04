@@ -979,6 +979,14 @@ describe("Factory project KPI definitions", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("KPI revision changed");
     expect(screen.queryByText("Reload temporarily unavailable")).toBeNull();
     expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("My unsaved target");
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "KPIs · Beta" }));
+    expect(await screen.findByRole("textbox", { name: "KPI 1 name" })).toHaveValue(
+      "My unsaved target",
+    );
+    expect(screen.getByRole("button", { name: "Discard draft and reload" })).toBeEnabled();
+    expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(2);
     refuseReload = false;
     deferReload = true;
     fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));

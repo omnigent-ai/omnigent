@@ -256,11 +256,9 @@ function KpiEditor({
         </p>
       )}
       <div className="flex flex-wrap justify-end gap-2">
-        {refused && (
-          <Button type="button" variant="outline" disabled={busy} onClick={() => reload.mutate()}>
-            Discard draft and reload
-          </Button>
-        )}
+        <Button type="button" variant="outline" disabled={busy} onClick={() => reload.mutate()}>
+          Discard draft and reload
+        </Button>
         <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>
           Cancel
         </Button>
