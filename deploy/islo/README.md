@@ -20,8 +20,10 @@ of this guide:
 - **A credential gateway.** Islo can inject LLM/API keys into a sandbox's
   outbound traffic at the network layer, so the raw key never reaches the
   sandbox process. This is a first-class, recommended path for model
-  credentials (see [Model credentials](#model-credentials-llm-keys)) and
-  has no equivalent on Modal or Daytona.
+  credentials (see [Model credentials](#model-credentials-llm-keys)).
+  Modal has no equivalent; on Daytona, the closest match is
+  [`sandbox.daytona.secrets`](../daytona/README.md#server-managed-sandboxes),
+  which mounts secrets you create in Daytona yourself.
 - **No local port forward.** Islo can't forward a sandbox→laptop callback
   port, so the interactive in-sandbox `omnigent login` / App OAuth step is
   skipped automatically (as on Modal and Daytona).
@@ -294,7 +296,9 @@ deliberately per harness.
 
 ### Option A — Islo gateway integration (recommended)
 
-This is the Islo-native path with no Modal/Daytona equivalent. Islo
+This is the Islo-native path. Modal has no equivalent, and on Daytona you
+create each secret yourself and map it to an env var with
+[`sandbox.daytona.secrets`](../daytona/README.md#server-managed-sandboxes). Islo
 [gateways](https://docs.islo.dev/cli/gateways) "automatically attach API
 keys, tokens, and secrets to outbound requests" at the **network layer** —
 *"credentials never reach the sandbox process."* You connect a provider

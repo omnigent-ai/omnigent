@@ -138,7 +138,28 @@ sandbox:
     disk: 20                 # GiB; default: Daytona's own
     auto_stop_minutes: 60    # idle minutes; default: never auto-stop
     auto_delete_interval: 60 # minutes; default: never auto-delete
+    secrets: {MY_API_KEY: my-secret-name}
 ```
+
+Create `my-secret-name` in your Daytona organization first, using the
+[Daytona dashboard](https://app.daytona.io), the SDK, or the API. Omnigent
+only references it by name. Daytona sets `MY_API_KEY` to an opaque
+placeholder, and its egress proxy substitutes the real value only in HTTPS
+request headers (such as `Authorization` or `X-Api-Key`) sent to hosts on
+the secret's allowlist, or to any host if the secret has no allowlist. It
+does not substitute in request bodies, query strings, or plain HTTP.
+Only requests sent through that proxy are substituted, so Omnigent adds the
+`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` variables and Daytona's CA bundle
+variables to `OMNIGENT_RUNNER_ENV_PASSTHROUGH` in sandboxes that mount
+secrets. This lets harnesses such as OpenCode verify the proxy's TLS
+certificate when calling an allowed host. Use
+`env` for values the sandbox must read directly and `secrets` for
+credentials that must never be readable as plaintext there. As with
+`env`, the in-sandbox host forwards the standard credential variables
+(`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GIT_TOKEN`, …) to its runners,
+and `OMNIGENT_RUNNER_ENV_PASSTHROUGH` must name any other variable, such
+as `MY_API_KEY` (see
+[Credentials](#credentials-for-the-sandbox-llm-keys-git-tokens)).
 
 The default 2 vCPU / 4 GiB fits a host driving one interactive
 session. A workspace that builds and tests inside the sandbox needs
@@ -183,9 +204,8 @@ for the shape.
 
 ## Credentials for the sandbox (LLM keys, git tokens)
 
-Daytona has no provider-side named-secret store to attach at sandbox
-creation, so credentials are injected as environment variables instead:
-`sandbox.daytona.env` lists the **names** of variables to copy from the
+For credentials the sandbox must read directly, `sandbox.daytona.env`
+lists the **names** of variables to copy from the
 **server's own environment** into every sandbox at provision time.
 Values never live in the config file — set them where the server runs:
 
@@ -205,6 +225,10 @@ sandbox:
 A listed name that is **not** set in the server's environment fails the
 launch loudly (it would otherwise surface much later as an opaque
 harness auth failure inside the sandbox).
+
+For credentials that only travel in HTTPS request headers,
+[`sandbox.daytona.secrets`](#server-managed-sandboxes) keeps the
+plaintext out of the sandbox instead.
 
 Which variables to inject — providers, gateways, subscriptions, git —
 is identical to Modal; see the [variable table and per-plan
@@ -237,16 +261,16 @@ the Modal guide.
 
 ## Security considerations
 
-- **Injected credentials live in Daytona's control plane.** Daytona has
-  no named-secret store, so `sandbox.daytona.env` values are sent to
-  Daytona's API as literal sandbox env vars and stored in sandbox
-  metadata — a third party now holds whatever you inject (LLM keys,
-  `GIT_TOKEN`). Prefer **scoped, short-lived** credentials: a
-  fine-grained PAT limited to the repos a session needs, a gateway
-  token over a root provider key. (Modal's launcher attaches named
-  Modal secrets instead, so its values stay in Modal's secret store —
-  a stronger posture; this is the main security difference between the
-  two providers.)
+- **Plaintext env values live in Daytona's control plane.** Values from
+  `sandbox.daytona.env` are sent to Daytona's API as literal sandbox env
+  vars and stored in sandbox metadata. Use `sandbox.daytona.secrets` for
+  credentials that only need to go in HTTPS headers to allowed hosts,
+  and give each such secret a host allowlist in Daytona: a secret
+  without one is substituted for any host, so code in the sandbox could
+  send its value to a host it controls.
+  When you need plaintext env values, prefer **scoped, short-lived**
+  credentials: a fine-grained PAT limited to the repos a session needs,
+  or a gateway token over a root provider key.
 - **All managed sandboxes share one Daytona org + API key.**
   Cross-user isolation between Omnigent users rides entirely on
   Daytona's sandbox boundaries, and the shared org key can enumerate
