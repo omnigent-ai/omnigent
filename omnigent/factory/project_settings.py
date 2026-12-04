@@ -83,6 +83,9 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     project_entity,
 )
 
+# The Lead check reads only the supplied projects' primary keys.
+LEAD_LOOKUP_MAX_EXECUTION_MS = 1000
+
 #: Settings someone other than the owner may change, with the project level each needs:
 #: EDIT or MANAGE, never more, so a Manager can change every one of them.
 #: Every other key is owner-only, including keys this version doesn't know, so an older
@@ -358,6 +361,15 @@ class SqlAlchemyFactorySettingsStore:
             return set(
                 session.scalars(
                     select(SqlProjectIdentity.project_id)
+                    .prefix_with(
+                        f"/*+ MAX_EXECUTION_TIME({LEAD_LOOKUP_MAX_EXECUTION_MS}) */",
+                        dialect="mysql",
+                    )
+                    .prefix_with(
+                        "/* queryName=omnigent.factory.project_settings."
+                        "select_projects_with_lead */",
+                        dialect="mysql",
+                    )
                     .with_hint(SqlProjectIdentity, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
                     .where(
                         SqlProjectIdentity.workspace_id == current_workspace_id(),

@@ -2,8 +2,10 @@
 
 Every document, event and queue item under a project's own scope goes by
 primary-key prefix (the store's ``delete_project``). A kind kept outside the
-project's scope expires (a TTL); the registry refuses one without. Queue items for
-a deleted project are dropped when a worker claims them, since the gate is then
+project's scope expires (a TTL); the registry refuses one without. A workspace-wide
+claim the project's documents held stays until the retention sweep releases it, and
+another project can take it over meanwhile, since its holder is gone. Queue items
+for a deleted project are dropped when a worker claims them, since the gate is then
 closed.
 """
 
