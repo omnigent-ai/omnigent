@@ -2068,12 +2068,13 @@ describe("Factory board controls", () => {
     localStorage.clear();
   });
 
-  /** Lays out the lanes side by side, so a drag can land on one. */
-  function layOutLanes() {
+  /** Lays out the lanes side by side, so a drag can land on one, with *more* lanes' boxes. */
+  function layOutLanes(more: Record<string, [number, number, number, number]> = {}) {
     const boxes: Record<string, [number, number, number, number]> = {
       "factory-lane-open": [0, 0, 200, 600],
       "factory-lane-done": [300, 0, 200, 600],
       "factory-ticket-card": [10, 60, 180, 60],
+      ...more,
     };
     const labeled = Object.keys(boxes)
       .map((id) => `[data-testid="${id}"]`)
@@ -2130,6 +2131,9 @@ describe("Factory board controls", () => {
     const lane = await screen.findByRole("region", { name: "Open" });
     const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
     layOutLanes();
+    // Time stands still through the drop, so the click that follows it comes at once.
+    const droppedAt = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(droppedAt);
     await dragCardToDone(card);
     await waitFor(() =>
       expect(recorded).toContainEqual({
@@ -2138,8 +2142,13 @@ describe("Factory board controls", () => {
         body: { stage_id: "done" },
       }),
     );
-    // The drop doesn't also open the card it moved.
+    const moved = () => screen.getAllByRole("link", { name: /Fix the login redirect/ })[0];
+    // The click a drop ends with doesn't also open the card it moved; a later click does.
+    fireEvent.click(moved());
     expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
+    clock.mockReturnValue(droppedAt + 1000);
+    fireEvent.click(moved());
+    expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
   });
 
   it("doesn't let a Viewer drag cards", async () => {
@@ -2270,16 +2279,16 @@ describe("Factory board controls", () => {
   });
 
   it.each([800, 532])(
-    "doesn't collapse an active lane when a drag shows the end lanes (%ipx)",
+    "doesn't collapse an active lane when a drag shows the end lanes, which take the drop (%ipx)",
     async (boardPx) => {
-      serveTwoEnds();
+      const recorded = serveTwoEnds();
       const width = narrowBoard(boardPx);
       renderHome(true);
       const card = await within(await screen.findByRole("region", { name: "Open" })).findByRole(
         "link",
         { name: /Fix the login redirect/ },
       );
-      layOutLanes();
+      layOutLanes({ "factory-lane-merged": [600, 0, 40, 600] });
       await act(async () => {
         fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
       });
@@ -2293,9 +2302,20 @@ describe("Factory board controls", () => {
       expect(screen.getByRole("region", { name: "Dropped" })).toHaveAttribute("data-collapsed");
       expect(screen.getByRole("region", { name: "Working" })).not.toHaveAttribute("data-collapsed");
       await act(async () => {
-        fireEvent.mouseUp(document, { clientX: 30, clientY: 70 });
+        fireEvent.mouseMove(document, { clientX: 620, clientY: 80 });
+      });
+      await act(async () => {
+        fireEvent.mouseUp(document, { clientX: 620, clientY: 80 });
       });
       await dragSettled();
+      // The strip the drag revealed takes the card.
+      await waitFor(() =>
+        expect(recorded).toContainEqual({
+          method: "PATCH",
+          path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+          body: { stage_id: "merged" },
+        }),
+      );
       width.mockRestore();
     },
   );
