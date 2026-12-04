@@ -605,6 +605,128 @@ export async function authenticatedFetch(
   input: RequestInfo | URL,
   init?: RequestInit,
 ): Promise<Response> {
+  const key = revalidationKey(input, init);
+  if (key === null) return fetchWithIdentity(input, init);
+  const remembered = revalidations.get(key);
+  let conditional = init;
+  if (remembered !== undefined) {
+    const headers = new Headers(init?.headers);
+    headers.set("If-None-Match", remembered.etag);
+    conditional = { ...init, headers };
+  }
+  const response = await fetchWithIdentity(input, conditional);
+  if (response.status === 304 && remembered !== undefined) {
+    // Unchanged: serve the body the server sent last time, so callers read it as before.
+    revalidations.delete(key);
+    revalidations.set(key, remembered);
+    return new Response(remembered.body, {
+      status: remembered.status,
+      statusText: remembered.statusText,
+      headers: remembered.headers,
+    });
+  }
+  const etag = typeof response.headers?.get === "function" ? response.headers.get("ETag") : null;
+  if (!response.ok || etag === null) {
+    forgetRevalidation(key);
+    return response;
+  }
+  // Kept in the background, so the caller reads its copy without waiting.
+  void response
+    .clone()
+    .text()
+    .then((body) => rememberForRevalidation(key, etag, body, response))
+    .catch(() => undefined);
+  return response;
+}
+
+// The polled reads the server answers with an ETag; a matching If-None-Match gets a 304.
+const REVALIDATED_PATHS = [
+  /^\/v1\/projects\/[^/]+$/,
+  /^\/v1\/projects\/[^/]+\/identities$/,
+  /^\/v1\/projects\/[^/]+\/tickets$/,
+  /^\/v1\/projects\/[^/]+\/tickets\/summary$/,
+  /^\/v1\/projects\/[^/]+\/tickets\/stages$/,
+  /^\/v1\/sessions$/,
+  /^\/v1\/sessions\/[^/]+$/,
+  /^\/v1\/sessions\/[^/]+\/labels$/,
+];
+// How many polled answers are kept for revalidation, and their total size in characters.
+const REVALIDATION_MAX_ENTRIES = 300;
+const REVALIDATION_MAX_CHARS = 32 * 1024 * 1024;
+// Headers of the remembered answer that no longer describe a body rebuilt from text.
+const REVALIDATION_DROPPED_HEADERS = new Set(["content-length", "content-encoding", "etag"]);
+
+/** A polled answer kept with its ETag, to serve again when the server says it's unchanged. */
+interface RevalidatedAnswer {
+  etag: string;
+  body: string;
+  status: number;
+  statusText: string;
+  headers: [string, string][];
+}
+
+const revalidations = new Map<string, RevalidatedAnswer>();
+let revalidationChars = 0;
+
+/**
+ * The key a polled GET is revalidated under, or `null` for any other request: one with a
+ * body, one to another origin or route, one whose caller sets its own conditional header
+ * or asks for a fresh answer.
+ */
+function revalidationKey(input: RequestInfo | URL, init?: RequestInit): string | null {
+  if (typeof input !== "string") return null;
+  if ((init?.method ?? "GET").toUpperCase() !== "GET" || init?.body != null) return null;
+  if (init?.cache === "no-store" || init?.cache === "reload") return null;
+  const path = input.split("?", 1)[0];
+  if (!REVALIDATED_PATHS.some((route) => route.test(path))) return null;
+  const headers = [...new Headers(init?.headers).entries()].sort(([a], [b]) => a.localeCompare(b));
+  if (headers.some(([name]) => name === "if-none-match" || name === "if-modified-since")) {
+    return null;
+  }
+  return JSON.stringify([input, currentUserId, headers]);
+}
+
+function rememberForRevalidation(
+  key: string,
+  etag: string,
+  body: string,
+  response: Response,
+): void {
+  forgetRevalidation(key);
+  if (body.length > REVALIDATION_MAX_CHARS) return;
+  const headers = [...response.headers.entries()].filter(
+    ([name]) => !REVALIDATION_DROPPED_HEADERS.has(name),
+  );
+  revalidations.set(key, {
+    etag,
+    body,
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+  revalidationChars += body.length;
+  // The least recently used answers go first.
+  for (const [oldest, answer] of revalidations) {
+    if (
+      revalidations.size <= REVALIDATION_MAX_ENTRIES &&
+      revalidationChars <= REVALIDATION_MAX_CHARS
+    ) {
+      break;
+    }
+    revalidations.delete(oldest);
+    revalidationChars -= answer.body.length;
+  }
+}
+
+function forgetRevalidation(key: string): void {
+  const answer = revalidations.get(key);
+  if (answer === undefined) return;
+  revalidations.delete(key);
+  revalidationChars -= answer.body.length;
+}
+
+/** {@link authenticatedFetch} for one request, without revalidation. */
+async function fetchWithIdentity(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const headers = new Headers(init?.headers);
   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
     headers.set("X-Forwarded-Email", currentUserId);
