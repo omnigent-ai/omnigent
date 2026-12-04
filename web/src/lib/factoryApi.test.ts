@@ -3,6 +3,7 @@ import {
   formatMicroUsd,
   formatUtcDay,
   getFactorySpend,
+  getFactoryTelemetry,
   getTicketCounts,
   listCellTickets,
   listTicketEvents,
@@ -15,6 +16,16 @@ import { authenticatedFetch } from "./identity";
 vi.mock("./identity", () => ({ authenticatedFetch: vi.fn() }));
 
 afterEach(() => vi.resetAllMocks());
+
+it("requests project telemetry with its bounded UTC window", async () => {
+  const telemetry = { object: "project.telemetry", counts: {} };
+  vi.mocked(authenticatedFetch).mockResolvedValue(new Response(JSON.stringify(telemetry)));
+  await expect(getFactoryTelemetry("project/name", 7)).resolves.toEqual(telemetry);
+  expect(authenticatedFetch).toHaveBeenCalledWith(
+    "/v1/projects/project%2Fname/telemetry?days=7",
+    undefined,
+  );
+});
 
 it.each([
   [0, "$0.00"],
