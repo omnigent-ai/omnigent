@@ -216,10 +216,11 @@ the header menu), and each place is a separate entry point.
   current list. Disabled Factory or beta storage, non-owners and older servers
   make no Slack-link requests.
   Linking also creates one private continuing Slack manager automation for the channel.
-  Settings show Active, Paused, Needs repair or Lead not started; the owner can repair
-  paused or damaged managers. Repair preserves a usable continuation session and keeps
-  a paused manager paused; resume it from Automations. Manager sessions stay private even
-  when new sessions are public by default. Unlink stops the automation before removing the link.
+  Settings show Active, Paused, Needs repair or Lead not started. Repair is offered only
+  for managers that need repair; paused managers show "Resume from Automations." Repair
+  preserves a usable continuation session and never resumes a paused manager.
+  Sessions stay private even when new sessions are public by default. Unlink stops
+  the automation before removing the link.
   Change its polling schedule in Automations, and start the Lead to receive requests.
   (`web/src/projectHome/FactorySlackLinksSettings.test.tsx`).
   Managers, the owner included, also get **Share** to list, grant and revoke

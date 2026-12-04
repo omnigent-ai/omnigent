@@ -175,13 +175,15 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
                     {current.channel_name && current.team_id ? ` · ${current.team_id}` : ""}
                   </p>
                 )}
+                {current.manager_state === "paused" && (
+                  <p className="text-muted-foreground text-xs">Resume from Automations.</p>
+                )}
               </div>
               <div className="flex items-center gap-2">
                 {current.manager_state && (
                   <Badge variant="outline">{stateLabels[current.manager_state]}</Badge>
                 )}
-                {(current.manager_state === "paused" ||
-                  current.manager_state === "needs_repair") && (
+                {current.manager_state === "needs_repair" && (
                   <Button
                     type="button"
                     size="sm"

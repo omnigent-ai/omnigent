@@ -518,21 +518,24 @@ describe("Slack manager states", () => {
     const requests = serve({ initial: [current] });
     renderSettings();
     expect(await screen.findByText(label)).toBeInTheDocument();
-    if (state === "paused" || state === "needs_repair") {
+    if (state === "paused") {
+      expect(screen.getByText("Resume from Automations.")).toBeInTheDocument();
+    }
+    if (state === "needs_repair") {
       fireEvent.click(screen.getByRole("button", { name: "Repair #demo" }));
       await waitFor(() =>
         expect(
           requests.filter((request) => request.method === "GET" && request.path.startsWith(LINKS)),
         ).toHaveLength(2),
       );
-      expect(
-        await screen.findByText(state === "paused" ? "Paused" : "Lead not started"),
-      ).toBeInTheDocument();
+      expect(await screen.findByText("Lead not started")).toBeInTheDocument();
       expect(requests.filter((r) => r.method === "POST")).toEqual([
         { method: "POST", path: `${LINKS}/link_state/repair`, body: {} },
       ]);
     } else {
       expect(screen.queryByRole("button", { name: "Repair #demo" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Unlink #demo" })).toBeEnabled();
+      expect(requests.filter((request) => request.method === "POST")).toHaveLength(0);
     }
   });
 });
