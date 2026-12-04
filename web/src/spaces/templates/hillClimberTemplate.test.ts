@@ -2541,13 +2541,7 @@ describe("hill climber page order and counts", () => {
 
 describe("hill climber plan step ideas", () => {
   it("shows the proposed ideas before Go, and adds the person's idea there", async () => {
-    const created: unknown[] = [];
-    const { load, ready } = startClimber({
-      createHook: async (name, value, options, create) => {
-        if (name === "hypotheses") created.push(JSON.parse(JSON.stringify(value)));
-        return create(value, options);
-      },
-    });
+    const { load, writes, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
     await load({
       climbs: { c1: PLANNED },
@@ -2571,18 +2565,17 @@ describe("hill climber plan step ideas", () => {
     typeInto("#hyp-new", "Stream the JSON instead");
     button("Add")?.click();
     await waitFor(() =>
-      expect(
-        created.filter((value) => (value as { source?: string }).source === "user"),
-      ).toHaveLength(1),
+      expect(writes.filter((write) => write.collection === "hypotheses")).toHaveLength(1),
     );
-    expect(created.find((value) => (value as { source?: string }).source === "user")).toMatchObject(
-      {
+    expect(writes.find((write) => write.collection === "hypotheses")).toMatchObject({
+      op: "create",
+      value: {
         climb_id: "c1",
         title: "Stream the JSON instead",
         status: "proposed",
         source: "user",
       },
-    );
+    });
     await waitFor(() => expect(document.body.textContent).toContain("Stream the JSON instead"));
     expect(document.querySelector("#hyp-new")).toHaveProperty("value", "");
   });
