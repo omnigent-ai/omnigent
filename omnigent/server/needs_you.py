@@ -7,7 +7,9 @@ Fixed server rules, with no model call. Each source reader returns items for one
   (:mod:`omnigent.factory.caller_asks`);
 - ``approval``: an approval prompt in a session the caller owns;
 - ``blocked``: a session that asked the caller a question and is waiting on the reply;
-- ``reminder``, ``flagged`` and ``unreachable``: not built yet. Their readers return nothing.
+- ``reminder`` and ``unreachable``: the person's assistant mailbox, read from the
+  database alone;
+- ``flagged``: not built yet. Its reader returns nothing.
 
 Items vanish when their source is resolved, because every read is computed from the
 source at call time. Order: decisions and approvals, then blocked, then the rest. Within
@@ -410,9 +412,8 @@ def read_session_prompts(inputs: NeedsYouInputs) -> SourceRead:
 
 
 def read_reminders(inputs: NeedsYouInputs) -> SourceRead:
-    """Reminders the caller set, once due. Not built yet."""
-    del inputs
-    return SourceRead()
+    """Reminders the caller set, from when they're due until they're marked done."""
+    return _mailbox_items(inputs, REMINDER)
 
 
 def read_flagged(inputs: NeedsYouInputs) -> SourceRead:

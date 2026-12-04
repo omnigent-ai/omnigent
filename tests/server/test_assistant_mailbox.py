@@ -491,3 +491,139 @@ async def test_mark_told_records_rows_the_assistant_told_the_person_about(
     assert store.get(_OWNER, untold.seq).told is None  # type: ignore[union-attr]
     # Another owner's rows are never marked.
     assert await mailbox.mark_told("bob@example.com", [untold.seq]) == 0
+
+
+async def test_a_reminder_arrives_on_time_while_the_host_is_offline(
+    store: AssistantMailStore, clock: _Clock
+) -> None:
+    """Regression: the host is asleep at deliver_at. The reminder is in Needs you on
+    time anyway; once the host is back there's exactly one answered ring; nothing is
+    duplicated."""
+    host = {"online": False}
+    answered: list[int] = []
+
+    async def ring(session_id: str, owner: str) -> bool:
+        if not host["online"]:
+            return False
+        answered.append(clock.now)
+        return True
+
+    async def idle(session_id: str) -> bool:
+        return False
+
+    async def on_host(session_id: str) -> str | None:
+        return "host-1"
+
+    installed = _Sessions()
+    mailbox = AssistantMailbox(
+        store,
+        sessions=lambda: installed,
+        ring=ring,
+        is_busy=idle,
+        session_host=on_host,
+        clock=clock,
+    )
+    reminder, _ = await mailbox.remind(
+        _OWNER, text="Review the design\nIt's in Files", deliver_at=clock.now + 3600
+    )
+    assert await mailbox.needs_you(_OWNER) == []
+
+    # Due, with the host asleep and no sweep run yet: the item is there on time.
+    clock.now += 3600
+    (item,) = await mailbox.needs_you(_OWNER)
+    assert (item["id"], item["kind"], item["title"], item["waiting_since"]) == (
+        f"reminder:{reminder.seq}",
+        "reminder",
+        "Review the design",
+        clock.now,
+    )
+    assert (item["href"], item["refs"]) == ("/otto", {"mail_seq": str(reminder.seq)})
+    # Rings while the host sleeps aren't answered and add nothing.
+    await mailbox.tick()
+    clock.now += RE_RING_AFTER_SECONDS[0]
+    await mailbox.tick()
+    assert answered == []
+    assert len(await mailbox.needs_you(_OWNER)) == 1
+
+    # The host comes back: one ring at once, and no second while it's unread.
+    clock.now += 120
+    host["online"] = True
+    await mailbox.host_connected(_OWNER, "host-1")
+    await mailbox.tick()
+    for _ in range(3):
+        clock.now += 60
+        await mailbox.tick()
+    assert answered == [clock.now - 180]
+
+    # Otto reads and acknowledges it once; the person still sees one item until done.
+    (mail,) = store.read(_OWNER).mail
+    store.read(_OWNER, since=mail.seq)
+    assert (mail.kind, mail.seq, mail.text) == ("reminder", reminder.seq, reminder.text)
+    assert store.read(_OWNER).mail == []
+    clock.now += max(RE_RING_AFTER_SECONDS) * 2
+    await mailbox.tick()
+    assert len(answered) == 1
+    assert [i["id"] for i in await mailbox.needs_you(_OWNER)] == [f"reminder:{reminder.seq}"]
+    store.resolve_reminder(_OWNER, reminder.seq, "done")
+    assert await mailbox.needs_you(_OWNER) == []
+
+
+async def test_a_reconnect_rings_only_for_the_assistants_own_host(
+    store: AssistantMailStore, bell: _Bell, clock: _Clock
+) -> None:
+    async def on_host(session_id: str) -> str | None:
+        return "host-1"
+
+    installed = _Sessions()
+    mailbox = AssistantMailbox(
+        store,
+        sessions=lambda: installed,
+        ring=bell.ring,
+        is_busy=bell.is_busy,
+        session_host=on_host,
+        clock=clock,
+    )
+    bell.accept = False
+    await mailbox.notice_undelivered(_OWNER, target_session_id=_LEAD, pending_id="pending_1")
+    await mailbox.tick()
+    assert len(bell.rings) == 1
+
+    clock.now += 30
+    await mailbox.host_connected(_OWNER, "another-host")
+    await mailbox.host_connected(None, "host-1")
+    await mailbox.tick()
+    assert len(bell.rings) == 1
+    await mailbox.host_connected(_OWNER, "host-1")
+    await mailbox.tick()
+    assert len(bell.rings) == 2
+
+
+async def test_the_needs_you_list_reads_due_reminders_from_the_mailbox(
+    mailbox: AssistantMailbox, store: AssistantMailStore, clock: _Clock
+) -> None:
+    from omnigent.server.needs_you import NeedsYouInputs, read_reminders
+
+    inputs = NeedsYouInputs(
+        user_id=_OWNER,
+        projects={},
+        factory_running_ids=frozenset(),
+        factory=None,
+        ticket_store=None,  # type: ignore[arg-type]
+        conversation_store=None,  # type: ignore[arg-type]
+        assistant_mail=store,
+    )
+    reminder, _ = await mailbox.remind(
+        _OWNER, text="Review the design", deliver_at=clock.now + 600
+    )
+    assert read_reminders(inputs).items == []
+    clock.now += 600
+    (item,) = read_reminders(inputs).items
+    assert (item.id, item.kind, item.title, item.waiting_since) == (
+        f"reminder:{reminder.seq}",
+        "reminder",
+        "Review the design",
+        clock.now,
+    )
+    assert item.refs == {"mail_seq": str(reminder.seq)}
+    store.resolve_reminder(_OWNER, reminder.seq, "done")
+    assert read_reminders(inputs).items == []

@@ -5221,6 +5221,7 @@ def create_app(
             AssistantMailbox,
             make_runner_ring,
             make_session_busy_check,
+            make_session_host,
         )
         from omnigent.server.assistant_sessions import assistant_sessions
         from omnigent.server.routes.assistant_mail import create_assistant_mail_router
@@ -5242,6 +5243,7 @@ def create_app(
                 is_busy=assistant_busy,
             ),
             is_busy=assistant_busy,
+            session_host=make_session_host(conversation_store),
         )
         # Only a deployment that offers Otto runs its mailbox. Everything else reads it
         # from here, so while Otto is off nothing rings, sweeps or takes mail.
@@ -6743,6 +6745,20 @@ def create_app(
 
         async def _on_host_connected(host_id: str, owner: str | None) -> None:
             await _on_hosts_changed(host_id, owner)
+            assistant_mailbox = getattr(app.state, "assistant_mailbox", None)
+            if assistant_mailbox is not None:
+                try:
+                    # The assistant's host is back: ring now for mail that waited.
+                    from omnigent.server.assistant_sessions import assistant_owner_id
+
+                    await assistant_mailbox.host_connected(
+                        assistant_owner_id(auth_provider, owner) if owner is not None else None,
+                        host_id,
+                    )
+                except Exception:
+                    _logger.warning(
+                        "Could not ring the assistant for host %s", host_id, exc_info=True
+                    )
             connection = host_registry.get(host_id)
             if connection is not None and host_session_recoverer is not None:
                 host_session_recoverer.schedule_retirement(connection)

@@ -46,6 +46,12 @@ MAX_REPLY_WITHIN_SECONDS = 7 * 24 * 3600
 # Otto wrote to it within this window; otherwise it starts a new thread.
 THREAD_JOIN_SECONDS = 7 * 24 * 3600
 READ_PAGE_MAX = 50
+# How far ahead a reminder may be set.
+REMINDER_MIN_SECONDS = 60
+REMINDER_MAX_SECONDS = 90 * 24 * 3600
+REMINDER_TEXT_MAX_CHARS = 2_000
+# How a reminder leaves the person's Needs-you list.
+ReminderResolution = Literal["done", "cancelled"]
 
 
 # A sender's or target's display name, as kept: one line of plain text.
@@ -97,6 +103,10 @@ class UnknownThreadError(MailboxError):
     """A send named a thread this mailbox doesn't have."""
 
 
+class ReminderTimeError(MailboxError):
+    """A reminder's time is too soon or too far ahead."""
+
+
 @dataclass(frozen=True)
 class MailSender:
     """Who a row came from or went to, as the mailbox recorded it.
@@ -137,6 +147,10 @@ class AssistantMail:
     :param told: For inbound rows, whether the assistant told the person about it
         (``"told"`` or ``"not_told"``), or ``None`` while that's pending.
     :param told_reason: Why, in the assistant's words, when it said.
+    :param resolved_at: For reminders, when the person marked it done or cancelled it.
+    :param resolution: For resolved reminders, ``"done"`` or ``"cancelled"``.
+    :param timezone: For reminders, the IANA zone to show the time in, e.g.
+        ``"Europe/Paris"``; the row's times stay UTC.
     """
 
     seq: int
@@ -156,6 +170,9 @@ class AssistantMail:
     replied_at: int | None = None
     told: str | None = None
     told_reason: str | None = None
+    resolved_at: int | None = None
+    resolution: str | None = None
+    timezone: str | None = None
 
 
 @dataclass(frozen=True)

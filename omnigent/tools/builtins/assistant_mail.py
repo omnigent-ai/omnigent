@@ -9,13 +9,24 @@ forwards both to the server's ``/v1/assistant`` routes.
 
 ``assistant_send``
     Message another session on the person's behalf, optionally asking for a reply.
+
+``assistant_remind``
+    Set a reminder for the person, due at an absolute time up to 90 days ahead.
+
+``assistant_reminders``
+    List the person's reminders, or mark one done or cancel it.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from omnigent.entities.assistant_mail import MAX_REPLY_WITHIN_SECONDS, READ_PAGE_MAX
+from omnigent.entities.assistant_mail import (
+    MAX_REPLY_WITHIN_SECONDS,
+    READ_PAGE_MAX,
+    REMINDER_MAX_SECONDS,
+    REMINDER_TEXT_MAX_CHARS,
+)
 from omnigent.tools.base import Tool
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 
@@ -130,5 +141,104 @@ class AssistantSendTool(Tool):
         }
 
 
-ASSISTANT_MAIL_TOOLS: tuple[type[Tool], ...] = (AssistantMailTool, AssistantSendTool)
+class AssistantRemindTool(Tool):
+    """Set a reminder for the person. Dispatched to ``POST /v1/assistant/reminders``."""
+
+    @classmethod
+    def name(cls) -> str:
+        """:returns: ``"assistant_remind"``."""
+        return "assistant_remind"
+
+    @classmethod
+    def description(cls) -> str:
+        """:returns: Human-readable description of the tool."""
+        return (
+            "Set a reminder the person asked for. Give 'at' (an ISO-8601 time with a UTC "
+            "offset) or 'delay_seconds', at most 90 days ahead, and the reminder in the "
+            "person's own words. Pass their IANA time zone so the time shows as they think "
+            "of it. When it comes due, the server puts it in the person's Needs-you list "
+            "itself, even if you're offline then, and you get it in your mail so you can say "
+            "it in the chat. Setting the same reminder again returns the first."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        """:returns: The OpenAI-format tool schema."""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": REMINDER_TEXT_MAX_CHARS,
+                            "description": "What to remind the person of, in their words.",
+                        },
+                        "at": {
+                            "type": "string",
+                            "description": "When, e.g. 2026-12-11T09:00:00+01:00.",
+                        },
+                        "delay_seconds": {
+                            "type": "integer",
+                            "minimum": 60,
+                            "maximum": REMINDER_MAX_SECONDS,
+                        },
+                        "timezone": {"type": "string", "description": "e.g. Europe/Paris."},
+                    },
+                    "required": ["text"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
+class AssistantRemindersTool(Tool):
+    """List, finish or cancel the person's reminders."""
+
+    @classmethod
+    def name(cls) -> str:
+        """:returns: ``"assistant_reminders"``."""
+        return "assistant_reminders"
+
+    @classmethod
+    def description(cls) -> str:
+        """:returns: Human-readable description of the tool."""
+        return (
+            "List the person's open reminders (upcoming, or due and waiting in Needs you), "
+            "or close one: 'done' when the person has dealt with a due reminder, 'cancel' "
+            "when they no longer want it. Pass the reminder's seq to close it."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        """:returns: The OpenAI-format tool schema."""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["list_upcoming", "list_due", "done", "cancel"],
+                        },
+                        "seq": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["action"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
+ASSISTANT_MAIL_TOOLS: tuple[type[Tool], ...] = (
+    AssistantMailTool,
+    AssistantSendTool,
+    AssistantRemindTool,
+    AssistantRemindersTool,
+)
 ASSISTANT_MAIL_TOOL_NAMES: frozenset[str] = frozenset(tool.name() for tool in ASSISTANT_MAIL_TOOLS)

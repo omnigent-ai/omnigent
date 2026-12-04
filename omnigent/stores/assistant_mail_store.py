@@ -21,6 +21,7 @@ Doorbell rules this store keeps (the sweeper in
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections.abc import Callable, Sequence
 from typing import Any, cast
@@ -51,6 +52,8 @@ from omnigent.entities.assistant_mail import (
     LOOP_GUARD_SENDS,
     MAIL_TEXT_MAX_CHARS,
     READ_PAGE_MAX,
+    REMINDER_MAX_SECONDS,
+    REMINDER_MIN_SECONDS,
     SENDER_MESSAGES_PER_HOUR,
     THREAD_JOIN_SECONDS,
     TOLD_REASON_MAX_CHARS,
@@ -65,6 +68,8 @@ from omnigent.entities.assistant_mail import (
     MailRead,
     MailSender,
     OverdueReply,
+    ReminderResolution,
+    ReminderTimeError,
     ToldStatus,
     UnknownThreadError,
     clean_label,
@@ -80,6 +85,7 @@ _NEXT_RING_SCAN = 500
 _SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
 _SENT = encode_assistant_mail_kind("sent")
 _MESSAGE = encode_assistant_mail_kind("message")
+_REMINDER = encode_assistant_mail_kind("reminder")
 _INBOUND_CODES = tuple(encode_assistant_mail_kind(kind) for kind in sorted(INBOUND_KINDS))
 
 
@@ -147,6 +153,9 @@ def _to_mail(row: SqlAssistantMail) -> AssistantMail:
         replied_at=row.replied_at,
         told=(content.get("told") or {}).get("status"),
         told_reason=(content.get("told") or {}).get("reason"),
+        resolved_at=row.resolved_at,
+        resolution=content.get("resolution"),
+        timezone=content.get("timezone"),
     )
 
 
@@ -484,6 +493,102 @@ class AssistantMailStore:
             return InboundResult(seq=row.seq, thread_id=row.thread_id)
 
         return run_write_transaction(self._write_session, "append_scheduled_mail", write)
+
+    # ── Reminders ─────────────────────────────────────
+
+    def add_reminder(
+        self, owner: str, *, text: str, deliver_at: int, timezone: str | None = None
+    ) -> tuple[AssistantMail, bool]:
+        """Save a reminder that becomes due at *deliver_at*, an absolute UTC time.
+
+        The same text for the same time is one reminder, so a retried create returns
+        the first instead of adding a second.
+
+        :param timezone: The IANA zone the person thinks in, kept for display only.
+        :returns: The reminder, and whether it already existed.
+        :raises ReminderTimeError: *deliver_at* is under :data:`REMINDER_MIN_SECONDS`
+            or over :data:`REMINDER_MAX_SECONDS` away.
+        """
+        now = self._clock()
+        if deliver_at < now + REMINDER_MIN_SECONDS:
+            raise ReminderTimeError(
+                f"A reminder must be at least {REMINDER_MIN_SECONDS} seconds away"
+            )
+        if deliver_at > now + REMINDER_MAX_SECONDS:
+            raise ReminderTimeError(
+                f"A reminder can be at most {REMINDER_MAX_SECONDS // 86400} days away"
+            )
+        digest = hashlib.sha256(f"{deliver_at}\n{text}".encode()).hexdigest()[:32]
+        key = f"reminder:{digest}"
+
+        def write(session: Session) -> tuple[AssistantMail, bool]:
+            box = self._lock_mailbox(session, owner, now)
+            existing = self._by_dedupe_key(session, owner, key)
+            if existing is not None:
+                return _to_mail(existing), True
+            row = self._insert(
+                session,
+                box,
+                kind="reminder",
+                thread_id=_new_thread_id(),
+                counterpart_session_id=None,
+                content={"text": text, "refs": [], "timezone": timezone},
+                now=now,
+                deliver_at=deliver_at,
+                dedupe_key=key,
+            )
+            return _to_mail(row), False
+
+        return run_write_transaction(self._write_session, "add_reminder", write)
+
+    def reminders(self, owner: str, *, due: bool, limit: int = 100) -> list[AssistantMail]:
+        """The owner's open reminders, soonest first: due ones, or upcoming ones."""
+        now = self._clock()
+        statement = select(SqlAssistantMail).where(
+            SqlAssistantMail.workspace_id == current_workspace_id(),
+            SqlAssistantMail.owner_user_id == owner,
+            SqlAssistantMail.kind == _REMINDER,
+            SqlAssistantMail.resolved_at.is_(None),
+        )
+        statement = statement.where(
+            SqlAssistantMail.deliver_at <= now if due else SqlAssistantMail.deliver_at > now
+        )
+        with self._session("select_open_reminders") as session:
+            rows = session.scalars(
+                statement.order_by(SqlAssistantMail.deliver_at, SqlAssistantMail.seq).limit(limit)
+            )
+            return [_to_mail(row) for row in rows]
+
+    def resolve_reminder(
+        self, owner: str, seq: int, resolution: ReminderResolution
+    ) -> AssistantMail | None:
+        """Mark an open reminder done or cancelled, so it leaves Needs you.
+
+        A reminder resolved before the assistant read it is closed for the assistant
+        too: it won't ring or be read later.
+
+        :returns: The reminder, or ``None`` when there's no open reminder at *seq*.
+        """
+        now = self._clock()
+
+        def write(session: Session) -> AssistantMail | None:
+            box = self._lock_mailbox(session, owner, now)
+            row = session.get(
+                SqlAssistantMail, (current_workspace_id(), owner, seq), with_for_update=True
+            )
+            if row is None or row.kind != _REMINDER or row.resolved_at is not None:
+                return None
+            row.resolved_at = now
+            row.content = _fit({**row.content, "resolution": resolution})
+            if row.read_at is None:
+                row.read_at = now
+                session.flush()
+                if box.ring_started_at is None:
+                    box.ring_due_at = self._next_ring_at(session, owner)
+            box.updated_at = now
+            return _to_mail(row)
+
+        return run_write_transaction(self._write_session, "resolve_reminder", write)
 
     # ── Sends ─────────────────────────────────────────
 
@@ -873,6 +978,45 @@ class AssistantMailStore:
             return True
 
         return run_write_transaction(self._write_session, "release_doorbell", write)
+
+    def nudge_doorbell(self, owner: str) -> bool:
+        """Ring now for anything unread and due, as when the assistant's host comes back.
+
+        Leaves a ring in flight alone. An unreachable doorbell gets one probe now.
+
+        :returns: Whether the doorbell was moved up.
+        """
+        now = self._clock()
+
+        def write(session: Session) -> bool:
+            box = session.get(
+                SqlAssistantMailbox,
+                (current_workspace_id(), owner),
+                with_for_update=True,
+                populate_existing=True,
+            )
+            if box is None or box.ring_started_at is not None:
+                return False
+            if box.ring_due_at is not None and box.ring_due_at <= now:
+                return False
+            due = session.execute(
+                select(SqlAssistantMail.seq)
+                .where(
+                    SqlAssistantMail.workspace_id == current_workspace_id(),
+                    SqlAssistantMail.owner_user_id == owner,
+                    SqlAssistantMail.read_at.is_(None),
+                    SqlAssistantMail.held == 0,
+                    SqlAssistantMail.deliver_at <= now,
+                )
+                .limit(1)
+            ).first()
+            if due is None:
+                return False
+            box.ring_due_at = now
+            box.updated_at = now
+            return True
+
+        return run_write_transaction(self._write_session, "nudge_doorbell", write)
 
     # ── Reply deadlines ───────────────────────────────
 

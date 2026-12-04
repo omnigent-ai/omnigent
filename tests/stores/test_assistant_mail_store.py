@@ -423,3 +423,97 @@ def test_oversized_text_is_shortened_to_fit_its_column(store: AssistantMailStore
     store.append_inbound(_OWNER, _from(), noise)
     (row,) = _take(store).mail
     assert 0 < len(row.text) < len(noise) and noise.startswith(row.text)
+
+
+def test_a_reminder_is_bounded_deduplicated_and_kept_in_utc(
+    store: AssistantMailStore, clock: _Clock
+) -> None:
+    from omnigent.entities.assistant_mail import REMINDER_MAX_SECONDS, ReminderTimeError
+
+    with pytest.raises(ReminderTimeError):
+        store.add_reminder(_OWNER, text="soon", deliver_at=clock.now + 30)
+    with pytest.raises(ReminderTimeError):
+        store.add_reminder(_OWNER, text="far", deliver_at=clock.now + REMINDER_MAX_SECONDS + 1)
+
+    first, existed = store.add_reminder(
+        _OWNER, text="Review the design", deliver_at=clock.now + 600, timezone="Europe/Paris"
+    )
+    again, repeated = store.add_reminder(
+        _OWNER, text="Review the design", deliver_at=clock.now + 600, timezone="Europe/Paris"
+    )
+    assert (existed, repeated, again.seq) == (False, True, first.seq)
+    assert (first.kind, first.deliver_at, first.timezone) == (
+        "reminder",
+        clock.now + 600,
+        "Europe/Paris",
+    )
+    assert [row.seq for row in store.reminders(_OWNER, due=False)] == [first.seq]
+    assert store.reminders(_OWNER, due=True) == []
+
+    clock.now += 600
+    assert [row.seq for row in store.reminders(_OWNER, due=True)] == [first.seq]
+    assert store.reminders(_OWNER, due=False) == []
+
+
+def test_a_cancelled_reminder_never_rings_or_reads(
+    store: AssistantMailStore, clock: _Clock
+) -> None:
+    reminder, _ = store.add_reminder(_OWNER, text="x", deliver_at=clock.now + 600)
+    assert store.doorbell(_OWNER).ring_due_at == clock.now + 600  # type: ignore[union-attr]
+
+    cancelled = store.resolve_reminder(_OWNER, reminder.seq, "cancelled")
+    assert cancelled is not None and cancelled.resolution == "cancelled"
+    assert store.doorbell(_OWNER).ring_due_at is None  # type: ignore[union-attr]
+    clock.now += 600
+    assert store.read(_OWNER).mail == []
+    assert store.reminders(_OWNER, due=True) == []
+    # Resolving twice, or a row that isn't a reminder, finds nothing open.
+    assert store.resolve_reminder(_OWNER, reminder.seq, "done") is None
+    notice = store.append_notice(_OWNER, reason="refused", text="n", dedupe_key="n")
+    assert store.resolve_reminder(_OWNER, notice.seq, "done") is None
+
+
+def test_a_done_reminder_leaves_the_due_list_and_keeps_its_acknowledgement(
+    store: AssistantMailStore, clock: _Clock
+) -> None:
+    reminder, _ = store.add_reminder(_OWNER, text="x", deliver_at=clock.now + 600)
+    clock.now += 600
+    (read,) = store.read(_OWNER).mail
+    assert read.seq == reminder.seq
+    store.read(_OWNER, since=read.seq)
+    acknowledged_at = store.get(_OWNER, reminder.seq).read_at  # type: ignore[union-attr]
+    clock.now += 60
+    done = store.resolve_reminder(_OWNER, reminder.seq, "done")
+    assert done is not None and done.read_at == acknowledged_at
+    assert store.reminders(_OWNER, due=True) == []
+
+
+def test_a_reminder_done_before_otto_acknowledged_it_stops_coming_back(
+    store: AssistantMailStore, clock: _Clock
+) -> None:
+    reminder, _ = store.add_reminder(_OWNER, text="x", deliver_at=clock.now + 600)
+    clock.now += 600
+    assert [row.seq for row in store.read(_OWNER).mail] == [reminder.seq]
+    store.resolve_reminder(_OWNER, reminder.seq, "done")
+    assert store.read(_OWNER).mail == []
+
+
+def test_a_nudge_rings_now_for_due_mail_but_never_beside_a_ring(
+    store: AssistantMailStore, clock: _Clock
+) -> None:
+    assert not store.nudge_doorbell(_OWNER)
+    store.add_reminder(_OWNER, text="x", deliver_at=clock.now + 600)
+    # Nothing is due yet.
+    assert not store.nudge_doorbell(_OWNER)
+    clock.now += 600
+    claim = store.claim_doorbell(_OWNER, observed_due_at=clock.now - 0, lease_seconds=120)
+    assert claim is not None
+    store.release_doorbell(
+        _OWNER, claimed_at=claim.claimed_at, ring_due_at=clock.now + 600, ring_attempts=1
+    )
+    assert store.nudge_doorbell(_OWNER)
+    assert store.doorbell(_OWNER).ring_due_at == clock.now  # type: ignore[union-attr]
+    claim = store.claim_doorbell(_OWNER, observed_due_at=clock.now, lease_seconds=120)
+    assert claim is not None
+    # While a ring is claimed or in flight, a nudge leaves it alone.
+    assert not store.nudge_doorbell(_OWNER)

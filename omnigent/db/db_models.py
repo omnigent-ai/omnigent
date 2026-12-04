@@ -3477,6 +3477,8 @@ class SqlAssistantMail(OmnigentBase):
     :param reply_due_at: A send's open reply deadline; NULL once replied to or
         noticed as overdue.
     :param replied_at: When the other session replied to a send.
+    :param resolved_at: When the person marked a reminder done or cancelled it; an
+        open reminder stays in their Needs-you list from ``deliver_at`` until then.
     """
 
     __tablename__ = "assistant_mail"
@@ -3500,6 +3502,7 @@ class SqlAssistantMail(OmnigentBase):
     read_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     reply_due_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     replied_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    resolved_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     __table_args__ = (
         CheckConstraint("kind IN (1, 2, 3, 4, 5, 6)", name="ck_assistant_mail_kind"),
@@ -3562,6 +3565,15 @@ class SqlAssistantMail(OmnigentBase):
             "owner_user_id",
             "dedupe_key",
             unique=True,
+        ),
+        # An owner's open rows of one kind by due time: due and upcoming reminders.
+        Index(
+            "ix_assistant_mail_open_kind",
+            "workspace_id",
+            "owner_user_id",
+            "kind",
+            "resolved_at",
+            "deliver_at",
         ),
     )
 

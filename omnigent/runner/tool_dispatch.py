@@ -91,6 +91,7 @@ from omnigent.tools import ToolManager
 from omnigent.tools.base import Tool, ToolContext
 from omnigent.tools.browser_agent_tools import ADVANCED_BROWSER_TOOL_NAMES
 from omnigent.tools.builtins._arguments import parse_json_object_arguments
+from omnigent.tools.builtins.assistant_mail import ASSISTANT_MAIL_TOOL_NAMES
 from omnigent.tools.builtins.async_inbox import (
     SysCallAsyncTool,
     SysCancelAsyncTool,
@@ -517,7 +518,7 @@ _SPACE_TOOLS = SPACE_TOOL_NAMES
 _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
 # The assistant's mailbox — the runner proxies /v1/assistant. Registered only for
 # agents that opt into ``tool_groups.assistant``; the server checks the caller.
-_ASSISTANT_TOOLS = frozenset({"assistant_mail", "assistant_send"})
+_ASSISTANT_TOOLS = ASSISTANT_MAIL_TOOL_NAMES
 
 # Priority 5l.3: Long-term memory — proxied to the server's /v1/memory routes, which
 # decide whose memory it is. Proxy them only for memory-enabled specs; otherwise

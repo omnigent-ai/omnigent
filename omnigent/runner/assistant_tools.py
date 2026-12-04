@@ -14,6 +14,7 @@ import httpx
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 
 _SEND_FIELDS = ("to", "text", "expects_reply", "reply_within_seconds", "reply_to")
+_REMIND_FIELDS = ("text", "at", "delay_seconds", "timezone")
 
 
 def _error(tool_name: str, response: httpx.Response) -> str:
@@ -33,9 +34,10 @@ async def execute_assistant_tool(
     server_client: httpx.AsyncClient | None,
     conversation_id: str | None,
 ) -> str:
-    """Run ``assistant_mail`` or ``assistant_send`` through the server.
+    """Run one of the assistant's mailbox or reminder tools through the server.
 
-    :param tool_name: ``"assistant_mail"`` or ``"assistant_send"``.
+    :param tool_name: ``"assistant_mail"``, ``"assistant_send"``, ``"assistant_remind"`` or
+        ``"assistant_reminders"``.
     :param arguments: JSON-encoded arguments from the model.
     :param server_client: HTTP client pointed at the Omnigent server.
     :param conversation_id: The calling session.
@@ -56,6 +58,31 @@ async def execute_assistant_tool(
             response = await server_client.get(
                 "/v1/assistant/mail", params=params, headers=headers, timeout=30.0
             )
+        elif tool_name == "assistant_remind":
+            body = {key: args[key] for key in _REMIND_FIELDS if args.get(key) is not None}
+            response = await server_client.post(
+                "/v1/assistant/reminders", json=body, headers=headers, timeout=30.0
+            )
+        elif tool_name == "assistant_reminders":
+            action = args.get("action")
+            if action in ("list_upcoming", "list_due"):
+                state = "upcoming" if action == "list_upcoming" else "due"
+                response = await server_client.get(
+                    "/v1/assistant/reminders",
+                    params={"state": state},
+                    headers=headers,
+                    timeout=30.0,
+                )
+            elif action in ("done", "cancel") and isinstance(args.get("seq"), int):
+                response = await server_client.post(
+                    f"/v1/assistant/reminders/{args['seq']}/{action}",
+                    headers=headers,
+                    timeout=30.0,
+                )
+            else:
+                return json.dumps(
+                    {"error": "Give action list_upcoming or list_due, or done or cancel with seq"}
+                )
         else:
             body = {key: args[key] for key in _SEND_FIELDS if args.get(key) is not None}
             response = await server_client.post(

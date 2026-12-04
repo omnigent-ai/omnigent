@@ -435,3 +435,61 @@ def test_the_person_turn_skips_the_doorbell_peers_and_hidden_turns() -> None:
         list_items=lambda *args, **kwargs: SimpleNamespace(data=newest_first)
     )
     assert person_last_spoke_at(conversations, "otto") == 30  # type: ignore[arg-type]
+
+
+async def test_otto_sets_a_reminder_the_person_sees_and_closes(
+    client: httpx.AsyncClient, stores: SimpleNamespace, otto: str
+) -> None:
+    body = {"text": "Review the design", "delay_seconds": 600, "timezone": "Europe/Paris"}
+    created = await client.post("/v1/assistant/reminders", headers=_from(otto), json=body)
+    assert created.status_code == 201, created.text
+    reminder = created.json()
+    assert (reminder["state"], reminder["title"], reminder["timezone"]) == (
+        "upcoming",
+        "Review the design",
+        "Europe/Paris",
+    )
+    again = await client.post("/v1/assistant/reminders", headers=_from(otto), json=body)
+    assert again.json()["duplicate"] is True and again.json()["seq"] == reminder["seq"]
+
+    # The person lists and cancels it; no agent but Otto may.
+    upcoming = (await client.get("/v1/assistant/reminders")).json()["data"]
+    assert [row["seq"] for row in upcoming] == [reminder["seq"]]
+    other = _session(stores)
+    refused = await client.post(
+        f"/v1/assistant/reminders/{reminder['seq']}/cancel", headers=_from(other)
+    )
+    assert refused.status_code == 403
+    cancelled = await client.post(f"/v1/assistant/reminders/{reminder['seq']}/cancel")
+    assert cancelled.json()["state"] == "cancelled"
+    missing = await client.post(f"/v1/assistant/reminders/{reminder['seq']}/done")
+    assert missing.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("body", "status"),
+    [
+        ({"text": "x", "at": "2026-12-11T09:00:00"}, 400),
+        ({"text": "x", "delay_seconds": 30}, 400),
+        ({"text": "x", "delay_seconds": 91 * 86400}, 400),
+        ({"text": "x"}, 400),
+        ({"text": "x", "delay_seconds": 600, "at": "2026-12-11T09:00:00+00:00"}, 400),
+        ({"text": "x", "delay_seconds": 600, "timezone": "Mars/Olympus"}, 422),
+    ],
+)
+async def test_a_reminder_needs_one_valid_time_within_90_days(
+    client: httpx.AsyncClient, otto: str, body: dict[str, Any], status: int
+) -> None:
+    response = await client.post("/v1/assistant/reminders", headers=_from(otto), json=body)
+    assert response.status_code == status, response.text
+
+
+async def test_only_otto_sets_reminders(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    response = await client.post(
+        "/v1/assistant/reminders",
+        headers=_from(_session(stores)),
+        json={"text": "x", "delay_seconds": 600},
+    )
+    assert response.status_code == 403

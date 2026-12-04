@@ -23,7 +23,9 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from typing import Any
+from datetime import datetime
+from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -34,16 +36,18 @@ from omnigent.entities.assistant_mail import (
     MAIL_TEXT_MODEL_CHARS,
     MAX_REPLY_WITHIN_SECONDS,
     READ_PAGE_MAX,
+    REMINDER_TEXT_MAX_CHARS,
     AssistantMail,
     HeldSummary,
     LoopGuardError,
     MailSender,
+    ReminderTimeError,
     UnknownThreadError,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.instructions import fenced_data
 from omnigent.runtime import pending_inputs
-from omnigent.server.assistant_mailbox import DOORBELL_TEXT, AssistantMailbox
+from omnigent.server.assistant_mailbox import DOORBELL_TEXT, AssistantMailbox, reminder_item
 from omnigent.server.assistant_sessions import assistant_owner_id, assistant_sessions
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._agent_origin import is_agent_connection, require_agent_origin
@@ -114,6 +118,64 @@ class AssistantSendBody(BaseModel):
         if not value.strip():
             raise ValueError("text must not be blank")
         return value
+
+
+class ReminderBody(BaseModel):
+    """A reminder the assistant sets for the person: when, and in their words."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(min_length=1, max_length=REMINDER_TEXT_MAX_CHARS)
+    at: str | None = Field(
+        default=None,
+        description="ISO-8601 time with a UTC offset, e.g. 2026-12-11T09:00:00+01:00.",
+    )
+    delay_seconds: int | None = Field(default=None, ge=1)
+    timezone: str | None = Field(
+        default=None, max_length=64, description="IANA zone to show the time in."
+    )
+
+    @field_validator("text")
+    @classmethod
+    def not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("text must not be blank")
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def known_zone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError(f"unknown time zone {value!r}") from None
+        return value
+
+    def deliver_at(self, now: int) -> int:
+        """The absolute UTC time this asks for, as Unix epoch seconds."""
+        if (self.at is None) == (self.delay_seconds is None):
+            raise OmnigentError(
+                "Give exactly one of at or delay_seconds", code=ErrorCode.INVALID_INPUT
+            )
+        if self.delay_seconds is not None:
+            return now + self.delay_seconds
+        assert self.at is not None
+        try:
+            when = datetime.fromisoformat(self.at)
+        except ValueError:
+            raise OmnigentError(
+                "at must be an ISO-8601 time", code=ErrorCode.INVALID_INPUT
+            ) from None
+        if when.tzinfo is None:
+            raise OmnigentError("at needs a UTC offset, e.g. +00:00", code=ErrorCode.INVALID_INPUT)
+        return int(when.timestamp())
+
+
+def _reminder_view(reminder: AssistantMail, state: str) -> dict[str, Any]:
+    """A reminder for its routes; *state* is ``upcoming``, ``due``, ``done`` or ``cancelled``."""
+    return {**reminder_item(reminder), "object": "assistant.reminder", "state": state}
 
 
 def _hex_id(value: str, what: str) -> str:
@@ -349,6 +411,54 @@ def create_assistant_mail_router(
             "pending_id": pending_id,
             "reply_by": sent.reply_by,
         }
+
+    async def _person_or_assistant(request: Request, action: str) -> str:
+        """The caller, when it's the person or their assistant; other agents are refused."""
+        if is_agent_connection(request):
+            _, owner, _ = await _assistant(request, action)
+            return owner
+        return _caller(request)[1]
+
+    @router.post("/assistant/reminders", status_code=201)
+    async def add_reminder(request: Request, body: ReminderBody) -> dict[str, Any]:
+        """Set a reminder for the person, due at an absolute time up to 90 days ahead.
+
+        From its due time it's in their Needs-you list, whether or not the assistant's
+        host is awake, and the doorbell rings for it.
+        """
+        _, owner, _ = await _assistant(request, "Setting reminders")
+        deliver_at = body.deliver_at(store_clock())
+        try:
+            reminder, existed = await mailbox.remind(
+                owner, text=body.text, deliver_at=deliver_at, timezone=body.timezone
+            )
+        except ReminderTimeError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from None
+        return {**_reminder_view(reminder, "upcoming"), "duplicate": existed}
+
+    @router.get("/assistant/reminders")
+    async def list_reminders(
+        request: Request, state: Literal["upcoming", "due"] = Query(default="upcoming")
+    ) -> dict[str, Any]:
+        """The caller's open reminders, soonest first: upcoming ones, or due ones."""
+        owner = await _person_or_assistant(request, "Listing reminders")
+        rows = await asyncio.to_thread(store.reminders, owner, due=state == "due")
+        return {
+            "object": "list",
+            "data": [_reminder_view(row, state) for row in rows],
+        }
+
+    @router.post("/assistant/reminders/{seq}/{action}")
+    async def resolve_reminder(
+        request: Request, seq: int, action: Literal["done", "cancel"]
+    ) -> dict[str, Any]:
+        """Mark a reminder done, or cancel it; either way it leaves Needs you."""
+        owner = await _person_or_assistant(request, "Changing reminders")
+        resolution = "done" if action == "done" else "cancelled"
+        reminder = await asyncio.to_thread(store.resolve_reminder, owner, seq, resolution)
+        if reminder is None:
+            raise OmnigentError("No open reminder with that seq", code=ErrorCode.NOT_FOUND)
+        return _reminder_view(reminder, resolution)
 
     @router.get("/assistant/doorbell")
     async def doorbell(request: Request) -> dict[str, Any]:

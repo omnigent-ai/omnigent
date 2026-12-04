@@ -67,6 +67,24 @@ _SWEEP_PAGE = 100
 Ring = Callable[[str, str], Awaitable[bool]]
 # Whether a session has a turn running or an approval or question open.
 IsBusy = Callable[[str], Awaitable[bool]]
+# The host a session is bound to, or ``None``.
+SessionHost = Callable[[str], Awaitable[str | None]]
+# A Needs-you item's title: the first line of the person's words, this long at most.
+_ITEM_TITLE_CHARS = 200
+
+
+def reminder_item(reminder: AssistantMail) -> dict[str, Any]:
+    """A due reminder as a Needs-you item, titled with the person's own words."""
+    first_line = reminder.text.strip().splitlines()[0] if reminder.text.strip() else "Reminder"
+    return {
+        "kind": "reminder",
+        "title": first_line[:_ITEM_TITLE_CHARS],
+        "text": reminder.text,
+        "seq": reminder.seq,
+        "due_at": reminder.deliver_at,
+        "timezone": reminder.timezone,
+        "created_at": reminder.created_at,
+    }
 
 
 # Where a mailbox Needs-you item takes the person: Otto's page.
@@ -76,25 +94,40 @@ NEEDS_YOU_HREF = "/otto"
 def needs_you_items(store: AssistantMailStore, owner: str) -> list[dict[str, Any]]:
     """The mailbox's Needs-you items for *owner*, read from the database alone.
 
-    "Otto couldn't be reached" while the doorbell has given up. Shaped like the
+    Due reminders, in the person's own words, from their ``deliver_at`` until marked
+    done; and "Otto couldn't be reached" while the doorbell has given up. Neither needs
+    a runner, so both show on time while the assistant's host is asleep. Shaped like the
     Needs-you list's items (``id``, ``kind``, ``title``, ``where``, ``waiting_since``,
-    ``href``, ``refs``), so its ``unreachable`` reader can return them as they are.
+    ``href``, ``refs``), so its ``reminder`` and ``unreachable`` readers can return them
+    as they are.
     Blocking: call it from a worker thread when on the event loop.
     """
-    state = store.doorbell(owner)
-    if state is None or state.unreachable_at is None:
-        return []
-    return [
+    items = [
         {
-            "id": "assistant_unreachable",
-            "kind": "unreachable",
-            "title": "Otto couldn't be reached",
+            "id": f"reminder:{reminder.seq}",
+            "kind": "reminder",
+            "title": reminder_item(reminder)["title"],
             "where": None,
-            "waiting_since": state.unreachable_at,
+            "waiting_since": reminder.deliver_at,
             "href": NEEDS_YOU_HREF,
-            "refs": {"session": state.session_id} if state.session_id else {},
+            "refs": {"mail_seq": str(reminder.seq)},
         }
+        for reminder in store.reminders(owner, due=True)
     ]
+    state = store.doorbell(owner)
+    if state is not None and state.unreachable_at is not None:
+        items.append(
+            {
+                "id": "assistant_unreachable",
+                "kind": "unreachable",
+                "title": "Otto couldn't be reached",
+                "where": None,
+                "waiting_since": state.unreachable_at,
+                "href": NEEDS_YOU_HREF,
+                "refs": {"session": state.session_id} if state.session_id else {},
+            }
+        )
+    return items
 
 
 class RingDeferred(Exception):
@@ -158,6 +191,7 @@ class AssistantMailbox:
         sessions: Callable[[], AssistantSessions],
         ring: Ring,
         is_busy: IsBusy,
+        session_host: SessionHost | None = None,
         clock: Callable[[], int] = now_epoch,
     ) -> None:
         """
@@ -165,12 +199,14 @@ class AssistantMailbox:
             use, so the implementation can be swapped after startup.
         :param ring: Sends the doorbell to a session.
         :param is_busy: Whether a session is busy and must not be rung yet.
+        :param session_host: The host a session runs on, for ringing when it reconnects.
         :param clock: Unix epoch seconds; tests pass a fake.
         """
         self.store = store
         self._sessions = sessions
         self._ring = ring
         self._is_busy = is_busy
+        self._session_host = session_host
         self._clock = clock
         self._task: asyncio.Task[None] | None = None
 
@@ -263,6 +299,30 @@ class AssistantMailbox:
     async def needs_you(self, owner: str) -> list[dict[str, Any]]:
         """The mailbox's Needs-you items for *owner*; see :func:`needs_you_items`."""
         return await asyncio.to_thread(needs_you_items, self.store, owner)
+
+    async def remind(
+        self, owner: str, *, text: str, deliver_at: int, timezone: str | None = None
+    ) -> tuple[AssistantMail, bool]:
+        """Save a reminder for *owner*; see :meth:`AssistantMailStore.add_reminder`."""
+        return await asyncio.to_thread(
+            self.store.add_reminder, owner, text=text, deliver_at=deliver_at, timezone=timezone
+        )
+
+    async def host_connected(self, owner: str | None, host_id: str) -> None:
+        """Ring the owner's assistant at once if it runs on *host_id*, which just came back.
+
+        A ring that failed while the host slept is otherwise retried only after its
+        backoff, or by the hourly probe once the doorbell gave up.
+        """
+        if owner is None:
+            return
+        session_id = await asyncio.to_thread(self.sessions.session_for, owner)
+        if session_id is None or self._session_host is None:
+            return
+        if await self._session_host(session_id) != host_id:
+            return
+        if await asyncio.to_thread(self.store.nudge_doorbell, owner):
+            _logger.info("%s's assistant host %s is back; ringing for unread mail", owner, host_id)
 
     # ── The sweeper ───────────────────────────────────
 
@@ -402,6 +462,16 @@ def make_session_busy_check(
         return running and clock() - session.updated_at < BUSY_STALE_SECONDS
 
     return is_busy
+
+
+def make_session_host(conversation_store: Any) -> SessionHost:
+    """Read the host a session is bound to."""
+
+    async def session_host(session_id: str) -> str | None:
+        conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        return conversation.host_id if conversation is not None else None
+
+    return session_host
 
 
 def make_runner_ring(
