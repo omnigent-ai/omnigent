@@ -149,8 +149,7 @@ class TurnActor:
         it runs as; ``None`` on a single-user server.
     :param level_cap: The most the turn may do in the project, one of :data:`LEVEL_CAPS`,
         such as ``LEVEL_EDIT`` for a message from someone outside it; ``None`` leaves the
-        user's own level. Delivery of capped notification activity is outside this module's
-        current contract.
+        user's own level.
     """
 
     user_id: str | None
