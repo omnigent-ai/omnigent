@@ -102,7 +102,9 @@ async def _create_and_bind(
     create = getattr(request.app.state, "project_session_create", None)
     if create is None:
         await asyncio.to_thread(profiles.release, owner)
-        return None
+        raise OmnigentError(
+            "Sessions can't be created on this server", code=ErrorCode.INTERNAL_ERROR
+        )
 
     async def label_session(session_id: str) -> None:
         # Server-owned, so it is written before launch and never taken from the client.

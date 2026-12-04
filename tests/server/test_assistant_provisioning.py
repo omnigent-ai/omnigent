@@ -107,3 +107,21 @@ async def test_a_client_cannot_seed_the_assistant_label_on_create(
 
     assert response.status_code == 400, response.text
     assert app.state.assistant_sessions.session_for(_ALICE) is None
+
+
+async def test_a_server_without_a_session_create_reports_otto_offline_and_retries(
+    db_uri: str, tmp_path: Path
+) -> None:
+    app = build_app(db_uri, tmp_path)
+    fake_session_create(app, created=[])
+    create_session = app.state.project_session_create
+    app.state.project_session_create = None
+
+    unavailable = await _open(app, _ALICE)
+    app.state.project_session_create = create_session
+    recovered = await _open(app, _ALICE)
+
+    assert unavailable["session_id"] is None
+    assert unavailable["state"] == "offline"
+    assert unavailable["offline_reason"] == OFFLINE_START_FAILED
+    assert recovered["session_id"] is not None
