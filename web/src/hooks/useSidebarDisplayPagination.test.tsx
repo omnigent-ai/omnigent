@@ -80,8 +80,7 @@ it("pages by listed rows, keeping unlisted rows with the listed row before them"
   const isListed = (row: number) => ![2, 3, 4, 7, 8].includes(row);
   const familyRows = rows.slice(0, 9);
   const { result, rerender } = renderHook(
-    ({ listed }) =>
-      useSidebarDisplayPagination(familyRows, "project", 2, false, fetch, -1, listed),
+    ({ listed }) => useSidebarDisplayPagination(familyRows, "project", 2, false, fetch, -1, listed),
     { initialProps: { listed: isListed } },
   );
   expect(result.current.rows).toEqual([0, 1, 2, 3, 4]);
