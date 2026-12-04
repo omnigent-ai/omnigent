@@ -12,8 +12,10 @@ from typing import Any
 
 import httpx
 import pytest
+import sqlalchemy as sa
 from fastapi import FastAPI
 
+from omnigent.db.db_models import SqlProject
 from omnigent.entities import Project
 from omnigent.errors import OmnigentError
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -39,6 +41,7 @@ from omnigent.stores.project_store.access import (
     session_level_via_project,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
@@ -53,6 +56,7 @@ _PROVIDER_METHODS = (
     "session_levels",
     "on_project_created",
     "on_project_deleted",
+    "cleanup_project_grants",
 )
 
 
@@ -158,6 +162,8 @@ def _build_app(
     tmp_path: Path,
     provider: ProjectAccessProvider | None,
     features: str | FeatureFlags = "",
+    *,
+    project_store: SqlAlchemyProjectStore | None = None,
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -166,7 +172,7 @@ def _build_app(
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifacts,
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
-        project_store=SqlAlchemyProjectStore(db_uri),
+        project_store=project_store or SqlAlchemyProjectStore(db_uri),
         permission_store=SqlAlchemyPermissionStore(db_uri),
         auth_provider=UnifiedAuthProvider(source="header"),
         feature_flags=(
@@ -187,6 +193,26 @@ def test_create_app_caps_the_project_shares_provider_or_an_injected_one(
     provider = _RecordingProvider()
     installed = _build_app(db_uri, tmp_path, provider).state.project_access_provider
     assert isinstance(installed, SharingPolicyProvider) and installed.inner is provider
+
+
+def test_project_delete_uses_the_registered_provider_with_factory_off(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    projects = SqlAlchemyProjectStore(db_uri)
+    provider = _RecordingProvider()
+    app = _build_app(db_uri, tmp_path, provider, "-factory", project_store=projects)
+    assert not app.state.factory_enabled_for(ALICE)
+    project = projects.create("b" * 32, "Delete", ALICE)
+    with projects._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.id == project.id)
+            .values(config='{"factory":{}}')
+        )
+    with recorded_statements(engines=[projects._engine]) as statements:
+        assert projects.delete(project.id, user_id=ALICE)
+    assert statements and not any("project_shares" in sql for sql in statements)
+    assert provider.calls == ["cleanup_project_grants"]
 
 
 def _seed_session(db_uri: str, owner: str) -> str:

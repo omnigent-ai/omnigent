@@ -12,9 +12,9 @@ isn't a grant: it isn't stored or listed, and a Manager can't revoke or lower it
 Rules only the owner may use key on ``projects.user_id``, never on a level, since
 Managers hold MANAGE too.
 
-Callers consult the provider only while the ``factory`` release feature is on
-for the caller. With it off, project access stays owner-only, exactly as the
-project store scopes it, and the provider is never called.
+Access checks consult the provider only while the ``factory`` release feature is
+on for the caller. With it off, project access stays owner-only. Project deletion
+may still ask the provider to clean up grants.
 
 Servers with a project store default to the ``project_shares`` table. The
 :class:`DefaultProjectAccessProvider` needs no table: it gives the owner MANAGE
@@ -25,7 +25,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Generic, Protocol, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Generic, Protocol, TypeVar, runtime_checkable
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
 
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -95,7 +98,7 @@ class Grant:
 
 @runtime_checkable
 class ProjectAccessProvider(Protocol):
-    """Pluggable project access, consulted only while ``factory`` is on for the caller.
+    """Pluggable project access and grant cleanup when a project is deleted.
 
     The owner's MANAGE comes from ``projects.user_id`` and isn't a grant: providers
     don't store it, :meth:`grants` never lists it, and nobody can revoke or lower it.
@@ -154,6 +157,16 @@ class ProjectAccessProvider(Protocol):
         """Drop provider state for a deleted project."""
         ...
 
+    def cleanup_project_grants(self, project: Project, *, session: Session) -> bool:
+        """Clean up one batch of grants in the project deletion transaction.
+
+        Return True when finished. False commits the batch and asks the caller to
+        retry deletion. This hook must tolerate transaction retries; external
+        side effects belong in :meth:`on_project_deleted` after the commit.
+        """
+        del project, session
+        return True
+
 
 def _check_page_limit(limit: int) -> None:
     if limit < 1:
@@ -206,3 +219,7 @@ class DefaultProjectAccessProvider:
 
     def on_project_deleted(self, project: Project) -> None:
         del project
+
+    def cleanup_project_grants(self, project: Project, *, session: Session) -> bool:
+        del project, session
+        return True

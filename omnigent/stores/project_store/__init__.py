@@ -15,7 +15,10 @@ from __future__ import annotations
 import builtins
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
-from typing import Any, Literal, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
+
+if TYPE_CHECKING:
+    from omnigent.stores.project_store.access import ProjectAccessProvider
 
 from omnigent.entities import Project
 
@@ -45,6 +48,10 @@ class ProjectStore(ABC):
             e.g. ``"sqlite:///chat.db"`` for SQLAlchemy.
         """
         self.storage_location = storage_location
+
+    def set_access_provider(self, provider: ProjectAccessProvider) -> None:
+        """Bind the server's provider for stores that clean up grants during deletion."""
+        del provider
 
     @abstractmethod
     def create(
