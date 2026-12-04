@@ -138,7 +138,7 @@ from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.project_instructions_notice import strip_instructions_update_content
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
-from omnigent.server import session_live_state, shutdown_state
+from omnigent.server import session_live_state, session_queue_stats, shutdown_state
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -4967,6 +4967,7 @@ async def _publish_runner_recovered_status_impl(
         if last_error is None or last_error.get("code") != "runner_disconnected":
             return
     _session_status_cache[session_id] = "idle"
+    session_queue_stats.record_status(session_id, "idle")
     _session_running_since.pop(session_id, None)
     session_live_state.persist_live_status(session_id, "idle")
     event = SessionStatusEvent(
@@ -9845,6 +9846,7 @@ def _relinquish_session_live_state(session_id: str) -> None:
     _session_active_response_cache.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
     session_live_state.forget_live_status(session_id)
+    session_queue_stats.forget(session_id)
 
 
 def _runner_stamp_is_live_elsewhere(
@@ -15249,6 +15251,7 @@ async def _run_runner_status_probe(
                         return published_status
                     raw = str(payload.get("status", "idle"))
                     _session_status_cache[session_id] = raw
+                    session_queue_stats.record_status(session_id, raw)
                     if raw in ("idle", "running", "waiting", "failed"):
                         session_live_state.persist_live_status(session_id, raw)
                         _publish_child_status_to_parent(session_id, raw)

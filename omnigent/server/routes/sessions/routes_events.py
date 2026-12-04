@@ -92,7 +92,12 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.content_resolver import _resolve_message_content
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.server import presence, session_live_state
+from omnigent.server import (
+    presence,
+    session_live_state,
+    session_queue_limits,
+    session_queue_stats,
+)
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -1678,6 +1683,14 @@ def register_events_routes(
                 body.data.get("message"),
                 slack_thread=responder.thread_ts if responder is not None else None,
                 open_channel=open_channel,
+            )
+        if peer_message or (human_input and body.type == "message"):
+            # Over its cap, the send is refused while the sender still holds the text.
+            await session_queue_limits.check_room(
+                cast(Request, request).app,
+                conv,
+                input_class="peer" if peer_message else "person",
+                user_id=user_id,
             )
         if human_input and conv.project_id:
             await record_usage_event(
@@ -4727,6 +4740,7 @@ def register_events_routes(
         _cancel_runner_relays([session_id, *descendant_ids])
         for deleted_id in (session_id, *descendant_ids):
             forget_live_status(deleted_id)
+            session_queue_stats.forget(deleted_id)
         # The session is gone, so is its launch-progress state. Failed
         # launches are retained in the cache for reload visibility while
         # the session exists; without this eviction every deleted

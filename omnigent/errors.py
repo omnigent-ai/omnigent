@@ -576,6 +576,20 @@ class StaleCursorError(OmnigentError):
         self.cursor_id = cursor_id
 
 
+class QueueFullError(OmnigentError):
+    """A session already has as many waiting messages of this kind as it may hold.
+
+    :param message: What is full and what to do, e.g. ``"The Lead has 10 of your
+        messages waiting. Wait, or stop its current turn."``.
+    :param details: Machine-readable specifics returned with the error, e.g.
+        ``{"class": "person", "limit": "per_person", "queued": 10, "cap": 10}``.
+    """
+
+    def __init__(self, message: str, *, details: dict[str, object]) -> None:
+        super().__init__(message, code=ErrorCode.QUEUE_FULL)
+        self.details = details
+
+
 class WrongReplicaError(OmnigentError):
     """A request reached a replica that does not hold its host's tunnel.
 

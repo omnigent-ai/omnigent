@@ -1,0 +1,86 @@
+"""Turn time, waiting time and input counters behind ``queue_stats``."""
+
+from uuid import uuid4
+
+import pytest
+
+from omnigent.server import session_queue_stats as stats
+
+
+@pytest.fixture
+def session_id():
+    session = uuid4().hex
+    yield session
+    stats.forget(session)
+
+
+def test_an_unknown_session_has_no_utilization(session_id: str) -> None:
+    assert stats.utilization(session_id, now=1000.0) is None
+
+
+@pytest.mark.parametrize(
+    ("busy", "waiting", "expected"),
+    [
+        # (start, end) offsets into the 300 s window ending at t=1300.
+        ([], [], ("idle", 0.0, 0.0)),
+        ([(1200, 1250)], [], ("ok", 50.0, 0.0)),
+        ([(1000, 1220)], [], ("ok", 220.0, 0.0)),
+        ([(1000, 1225)], [], ("busy", 225.0, 0.0)),
+        # Input waited 30 s while the session was busy: falling behind.
+        ([(1200, 1300)], [(1250, 1280)], ("over", 100.0, 30.0)),
+        # Waiting while idle doesn't count as falling behind.
+        ([(1200, 1220)], [(1230, 1290)], ("ok", 20.0, 0.0)),
+        # Time before the window is left out.
+        ([(500, 1010)], [], ("ok", 10.0, 0.0)),
+    ],
+    ids=["idle", "light", "just-under-75", "75-percent", "over", "waited-idle", "old-turn"],
+)
+def test_utilization_state_follows_turn_and_waiting_time(
+    session_id: str,
+    busy: list[tuple[float, float]],
+    waiting: list[tuple[float, float]],
+    expected: tuple[str, float, float],
+) -> None:
+    stats.record_status(session_id, "idle", now=0.0)
+    for start, end in busy:
+        stats.record_status(session_id, "running", now=start)
+        stats.record_status(session_id, "idle", now=end)
+    for start, end in waiting:
+        stats.record_queue_depth(session_id, 2, now=start)
+        stats.record_queue_depth(session_id, 0, now=end)
+    state, busy_s, queued_s = expected
+    assert stats.utilization(session_id, now=1300.0) == {
+        "busy_5m_s": busy_s,
+        "queued_while_busy_5m_s": queued_s,
+        "utilization_state": state,
+    }
+
+
+def test_a_turn_still_running_counts_up_to_now(session_id: str) -> None:
+    stats.record_status(session_id, "running", now=1000.0)
+    stats.record_status(session_id, "waiting", now=1100.0)
+    stats.record_queue_depth(session_id, 1, now=1250.0)
+    assert stats.utilization(session_id, now=1300.0) == {
+        "busy_5m_s": 300.0,
+        "queued_while_busy_5m_s": 50.0,
+        "utilization_state": "over",
+    }
+
+
+def test_counts_keep_15_minutes_per_class(session_id: str) -> None:
+    stats.record(session_id, "person", "arrived", now=100.0)
+    stats.record(session_id, "person", "arrived", now=950.0)
+    stats.record(session_id, "person", "refused", now=960.0)
+    stats.record(session_id, "automatic", "merged", now=970.0)
+    counts = stats.counts(session_id, now=1010.0)
+    assert counts["person"] == {
+        "arrived_15m": 1,
+        "taken_15m": 0,
+        "merged_15m": 0,
+        "dropped_15m": 0,
+        "refused_15m": 1,
+    }
+    assert counts["automatic"]["merged_15m"] == 1
+    assert counts["peer"] == dict.fromkeys(
+        ("arrived_15m", "taken_15m", "merged_15m", "dropped_15m", "refused_15m"), 0
+    )

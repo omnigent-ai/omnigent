@@ -1027,6 +1027,42 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
         ]
 
 
+@dataclass(frozen=True)
+class Outstanding:
+    """A message handed on for a session that the agent hasn't taken in yet."""
+
+    pending_id: str
+    created_by: str | None
+    from_peer: bool
+    created_at: float
+
+
+def outstanding(conversation_id: str) -> list[Outstanding]:
+    """
+    The session's messages still waiting for its agent, oldest first.
+
+    Peer messages are the ones whose sender session was noted with
+    :func:`note_sender`; held and interrupted entries are left out.
+
+    :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    """
+    with _lock:
+        _evict_stale_locked(conversation_id, _now())
+        entries = _pending.get(conversation_id)
+        if entries is None:
+            return []
+        return [
+            Outstanding(
+                pending_id=entry.pending_id,
+                created_by=entry.created_by,
+                from_peer=_senders.get((conversation_id, entry.pending_id)) is not None,
+                created_at=entry.created_at,
+            )
+            for entry in entries.values()
+            if not entry.interrupted and not entry.held
+        ]
+
+
 def _drained_input(entry: _Entry) -> DrainedInput:
     """Copy a pending entry into the public drained shape."""
     return DrainedInput(

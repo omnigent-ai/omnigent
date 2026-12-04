@@ -1,0 +1,190 @@
+"""In-process counters behind each session's ``queue_stats``.
+
+Everything here lives on the replica that holds the session's runner tunnel and
+is reset by a restart: turn time over the last 5 minutes, time the session spent
+running with input waiting, and per-class counts of inputs that arrived, were
+taken, merged, dropped or refused over the last 15 minutes. Nothing here reads
+the database; queued counts come from the caller, which already lists the queue.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from omnigent.db.workspace_cache import WorkspaceScopedCache
+
+InputClass = Literal["person", "peer", "automatic", "timer"]
+INPUT_CLASSES: tuple[InputClass, ...] = ("person", "peer", "automatic", "timer")
+Outcome = Literal["arrived", "taken", "merged", "dropped", "refused"]
+
+UTILIZATION_WINDOW_S = 300.0
+COUNTER_WINDOW_S = 900.0
+# A session at or above this share of the window in turns is busy.
+BUSY_SHARE = 0.75
+# Input waited this long while the session worked: it is falling behind.
+OVER_QUEUED_S = 30.0
+
+_BUSY_STATUSES = frozenset({"running", "waiting"})
+
+
+@dataclass
+class _Intervals:
+    """Closed ``(start, end)`` spans plus the one still open, pruned to a window."""
+
+    open_since: float | None = None
+    closed: deque[tuple[float, float]] = field(default_factory=deque)
+
+    def set(self, active: bool, now: float) -> None:
+        if active and self.open_since is None:
+            self.open_since = now
+        elif not active and self.open_since is not None:
+            self.closed.append((self.open_since, now))
+            self.open_since = None
+        self.prune(now - COUNTER_WINDOW_S)
+
+    def prune(self, before: float) -> None:
+        while self.closed and self.closed[0][1] < before:
+            self.closed.popleft()
+
+    def spans(self, now: float) -> list[tuple[float, float]]:
+        spans = list(self.closed)
+        if self.open_since is not None:
+            spans.append((self.open_since, now))
+        return spans
+
+
+@dataclass
+class _SessionStats:
+    busy: _Intervals = field(default_factory=_Intervals)
+    waiting_input: _Intervals = field(default_factory=_Intervals)
+    events: dict[tuple[InputClass, Outcome], deque[float]] = field(default_factory=dict)
+
+
+_lock = threading.Lock()
+_sessions: WorkspaceScopedCache[str, _SessionStats] = WorkspaceScopedCache()
+# When each workspace's quiet sessions were last swept.
+_last_sweep: WorkspaceScopedCache[str, float] = WorkspaceScopedCache()
+
+
+def _quiet(stats: _SessionStats, before: float) -> bool:
+    for spans in (stats.busy, stats.waiting_input):
+        spans.prune(before)
+        if spans.open_since is not None or spans.closed:
+            return False
+    return all(not times or times[-1] < before for times in stats.events.values())
+
+
+def _stats(session_id: str, now: float) -> _SessionStats:
+    if now - _last_sweep.get("", 0.0) >= 60.0:
+        # Sessions with nothing in the last 15 minutes carry no information.
+        _last_sweep[""] = now
+        before = now - COUNTER_WINDOW_S
+        for quiet in [key for key, value in _sessions.items() if _quiet(value, before)]:
+            _sessions.pop(quiet, None)
+    stats = _sessions.get(session_id)
+    if stats is None:
+        stats = _sessions[session_id] = _SessionStats()
+    return stats
+
+
+def record_status(session_id: str, status: str, *, now: float | None = None) -> None:
+    """Note a turn-status transition: ``running`` and ``waiting`` count as busy."""
+    at = time.time() if now is None else now
+    with _lock:
+        _stats(session_id, at).busy.set(status in _BUSY_STATUSES, at)
+
+
+def record_queue_depth(session_id: str, queued: int, *, now: float | None = None) -> None:
+    """Note how many inputs wait for the session after a change to its queue."""
+    at = time.time() if now is None else now
+    with _lock:
+        _stats(session_id, at).waiting_input.set(queued > 0, at)
+
+
+def record(
+    session_id: str, input_class: InputClass, outcome: Outcome, *, now: float | None = None
+) -> None:
+    """Count one input of ``input_class`` that arrived, was taken, merged, dropped or refused."""
+    at = time.time() if now is None else now
+    with _lock:
+        times = _stats(session_id, at).events.setdefault((input_class, outcome), deque())
+        times.append(at)
+        while times and times[0] < at - COUNTER_WINDOW_S:
+            times.popleft()
+
+
+def forget(session_id: str) -> None:
+    """Drop a deleted session's counters."""
+    with _lock:
+        _sessions.pop(session_id, None)
+
+
+def _overlap(spans: list[tuple[float, float]], start: float, end: float) -> float:
+    return sum(max(0.0, min(b, end) - max(a, start)) for a, b in spans)
+
+
+def _both(
+    first: list[tuple[float, float]], second: list[tuple[float, float]], start: float, end: float
+) -> float:
+    total = 0.0
+    for a, b in first:
+        for c, d in second:
+            total += max(0.0, min(b, d, end) - max(a, c, start))
+    return total
+
+
+def utilization(session_id: str, *, now: float | None = None) -> dict[str, Any] | None:
+    """
+    Turn time over the last 5 minutes, or ``None`` when this replica has no record.
+
+    :returns: ``{"busy_5m_s", "queued_while_busy_5m_s", "utilization_state"}``, where
+        the state is ``idle`` (no turn time and nothing waiting), ``ok`` (busy under
+        75% of the window), ``busy`` (75% or more) or ``over`` (input waited 30 s or
+        more while the session worked).
+    """
+    at = time.time() if now is None else now
+    start = at - UTILIZATION_WINDOW_S
+    with _lock:
+        stats = _sessions.get(session_id)
+        if stats is None:
+            return None
+        busy = stats.busy.spans(at)
+        waiting = stats.waiting_input.spans(at)
+    busy_s = _overlap(busy, start, at)
+    queued_while_busy_s = _both(busy, waiting, start, at)
+    if queued_while_busy_s >= OVER_QUEUED_S:
+        state = "over"
+    elif busy_s >= BUSY_SHARE * UTILIZATION_WINDOW_S:
+        state = "busy"
+    elif busy_s > 0 or _overlap(waiting, start, at) > 0:
+        state = "ok"
+    else:
+        state = "idle"
+    return {
+        "busy_5m_s": round(busy_s, 1),
+        "queued_while_busy_5m_s": round(queued_while_busy_s, 1),
+        "utilization_state": state,
+    }
+
+
+def counts(session_id: str, *, now: float | None = None) -> dict[InputClass, dict[str, int]]:
+    """Per class, how many inputs arrived, were taken, merged, dropped or refused in 15 min."""
+    at = time.time() if now is None else now
+    with _lock:
+        stats = _sessions.get(session_id)
+        events = dict(stats.events) if stats is not None else {}
+        return {
+            input_class: {
+                f"{outcome}_15m": sum(
+                    1
+                    for moment in events.get((input_class, outcome), ())
+                    if moment >= at - COUNTER_WINDOW_S
+                )
+                for outcome in ("arrived", "taken", "merged", "dropped", "refused")
+            }
+            for input_class in INPUT_CLASSES
+        }

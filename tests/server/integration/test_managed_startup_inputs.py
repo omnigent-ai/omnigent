@@ -481,6 +481,37 @@ async def test_cancelled_worker_leaves_unsent_input_for_restart(startup_env: _En
     assert env.conv_store.list_pending_inputs(session_id)[0].status == "in_progress"
 
 
+@pytest.mark.parametrize(
+    ("per_person", "all_people", "limit"),
+    [(10, 20, "per_person"), (50, 4, "all_people")],
+    ids=["per-person", "all-people"],
+)
+async def test_a_person_message_over_the_cap_is_refused_and_nothing_is_queued(
+    startup_env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    per_person: int,
+    all_people: int,
+    limit: str,
+) -> None:
+    """The first message past a cap is refused with its details; the queue keeps what it had."""
+    env = startup_env
+    monkeypatch.setattr("omnigent.server.session_queue_limits.PERSON_CAP_PER_PERSON", per_person)
+    monkeypatch.setattr("omnigent.server.session_queue_limits.PERSON_CAP_ALL", all_people)
+    session_id = await _create(env)
+    cap = min(per_person, all_people)
+    # The session's first message is already waiting.
+    for _ in range(cap - 1):
+        followup = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+        assert followup.status_code == 202, followup.text
+    refused = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+    assert refused.status_code == 409, refused.text
+    error = refused.json()["error"]
+    assert error["code"] == "queue_full"
+    assert error["details"] == {"class": "person", "limit": limit, "queued": cap, "cap": cap}
+    assert "wait" in error["message"].lower()
+    assert len(env.conv_store.list_pending_inputs(session_id)) == cap
+
+
 @pytest.mark.parametrize("control", ["interrupt", "stop_session"])
 async def test_stop_before_host_ready_cancels_all_saved_inputs(
     startup_env: _Env, control: str, monkeypatch: pytest.MonkeyPatch
