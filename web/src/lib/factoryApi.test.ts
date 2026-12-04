@@ -202,6 +202,7 @@ describe("Factory file contracts", () => {
         false,
       );
       expect(factoryFilesUnsupported(new ApiError("File not found", 404, "not_found"))).toBe(false);
+      expect(factoryFilesUnsupported(new ApiError("Not found.", 404, "not_found"))).toBe(false);
       expect(factoryFilesUnsupported(new ApiError("Not Found", 403, "forbidden"))).toBe(false);
     },
   );
