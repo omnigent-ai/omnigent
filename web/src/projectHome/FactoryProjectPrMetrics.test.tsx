@@ -84,7 +84,12 @@ it("loads lazily for a Viewer, keeps an empty page's cursor, and separates commi
   hiddenSessionPage.items[0].session_id = "hidden-session";
   const { requested } = setup((url) =>
     url.pathname === PR
-      ? [200, url.searchParams.has("after") ? hiddenSessionPage : page([], "A", "next+page")]
+      ? [
+          200,
+          url.searchParams.has("after")
+            ? hiddenSessionPage
+            : page(["ftp://example.test/pull/9"], "A", "next+page"),
+        ]
       : [
           200,
           {
@@ -99,6 +104,9 @@ it("loads lazily for a Viewer, keeps an empty page's cursor, and separates commi
   expect(requested).toEqual([]);
   fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
   const dialog = await screen.findByRole("dialog", { name: "Recorded PR metrics · Beta" });
+  expect(await within(dialog).findByText(/0 visible PRs loaded/)).toBeInTheDocument();
+  expect(dialog).toHaveTextContent("No visible merged pull requests in these pages.");
+  expect(within(dialog).queryByRole("link")).toBeNull();
   fireEvent.click(await within(dialog).findByRole("button", { name: "Load more PRs" }));
   expect(await within(dialog).findByRole("link", { name: /example\/repo #7/ })).toHaveAttribute(
     "href",
