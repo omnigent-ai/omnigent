@@ -294,7 +294,8 @@ def test_space_card_follows_a_question_asked_again_within_one_tick(
     space_id = _create_where_was_i(page, base)
     _seed_scan(base, space_id, question_id, other_id, operation_id="seedscan0002")
     page.goto(f"{base}/space/{space_id}")
-    frame = page.frame_locator("iframe[sandbox]")
+    # The space document sits inside the host document that carries its frame policy.
+    frame = page.frame_locator("iframe[sandbox]").frame_locator("iframe[sandbox]")
     expect(frame.get_by_text(_QUESTION_TITLE).first).to_be_visible(timeout=_UI_MS)
 
     frame.get_by_role("button", name="Show live status").click()
