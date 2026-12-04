@@ -16,7 +16,7 @@ from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from tests._helpers.statements import recorded_statements
-from tests.server.helpers import all_session_ids
+from tests.server.helpers import all_session_ids, session_create_request
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
     HEADERS,
@@ -146,16 +146,7 @@ async def test_an_identity_session_cant_be_capped(
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     app = client._transport.app
-    request = Request(
-        {
-            "type": "http",
-            "method": "POST",
-            "path": "/",
-            "query_string": b"",
-            "headers": [],
-            "app": app,
-        }
-    )
+    request = session_create_request(app)
     body = ProjectSessionCreateRequest(
         project_id=project_id,
         agent_id=IDENTITY_AGENT_ID,
