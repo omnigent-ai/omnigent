@@ -1059,6 +1059,14 @@ describe("Factory project KPI definitions", () => {
     await screen.findByText("Target: At least 2");
     fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
     expect(screen.getByRole("spinbutton", { name: "KPI 1 target" })).toHaveValue(2);
+    for (let count = 1; count < 6; count++)
+      fireEvent.click(screen.getByRole("button", { name: "Add a KPI" }));
+    expect(screen.getAllByRole("button", { name: /^Remove KPI \d+$/ })).toHaveLength(6);
+    expect(screen.getByRole("button", { name: "Add a KPI" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Remove KPI 6" }));
+    expect(screen.getByRole("button", { name: "Add a KPI" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove KPI 1" }));
     expect(screen.getByText("Saving will clear the current KPI definitions.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
