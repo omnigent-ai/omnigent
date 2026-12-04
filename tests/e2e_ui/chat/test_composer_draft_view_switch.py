@@ -40,11 +40,22 @@ def _wait_for_screen(
         screen = _terminal_screen_text(base_url, session_id)
         if shows(screen):
             return screen
+        time.sleep(0.5)
     return screen
 
 
 def _shows_empty_input_box(screen: str) -> bool:
     return any(line.strip() == _PROMPT_GLYPH for line in screen.splitlines())
+
+
+def _assert_input_box_emptied(base_url: str, session_id: str, draft: str) -> None:
+    def emptied(text: str) -> bool:
+        return draft not in text and _shows_empty_input_box(text)
+
+    screen = _wait_for_screen(base_url, session_id, emptied, _OBSERVATION_WINDOW_S)
+    assert emptied(screen), (
+        f"{draft!r} stayed in Claude Code's input box after the switch:\n{screen}"
+    )
 
 
 def _open_session_in_chat_view(page: Page, base_url: str, session_id: str) -> None:
@@ -63,29 +74,6 @@ def _type_chat_draft(page: Page, draft: str) -> None:
     page.keyboard.type(draft, delay=40)
     expect(composer).to_have_value(draft)
     page.wait_for_timeout(1_500)
-
-
-@pytest.mark.timeout(300)
-def test_chat_draft_shows_in_terminal_input(
-    request: pytest.FixtureRequest,
-    native_claude_mock_session: tuple[str, str],
-) -> None:
-    base_url, session_id = native_claude_mock_session
-    page: Page = request.getfixturevalue("page")
-    draft = f"chat draft {uuid.uuid4().hex[:8]} keep typing"
-    _open_session_in_chat_view(page, base_url, session_id)
-
-    _type_chat_draft(page, draft)
-    _open_terminal_view(page)
-    _wait_terminal_connected(page)
-    screen = _wait_for_screen(
-        base_url, session_id, lambda text: draft in text, _OBSERVATION_WINDOW_S
-    )
-    _log.info("session %s terminal screen after switch:\n%s", session_id, screen)
-
-    assert draft in screen, (
-        f"the chat draft {draft!r} is missing from the Terminal view's input box:\n{screen}"
-    )
 
 
 @pytest.mark.timeout(300)
@@ -109,17 +97,9 @@ def test_terminal_draft_shows_in_chat_composer(
 
     _ensure_chat_view(page)
     composer = page.get_by_label(_COMPOSER_LABEL)
-    expect(composer).to_be_visible(timeout=30_000)
-    composer_text = composer.input_value()
-    deadline = time.monotonic() + _OBSERVATION_WINDOW_S
-    while draft not in composer_text and time.monotonic() < deadline:
-        page.wait_for_timeout(500)
-        composer_text = composer.input_value()
-    _log.info("session %s chat composer after switch: %r", session_id, composer_text)
-
-    assert draft in composer_text, (
-        f"the terminal draft {draft!r} is missing from the chat composer: {composer_text!r}"
-    )
+    expect(composer).to_have_value(draft, timeout=_OBSERVATION_WINDOW_S * 1000)
+    _log.info("session %s chat composer after switch: %r", session_id, composer.input_value())
+    _assert_input_box_emptied(base_url, session_id, draft)
 
 
 @pytest.mark.timeout(300)
@@ -135,6 +115,13 @@ def test_chat_draft_survives_terminal_round_trip(
     _type_chat_draft(page, draft)
     _open_terminal_view(page)
     _wait_terminal_connected(page)
+    screen = _wait_for_screen(
+        base_url, session_id, lambda text: draft in text, _OBSERVATION_WINDOW_S
+    )
+    _log.info("session %s terminal screen after switch:\n%s", session_id, screen)
+    assert draft in screen, (
+        f"the chat draft {draft!r} is missing from the Terminal view's input box:\n{screen}"
+    )
     page.wait_for_timeout(2_000)
     _ensure_chat_view(page)
 
@@ -143,3 +130,4 @@ def test_chat_draft_survives_terminal_round_trip(
     page.wait_for_timeout(5_000)
     expect(composer).to_have_value(draft)
     _log.info("session %s chat composer after round trip: %r", session_id, composer.input_value())
+    _assert_input_box_emptied(base_url, session_id, draft)

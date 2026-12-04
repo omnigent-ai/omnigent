@@ -3281,7 +3281,11 @@ function AppShellImpl() {
   // so all surfaces share one source of truth.
   const setView = useCallback(
     (view: "chat" | "terminal") => {
-      const switching = view !== (panelOpen ? "terminal" : "chat");
+      // A user shell in the main view hides the agent's input box, so the chat draft is current.
+      const agentTerminalShown =
+        panelInitialKey === PANEL_NO_TERMINAL_KEY ||
+        (panelInitialKey !== null && isAgentTerminalKey(panelInitialKey));
+      const switching = view !== (agentTerminalShown ? "terminal" : "chat");
       if (terminalFirst && isClaudeNative && serverConversationId && switching) {
         handOffClaudeDraft(serverConversationId, view);
       }
@@ -3301,7 +3305,7 @@ function AppShellImpl() {
     [
       isClaudeNative,
       serverConversationId,
-      panelOpen,
+      panelInitialKey,
       terminalFirst,
       agentTerminal,
       setPanelInitialKey,
