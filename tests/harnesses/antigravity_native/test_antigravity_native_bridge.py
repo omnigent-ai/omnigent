@@ -2223,6 +2223,7 @@ def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
         ),
         pytest.param("{}", {}, True, id="empty-object"),
         pytest.param("[]", {}, True, id="non-object"),
+        pytest.param("[" * 2000, {}, True, id="excessive-nesting"),
         pytest.param("{not json", {}, True, id="corrupt"),
         pytest.param(
             json.dumps({"onboardingComplete": True, "previousAuthMethod": "gcp"}),

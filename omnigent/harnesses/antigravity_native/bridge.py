@@ -846,7 +846,7 @@ def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> N
     try:
         raw = real_onboarding.read_bytes()
         loaded = json.loads(raw)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         raw, loaded = b"", None
     existing = loaded if isinstance(loaded, dict) else {}
     if not any(existing.get(flag) is True for flag in _AGY_ONBOARDING_COMPLETION_FLAGS):
