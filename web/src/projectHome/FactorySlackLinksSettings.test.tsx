@@ -22,6 +22,7 @@ interface Recorded {
 }
 
 interface Link {
+  manager_state?: "active" | "paused" | "needs_repair" | "lead_not_started";
   id: string;
   channel_id: string;
   team_id: string | null;
@@ -142,6 +143,13 @@ function serve({
         created.team_id = submitted.team_id ?? null;
         links.push(created);
         return json(created, 201);
+      }
+      if (url.pathname.endsWith("/repair") && method === "POST") {
+        const id = url.pathname.slice(LINKS.length + 1, -"/repair".length);
+        links = links.map((link) =>
+          link.id === id ? { ...link, manager_state: "lead_not_started" } : link,
+        );
+        return json(links.find((link) => link.id === id));
       }
       if (url.pathname.startsWith(`${LINKS}/`) && method === "DELETE") {
         const id = decodeURIComponent(url.pathname.slice(LINKS.length + 1));
@@ -487,5 +495,28 @@ describe("Factory Slack link settings", () => {
     expect(await within(section).findByRole("alert")).toHaveTextContent("Slack links unavailable");
     expect(within(section).queryByText("No Slack channels linked.")).toBeNull();
     expect(within(section).getByRole("button", { name: "Try again" })).toBeInTheDocument();
+  });
+});
+
+describe("Slack manager states", () => {
+  it.each([
+    ["active", "Active"],
+    ["paused", "Paused"],
+    ["needs_repair", "Needs repair"],
+    ["lead_not_started", "Lead not started"],
+  ] as const)("shows %s and offers repair only for drift", async (state, label) => {
+    const current = { ...slackLink("link_state", "C0STATE", "demo"), manager_state: state };
+    const requests = serve({ initial: [current] });
+    renderSettings();
+    expect(await screen.findByText(label)).toBeInTheDocument();
+    if (state === "paused" || state === "needs_repair") {
+      fireEvent.click(screen.getByRole("button", { name: "Repair #demo" }));
+      expect(await screen.findByText("Lead not started")).toBeInTheDocument();
+      expect(requests.filter((r) => r.method === "POST")).toEqual([
+        { method: "POST", path: `${LINKS}/link_state/repair`, body: {} },
+      ]);
+    } else {
+      expect(screen.queryByRole("button", { name: "Repair #demo" })).not.toBeInTheDocument();
+    }
   });
 });

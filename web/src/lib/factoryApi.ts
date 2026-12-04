@@ -261,6 +261,8 @@ export const factoryKeys = {
 
 /** One owner-managed Slack channel link for a Factory project. */
 export interface SlackLink {
+  manager_task_id?: string;
+  manager_state?: "active" | "paused" | "needs_repair" | "lead_not_started";
   id: string;
   channel_id: string;
   team_id: string | null;
@@ -353,6 +355,15 @@ export function listSlackLinks(
 /** Link a Slack channel to a Factory project (owner only). */
 export function linkSlackChannel(projectId: string, link: SlackLinkInput): Promise<SlackLink> {
   return send(projectPath(projectId, "/slack/links"), "POST", link);
+}
+
+/** Repair the owner's automation for a linked Slack channel. */
+export function repairSlackManager(projectId: string, linkId: string): Promise<SlackLink> {
+  return send(
+    projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}/repair`),
+    "POST",
+    {},
+  );
 }
 
 /** Unlink a Slack channel from a Factory project (owner only). */

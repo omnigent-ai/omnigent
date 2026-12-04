@@ -276,6 +276,8 @@ class FactoryRuntime:
         self._tables_ready = factory_tables_ready or (lambda: True)
         self._sql_grants_ready = sql_grants_ready or self.tables_ready
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
+        self.slack_manager_tasks: Callable[[], Any] = lambda: None
+        self.slack_manager_permissions: Any = None
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store
@@ -1537,7 +1539,13 @@ class FactoryRuntime:
 
         try:
             run_purge(self.beta, holder=holder)
-            run_sweep(self.beta, holder=holder)
+            from omnigent.factory.beta.slack_manager import stop_deleted_project_managers
+
+            run_sweep(
+                self.beta,
+                holder=holder,
+                before_delete=lambda project: stop_deleted_project_managers(self, project),
+            )
         except Exception:
             _logger.exception("Factory beta retention run failed")
 

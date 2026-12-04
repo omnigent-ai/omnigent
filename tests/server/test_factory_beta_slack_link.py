@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import logging
 import uuid
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
+import pytest_asyncio
 import sqlalchemy as sa
 from fastapi import FastAPI
 
@@ -27,9 +30,27 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import _cipher_down, _docs, _statements
 from tests.server.test_factory_beta import ALICE, BOB
-from tests.server.test_factory_beta import make as beta_make
+from tests.server.test_factory_beta import make as _beta_make
 
-make = beta_make
+
+@pytest_asyncio.fixture
+async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> Any:
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+    from tests.server.helpers import create_test_session
+
+    async for base in _beta_make.__wrapped__(runtime_init, db_uri, tmp_path):
+
+        async def build(*args: Any, _base: Any = base, **kwargs: Any) -> Any:
+            app, client, project, session = await _base(*args, **kwargs)
+            app.state.scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri)
+            seeded = await create_test_session(client)
+            conversation = app.state.factory.conversation_store.get_conversation(seeded["id"])
+            agent = app.state.agent_store.get(conversation.agent_id)
+            app.state.agent_store.create(uuid.uuid4().hex, "slack-default", agent.bundle_location)
+            return app, client, project, session
+
+        yield build
+
 
 CHANNEL = "C0FACTORY"
 BOB_HEADERS = {"X-Forwarded-Email": BOB}
@@ -183,6 +204,7 @@ async def test_only_the_owner_reaches_the_link_routes_and_a_manager_is_refused(
     for method, path in (
         ("GET", links),
         ("POST", links),
+        ("POST", f"{links}/{uuid.uuid4().hex}/repair"),
         ("DELETE", f"{links}/{uuid.uuid4().hex}"),
         ("GET", f"/v1/projects/{project}/slack/audit"),
     ):
@@ -201,6 +223,8 @@ async def test_only_the_owner_reaches_the_link_routes_and_a_manager_is_refused(
         "channel_name": "ops",
         "linked_by": ALICE,
         "linked_at": linked["linked_at"],
+        "manager_task_id": linked["manager_task_id"],
+        "manager_state": "lead_not_started",
     }
     # Linking the same channel again returns the link it has, and an id that isn't a
     # channel's is refused.
@@ -264,7 +288,11 @@ async def test_a_claim_follows_its_link_through_unlink_and_project_delete(
     claim = _claim(app)
     assert claim is not None and claim["project_id"] == first
     taken = await linked(second)
-    audit = (await client.get(f"/v1/projects/{second}/slack/audit")).json()["data"]
+    audit = [
+        event
+        for event in (await client.get(f"/v1/projects/{second}/slack/audit")).json()["data"]
+        if event["action"] in ("linked", "unlinked")
+    ]
     assert [(event["action"], event["took_over"]) for event in audit] == [
         ("linked", False),
         ("unlinked", False),
@@ -345,7 +373,7 @@ async def test_audit_cipher_outage_preserves_committed_success(
     assert _claim(app) is None
     assert (await client.get(_links(project))).json()["data"] == []
     assert (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"] == []
-    assert sum("Couldn't record a Slack link change" in r.message for r in caplog.records) == 2
+    assert sum("Couldn't record a Slack link change" in r.message for r in caplog.records) == 4
     assert private_marker not in caplog.text
     assert all(
         record.exc_info is None for record in caplog.records if record.name == slack_link.__name__
@@ -391,9 +419,12 @@ async def test_link_changes_are_audited_oldest_first(make: Any) -> None:
     events = [event for page in pages for event in page["data"]]
     assert [(event["action"], event["binding_id"]) for event in events] == [
         ("linked", binding),
+        ("manager_created", binding),
+        ("manager_removed", binding),
         ("unlinked", binding),
     ]
-    assert {(event["actor"], event["channel_id"]) for event in events} == {(ALICE, CHANNEL)}
+    assert {event["actor"] for event in events} == {ALICE}
+    assert {event["channel_id"] for event in events} == {CHANNEL, None}
     assert pages[1]["next_cursor"] is None
 
 
@@ -418,8 +449,169 @@ async def test_gated_off_link_routes_run_no_beta_statement(
             await client.get(_links(project)),
             await client.delete(f"{_links(project)}/{uuid.uuid4().hex}"),
             await client.get(f"/v1/projects/{project}/slack/audit"),
+            await client.post(f"{_links(project)}/{uuid.uuid4().hex}/repair"),
         ]
-    assert [response.status_code for response in responses] == [404] * 4
+    assert [response.status_code for response in responses] == [404] * 5
+    assert app.state.scheduled_task_store.list(owner_user_id=ALICE) == []
     assert not any("beta_factory_" in statement for statement in statements)
     assert "beta" not in app.state.factory._stores
     assert entered == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("durable", [False, True])
+async def test_link_provisions_one_private_continuing_manager(make: Any, durable: bool) -> None:
+    from omnigent.factory.beta.slack_forwarding import factory_target, trigger_config
+    from omnigent.factory.beta.slack_manager import SLACK_MANAGER_INTERVAL_MINUTES
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    scheduled, removed = [], []
+    app.state.scheduled_task_dispatch_enabled = durable
+    app.state.scheduled_task_scheduler = SimpleNamespace(
+        update=lambda task: scheduled.append(task.id), remove=removed.append
+    )
+    first = await _link(client, project)
+    assert first.status_code == 200, first.text
+    binding = first.json()
+    tasks = app.state.scheduled_task_store
+    task = tasks.get(binding["manager_task_id"])
+    assert task.user_id == ALICE and task.project_id is None
+    assert task.session_mode == "continue" and task.session_id is None
+    assert task.rrule == f"FREQ=MINUTELY;INTERVAL={SLACK_MANAGER_INTERVAL_MINUTES}"
+    assert factory_target(task.prompt) == (project, binding["id"])
+    config = trigger_config(task.prompt)
+    assert config["scope"] == CHANNEL and config["linkBack"] is False
+    assert "at most 10 threads" in task.prompt
+    assert binding["manager_state"] == "lead_not_started"
+    assert (await _link(client, project)).json() == binding
+    assert len(tasks.list(owner_user_id=ALICE)) == 1
+    audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
+    assert [row["action"] for row in audit] == ["linked", "manager_created"]
+
+    assert scheduled == ([] if durable else [task.id, task.id])
+    assert (await client.delete(f"{_links(project)}/{binding['id']}")).status_code == 200
+    assert removed == ([] if durable else [task.id])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drift", ["paused", "scope", "deleted", "new-mode", "missing-session"])
+async def test_manager_drift_is_visible_and_repairable(make: Any, drift: str) -> None:
+    from omnigent.factory.beta.slack_forwarding import factory_target
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    tasks = app.state.scheduled_task_store
+    task_id = binding["manager_task_id"]
+    if drift == "deleted":
+        tasks.delete(task_id)
+    elif drift == "scope":
+        task = tasks.get(task_id)
+        tasks.update(task_id, prompt=task.prompt.replace(CHANNEL, "C0OTHER"))
+    elif drift == "new-mode":
+        tasks.update(task_id, session_mode="new")
+    elif drift == "missing-session":
+        tasks.update(task_id, session_id=uuid.uuid4().hex)
+    else:
+        tasks.update(task_id, state="paused")
+    visible = (await client.get(_links(project))).json()["data"][0]
+    assert visible["manager_state"] == ("paused" if drift == "paused" else "needs_repair")
+    repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["manager_state"] == "lead_not_started"
+    task = tasks.get(repaired.json()["manager_task_id"])
+    assert task.state == "active" and task.session_mode == "continue"
+    assert factory_target(task.prompt) == (project, binding["id"])
+    assert CHANNEL in task.prompt
+
+
+@pytest.mark.asyncio
+async def test_unlink_stops_before_removing_and_failed_stop_keeps_both(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    tasks = app.state.scheduled_task_store
+    original = tasks.delete
+    calls = []
+
+    def stop(task_id: str, **kwargs: Any) -> bool:
+        assert app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
+        calls.append(task_id)
+        raise OmnigentError("Stopping failed", code=ErrorCode.CONFLICT)
+
+    monkeypatch.setattr(tasks, "delete", stop)
+    path = f"{_links(project)}/{binding['id']}"
+    refused = await client.delete(path)
+    assert refused.status_code == 409
+    assert tasks.get(binding["manager_task_id"]).state == "active"
+    assert (await client.get(_links(project))).json()["data"][0]["id"] == binding["id"]
+    monkeypatch.setattr(tasks, "delete", original)
+    assert (await client.delete(path)).status_code == 200
+    assert calls == [binding["manager_task_id"]]
+    remaining = tasks.get(binding["manager_task_id"])
+    assert remaining is None or remaining.state == "deleted"
+    assert (await client.get(_links(project))).json()["data"] == []
+
+
+@pytest.mark.asyncio
+async def test_deleted_project_sweep_stops_manager_before_discarding_link(
+    make: Any, db_uri: str
+) -> None:
+    from omnigent.factory.beta.slack_manager import stop_deleted_project_managers
+    from omnigent.factory.beta.workers import run_sweep
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=ALICE)
+    run_sweep(
+        app.state.factory.beta,
+        holder="slack-manager-test",
+        before_delete=lambda project_id: stop_deleted_project_managers(
+            app.state.factory, project_id
+        ),
+    )
+    task = app.state.scheduled_task_store.get(binding["manager_task_id"])
+    assert task is None or task.state == "deleted"
+    assert (
+        app.state.factory.beta.list_docs_after_gate(project, slack_link.BINDING_KIND).items == []
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", ["beta", "owner", "agent"])
+async def test_manager_setup_gate_refuses_before_creating_tasks(make: Any, closed: str) -> None:
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    if closed == "beta":
+        app.state.factory._beta_ready = lambda: False
+    if closed == "owner":
+        app.state.factory._enabled_for = lambda _owner: False
+    headers = {ORCHESTRATION_SOURCE_HEADER: uuid.uuid4().hex} if closed == "agent" else {}
+    paths = [_links(project), f"{_links(project)}/{uuid.uuid4().hex}/repair"]
+    for path in paths:
+        response = await client.post(
+            path, json={"channel_id": CHANNEL} if path == paths[0] else {}, headers=headers
+        )
+        assert response.status_code == (403 if closed == "agent" else 404)
+    assert app.state.scheduled_task_store.list(owner_user_id=ALICE) == []
+    assert _claim(app) is None
+
+
+@pytest.mark.asyncio
+async def test_manager_reservation_cannot_overwrite_a_changed_association(make: Any) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    store = app.state.factory.beta
+    assert not store.update_claim_metadata(
+        project,
+        slack_link.BINDING_KIND,
+        binding["id"],
+        {"manager_task_id": uuid.uuid4().hex},
+        claim_kind=slack_link.CLAIM_KIND,
+        expected_metadata={"manager_task_id": None},
+    )
+    assert (
+        store.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload["manager_task_id"]
+        == binding["manager_task_id"]
+    )

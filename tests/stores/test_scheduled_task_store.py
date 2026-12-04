@@ -4408,3 +4408,33 @@ def test_inbox_failures_never_list_timers(store: SqlAlchemyScheduledTaskStore) -
     rest, last_cursor = store.list_inbox_failures(owner_user_id="u", after=cursor, limit=1)
     assert [failure.task_id for failure in rest] == [automation.id]
     assert last_cursor is None
+
+
+@pytest.mark.parametrize("created_by_link", [False, True])
+def test_slack_unlink_stops_only_the_owners_manager(
+    store: SqlAlchemyScheduledTaskStore, created_by_link: bool
+) -> None:
+    from omnigent.factory.beta.slack_manager import stop_manager
+
+    task_id = _uid("linked-slack-manager")
+    store.create(
+        task_id,
+        "Slack manager",
+        "Watch Slack",
+        "FREQ=HOURLY",
+        "owner@example.com",
+        _uid("slack-agent"),
+        "UTC",
+        session_mode="continue",
+    )
+    binding = {
+        "manager_task_id": task_id,
+        "created_manager_task_id": task_id if created_by_link else None,
+    }
+    with pytest.raises(OmnigentError):
+        stop_manager(store, _uid("project"), binding, actor="other@example.com")
+    assert store.get(task_id).state == "active"
+    stop_manager(store, _uid("project"), binding, actor="owner@example.com")
+    assert task_id not in {task.id for task in store.list_active()}
+    saved = store.get(task_id)
+    assert saved is None or saved.state == ("deleted" if created_by_link else "paused")

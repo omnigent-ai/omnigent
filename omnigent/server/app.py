@@ -3059,6 +3059,9 @@ def create_app(
         if project_store is not None
         else None
     )
+    if app.state.factory is not None:
+        app.state.factory.slack_manager_tasks = lambda: app.state.scheduled_task_store
+        app.state.factory.slack_manager_permissions = permission_store
     # Saved inputs are delivered with the session access projects confer, as requests are.
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():

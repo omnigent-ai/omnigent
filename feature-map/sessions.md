@@ -214,7 +214,11 @@ the header menu), and each place is a separate entry point.
   or unlink a channel immediately. The server remains authoritative for owner
   access and channel uniqueness; conflicts and failures preserve the form and
   current list. Disabled Factory or beta storage, non-owners and older servers
-  make no Slack-link requests
+  make no Slack-link requests.
+  Linking also creates one private continuing Slack manager automation for the channel.
+  Settings show Active, Paused, Needs repair or Lead not started; the owner can repair
+  paused or damaged managers. Unlink stops the automation before removing the link.
+  Change its polling schedule in Automations, and start the Lead to receive requests.
   (`web/src/projectHome/FactorySlackLinksSettings.test.tsx`).
   Managers, the owner included, also get **Share** to list, grant and revoke
   Viewer, Editor and Manager access; the server refuses levels its sharing mode

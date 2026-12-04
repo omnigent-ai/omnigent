@@ -1027,11 +1027,37 @@ class SqlAlchemyBetaFactoryStore:
         many prefixes the range spans, each page is one read of a primary-key range.
         """
         project, limit = _project(project_id), _limit(limit)
-        spec = _doc_kind(kind, project)
+        _doc_kind(kind, project)
         if not all(_KEY_PREFIX.fullmatch(text) for text in (prefix, first_prefix, last_prefix)):
             raise BetaStoreError("a key prefix holds only characters keys may hold")
         if not self._gate(project):
             return Page([])
+        return self.list_docs_after_gate(
+            project,
+            kind,
+            prefix=prefix,
+            first_prefix=first_prefix,
+            last_prefix=last_prefix,
+            after=after,
+            limit=limit,
+        )
+
+    def list_docs_after_gate(
+        self,
+        project_id: str,
+        kind: str,
+        *,
+        prefix: str = "",
+        first_prefix: str = "",
+        last_prefix: str = "",
+        after: str | None = None,
+        limit: int = 50,
+    ) -> Page[Doc]:
+        """Read a bounded document page after a caller has checked access or deletion."""
+        project, limit = _project(project_id), _limit(limit)
+        spec = _doc_kind(kind, project)
+        if not all(_KEY_PREFIX.fullmatch(text) for text in (prefix, first_prefix, last_prefix)):
+            raise BetaStoreError("a key prefix holds only characters keys may hold")
         key = SqlBetaFactoryDoc.doc_key
         stmt = (
             select(*_DOC_COLUMNS)
@@ -1196,6 +1222,7 @@ class SqlAlchemyBetaFactoryStore:
         metadata: dict[str, Any],
         *,
         claim_kind: str,
+        expected_metadata: dict[str, Any] | None = None,
     ) -> bool:
         """Update an existing holder without changing its channel or recreating it."""
         project = _project(project_id)
@@ -1212,6 +1239,10 @@ class SqlAlchemyBetaFactoryStore:
         def write(session: Session) -> bool:
             current = _locked_payload(session, pk)
             if current is None or current.get("v") != 1:
+                return False
+            if expected_metadata is not None and any(
+                current.get(key) != value for key, value in expected_metadata.items()
+            ):
                 return False
             changed = {**current, **metadata}
             _require_version(changed)

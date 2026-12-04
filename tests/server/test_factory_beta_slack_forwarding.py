@@ -52,7 +52,9 @@ async def manager(make: Any, db_uri: str) -> Any:
     target = {"projectId": project, "bindingId": binding}
     prompt = (
         "<!-- omnigent-trigger v1 "
-        + json.dumps({"source": "slack", "factoryTarget": target})
+        + json.dumps(
+            {"source": "slack", "factoryTarget": target, "scope": "C0FORWARD", "event": "posted"}
+        )
         + " -->\nWatch Slack"
     )
     tasks = SqlAlchemyScheduledTaskStore(db_uri)
@@ -587,3 +589,66 @@ async def test_unavailable_router_refuses_without_queueing(
     assert audit["action"] == "forwarding_refused"
     assert audit["code"] == ErrorCode.FACTORY_ROUTER_UNAVAILABLE
     assert "123.45" not in json.dumps(audit)
+
+
+@pytest.mark.asyncio
+async def test_server_created_manager_associates_on_first_forward(manager: Any) -> None:
+    from omnigent.factory.beta.slack_manager import ensure_manager
+    from omnigent.server.auth import LEVEL_OWNER
+
+    env = manager
+    binding = slack_link.link(
+        env.app.state.factory.beta,
+        env.project,
+        "C0NEWLINK",
+        team_id=None,
+        channel_name=None,
+        actor=ALICE,
+    )
+    project = env.app.state.factory.project(env.project)
+    agent_id = env.conversations.get_conversation(env.source).agent_id
+    linked = ensure_manager(env.app.state.factory, project, binding["id"], agent_id)
+    new_source = (await create_test_session(env.client))["id"]
+    task_id = linked["manager_task_id"]
+    env.tasks.update(task_id, session_id=new_source)
+    env.conversations.set_labels(new_source, {SCHEDULED_TASK_ORIGIN_LABEL_KEY: task_id})
+    assert env.app.state.permission_store.get(ALICE, new_source).level == LEVEL_OWNER
+    source = env.conversations.get_conversation(new_source)
+    assert forwarding.MANAGER_TARGET_LABEL not in source.labels
+    destination = forwarding.forwarding_destination(env.app.state.factory, env.tasks, source)
+    assert destination.session_id == env.router
+    assert (
+        env.conversations.get_conversation(new_source).labels[forwarding.MANAGER_TARGET_LABEL]
+        == f"{env.project}:{binding['id']}"
+    )
+    env.tasks.update(task_id, prompt=env.tasks.get(task_id).prompt.replace("C0NEWLINK", "C0OTHER"))
+    with pytest.raises(OmnigentError):
+        forwarding.forwarding_destination(
+            env.app.state.factory, env.tasks, env.conversations.get_conversation(new_source)
+        )
+
+
+@pytest.mark.asyncio
+async def test_manual_manager_unlink_pauses_instead_of_deleting(manager: Any) -> None:
+    env = manager
+    result = await env.client.delete(f"/v1/projects/{env.project}/slack/links/{env.binding}")
+    assert result.status_code == 200
+    assert env.tasks.get(env.task_id).state == "paused"
+
+
+@pytest.mark.asyncio
+async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(manager: Any) -> None:
+    from omnigent.factory.beta.slack_manager import ensure_manager
+
+    env = manager
+    original = env.tasks.get(env.task_id)
+    result = ensure_manager(
+        env.app.state.factory,
+        env.app.state.factory.project(env.project),
+        env.binding,
+        original.agent_id,
+    )
+    assert result["manager_task_id"] != original.id
+    assert env.tasks.get(original.id).state == "paused"
+    created = env.tasks.get(result["manager_task_id"])
+    assert created.session_id is None and created.session_mode == "continue"

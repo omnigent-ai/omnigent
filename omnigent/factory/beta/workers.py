@@ -195,9 +195,14 @@ def run_purge(
 
 
 def _delete_project_in_scope(
-    store: SqlAlchemyBetaFactoryStore, workspace: int, project: str
+    store: SqlAlchemyBetaFactoryStore,
+    workspace: int,
+    project: str,
+    before_delete: Callable[[str], None] | None = None,
 ) -> int:
     with background_scope(workspace):
+        if before_delete is not None:
+            before_delete(project)
         return delete_project_batch(store, project)
 
 
@@ -205,6 +210,7 @@ def run_sweep(
     store: SqlAlchemyBetaFactoryStore,
     *,
     holder: str,
+    before_delete: Callable[[str], None] | None = None,
     pacing: Pacing = DEFAULT_PACING,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
@@ -257,7 +263,9 @@ def run_sweep(
                 if workspace in unavailable_workspaces:
                     continue
                 try:
-                    while run.batch(partial(_delete_project_in_scope, store, workspace, project)):
+                    while run.batch(
+                        partial(_delete_project_in_scope, store, workspace, project, before_delete)
+                    ):
                         pass
                 except BackgroundScopeUnavailableError:
                     unavailable_workspaces.add(workspace)
