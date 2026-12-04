@@ -140,8 +140,37 @@ def _ticket(
     return ticket
 
 
-@pytest.mark.parametrize("suffix", ["", "/files", "/commits?x=1#comment", "?x=1", "/"])
-def test_urls_are_canonicalized_without_changing_repository_case(suffix: str) -> None:
+@pytest.mark.parametrize(
+    ("suffix", "invalid_url"),
+    [
+        ("", None),
+        ("/files", None),
+        ("/commits?x=1#comment", None),
+        ("?x=1", None),
+        ("/", None),
+        pytest.param("", "https://[::1/team/repo/pull/7", id="authority-bracket"),
+        pytest.param("", "https://example.com:bad/team/repo/pull/7", id="authority-port"),
+        pytest.param("", "https://example.com:65536/team/repo/pull/7", id="authority-port-range"),
+        pytest.param("", URL + "oops", id="numeric-suffix"),
+        pytest.param("", URL + "oops/files?view=diff", id="numeric-suffix-subpath"),
+        pytest.param("", "https://github.com/team/repo/pull/7oops", id="github-numeric-suffix"),
+        pytest.param(
+            "", "https://gitlab.com/team/repo/-/merge_requests/7oops", id="gitlab-numeric-suffix"
+        ),
+        pytest.param(
+            "",
+            "https://dev.azure.com/team/project/_git/repo/pullrequest/7oops",
+            id="azure-numeric-suffix",
+        ),
+    ],
+)
+def test_urls_are_canonicalized_without_changing_repository_case(
+    suffix: str, invalid_url: str | None
+) -> None:
+    if invalid_url is not None:
+        with pytest.raises(BetaStoreError):
+            canonical_pr_url(invalid_url)
+        return
     assert canonical_pr_url("HTTPS://EXAMPLE.COM/team/repo/pull/7" + suffix) == URL
     assert pr_key(URL + suffix) == pr_key(URL)
     assert len(pr_key(URL)) == 32
@@ -351,19 +380,6 @@ def test_refresh_refuses_unreadable_session_sources_without_deleting_cached_prs(
     "invalid",
     [
         pytest.param("https://#x", id="malformed"),
-        pytest.param("https://[::1/team/repo/pull/7", id="authority-bracket"),
-        pytest.param("https://example.com:bad/team/repo/pull/7", id="authority-port"),
-        pytest.param("https://example.com:65536/team/repo/pull/7", id="authority-port-range"),
-        pytest.param(URL + "oops", id="numeric-suffix"),
-        pytest.param(URL + "oops/files?view=diff", id="numeric-suffix-subpath"),
-        pytest.param("https://github.com/team/repo/pull/7oops", id="github-numeric-suffix"),
-        pytest.param(
-            "https://gitlab.com/team/repo/-/merge_requests/7oops", id="gitlab-numeric-suffix"
-        ),
-        pytest.param(
-            "https://dev.azure.com/team/project/_git/repo/pullrequest/7oops",
-            id="azure-numeric-suffix",
-        ),
         pytest.param("https://code.example.com/" + "\U0001f600" * 2_010 + "/pull/1", id="unicode"),
         pytest.param("https://code.example.com/" + "\x01" * 2_010 + "/pull/1", id="control"),
     ],
