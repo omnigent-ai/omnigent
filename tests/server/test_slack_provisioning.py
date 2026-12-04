@@ -625,6 +625,23 @@ def test_an_older_failed_setup_is_checked_for_a_watcher_it_left(db_uri: str) -> 
     assert _methods(service) == ["GET", "PATCH"]
 
 
+def test_a_sent_create_is_remembered_after_many_failures(db_uri: str) -> None:
+    """However many failures came first, a sent create is looked for before another."""
+    store, _, _, project, binding = _setup(db_uri)
+    for _ in range(120):
+        store.set_state(
+            project.id,
+            "error",
+            actor_user_id=None,
+            last_error="x",
+            action="provision_error",
+            detail={"step": "reach the automation service as the project owner"},
+        )
+    assert not store.watcher_may_exist(project.id, binding.id)
+    store.record(project.id, slack_provisioning.WATCHER_CREATE_SENT, binding_id=binding.id)
+    assert store.watcher_may_exist(project.id, binding.id)
+
+
 def test_save_answers_quickly_while_a_slow_setup_finishes_in_the_background(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

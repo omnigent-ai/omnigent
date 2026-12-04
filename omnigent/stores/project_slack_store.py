@@ -435,21 +435,29 @@ class ProjectSlackStore:
         step, since that older setup saved the ID only once everything had worked.
         """
         audit = SqlProjectSlackAudit
+        this_link = (
+            audit.workspace_id == current_workspace_id(),
+            audit.project_id == project_id,
+            audit.binding_id == binding_id,
+        )
         with self._session("check_slack_watcher_created") as session:
-            rows = session.execute(
-                select(audit.action, audit.detail)
-                .where(
-                    audit.workspace_id == current_workspace_id(),
-                    audit.project_id == project_id,
-                    audit.binding_id == binding_id,
-                    audit.action.in_((WATCHER_CREATE_SENT, "provision_error")),
+            sent = session.scalar(
+                select(
+                    select(audit.id)
+                    .where(*this_link, audit.action == WATCHER_CREATE_SENT)
+                    .exists()
                 )
+            )
+            if sent:
+                return True
+            # Failures without a step all predate the marker, so they're the oldest.
+            failures = session.scalars(
+                select(audit.detail)
+                .where(*this_link, audit.action == "provision_error")
+                .order_by(audit.created_at)
                 .limit(_AUDIT_PAGE_MAX)
             ).all()
-        return any(
-            action == WATCHER_CREATE_SENT or not (detail or {}).get("step")
-            for action, detail in rows
-        )
+        return any(not (detail or {}).get("step") for detail in failures)
 
     def audit(self, project_id: str, *, limit: int = 50) -> list[SlackAuditEntry]:
         """The project's audit entries, newest first."""
