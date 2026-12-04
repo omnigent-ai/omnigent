@@ -31114,6 +31114,42 @@
         ]
       }
     },
+    "/v1/spaces/{app_id}/frame-errors": {
+      "post": {
+        "description": "A space frame's error report, `{\"category\", \"detail\"?}`: enumerated values only.\n\nAnswers 204 and records the category and detail on the request's audit row. A space the\nviewer can't read answers 404, and reports beyond the per-minute limit answer 429.",
+        "operationId": "report_frame_error_v1_spaces__app_id__frame_errors_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "app_id",
+            "required": true,
+            "schema": {
+              "title": "App Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Report Frame Error",
+        "tags": [
+          "spaces"
+        ]
+      }
+    },
     "/v1/spaces/{app_id}/pin": {
       "put": {
         "description": "Pin or unpin a readable space with `{\"pinned\": bool}`; answers the shelf.",
