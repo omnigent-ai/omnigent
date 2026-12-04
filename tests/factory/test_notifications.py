@@ -1446,8 +1446,25 @@ async def test_digest_does_not_send_the_router_its_own_edits(
         board.factory, board.agent(project, worker), ticket, title="Worker's edit"
     )
     clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
+    board.sent.refused.add(router)
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    assert board.states(project, ticket, "updated") == [
+        NOTIFICATION_SKIPPED,
+        NOTIFICATION_SKIPPED,
+        ticket_store.NOTIFICATION_BATCH_PENDING,
+    ]
+    (input_id,) = board.worker._retry_at
+    assert board.worker._retry_at[input_id] == clock[0] + notifications.RETRY_SECONDS
+    board.sent.refused.clear()
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    assert board.worker._retry_at[input_id] == clock[0] + notifications.RETRY_SECONDS
+    clock[0] += notifications.RETRY_SECONDS
     await board.worker.run_pass()
     assert board.sent.to() == [router]
+    assert board.sent.turns[0].stable_id == input_id
+    assert not board.worker._retry_at
     assert "Worker's edit" in board.sent.turns[0].text
     assert "Another router edit" not in board.sent.turns[0].text
     assert board.states(project, ticket, "updated") == [
