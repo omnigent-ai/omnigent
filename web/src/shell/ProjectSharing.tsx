@@ -2,10 +2,17 @@
 // everything in the project (board, tickets, files and every session), and may
 // make a member a Manager, who can also add and remove ordinary members.
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type UseQueryResult,
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { CheckIcon, CopyIcon, LinkIcon, UsersIcon, XIcon } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { UserIdCombobox } from "@/components/UserIdCombobox";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -17,10 +24,12 @@ import {
 import { useProjects } from "@/hooks/useConversations";
 import { useProjectIdentities } from "@/projectHome/useProjectIdentities";
 import { useCopyLink } from "@/hooks/useCopyLink";
+import { useViewerId } from "@/hooks/useViewerId";
 import {
   getBoardReadAudit,
   getProject,
   listProjectShares,
+  type ProjectShareList,
   type ProjectShareRole,
   revokeProjectShare,
   setProjectShareRole,
@@ -29,9 +38,52 @@ import {
 } from "@/lib/projectsApi";
 import { useRebasePath } from "@/lib/routing";
 import { getShareableProjectLink } from "@/lib/shareLink";
+import type { UserSuggestion } from "@/lib/host";
+import { personDisplayName } from "@/projectHome/personaMentions";
 
 function sharesKey(projectId: string) {
   return ["project-shares", projectId] as const;
+}
+
+/** At most this many of the viewer's other projects are read for people to suggest. */
+const MAX_PROJECTS_FOR_SUGGESTIONS = 50;
+
+const shareListsOf = (results: UseQueryResult<ProjectShareList>[]) =>
+  results.map((result) => result.data);
+
+/**
+ * The people in the viewer's other projects, owners included, to suggest when adding a member.
+ * It reads each project's member list, which any member can already see, once `enabled`.
+ */
+function usePeopleFromOtherProjects(projectId: string, enabled: boolean): UserSuggestion[] {
+  const viewerId = useViewerId();
+  const projects = useProjects({ enabled });
+  const otherProjectIds = (projects.data ?? [])
+    .map((project) => project.id)
+    .filter((id): id is string => id !== null && id !== projectId)
+    .slice(0, MAX_PROJECTS_FOR_SUGGESTIONS);
+  const shareLists = useQueries({
+    queries: otherProjectIds.map((id) => ({
+      queryKey: sharesKey(id),
+      queryFn: () => listProjectShares(id),
+      enabled,
+      staleTime: 60_000,
+      retry: false,
+    })),
+    combine: shareListsOf,
+  });
+  return useMemo(() => {
+    const userIds = new Set<string>();
+    for (const list of shareLists) {
+      if (!list) continue;
+      if (list.owner_user_id) userIds.add(list.owner_user_id);
+      for (const share of list.data) userIds.add(share.user_id);
+    }
+    if (viewerId) userIds.delete(viewerId);
+    return [...userIds]
+      .sort()
+      .map((userId) => ({ userId, displayName: personDisplayName(userId) }));
+  }, [shareLists, viewerId]);
 }
 
 /** Copies the project's absolute URL; shows "Copied" for 2 seconds, or the URL when copying fails. */
@@ -85,6 +137,8 @@ export function ProjectSharingSection({ projectId }: { projectId: string }) {
     queryFn: () => listProjectShares(projectId),
   });
   const [draft, setDraft] = useState("");
+  // People to suggest load once the viewer starts adding someone.
+  const [addingPerson, setAddingPerson] = useState(false);
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: sharesKey(projectId) });
     void queryClient.invalidateQueries({ queryKey: ["projects"] });
@@ -110,6 +164,11 @@ export function ProjectSharingSection({ projectId }: { projectId: string }) {
   const canInvite = isOwner || isManager;
   const owner = shares.data?.owner_user_id ?? project.data?.owner_user_id ?? null;
   const members = shares.data?.data ?? [];
+  const people = usePeopleFromOtherProjects(projectId, canInvite && addingPerson);
+  const hasAccess = useMemo(
+    () => [...(owner ? [owner] : []), ...(shares.data?.data ?? []).map((share) => share.user_id)],
+    [owner, shares.data],
+  );
 
   const onSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -133,13 +192,16 @@ export function ProjectSharingSection({ projectId }: { projectId: string }) {
       </p>
       {canInvite && (
         <form onSubmit={onSubmit} className="flex gap-2">
-          <Input
+          <UserIdCombobox
             value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            placeholder="User ID, e.g. name@example.com"
+            onChange={setDraft}
+            placeholder="Name or user ID, e.g. name@example.com"
             aria-label="User to share with"
             data-testid="project-share-input"
-            className="flex-1"
+            wrapperClassName="flex-1"
+            knownPeople={people}
+            exclude={hasAccess}
+            onActivate={() => setAddingPerson(true)}
           />
           <Button
             type="submit"

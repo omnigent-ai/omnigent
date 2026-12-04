@@ -8,6 +8,7 @@ import {
   listProjectIdentities,
   listProjectShares,
   revokeProjectShare,
+  shareProject,
   updateProjectConfig,
 } from "@/lib/projectsApi";
 import { ProjectReviewersSection, ProjectSharingSection } from "./ProjectSharing";
@@ -25,8 +26,13 @@ vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn() }));
 
 const projectUrl = `${window.location.origin}/projects/proj_1`;
 
-function renderSection() {
+function renderSection(otherProjectIds: string[] = []) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // The viewer's projects, as the sidebar has already loaded them.
+  queryClient.setQueryData(
+    ["projects"],
+    ["proj_1", ...otherProjectIds].map((id) => ({ id, name: id })),
+  );
   return render(
     <QueryClientProvider client={queryClient}>
       <ProjectSharingSection projectId="proj_1" />
@@ -131,6 +137,102 @@ describe("ProjectSharingSection roles", () => {
     const picker = await screen.findByTestId("project-share-role");
     expect(picker.textContent).toContain("Manager");
     expect(screen.getByTestId("project-share-revoke")).toBeTruthy();
+  });
+});
+
+describe("ProjectSharingSection suggestions", () => {
+  function sharesById(lists: Record<string, Awaited<ReturnType<typeof listProjectShares>>>) {
+    vi.mocked(listProjectShares).mockImplementation(async (projectId) => {
+      const list = lists[projectId];
+      if (!list) throw new Error("Not a member of this project");
+      return list;
+    });
+  }
+
+  it("suggests people from the viewer's other projects, leaving out who already has access", async () => {
+    const user = userEvent.setup();
+    sharesById({
+      proj_1: {
+        owner_user_id: "owner@example.com",
+        viewer_role: "owner",
+        data: [{ user_id: "pat@example.com", created_at: 1, role: "member" }],
+      },
+      proj_2: {
+        owner_user_id: "dana.lee@example.com",
+        data: [
+          { user_id: "pat@example.com", created_at: 1 },
+          { user_id: "daniel.kim@example.com", created_at: 2 },
+        ],
+      },
+      proj_3: { owner_user_id: "owner@example.com", data: [] },
+    });
+    vi.mocked(shareProject).mockResolvedValue({} as Awaited<ReturnType<typeof shareProject>>);
+    // The viewer can't read proj_4's members; it just adds nobody.
+    renderSection(["proj_2", "proj_3", "proj_4"]);
+
+    const field = await screen.findByRole("combobox", { name: "User to share with" });
+    // Other projects are read only once the viewer starts adding someone.
+    expect(vi.mocked(listProjectShares).mock.calls.map(([id]) => id)).toEqual(["proj_1"]);
+    await user.type(field, "Dan");
+
+    const options = await screen.findAllByRole("option");
+    expect(options.map((option) => option.textContent)).toEqual([
+      "Dana Leedana.lee@example.com",
+      "Daniel Kimdaniel.kim@example.com",
+    ]);
+    await user.clear(field);
+    await user.type(field, "pat");
+    await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull());
+
+    await user.clear(field);
+    await user.type(field, "kim");
+    await user.click(await screen.findByRole("option", { name: /Daniel Kim/ }));
+    expect(field).toHaveValue("daniel.kim@example.com");
+    await user.click(screen.getByTestId("project-share-add"));
+    await waitFor(() =>
+      expect(vi.mocked(shareProject).mock.calls[0]?.slice(0, 2)).toEqual([
+        "proj_1",
+        "daniel.kim@example.com",
+      ]),
+    );
+  });
+
+  it("picks a suggestion with the keyboard instead of sharing what was typed", async () => {
+    const user = userEvent.setup();
+    sharesById({
+      proj_1: { owner_user_id: "owner@example.com", viewer_role: "owner", data: [] },
+      proj_2: {
+        owner_user_id: "dana.lee@example.com",
+        data: [{ user_id: "daniel.kim@example.com", created_at: 2 }],
+      },
+    });
+    renderSection(["proj_2"]);
+
+    const field = await screen.findByRole("combobox", { name: "User to share with" });
+    await user.type(field, "dan");
+    expect(await screen.findAllByRole("option")).toHaveLength(2);
+    await user.keyboard("{ArrowDown}{ArrowDown}{Enter}");
+
+    expect(field).toHaveValue("daniel.kim@example.com");
+    expect(shareProject).not.toHaveBeenCalled();
+  });
+
+  it("still shares with an ID nobody suggested", async () => {
+    const user = userEvent.setup();
+    vi.mocked(shareProject).mockResolvedValue({} as Awaited<ReturnType<typeof shareProject>>);
+    renderSection();
+
+    await user.type(
+      await screen.findByRole("combobox", { name: "User to share with" }),
+      "new.person@example.com{Enter}",
+    );
+    expect(screen.queryByRole("listbox")).toBeNull();
+    await waitFor(() =>
+      expect(vi.mocked(shareProject).mock.calls[0]?.slice(0, 2)).toEqual([
+        "proj_1",
+        "new.person@example.com",
+      ]),
+    );
   });
 });
 
