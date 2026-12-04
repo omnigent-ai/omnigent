@@ -31,6 +31,7 @@ from sqlalchemy.exc import OperationalError
 from tests._helpers.providers import isolate_provider_resolution
 
 _APP_MODULE = "deploy.databricks.src.app"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # Env the module reads at import time — required vars, optional vars pinned to
 # their defaults so ambient values can't steer the boot, and retry knobs pinned
@@ -99,6 +100,8 @@ def boot_exit_codes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator
 
     # The SPA archive helper lives beside the entry point, not on sys.path.
     monkeypatch.setitem(sys.modules, "web_ui_archive", MagicMock())
+    # Its stderr logging setup is side-effect free, so the real one loads from there.
+    monkeypatch.syspath_prepend(str(_REPO_ROOT / "deploy" / "databricks" / "src"))
 
     # No real engines: the migration step is patched per test, so engines
     # are never used for I/O.
