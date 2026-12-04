@@ -240,6 +240,13 @@ async def restore_pending_inputs(store: ConversationStore, session_id: str) -> N
                 pending_inputs.mark_interrupted(session_id, [pending_id])
 
 
+def _note_saved_depth(session_id: str, items: list[ConversationItem]) -> None:
+    """Report how many saved inputs still wait, including none, so a drained queue reads empty."""
+    session_queue_stats.record_queue_depth(
+        session_id, sum(1 for item in items if item.status != "failed")
+    )
+
+
 @dataclass
 class StartupInputContext:
     """The accepted sender's identity, independent of the browser's lifetime."""
@@ -679,6 +686,7 @@ class ManagedStartupInputs:
                         items = await asyncio.to_thread(
                             self.conversations.list_pending_inputs, session_id
                         )
+                        _note_saved_depth(session_id, items)
                         if all(item.status == "failed" for item in items):
                             await self._finish(session_id)
                             # A writer can wake this task while it is finishing.
@@ -732,6 +740,7 @@ class ManagedStartupInputs:
         if state == "failed":
             return False
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        _note_saved_depth(session_id, items)
         if state == "cancelled":
             if not items:
                 await self._finish(session_id)

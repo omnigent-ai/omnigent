@@ -1568,6 +1568,44 @@ async def test_native_receipt_wakes_the_host_worker(
     assert conv is not None and woken == [(conv.host_id, session_id)]
 
 
+async def test_a_drained_saved_queue_reads_empty_to_the_queue_stats(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once the last saved input's echo replaces it, the next pass reports nothing waiting."""
+    from omnigent.server import session_queue_stats
+
+    env = startup_env
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda *_: None)
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration.wake_startup_worker", lambda *_: None
+    )
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    host_id = uuid4().hex
+    env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
+    env.conv_store.set_runner_id(session_id, uuid4().hex)
+    connection = _connect_host(env, host_id)
+    startup = env.app.state.startup_inputs
+
+    async def dispatch(context: StartupInputContext, session_id: str, _: SessionEventInput):
+        assert await context.claim(env.conv_store, session_id)
+        return {"queued": True, "pending_id": "pending"}
+
+    startup.dispatch = dispatch
+    try:
+        await startup._recover_session(env.app, session_id, connection)
+        await asyncio.gather(*startup._deliveries.values())
+        assert session_queue_stats.queue_depth(session_id) == 1
+        pending_inputs.reset_for_tests()
+        await _simulate_transcript_forwarder_echo(env.client, session_id, _TEXT)
+        assert env.conv_store.list_pending_inputs(session_id) == []
+
+        await startup._recover_session(env.app, session_id, connection)
+        assert session_queue_stats.queue_depth(session_id) == 0
+        assert (session_queue_stats.utilization(session_id) or {})["queued_for_s"] == 0.0
+    finally:
+        session_queue_stats.forget(session_id)
+
+
 async def test_unconfirmed_native_submission_stops_holding_later_inputs(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:

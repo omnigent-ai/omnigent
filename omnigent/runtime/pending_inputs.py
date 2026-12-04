@@ -414,9 +414,20 @@ def _note_drop_locked(conversation_id: str, pending_id: str, reason: str) -> Non
 
 
 def _report_drops(conversation_id: str) -> None:
-    """Tell the drop listener about this conversation's entries dropped since last time."""
+    """Tell the drop listener about this conversation's entries dropped since last time.
+
+    A drop also changes how many wait, so the depth listener hears the new count too:
+    an expiry swept by a plain read would otherwise leave the old depth standing.
+    """
     with _lock:
         counts = _dropped.pop(conversation_id, None)
+    if counts and _depth_listener is not None:
+        # The read below finds nothing new to drop, so it doesn't come back here.
+        depth = len(outstanding(conversation_id))
+        try:
+            _depth_listener(conversation_id, depth)
+        except Exception:
+            logging.getLogger(__name__).debug("Depth listener failed", exc_info=True)
     listener = _drop_listener
     if not counts or listener is None:
         return

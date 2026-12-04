@@ -1,5 +1,6 @@
 """Turn time, waiting time and input counters behind ``queue_stats``."""
 
+import time
 from uuid import uuid4
 
 import pytest
@@ -177,6 +178,29 @@ def test_a_plain_read_reports_entries_its_expiry_dropped(
         pending_inputs.snapshot_for(session_id)
         assert len(dropped) == 1
     finally:
+        pending_inputs.set_drop_listener(None)
+        pending_inputs.reset_for_tests()
+
+
+def test_an_expiry_swept_by_a_plain_read_reports_the_new_depth(
+    session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Otherwise the session would read as having messages waiting after they expired."""
+    from omnigent.runtime import pending_inputs
+
+    clock = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
+    stats.install()
+    try:
+        stats.record_status(session_id, "running", now=time.time() - 60)
+        pending_inputs.record(session_id, [{"type": "input_text", "text": "old"}])
+        assert stats.queue_depth(session_id) == 1
+        clock[0] += pending_inputs._TTL_S + 1
+        assert pending_inputs.has_pending(session_id) is False
+        assert stats.queue_depth(session_id) == 0
+        assert (stats.utilization(session_id) or {})["queued_for_s"] == 0.0
+    finally:
+        pending_inputs.set_depth_listener(None)
         pending_inputs.set_drop_listener(None)
         pending_inputs.reset_for_tests()
 
