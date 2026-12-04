@@ -54,13 +54,16 @@ TOOLING_GROUP = "ci-tooling"
 TOOLING_PREFIXES = (".github/", "scripts/", "dev/", "tests/scripts/")
 TOOLING_FILES = {"tests/conftest.py"}
 TOOLING_FILE_NAMES = {Path(path).name for path in DEPENDENCY_SCOPES}
-# Dialect lanes rerun tests/stores and tests/db. Match store implementations
-# (including ones outside omnigent/stores), migrations, models, those tests,
-# and the CI that runs the lanes.
+# Dialect lanes rerun store and DB tests, plus beta tests on PostgreSQL and MySQL.
+# Match store implementations (including ones outside omnigent/stores),
+# migrations, models, their tests and the CI that runs the lanes.
 DATABASE_PREFIXES = (
     "omnigent/stores/",
     "omnigent/db/",
     "omnigent/connections/",
+    # The beta store's tests run in the PostgreSQL and MySQL jobs.
+    "omnigent/factory/beta/",
+    "tests/factory/test_beta_",
     "tests/stores/",
     "tests/db/",
     "deploy/cockroachdb/",
@@ -68,6 +71,10 @@ DATABASE_PREFIXES = (
     ".github/actions/setup-uv/",
 )
 DATABASE_FILES = {
+    # The beta store's tests run in the PostgreSQL and MySQL jobs.
+    "tests/factory/conftest.py",
+    "tests/factory/_beta_helpers.py",
+    "tests/factory/test_mysql_index_hints.py",
     "omnigent/server/accounts_store.py",
     "omnigent/server/device_grant_store.py",
     # tests/stores calls these writers directly.
