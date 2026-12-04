@@ -461,3 +461,25 @@ describe("system dictation bridge", () => {
     });
   });
 });
+
+describe("port forward bridge", () => {
+  it("hands the forwards array — not the IPC event — to onChanged subscribers", () => {
+    const h = loadPreload();
+    const received = [];
+    const unsubscribe = h.desktop.portForward.onChanged((forwards) => received.push(forwards));
+    const forwards = [{ id: "pf-1", sessionId: "session-1", remotePort: 3000, localPort: 3001 }];
+    // Main emits (event, forwards); the panel calls `.filter` on what it gets,
+    // so receiving the event object here used to crash the workspace pane.
+    h.emit("omnigent:port-forwards-changed", forwards);
+    assert.equal(Array.isArray(received[0]), true);
+    assert.deepEqual(JSON.parse(JSON.stringify(received)), [
+      [{ id: "pf-1", sessionId: "session-1", remotePort: 3000, localPort: 3001 }],
+    ]);
+    assert.deepEqual(received[0].filter((forward) => forward.sessionId === "session-1").length, 1);
+
+    unsubscribe();
+    assert.equal(h.hasListener("omnigent:port-forwards-changed"), false);
+    h.emit("omnigent:port-forwards-changed", []);
+    assert.equal(received.length, 1, "an unsubscribed panel hears nothing more");
+  });
+});

@@ -291,6 +291,48 @@ describe("port forwards", () => {
     }
   });
 
+  it("buffers bytes sent before the relay opens, then flushes them in order", async () => {
+    const port = await freePort();
+    const manager = createPortForwards({ WebSocket: FakeWebSocket });
+    try {
+      const started = manager.start({
+        scope: "win-1",
+        sessionId: SESSION,
+        hostId: HOST,
+        remotePort: port,
+        relayUrl: relayUrl(port),
+        serverUrl: SERVER,
+      });
+      await tick();
+      FakeWebSocket.instances[0].simulateOpen();
+      const forward = await started;
+      const client = net.connect(forward.localPort, "127.0.0.1");
+      await new Promise((resolve) => {
+        client.once("connect", resolve);
+      });
+      await tick();
+      assert.equal(FakeWebSocket.instances.length, 2);
+      const relay = FakeWebSocket.instances[1];
+      // The client sends immediately, while the relay is still opening.
+      client.write("GET / HTTP/1.1\r\n");
+      client.write("Host: example\r\n\r\n");
+      await tick();
+      assert.equal(relay.sent.length, 0, "nothing may be dropped or sent early");
+      relay.simulateOpen();
+      await tick();
+      // Node may coalesce the two writes into one data chunk; what matters
+      // is that both arrive, in order, once the relay opens.
+      assert.equal(relay.sent.join(""), "GET / HTTP/1.1\r\nHost: example\r\n\r\n");
+      // Data sent after the relay opens still goes straight through.
+      client.write("after");
+      await tick();
+      assert.equal(relay.sent.join(""), "GET / HTTP/1.1\r\nHost: example\r\n\r\nafter");
+      client.destroy();
+    } finally {
+      manager.closeAll();
+    }
+  });
+
   it("stops forwards by session and by window scope", async () => {
     const portA = await freePort();
     const portB = await freePort();

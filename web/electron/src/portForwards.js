@@ -42,6 +42,8 @@ const NO_COOKIE_BEARER = "omnigent-desktop";
 const MAX_REMAP_ATTEMPTS = 100;
 /** How long the start probe waits for the relay to answer. */
 const PROBE_TIMEOUT_MS = 15_000;
+/** Cap on bytes buffered while a relay WebSocket is still opening. */
+const MAX_PENDING_BYTES = 1_048_576;
 
 /**
  * User-facing message for a relay WebSocket close.
@@ -257,7 +259,17 @@ function createPortForwards(deps = {}) {
     forward.connections += 1;
     emit();
     let ws = null;
+    // Bytes the client sends before the relay WebSocket opens: a browser
+    // or curl sends its request immediately on connect, while the relay
+    // is still opening, so hold them and flush in order on open instead
+    // of dropping the first chunk. Bounded, so a relay that never opens
+    // cannot grow this without limit.
+    let pending = [];
+    let pendingBytes = 0;
+    let relayOpen = false;
     const cleanup = () => {
+      pending = [];
+      pendingBytes = 0;
       forward.connections = Math.max(0, forward.connections - 1);
       try {
         socket.destroy();
@@ -281,9 +293,19 @@ function createPortForwards(deps = {}) {
       return;
     }
     ws.on("open", () => {
+      relayOpen = true;
       forward.listening = true;
       forward.error = null;
       if (forward.status === "error") forward.status = "active";
+      for (const chunk of pending.splice(0)) {
+        try {
+          ws.send(chunk);
+        } catch {
+          cleanup();
+          return;
+        }
+      }
+      pendingBytes = 0;
       emit();
     });
     ws.on("message", (data) => {
@@ -304,7 +326,24 @@ function createPortForwards(deps = {}) {
       cleanup();
     });
     socket.on("data", (data) => {
-      if (ws?.readyState === 1) ws.send(data);
+      if (relayOpen && ws?.readyState === 1) {
+        try {
+          ws.send(data);
+        } catch {
+          cleanup();
+        }
+        return;
+      }
+      if (ws?.readyState === 3) {
+        socket.destroy();
+        return;
+      }
+      pendingBytes += data.length;
+      if (pendingBytes > MAX_PENDING_BYTES) {
+        cleanup();
+        return;
+      }
+      pending.push(data);
     });
     socket.on("close", cleanup);
     socket.on("error", cleanup);

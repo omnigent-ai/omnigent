@@ -32,9 +32,6 @@
     "prebuild:linux": "pnpm run build:overlay",
     "prebuild:win": "pnpm run build:overlay"
   },
-  "dependencies": {
-    "ws": "8.22.0"
-  },
   "devDependencies": {
     "electron": "^45.2.1",
     "electron-builder": "^26.0.0",
@@ -192,6 +189,7 @@
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "electron-updater": "^6.3.9",
-    "js-yaml": "^4.3.2"
+    "js-yaml": "^4.3.2",
+    "ws": "8.22.0"
   }
 }

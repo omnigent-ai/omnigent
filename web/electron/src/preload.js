@@ -363,8 +363,12 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
       ipcRenderer.invoke("omnigent:port-forward-stop-for-session", sessionId),
     /** Subscribe to forward changes; returns an unsubscribe. */
     onChanged: (listener) => {
-      ipcRenderer.on("omnigent:port-forwards-changed", listener);
-      return () => ipcRenderer.removeListener("omnigent:port-forwards-changed", listener);
+      // ipcRenderer passes the event object first; the panel expects the
+      // forwards array, so strip the event here instead of handing the
+      // listener an object with no `.filter`.
+      const handler = (_event, forwards) => listener(forwards);
+      ipcRenderer.on("omnigent:port-forwards-changed", handler);
+      return () => ipcRenderer.removeListener("omnigent:port-forwards-changed", handler);
     },
   },
   /**
