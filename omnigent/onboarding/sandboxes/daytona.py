@@ -30,12 +30,15 @@ Platform notes that shape this launcher:
   or through :meth:`DaytonaSandboxLauncher.stop`. Stopped and archived
   sandboxes wake in place; the dead-sandbox relaunch path replaces one
   that was deleted.
-- **Workload env rides sandbox creation.** Daytona has no named-secret
-  store to attach at create time; harness credentials are injected as
-  literal ``env_vars``, resolved BY NAME from the server process
+- **Workload env rides sandbox creation.** Plaintext values are injected
+  as literal ``env_vars``, resolved BY NAME from the server process
   environment (``sandbox.daytona.env`` config /
-  :data:`SANDBOX_ENV_PASSTHROUGH_ENV_VAR`) so secret values never live
-  in the server config file.
+  :data:`SANDBOX_ENV_PASSTHROUGH_ENV_VAR`) so values never live in the
+  server config file. ``sandbox.daytona.secrets`` is the alternative for
+  credentials that must not be readable as plaintext in the sandbox:
+  Daytona injects placeholders, and its egress proxy substitutes the values
+  in HTTPS request headers to allowed hosts. Only requests sent through
+  that proxy are substituted, so runners also receive its proxy and CA settings.
 - **No inbound port forwarding.** Daytona preview links expose sandbox
   ports publicly but provide no local→sandbox path, so
   ``supports_local_port_forward`` stays ``False``.
@@ -100,6 +103,21 @@ honor those variables are routed through it. The proxy can only be set at
 sandbox creation; a resumed sandbox keeps the proxy it was created with, so
 changing it requires a replacement sandbox."""
 
+# Clients need both the proxy address and its CA to use mounted secrets over HTTPS.
+_SANDBOX_PROXY_ENV_VARS: tuple[str, ...] = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+)
+
 # Default sandbox size when `sandbox.daytona.cpu` / `.memory` are unset.
 # Matches the Modal launcher: enough for one interactive session, but a
 # workload that builds or tests in-sandbox needs more (units: vCPU, GiB).
@@ -155,6 +173,33 @@ def _ensure_sdk() -> None:
             "then set DAYTONA_API_KEY (create a key at "
             "https://app.daytona.io)."
         ) from exc
+
+
+def _with_runner_proxy_passthrough(env_vars: dict[str, str]) -> dict[str, str]:
+    """
+    Return *env_vars* with the sandbox proxy and CA variables added to the runner
+    env passthrough.
+
+    The in-sandbox host drops ``HTTP(S)_PROXY`` from runner environments
+    unless ``OMNIGENT_RUNNER_ENV_PASSTHROUGH`` names them, and without them
+    a runner's requests bypass the proxy that substitutes secret values.
+    Harnesses that filter their own environment also need the Daytona proxy's CA.
+    Names already configured there keep their order.
+
+    :param env_vars: Resolved sandbox env, e.g.
+        ``{"OMNIGENT_RUNNER_ENV_PASSTHROUGH": "MY_API_KEY"}``.
+    :returns: A copy whose passthrough also names the proxy variables.
+    """
+    # Imported here: the host module is heavy and only needed when secrets are set.
+    from omnigent.host.connect import RUNNER_ENV_PASSTHROUGH_ENV_VAR
+
+    names = [
+        name.strip()
+        for name in env_vars.get(RUNNER_ENV_PASSTHROUGH_ENV_VAR, "").split(",")
+        if name.strip()
+    ]
+    names += [name for name in _SANDBOX_PROXY_ENV_VARS if name not in names]
+    return {**env_vars, RUNNER_ENV_PASSTHROUGH_ENV_VAR: ",".join(names)}
 
 
 def _unusable_state_error(
@@ -262,6 +307,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         disk: int | None = None,
         auto_stop_minutes: int | None = None,
         auto_delete_interval: int | None = None,
+        secrets: dict[str, str] | None = None,
     ) -> None:
         """
         Initialize the launcher.
@@ -298,6 +344,12 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             Daytona's default (auto-delete disabled); ``0`` deletes on
             stop. The interval starts only once the sandbox is stopped;
             a failed delete request does not stop a running sandbox.
+        :param secrets: Optional mapping from sandbox environment variable
+            names to existing secrets created in the Daytona organization
+            outside Omnigent. The sandbox receives only placeholders;
+            Daytona's egress proxy substitutes the real values in HTTPS
+            request headers to allowed hosts, and :meth:`provision` has the
+            host forward the proxy variables to runners.
         """
         self._image_ref = image
         self._env_names = tuple(env) if env is not None else None
@@ -306,6 +358,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         self._disk = disk
         self._auto_stop_minutes = auto_stop_minutes or _AUTO_STOP_DISABLED
         self._auto_delete_interval = auto_delete_interval
+        self._secrets = dict(secrets) if secrets is not None else None
         self._client: daytona_sdk.Daytona | None = None
         self._sandboxes: dict[str, DaytonaSandbox] = {}
 
@@ -416,7 +469,9 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         configures a longer idle stop; otherwise the sandbox lives until the
         managed-session machinery terminates it. The first creation
         from a given image is slow (Daytona pulls it and builds an
-        internal snapshot); later creations reuse the snapshot.
+        internal snapshot); later creations reuse the snapshot. With
+        secrets configured, the sandbox env also names the proxy variables
+        in the runner env passthrough.
 
         :param name: Human-readable label, e.g. ``"managed-a1b2c3d4"``.
             Recorded as a label; the returned id is the canonical
@@ -428,6 +483,8 @@ class DaytonaSandboxLauncher(SandboxLauncher):
 
         resolved_ref = self._image_ref or os.environ.get(HOST_IMAGE_ENV_VAR) or DEFAULT_HOST_IMAGE
         env_vars = self._resolve_sandbox_env()
+        if self._secrets:
+            env_vars = _with_runner_proxy_passthrough(env_vars)
         click.echo(f"▸ Creating Daytona sandbox '{name}' from {resolved_ref}")
         try:
             handle = self._daytona().create(
@@ -440,6 +497,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
                     # interval stops an idle sandbox until its next message.
                     auto_stop_interval=self._auto_stop_minutes,
                     outbound_proxy_url=os.environ.get(OUTBOUND_PROXY_URL_ENV_VAR) or None,
+                    secrets=self._secrets or None,
                     # None keeps Daytona's default (auto-delete disabled);
                     # a configured value reaps stopped sandboxes server-side.
                     auto_delete_interval=self._auto_delete_interval,
