@@ -191,14 +191,20 @@ describe("searchTickets", () => {
 });
 
 describe("Factory file contracts", () => {
-  it("distinguishes an unsupported route from denied projects and deleted files", () => {
-    expect(factoryFilesUnsupported(new ApiError("Not Found", 404, null))).toBe(true);
-    expect(factoryFilesUnsupported(new ApiError("Project not found", 404, "not_found"))).toBe(
-      false,
-    );
-    expect(factoryFilesUnsupported(new ApiError("File not found", 404, "not_found"))).toBe(false);
-    expect(factoryFilesUnsupported(new ApiError("Not Found", 403, "forbidden"))).toBe(false);
-  });
+  it.each([
+    ["Not Found", null],
+    ["Not found", "not_found"],
+  ] as const)(
+    "distinguishes an unsupported route (%s, %s) from denied projects and deleted files",
+    (message, code) => {
+      expect(factoryFilesUnsupported(new ApiError(message, 404, code))).toBe(true);
+      expect(factoryFilesUnsupported(new ApiError("Project not found", 404, "not_found"))).toBe(
+        false,
+      );
+      expect(factoryFilesUnsupported(new ApiError("File not found", 404, "not_found"))).toBe(false);
+      expect(factoryFilesUnsupported(new ApiError("Not Found", 403, "forbidden"))).toBe(false);
+    },
+  );
   it.each([
     [listProjectFiles, "/v1/projects/project/files"],
     [listProjectFolders, "/v1/projects/project/files/folders"],

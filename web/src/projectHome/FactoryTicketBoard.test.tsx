@@ -629,31 +629,36 @@ describe("Factory project home gate", () => {
     expect(factoryRequests(recorded)).toEqual([]);
   });
 
-  it("keeps tickets usable when an older Factory server lacks file routes", async () => {
-    serve({
-      owned: true,
-      level: LEVEL_EDIT,
-      override: (_method, path) =>
-        /\/files(?:\/|$)|\/attachments$/.test(path) ? [404, { detail: "Not Found" }] : undefined,
-    });
-    renderHome(true);
-    const panel = await openTicketCard();
-    expect(await within(panel).findByText("It loops after sign-in.")).toBeInTheDocument();
-    await waitFor(() =>
-      expect(within(panel).queryByRole("region", { name: "Attachments" })).toBeNull(),
-    );
-    expect(within(panel).queryByRole("button", { name: "Retry attachments" })).toBeNull();
-    expect(within(panel).getByRole("button", { name: "Edit" })).toBeInTheDocument();
-    fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
-    fireEvent.click(
-      within(screen.getByRole("navigation", { name: "Project views" })).getByRole("button", {
-        name: "Files",
-      }),
-    );
-    expect(await screen.findByText("Files are not available on this server.")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Upload file" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Retry files" })).toBeNull();
-  });
+  it.each([{ detail: "Not Found" }, { error: { code: "not_found", message: "Not found" } }])(
+    "keeps tickets usable when an older Factory server lacks file routes: %j",
+    async (unmatched) => {
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (_method, path) =>
+          /\/files(?:\/|$)|\/attachments$/.test(path) ? [404, unmatched] : undefined,
+      });
+      renderHome(true);
+      const panel = await openTicketCard();
+      expect(await within(panel).findByText("It loops after sign-in.")).toBeInTheDocument();
+      await waitFor(() =>
+        expect(within(panel).queryByRole("region", { name: "Attachments" })).toBeNull(),
+      );
+      expect(within(panel).queryByRole("button", { name: "Retry attachments" })).toBeNull();
+      expect(within(panel).getByRole("button", { name: "Edit" })).toBeInTheDocument();
+      fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
+      fireEvent.click(
+        within(screen.getByRole("navigation", { name: "Project views" })).getByRole("button", {
+          name: "Files",
+        }),
+      );
+      expect(
+        await screen.findByText("Files are not available on this server."),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Upload file" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Retry files" })).toBeNull();
+    },
+  );
 
   it.each([false, undefined])(
     "keeps sessions without Factory requests when runtime availability is %s",

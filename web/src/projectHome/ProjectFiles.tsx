@@ -91,7 +91,8 @@ export function ProjectFileUpload({
   const input = useRef<HTMLInputElement>(null);
   const client = useQueryClient();
   const upload = useMutation({
-    mutationFn: (file: File) => uploadProjectFile(projectId, file, folder, ticketId),
+    mutationFn: ({ file, folder: destinationFolder }: { file: File; folder: string }) =>
+      uploadProjectFile(projectId, file, destinationFolder, ticketId),
     onSuccess: () => {
       void refreshProjectFileLists(client, projectId);
       if (ticketId)
@@ -116,7 +117,7 @@ export function ProjectFileUpload({
         aria-label={ticketId ? "Upload attachment" : "Upload project file"}
         onChange={(event) => {
           const file = event.target.files?.[0];
-          if (file) upload.mutate(file);
+          if (file) upload.mutate({ file, folder });
           event.target.value = "";
         }}
       />

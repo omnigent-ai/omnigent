@@ -90,9 +90,9 @@ export function ProjectFilesView({
     },
   });
   const remove = useMutation({
-    mutationFn: () => deleteProjectFolder(projectId, folder),
-    onSuccess: () => {
-      changeFolder(folder.slice(0, Math.max(0, folder.lastIndexOf("/"))));
+    mutationFn: (path: string) => deleteProjectFolder(projectId, path),
+    onSuccess: (_result, path) => {
+      if (folder === path) changeFolder(path.slice(0, Math.max(0, path.lastIndexOf("/"))));
       void refresh();
     },
   });
@@ -127,9 +127,7 @@ export function ProjectFilesView({
               / {part}
             </Button>
           ))}
-        {canEdit && !accessLost && (
-          <ProjectFileUpload key={folder} projectId={projectId} folder={folder} />
-        )}
+        {canEdit && !accessLost && <ProjectFileUpload projectId={projectId} folder={folder} />}
       </div>
       {canEdit && !accessLost && (
         <form
@@ -160,7 +158,7 @@ export function ProjectFilesView({
               size="sm"
               variant="outline"
               disabled={remove.isPending}
-              onClick={() => remove.mutate()}
+              onClick={() => remove.mutate(folder)}
             >
               Remove folder placeholder
             </Button>

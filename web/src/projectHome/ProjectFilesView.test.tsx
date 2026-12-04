@@ -233,6 +233,34 @@ describe("Factory files", () => {
     expect(calls[0]![1]!.headers).toBeUndefined();
   });
 
+  it("preserves an upload's destination and lifecycle refusal across folder navigation", async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    serve((path, init) =>
+      path === `${base}/files` && init?.method === "POST" ? pending : undefined,
+    );
+    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: /📁 design/ }));
+    const upload = new File(["notes"], "notes.txt", { type: "text/plain" });
+    fireEvent.change(screen.getByLabelText("Upload project file"), { target: { files: [upload] } });
+    expect(await screen.findByRole("button", { name: "Uploading…" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Example" }));
+    expect(screen.getByRole("button", { name: "Uploading…" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /\/ design/ })).toBeNull();
+    finish(json({ error: { code: "conflict", message: "Project files are being deleted" } }, 409));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Project files are being deleted");
+    const calls = vi
+      .mocked(authenticatedFetch)
+      .mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]![0]).toBe(`${base}/files`);
+    const body = calls[0]![1]!.body as FormData;
+    expect(body.get("file")).toBe(upload);
+    expect(body.get("folder")).toBe("design");
+  });
+
   it("hides cached files and controls after a permission refusal", async () => {
     const client = show(
       <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
@@ -313,34 +341,69 @@ describe("Factory files", () => {
     ).toHaveLength(1);
   });
 
-  it("creates and removes a nested folder placeholder, returning to its inferred parent", async () => {
-    let paths = ["design/research"];
-    serve((path, init, url) => {
-      if (path !== `${base}/files/folders`) return undefined;
-      if (init?.method === "POST") {
-        const created = JSON.parse(init.body as string).path as string;
-        paths.push(created);
-        return json({ path: created });
+  it.each([false, true])(
+    "creates and removes a folder without replacing newer navigation: %s",
+    async (navigateAway) => {
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      let paths = ["design/research", "other/nested"];
+      serve(async (path, init, url) => {
+        if (path !== `${base}/files/folders`) return undefined;
+        if (init?.method === "POST") {
+          const created = JSON.parse(init.body as string).path as string;
+          paths.push(created);
+          return json({ path: created });
+        }
+        if (init?.method === "DELETE") {
+          await pending;
+          paths = paths.filter((entry) => entry !== url?.searchParams.get("path"));
+          return json({ deleted: true });
+        }
+        return json(page(paths.map((entry) => ({ path: entry, created_at: 0 }))));
+      });
+      show(
+        <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+      );
+      fireEvent.click(await screen.findByRole("button", { name: /📁 design/ }));
+      expect(
+        screen.queryByText("Removing a folder placeholder keeps its files and subfolders."),
+      ).toBeNull();
+      fireEvent.change(screen.getByLabelText("New folder name"), { target: { value: "notes" } });
+      fireEvent.click(screen.getByRole("button", { name: "Create folder" }));
+      fireEvent.click(await screen.findByRole("button", { name: /📁 notes/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Remove folder placeholder" }));
+      await waitFor(() =>
+        expect(
+          vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
+        ).toHaveLength(1),
+      );
+      if (navigateAway) {
+        fireEvent.click(screen.getByRole("button", { name: "Example" }));
+        fireEvent.click(screen.getByRole("button", { name: /📁 other/ }));
+        fireEvent.click(screen.getByRole("button", { name: /📁 nested/ }));
       }
-      if (init?.method === "DELETE") {
-        paths = paths.filter((entry) => entry !== url?.searchParams.get("path"));
-        return json({ deleted: true });
+      finish();
+      if (navigateAway) {
+        await waitFor(() =>
+          expect(screen.getByRole("button", { name: "Remove folder placeholder" })).toBeEnabled(),
+        );
+        expect(screen.getByRole("button", { name: /\/ other/ })).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: /\/ nested/ })).toBeInTheDocument();
+        const calls = vi
+          .mocked(authenticatedFetch)
+          .mock.calls.filter(([, init]) => init?.method === "DELETE");
+        expect(new URL(String(calls[0]![0]), "https://example.test").searchParams.get("path")).toBe(
+          "design/notes",
+        );
+        return;
       }
-      return json(page(paths.map((entry) => ({ path: entry, created_at: 0 }))));
-    });
-    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
-    fireEvent.click(await screen.findByRole("button", { name: /📁 design/ }));
-    expect(
-      screen.queryByText("Removing a folder placeholder keeps its files and subfolders."),
-    ).toBeNull();
-    fireEvent.change(screen.getByLabelText("New folder name"), { target: { value: "notes" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create folder" }));
-    fireEvent.click(await screen.findByRole("button", { name: /📁 notes/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Remove folder placeholder" }));
-    await waitFor(() => expect(screen.queryByRole("button", { name: /\/ notes/ })).toBeNull());
-    expect(screen.getByRole("button", { name: /\/ design/ })).toBeInTheDocument();
-    expect(await screen.findByRole("button", { name: /📁 research/ })).toBeInTheDocument();
-  });
+      await waitFor(() => expect(screen.queryByRole("button", { name: /\/ notes/ })).toBeNull());
+      expect(screen.getByRole("button", { name: /\/ design/ })).toBeInTheDocument();
+      expect(await screen.findByRole("button", { name: /📁 research/ })).toBeInTheDocument();
+    },
+  );
 
   it("shows a deleted historical attachment as unavailable", async () => {
     serve((path) =>

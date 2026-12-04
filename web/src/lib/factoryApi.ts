@@ -297,13 +297,13 @@ export function writeErrorMessage(error: unknown): string {
   return message;
 }
 
-/** Missing FastAPI routes have no error code; denied or deleted resources keep theirs. */
+/** Recognize generic unmatched routes without hiding resource-specific refusals. */
 export function factoryFilesUnsupported(error: unknown): boolean {
   return (
     error instanceof ApiError &&
     error.status === 404 &&
-    error.code === null &&
-    error.message === "Not Found"
+    ((error.code === null && error.message === "Not Found") ||
+      (error.code === "not_found" && error.message === "Not found"))
   );
 }
 
