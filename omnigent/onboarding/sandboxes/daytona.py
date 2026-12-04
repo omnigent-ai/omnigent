@@ -44,7 +44,7 @@ import os
 import time
 import uuid
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, TypedDict
 
 import click
 
@@ -123,6 +123,16 @@ _AUTO_STOP_DISABLED: int = 0
 # teardown callers.
 _TERMINATE_CONFLICT_RETRIES: int = 3
 _TERMINATE_CONFLICT_BACKOFF_S: float = 2.0
+
+
+class _CreateOptions(TypedDict):
+    """Daytona options shared by image and snapshot launches."""
+
+    env_vars: dict[str, str] | None
+    labels: dict[str, str]
+    auto_stop_interval: int
+    outbound_proxy_url: str | None
+    auto_delete_interval: int | None
 
 
 def _ensure_sdk() -> None:
@@ -246,6 +256,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         self,
         *,
         image: str | None = None,
+        snapshot: str | None = None,
         env: Sequence[str] | None = None,
         cpu: int | None = None,
         memory: int | None = None,
@@ -261,6 +272,8 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             config. ``None`` resolves :data:`HOST_IMAGE_ENV_VAR` and
             falls back to the official
             :data:`~omnigent.onboarding.sandboxes.base.DEFAULT_HOST_IMAGE`.
+        :param snapshot: Registered snapshot name. The snapshot supplies the
+            host image and sandbox resources.
         :param env: Optional names of server-process environment
             variables to inject into every sandbox, e.g.
             ``["OPENAI_API_KEY", "GIT_TOKEN"]`` — the server's
@@ -284,6 +297,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             a failed delete request does not stop a running sandbox.
         """
         self._image_ref = image
+        self._snapshot = snapshot
         self._env_names = tuple(env) if env is not None else None
         self._cpu = cpu if cpu is not None else _SANDBOX_CPU
         self._memory = memory if memory is not None else _SANDBOX_MEMORY_GIB
@@ -391,7 +405,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
 
     def provision(self, name: str) -> str:
         """
-        Create a new Daytona sandbox from the host image.
+        Create a new Daytona sandbox from a registered snapshot or host image.
 
         Idle auto-stop is disabled (Daytona's 15-minute default would
         kill a host sitting between turns); the sandbox lives until the
@@ -407,32 +421,38 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         _ensure_sdk()
         import daytona
 
-        resolved_ref = self._image_ref or os.environ.get(HOST_IMAGE_ENV_VAR) or DEFAULT_HOST_IMAGE
-        env_vars = self._resolve_sandbox_env()
-        click.echo(f"▸ Creating Daytona sandbox '{name}' from {resolved_ref}")
+        source = (
+            self._snapshot
+            or self._image_ref
+            or os.environ.get(HOST_IMAGE_ENV_VAR)
+            or DEFAULT_HOST_IMAGE
+        )
+        options: _CreateOptions = {
+            "env_vars": self._resolve_sandbox_env() or None,
+            "labels": {"omnigent-name": name},
+            "auto_stop_interval": _AUTO_STOP_DISABLED,
+            "outbound_proxy_url": os.environ.get(OUTBOUND_PROXY_URL_ENV_VAR) or None,
+            "auto_delete_interval": self._auto_delete_interval,
+        }
+        click.echo(f"▸ Creating Daytona sandbox '{name}' from {source}")
         try:
-            handle = self._daytona().create(
-                daytona.CreateSandboxFromImageParams(
-                    image=resolved_ref,
-                    env_vars=env_vars or None,
-                    labels={"omnigent-name": name},
-                    # Disable idle auto-stop (Daytona's 15-minute default
-                    # would kill the host between turns); the managed-
-                    # session machinery owns sandbox termination.
-                    auto_stop_interval=_AUTO_STOP_DISABLED,
-                    outbound_proxy_url=os.environ.get(OUTBOUND_PROXY_URL_ENV_VAR) or None,
-                    # None keeps Daytona's default (auto-delete disabled);
-                    # a configured value reaps stopped sandboxes server-side.
-                    auto_delete_interval=self._auto_delete_interval,
-                    resources=daytona.Resources(
-                        cpu=self._cpu, memory=self._memory, disk=self._disk
+            if self._snapshot is not None:
+                handle = self._daytona().create(
+                    daytona.CreateSandboxFromSnapshotParams(snapshot=self._snapshot, **options),
+                    timeout=_CREATE_TIMEOUT_S,
+                )
+            else:
+                handle = self._daytona().create(
+                    daytona.CreateSandboxFromImageParams(
+                        image=source,
+                        resources=daytona.Resources(
+                            cpu=self._cpu, memory=self._memory, disk=self._disk
+                        ),
+                        **options,
                     ),
-                ),
-                timeout=_CREATE_TIMEOUT_S,
-                # First-use image pulls stream build logs; echo them so a
-                # slow cold create is visibly progressing in the server log.
-                on_snapshot_create_logs=click.echo,
-            )
+                    timeout=_CREATE_TIMEOUT_S,
+                    on_snapshot_create_logs=click.echo,
+                )
         except daytona.DaytonaError as exc:
             # SDK boundary: surface the provider's reason (quota, image
             # pull failure, "verify your email" account suspensions, …)

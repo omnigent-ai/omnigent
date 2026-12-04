@@ -86,6 +86,7 @@ stores into ``create_app``):
            cloud: {endpoint: https://boxlite.example.com:8100}  # CLOUD; key: BOXLITE_API_KEY env
            # local: {home_dir: /data/boxlite, registry: {...}}  # LOCAL (default if omitted)
          daytona:                 # optional block (provider: daytona)
+           # snapshot: host-release  # supplies the image, cpu, memory, and disk
            image: docker.io/me/omnigent-host:latest  # default: official image
            env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES whose
                                              # values are injected as
@@ -2010,14 +2011,22 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
         token_ttl_s = MODAL_MANAGED_TOKEN_TTL_S
     elif provider == "daytona":
         section = _parse_provider_section(raw, "daytona")
+        snapshot = _parse_provider_string(raw, "daytona", "snapshot")
         if section is not None:
             _reject_unknown_keys(
                 section,
-                {"image", "env", "cpu", "memory", "disk", "auto_delete_interval"},
+                {"image", "snapshot", "env", "cpu", "memory", "disk", "auto_delete_interval"},
                 "sandbox.daytona",
             )
+            if snapshot is not None:
+                for field in ("image", "cpu", "memory", "disk"):
+                    if section.get(field) is not None:
+                        raise ValueError(
+                            f"sandbox.daytona.snapshot conflicts with sandbox.daytona.{field}"
+                        )
         launcher_factory = _daytona_launcher_factory(
             image=_parse_provider_image(raw, "daytona"),
+            snapshot=snapshot,
             env=_parse_provider_env(raw, "daytona"),
             cpu=_parse_provider_positive_int(raw, "daytona", "cpu"),
             memory=_parse_provider_positive_int(raw, "daytona", "memory"),
@@ -2442,6 +2451,7 @@ def _parse_modal_secrets(raw: dict[str, object]) -> list[str] | None:
 def _daytona_launcher_factory(
     *,
     image: str | None,
+    snapshot: str | None,
     env: list[str] | None,
     cpu: int | None,
     memory: int | None,
@@ -2455,6 +2465,7 @@ def _daytona_launcher_factory(
         e.g. ``"docker.io/me/omnigent-host:latest"``, or ``None`` to
         use the official prebaked host image (env-overridable; see
         :class:`omnigent.onboarding.sandboxes.daytona.DaytonaSandboxLauncher`).
+    :param snapshot: Registered Daytona snapshot name, or ``None`` for image-based creation.
     :param env: Names of server-process environment variables (harness
         LLM credentials, gateway URLs, ``GIT_TOKEN``) injected into
         every sandbox, e.g. ``["OPENAI_API_KEY", "GIT_TOKEN"]``, or
@@ -2477,6 +2488,7 @@ def _daytona_launcher_factory(
 
         return DaytonaSandboxLauncher(
             image=image,
+            snapshot=snapshot,
             env=env,
             cpu=cpu,
             memory=memory,

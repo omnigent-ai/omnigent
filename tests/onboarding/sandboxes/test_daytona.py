@@ -278,30 +278,37 @@ class _FakeSandbox:
 @dataclass
 class _CreateParams:
     """
-    Recorded ``CreateSandboxFromImageParams`` construction.
+    Options shared by image and snapshot creation.
 
     Field-for-field mirror of the kwargs the launcher passes — the
     real class is a Pydantic model, but the launcher only constructs
     and forwards it, so a recording dataclass keeps every value
     observable.
 
-    :param image: Registry image reference.
     :param env_vars: Injected workload env, or ``None``.
     :param labels: Sandbox labels.
     :param auto_stop_interval: Idle auto-stop minutes (0 = disabled).
     :param auto_delete_interval: Minutes a stopped sandbox lingers
         before Daytona deletes it (``None`` = provider default: never).
-    :param resources: The ``Resources`` instance passed.
     :param outbound_proxy_url: Sandbox HTTP(S) proxy URL, or ``None``.
     """
 
-    image: str
     env_vars: dict[str, str] | None
     labels: dict[str, str]
     auto_stop_interval: int
     auto_delete_interval: int | None
-    resources: _FakeResources
     outbound_proxy_url: str | None
+
+
+@dataclass
+class _ImageParams(_CreateParams):
+    image: str
+    resources: _FakeResources
+
+
+@dataclass
+class _SnapshotParams(_CreateParams):
+    snapshot: str
 
 
 @dataclass
@@ -423,7 +430,8 @@ def _install_fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
 
     fake = types.ModuleType("daytona")
     fake.Daytona = _Client  # type: ignore[attr-defined]
-    fake.CreateSandboxFromImageParams = _CreateParams  # type: ignore[attr-defined]
+    fake.CreateSandboxFromImageParams = _ImageParams  # type: ignore[attr-defined]
+    fake.CreateSandboxFromSnapshotParams = _SnapshotParams  # type: ignore[attr-defined]
     fake.Resources = _FakeResources  # type: ignore[attr-defined]
     fake.DaytonaError = _FakeDaytonaError  # type: ignore[attr-defined]
     fake.DaytonaNotFoundError = _FakeNotFoundError  # type: ignore[attr-defined]
@@ -486,6 +494,7 @@ def test_provision_defaults_official_image_and_disables_autostop(
 
     assert sandbox_id == "dt-new-1"
     [create] = fake_daytona.create_calls
+    assert isinstance(create.params, _ImageParams)
     assert create.params.image == DEFAULT_HOST_IMAGE
     # 0 = disabled; any other value re-enables the idle reaper that
     # would stop the session host mid-conversation.
@@ -516,6 +525,7 @@ def test_provision_applies_configured_sizing_and_auto_delete(
     )
 
     [create] = fake_daytona.create_calls
+    assert isinstance(create.params, _ImageParams)
     assert create.params.resources == _FakeResources(cpu=4, memory=8, disk=20)
     assert create.params.auto_delete_interval == 60
 
@@ -525,6 +535,7 @@ def test_provision_partial_sizing_keeps_defaults(fake_daytona: _FakeDaytonaState
     DaytonaSandboxLauncher(memory=16).provision("managed-ram")
 
     [create] = fake_daytona.create_calls
+    assert isinstance(create.params, _ImageParams)
     assert create.params.resources == _FakeResources(cpu=2, memory=16, disk=None)
 
 
@@ -542,8 +553,42 @@ def test_provision_image_resolution_order(
     DaytonaSandboxLauncher().provision("b")
 
     first, second = fake_daytona.create_calls
+    assert isinstance(first.params, _ImageParams) and isinstance(second.params, _ImageParams)
     assert first.params.image == "docker.io/explicit/img:2"
     assert second.params.image == "docker.io/env/override:1"
+
+
+def test_provision_from_managed_snapshot(
+    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.managed_hosts import parse_sandbox_config
+
+    monkeypatch.setenv(HOST_IMAGE_ENV_VAR, "example.com/host:other")
+    monkeypatch.setenv("HOST_SETTING", "test-value")
+    monkeypatch.setenv(OUTBOUND_PROXY_URL_ENV_VAR, "https://proxy.example.com")
+    config = parse_sandbox_config(
+        {
+            "provider": "daytona",
+            "server_url": "https://server.example.com",
+            "daytona": {
+                "snapshot": " host-release ",
+                "env": ["HOST_SETTING"],
+                "auto_delete_interval": 0,
+            },
+        }
+    )
+    assert config is not None
+    assert config.default.launcher_factory().provision("managed") == "dt-new-1"
+    [create] = fake_daytona.create_calls
+    assert create.params == _SnapshotParams(
+        snapshot="host-release",
+        env_vars={"HOST_SETTING": "test-value"},
+        outbound_proxy_url="https://proxy.example.com",
+        labels={"omnigent-name": "managed"},
+        auto_stop_interval=0,
+        auto_delete_interval=0,
+    )
+    assert not create.has_log_callback
 
 
 def test_provision_outbound_proxy_url_from_server_env(

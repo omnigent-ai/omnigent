@@ -185,6 +185,24 @@ env). See the [sandbox-runners config
 table](../kubernetes/overlays/sandbox-runners/README.md#configuration-sandbox-configyaml)
 for the shape.
 
+### Launch from a registered snapshot
+
+To skip the image build on the first managed launch, register a snapshot in the
+Daytona organization and region used by the server. Set `HOST_SHA` to the short
+commit hash from a published Omnigent host image tag.
+
+```sh
+daytona-v0 snapshot create "omnigent-host-${HOST_SHA}" \
+  --image "ghcr.io/omnigent-ai/omnigent-host:sha-${HOST_SHA}" \
+  --cpu 2 --memory 4 --disk 10
+```
+
+Set `sandbox.daytona.snapshot` to the registered name in your server config,
+for example `snapshot: omnigent-host-a1b2c3d`. The snapshot supplies the image
+and resources, so omit `image`, `cpu`, `memory`, and `disk` from the Daytona
+block. When upgrading, register a new snapshot from the new image tag and
+update the configured name for future launches.
+
 ## Credentials for the sandbox (LLM keys, git tokens)
 
 Daytona has no provider-side named-secret store to attach at sandbox
