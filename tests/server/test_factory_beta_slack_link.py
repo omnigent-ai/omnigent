@@ -35,6 +35,10 @@ CHANNEL = "C0FACTORY"
 BOB_HEADERS = {"X-Forwarded-Email": BOB}
 
 
+def test_link_lookup_budget_covers_the_binding_quota() -> None:
+    assert kinds.DOC_KINDS[slack_link.BINDING_KIND].cap <= slack_link.LINK_LOOKUP_LIMIT
+
+
 def _links(project: str) -> str:
     return f"/v1/projects/{project}/slack/links"
 
@@ -320,10 +324,14 @@ async def test_audit_cipher_outage_preserves_committed_success(
     cipher = _XorCipher()
     monkeypatch.setitem(envelope._ciphers, envelope.FACTORY_ENVELOPE_DOMAIN, cipher)
     append = app.state.factory.beta.append_events
+    private_marker = "audit-provider-private-marker"
+
+    def unavailable_provider(*_args: Any) -> Any:
+        raise RuntimeError(private_marker)
 
     def unavailable_audit(*args: Any, **kwargs: Any) -> Any:
         with monkeypatch.context() as patch:
-            _cipher_down(patch, cipher, "encrypt")
+            patch.setattr(cipher, "encrypt", unavailable_provider)
             return append(*args, **kwargs)
 
     monkeypatch.setattr(app.state.factory.beta, "append_events", unavailable_audit)
@@ -338,6 +346,10 @@ async def test_audit_cipher_outage_preserves_committed_success(
     assert (await client.get(_links(project))).json()["data"] == []
     assert (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"] == []
     assert sum("Couldn't record a Slack link change" in r.message for r in caplog.records) == 2
+    assert private_marker not in caplog.text
+    assert all(
+        record.exc_info is None for record in caplog.records if record.name == slack_link.__name__
+    )
 
 
 @pytest.mark.asyncio

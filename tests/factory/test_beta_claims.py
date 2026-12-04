@@ -575,15 +575,27 @@ def test_the_sweep_opens_a_page_s_claims_and_their_holders_with_one_cipher_call_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cipher = _encrypted(monkeypatch, _BatchCipher())
-    project = uuid.uuid4().hex
-    _live(db_uri, project)
-    for channel in ("C0A", "C0B", "C0C"):
+    first, second = uuid.uuid4().hex, uuid.uuid4().hex
+    _live(db_uri, first, second)
+    for project, channel in ((first, "C0A"), (first, "C0B"), (second, "C0C"), (second, "C0D")):
         _link(store, project, uuid.uuid4().hex, channel)
     clock.now += 86_400
     cipher.calls.clear()
 
-    assert store.sweep_claims(CLAIM) == PurgeBatch(0, 3, None)
-    assert cipher.calls == [("decrypt", 0, 3), ("decrypt", 0, 3)]
+    with _statements([store._engine]) as statements:
+        assert store.sweep_claims(CLAIM) == PurgeBatch(0, 4, None)
+    assert cipher.calls == [("decrypt", 0, 4), ("decrypt", 0, 4)]
+    lookups = [
+        statement
+        for statement in statements
+        if statement.startswith("SELECT beta_factory_docs.project_id, beta_factory_docs.doc_key,")
+    ]
+    assert len(lookups) == 1
+    lookup = lookups[0]
+    assert "(beta_factory_docs.project_id, beta_factory_docs.doc_key) IN" not in lookup
+    assert "beta_factory_docs.workspace_id =" in lookup and "beta_factory_docs.kind =" in lookup
+    assert lookup.count("beta_factory_docs.project_id =") == 2
+    assert lookup.count("beta_factory_docs.doc_key IN") == 2 and " OR " in lookup
     assert _expiry(db_uri, "C0A") == day_of(clock.now) + CLAIM_TTL_DAYS
 
 
@@ -794,7 +806,22 @@ def test_renewed_claims_keep_counters_out_of_the_purge_expiry_range(
             )
     for elapsed in (1, 29, 31, 61):
         clock.now = started + elapsed * 86_400
-        assert _sweep(store) == 0
+        with _statements([store._engine]) as statements:
+            assert _sweep(store) == 0
+        renewals = [
+            statement
+            for statement in statements
+            if statement.startswith("UPDATE beta_factory_docs SET expires_day")
+            and "beta_factory_docs.expires_day IS NULL" in statement
+        ]
+        assert len(renewals) == 1
+        renewal = renewals[0]
+        assert "beta_factory_docs.doc_key) IN" not in renewal
+        assert all(
+            f"beta_factory_docs.{column} =" in renewal
+            for column in ("workspace_id", "project_id", "kind")
+        )
+        assert "beta_factory_docs.doc_key IN" in renewal
         today = day_of(clock.now)
         assert _expiry(db_uri, "C0HELD") == today + CLAIM_TTL_DAYS
         stored = _docs(db_uri, WORKSPACE_SCOPE, COUNTER_KIND_CODE)

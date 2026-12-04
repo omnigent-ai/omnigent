@@ -131,8 +131,10 @@ def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **de
     """
     try:
         store.append_events(project_id, AUDIT_STREAM, [{"v": 1, "action": action, **detail}])
-    except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError):
-        _logger.warning("Couldn't record a Slack link change in the audit stream", exc_info=True)
+    except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError) as error:
+        _logger.warning(
+            "Couldn't record a Slack link change in the audit stream (%s)", type(error).__name__
+        )
 
 
 def link(

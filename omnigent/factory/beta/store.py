@@ -51,6 +51,7 @@ import zstandard
 from sqlalchemy import (
     LargeBinary,
     Table,
+    and_,
     bindparam,
     case,
     delete,
@@ -986,8 +987,7 @@ class SqlAlchemyBetaFactoryStore:
         claim_pk = _doc_pk(workspace, WORKSPACE_SCOPE, pair.claim.code, raw_target)
 
         def write(session: Session) -> Claimed:
-            # Rows lock in the sweep's order, so the two can't deadlock: the document,
-            # the claim it asks for, the claim it named before, and only then counters.
+            # Lock the document, then claims, then counters; the sweep skips locked claims.
             current = _locked_payload(session, holder_pk)
             held = _locked_payload(session, claim_pk)
             took_over = False
@@ -2064,12 +2064,10 @@ class SqlAlchemyBetaFactoryStore:
                 session.execute(
                     update(docs)
                     .where(
-                        tuple_(docs.workspace_id, docs.project_id, docs.kind, docs.doc_key).in_(
-                            [
-                                (workspace, WORKSPACE_SCOPE, COUNTER_KIND_CODE, key)
-                                for key in (claim.code.to_bytes(2, "big"), _TOTAL_KEY)
-                            ]
-                        ),
+                        docs.workspace_id == workspace,
+                        docs.project_id == WORKSPACE_SCOPE,
+                        docs.kind == COUNTER_KIND_CODE,
+                        docs.doc_key.in_((claim.code.to_bytes(2, "big"), _TOTAL_KEY)),
                         or_(docs.expires_day.is_(None), docs.expires_day < renewed),
                     )
                     .values(expires_day=renewed)
@@ -2137,7 +2135,10 @@ class SqlAlchemyBetaFactoryStore:
                 )
             ).scalars()
         )
-        wanted = [(project, key.encode()) for project, key in holders if project in live]
+        wanted: defaultdict[str, list[bytes]] = defaultdict(list)
+        for project, key in sorted(holders):
+            if project in live:
+                wanted[project].append(key.encode())
         if not wanted:
             return targets
         found = list(
@@ -2147,7 +2148,12 @@ class SqlAlchemyBetaFactoryStore:
                 .where(
                     docs.workspace_id == workspace,
                     docs.kind == pair.holder.code,
-                    tuple_(docs.project_id, docs.doc_key).in_(wanted),
+                    or_(
+                        *(
+                            and_(docs.project_id == project, docs.doc_key.in_(keys))
+                            for project, keys in wanted.items()
+                        )
+                    ),
                 )
             )
         )
