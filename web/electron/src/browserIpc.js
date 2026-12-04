@@ -24,7 +24,7 @@ const {
 const { routedGate, viewElsewhere } = require("./browserTabs");
 const { buildDesignModeScript } = require("./designModeScript");
 const { isBrowserViewFocused, registerDesignToolsIpc } = require("./designTools");
-const { buildLocalFilePrompt, isFileUrl } = require("./browserLocalFiles");
+const { buildLocalFilePrompt, isFileUrl, isLocalPageUrl } = require("./browserLocalFiles");
 
 const {
   SESSION_HOST_PROTOCOL,
@@ -129,17 +129,21 @@ async function askToImportChromeCookies({ host, scope, profileName, cookieCount,
 }
 
 const AGENT_LOCAL_FILE_ERROR = "The local file couldn't be opened in the Browser pane.";
+const LOCAL_PAGE_AGENT_ERROR = "The local page isn't available to this session's agent.";
 
 /**
  * Ask, in a native dialog the page can't draw over, before a local file opens in a pane.
+ * A dialog closed through its signal counts as no answer.
  *
  * @param {{ filePath: string, root: string, scope: "folder" | "file",
- *           requestedBy?: "user" | "agent", parentWindow?: object | null }} request
+ *           requestedBy?: "user" | "agent", parentWindow?: object | null,
+ *           signal?: AbortSignal }} request
  * @returns {Promise<boolean>}
  */
-async function askToOpenLocalFile({ parentWindow, ...grant }) {
+async function askToOpenLocalFile({ parentWindow, signal, ...grant }) {
   const { dialog } = require("electron");
   if (!dialog || typeof dialog.showMessageBox !== "function") return false;
+  if (signal?.aborted) return false;
   // Cancel is the safe default (Enter and Esc both decline), as on the other consent prompts.
   const options = {
     type: "warning",
@@ -148,6 +152,7 @@ async function askToOpenLocalFile({ parentWindow, ...grant }) {
     cancelId: 0,
     noLink: true,
     ...buildLocalFilePrompt(grant),
+    ...(signal && { signal }),
   };
   const parent = parentWindow && !parentWindow.isDestroyed?.() ? parentWindow : null;
   const { response } = parent
@@ -491,6 +496,13 @@ function registerBrowserIpc({
     if (gated.error) return gated;
     const entry = gated.registry.get(args?.conversationId);
     if (!entry) return { error: "No browser view" };
+    // A local page is this computer's file, so a session elsewhere can't read or act on it.
+    const onLocalPage = [entry.lastRequestedUrl, entry.view?.webContents?.getURL?.()].some(
+      isLocalPageUrl,
+    );
+    if (onLocalPage && !hasThisMachineFileAccess(getAgentContextForEvent(event, args?.opts))) {
+      return { error: LOCAL_PAGE_AGENT_ERROR };
+    }
     const context = entry.agentContext;
     if (context?.revoked) return { error: "The previous browser page is no longer available" };
     if (hasHostLocalAccess(context)) {
@@ -565,7 +577,7 @@ function registerBrowserIpc({
             requestedBy: purpose,
             parentWindow: getWindowForEvent(event),
           }),
-        { isCurrent: isUnsuperseded },
+        { isCurrent: isUnsuperseded, requestedBy: purpose },
       );
       if (!isUnsuperseded()) return cancelled;
       // The agent gets one error for every failure, so the message names no file

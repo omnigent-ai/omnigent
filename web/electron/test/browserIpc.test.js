@@ -926,6 +926,43 @@ it("does not mistake subframe loading for an initial main-frame navigation", () 
   assert.equal("pendingUrl" in result, false);
 });
 
+describe("browser IPC agent reads of local pages", () => {
+  const LOCAL_PAGE = "omnigent-local://grant1/index.html";
+  const SCREENSHOT = { conversationId: "conv_1" };
+
+  // A page showing a local file, whose screenshot records each capture.
+  function localPageSetup(agentContext) {
+    const webContents = makeWebContents({ url: LOCAL_PAGE });
+    const captures = [];
+    webContents.capturePage = async () => {
+      captures.push(LOCAL_PAGE);
+      return { toPNG: () => Buffer.from("png") };
+    };
+    const ctx = setup({
+      conversationId: "conv_1",
+      webContents,
+      getAgentContextForEvent: () => agentContext,
+    });
+    return { ...ctx, captures };
+  }
+
+  it("refuses an agent's read of a local page from a session on another host", async () => {
+    const { ipcMain, event, captures } = localPageSetup({ hostIsSshPreview: true });
+    assert.deepEqual(await ipcMain.invoke("omnigent:browser-screenshot", event, SCREENSHOT), {
+      ok: false,
+      error: "The local page isn't available to this session's agent.",
+    });
+    assert.deepEqual(captures, [], "the page is not captured");
+  });
+
+  it("still lets an agent on this computer read a local page", async () => {
+    const { ipcMain, event, captures } = localPageSetup({ hostIsThisMachine: true });
+    const result = await ipcMain.invoke("omnigent:browser-screenshot", event, SCREENSHOT);
+    assert.equal(result.ok, true);
+    assert.deepEqual(captures, [LOCAL_PAGE]);
+  });
+});
+
 describe("browser IPC localhost previews from hosts reached over SSH", () => {
   /** A registry that grants one host only, recording each step. */
   function previewSetup({ request, recover, requestTrusted } = {}) {

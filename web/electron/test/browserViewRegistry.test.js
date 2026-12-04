@@ -1709,14 +1709,14 @@ describe("browserViewRegistry — local files", () => {
   });
   afterEach(() => fs.rmSync(site, { recursive: true, force: true }));
 
-  function localRegistry() {
+  function localRegistry(extra = {}) {
     let next = 0;
     const localFiles = createLocalFileGrants({
       randomId: () => `grant${++next}`,
       homeDir: () => path.join(os.tmpdir(), "registry-local-home"),
       tempDir: () => path.join(os.tmpdir(), "registry-local-temp"),
     });
-    return { ...makeEventCapturingRegistry({ localFiles }), localFiles };
+    return { ...makeEventCapturingRegistry({ localFiles, ...extra }), localFiles };
   }
   const fileUrl = (name) => pathToFileURL(path.join(site, name)).href;
 
@@ -1733,7 +1733,12 @@ describe("browserViewRegistry — local files", () => {
       error: "Opening the local file was cancelled.",
     });
     assert.deepEqual(asked, [
-      { ok: true, filePath: path.join(site, "index.html"), root: site, scope: "folder" },
+      {
+        filePath: path.join(site, "index.html"),
+        root: site,
+        scope: "folder",
+        signal: asked[0].signal,
+      },
     ]);
     const opened = await registry.openLocalFile("conv", fileUrl("index.html"), async () => true);
     assert.deepEqual(opened, { ok: true, url: "omnigent-local://grant1/index.html" });
@@ -1934,6 +1939,228 @@ describe("browserViewRegistry — local files", () => {
       async () => assert.fail("must not ask"),
     );
     assert.match(result.error, /File not found/);
+  });
+
+  // A request whose dialog the test answers. `shown` records each grant a dialog received.
+  function promptedRequest(registry, url, { requestedBy = "user", isCurrent = () => true } = {}) {
+    let answer;
+    let asking;
+    const asked = new Promise((resolve) => {
+      asking = resolve;
+    });
+    const shown = [];
+    const request = registry.openLocalFile(
+      "conv",
+      url,
+      (grant) => {
+        shown.push(grant);
+        asking();
+        return new Promise((resolve) => {
+          answer = resolve;
+        });
+      },
+      { isCurrent, requestedBy },
+    );
+    return { request, asked, shown, answer: (approved) => answer(approved) };
+  }
+  const settle = () =>
+    new Promise((resolve) => {
+      setImmediate(resolve);
+    });
+  const NO_PROMPT = async () => assert.fail("this request must not prompt");
+
+  // An agent's request, answered once it prompts. A request that never prompts settles first,
+  // so a grant that skips the prompt fails the test rather than hanging it.
+  async function agentAnswered(registry, url, approved) {
+    const request = promptedRequest(registry, url, { requestedBy: "agent" });
+    const outcome = await Promise.race([
+      request.asked.then(() => "prompted"),
+      request.request.then(() => "settled"),
+    ]);
+    if (outcome === "prompted") request.answer(approved);
+    return {
+      prompted: outcome === "prompted",
+      result: await request.request,
+      shown: request.shown,
+    };
+  }
+
+  it("holds an agent back after the user declines its prompt, but not the user", async (t) => {
+    let clock = 1_000;
+    const { registry } = localRegistry({ now: () => clock });
+    const apart = fs.mkdtempSync(path.join(os.tmpdir(), "registry-local-apart-"));
+    t.after(() => fs.rmSync(apart, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(apart, "note.html"), "<p>apart</p>");
+    const apartUrl = pathToFileURL(path.join(apart, "note.html")).href;
+
+    const declined = promptedRequest(registry, fileUrl("index.html"), { requestedBy: "agent" });
+    await declined.asked;
+    declined.answer(false);
+    assert.equal((await declined.request).cancelled, true);
+
+    assert.deepEqual(
+      await registry.openLocalFile("conv", fileUrl("about.html"), NO_PROMPT, {
+        requestedBy: "agent",
+      }),
+      { ok: false, error: "Local files can't be opened for the agent right now." },
+    );
+    const user = promptedRequest(registry, apartUrl);
+    await user.asked;
+    user.answer(true);
+    assert.equal((await user.request).ok, true, "the user's own request is not held back");
+
+    clock += 60_000;
+    const later = await agentAnswered(registry, fileUrl("index.html"), true);
+    assert.equal(later.prompted, true, "after the cooldown the agent prompts again");
+    assert.equal(later.result.ok, true);
+  });
+
+  it("does not hold an agent back after the user declines a request of the user's own", async () => {
+    const { registry } = localRegistry();
+    const user = promptedRequest(registry, fileUrl("index.html"));
+    await user.asked;
+    user.answer(false);
+    await user.request;
+    const agent = await agentAnswered(registry, fileUrl("about.html"), true);
+    assert.equal(agent.prompted, true);
+    assert.equal(agent.result.ok, true);
+  });
+
+  it("prompts an agent for a file that can't open, and answers every outcome the same way", async () => {
+    fs.writeFileSync(path.join(site, ".draft.html"), "<p>hidden</p>");
+    fs.writeFileSync(path.join(site, "notes.txt"), "plain text");
+    // Each answer runs in its own session, since a declined agent prompt holds the agent back.
+    const missing = await agentAnswered(localRegistry().registry, fileUrl("missing.html"), true);
+    const hidden = await agentAnswered(localRegistry().registry, fileUrl(".draft.html"), false);
+    const plain = await agentAnswered(localRegistry().registry, fileUrl("notes.txt"), true);
+    const outcomes = [missing, hidden, plain];
+    assert.deepEqual(
+      outcomes.map((outcome) => outcome.prompted),
+      [true, true, true],
+      "a file that can't open still gets the prompt",
+    );
+    assert.deepEqual(
+      outcomes.map((outcome) => outcome.shown[0].filePath),
+      [
+        path.join(site, "missing.html"),
+        path.join(site, ".draft.html"),
+        path.join(site, "notes.txt"),
+      ],
+      "the prompt names the path the request gave",
+    );
+    assert.deepEqual(
+      outcomes.map((outcome) => outcome.shown[0].scope),
+      ["file", "file", "file"],
+    );
+    assert.deepEqual(
+      outcomes.map((outcome) => outcome.result.ok),
+      [false, false, false],
+      "nothing opens, and nothing is granted",
+    );
+  });
+  it("joins an agent's same-path retry to its prompt, even for a file that can't open", async () => {
+    const { registry } = localRegistry();
+    const first = promptedRequest(registry, fileUrl("missing.html"), { requestedBy: "agent" });
+    await first.asked;
+    const retry = registry.openLocalFile("conv", fileUrl("missing.html"), NO_PROMPT, {
+      requestedBy: "agent",
+    });
+    first.answer(true);
+    assert.equal((await first.request).ok, false);
+    assert.equal((await retry).ok, false);
+    assert.equal(first.shown.length, 1, "the retry shares the one prompt");
+  });
+
+  it("opens a file an agent names when a grant already covers it, without a prompt", async () => {
+    const { registry } = localRegistry();
+    const user = promptedRequest(registry, fileUrl("index.html"));
+    await user.asked;
+    user.answer(true);
+    await user.request;
+    assert.deepEqual(
+      await registry.openLocalFile("conv", fileUrl("about.html"), NO_PROMPT, {
+        requestedBy: "agent",
+      }),
+      { ok: true, url: "omnigent-local://grant1/about.html" },
+    );
+  });
+
+  it("refuses another agent-named file while a prompt waits, without looking at the disk", async () => {
+    const { registry } = localRegistry();
+    const first = promptedRequest(registry, fileUrl("index.html"), { requestedBy: "agent" });
+    await first.asked;
+    assert.deepEqual(
+      await registry.openLocalFile("conv", fileUrl("missing.html"), NO_PROMPT, {
+        requestedBy: "agent",
+      }),
+      { ok: false, error: "Another local file is waiting for your answer." },
+    );
+    first.answer(false);
+    await first.request;
+  });
+
+  it("closes a prompt once its only request is superseded, and an answer then grants nothing", async () => {
+    const { registry } = localRegistry();
+    let current = true;
+    const first = promptedRequest(registry, fileUrl("index.html"), {
+      requestedBy: "agent",
+      isCurrent: () => current,
+    });
+    await first.asked;
+    const dialog = first.shown[0].signal;
+    current = false;
+    registry.beginAgentNavigation("conv");
+    await settle();
+    assert.equal(dialog.aborted, true, "the dialog closes");
+    first.answer(true);
+    assert.equal((await first.request).cancelled, true, "an aborted dialog approves nothing");
+    // An abort is not a decline, so the agent is not held back.
+    const next = await agentAnswered(registry, fileUrl("index.html"), true);
+    assert.equal(next.prompted, true);
+    assert.equal(next.result.ok, true);
+  });
+
+  it("keeps the prompt open for a retry that supersedes it in the same turn", async () => {
+    const { registry } = localRegistry();
+    let current = true;
+    const first = promptedRequest(registry, fileUrl("index.html"), {
+      requestedBy: "agent",
+      isCurrent: () => current,
+    });
+    await first.asked;
+    const dialog = first.shown[0].signal;
+    current = false;
+    registry.beginAgentNavigation("conv");
+    const retry = registry.openLocalFile("conv", fileUrl("index.html"), NO_PROMPT, {
+      requestedBy: "agent",
+    });
+    await settle();
+    assert.equal(dialog.aborted, false, "the retry is waiting on this prompt");
+    first.answer(true);
+    assert.equal((await first.request).cancelled, true);
+    assert.equal((await retry).ok, true);
+    assert.equal(first.shown.length, 1);
+  });
+
+  it("closes the prompt when its view closes", async () => {
+    const { registry } = localRegistry();
+    const first = promptedRequest(registry, fileUrl("index.html"));
+    await first.asked;
+    registry.close("conv");
+    assert.equal(first.shown[0].signal.aborted, true);
+    first.answer(true);
+    assert.equal((await first.request).cancelled, true);
+  });
+
+  it("keeps an approval that arrives late, while its request still wants the file", async () => {
+    const { registry } = localRegistry();
+    const late = promptedRequest(registry, fileUrl("index.html"), { requestedBy: "agent" });
+    await late.asked;
+    await new Promise((resolve) => {
+      setTimeout(resolve, 30);
+    });
+    late.answer(true);
+    assert.equal((await late.request).ok, true);
   });
 
   it("loads granted local pages and blocks ungranted ones on every hop", async () => {

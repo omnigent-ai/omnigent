@@ -177,6 +177,21 @@ describe("askToOpenLocalFile", () => {
     assert.equal(await askToOpenLocalFile(grant), true);
   });
 
+  it("never shows a prompt that is already aborted, and passes the signal to a live one", async () => {
+    const calls = [];
+    mock.method(electronStub.dialog, "showMessageBox", async (...args) => {
+      calls.push(args);
+      return { response: 1 };
+    });
+    const aborted = new AbortController();
+    aborted.abort();
+    assert.equal(await askToOpenLocalFile({ ...grant, signal: aborted.signal }), false);
+    assert.equal(calls.length, 0, "an aborted prompt is never shown");
+    const live = new AbortController();
+    assert.equal(await askToOpenLocalFile({ ...grant, signal: live.signal }), true);
+    assert.equal(calls[0].at(-1).signal, live.signal);
+  });
+
   it("parents the prompt to a live window, and falls back to an unparented one", async () => {
     const calls = [];
     mock.method(electronStub.dialog, "showMessageBox", async (...args) => {

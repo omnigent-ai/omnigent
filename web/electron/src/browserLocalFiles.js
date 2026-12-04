@@ -102,6 +102,19 @@ function electronUserFolder(name) {
 }
 
 /**
+ * What a confirmation shows for a request: the file it resolves to, or, when that can't open,
+ * the path the request names as a single file. The text doesn't depend on the answer.
+ *
+ * @param {{ requested: string }} parsed
+ * @param {{ ok: boolean, filePath?: string, root?: string, scope?: string }} found
+ * @returns {{ filePath: string, root: string, scope: "folder" | "file" }}
+ */
+function localFilePrompt(parsed, found) {
+  if (found.ok) return { filePath: found.filePath, root: found.root, scope: found.scope };
+  return { filePath: parsed.requested, root: path.dirname(parsed.requested), scope: "file" };
+}
+
+/**
  * Per-partition grants for local files the user approved.
  *
  * @param {{ randomId?: () => string, realpath?: (p: string) => Promise<string>,
@@ -158,6 +171,25 @@ function createLocalFileGrants({
   }
 
   /**
+   * The path a `file:` address names on this computer. It reads no file, so a request can be
+   * judged from it before the disk answers.
+   *
+   * @returns {{ ok: true, requested: string } | { ok: false, error: string }}
+   */
+  function parseFileUrl(fileUrl) {
+    try {
+      const parsed = new URL(fileUrl.trim());
+      if (parsed.hostname && parsed.hostname !== "localhost") {
+        return { ok: false, error: "Only files on this computer can open in the Browser pane." };
+      }
+      parsed.hostname = "";
+      return { ok: true, requested: fileURLToPath(parsed) };
+    } catch {
+      return { ok: false, error: `Not a valid file address: ${fileUrl}` };
+    }
+  }
+
+  /**
    * Check a typed `file:` URL: it must name an HTML or PDF file on this computer,
    * or a folder with an `index.html`.
    *
@@ -165,17 +197,9 @@ function createLocalFileGrants({
    *   | { ok: false, error: string }>}
    */
   async function inspect(fileUrl) {
-    let requested;
-    try {
-      const parsed = new URL(fileUrl.trim());
-      if (parsed.hostname && parsed.hostname !== "localhost") {
-        return { ok: false, error: "Only files on this computer can open in the Browser pane." };
-      }
-      parsed.hostname = "";
-      requested = fileURLToPath(parsed);
-    } catch {
-      return { ok: false, error: `Not a valid file address: ${fileUrl}` };
-    }
+    const parsed = parseFileUrl(fileUrl);
+    if (!parsed.ok) return parsed;
+    const requested = parsed.requested;
     let filePath;
     try {
       filePath = await realpath(requested);
@@ -277,7 +301,7 @@ function createLocalFileGrants({
     }
   }
 
-  return { inspect, find, add, allows, displayUrl, pageUrl, resolveRequest };
+  return { inspect, parseFileUrl, find, add, allows, displayUrl, pageUrl, resolveRequest };
 }
 
 /**
@@ -322,6 +346,7 @@ function createLocalFileHandler({ resolveRequest, fetchFile, warn = () => {} }) 
 
 module.exports = {
   LOCAL_FILE_SCHEME,
+  localFilePrompt,
   LOCAL_FILE_SCHEME_PRIVILEGES,
   buildLocalFilePrompt,
   createLocalFileGrants,

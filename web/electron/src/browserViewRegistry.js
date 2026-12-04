@@ -28,7 +28,7 @@ const {
   lookupHostAddresses,
 } = require("./browserUrlPolicy");
 const { isDesktopOpenRequest } = require("./desktopOpenServer");
-const { createLocalFileGrants, isLocalPageUrl } = require("./browserLocalFiles");
+const { createLocalFileGrants, isLocalPageUrl, localFilePrompt } = require("./browserLocalFiles");
 const { createAgentNavigation } = require("./agentNavigation");
 const { hasHostLocalAccess, hasThisMachineFileAccess } = require("./hostIdentity");
 const { agentInputInFlight } = require("./browserInput");
@@ -48,6 +48,11 @@ const LOCAL_FILE_NOT_OPEN_ERROR =
   "navigation blocked: this local file was not opened in this session's browser tabs";
 const LOCAL_FILE_HOST_ERROR =
   "navigation blocked: this session's host can't show files from this computer";
+// After the user declines an agent's local-file prompt, that session's agent gets no prompt for
+// this long. The user's own requests are not held back.
+const AGENT_PROMPT_COOLDOWN_MS = 60_000;
+const AGENT_COOLDOWN_ERROR = "Local files can't be opened for the agent right now.";
+const ANOTHER_LOCAL_FILE_ERROR = "Another local file is waiting for your answer.";
 
 // Map WebSocket handshakes onto the HTTP URL rules.
 function httpUrlForWebSocket(url) {
@@ -124,6 +129,8 @@ function createBrowserViewRegistry({
   partitionScope = `w${++registrySeq}`,
   // Local files the user approved, per partition (browserLocalFiles.js).
   localFiles = createLocalFileGrants(),
+  // The clock for the agent prompt cooldown; injectable so tests can move it.
+  now = () => Date.now(),
 } = {}) {
   function detachFromHost(view) {
     // A native surface can outlive removal from the host tree.
@@ -144,6 +151,9 @@ function createBrowserViewRegistry({
     }
     const generation = randomUUID();
     pendingNavigations.set(conversationId, generation);
+    // Closes a prompt no request still wants, once this turn's requests have joined it.
+    const partition = partitionOf(conversationId);
+    queueMicrotask(() => releaseLocalFilePrompt(partition));
     return Object.assign(() => pendingNavigations.get(conversationId) === generation, {
       retryToken: generation,
     });
@@ -168,62 +178,135 @@ function createBrowserViewRegistry({
   });
 
   // One confirmation per window (this registry), so a page or agent can't stack prompts.
-  // { partition, filePath, answer, waiters } while the user is being asked. `waiters` holds
-  // the `isCurrent` check of each request for the file that waits on the answer.
+  // Its waiters are the requests for the file, each as { isCurrent } until it has an answer.
   let pendingLocalFile = null;
+  // When an agent's prompt was last declined, per partition (see AGENT_PROMPT_COOLDOWN_MS).
+  const agentCooldownUntil = new Map();
 
-  // Holds the window's one prompt until it answers; a failed prompt counts as a refusal.
-  function askLocalFile(partition, inspected, confirm) {
-    const prompt = { partition, filePath: inspected.filePath, answer: null, waiters: [] };
+  function agentCooldownActive(partition) {
+    return (agentCooldownUntil.get(partition) ?? 0) > now();
+  }
+
+  const samePrompt = (prompt, partition, requested) =>
+    prompt.partition === partition && prompt.requested === requested;
+
+  function addWaiter(prompt, isCurrent) {
+    const waiter = { isCurrent };
+    prompt.waiters.add(waiter);
+    return waiter;
+  }
+
+  // Shows the window's one prompt for a request and holds it until the user answers. The
+  // dialog's signal closes it when releaseLocalFilePrompt finds that nobody still wants it.
+  function askLocalFile(partition, parsed, found, confirm, requestedBy) {
+    const prompt = {
+      partition,
+      requested: parsed.requested,
+      controller: new AbortController(),
+      aborted: false,
+      answer: null,
+      waiters: new Set(),
+    };
     pendingLocalFile = prompt;
     prompt.answer = (async () => {
+      let answered = null; // null when the dialog failed, which counts as no answer
       try {
-        return (await confirm(inspected)) === true;
+        const shown = { ...localFilePrompt(parsed, found), signal: prompt.controller.signal };
+        answered = (await confirm(shown)) === true;
       } catch {
-        return false;
+        answered = null;
       } finally {
         if (pendingLocalFile === prompt) pendingLocalFile = null;
       }
+      // Only the user's own decline starts the agent's cooldown, not a dialog that was closed.
+      if (answered === false && !prompt.aborted && requestedBy === "agent") {
+        agentCooldownUntil.set(partition, now() + AGENT_PROMPT_COOLDOWN_MS);
+      }
+      return answered === true && !prompt.aborted;
     })();
     return prompt;
+  }
+
+  // Closes the pending prompt once no request still wants it. Without a partition any prompt
+  // counts; `force` closes it even while a request waits, as when its view is gone.
+  function releaseLocalFilePrompt(partition, { force = false } = {}) {
+    const prompt = pendingLocalFile;
+    if (!prompt || prompt.aborted) return;
+    if (partition !== undefined && prompt.partition !== partition) return;
+    if (!force && [...prompt.waiters].some((waiter) => waiter.isCurrent())) return;
+    prompt.aborted = true;
+    pendingLocalFile = null;
+    prompt.controller.abort();
   }
 
   /**
    * Turn a typed `file:` URL into the view's local page URL. A file no grant covers
    * opens only if `confirm` (a main-owned prompt) approves it.
    *
+   * An agent's request never waits on the disk for its answer: a file that can't open still
+   * gets the prompt, and every outcome that doesn't open is the same error to the caller.
+   *
    * @param {string} conversationId
    * @param {string} fileUrl
-   * @param {(grant: { filePath: string, root: string, scope: string }) => Promise<boolean>} confirm
-   * @param {{ isCurrent?: () => boolean }} [opts] whether the request still wants the file
-   *   once the user answers. An approval is recorded only while a request for the file still
-   *   wants it, so an answer that every waiting request has replaced grants nothing.
+   * @param {(grant: { filePath: string, root: string, scope: string, signal: AbortSignal }) =>
+   *   Promise<boolean>} confirm
+   * @param {{ isCurrent?: () => boolean, requestedBy?: "user" | "agent" }} [opts] whether the
+   *   request still wants the file once the user answers, and who asked. An approval is kept
+   *   only while some request for the file still wants it.
    * @returns {Promise<{ ok: true, url: string } | { ok: false, error: string, cancelled?: true }>}
    */
-  async function openLocalFile(conversationId, fileUrl, confirm, { isCurrent = () => true } = {}) {
-    const inspected = await localFiles.inspect(fileUrl);
-    if (!inspected.ok) return inspected;
+  async function openLocalFile(
+    conversationId,
+    fileUrl,
+    confirm,
+    { isCurrent = () => true, requestedBy = "user" } = {},
+  ) {
+    const parsed = localFiles.parseFileUrl(fileUrl);
+    if (!parsed.ok) return parsed;
     const partition = partitionOf(conversationId);
-    let grant = localFiles.find(partition, inspected.filePath);
-    if (!grant) {
-      const pending = pendingLocalFile;
-      const sameFile = pending?.partition === partition && pending.filePath === inspected.filePath;
-      if (pending && !sameFile) {
-        return { ok: false, error: "Another local file is waiting for your answer." };
+    const agent = requestedBy === "agent";
+    if (agent && agentCooldownActive(partition)) return { ok: false, error: AGENT_COOLDOWN_ERROR };
+    // An agent joins a pending prompt for its path before any await. A retry that supersedes
+    // the prompt registers in the same turn, so releaseLocalFilePrompt keeps the prompt open.
+    let waiting = null; // { prompt, waiter }, removed again when this request returns
+    if (agent && pendingLocalFile) {
+      if (!samePrompt(pendingLocalFile, partition, parsed.requested)) {
+        return { ok: false, error: ANOTHER_LOCAL_FILE_ERROR };
       }
-      // A retry for the file being asked about joins that prompt rather than asking again.
-      if (!pending && !isCurrent()) return LOCAL_FILE_CANCELLED;
-      const prompt = pending ?? askLocalFile(partition, inspected, confirm);
-      prompt.waiters.push(isCurrent);
-      if (!(await prompt.answer)) return LOCAL_FILE_CANCELLED;
-      // The agent's deadline doesn't count here, so an approval that arrives late is kept.
-      if (!prompt.waiters.some((wants) => wants())) return LOCAL_FILE_CANCELLED;
-      grant =
-        localFiles.find(partition, inspected.filePath) ?? localFiles.add(partition, inspected);
+      const prompt = pendingLocalFile;
+      waiting = { prompt, waiter: addWaiter(prompt, isCurrent) };
     }
-    if (!isCurrent()) return LOCAL_FILE_CANCELLED;
-    const { search, hash } = new URL(fileUrl.trim());
-    return { ok: true, url: localFiles.pageUrl(grant, inspected.filePath, { search, hash }) };
+    try {
+      const found = await localFiles.inspect(fileUrl);
+      if (!agent && !found.ok) return found;
+      // A grant already covers the file, so it opens for an agent without a prompt. That shows the
+      // file exists only inside a folder the user approved.
+      let grant = found.ok ? localFiles.find(partition, found.filePath) : null;
+      if (!grant) {
+        if (!waiting) {
+          const current = pendingLocalFile;
+          if (current && !samePrompt(current, partition, parsed.requested)) {
+            return { ok: false, error: ANOTHER_LOCAL_FILE_ERROR };
+          }
+          if (!current && !isCurrent()) return LOCAL_FILE_CANCELLED;
+          const prompt = current ?? askLocalFile(partition, parsed, found, confirm, requestedBy);
+          waiting = { prompt, waiter: addWaiter(prompt, isCurrent) };
+        }
+        if (!(await waiting.prompt.answer)) return LOCAL_FILE_CANCELLED;
+        // An approval is kept only while a request for the file still wants it.
+        if (![...waiting.prompt.waiters].some((waiter) => waiter.isCurrent())) {
+          return LOCAL_FILE_CANCELLED;
+        }
+        // A file that can't open is never granted.
+        if (!found.ok) return found;
+        grant = localFiles.find(partition, found.filePath) ?? localFiles.add(partition, found);
+      }
+      if (!isCurrent()) return LOCAL_FILE_CANCELLED;
+      const { search, hash } = new URL(fileUrl.trim());
+      return { ok: true, url: localFiles.pageUrl(grant, found.filePath, { search, hash }) };
+    } finally {
+      if (waiting) waiting.prompt.waiters.delete(waiting.waiter);
+    }
   }
 
   /** The address the user sees for a view's URL: a local page's `file:` URL, else unchanged. */
@@ -912,6 +995,7 @@ function createBrowserViewRegistry({
   }
 
   function close(conversationId, reason) {
+    releaseLocalFilePrompt(partitionOf(conversationId), { force: true });
     pendingNavigations.delete(conversationId);
     const entry = entries.get(conversationId);
     if (!entry) return { ok: true, removed: false };
@@ -957,6 +1041,7 @@ function createBrowserViewRegistry({
   }
 
   function closeAll(reason) {
+    releaseLocalFilePrompt(undefined, { force: true });
     pendingNavigations.clear();
     for (const conversationId of [...entries.keys()]) {
       close(conversationId, reason);
