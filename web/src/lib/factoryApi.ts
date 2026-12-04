@@ -145,6 +145,16 @@ export interface Ticket {
   completed_at?: number | null;
 }
 
+/** Where the search matched, with server-truncated context for description hits. */
+export interface TicketSearchMatch {
+  field: "title" | "description";
+  snippet: string;
+}
+
+export interface TicketSearchResult extends Ticket {
+  match: TicketSearchMatch;
+}
+
 export interface TicketEvent {
   id: string;
   position: number;
@@ -438,8 +448,9 @@ export function searchTickets(
   projectId: string,
   q: string,
   after: string | null,
-): Promise<Page<Ticket>> {
-  return request(projectPath(projectId, `/tickets/search${query({ q, after })}`));
+  signal?: AbortSignal,
+): Promise<Page<TicketSearchResult>> {
+  return request(projectPath(projectId, `/tickets/search${query({ q, after })}`), { signal });
 }
 
 export function getTicket(projectId: string, ticketId: string): Promise<Ticket> {

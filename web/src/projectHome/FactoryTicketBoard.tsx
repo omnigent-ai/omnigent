@@ -43,7 +43,6 @@ import {
   getReadState,
   getTicketSummary,
   listTickets,
-  searchTickets,
   ticketGroupings,
   updateTicket,
   writeErrorMessage,
@@ -61,6 +60,7 @@ import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
+import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
 import { useProjectComposerStore } from "./ProjectHomeHeader";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
@@ -413,19 +413,6 @@ function FactoryTicketBoard({
     queryKey: [...factoryKeys.board(projectId), "summary"],
     queryFn: () => getTicketSummary(projectId),
   });
-  const search = useInfiniteQuery({
-    queryKey: [...factoryKeys.board(projectId), "search", searchTerm],
-    queryFn: ({ pageParam }) => searchTickets(projectId, searchTerm, pageParam),
-    initialPageParam: null as string | null,
-    getNextPageParam: (page) => page.next_cursor,
-    enabled: searchTerm !== "",
-  });
-  const results = (search.data?.pages.flatMap((page) => page.data) ?? []).filter((ticket) =>
-    stages.some((stage) => stage.id === ticket.stage_id),
-  );
-  let searchStatus = `${results.length}${search.hasNextPage ? "+" : ""} matching tickets`;
-  if (search.isPending) searchStatus = "Searching…";
-  else if (search.isError) searchStatus = "Couldn’t search tickets.";
   const counts = new Map((summary.data?.stages ?? []).map((stage) => [stage.id, stage]));
   // Several end stages fold into one Finished strip; one end stage is an ordinary lane.
   const ends = endStages(stages);
@@ -472,6 +459,11 @@ function FactoryTicketBoard({
   // A drag keeps the lanes as they were when it started; the end lanes it unfolds show
   // as strips, which take drops, so no open lane collapses mid-drag.
   const [dragLayout, setDragLayout] = useState<ReadonlySet<string> | null>(null);
+  useEffect(() => {
+    if (searchTerm === "") return;
+    setDragged(null);
+    setDragLayout(null);
+  }, [searchTerm]);
   const collapsed = dragLayout ?? fitted;
   // Collapsing or opening a lane swaps its control, so focus follows to the new one.
   const refocusLane = useRef<string | null>(null);
@@ -493,23 +485,7 @@ function FactoryTicketBoard({
   );
   const toolbar = (
     <div className="flex shrink-0 flex-wrap items-center gap-3 px-4 pb-3">
-      {searchTerm !== "" && (
-        <p className="text-sm text-muted-foreground" aria-live="polite">
-          {searchStatus}
-        </p>
-      )}
-      {searchTerm !== "" && search.isError && (
-        <Button
-          variant="outline"
-          size="xs"
-          onClick={() =>
-            void (search.isFetchNextPageError ? search.fetchNextPage() : search.refetch())
-          }
-        >
-          Try again
-        </Button>
-      )}
-      {/* Search lists its matches by stage, so the grouping applies once the search clears. */}
+      {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
       {searchTerm === "" && groupings.length > 0 && (
         <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
       )}
@@ -552,6 +528,20 @@ function FactoryTicketBoard({
       </div>
     );
   }
+  if (searchTerm !== "") {
+    return (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {toolbar}
+        <FactoryTicketSearchResults
+          projectId={projectId}
+          query={searchTerm}
+          stages={stages}
+          selectedTicketId={selectedTicketId}
+          overlayClearance={overlayClearance}
+        />
+      </div>
+    );
+  }
   return (
     <div ref={fold.scope} className="flex min-h-0 min-w-0 flex-1 flex-col">
       {toolbar}
@@ -582,12 +572,12 @@ function FactoryTicketBoard({
           ref={laneRow}
           data-testid="factory-ticket-board"
           className={
-            phone && searchTerm === ""
+            phone
               ? "flex min-h-0 flex-1 flex-col"
               : "flex min-h-0 flex-1 justify-center-safe gap-3 overflow-x-auto overflow-y-hidden px-4 pb-4"
           }
         >
-          {phone && searchTerm === "" && phoneLane !== null ? (
+          {phone && phoneLane !== null ? (
             <LaneTabs
               lanes={stages.map((stage) => {
                 const count = counts.get(stage.id);
@@ -625,7 +615,7 @@ function FactoryTicketBoard({
             shown.map((stage) => {
               const count = counts.get(stage.id);
               const cancelled = stageOutcome(stages, stage) === "cancelled";
-              return searchTerm === "" ? (
+              return (
                 <TicketLane
                   key={stage.id}
                   projectId={projectId}
@@ -641,31 +631,6 @@ function FactoryTicketBoard({
                   selectedTicketId={selectedTicketId}
                   overlayClearance={overlayClearance}
                 />
-              ) : (
-                <LaneShell
-                  key={stage.id}
-                  stage={stage}
-                  countLabel={undefined}
-                  overlayClearance={search.hasNextPage ? undefined : overlayClearance}
-                >
-                  {search.data !== undefined && (
-                    <TicketCards
-                      tickets={results.filter((ticket) => ticket.stage_id === stage.id)}
-                      unread={[]}
-                      cancelled={cancelled}
-                      selectedTicketId={selectedTicketId}
-                      emptyLabel={
-                        search.hasNextPage ? "No matching tickets yet" : "No matching tickets"
-                      }
-                    />
-                  )}
-                  {search.isPending && (
-                    <Spinner
-                      className="m-2 size-4 text-muted-foreground"
-                      aria-label={`Searching ${stage.name}`}
-                    />
-                  )}
-                </LaneShell>
               );
             })
           )}
@@ -681,21 +646,6 @@ function FactoryTicketBoard({
           )}
         </DragOverlay>
       </DndContext>
-      {searchTerm !== "" && search.hasNextPage && (
-        <div
-          className="flex shrink-0 justify-center pb-4"
-          style={{ paddingBottom: overlayClearance }}
-        >
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={search.isFetchingNextPage}
-            onClick={() => void search.fetchNextPage()}
-          >
-            {search.isFetchingNextPage ? "Searching…" : "Search more tickets"}
-          </Button>
-        </div>
-      )}
     </div>
   );
 }
