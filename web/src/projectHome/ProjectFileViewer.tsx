@@ -155,6 +155,8 @@ function FileBody({
   const [postedComments, setPostedComments] = useState<Comment[]>([]);
   const client = useQueryClient();
   const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId);
+  const canModifyComment = (comment: Comment) =>
+    canEdit && (comment.created_by == null || comment.created_by === viewerId);
   const mime = mimeEssence(file.content_type);
   const isPdf = mime === "application/pdf";
   const isImage = classifyImage(mime).kind === "raster";
@@ -514,7 +516,7 @@ function FileBody({
                     >
                       Reply
                     </Button>
-                    {viewerId !== null && comment.created_by === viewerId && (
+                    {canModifyComment(comment) && (
                       <Button
                         size="sm"
                         variant="ghost"
@@ -527,8 +529,7 @@ function FileBody({
                         Edit comment
                       </Button>
                     )}
-                    {(level >= LEVEL_MANAGE ||
-                      (viewerId !== null && comment.created_by === viewerId)) && (
+                    {(level >= LEVEL_MANAGE || canModifyComment(comment)) && (
                       <Button
                         size="sm"
                         variant="ghost"

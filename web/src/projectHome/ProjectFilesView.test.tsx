@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useEffect } from "react";
 import type * as FileContentModule from "@/hooks/useFileContent";
 import { triggerBrowserDownload } from "@/hooks/useFileContent";
-import { authenticatedFetch } from "@/lib/identity";
+import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { factoryKeys, type ProjectFile } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ProjectFilesView, projectFolderPaths } from "./ProjectFilesView";
@@ -22,7 +22,7 @@ vi.mock("@/hooks/useFileContent", async (importOriginal) => ({
 }));
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
-  getCurrentUserId: () => "owner@example.test",
+  getCurrentUserId: vi.fn(() => "owner@example.test"),
   subscribeIdentity: () => () => {},
 }));
 vi.mock("@/shell/PdfViewer", () => ({
@@ -129,7 +129,10 @@ function show(ui: React.ReactNode) {
   return client;
 }
 
-beforeEach(() => serve());
+beforeEach(() => {
+  vi.mocked(getCurrentUserId).mockReturnValue("owner@example.test");
+  serve();
+});
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
@@ -696,65 +699,115 @@ describe("Factory files", () => {
     },
   );
 
-  it("keeps newly posted comments visible beyond loaded pages through edit, resolve and deletion", async () => {
-    let saved = { ...comment, id: "new-comment", body: "Fresh comment" };
-    let finishEdit: (() => void) | undefined;
-    let delayEdit = true;
-    serve(async (path, init) => {
-      if (path.endsWith("/comments"))
-        return json(init?.method === "POST" ? saved : page([], "later"));
-      if (path.endsWith("/comments/new-comment")) {
-        if (init?.method === "PATCH") {
-          const changes = JSON.parse(init.body as string);
-          if (changes.body && delayEdit) {
-            await new Promise<void>((resolve) => {
-              finishEdit = resolve;
-            });
-            delayEdit = false;
+  it.each([
+    { viewerId: "owner@example.test", createdBy: "owner@example.test" },
+    { viewerId: null, createdBy: null },
+    { viewerId: "owner@example.test", createdBy: null },
+  ])(
+    "keeps newly posted comments visible beyond loaded pages through edit, resolve and deletion: %j",
+    async ({ viewerId, createdBy }) => {
+      vi.mocked(getCurrentUserId).mockReturnValue(viewerId);
+      let saved = { ...comment, id: "new-comment", body: "Fresh comment", created_by: createdBy };
+      let finishEdit: (() => void) | undefined;
+      let delayEdit = true;
+      serve(async (path, init) => {
+        if (path.endsWith("/comments"))
+          return json(init?.method === "POST" ? saved : page([], "later"));
+        if (path.endsWith("/comments/new-comment")) {
+          if (init?.method === "PATCH") {
+            const changes = JSON.parse(init.body as string);
+            if (changes.body && delayEdit) {
+              await new Promise<void>((resolve) => {
+                finishEdit = resolve;
+              });
+              delayEdit = false;
+            }
+            saved = { ...saved, ...changes };
           }
-          saved = { ...saved, ...changes };
+          return json(saved);
         }
-        return json(saved);
-      }
-      return undefined;
-    });
-    const client = show(
-      <ProjectFileViewer projectId="project" fileId="file" level={LEVEL_EDIT} onClose={() => {}} />,
-    );
-    fireEvent.change(await screen.findByLabelText("File comment"), {
-      target: { value: "Fresh comment" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
-    expect(await screen.findByText("Fresh comment")).toBeInTheDocument();
-    await client.invalidateQueries({
-      queryKey: [...factoryKeys.file("project", "file"), "comments"],
-    });
-    expect(screen.getByText("Fresh comment")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Edit comment" }));
-    fireEvent.change(screen.getByLabelText("Edit file comment"), {
-      target: { value: "Edited comment" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Save comment" }));
-    await waitFor(() => expect(finishEdit).toBeTypeOf("function"));
-    fireEvent.change(screen.getByLabelText("Edit file comment"), {
-      target: { value: "Newer comment draft" },
-    });
-    finishEdit!();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Save comment" })).toBeEnabled());
-    expect(screen.getByLabelText("Edit file comment")).toHaveValue("Newer comment draft");
-    expect(saved.body).toBe("Edited comment");
-    fireEvent.click(screen.getByRole("button", { name: "Save comment" }));
-    await waitFor(() => expect(screen.queryByLabelText("Edit file comment")).toBeNull());
-    expect(screen.getByText("Newer comment draft")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Resolve" }));
-    expect(await screen.findByRole("button", { name: "Reopen" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Delete comment" }));
-    await waitFor(() => expect(screen.queryByText("Newer comment draft")).toBeNull());
-    await client.invalidateQueries({
-      queryKey: [...factoryKeys.file("project", "file"), "comments"],
-    });
-    expect(screen.queryByText("Newer comment draft")).toBeNull();
-  });
+        return undefined;
+      });
+      const client = show(
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={LEVEL_EDIT}
+          onClose={() => {}}
+        />,
+      );
+      fireEvent.change(await screen.findByLabelText("File comment"), {
+        target: { value: "Fresh comment" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+      expect(await screen.findByText("Fresh comment")).toBeInTheDocument();
+      await client.invalidateQueries({
+        queryKey: [...factoryKeys.file("project", "file"), "comments"],
+      });
+      expect(screen.getByText("Fresh comment")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Edit comment" }));
+      fireEvent.change(screen.getByLabelText("Edit file comment"), {
+        target: { value: "Edited comment" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save comment" }));
+      await waitFor(() => expect(finishEdit).toBeTypeOf("function"));
+      fireEvent.change(screen.getByLabelText("Edit file comment"), {
+        target: { value: "Newer comment draft" },
+      });
+      finishEdit!();
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Save comment" })).toBeEnabled(),
+      );
+      expect(screen.getByLabelText("Edit file comment")).toHaveValue("Newer comment draft");
+      expect(saved.body).toBe("Edited comment");
+      fireEvent.click(screen.getByRole("button", { name: "Save comment" }));
+      await waitFor(() => expect(screen.queryByLabelText("Edit file comment")).toBeNull());
+      expect(screen.getByText("Newer comment draft")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Resolve" }));
+      expect(await screen.findByRole("button", { name: "Reopen" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Delete comment" }));
+      await waitFor(() => expect(screen.queryByText("Newer comment draft")).toBeNull());
+      await client.invalidateQueries({
+        queryKey: [...factoryKeys.file("project", "file"), "comments"],
+      });
+      expect(screen.queryByText("Newer comment draft")).toBeNull();
+    },
+  );
+
+  it.each([
+    { viewerId: null, createdBy: null, level: LEVEL_READ, canDelete: false },
+    { viewerId: null, createdBy: "other@example.test", level: LEVEL_EDIT, canDelete: false },
+    {
+      viewerId: "owner@example.test",
+      createdBy: "other@example.test",
+      level: LEVEL_EDIT,
+      canDelete: false,
+    },
+    {
+      viewerId: "owner@example.test",
+      createdBy: "other@example.test",
+      level: LEVEL_MANAGE,
+      canDelete: true,
+    },
+  ])(
+    "keeps file comment author controls gated: %j",
+    async ({ viewerId, createdBy, level, canDelete }) => {
+      vi.mocked(getCurrentUserId).mockReturnValue(viewerId);
+      serve((path) =>
+        path.endsWith("/comments")
+          ? json(page([{ ...comment, created_by: createdBy }]))
+          : undefined,
+      );
+      show(
+        <ProjectFileViewer projectId="project" fileId="file" level={level} onClose={() => {}} />,
+      );
+      await screen.findByText("Review this");
+      expect(screen.queryByRole("button", { name: "Edit comment" })).toBeNull();
+      if (canDelete) expect(screen.getByRole("button", { name: "Delete comment" })).toBeEnabled();
+      else expect(screen.queryByRole("button", { name: "Delete comment" })).toBeNull();
+      if (level === LEVEL_READ) expect(screen.queryByLabelText("File comment")).toBeNull();
+    },
+  );
 
   it("moves metadata without re-downloading unchanged content or refetching comments", async () => {
     serve((path, init) =>
