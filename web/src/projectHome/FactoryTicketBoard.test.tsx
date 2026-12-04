@@ -645,7 +645,8 @@ describe("Factory project home gate", () => {
         expect(within(panel).queryByRole("region", { name: "Attachments" })).toBeNull(),
       );
       expect(within(panel).queryByRole("button", { name: "Retry attachments" })).toBeNull();
-      expect(within(panel).getByRole("button", { name: "Edit" })).toBeInTheDocument();
+      expect(within(panel).getByRole("button", { name: "Edit title" })).toBeInTheDocument();
+      expect(within(panel).getByRole("button", { name: "Edit description" })).toBeInTheDocument();
       fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
       fireEvent.click(screen.getByRole("button", { name: "Files" }));
       expect(
@@ -1958,6 +1959,36 @@ describe("Factory board cursor and draft handling", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "New folder" }));
     expect(screen.getByRole("textbox", { name: "New folder name" })).toHaveValue("");
+  });
+
+  it("keeps Files closed when a pending folder deletion finishes", async () => {
+    let finishDelete!: () => void;
+    const pendingDelete = new Promise<void>((resolve) => {
+      finishDelete = resolve;
+    });
+    let deleteStarted = false;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: async (method, path) => {
+        if (path !== `/v1/projects/${PROJECT_ID}/files/folders`) return undefined;
+        if (method === "DELETE") {
+          deleteStarted = true;
+          await pendingDelete;
+          return [200, { deleted: true }];
+        }
+        return [200, { data: [{ path: "design/notes", created_at: 0 }], next_cursor: null }];
+      },
+    });
+    const client = renderHome(true, "/projects/Payments?view=files&folder=design%2Fnotes");
+    fireEvent.click(await screen.findByRole("button", { name: "Remove folder placeholder" }));
+    await waitFor(() => expect(deleteStarted).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "Close files" }));
+    expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+    finishDelete();
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+    expect(screen.getByTestId("location")).not.toHaveTextContent("view=files");
   });
 
   it.each([false, true])(

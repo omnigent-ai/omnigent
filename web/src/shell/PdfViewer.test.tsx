@@ -140,7 +140,13 @@ it.each([false, true])(
     render(
       <QueryClientProvider client={client}>
         <MemoryRouter>
-          <ProjectFileViewer projectId="project" fileId="file" level={2} onClose={() => {}} />
+          <ProjectFileViewer
+            projectId="project"
+            fileId="file"
+            level={2}
+            onClose={() => {}}
+            onDeleted={() => {}}
+          />
         </MemoryRouter>
       </QueryClientProvider>,
     );

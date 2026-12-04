@@ -73,11 +73,13 @@ export function ProjectFileViewer({
   fileId,
   level,
   onClose,
+  onDeleted,
 }: {
   projectId: string;
   fileId: string;
   level: number;
   onClose: () => void;
+  onDeleted: (fileId: string) => void;
 }) {
   const [selectionActionContainer, setSelectionActionContainer] = useState<HTMLDivElement | null>(
     null,
@@ -122,7 +124,7 @@ export function ProjectFileViewer({
             file={file.data}
             level={level}
             selectionActionContainer={selectionActionContainer}
-            onClose={onClose}
+            onDeleted={onDeleted}
           />
         )}
       </DialogContent>
@@ -135,13 +137,13 @@ function FileBody({
   file,
   level,
   selectionActionContainer,
-  onClose,
+  onDeleted,
 }: {
   projectId: string;
   file: ProjectFile;
   level: number;
   selectionActionContainer: HTMLElement | null;
-  onClose: () => void;
+  onDeleted: (fileId: string) => void;
 }) {
   const canEdit = canEditBoard(level);
   const [folder, setFolder] = useState(file.folder);
@@ -225,7 +227,7 @@ function FileBody({
     },
     onSuccess: (result, edit) => {
       if (edit.kind === "delete") {
-        onClose();
+        onDeleted(file.id);
         client.removeQueries({ queryKey: factoryKeys.file(projectId, file.id) });
       } else if (result) client.setQueryData(factoryKeys.file(projectId, file.id), result);
       void refreshProjectFileLists(client, projectId);

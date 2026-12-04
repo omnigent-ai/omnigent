@@ -65,6 +65,9 @@ export function FactoryTicketAttachments({
           fileId={fileId}
           level={level}
           onClose={() => setFileId(null)}
+          onDeleted={(deletedId) =>
+            setFileId((current) => (current === deletedId ? null : current))
+          }
         />
       )}
     </section>

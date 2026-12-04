@@ -292,7 +292,13 @@ describe("Factory files", () => {
       return undefined;
     });
     const client = show(
-      <ProjectFileViewer projectId="project" fileId="file" level={LEVEL_EDIT} onClose={() => {}} />,
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
     );
     await screen.findByText("<script>unsafe()</script>");
     expect(await screen.findByText("Review this")).toBeInTheDocument();
@@ -310,7 +316,17 @@ describe("Factory files", () => {
 
   it("cancels and confirms file deletion, then refreshes retained attachment history", async () => {
     let removed = false;
+    let finishDelete!: () => void;
+    const pendingDelete = new Promise<void>((resolve) => {
+      finishDelete = resolve;
+    });
     const attached = { ...file, ticket_id: "ticket" };
+    const other = {
+      ...attached,
+      id: "other",
+      title: "Other notes",
+      url: `${base}/files/other/content`,
+    };
     serve((path, init) => {
       if (path.endsWith("/attachments"))
         return json(
@@ -320,15 +336,19 @@ describe("Factory files", () => {
               output: { file_id: file.id, title: file.title },
               file: removed ? null : attached,
             },
+            { event_id: "other-event", output: { file_id: other.id }, file: other },
           ]),
         );
       if (path === `${base}/files/file`) {
         if (init?.method === "DELETE") {
-          removed = true;
-          return json({ deleted: true });
+          return pendingDelete.then(() => {
+            removed = true;
+            return json({ deleted: true });
+          });
         }
         return json(attached);
       }
+      if (path === `${base}/files/other`) return json(other);
       return undefined;
     });
     show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit />);
@@ -341,11 +361,81 @@ describe("Factory files", () => {
     ).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+    await waitFor(() =>
+      expect(
+        vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
+      ).toHaveLength(1),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Other notes/ }));
+    const newerDraft = await screen.findByRole("textbox", { name: "File comment" });
+    fireEvent.change(newerDraft, { target: { value: "Keep the second file draft" } });
+    finishDelete();
     expect(await screen.findByText("Design notes — File no longer available")).toBeInTheDocument();
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("dialog")).toHaveTextContent("Other notes");
+    expect(newerDraft).toHaveValue("Keep the second file draft");
     expect(
       vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
     ).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("keeps another project file open when an earlier deletion finishes", async () => {
+    let finishFirstDelete!: () => void;
+    const pendingFirstDelete = new Promise<void>((resolve) => {
+      finishFirstDelete = resolve;
+    });
+    const other = {
+      ...file,
+      id: "other",
+      title: "Other notes",
+      url: `${base}/files/other/content`,
+    };
+    const removed = new Set<string>();
+    serve(async (path, init) => {
+      if (path === `${base}/files`)
+        return json(page([file, other].filter((entry) => !removed.has(entry.id))));
+      if (path === `${base}/files/file`) {
+        if (init?.method === "DELETE") {
+          await pendingFirstDelete;
+          removed.add(file.id);
+          return json({ deleted: true });
+        }
+        return json(file);
+      }
+      if (path === `${base}/files/other`) {
+        if (init?.method === "DELETE") {
+          removed.add(other.id);
+          return json({ deleted: true });
+        }
+        return json(other);
+      }
+      return undefined;
+    });
+    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+    await waitFor(() =>
+      expect(
+        vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
+      ).toHaveLength(1),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Other notes/ }));
+    const newerDraft = await screen.findByRole("textbox", { name: "File comment" });
+    fireEvent.change(newerDraft, { target: { value: "Keep the project file draft" } });
+    finishFirstDelete();
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Design notes/ })).toBeNull());
+    expect(screen.getByRole("dialog")).toHaveTextContent("Other notes");
+    expect(newerDraft).toHaveValue("Keep the project file draft");
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(removed.has(other.id)).toBe(true);
   });
 
   it.each([false, true])(
@@ -511,7 +601,13 @@ describe("Factory files", () => {
       path.endsWith("/comments") && init?.method === "POST" ? pending : undefined,
     );
     show(
-      <ProjectFileViewer projectId="project" fileId="file" level={LEVEL_EDIT} onClose={() => {}} />,
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
     );
     const text = await screen.findByText("<script>unsafe()</script>");
     const selectRange = (start: number, end: number) => {
@@ -551,7 +647,13 @@ describe("Factory files", () => {
       path === `${base}/files/file` ? json({ ...file, content_type: "image/png" }) : undefined,
     );
     const client = show(
-      <ProjectFileViewer projectId="project" fileId="file" level={LEVEL_READ} onClose={() => {}} />,
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_READ}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
     );
     expect(await screen.findByRole("img", { name: "Design notes" })).toHaveAttribute(
       "src",
@@ -583,6 +685,7 @@ describe("Factory files", () => {
           fileId="file"
           level={LEVEL_READ}
           onClose={() => {}}
+          onDeleted={() => {}}
         />,
       );
       expect(
@@ -613,7 +716,13 @@ describe("Factory files", () => {
 
   it("renders text as inert text using the returned authorized URL", async () => {
     show(
-      <ProjectFileViewer projectId="project" fileId="file" level={LEVEL_READ} onClose={() => {}} />,
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_READ}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
     );
     expect(await screen.findByText("<script>unsafe()</script>")).toBeInTheDocument();
     expect(document.querySelector("script")).toBeNull();
@@ -638,7 +747,13 @@ describe("Factory files", () => {
       return undefined;
     });
     show(
-      <ProjectFileViewer projectId="project" fileId="file" level={LEVEL_READ} onClose={() => {}} />,
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_READ}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
     );
     expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();
     expect(screen.getByText("Keep this text.")).toBeInTheDocument();
@@ -654,7 +769,13 @@ describe("Factory files", () => {
       return undefined;
     });
     show(
-      <ProjectFileViewer projectId="project" fileId="file" level={LEVEL_READ} onClose={() => {}} />,
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_READ}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
     );
     expect(await screen.findByText(/PDF application\/pdf false \[\]/)).toBeInTheDocument();
     expect(screen.getByText("Review this")).toBeInTheDocument();
@@ -681,6 +802,7 @@ describe("Factory files", () => {
           fileId="file"
           level={LEVEL_EDIT}
           onClose={() => {}}
+          onDeleted={() => {}}
         />,
       );
       await screen.findByText(/PDF application\/pdf true/);
@@ -734,6 +856,7 @@ describe("Factory files", () => {
           fileId="file"
           level={LEVEL_EDIT}
           onClose={() => {}}
+          onDeleted={() => {}}
         />,
       );
       fireEvent.change(await screen.findByLabelText("File comment"), {
@@ -799,7 +922,13 @@ describe("Factory files", () => {
           : undefined,
       );
       show(
-        <ProjectFileViewer projectId="project" fileId="file" level={level} onClose={() => {}} />,
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={level}
+          onClose={() => {}}
+          onDeleted={() => {}}
+        />,
       );
       await screen.findByText("Review this");
       expect(screen.queryByRole("button", { name: "Edit comment" })).toBeNull();
@@ -816,7 +945,13 @@ describe("Factory files", () => {
         : undefined,
     );
     const client = show(
-      <ProjectFileViewer projectId="project" fileId="file" level={LEVEL_EDIT} onClose={() => {}} />,
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
     );
     await screen.findByText("<script>unsafe()</script>");
     fireEvent.change(screen.getByLabelText("Move to folder"), { target: { value: "design" } });
@@ -855,6 +990,7 @@ describe("Factory files", () => {
         fileId="file"
         level={LEVEL_MANAGE}
         onClose={() => {}}
+        onDeleted={() => {}}
       />,
     );
     fireEvent.click(await screen.findByRole("button", { name: "Load more comments" }));

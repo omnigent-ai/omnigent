@@ -49,6 +49,15 @@ export function ProjectFilesView({
 }) {
   const [search] = useSearchParams();
   const replaceSearch = useReplaceSearchParams();
+  const currentSearch = useRef(search);
+  currentSearch.current = search;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const folder = search.get("folder") ?? "";
   const [fileId, setFileId] = useState<string | null>(null);
   const [newFolder, setNewFolder] = useState("");
@@ -84,8 +93,8 @@ export function ProjectFilesView({
   );
   const visible = entries.filter((entry) => (entry.folder ?? "") === folder);
   const refresh = () => refreshProjectFileLists(client, projectId);
-  const changeFolder = (path: string) => {
-    const next = new URLSearchParams(search);
+  const changeFolder = (path: string, from = search) => {
+    const next = new URLSearchParams(from);
     if (path) next.set("folder", path);
     else next.delete("folder");
     replaceSearch(next);
@@ -100,7 +109,14 @@ export function ProjectFilesView({
   const remove = useMutation({
     mutationFn: (path: string) => deleteProjectFolder(projectId, path),
     onSuccess: (_result, path) => {
-      if (folder === path) changeFolder(path.slice(0, Math.max(0, path.lastIndexOf("/"))));
+      const latest = currentSearch.current;
+      if (
+        mounted.current &&
+        (!panel || latest.get("view") === "files") &&
+        (latest.get("folder") ?? "") === path
+      ) {
+        changeFolder(path.slice(0, Math.max(0, path.lastIndexOf("/"))), latest);
+      }
       void refresh();
     },
   });
@@ -249,6 +265,9 @@ export function ProjectFilesView({
           fileId={fileId}
           level={level}
           onClose={() => setFileId(null)}
+          onDeleted={(deletedId) =>
+            setFileId((current) => (current === deletedId ? null : current))
+          }
         />
       )}
     </section>
