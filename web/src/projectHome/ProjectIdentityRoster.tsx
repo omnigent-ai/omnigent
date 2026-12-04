@@ -24,7 +24,7 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { openProjectIdentitySession, type ProjectIdentity } from "@/lib/projectsApi";
 import { Link, useNavigate, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
-import { personaPanelPath } from "./projectHomeNavigation";
+import { personaPanelPath, withoutProjectTool } from "./projectHomeNavigation";
 import { usePendingIdentityProposals } from "./IdentityProposalCards";
 import { ProjectTeamDialog } from "./ProjectTeamDialog";
 import { projectIdentitiesKey, useProjectIdentities } from "./useProjectIdentities";
@@ -79,8 +79,15 @@ export function ProjectIdentityRoster({
       openProjectIdentitySession(projectId as string, identity.id, identity.active_session_id),
     onSuccess: ({ session_id }) => {
       void client.invalidateQueries({ queryKey: projectIdentitiesKey(projectId) });
-      // Open beside the board, like the Lead, rather than leaving the project.
-      navigate(personaPanelPath(projectId ?? projectName, session_id, search));
+      // Open beside the board, like the Lead, rather than leaving the project. From the
+      // tools panel the chat takes the panel's place, so the page keeps its width.
+      navigate(
+        personaPanelPath(
+          projectId ?? projectName,
+          session_id,
+          inline ? withoutProjectTool(search) : search,
+        ),
+      );
     },
     onError: () => void client.invalidateQueries({ queryKey: projectIdentitiesKey(projectId) }),
   });

@@ -97,10 +97,14 @@ describe("ProjectIdentityRoster on phones", () => {
 });
 
 describe("ProjectIdentityRoster side chat", () => {
-  it.each([false, true])("opens a persona beside the board with inline=%s", async (inline) => {
+  // From the Agent team panel the chat replaces the panel, so the page keeps its width.
+  it.each([
+    [false, "/projects/p1?tickets=a&panel=team&persona=s-reviewer"],
+    [true, "/projects/p1?tickets=a&persona=s-reviewer"],
+  ])("opens a persona beside the board with inline=%s", async (inline, opened) => {
     render(
       <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter initialEntries={["/projects/P?tickets=a"]}>
+        <MemoryRouter initialEntries={["/projects/P?tickets=a&panel=team"]}>
           <TooltipProvider>
             {inline ? (
               <ProjectPanelLayout title="Agent team" onClose={() => {}}>
@@ -124,8 +128,6 @@ describe("ProjectIdentityRoster side chat", () => {
       expect(screen.queryByRole("button", { name: "2 more team members" })).toBeNull();
     }
     fireEvent.click(screen.getByRole("button", { name: "Talk to Reviewer" }));
-    expect(
-      await screen.findByText("/projects/p1?tickets=a&persona=s-reviewer"),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(opened)).toBeInTheDocument();
   });
 });

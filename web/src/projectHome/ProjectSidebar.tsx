@@ -8,7 +8,11 @@ import { useSearchParams, useReplaceSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { ProjectIdentityRoster } from "./ProjectIdentityRoster";
 import { useProjectRecord } from "./useProjectAgentSession";
-import { projectOrchestratorPath } from "./projectHomeNavigation";
+import {
+  PROJECT_TOOL_PARAM,
+  projectOrchestratorPath,
+  withoutProjectTool,
+} from "./projectHomeNavigation";
 import { ProjectAutomations } from "./ProjectAutomations";
 import { ProjectFilesView } from "./ProjectFilesView";
 import { useTicketProject } from "./useProjectTickets";
@@ -20,8 +24,8 @@ export const PROJECT_PANELS = [
 ] as const;
 type ProjectPanel = (typeof PROJECT_PANELS)[number]["id"];
 
-/** The project page's query parameter naming the open project tool. */
-export const PROJECT_TOOL_PARAM = "panel";
+// The header's phone menu opens tools by this parameter too.
+export { PROJECT_TOOL_PARAM };
 
 /** Project tools stay beside the main view, with a rail visible when collapsed. */
 export function ProjectSidebar({ projectName }: { projectName: string }) {
@@ -31,7 +35,7 @@ export function ProjectSidebar({ projectName }: { projectName: string }) {
   const panelId = useId();
   const rail = useRef<HTMLDivElement>(null);
   const legacyTab = search.get("tab");
-  const selected = search.get("panel") ?? (legacyTab === "files" ? legacyTab : null);
+  const selected = search.get(PROJECT_TOOL_PARAM) ?? (legacyTab === "files" ? legacyTab : null);
   const active = PROJECT_PANELS.find((panel) => panel.id === selected);
   const { panelWidth, handleProps, isDesktop } = useResizablePanel(
     !!active,
@@ -47,8 +51,8 @@ export function ProjectSidebar({ projectName }: { projectName: string }) {
       rail.current?.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus();
     const next = new URLSearchParams(search);
     if (legacyTab === "files") next.delete("tab");
-    if (panel) next.set("panel", panel);
-    else next.delete("panel");
+    if (panel) next.set(PROJECT_TOOL_PARAM, panel);
+    else next.delete(PROJECT_TOOL_PARAM);
     replaceSearch(next);
   }
   if (phone && !active) return null;
@@ -104,7 +108,7 @@ export function ProjectSidebar({ projectName }: { projectName: string }) {
                   leadPath={
                     teamProject?.lead_removed
                       ? undefined
-                      : projectOrchestratorPath(projectId, search)
+                      : projectOrchestratorPath(projectId, withoutProjectTool(search))
                   }
                   inline
                 />

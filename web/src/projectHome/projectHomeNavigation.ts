@@ -79,6 +79,16 @@ export const PROJECT_PANEL_SESSION_PARAM = "session";
 /** The project home's query parameter naming a persona's session open in the side chat. */
 export const PROJECT_PANEL_PERSONA_PARAM = "persona";
 
+/** The project page's query parameter naming the open project tool (Files, Automations, Agent team). */
+export const PROJECT_TOOL_PARAM = "panel";
+
+/** *search* without an open project tool: a chat opened from the tools panel takes its place. */
+export function withoutProjectTool(search: URLSearchParams): URLSearchParams {
+  const next = new URLSearchParams(search);
+  next.delete(PROJECT_TOOL_PARAM);
+  return next;
+}
+
 // A team member's side chat opens beside any view, so it keeps the one it was opened from.
 const PANEL_KEEPS_VIEW = new Set([PROJECT_PANEL_PERSONA_PARAM]);
 

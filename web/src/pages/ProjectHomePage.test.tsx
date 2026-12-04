@@ -290,6 +290,21 @@ describe("ProjectHomePage views", () => {
     );
   });
 
+  it("opens the Lead from Agent team in place of the tools panel, keeping the tab", async () => {
+    mocks.ticketsEnabled = true;
+    mocks.projectId = "p".repeat(32);
+    // The page's other reads stay pending; this checks only where the Lead link goes.
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+    onTestFinished(() => fetchSpy.mockRestore());
+    renderPage("/projects/Payments?tab=summary&panel=team");
+    const team = screen.getByRole("tabpanel", { name: "Agent team" });
+    fireEvent.click(await within(team).findByRole("link", { name: "Lead" }));
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      new RegExp(`^/projects/${"p".repeat(32)}/orchestrator\\?tab=summary$`),
+    );
+    expect(screen.queryByRole("tabpanel", { name: "Agent team" })).toBeNull();
+  });
+
   it("gives a phone no tools rail, and opens a tool over the whole screen", () => {
     mocks.ticketsEnabled = true;
     mocks.isMobile = true;
