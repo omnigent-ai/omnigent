@@ -570,6 +570,20 @@ _ASK_HISTORY_MAX = 20_000
 _ask_history: OrderedDict[tuple[int, str, str], tuple[int, tuple[_HumanAsk, ...]]] = OrderedDict()
 _ask_history_lock = threading.Lock()
 
+# A comment's own audience field, by (workspace, event id). Events are only ever appended
+# and never edited, so it can't change; unread counts read it here instead of decoding
+# every unseen comment's payload on every poll.
+_STATED_AUDIENCE_MAX = 100_000
+_stated_audiences: OrderedDict[tuple[int, str], str | None] = OrderedDict()
+_stated_audiences_lock = threading.Lock()
+# Payloads are read in chunks this size when unread counts meet comments not seen yet.
+_AUDIENCE_READ_CHUNK = 500
+
+
+def _stated_audience(payload: dict[str, Any]) -> str | None:
+    audience = payload.get("audience")
+    return audience if audience in ("human", "agents") else None
+
 
 # The activity-sessions read for each ticket count, built once and reused with new values:
 # building and keying a union of up to a page of subqueries cost more than running it.
@@ -3259,6 +3273,40 @@ class ProjectTicketStore:
                 for ticket_id, session_ids in grouped.items()
             }
 
+    @staticmethod
+    def _stated_audiences(
+        session: Session, project: SqlProject, event_ids: Sequence[str]
+    ) -> dict[str, str | None]:
+        """Each comment's own audience field, decoding only payloads not read before."""
+        workspace_id = project.workspace_id
+        found: dict[str, str | None] = {}
+        missing: list[str] = []
+        with _stated_audiences_lock:
+            for event_id in event_ids:
+                key = (workspace_id, event_id)
+                if key in _stated_audiences:
+                    _stated_audiences.move_to_end(key)
+                    found[event_id] = _stated_audiences[key]
+                else:
+                    missing.append(event_id)
+        event = SqlProjectTicketEvent
+        for chunk in batched(missing, _AUDIENCE_READ_CHUNK):
+            for event_id, payload in session.execute(
+                select(event.id, event.payload).where(
+                    event.workspace_id == workspace_id,
+                    event.project_id == project.id,
+                    event.id.in_(chunk),
+                )
+            ):
+                found[event_id] = _stated_audience(payload or {})
+        with _stated_audiences_lock:
+            for event_id in missing:
+                if event_id in found:
+                    _stated_audiences[(workspace_id, event_id)] = found[event_id]
+            while len(_stated_audiences) > _STATED_AUDIENCE_MAX:
+                _stated_audiences.popitem(last=False)
+        return found
+
     def unseen_activity(
         self, project_id: str, ticket_ids: builtins.list[str], *, user_id: str | None
     ) -> dict[str, dict[str, Any]]:
@@ -3320,13 +3368,28 @@ class ProjectTicketStore:
             # Only human-facing comments count; stage, label and other edits are routine.
             # Who a comment is for lives in its payload, so agent notes are filtered here.
             orchestrator_session_id = _orchestrator_session_id(session, project)
-            rows = [
-                (row, _note_audience(row, row.payload, orchestrator_session_id) == "human")
-                for row in session.scalars(
-                    select(event)
-                    .outerjoin(read, seen_marker)
-                    .where(unseen, event.kind.in_(NEW_COMMENT_KINDS))
+            comments = session.execute(
+                select(
+                    event.id,
+                    event.ticket_id,
+                    event.position,
+                    event.session_id,
+                    event.agent_id,
                 )
+                .outerjoin(read, seen_marker)
+                .where(unseen, event.kind.in_(NEW_COMMENT_KINDS))
+            ).all()
+            stated = self._stated_audiences(session, project, [row.id for row in comments])
+            rows = [
+                (
+                    row,
+                    (
+                        stated[row.id]
+                        or _author_audience(row.session_id, row.agent_id, orchestrator_session_id)
+                    )
+                    == "human",
+                )
+                for row in comments
             ]
             # An agent note posted while its session's ask was open is for the human too.
             asks_by_ticket = self._human_asks_by_ticket(

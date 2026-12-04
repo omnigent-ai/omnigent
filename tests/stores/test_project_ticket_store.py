@@ -1856,3 +1856,52 @@ def test_activity_sessions_reuse_one_statement_per_page_size(board):
     assert project_ticket_store._activity_sessions_statement(2) is (
         project_ticket_store._activity_sessions_statement(2)
     )
+
+
+def test_unseen_activity_reads_each_comments_payload_once(board, monkeypatch):
+    """Unread counts decode a comment's payload the first time only, with the same answers."""
+    from omnigent.stores import project_ticket_store as store_module
+
+    tickets, projects, project = board
+    projects.add_share(project.id, "bob", user_id="alice")
+    person = TicketActor("bob")
+    worker = TicketActor("alice", uuid4().hex, uuid4().hex)
+    ticket = tickets.create(project.id, CreateTicket(title="Long"), person)
+    # A long history: people's comments count, worker notes don't, a worker's note to the
+    # human does.
+    for n in range(120):
+        tickets.comment(project.id, ticket["id"], CommentOnTicket(text=f"person {n}"), person)
+        tickets.comment(project.id, ticket["id"], CommentOnTicket(text=f"note {n}"), worker)
+    for n in range(5):
+        tickets.comment(
+            project.id,
+            ticket["id"],
+            CommentOnTicket(text=f"for you {n}", audience="human"),
+            worker,
+        )
+    decoded: list[int] = []
+    real = store_module._stated_audience
+    monkeypatch.setattr(
+        store_module, "_stated_audience", lambda payload: decoded.append(1) or real(payload)
+    )
+    first = tickets.unseen_activity(project.id, [ticket["id"]], user_id="alice")
+    assert first[ticket["id"]]["new_comment_count"] == 125
+    assert len(decoded) == 245
+    again = tickets.unseen_activity(project.id, [ticket["id"]], user_id="alice")
+    assert again == first
+    assert len(decoded) == 245
+    # A new comment is the only payload read next time.
+    tickets.comment(project.id, ticket["id"], CommentOnTicket(text="one more"), person)
+    later = tickets.unseen_activity(project.id, [ticket["id"]], user_id="alice")
+    assert later[ticket["id"]]["new_comment_count"] == 126
+    assert len(decoded) == 246
+
+
+def test_only_a_comments_own_audience_is_kept_not_the_author_fallback():
+    """Comments without an audience of their own are judged by author on every read."""
+    from omnigent.stores import project_ticket_store as store_module
+
+    assert store_module._stated_audience({"audience": "human"}) == "human"
+    assert store_module._stated_audience({"audience": "agents"}) == "agents"
+    assert store_module._stated_audience({"audience": "elsewhere"}) is None
+    assert store_module._stated_audience({"text": "legacy comment"}) is None
