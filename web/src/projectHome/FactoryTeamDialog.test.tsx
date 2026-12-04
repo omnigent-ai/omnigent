@@ -415,7 +415,7 @@ describe("a role's session settings", () => {
         recorded.find(
           (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
         )?.path,
-      ).toContain("redact_owner_settings=true");
+      ).toBe(`${PROJECT}/identities?limit=100`);
       expect(
         within(dialog).getByText("Set by owner: Agent, Permission mode, Workspace."),
       ).toBeInTheDocument();
@@ -438,7 +438,7 @@ describe("a role's session settings", () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
       expect(await within(dialog).findByText(SETTINGS_NOTE)).toBeInTheDocument();
       const [patch] = writes(recorded);
-      expect(patch.path).toBe(`${PROJECT}/identities/${DESIGNER_ID}?redact_owner_settings=true`);
+      expect(patch.path).toBe(`${PROJECT}/identities/${DESIGNER_ID}`);
       expect(JSON.parse(patch.body!)).toEqual({
         session_overrides: {
           ...(!redacted && { permission_mode: "approve-for-me", workspace: "/work/design" }),
@@ -713,7 +713,7 @@ describe("a role's session settings", () => {
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
-    expect(writes(recorded)[0].path).toBe(`${PROJECT}/identities?redact_owner_settings=true`);
+    expect(writes(recorded)[0].path).toBe(`${PROJECT}/identities`);
     expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
       name: "PM",
       instructions: "",
@@ -796,7 +796,7 @@ describe("the Factory Team", () => {
     expect(writes(recorded)).toEqual([
       {
         method: "PATCH",
-        path: `${PROJECT}/identities/${DESIGNER_ID}?redact_owner_settings=true`,
+        path: `${PROJECT}/identities/${DESIGNER_ID}`,
         body: JSON.stringify({ instructions: "Own the layouts and the copy." }),
       },
     ]);
@@ -1317,12 +1317,12 @@ describe("the Factory Team", () => {
     expect(writes(recorded)).toEqual([
       {
         method: "PATCH",
-        path: `${PROJECT}/identities/orchestrator?redact_owner_settings=true`,
+        path: `${PROJECT}/identities/orchestrator`,
         body: JSON.stringify({ instructions: "Batch reviews daily." }),
       },
       {
         method: "POST",
-        path: `${PROJECT}/identities/${DESIGNER_ID}/retire?redact_owner_settings=true`,
+        path: `${PROJECT}/identities/${DESIGNER_ID}/retire`,
         body: JSON.stringify({ reason: "Design is done" }),
       },
       { method: "DELETE", path: `${PROJECT}/identities/${DESIGNER_ID}`, body: undefined },
@@ -1602,7 +1602,7 @@ describe("Factory routing and opt-in", () => {
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
     expect(writes(recorded)[0]).toEqual({
       method: "POST",
-      path: `${PROJECT}/identities/${DESIGNER_ID}/restore?redact_owner_settings=true`,
+      path: `${PROJECT}/identities/${DESIGNER_ID}/restore`,
       body: undefined,
     });
     await within(dialog).findByRole("button", { name: "Retire…" });

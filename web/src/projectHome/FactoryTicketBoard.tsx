@@ -25,6 +25,7 @@ import {
 } from "@/lib/factoryApi";
 import { endStages, stageOutcome } from "@/lib/factoryStages";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
+import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { useProjectComposerStore } from "./ProjectHomeHeader";
@@ -216,6 +217,14 @@ function FactoryProjectHome({
               access={teamAccess(owner, level)}
             />
           }
+          shareButton={
+            <FactoryShareButton
+              projectId={projectId}
+              projectName={projectName}
+              owner={owner}
+              level={level}
+            />
+          }
           overlayClearance={overlayClearance}
         />
         {composer}
@@ -251,6 +260,7 @@ function FactoryProjectHome({
 
 function FactoryTicketBoard({
   teamButton,
+  shareButton,
   projectId,
   projectName,
   stages,
@@ -262,6 +272,7 @@ function FactoryTicketBoard({
   projectName: string;
   stages: FactoryStage[];
   teamButton: ReactNode;
+  shareButton: ReactNode;
   searchQuery: string;
   selectedTicketId: string | null;
   overlayClearance?: string;
@@ -325,6 +336,7 @@ function FactoryTicketBoard({
           </Button>
         )}
         {teamButton}
+        {shareButton}
       </div>
       <div
         role="region"

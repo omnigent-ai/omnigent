@@ -34,8 +34,10 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -93,6 +95,9 @@ from omnigent.stores.space_store import (
 _log = logging.getLogger(__name__)
 
 MAX_HTML_BYTES = 1024 * 1024
+# Verified published revisions, kept per process: each data call would otherwise re-read and
+# re-hash its revision. Bounded by the canonical size of the entries.
+MAX_VERIFIED_REVISION_BYTES = 8 * 1024 * 1024
 MAX_NAMESPACE_ENTRIES = 1024
 MAX_COLLECTIONS = 16
 MAX_COLLECTION_IDENTITIES = 128
@@ -231,6 +236,43 @@ def canonical_bytes(value: Any) -> bytes:
         raise InvalidInput("Expected a finite JSON value") from exc
 
 
+# Canonical JSON of each verified revision; a hit parses a fresh object, never a shared one.
+_verified_revisions: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
+_verified_revision_bytes = 0
+_verified_revisions_lock = threading.Lock()
+
+
+def _verified_revision(space_id: str, revision_id: str, digest: str) -> dict | None:
+    """A revision already checked against this digest. The key names the space, the revision and
+    the digest the publication names, so a republish or another space never matches it."""
+    key = (space_id, revision_id, digest)
+    with _verified_revisions_lock:
+        content = _verified_revisions.get(key)
+        if content is None:
+            return None
+        _verified_revisions.move_to_end(key)
+    return json.loads(content)
+
+
+def _remember_verified_revision(
+    space_id: str, revision_id: str, digest: str, content: bytes
+) -> None:
+    global _verified_revision_bytes
+    size = len(content)
+    if size > MAX_VERIFIED_REVISION_BYTES:
+        return
+    key = (space_id, revision_id, digest)
+    with _verified_revisions_lock:
+        previous = _verified_revisions.pop(key, None)
+        if previous is not None:
+            _verified_revision_bytes -= len(previous)
+        _verified_revisions[key] = content
+        _verified_revision_bytes += size
+        while _verified_revision_bytes > MAX_VERIFIED_REVISION_BYTES:
+            _, evicted = _verified_revisions.popitem(last=False)
+            _verified_revision_bytes -= len(evicted)
+
+
 def _requested_by(value: Any) -> str | None:
     """Who asked for a ledger entry, or ``None`` for one that doesn't say."""
     requester = value.get("requested_by") if isinstance(value, dict) else None
@@ -330,8 +372,10 @@ def _frontend_input(
     body: dict,
 ) -> tuple[str, list[str], dict, str | None, list[dict], list[dict], dict | None]:
     html = body.get("html")
-    if not isinstance(html, str) or not html.strip() or len(html.encode()) > MAX_HTML_BYTES:
-        raise InvalidInput("Frontend HTML must be non-empty and at most 1 MiB")
+    if not isinstance(html, str) or not html.strip():
+        raise InvalidInput("html is required: send the page's HTML as a non-empty string")
+    if len(html.encode()) > MAX_HTML_BYTES:
+        raise InvalidInput("html is too large: the page can be at most 1 MiB")
     if type(body.get("sdk_version")) is not int or body["sdk_version"] != 1:
         raise InvalidInput("Only SDK version 1 is supported")
     capabilities = body.get("capabilities", [])
@@ -1842,9 +1886,13 @@ class SpaceService:
                 raise InvalidInput("Give html or edits with base_revision_id, not both")
             derived = {field: base[field] for field in _REVISION_FIELDS if field in base}
             derived.update({field: body[field] for field in _REVISION_FIELDS if field in body})
-            derived["html"] = (
-                body["html"] if "html" in body else _apply_edits(base["html"], body.get("edits"))
-            )
+            if "html" in body:
+                derived["html"] = body["html"]
+            elif "edits" in body:
+                derived["html"] = _apply_edits(base["html"], body["edits"])
+            else:
+                # Only metadata changes (guide, constraints, actions, ...): the page carries over.
+                derived["html"] = base["html"]
             body = derived
         elif "edits" in body:
             raise InvalidInput("edits need base_revision_id, the revision they change")
@@ -1988,7 +2036,17 @@ class SpaceService:
         if can_land:
             self._promote_draft(space, revision)
         if expected is None:
-            store.create("publication", "current", value, operation_id, self.viewer.user_id)
+            try:
+                store.create("publication", "current", value, operation_id, self.viewer.user_id)
+            except Conflict as exc:
+                if exc.reason != "already_exists":
+                    raise
+                raise Conflict(
+                    "The space is already published. To publish a new revision, pass the "
+                    "version from sys_space_get as if_version.",
+                    reason="already_exists",
+                    current_version=exc.current_version,
+                ) from exc
         else:
             store.replace(
                 "publication", "current", value, expected, operation_id, self.viewer.user_id
@@ -2016,13 +2074,18 @@ class SpaceService:
         revision_id = publication["value"]["revision_id"]
         if requested_revision is not None and requested_revision != revision_id:
             raise FrontendRevisionChanged(revision_id)
-        try:
-            revision = self._frontend(space, revision_id, drafts=False)
-        except NotFound:
-            # Publishing copies the revision into code/ before naming it.
-            raise CorruptData("The published revision is missing") from None
-        if hashlib.sha256(canonical_bytes(revision)).hexdigest() != publication["value"]["digest"]:
-            raise CorruptData("Published frontend content changed outside the space service")
+        digest = publication["value"]["digest"]
+        revision = _verified_revision(space.id, revision_id, digest)
+        if revision is None:
+            try:
+                revision = self._frontend(space, revision_id, drafts=False)
+            except NotFound:
+                # Publishing copies the revision into code/ before naming it.
+                raise CorruptData("The published revision is missing") from None
+            content = canonical_bytes(revision)
+            if hashlib.sha256(content).hexdigest() != digest:
+                raise CorruptData("Published frontend content changed outside the space service")
+            _remember_verified_revision(space.id, revision_id, digest, content)
         approved = publication["value"].get("approved_capabilities", [])
         if not isinstance(approved, list) or any(not isinstance(item, str) for item in approved):
             raise CorruptData("Published capabilities are invalid")
@@ -2519,9 +2582,11 @@ class SpaceService:
         if not isinstance(version, str) or len(version) > 2048:
             raise InvalidInput("A valid expected version is required")
         store = self._ledger(space)
+        if store.get("actions", record_id) is None:
+            raise NotFound("The action does not exist or was deleted")
         current = store.get_version("actions", record_id, version)
         if current is None:
-            raise NotFound("The action was deleted")
+            raise NotFound("That version of the action does not exist; read the action again")
         # An action runs in its requester's space session, with their access: another
         # person's session (even the owner's) may read it but not take it on.
         if not _requested_by_viewer(current.value, self.viewer):
@@ -2589,7 +2654,11 @@ class SpaceService:
         collection = _identifier(params.get("collection"), "collection")
         schema = revision["collections"].get(collection)
         if schema is None:
-            raise InvalidInput("Collection is not declared by the published space")
+            declared = ", ".join(sorted(revision["collections"])) or "none"
+            raise InvalidInput(
+                f"Collection {collection} is not declared by the published space; its "
+                f"collections are: {declared}"
+            )
         scopes = revision.get("collection_scopes", {})
         viewer_scope = collection in scopes
         # Anyone who can read the space keeps their own records of a viewer collection.
