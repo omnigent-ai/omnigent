@@ -160,7 +160,8 @@ def test_worker_leases_are_exclusive_and_keep_their_state(
     clock.now += retention + 61
     pauses: list[float] = []
     assert run_purge(store, holder="cleanup", sleep=pauses.append) == 2
-    assert pauses == [Pacing().pause_seconds]
+    # The full abandoned-lease batch and the retirement scan each pause.
+    assert pauses == [Pacing().pause_seconds] * 2
     assert run_sweep(store, holder="cleanup", sleep=_no_sleep) == 0
     with get_or_create_engine(db_uri).connect() as connection:
         assert list(connection.execute(sa.select(table.id)).scalars()) == [
@@ -1152,8 +1153,13 @@ def test_sweep_resumes_saved_state_with_old_queue_keys(
     claims_complete: bool,
     queue_complete: bool,
 ) -> None:
+    project = "2" * 32
     store.put_doc(project, "note", "orphan", {"v": 1})
+    project_cursor = [0, 0, "1" * 32]
+    claim_cursor = ["slack_channel", 4, b"C0BEFORE".hex()]
     state = {
+        "cursor": project_cursor,
+        "claims_after": claim_cursor,
         "projects_complete": projects_complete,
         "claims_complete": claims_complete,
         "queue_after": [0, 100, "f" * 32],
@@ -1162,21 +1168,29 @@ def test_sweep_resumes_saved_state_with_old_queue_keys(
     assert store.acquire_lease("sweep", "previous-worker", 60, state=state) == state
     store.release_lease("sweep", "previous-worker")
     discovered, checked = [], []
-    discover, check = store.deleted_projects, store.next_claim_workspace
+    discover, check = store.deleted_projects, store.sweep_claims
 
     def projects(after: Any) -> Any:
         discovered.append(after)
         return discover(after)
 
     def claims(*args: Any) -> Any:
-        checked.append(args)
+        checked.append((current_workspace_id(), *args))
         return check(*args)
 
     monkeypatch.setattr(store, "deleted_projects", projects)
-    monkeypatch.setattr(store, "next_claim_workspace", claims)
+    monkeypatch.setattr(store, "sweep_claims", claims)
     assert run_sweep(store, holder="worker", sleep=_no_sleep) == (0 if projects_complete else 3)
     assert bool(discovered) is not projects_complete
     assert bool(checked) is not claims_complete
+    if not projects_complete:
+        assert discovered[0] == project_cursor
+    if not claims_complete:
+        assert checked[0] == (
+            claim_cursor[1],
+            claim_cursor[0],
+            claim_cursor[2],
+        )
     # A completed pass removes the old state; the next pass starts from the beginning.
     assert store.acquire_lease("sweep", "next-worker", 60) == {}
     store.release_lease("sweep", "next-worker", completed=True)
@@ -1201,3 +1215,108 @@ def test_purge_still_removes_leftover_dead_letter_documents(
         )
     assert run_purge(store, holder="worker", sleep=_no_sleep) == 1
     assert _docs(db_uri, project, kinds.DEAD_LETTER_KIND_CODE) == {}
+
+
+def test_purge_retires_leftover_queue_rows_and_keeps_live_leases(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
+    queue = SqlBetaFactoryQueue
+    for workspace in (-3, 0, 7):
+        with workspace_scope(workspace):
+            assert store.acquire_lease("live-worker", "holder", 60) == {}
+        with store._engine.begin() as connection:
+            for code in (-1, 100):
+                connection.execute(
+                    sa.insert(queue).values(
+                        workspace_id=workspace,
+                        queue=code,
+                        id=uuid.uuid4().hex,
+                        project_id=project,
+                        due_at=int(clock.now),
+                        lease_until=int(clock.now) + 3600,
+                        attempts=3,
+                        payload=(
+                            {"v": 1}
+                            if code == 100
+                            else sa.type_coerce(b"unreadable retired payload", sa.LargeBinary)
+                        ),
+                        created_at=int(clock.now),
+                    )
+                )
+    live = (
+        sa.select(
+            queue.workspace_id,
+            queue.due_at,
+            queue.lease_until,
+            sa.type_coerce(queue.payload, sa.LargeBinary),
+        )
+        .where(queue.queue == 0, queue.id == beta_store._lease_id("live-worker"))
+        .order_by(queue.workspace_id)
+    )
+    with store._engine.connect() as connection:
+        before = connection.execute(live).all()
+    retire = store.retire_queue_rows
+    elapsed, pages, reads = [0.0], [], []
+
+    def retire_page(after: Any = None) -> beta_store.PurgeBatch:
+        with recorded_statements(engines=[store._engine]) as statements:
+            result = retire(after)
+        page_reads = [sql for sql in statements if sql.startswith("SELECT")]
+        assert len(page_reads) == 1
+        sql = page_reads[0]
+        assert "LIMIT" in sql and "payload" not in sql and "project_id" not in sql
+        assert "!=" not in sql and "NOT IN" not in sql
+        assert (
+            "ORDER BY beta_factory_queue.workspace_id, "
+            "beta_factory_queue.queue, beta_factory_queue.id" in sql
+        )
+        if after is not None:
+            if store._engine.dialect.name == "mysql":
+                assert "WHERE beta_factory_queue.workspace_id >" in sql
+            else:
+                assert (
+                    "WHERE (beta_factory_queue.workspace_id, "
+                    "beta_factory_queue.queue, beta_factory_queue.id) >" in sql
+                )
+        else:
+            assert "WHERE" not in sql
+        if store._engine.dialect.name == "mysql":
+            assert "FORCE INDEX (PRIMARY)" in sql
+        assert result.deleted <= result.scanned <= beta_store.DELETE_BATCH
+        reads.append(sql)
+        pages.append((after, result))
+        elapsed[0] += 1
+        return result
+
+    monkeypatch.setattr(store, "retire_queue_rows", retire_page)
+    pauses, deleted = [], 0
+    for _ in range(10):
+        deleted += run_purge(
+            store,
+            holder="worker",
+            pacing=Pacing(budget_seconds=1),
+            monotonic=lambda: elapsed[0],
+            sleep=pauses.append,
+        )
+        saved = store.acquire_lease("purge", "inspect", 60)
+        assert saved is not None
+        if not saved:
+            store.release_lease("purge", "inspect", completed=True)
+            break
+        assert saved["retired_queue_after"] == pages[-1][1].cursor
+        assert "cursor" in saved
+        store.release_lease("purge", "inspect")
+    else:
+        pytest.fail("retired queue walk never completed")
+    assert deleted == 6 and pauses
+    assert any(result.scanned > result.deleted for _, result in pages)
+    assert pages[0][0] is None and pages[1][0] == pages[0][1].cursor
+    with store._engine.connect() as connection:
+        assert connection.execute(live).all() == before
+        assert set(connection.execute(sa.select(queue.queue)).scalars()) == {0}
+    for sql in reads[:2]:
+        print(f"RETIRED_QUEUE_SQL {store._engine.dialect.name}\n{sql}\nEND_RETIRED_QUEUE_SQL")

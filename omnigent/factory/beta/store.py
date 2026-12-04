@@ -1529,6 +1529,48 @@ class SqlAlchemyBetaFactoryStore:
             self._purge_worker_leases,
         ]
 
+    def retire_queue_rows(self, after: Any = None) -> PurgeBatch:
+        """Retire non-lease rows from one primary-key page, without opening payloads.
+
+        Every row read counts toward the bound, including code-0 leases that are
+        kept. The purge saves the returned cursor separately from its document cursor.
+        """
+        queue = SqlBetaFactoryQueue
+        key = (queue.workspace_id, queue.queue, queue.id)
+        page = (
+            select(*key)
+            .prefix_with(_HINT, dialect="mysql")
+            .with_hint(queue, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+            .order_by(*key)
+            .limit(DELETE_BATCH)
+            .with_for_update()
+        )
+        if (
+            isinstance(after, list)
+            and len(after) == 3
+            and type(after[0]) is int
+            and -(2**63) <= after[0] < 2**63
+            and type(after[1]) is int
+            and -(2**15) <= after[1] < 2**15
+            and isinstance(after[2], str)
+        ):
+            try:
+                cursor = (after[0], after[1], _project(after[2]))
+            except BetaStoreError:
+                pass
+            else:
+                page = page.where(keyset_after(self._engine.dialect.name, key, cursor))
+
+        def write(session: Session) -> PurgeBatch:
+            rows = [tuple(row) for row in session.execute(page)]
+            retired = [row for row in rows if row[1] != LEASE_QUEUE_CODE]
+            if retired:
+                session.execute(delete(queue).where(tuple_(*key).in_(retired)))
+            cursor = list(rows[-1]) if len(rows) == DELETE_BATCH else None
+            return PurgeBatch(len(retired), len(rows), cursor)
+
+        return self._write("retire_work_queue_rows", write)
+
     def _purge_worker_leases(self) -> int:
         """Delete abandoned default-workspace leases through the queue's due-time index."""
         leases, now = SqlBetaFactoryQueue, int(self._clock())

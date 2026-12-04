@@ -13,7 +13,7 @@ import pytest
 import sqlalchemy as sa
 
 from omnigent.db import envelope
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryQueue
 from omnigent.db.db_models import SqlProject, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory import background
@@ -454,6 +454,14 @@ def test_damaged_workspace_counters_do_not_stop_claim_renewals(
         row[1] == b"\x01\x00not a compression frame" for row in rows if row.workspace_id == 4
     )
 
+    with store._engine.connect() as connection:
+        assert (
+            connection.execute(
+                sa.select(SqlBetaFactoryQueue.id).where(*beta_store._lease_pk("sweep"))
+            ).first()
+            is None
+        )
+
 
 @pytest.mark.parametrize("down", [None, "decrypt", "encrypt", "create", "enter"])
 def test_a_workspace_that_can_t_be_opened_doesn_t_hold_up_the_others(
@@ -529,6 +537,7 @@ def test_a_workspace_that_can_t_be_opened_doesn_t_hold_up_the_others(
     def release_without_principal(*args: Any, **kwargs: Any) -> Any:
         assert principal.get() is None
         assert beta_store.current_workspace_id() == 0
+        assert kwargs.get("completed") is True
         lease_operations.append("release")
         return release(*args, **kwargs)
 
