@@ -195,6 +195,8 @@ def test_open_asks_read_in_chunks_give_the_same_answers_and_one_statement_per_ch
     """Chunked prefetches return what one query does, one more statement per extra chunk."""
     tickets, _, project = board
     _add_open_asks(tickets, project, 7)
+    # Each read counts a fresh lane build, not a page kept from the one before.
+    monkeypatch.setattr(project_ticket_store, "_LANE_BUILD_TTL_S", 0)
 
     def reads() -> tuple[int, int, dict, dict]:
         lane_statements, lane = _statements_for(
@@ -1905,3 +1907,100 @@ def test_only_a_comments_own_audience_is_kept_not_the_author_fallback():
     assert store_module._stated_audience({"audience": "agents"}) == "agents"
     assert store_module._stated_audience({"audience": "elsewhere"}) is None
     assert store_module._stated_audience({"text": "legacy comment"}) is None
+
+
+def _count_lane_builds(monkeypatch) -> list[int]:
+    builds: list[int] = []
+    real = ProjectTicketStore._stage_rows
+
+    def counted(self, *args, **kwargs):
+        builds.append(1)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(ProjectTicketStore, "_stage_rows", counted)
+    return builds
+
+
+def test_members_share_one_lane_build_until_a_ticket_write(board, monkeypatch):
+    """One build serves every member; a write, a removed member and per-viewer marks stay exact."""
+    tickets, projects, project = board
+    projects.add_share(project.id, "carol", user_id="alice")
+    alice, carol = TicketActor("alice"), TicketActor("carol")
+    first = tickets.create(project.id, CreateTicket(title="One"), alice)
+    tickets.comment(project.id, first["id"], CommentOnTicket(text="From Alice"), alice)
+    builds = _count_lane_builds(monkeypatch)
+
+    owner_page = tickets.list(project.id, user_id="alice")
+    member_page = tickets.list(project.id, user_id="carol")
+    assert member_page == owner_page and len(builds) == 1
+    # Each viewer's seen marks are their own, read beside the shared page.
+    unseen = {
+        who: tickets.unseen_activity(project.id, [first["id"]], user_id=who)[first["id"]]
+        for who in ("alice", "carol")
+    }
+    assert unseen["alice"]["new_comment_count"] == 0
+    assert unseen["carol"]["new_comment_count"] == 1
+    # A caller annotating its copy, as the route does, changes nobody else's.
+    member_page["data"][0]["agents"] = ["mine"]
+    member_page["data"].clear()
+    assert "agents" not in tickets.list(project.id, user_id="alice")["data"][0]
+    assert len(builds) == 1
+
+    # A comment is a ticket write: the next read is rebuilt and shows it.
+    tickets.comment(project.id, first["id"], CommentOnTicket(text="From Carol"), carol)
+    rebuilt = tickets.list(project.id, user_id="alice")
+    assert len(builds) == 2
+    assert rebuilt["data"][0]["latest_comment"]["text"] == "From Carol"
+
+    # A member removed from the project is refused at once, though the page is kept.
+    projects.remove_share(project.id, "carol", user_id="alice")
+    with pytest.raises(OmnigentError):
+        tickets.list(project.id, user_id="carol")
+    assert tickets.list(project.id, user_id="alice") == rebuilt and len(builds) == 2
+
+
+def test_a_lane_built_across_a_write_or_past_its_time_limit_is_read_again(board, monkeypatch):
+    tickets, _, project = board
+    owner = TicketActor("alice")
+    tickets.create(project.id, CreateTicket(title="One"), owner)
+    builds = _count_lane_builds(monkeypatch)
+    real = project_ticket_store._ticket_version
+    calls: list[int] = []
+
+    def write_during_first_build(workspace_id, project_id):
+        version = real(workspace_id, project_id)
+        if not calls:
+            # Another request's write commits after this read took its version.
+            project_ticket_store._bump_ticket_version(workspace_id, project_id)
+        calls.append(version)
+        return version
+
+    monkeypatch.setattr(project_ticket_store, "_ticket_version", write_during_first_build)
+    tickets.list(project.id, user_id="alice")
+    tickets.list(project.id, user_id="alice")
+    assert len(builds) == 2  # the first build wasn't kept
+    tickets.list(project.id, user_id="alice")
+    assert len(builds) == 2  # the second was
+
+    later = time.monotonic() + project_ticket_store._LANE_BUILD_TTL_S + 1
+    monkeypatch.setattr(project_ticket_store.time, "monotonic", lambda: later)
+    tickets.list(project.id, user_id="alice")
+    assert len(builds) == 3
+
+
+def test_owner_filtered_and_dated_lanes_are_kept_apart(board, monkeypatch):
+    tickets, projects, project = board
+    projects.add_share(project.id, "carol", user_id="alice")
+    tickets.create(project.id, CreateTicket(title="Alice's"), TicketActor("alice"))
+    tickets.create(project.id, CreateTicket(title="Carol's"), TicketActor("carol"))
+    builds = _count_lane_builds(monkeypatch)
+
+    titles = {
+        who: [t["title"] for t in tickets.list(project.id, user_id=who, owned_by=who)["data"]]
+        for who in ("alice", "carol")
+    }
+    assert titles == {"alice": ["Alice's"], "carol": ["Carol's"]} and len(builds) == 2
+    # A dated read isn't kept, since its window moves with every call.
+    tickets.list(project.id, user_id="alice", updated_since=0)
+    tickets.list(project.id, user_id="alice", updated_since=0)
+    assert len(builds) == 4

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import builtins
+import hashlib
 import re
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -28,6 +30,7 @@ from sqlalchemy import (
     union_all,
     update,
 )
+from sqlalchemy import event as orm_event
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -585,6 +588,75 @@ def _stated_audience(payload: dict[str, Any]) -> str | None:
     return audience if audience in ("human", "agents") else None
 
 
+# A lane page depends only on the project's tickets and board, not on which member reads
+# it, so one build serves every member until a ticket write. Each entry is
+# (version, expires_at, page); the time limit bounds staleness from other server processes.
+_LANE_BUILDS_MAX = 512
+_LANE_BUILD_TTL_S = 3.0
+_lane_builds: OrderedDict[tuple[Any, ...], tuple[int, float, dict[str, Any]]] = OrderedDict()
+# (workspace, project) -> committed ticket writes this process has seen.
+_ticket_versions: dict[tuple[int, str], int] = {}
+_lane_lock = threading.Lock()
+_VERSION_BUMPS = "project_ticket_version_bumps"
+
+
+def _ticket_version(workspace_id: int, project_id: str) -> int:
+    with _lane_lock:
+        return _ticket_versions.get((workspace_id, project_id), 0)
+
+
+def _bump_ticket_version(workspace_id: int, project_id: str) -> None:
+    with _lane_lock:
+        key = (workspace_id, project_id)
+        _ticket_versions[key] = _ticket_versions.get(key, 0) + 1
+
+
+def _after_commit_bump(session: Session) -> None:
+    for workspace_id, project_id in session.info.pop(_VERSION_BUMPS, set()):
+        _bump_ticket_version(workspace_id, project_id)
+
+
+def _drop_bumps(session: Session) -> None:
+    session.info.pop(_VERSION_BUMPS, None)
+
+
+def _bump_on_commit(session: Session, workspace_id: int, project_id: str) -> None:
+    """Mark the project's kept lane pages stale now and again once this write commits."""
+    if "project_ticket_version_listener" not in session.info:
+        session.info["project_ticket_version_listener"] = True
+        orm_event.listen(session, "after_commit", _after_commit_bump)
+        orm_event.listen(session, "after_rollback", _drop_bumps)
+    session.info.setdefault(_VERSION_BUMPS, set()).add((workspace_id, project_id))
+    _bump_ticket_version(workspace_id, project_id)
+
+
+def _copy_page(page: dict[str, Any]) -> dict[str, Any]:
+    """A page callers may annotate: its rows are fresh dicts over shared, unmodified values."""
+    return {**page, "data": [dict(row) for row in page["data"]]}
+
+
+def _kept_lane(key: tuple[Any, ...], version: int) -> dict[str, Any] | None:
+    with _lane_lock:
+        kept = _lane_builds.get(key)
+        if kept is None or kept[0] != version or kept[1] <= time.monotonic():
+            return None
+        _lane_builds.move_to_end(key)
+        page = kept[2]
+    return _copy_page(page)
+
+
+def _keep_lane(key: tuple[Any, ...], version: int, page: dict[str, Any]) -> None:
+    """Keep *page* for other members unless a ticket write landed while it was built."""
+    kept = _copy_page(page)
+    with _lane_lock:
+        if _ticket_versions.get((key[0], key[1]), 0) != version:
+            return
+        _lane_builds[key] = (version, time.monotonic() + _LANE_BUILD_TTL_S, kept)
+        _lane_builds.move_to_end(key)
+        while len(_lane_builds) > _LANE_BUILDS_MAX:
+            _lane_builds.popitem(last=False)
+
+
 # The activity-sessions read for each ticket count, built once and reused with new values:
 # building and keying a union of up to a page of subqueries cost more than running it.
 _activity_sessions_statements: dict[tuple[int, int], Any] = {}
@@ -1014,6 +1086,7 @@ class ProjectTicketStore:
         else:
             state = NOTIFICATION_DIGEST
         created_at = now_epoch()
+        _bump_on_commit(session, project.workspace_id, project.id)
         session.add(
             SqlProjectTicketEvent(
                 workspace_id=project.workspace_id,
@@ -2170,11 +2243,25 @@ class ProjectTicketStore:
         or edit) was at or after that Unix time, in any stage, completed ones included.
         """
         limit = max(1, min(limit, TICKET_PAGE_MAX))
+        workspace_id = current_workspace_id()
+        # Read before the transaction starts, so a write committed after this point either
+        # shows in the rows read below or changes the version, and the page isn't kept.
+        shareable = ticket_ids is None and updated_since is None
+        version = _ticket_version(workspace_id, _identifier(project_id)) if shareable else 0
+        key: tuple[Any, ...] | None = None
         with self._session("list_tickets") as session:
+            # The caller's own access is checked on every read, kept page or not.
             project = self._project(session, project_id, user_id)
             configuration = _stages(project)
             if stage_id is not None:
                 _stage(configuration, stage_id)
+            if shareable:
+                board = hashlib.blake2b((project.config or "").encode(), digest_size=16).digest()
+                key = (workspace_id, project.id, project.user_id, board)
+                key += (stage_id, after, limit, owned_by)
+                kept = _kept_lane(key, version)
+                if kept is not None:
+                    return kept
             rows = self._stage_rows(
                 session,
                 project,
@@ -2219,7 +2306,9 @@ class ProjectTicketStore:
                     if page["has_more"]
                     else len(page["data"])
                 )
-            return page
+        if key is not None:
+            _keep_lane(key, version, page)
+        return page
 
     def search(
         self,
