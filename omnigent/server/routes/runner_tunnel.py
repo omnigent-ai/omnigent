@@ -33,6 +33,7 @@ from omnigent.errors import ErrorCategory, ErrorCode, ErrorImpact, ErrorPhase, O
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runner.transports.ws_tunnel.diagnostics import (
     TunnelDiagnosticAttrs,
+    log_keepalive_rtt,
     silence_source,
 )
 from omnigent.runner.transports.ws_tunnel.frames import (
@@ -1002,11 +1003,7 @@ async def _receive_loop(
             if isinstance(resp_frame, PongFrame):
                 session.diagnostics.app_pong_received(resp_frame.ts)
                 # Any frame (including pong) renews the tunnel's liveness.
-                _logger.debug(
-                    "runner %s tunnel keepalive: pong rtt=%dms",
-                    runner_id,
-                    int(time.time() * 1000) - resp_frame.ts,
-                )
+                log_keepalive_rtt(_logger, "runner", runner_id, resp_frame.ts)
                 # Gates managed-sandbox refreshes on the runner's own report.
                 managed_host_keepalive.record_pong(runner_id, resp_frame.keep_warm)
                 continue

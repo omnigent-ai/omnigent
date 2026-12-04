@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from dataclasses import dataclass
 from typing import cast
@@ -344,3 +345,20 @@ def test_silence_source_blames_a_local_stall_only_when_it_covers_the_silence(
     """A tunnel timeout is a local fault only when this loop was stalled for it."""
     attrs = cast(TunnelDiagnosticAttrs, {"loop_lag_s": loop_lag_s})
     assert silence_source(silent_s, attrs) == expected
+
+
+@pytest.mark.parametrize(
+    ("rtt_ms", "level"), [(999, logging.DEBUG), (1000, logging.INFO), (5000, logging.INFO)]
+)
+def test_a_keepalive_round_trip_is_logged_at_info_only_when_slow(
+    rtt_ms: int, level: int, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(diagnostics_module.time, "time", lambda: 100.0)
+    logger = logging.getLogger("tests.keepalive")
+    with caplog.at_level(logging.DEBUG, logger="tests.keepalive"):
+        assert (
+            diagnostics_module.log_keepalive_rtt(logger, "host", "h1", 100_000 - rtt_ms) == rtt_ms
+        )
+    [record] = caplog.records
+    assert record.levelno == level
+    assert record.getMessage() == f"host h1 tunnel keepalive: pong rtt={rtt_ms}ms"

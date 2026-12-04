@@ -27,6 +27,23 @@ _MAX_TRACKED_PINGS = 8
 _LOCAL_STALL_SLACK_S = 35.0
 
 
+#: A tunnel keepalive round trip at least this slow is logged at INFO; quicker ones at DEBUG.
+SLOW_KEEPALIVE_RTT_MS = 1000
+
+
+def log_keepalive_rtt(logger: logging.Logger, peer: str, peer_id: str, ping_ts_ms: int) -> int:
+    """
+    Log a tunnel keepalive's round trip and return it in milliseconds.
+
+    :param peer: ``"runner"`` or ``"host"``, as the line names it.
+    :param ping_ts_ms: Epoch milliseconds the server stamped on the ping.
+    """
+    rtt_ms = int(time.time() * 1000) - ping_ts_ms
+    level = logging.INFO if rtt_ms >= SLOW_KEEPALIVE_RTT_MS else logging.DEBUG
+    logger.log(level, "%s %s tunnel keepalive: pong rtt=%dms", peer, peer_id, rtt_ms)
+    return rtt_ms
+
+
 class TunnelKeepaliveSettings(TypedDict, total=False):
     """Only budgets observable on this end of the connection."""
 

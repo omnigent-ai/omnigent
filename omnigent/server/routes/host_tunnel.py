@@ -83,7 +83,7 @@ from omnigent.host.frames import (
     encode_host_frame,
 )
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
-from omnigent.runner.transports.ws_tunnel.diagnostics import silence_source
+from omnigent.runner.transports.ws_tunnel.diagnostics import log_keepalive_rtt, silence_source
 from omnigent.runner.transports.ws_tunnel.frames import (
     PingFrame,
     PongFrame,
@@ -900,14 +900,8 @@ async def _receive_loop(
                 continue
             if isinstance(runner_frame, PongFrame):
                 conn.diagnostics.app_pong_received(runner_frame.ts)
-                # Host-tunnel keepalive round-trip. DEBUG because pings are
-                # frequent — opt in via log level. ``ts`` is epoch-ms stamped
-                # when the server pinged, so now - ts is the daemon round-trip.
-                _logger.debug(
-                    "host %s tunnel keepalive: pong rtt=%dms",
-                    host_id,
-                    int(time.time() * 1000) - runner_frame.ts,
-                )
+                # Pings are frequent, so only a slow round trip is logged at INFO.
+                log_keepalive_rtt(_logger, "host", host_id, runner_frame.ts)
                 continue
             _logger.warning(
                 "Host %s sent unexpected runner frame; dropping: kind=%s",
