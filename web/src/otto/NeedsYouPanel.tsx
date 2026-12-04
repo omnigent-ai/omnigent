@@ -11,6 +11,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Link } from "@/lib/routing";
+import { ApiError } from "@/lib/sessionsApi";
 import { relativeTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 import type { NeedsYouItem, NeedsYouKind, SnoozeChoice } from "./ottoApi";
@@ -94,7 +95,9 @@ function NeedsYouRow({ item, nowMs }: { item: NeedsYouItem; nowMs: number }) {
       </div>
       {snooze.isError && (
         <p role="alert" className="pl-3.5 text-sm text-destructive">
-          Couldn't snooze this. Try again.
+          {snooze.error instanceof ApiError && snooze.error.status === 409
+            ? "Too many items are snoozed. Let one come back first."
+            : "Couldn't snooze this. Try again."}
         </p>
       )}
     </li>

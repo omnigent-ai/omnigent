@@ -14,6 +14,7 @@ import {
   sendToOtto,
   snoozeNeedsYou,
 } from "@/otto/ottoApi";
+import { ApiError } from "@/lib/sessionsApi";
 import { useAppWindowFocused } from "@/lib/windowFocus";
 import { renderWithOtto } from "@/otto/testUtils";
 import { OttoPage } from "./OttoPage";
@@ -266,6 +267,21 @@ describe("Needs you", () => {
     await user.click(await screen.findByRole("menuitem", { name: "For an hour" }));
     await waitFor(() =>
       expect(snoozeNeedsYou).toHaveBeenCalledWith("T-14", expect.any(Date), "hour"),
+    );
+  });
+
+  it("says so when too many items are already snoozed", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listNeedsYou).mockResolvedValue({ items: [needsYou("T-14")], hasMore: false });
+    vi.mocked(snoozeNeedsYou).mockRejectedValue(
+      new ApiError("Too many items are snoozed; let one come back first", 409, "conflict"),
+    );
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const item = await screen.findByRole("listitem", { name: "Choose T-14" });
+    await user.click(within(item).getByRole("button", { name: "Not now" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Until tomorrow" }));
+    expect(await within(item).findByRole("alert")).toHaveTextContent(
+      "Too many items are snoozed. Let one come back first.",
     );
   });
 
