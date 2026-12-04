@@ -17,18 +17,15 @@ dedicated server with the ``spaces`` feature on; no LLM runs.
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator
 from datetime import UTC, datetime
 
 import httpx
 import pytest
 from playwright.sync_api import FrameLocator, Page, expect
 
-from tests._helpers.compat import compat_server_cwd, server_executable, server_pythonpath
-from tests._helpers.live_server import isolated_local_server
 from tests._helpers.polling import poll_until
 from tests._helpers.session import post_session_bundle
-from tests.e2e_ui.conftest import _BUILD_OUTPUT, _REPO_ROOT, _build_hello_world_bundle
+from tests.e2e_ui.conftest import _build_hello_world_bundle
 
 _APPROVAL_CARD = '[data-testid="approval-card"]'
 _FORM = '[data-testid="ask-user-question-form"]'
@@ -40,23 +37,6 @@ _PERMISSION_TITLE = "Push the release branch"
 _FORMAT_QUESTION = "Which format should the export use?"
 _FLAG_QUESTION = "Ship it behind a flag?"
 _UI_MS = 20_000
-
-
-@pytest.fixture(scope="module")
-def spaces_server(built_spa: None, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Run a server with ``OMNIGENT_FEATURES=spaces`` and yield its URL."""
-    with isolated_local_server(
-        tmp_path_factory.mktemp("spaces_server"),
-        env={
-            "OMNIGENT_FEATURES": "spaces",
-            "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
-            "PYTHONPATH": server_pythonpath(_REPO_ROOT),
-        },
-        executable=server_executable(),
-        cwd=compat_server_cwd(),
-        health_timeout=180.0,
-    ) as base_url:
-        yield base_url
 
 
 def _session(base: str) -> str:
@@ -214,7 +194,8 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
     space_id = _create_where_was_i(page, base)
     _seed_scan(base, space_id, question_id, permission_id)
     page.goto(f"{base}/space/{space_id}")
-    frame = page.frame_locator("iframe[sandbox]")
+    # The space document sits inside the host document that carries its frame policy.
+    frame = page.frame_locator("iframe[sandbox]").frame_locator("iframe[sandbox]")
     expect(frame.get_by_text(_QUESTION_TITLE).first).to_be_visible(timeout=_UI_MS)
 
     # Live status asks once whether the space may see the viewer's sessions.

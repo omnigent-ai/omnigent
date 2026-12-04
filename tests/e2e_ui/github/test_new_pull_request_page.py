@@ -10,6 +10,8 @@ the PR in a sidebar tab. A push while Changes is open keeps the previous push's 
 Outdated, until the new ones load. With ``pull_requests_v2`` off, the same host's session shows
 the classic page in the tabs sidebar. On a server with sidebar v2 and Pull Requests v2 off,
 ⌘K's UI flag overrides turn each on, with floating panes, and Automatic turns them off again.
+
+All pull requests in a PR tab opened from a chat link steps that same tab to the list.
 """
 
 from __future__ import annotations
@@ -206,6 +208,25 @@ def _open_pull_request_list(page: Page, session: PullRequestSession) -> Locator:
     return _open_pull_requests_app(page)
 
 
+def _open_chat_pull_request_link(page: Page, session: PullRequestSession) -> Locator:
+    """Post an agent reply linking the PR, open the session; return the reply's link."""
+    reply = httpx.post(
+        f"{session.base_url}/v1/sessions/{session.session_id}/events",
+        json={
+            "type": "external_assistant_message",
+            "data": {"agent": session.agent_name, "text": f"I opened [the fix]({_PR_URL})."},
+        },
+        timeout=10.0,
+        trust_env=False,
+    )
+    reply.raise_for_status()
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(f"{session.base_url}/c/{session.session_id}")
+    link = page.get_by_role("link", name="the fix")
+    expect(link).to_be_visible(timeout=60_000)
+    return link
+
+
 def _row_in_group(sidebar: Locator, group: str) -> Locator:
     """The PR's row in the list's ``group``, named for its repository, number and title."""
     return sidebar.get_by_role("region", name=group, exact=True).get_by_role(
@@ -337,20 +358,7 @@ def test_a_chat_pull_request_link_opens_its_menu(
 ) -> None:
     """Right-clicking the agent's PR link opens the chat's menu, which shows the PR in a tab."""
     session = pull_request_session
-    reply = httpx.post(
-        f"{session.base_url}/v1/sessions/{session.session_id}/events",
-        json={
-            "type": "external_assistant_message",
-            "data": {"agent": session.agent_name, "text": f"I opened [the fix]({_PR_URL})."},
-        },
-        timeout=10.0,
-        trust_env=False,
-    )
-    reply.raise_for_status()
-    page.set_viewport_size({"width": 1440, "height": 900})
-    page.goto(f"{session.base_url}/c/{session.session_id}")
-    link = page.get_by_role("link", name="the fix")
-    expect(link).to_be_visible(timeout=60_000)
+    link = _open_chat_pull_request_link(page, session)
     link.click(button="right")
     menu = page.get_by_test_id("chat-pull-request-link-menu")
     expect(menu).to_be_visible(timeout=30_000)
@@ -385,6 +393,40 @@ def test_a_chat_pull_request_link_opens_its_menu(
     expect(sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")).to_be_visible(
         timeout=60_000
     )
+
+
+def test_all_pull_requests_from_a_linked_pr_tab_stays_in_that_tab(
+    page: Page, pull_request_session: PullRequestSession, tmp_path: Path
+) -> None:
+    """A PR tab opened from a chat link, with no list beside it, steps to all pull requests in
+    the same tab rather than opening another; Back returns to the PR."""
+    link = _open_chat_pull_request_link(page, pull_request_session)
+    link.click(button="right")
+    menu = page.get_by_test_id("chat-pull-request-link-menu")
+    menu.get_by_role("menuitem", name="Open in workspace sidebar", exact=True).click()
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    header = sidebar.locator(".pr-page-header[data-sections]")
+    expect(header).to_be_visible(timeout=60_000)
+    tabs = sidebar.locator("[data-workspace-tab-id]")
+    selected = sidebar.locator('[data-workspace-tab-id][aria-selected="true"]')
+    expect(selected).to_have_count(1)
+    tab_count = tabs.count()
+    pull_tab = selected.get_attribute("data-workspace-tab-id")
+    page.screenshot(path=str(tmp_path / "linked-pr-tab.png"), animations="disabled")
+
+    header.get_by_role("button", name="Pull requests", exact=True).click()
+    expect(_row_in_group(sidebar, "Open")).to_be_visible(timeout=60_000)
+    expect(tabs).to_have_count(tab_count)
+    expect(selected).to_have_attribute("data-workspace-tab-id", pull_tab or "")
+    page.screenshot(path=str(tmp_path / "all-pull-requests-same-tab.png"), animations="disabled")
+
+    sidebar.get_by_role("group", name="Workspace history").get_by_role(
+        "button", name=re.compile("^Back")
+    ).click()
+    expect(header).to_be_visible(timeout=30_000)
+    expect(selected).to_have_attribute("data-workspace-tab-id", pull_tab or "")
+    expect(tabs).to_have_count(tab_count)
+    _assert_no_gh_call_failed(pull_request_session.gh_binary)
 
 
 def test_changes_keeps_the_previous_push_until_the_new_one_loads(

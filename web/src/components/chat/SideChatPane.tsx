@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { MessagesSquareIcon, TriangleAlertIcon } from "lucide-react";
 import { toast } from "sonner";
@@ -102,6 +103,7 @@ import { useMentionBrowser } from "@/hooks/useMentionBrowser";
 import { useMentionListings } from "@/hooks/useMentionListings";
 import { useWorkspaceEnvironment } from "@/hooks/useWorkspaceChangedFiles";
 import { useSkills } from "@/hooks/useSkills";
+import { useTypeToComposer } from "@/hooks/useTypeToComposer";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useFileMentionHarnesses } from "@/lib/agentLabels";
@@ -548,6 +550,7 @@ export function SideChatPane({
   // follows the tail again. A side chat is short and non-virtualized, so a
   // bottom sentinel scrolled on each change is enough.
   const transcriptRef = useRef<HTMLDivElement>(null);
+  const paneRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
@@ -603,7 +606,16 @@ export function SideChatPane({
   return (
     <ConversationScopeContext.Provider value={childId}>
       {/* Keys pressed in here belong to the side chat, not the parent's question. */}
-      <div className="side-chat-backdrop flex h-full min-h-0 flex-col" data-side-chat-pane="">
+      {/* Focusable, so a click in a side chat's transcript keeps the keyboard in it. */}
+      <div
+        ref={paneRef}
+        tabIndex={fullSession ? undefined : -1}
+        className={cn(
+          "side-chat-backdrop flex h-full min-h-0 flex-col",
+          !fullSession && "outline-none",
+        )}
+        data-side-chat-pane=""
+      >
         {replaceDraftDialog}
         <div
           ref={transcriptRef}
@@ -721,6 +733,7 @@ export function SideChatPane({
               </p>
             ) : (
               <SideChatComposer
+                paneRef={paneRef}
                 fullSession={fullSession}
                 childId={childId}
                 harness={sessionHarness}
@@ -892,6 +905,7 @@ function SideChatCommandsPublisher({
  * The draft is kept if creation fails.
  */
 function SideChatComposer({
+  paneRef,
   fullSession,
   childId,
   harness,
@@ -908,6 +922,8 @@ function SideChatComposer({
   onSend,
   gridComposer,
 }: {
+  /** The side chat around this composer: typing there after a click comes here. */
+  paneRef: RefObject<HTMLElement | null>;
   fullSession: boolean;
   childId: string;
   harness: string | null | undefined;
@@ -1142,6 +1158,11 @@ function SideChatComposer({
   }, [autoSend, agentId, send, childId, clearSideChatDraft, refreshLabels, settingsSaving]);
 
   const ready = (pending ? !starting : agentId !== null) && !settingsSaving;
+  // A full session (a grid cell, a project or workflow panel) keeps its own keyboard handling.
+  useTypeToComposer(() => tailTextareaRef.current?.focus(), paneRef, {
+    enabled: ready && !fullSession,
+    whenNothingFocused: false,
+  });
   // A tab opened from a "+" is ready to type without a click. A live fork's
   // input stays disabled until the child's agent binding arrives, so wait for it.
   const autoFocus = composer?.autoFocus === true;

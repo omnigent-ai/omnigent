@@ -8282,6 +8282,7 @@ def _wait_for_claude_prompt_ready(
                 in (
                     _DETAILED_TRANSCRIPT_SURFACE,
                     _SHELL_MODE_SURFACE,
+                    _SCROLLED_DRAFT_SURFACE,
                     "the prompt-history search",
                 )
                 or (
@@ -8292,7 +8293,7 @@ def _wait_for_claude_prompt_ready(
             and _terminal_dialog_headline(pane) is None
             and not _escape_quits_claude(pane)
         ):
-            # A panel or input mode can appear after preflight or a torn capture.
+            # A surface or restored draft can appear after preflight or a torn capture.
             surface = _restore_occupied_input(
                 socket_path,
                 tmux_target,
