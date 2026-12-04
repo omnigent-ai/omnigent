@@ -1800,3 +1800,40 @@ def test_an_asks_question_ignores_an_earlier_resolved_ask(board):
     assert waiting["question"] == "New: OK to drop the cache?"
     inbox = tickets.human_requests(user_id="alice")["data"]
     assert [item["question"] for item in inbox] == ["New: OK to drop the cache?"]
+
+
+def test_unseen_activity_reuses_an_unchanged_ask_history_and_refreshes_a_changed_one(
+    board, monkeypatch
+):
+    """A ticket's ask spans are replayed once per event position, with the same answers."""
+    from omnigent.stores import project_ticket_store as store_module
+
+    tickets, _, project = board
+    agent = TicketActor("alice", uuid4().hex, uuid4().hex)
+    ticket = tickets.create(project.id, CreateTicket(title="Asks"), agent)
+    tickets.update(
+        project.id,
+        ticket["id"],
+        UpdateTicket(labels=[{"key": "needs-human", "value": "Pick one"}]),
+        agent,
+    )
+    # An agent note posted while its own session's ask is open is for the human.
+    tickets.comment(
+        project.id, ticket["id"], CommentOnTicket(text="Waiting on you", audience="agents"), agent
+    )
+    replays: list[int] = []
+    real = store_module._human_asks
+    monkeypatch.setattr(store_module, "_human_asks", lambda rows: replays.append(1) or real(rows))
+    first = tickets.unseen_activity(project.id, [ticket["id"]], user_id="alice")
+    assert first[ticket["id"]]["new_comment_count"] == 1
+    again = tickets.unseen_activity(project.id, [ticket["id"]], user_id="alice")
+    assert again == first
+    assert len(replays) == 1
+    # Closing the ask is a new event: the history is replayed, and a note after it isn't.
+    tickets.update(project.id, ticket["id"], UpdateTicket(labels=[]), agent)
+    tickets.comment(
+        project.id, ticket["id"], CommentOnTicket(text="Moving on", audience="agents"), agent
+    )
+    after = tickets.unseen_activity(project.id, [ticket["id"]], user_id="alice")
+    assert after[ticket["id"]]["new_comment_count"] == 1
+    assert len(replays) == 2

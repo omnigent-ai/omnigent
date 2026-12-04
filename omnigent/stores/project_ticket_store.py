@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import builtins
 import re
+import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import batched
 from types import SimpleNamespace
@@ -548,6 +550,14 @@ def _human_asks(rows: builtins.list[SqlProjectTicketEvent]) -> builtins.list[_Hu
         elif not _has_needs_human(labels) and active is not None:
             active.end = row.position
     return asks
+
+
+# Tickets' ask histories across reads, by (workspace, project, ticket). An entry holds
+# for as long as the ticket's ``next_event_position`` is unchanged: events are only ever
+# appended, so a history replayed up to that position can't change.
+_ASK_HISTORY_MAX = 20_000
+_ask_history: OrderedDict[tuple[int, str, str], tuple[int, tuple[_HumanAsk, ...]]] = OrderedDict()
+_ask_history_lock = threading.Lock()
 
 
 _T = TypeVar("_T")
@@ -1580,26 +1590,68 @@ class ProjectTicketStore:
     def _human_asks_by_ticket(
         session: Session, project: SqlProject, ticket_ids: Collection[str]
     ) -> dict[str, builtins.list[_HumanAsk]]:
-        """Several tickets' ask histories in one read; also remembered for this read."""
+        """Several tickets' ask histories in one read; also remembered for this read.
+
+        Outside one read's :func:`_ask_reads_once` scope nobody needs the events
+        themselves, so a ticket whose events haven't changed since an earlier read
+        reuses that read's history instead of loading and decoding them again.
+        """
         ids = sorted(set(ticket_ids))
         if not ids:
             return {}
+        memo = session.info.get(_ASK_READS)
+        asks: dict[str, builtins.list[_HumanAsk]] = {}
+        positions: dict[str, int] = {}
+        if memo is None:
+            positions = {
+                str(ticket_id): int(next_position)
+                for ticket_id, next_position in session.execute(
+                    select(SqlProjectTicket.id, SqlProjectTicket.next_event_position).where(
+                        SqlProjectTicket.workspace_id == project.workspace_id,
+                        SqlProjectTicket.project_id == project.id,
+                        SqlProjectTicket.id.in_(ids),
+                    )
+                )
+            }
+            with _ask_history_lock:
+                for ticket_id in ids:
+                    key = (project.workspace_id, project.id, ticket_id)
+                    cached = _ask_history.get(key)
+                    if cached is not None and cached[0] == positions.get(ticket_id):
+                        _ask_history.move_to_end(key)
+                        asks[ticket_id] = [replace(ask) for ask in cached[1]]
+        missing = [ticket_id for ticket_id in ids if ticket_id not in asks]
+        if not missing:
+            return asks
         rows_by_ticket: dict[str, builtins.list[SqlProjectTicketEvent]] = {
-            ticket_id: [] for ticket_id in ids
+            ticket_id: [] for ticket_id in missing
         }
         for row in session.scalars(
             select(SqlProjectTicketEvent)
             .where(
                 SqlProjectTicketEvent.workspace_id == project.workspace_id,
                 SqlProjectTicketEvent.project_id == project.id,
-                SqlProjectTicketEvent.ticket_id.in_(ids),
+                SqlProjectTicketEvent.ticket_id.in_(missing),
                 SqlProjectTicketEvent.kind.in_(NEW_UPDATE_KINDS),
             )
             .order_by(SqlProjectTicketEvent.ticket_id, SqlProjectTicketEvent.position)
         ):
             rows_by_ticket[row.ticket_id].append(row)
-        asks = {ticket_id: _human_asks(rows) for ticket_id, rows in rows_by_ticket.items()}
-        memo = session.info.get(_ASK_READS)
+        loaded = {ticket_id: _human_asks(rows) for ticket_id, rows in rows_by_ticket.items()}
+        asks.update(loaded)
+        if memo is None:
+            with _ask_history_lock:
+                for ticket_id, ticket_asks in loaded.items():
+                    if ticket_id not in positions:
+                        continue
+                    key = (project.workspace_id, project.id, ticket_id)
+                    _ask_history[key] = (
+                        positions[ticket_id],
+                        tuple(replace(ask) for ask in ticket_asks),
+                    )
+                    _ask_history.move_to_end(key)
+                while len(_ask_history) > _ASK_HISTORY_MAX:
+                    _ask_history.popitem(last=False)
         if memo is not None:
             for ticket_id, ticket_asks in asks.items():
                 memo[("asks", project.workspace_id, project.id, ticket_id)] = ticket_asks
