@@ -181,3 +181,22 @@ async def test_a_session_the_person_can_only_edit_is_refused_and_not_recorded(
     assert row is not None and row.sender.name is None and row.sender.project_id is None
     (notice,) = store.read("alice").mail
     assert notice.reason == "refused" and "Bob's private Lead" not in notice.text
+
+
+async def test_each_person_reads_only_their_own_activity(auth_client, db_uri: str) -> None:
+    from omnigent.entities.assistant_mail import MailSender
+
+    mail = AssistantMailStore(db_uri)
+    sender = MailSender(session_id="a" * 32, name="acme Lead")
+    mail.append_inbound("alice", sender, "For Alice only")
+    mail.append_inbound("bob", sender, "For Bob only")
+
+    seen: dict[str, list[str]] = {}
+    for person in ("alice", "bob"):
+        response = await auth_client.get(
+            "/v1/assistant/activity", headers={"X-Forwarded-Email": person}
+        )
+        assert response.status_code == 200, response.text
+        seen[person] = [entry["text"] for entry in response.json()["entries"]]
+
+    assert seen == {"alice": ["For Alice only"], "bob": ["For Bob only"]}
