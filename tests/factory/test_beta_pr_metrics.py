@@ -471,10 +471,12 @@ def test_a_maximum_merged_pr_payload_leaves_envelope_headroom(
 
 
 def test_record_keeps_existing_counts_and_validates_the_whole_batch(
-    runtime: FactoryRuntime, project: str
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert record(runtime, project, {"stats": [COUNTS, COUNTS]}) == 1
-    assert record(runtime, project, {"stats": [{**COUNTS, "added": 4}]}) == 0
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.beta, "get_doc", lambda *_args, **_kwargs: None)
+        assert record(runtime, project, {"stats": [{**COUNTS, "added": 4}]}) == 0
     assert runtime.beta.get_doc(project, "line_stats", SHA).payload["added"] == 3
     with pytest.raises(BetaStoreError):
         record(
@@ -525,8 +527,13 @@ def test_the_five_thousand_cap_is_enforced_by_the_store(
         record(runtime, project, {"stats": [{**COUNTS, "sha": "b" * 40}]})
 
 
+@pytest.mark.parametrize("takeover", ["record", "pending", "delete", "row", "complete"])
 def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
-    runtime: FactoryRuntime, project: str, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+    runtime: FactoryRuntime,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    takeover: str,
 ) -> None:
     name = f"pr-metrics:{project}"
     assert runtime.beta.acquire_lease(name, "other-server", 300) == {}
@@ -540,8 +547,9 @@ def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
     runtime.beta.release_lease(name, "next-server", completed=True)
 
     with workspace_scope(7):
-        with pr_metrics._writer(runtime, project):
-            pass
+        with pr_metrics._writer(runtime, project) as (_check, lease):
+            assert runtime.beta.put_doc(project, "line_stats", SHA, {"v": 1}, lease=lease)
+    assert runtime.beta.get_doc(project, "line_stats", SHA) is None
     assert runtime.beta.acquire_lease(name, "after-workspace-write", 300) == {}
     runtime.beta.release_lease(name, "after-workspace-write", completed=True)
 
@@ -554,9 +562,83 @@ def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
     assert runtime.beta.purge_steps()[-1]() == 1
     assert runtime.beta.purge_steps()[-1]() == 0
 
+    entity = _project(runtime, project)
+    if takeover == "record":
+        original_get = runtime.beta.get_doc
+        interrupted = False
+        winner = {**COUNTS, "added": 4}
+
+        def get_doc(*args: Any, **kwargs: Any) -> Any:
+            nonlocal interrupted
+            found = original_get(*args, **kwargs)
+            if args[1:] == ("line_stats", SHA) and not interrupted:
+                interrupted = True
+                clock.now += 301
+                assert record(runtime, project, {"stats": [winner]}) == 1
+            return found
+
+        monkeypatch.setattr(runtime.beta, "get_doc", get_doc)
+        try:
+            result = record(runtime, project, {"stats": [COUNTS]})
+        except BetaRateLimitError as exc:
+            assert "lease" in str(exc).lower()
+        else:
+            assert result == 0
+        assert original_get(project, "line_stats", SHA).payload["added"] == winner["added"]
+        return
+
+    def payload(url: str) -> dict[str, Any]:
+        return {
+            "v": 1,
+            "url": url,
+            "merged_at": None,
+            "session_id": None,
+            "ticket_ids": [],
+            "ticket_count": 0,
+        }
+
+    old, late, winner = URL, URL + "8", URL + "9"
+    runtime.beta.put_doc(project, "merged_prs", pr_key(old), payload(old))
+    original_put, original_delete = runtime.beta.put_doc, runtime.beta.delete_doc_by_raw_key
+    interrupted, winner_running = False, False
+    winner_marker: dict[str, Any] = {}
+
+    def derive_rows(*_args: Any) -> dict[str, dict[str, Any]]:
+        url = winner if winner_running else late
+        return {pr_key(url): payload(url)}
+
+    def interrupt() -> None:
+        nonlocal interrupted, winner_running, winner_marker
+        interrupted, winner_running = True, True
+        clock.now += 301
+        winner_marker = refresh(runtime, entity)
+        winner_running = False
+
+    def put_doc(*args: Any, **kwargs: Any) -> Any:
+        kind, value = args[1], args[3]
+        phase = "row" if kind == "merged_prs" else ("complete" if value["complete"] else "pending")
+        if not interrupted and takeover == phase:
+            interrupt()
+        return original_put(*args, **kwargs)
+
+    def delete_doc(*args: Any, **kwargs: Any) -> Any:
+        if not interrupted and takeover == "delete":
+            interrupt()
+        return original_delete(*args, **kwargs)
+
+    monkeypatch.setattr(pr_metrics, "derive", derive_rows)
+    monkeypatch.setattr(runtime.beta, "put_doc", put_doc)
+    monkeypatch.setattr(runtime.beta, "delete_doc_by_raw_key", delete_doc)
+    with pytest.raises(BetaRateLimitError, match="lease"):
+        refresh(runtime, entity)
+    assert interrupted and winner_marker["complete"] is True
+    docs = runtime.beta.list_docs(project, "merged_prs").items
+    assert [(doc.key, doc.payload) for doc in docs] == [(pr_key(winner), payload(winner))]
+    assert runtime.beta.get_doc(project, "merged_prs_refresh", "refresh").payload == winner_marker
+
 
 def test_a_refresh_reads_all_event_pages_and_excludes_cancelled_tickets(
-    runtime: FactoryRuntime, project: str
+    runtime: FactoryRuntime, project: str, db_uri: str
 ) -> None:
     entity = _project(runtime, project)
     caller = FactoryCaller(None, entity, LEVEL_MANAGE)
@@ -592,6 +674,31 @@ def test_a_refresh_reads_all_event_pages_and_excludes_cancelled_tickets(
         payload={"type": "pull_request", "url": URL},
     )
     tickets.update_ticket(runtime, caller, ticket, stage_id="done")
+    tickets.update_ticket(runtime, caller, ticket, stage_id="open")
+    tickets.update_ticket(runtime, caller, ticket, stage_id="done")
+    events = pr_metrics._ticket_events(runtime, project, ticket, pr_metrics.EVENT_MAX)
+    done_moves = [
+        event
+        for event in events
+        if event.kind == "updated" and event.payload.get("changes", {}).get("stage_id") == "done"
+    ]
+    assert len(done_moves) == 2
+    with get_or_create_engine(db_uri).begin() as connection:
+        from omnigent.db.db_models import SqlProjectTicketEvent
+
+        for index, event in enumerate(done_moves):
+            connection.execute(
+                sa.update(SqlProjectTicketEvent)
+                .where(
+                    SqlProjectTicketEvent.workspace_id == 0,
+                    SqlProjectTicketEvent.project_id == project,
+                    SqlProjectTicketEvent.ticket_id == ticket,
+                    SqlProjectTicketEvent.id == event.id,
+                )
+                .values(created_at=100 + index)
+            )
     cancelled = _ticket(runtime, project, URL + "8")
     tickets.update_ticket(runtime, caller, cancelled, stage_id="cancelled")
-    assert set(derive(runtime, entity)) == {pr_key(URL)}
+    items = derive(runtime, entity)
+    assert set(items) == {pr_key(URL)}
+    assert items[pr_key(URL)]["merged_at"] == 101

@@ -1053,10 +1053,12 @@ async def test_memory_writes_need_the_roles_current_session(make: Any, db_uri: s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("damaged_reader", ["merged", "marker"])
 async def test_pr_metrics_routes_and_tool_enforce_access_and_refuse_agent_http(
-    make: Any, db_uri: str
+    make: Any, db_uri: str, damaged_reader: str
 ) -> None:
-    from tests.factory.test_beta_pr_metrics import COUNTS
+    from omnigent.factory.beta.pr_metrics import pr_key
+    from tests.factory.test_beta_pr_metrics import COUNTS, URL, _session
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     base = f"/v1/projects/{project}/factory/beta"
@@ -1099,6 +1101,30 @@ async def test_pr_metrics_routes_and_tool_enforce_access_and_refuse_agent_http(
     assert (await client.get(base + "/merged-prs", headers=bob)).json()["refresh"][
         "complete"
     ] is False
+    if damaged_reader == "merged":
+        _session(app.state.factory, project)
+        assert (await client.post(base + "/merged-prs/refresh", headers=bob)).status_code == 200
+        good = app.state.factory.beta.get_doc(project, "merged_prs", pr_key(URL)).payload
+        for url, changes in ((URL + "8", {"v": 2}), (URL + "9", {"ticket_ids": ["bad"]})):
+            app.state.factory.beta.put_doc(
+                project, "merged_prs", pr_key(url), {**good, "url": url, **changes}
+            )
+        result = (await client.get(base + "/merged-prs", headers=bob)).json()
+        assert result["items"] == [good] and result["unreadable"] == 2
+    else:
+        assert (await client.post(base + "/merged-prs/refresh", headers=bob)).status_code == 200
+        marker = app.state.factory.beta.get_doc(project, "merged_prs_refresh", "refresh").payload
+        for changes in (
+            {"v": 2},
+            {"count": "bad"},
+            {"complete": "yes"},
+            {"refreshed_at": float("nan")},
+        ):
+            app.state.factory.beta.put_doc(
+                project, "merged_prs_refresh", "refresh", {**marker, **changes}
+            )
+            result = (await client.get(base + "/merged-prs", headers=bob)).json()
+            assert result["refresh"] is None
     for method, path in (
         ("GET", "/merged-prs"),
         ("POST", "/merged-prs/refresh"),
@@ -1189,7 +1215,7 @@ async def test_merged_pr_get_does_not_mark_a_partial_rebuild_complete(
 async def test_line_stats_route_uses_pagination_and_validates_input(make: Any) -> None:
     from tests.factory.test_beta_pr_metrics import COUNTS
 
-    _, client, project, _ = await make("factory", opted_in=True)
+    app, client, project, _ = await make("factory", opted_in=True)
     url = f"/v1/projects/{project}/factory/beta/line-stats"
     body = {"stats": [COUNTS, {**COUNTS, "sha": "b" * 40}]}
     assert (await client.post(url, json=body)).json() == {"recorded": 2}
@@ -1197,4 +1223,16 @@ async def test_line_stats_route_uses_pagination_and_validates_input(make: Any) -
     assert first["items"][0]["sha"] == "a" * 40 and first["next_cursor"]
     second = (await client.get(url, params={"limit": 1, "after": first["next_cursor"]})).json()
     assert second["items"][0]["sha"] == "b" * 40 and second["next_cursor"] is None
+    good = {key: value for key, value in COUNTS.items() if key != "sha"}
+    for sha, changes in (("c" * 40, {"v": 2}), ("d" * 40, {"added": "3"})):
+        app.state.factory.beta.put_doc(project, "line_stats", sha, {"v": 1, **good, **changes})
+    result = (await client.get(url)).json()
+    assert [item["sha"] for item in result["items"]] == ["a" * 40, "b" * 40]
+    assert result["unreadable"] == 2
+    damaged = (
+        await client.get(url, params={"after": ("b" * 40).encode().hex(), "limit": 1})
+    ).json()
+    assert damaged["items"] == [] and damaged["unreadable"] == 1 and damaged["next_cursor"]
+    final = (await client.get(url, params={"after": damaged["next_cursor"], "limit": 1})).json()
+    assert final["items"] == [] and final["unreadable"] == 1 and final["next_cursor"] is None
     assert (await client.post(url, json={"stats": [{**COUNTS, "sha": "bad"}]})).status_code == 422

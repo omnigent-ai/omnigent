@@ -22,7 +22,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -46,6 +46,7 @@ from omnigent.factory.beta.store import (
     BetaStoreError,
     BetaValueTooLargeError,
     Doc,
+    WorkerLease,
 )
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import DONE, project_stages
@@ -77,11 +78,13 @@ _PR_PATH = re.compile(
 class MergedPr(BaseModel):
     """A merged PR with bounded ticket attribution."""
 
-    v: int
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    v: Literal[1]
     url: str
     merged_at: int | None
-    session_id: str | None
-    ticket_ids: list[str] = Field(
+    session_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")] | None
+    ticket_ids: list[Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]] = Field(
         max_length=TICKET_SAMPLE_MAX,
         description="A sample of at most 20 ticket IDs, earliest by recorded move time, "
         "with ties ordered by ticket ID.",
@@ -89,6 +92,28 @@ class MergedPr(BaseModel):
     ticket_count: int = Field(
         ge=0, description="The total number of qualifying tickets for this PR."
     )
+
+    @model_validator(mode="after")
+    def sample_is_within_total(self) -> "MergedPr":
+        if self.ticket_count < len(self.ticket_ids):
+            raise ValueError("The ticket sample cannot exceed the total")
+        return self
+
+
+class RefreshStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    v: Literal[1]
+    complete: bool
+    generation: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    refreshed_at: int | None = None
+    count: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def completion_has_metadata(self) -> "RefreshStatus":
+        if self.complete and (self.refreshed_at is None or self.count is None):
+            raise ValueError("A completed refresh needs its timestamp and count")
+        return self
 
 
 class MergedPrPage(BaseModel):
@@ -271,7 +296,9 @@ def _stored(runtime: "FactoryRuntime", project_id: str) -> tuple[dict[str, Doc],
 
 
 @contextmanager
-def _writer(runtime: "FactoryRuntime", project_id: str) -> Iterator[Callable[[], None]]:
+def _writer(
+    runtime: "FactoryRuntime", project_id: str
+) -> Iterator[tuple[Callable[[], None], WorkerLease]]:
     """Serialize reports and rebuilds across servers, with time left before lease expiry."""
     name, holder = f"pr-metrics:{project_id}", uuid.uuid4().hex
     store = runtime.beta
@@ -287,7 +314,7 @@ def _writer(runtime: "FactoryRuntime", project_id: str) -> Iterator[Callable[[],
             raise BetaRateLimitError("The PR metrics write ran out of time", retry_after_seconds=5)
 
     try:
-        yield check
+        yield check, WorkerLease(name, holder)
     finally:
         with workspace_scope(DEFAULT_WORKSPACE_ID):
             store.release_lease(name, holder, completed=True)
@@ -295,17 +322,17 @@ def _writer(runtime: "FactoryRuntime", project_id: str) -> Iterator[Callable[[],
 
 def refresh(runtime: "FactoryRuntime", project: "Project") -> dict[str, Any]:
     """Reconcile the derived rows; a refusal leaves the refresh marker incomplete."""
-    with _writer(runtime, project.id) as check:
-        return _refresh(runtime, project, check)
+    with _writer(runtime, project.id) as (check, lease):
+        return _refresh(runtime, project, check, lease)
 
 
 def _refresh(
-    runtime: "FactoryRuntime", project: "Project", check: Callable[[], None]
+    runtime: "FactoryRuntime", project: "Project", check: Callable[[], None], lease: WorkerLease
 ) -> dict[str, Any]:
     store, project_id = runtime.beta, project.id
     generation = uuid.uuid4().hex
     pending = {"v": 1, "complete": False, "generation": generation}
-    if not store.put_doc(project_id, "merged_prs_refresh", "refresh", pending):
+    if not store.put_doc(project_id, "merged_prs_refresh", "refresh", pending, lease=lease):
         raise BetaStoreError("Factory is off for this project")
     wanted = derive(runtime, project)
     for payload in wanted.values():
@@ -314,11 +341,11 @@ def _refresh(
     stored, raw_keys = _stored(runtime, project_id)
     for key in sorted(raw_keys - {key.encode() for key in wanted}):
         check()
-        store.delete_doc_by_raw_key(project_id, "merged_prs", key)
+        store.delete_doc_by_raw_key(project_id, "merged_prs", key, lease=lease)
     for key, payload in sorted(wanted.items()):
         check()
         if key not in stored or stored[key].payload != payload:
-            if not store.put_doc(project_id, "merged_prs", key, payload):
+            if not store.put_doc(project_id, "merged_prs", key, payload, lease=lease):
                 raise BetaStoreError("Factory is off for this project")
     check()
     completed = {
@@ -327,7 +354,7 @@ def _refresh(
         "refreshed_at": int(time.time()),
         "count": len(wanted),
     }
-    if not store.put_doc(project_id, "merged_prs_refresh", "refresh", completed):
+    if not store.put_doc(project_id, "merged_prs_refresh", "refresh", completed, lease=lease):
         raise BetaStoreError("Factory is off for this project")
     return completed
 
@@ -364,17 +391,52 @@ def record(runtime: "FactoryRuntime", project_id: str, arguments: dict[str, Any]
             "Supply 1 to 50 line-stat records with full lowercase SHAs "
             "and non-negative integer counts"
         ) from exc
-    with _writer(runtime, project_id) as check:
+    with _writer(runtime, project_id) as (check, lease):
         recorded = 0
         for stats in batch.stats:
             check()
             if runtime.beta.get_doc(project_id, "line_stats", stats.sha) is not None:
                 continue
             payload = {"v": 1, **stats.model_dump(exclude={"sha"})}
-            if not runtime.beta.put_doc(project_id, "line_stats", stats.sha, payload):
+            inserted = runtime.beta.insert_doc(
+                project_id, "line_stats", stats.sha, payload, lease=lease
+            )
+            if inserted is None:
                 raise BetaStoreError("Factory is off for this project")
-            recorded += 1
+            recorded += int(inserted)
         return recorded
+
+
+class StoredLineStats(CommitLineStats):
+    v: Literal[1]
+
+
+def _merged_pr(doc: Doc) -> dict[str, Any] | None:
+    try:
+        parsed = MergedPr.model_validate(doc.payload)
+        if canonical_pr_url(parsed.url) != parsed.url or pr_key(parsed.url) != doc.key:
+            return None
+        return parsed.model_dump()
+    except (ValidationError, BetaStoreError, UnicodeError):
+        return None
+
+
+def _line_stats(doc: Doc) -> dict[str, Any] | None:
+    if "sha" in doc.payload:
+        return None
+    try:
+        return StoredLineStats.model_validate({"sha": doc.key, **doc.payload}).model_dump()
+    except ValidationError:
+        return None
+
+
+def _refresh_status(doc: Doc | None) -> dict[str, Any] | None:
+    if doc is None:
+        return None
+    try:
+        return RefreshStatus.model_validate(doc.payload).model_dump(exclude_none=True)
+    except ValidationError:
+        return None
 
 
 def record_tool(call: "BetaToolCall") -> str:
@@ -399,22 +461,23 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             marker = store.get_doc(caller.project.id, "merged_prs_refresh", "refresh")
             page = store.list_docs(caller.project.id, "merged_prs", after=after, limit=limit)
             latest = store.get_doc(caller.project.id, "merged_prs_refresh", "refresh")
-            status = dict(marker.payload) if marker else None
+            status, latest_status = _refresh_status(marker), _refresh_status(latest)
             if status is not None and status.get("complete") is True:
                 generation = status.get("generation")
                 # A marker without a generation cannot prove the page is unchanged.
                 if (
                     not generation
-                    or latest is None
-                    or latest.payload.get("generation") != generation
-                    or latest.payload.get("complete") is not True
+                    or latest_status is None
+                    or latest_status.get("generation") != generation
+                    or latest_status.get("complete") is not True
                 ):
                     status["complete"] = False
+            items = [item for doc in page.items if (item := _merged_pr(doc)) is not None]
             return {
-                "items": [doc.payload for doc in page.items],
+                "items": items,
                 "next_cursor": page.next_cursor,
                 "refresh": status,
-                "unreadable": page.unreadable,
+                "unreadable": page.unreadable + len(page.items) - len(items),
             }
 
         return await asyncio.to_thread(read)
@@ -440,10 +503,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             after=after,
             limit=limit,
         )
+        items = [item for doc in page.items if (item := _line_stats(doc)) is not None]
         return {
-            "items": [{"sha": doc.key, **doc.payload} for doc in page.items],
+            "items": items,
             "next_cursor": page.next_cursor,
-            "unreadable": page.unreadable,
+            "unreadable": page.unreadable + len(page.items) - len(items),
         }
 
     @router.post(path + "/line-stats")

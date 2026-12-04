@@ -136,7 +136,9 @@ def test_document_caps_count_new_keys_exactly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for index in range(5):
-        store.put_doc(project, "note", f"k{index}", {"v": 1})
+        assert store.insert_doc(project, "note", f"k{index}", {"v": 1}) is True
+    assert store.insert_doc(project, "note", "k0", {"v": 9}) is False
+    assert store.get_doc(project, "note", "k0").payload == {"v": 1}
     store.put_doc(project, "note", "k0", {"v": 2})
     with pytest.raises(BetaCapError):
         store.put_doc(project, "note", "k5", {"v": 1})
@@ -811,6 +813,7 @@ def test_a_closed_gate_drops_every_call_without_a_query(
     closed.update({project, user})
     with recorded_statements(engines=[store._engine, get_or_create_engine(db_uri)]) as statements:
         assert store.put_doc(project, "note", "k2", {"v": 1}) is False
+        assert store.insert_doc(project, "note", "k2", {"v": 1}) is None
         assert store.put_doc(user, "user_note", "k", {"v": 1}) is False
         assert store.get_doc(project, "note", "k") is None
         assert store.list_docs(project, "note").items == []

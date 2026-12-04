@@ -73,6 +73,7 @@ from omnigent.db.db_models import (
     SqlPreference,
     SqlProject,
     current_workspace_id,
+    workspace_scope,
 )
 from omnigent.db.envelope import (
     DEFAULT_ENVELOPE_DOMAIN,
@@ -290,6 +291,15 @@ class Additions:
     unreadable: tuple[str, ...] = ()
     refused: tuple[str, ...] = ()
     deferred: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkerLease:
+    """The owner token and workspace of an acquired worker lease."""
+
+    name: str
+    holder: str
+    workspace_id: int = DEFAULT_WORKSPACE_ID
 
 
 @dataclass(frozen=True)
@@ -651,7 +661,15 @@ class SqlAlchemyBetaFactoryStore:
 
     # ── Documents ───────────────────────────────────────────────────────────
 
-    def put_doc(self, project_id: str, kind: str, key: str, payload: dict[str, Any]) -> bool:
+    def put_doc(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        lease: WorkerLease | None = None,
+    ) -> bool:
         """Write a document, replacing one with the same key; ``False`` when gated off.
 
         A new key counts toward its kind's cap and :data:`PROJECT_DOC_CAP`.
@@ -660,12 +678,41 @@ class SqlAlchemyBetaFactoryStore:
         :raises BetaCapError: When a new key would pass a cap. Don't retry it in a loop.
         :raises BetaValueTooLargeError: When the key or stored payload is too large.
         """
+        return (
+            self._put_doc(project_id, kind, key, payload, insert_only=False, lease=lease) is True
+        )
+
+    def insert_doc(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        lease: WorkerLease | None = None,
+    ) -> bool | None:
+        """Insert without replacing a physical row; ``None`` when gated off.
+
+        Return ``True`` for an insertion and ``False`` when the key already exists.
+        """
+        return self._put_doc(project_id, kind, key, payload, insert_only=True, lease=lease)
+
+    def _put_doc(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        insert_only: bool,
+        lease: WorkerLease | None,
+    ) -> bool | None:
         project = _project(project_id)
         spec = _doc_kind(kind, project)
         raw_key = _key(spec, key)
         _require_version(payload)
         if not self._gate(project):
-            return False
+            return None
         workspace = current_workspace_id()
         bucket = ("doc", workspace, project, spec.code)
         if not self._limits.take(bucket, spec.writes_per_second, spec.burst, 1):
@@ -675,15 +722,17 @@ class SqlAlchemyBetaFactoryStore:
             )
         now = int(self._clock())
 
-        def write(session: Session) -> None:
-            self._upsert(session, workspace, project, spec, raw_key, now, payload)
+        def write(session: Session) -> bool:
+            self._assert_lease(session, lease)
+            return self._upsert(
+                session, workspace, project, spec, raw_key, now, payload, insert_only=insert_only
+            )
 
         try:
-            self._write("put_doc", write)
+            return self._write("insert_doc" if insert_only else "put_doc", write)
         except BetaCapError as exc:
             _logger.warning("Refused a beta document over its cap: %s", exc)
             raise
-        return True
 
     def get_doc(self, project_id: str, kind: str, key: str) -> Doc | None:
         """The document, or ``None`` when missing, permanently damaged or gated off.
@@ -781,7 +830,9 @@ class SqlAlchemyBetaFactoryStore:
         spec = _doc_kind(kind, project)
         return self._delete_doc(project, spec, _key(spec, key))
 
-    def delete_doc_by_raw_key(self, project_id: str, kind: str, key: bytes) -> bool:
+    def delete_doc_by_raw_key(
+        self, project_id: str, kind: str, key: bytes, *, lease: WorkerLease | None = None
+    ) -> bool:
         """Delete a physical key from ``list_docs``, including one that cannot be decoded."""
         project = _project(project_id)
         spec = _doc_kind(kind, project)
@@ -790,9 +841,11 @@ class SqlAlchemyBetaFactoryStore:
                 "a physical document key must be bytes no longer than "
                 f"{BETA_FACTORY_DOC_KEY_MAX_BYTES} bytes"
             )
-        return self._delete_doc(project, spec, key)
+        return self._delete_doc(project, spec, key, lease=lease)
 
-    def _delete_doc(self, project: str, spec: DocKind, raw_key: bytes) -> bool:
+    def _delete_doc(
+        self, project: str, spec: DocKind, raw_key: bytes, *, lease: WorkerLease | None = None
+    ) -> bool:
         if not self._gate(project):
             return False
         workspace = current_workspace_id()
@@ -800,6 +853,7 @@ class SqlAlchemyBetaFactoryStore:
         now = int(self._clock())
 
         def write(session: Session) -> bool:
+            self._assert_lease(session, lease)
             found = select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
             if session.execute(found).first() is None:
                 return False
@@ -1313,6 +1367,26 @@ class SqlAlchemyBetaFactoryStore:
 
     # ── Worker leases ───────────────────────────────────────────────────────
 
+    def _assert_lease(self, session: Session, lease: WorkerLease | None) -> None:
+        """Check ownership under a row lock held until the document mutation commits."""
+        if lease is None:
+            return
+        with workspace_scope(lease.workspace_id):
+            found = session.execute(
+                select(SqlBetaFactoryQueue.lease_until, _RAW_QUEUE_PAYLOAD)
+                .where(*_lease_pk(lease.name))
+                .with_for_update()
+            ).first()
+            if (
+                found is None
+                or found.lease_until is None
+                or found.lease_until <= int(self._clock())
+                or (_opened_lease(found[1]) or {}).get("holder") != lease.holder
+            ):
+                raise BetaRateLimitError(
+                    "The worker lease is no longer held", retry_after_seconds=5
+                )
+
     def acquire_lease(
         self,
         name: str,
@@ -1708,8 +1782,10 @@ class SqlAlchemyBetaFactoryStore:
         key: bytes,
         now: int,
         payload: dict[str, Any],
-    ) -> None:
-        """Replace *key*'s document without reading its payload, counting a new key."""
+        *,
+        insert_only: bool = False,
+    ) -> bool:
+        """Write without opening previous payloads; return whether a row was written."""
         pk = _doc_pk(workspace, project, spec.code, key)
         found = session.execute(
             select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
@@ -1718,10 +1794,12 @@ class SqlAlchemyBetaFactoryStore:
         expires = None if spec.ttl_days is None else day_of(now) + spec.ttl_days
         values = {"payload": payload, "updated_at": now, "expires_day": expires}
         if found is not None:
+            if insert_only:
+                return False
             if spec.scope is Scope.USER:
                 self._count(session, workspace, project, spec, 0, now)
             session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))
-            return
+            return True
         self._count(session, workspace, project, spec, 1, now)
         session.add(
             SqlBetaFactoryDoc(
@@ -1732,6 +1810,7 @@ class SqlAlchemyBetaFactoryStore:
                 **values,
             )
         )
+        return True
 
     def _count(
         self,
