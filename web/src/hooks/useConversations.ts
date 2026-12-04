@@ -78,6 +78,7 @@ import { apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
 import { isStaleCursorError, useRestartOnStaleCursor } from "@/lib/staleCursor";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
+import { isIndentedSibling } from "@/lib/sessionFamilies";
 import {
   createProject as apiCreateProject,
   deleteProject as apiDeleteProject,
@@ -2889,7 +2890,8 @@ export function useMoveToProject() {
         queryClient.cancelQueries({ queryKey: ["project-sessions"] }),
       ]);
       const row = findCachedConversationRow(queryClient, id);
-      if (!row) return undefined;
+      // The server moves a family only through its representative.
+      if (!row || isIndentedSibling(row)) return undefined;
       const members = cachedFamilyRows(queryClient, row);
       // Wholesale snapshots for rollback: the overlay also drops the row from
       // other folders' pages, which a field-level revert couldn't restore.

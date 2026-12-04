@@ -26,7 +26,7 @@ from collections.abc import Callable
 
 import httpx
 import pytest
-from playwright.sync_api import Error, Locator, Page, Route, expect
+from playwright.sync_api import Error, Locator, Page, Request, Route, expect
 
 from tests.e2e_ui.sessions._sidebar_helpers import patch_session
 from tests.e2e_ui.sessions.test_sidebar_projects import _create_project
@@ -263,12 +263,20 @@ def test_pinned_session_drag_to_first_class_project_never_passes_through_session
 _SESSION_LIST_READS = re.compile(r"/v1/sessions\?")
 
 
+def _is_flat_list_read(request: Request) -> bool:
+    return (
+        request.method == "GET"
+        and _SESSION_LIST_READS.search(request.url) is not None
+        and "project=" not in request.url
+    )
+
+
 def _hold_flat_list_reads(page: Page) -> tuple[list[Route], Callable[[Route], None]]:
     """Hold flat-list ``GET /v1/sessions`` reads; project-folder reads pass through."""
     held: list[Route] = []
 
     def _hold(route: Route) -> None:
-        if route.request.method == "GET" and "project=" not in route.request.url:
+        if _is_flat_list_read(route.request):
             held.append(route)
             return
         route.continue_()
@@ -314,11 +322,14 @@ def test_session_drag_to_new_project_never_shows_in_both_sections(
         page.evaluate(_SECTION_TRACE_SCRIPT, {"href": href, "projectName": project_name})
 
         held, handler = _hold_flat_list_reads(page)
-        _drag_row_onto_folder(page, session_id, link_in_sessions, folder_header)
+        with page.expect_request(_is_flat_list_read):
+            _drag_row_onto_folder(page, session_id, link_in_sessions, folder_header)
+        link_in_project = _section(page, project_name).locator(f'a[href="{href}"]')
+        expect(link_in_project).to_be_visible()
         page.wait_for_timeout(3000)
         _release_flat_list_reads(page, held, handler)
 
-        expect(_section(page, project_name).locator(f'a[href="{href}"]')).to_be_visible()
+        expect(link_in_project).to_be_visible()
         expect(link_in_sessions).to_have_count(0)
         page.wait_for_timeout(1500)
         result = page.evaluate(_STOP_TRACE_SCRIPT)

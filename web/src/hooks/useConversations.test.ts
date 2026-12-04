@@ -3850,11 +3850,15 @@ describe("useMoveToProject", () => {
     expect(queryClient.getQueryData(createdTargetKey)).toEqual(createdTarget);
   });
 
-  it.each([true, false])(
-    "moves every cached family member with its representative (PATCH succeeds: %s)",
-    async (succeeds) => {
-      // The server files the whole family with its representative, so a member
-      // left unfiled in the window would render in Sessions and the folder at once.
+  it.each([
+    { mover: "head", succeeds: true },
+    { mover: "head", succeeds: false },
+    { mover: "sibling", succeeds: false },
+  ])(
+    "moves a cached family only through its representative (mover: $mover, PATCH succeeds: $succeeds)",
+    async ({ mover, succeeds }) => {
+      // The server files the whole family with its representative and rejects other
+      // members' moves, so an unfiled member would render in Sessions and the folder at once.
       const family = { id: "nest", representative_id: "head", pinned: false };
       const head = conversation({ id: "head", family });
       const sibling = conversation({ id: "sibling", family });
@@ -3877,10 +3881,10 @@ describe("useMoveToProject", () => {
         createElement(QueryClientProvider, { client: queryClient }, children);
       const { result } = renderHook(() => useMoveToProject(), { wrapper });
 
-      result.current.mutate({ id: "head", project: "New" });
+      result.current.mutate({ id: mover, project: "New" });
       await waitFor(() =>
         expect(fetchMock).toHaveBeenCalledWith(
-          "/v1/sessions/head",
+          `/v1/sessions/${mover}`,
           expect.objectContaining({ method: "PATCH" }),
         ),
       );
@@ -3888,8 +3892,9 @@ describe("useMoveToProject", () => {
         queryClient
           .getQueryData<ConversationsInfiniteData>(windowKey)!
           .pages[0].data.map((row) => row.project_id ?? null);
-      expect(projectIds()).toEqual(["p_new", "p_new", null]);
-      expect(withMoveTombstone(sibling).project_id).toBe("p_new");
+      const movedTo = mover === "head" ? "p_new" : null;
+      expect(projectIds()).toEqual([movedTo, movedTo, null]);
+      expect(withMoveTombstone(sibling).project_id ?? null).toBe(movedTo);
 
       if (succeeds) {
         settlePatch(mockResponse({ ...head, project_id: "p_new" }));
