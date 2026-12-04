@@ -108,14 +108,22 @@ describe("the role mention box", () => {
     expect(screen.queryByRole("listbox")).toBeNull();
   });
 
-  it("replaces the whole role name the caret sits in, spaces included", () => {
-    render(<Box roles={roles} initial="Ask @Engineer 2 now" />);
+  it.each([
+    [
+      "the whole role name, spaces included,",
+      "Ask @Engineer 2 now",
+      /^Engineer$/,
+      "Ask @Engineer now",
+    ],
+    ["the whole word", "Ask @Engineer now", /Engineer 2/, "Ask @Engineer 2 now"],
+  ])("replaces %s the caret sits in", (_what, initial, pick, picked) => {
+    render(<Box roles={roles} initial={initial} />);
     const box = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Comment" });
     box.focus();
     box.setSelectionRange(8, 8);
     fireEvent.select(box);
-    fireEvent.click(screen.getByRole("option", { name: /^Engineer$/ }));
-    expect(box).toHaveValue("Ask @Engineer now");
+    fireEvent.click(screen.getByRole("option", { name: pick }));
+    expect(box).toHaveValue(picked);
   });
 
   it("picks a role typed out in full, even when a longer role starting with it comes first", () => {
@@ -188,16 +196,6 @@ describe("the role mention box", () => {
     // Typing on in the same mention keeps it closed too.
     fireEvent.change(box, { target: { value: "Ask @eng" } });
     expect(screen.queryByRole("listbox")).toBeNull();
-  });
-
-  it("replaces the whole word the caret sits in", () => {
-    render(<Box roles={roles} initial="Ask @Engineer now" />);
-    const box = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Comment" });
-    box.focus();
-    box.setSelectionRange(8, 8);
-    fireEvent.select(box);
-    fireEvent.click(screen.getByRole("option", { name: /Engineer 2/ }));
-    expect(box).toHaveValue("Ask @Engineer 2 now");
   });
 
   it("leaves Enter to a finished mention, and opens again for the next one", () => {

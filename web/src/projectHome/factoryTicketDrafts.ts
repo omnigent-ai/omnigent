@@ -6,13 +6,19 @@ import { useCallback, useLayoutEffect, useSyncExternalStore } from "react";
 import { z } from "zod";
 import { getIdentityStatus, subscribeIdentity } from "@/lib/identity";
 import { ApiError } from "@/lib/sessionsApi";
-import { draftOwner, useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
+import {
+  SIGNED_OUT_DRAFT_OWNER,
+  draftOwner,
+  useWorkspaceDraftOwner,
+} from "@/lib/workspaceDraftOwner";
 import { createWindowDrafts } from "@/pullRequestReviews/reviewDraftStorage";
 
 const NEW_TICKET = "new";
 const drafts = createWindowDrafts({ namespace: "factory-tickets", schema: z.string() });
 /** Text shown but not stored: blank, refused by storage, or typed *early*, before sign-in. */
 const unstored = new Map<string, { text: string; early: boolean }>();
+/** Early text added after a saved draft, by key, so sending it can still leave the saved draft. */
+const joinedEarly = new Map<string, { saved: string; added: string; joined: string }>();
 const listeners = new Set<() => void>();
 /** Counts drops, so a writer made before one can tell its drafts went. */
 let drops = 0;
@@ -69,20 +75,39 @@ function save(key: string, text: string, known: boolean) {
   changed();
 }
 
-/** Move text typed before sign-in was known to the person's draft, unless they have one. */
+/**
+ * Move text typed before sign-in was known to the person's draft, after any they already have.
+ * Text typed as a known person waits for that person; only text typed before anyone was known
+ * goes to whoever signs in.
+ */
 function settleEarlyText() {
   const owner = draftOwner();
   let moved = false;
   for (const [key, { text, early }] of unstored) {
     const scope = scopeOf(key);
     if (!early || !scope) continue;
+    const [typedAs, projectId, ticket, field] = scope;
+    if (typedAs !== owner && typedAs !== SIGNED_OUT_DRAFT_OWNER) continue;
     unstored.delete(key);
-    const [, projectId, ticket, field] = scope;
     const target = keyOf(owner, projectId, ticket, field);
-    if (!textOf(target, true)) save(target, text, true);
+    const kept = textOf(target, true);
+    // Only the same text again is left out; any other is kept, even part of the saved draft.
+    if (text.trim() && kept.trim() !== text.trim()) {
+      // Neither is lost: a title is one line, so it joins with a space.
+      const joined = kept.trim()
+        ? `${kept.trimEnd()}${field === "title" ? " " : "\n\n"}${text}`
+        : text;
+      if (joined !== text) joinedEarly.set(target, { saved: kept, added: text, joined });
+      save(target, joined, true);
+    }
     moved = true;
   }
   if (moved) changed();
+}
+
+/** A field's text as the server gets it: titles and comments trimmed, descriptions as written. */
+function asSent(field: string, text: string) {
+  return field === "description" ? text : text.trim();
 }
 
 /** Whether *key*'s project or ticket was dropped after drop number *since*. */
@@ -130,7 +155,7 @@ export function factoryDraftSender(): FactoryDraftSender {
 
 /**
  * Clear *sender*'s drafts for the fields a form *sent*, once sent, unless any changed meanwhile,
- * in that form or another one opened since. Changes to surrounding space alone don't count.
+ * in that form or another one opened since. A change the server wouldn't get doesn't count.
  */
 export function clearSentFactoryDrafts(
   projectId: string,
@@ -139,18 +164,34 @@ export function clearSentFactoryDrafts(
   sender: FactoryDraftSender,
 ) {
   let { owner, known } = sender;
-  if (!known && signInKnown()) {
-    // Text sent before sign-in settled has moved to the person's draft.
+  const sentEarly = !known;
+  if (sentEarly && signInKnown()) {
     settleEarlyText();
-    owner = draftOwner();
-    known = true;
+    // Text sent before anyone was known has moved to whoever signed in; a known sender's waits
+    // for them.
+    const now = draftOwner();
+    if (owner === SIGNED_OUT_DRAFT_OWNER || owner === now) {
+      owner = now;
+      known = true;
+    }
   }
-  const fields = Object.entries(sent).map(([field, text]) => ({
-    key: keyOf(owner, projectId, ticketId, field),
-    text,
-  }));
-  if (fields.every(({ key, text }) => textOf(key, known).trim() === text.trim())) {
-    for (const { key } of fields) save(key, "", known);
+  // What each field keeps once sent: nothing, or the saved draft that early text was added to.
+  const left = Object.entries(sent).map(([field, text]) => {
+    const key = keyOf(owner, projectId, ticketId, field);
+    const current = textOf(key, known);
+    if (asSent(field, current) === asSent(field, text)) return { key, rest: "" };
+    // A field sent blank before sign-in settled only hid the saved draft, which stays.
+    if (sentEarly && !text.trim()) return { key, rest: current };
+    const join = sentEarly ? joinedEarly.get(key) : undefined;
+    const sentJoined =
+      join?.joined === current && asSent(field, join.added) === asSent(field, text);
+    return sentJoined ? { key, rest: join.saved } : null;
+  });
+  if (left.every((field) => field !== null)) {
+    for (const { key, rest } of left) {
+      joinedEarly.delete(key);
+      save(key, rest, known);
+    }
   }
 }
 
@@ -173,6 +214,7 @@ export function dropFactoryDrafts(projectId: string, ticketId?: string, owner = 
   };
   for (const { key } of drafts.loadAll()) if (matches(key)) drafts.save(key, null);
   for (const [key, { early }] of unstored) if (matches(key, early)) unstored.delete(key);
+  for (const key of joinedEarly.keys()) if (matches(key)) joinedEarly.delete(key);
   changed();
 }
 
@@ -195,6 +237,7 @@ export function dropDraftsOnRefusal(
 export function clearFactoryDraftsForTests() {
   drafts.clearForTests();
   unstored.clear();
+  joinedEarly.clear();
   changed();
 }
 

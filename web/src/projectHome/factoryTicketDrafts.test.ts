@@ -8,6 +8,7 @@ import {
   dropFactoryDrafts,
   factoryDraftSender,
   useFactoryDraft,
+  type FactoryDraftField,
 } from "./factoryTicketDrafts";
 
 const person = vi.hoisted(() => ({
@@ -16,6 +17,7 @@ const person = vi.hoisted(() => ({
   listeners: new Set<() => void>(),
 }));
 vi.mock("@/lib/workspaceDraftOwner", () => ({
+  SIGNED_OUT_DRAFT_OWNER: "(signed out)",
   useWorkspaceDraftOwner: () => person.owner,
   draftOwner: () => person.owner,
 }));
@@ -112,8 +114,12 @@ describe("Factory ticket drafts", () => {
     act(() => clearSentFactoryDrafts("project-1", null, sent, sender));
     expect(title.result.current[0]).toBe("Add an audit log");
     expect(stored()).toHaveLength(2);
+    // A description is sent as written, so a new line at its end is a change.
+    act(() => description.result.current[1]("Who changed what\n"));
+    act(() => clearSentFactoryDrafts("project-1", null, sent, sender));
+    expect(stored()).toHaveLength(2);
     act(() => description.result.current[1]("Who changed what"));
-    // Space added around the text alone isn't a change.
+    // A title is sent trimmed, so space added around it isn't.
     act(() => title.result.current[1]("Add an audit log "));
     act(() => clearSentFactoryDrafts("project-1", null, sent, sender));
     expect(title.result.current[0]).toBe("");
@@ -148,6 +154,62 @@ describe("Factory ticket drafts", () => {
     act(() => clearSentFactoryDrafts("project-1", "ticket-1", { comment: "Typed early" }, early));
     expect(result.current[0]).toBe("");
     expect(stored()).toEqual([]);
+  });
+
+  it("leaves the saved draft once early text added to it is sent", () => {
+    const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => anns.result.current[1]("Ann's draft"));
+    person.owner = "(signed out)";
+    person.known = false;
+    const { result } = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => result.current[1]("LGTM"));
+    // Posted before sign-in settled; it settles before the post lands.
+    const early = factoryDraftSender();
+    signInSettles("ann@example.com");
+    expect(result.current[0]).toBe("Ann's draft\n\nLGTM");
+    act(() => clearSentFactoryDrafts("project-1", "ticket-1", { comment: "LGTM" }, early));
+    expect(result.current[0]).toBe("Ann's draft");
+    expect(stored()).toHaveLength(1);
+  });
+
+  it("clears what a known person sent while their sign-in was unchecked, even once someone else signs in", () => {
+    const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => anns.result.current[1]("Ann's draft"));
+    // Should sign-in become unknown again while Ann is still the owner.
+    person.known = false;
+    const typing = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => typing.result.current[1]("Sent unchecked"));
+    const ann = factoryDraftSender();
+    signInSettles("sam@example.com");
+    act(() => clearSentFactoryDrafts("project-1", "ticket-1", { comment: "Sent unchecked" }, ann));
+    // Ann's text was sent, so it doesn't join her saved draft when she's back.
+    signInSettles("ann@example.com");
+    typing.rerender();
+    expect(typing.result.current[0]).toBe("Ann's draft");
+  });
+
+  it("leaves a saved new ticket once a title typed before sign-in settled is filed", () => {
+    const title = () => renderHook(() => useFactoryDraft("project-1", null, "title")).result;
+    const description = () =>
+      renderHook(() => useFactoryDraft("project-1", null, "description")).result;
+    const saved = { title: title(), description: description() };
+    act(() => {
+      saved.title.current[1]("Audit log");
+      saved.description.current[1]("Who changed what");
+    });
+    person.owner = "(signed out)";
+    person.known = false;
+    const early = { title: title(), description: description() };
+    act(() => early.title.current[1]("Fix login"));
+    // Filed with the description left blank; sign-in settles before the filing lands.
+    const sender = factoryDraftSender();
+    signInSettles("ann@example.com");
+    expect(early.title.current[0]).toBe("Audit log Fix login");
+    act(() =>
+      clearSentFactoryDrafts("project-1", null, { title: "Fix login", description: "" }, sender),
+    );
+    expect(early.title.current[0]).toBe("Audit log");
+    expect(early.description.current[0]).toBe("Who changed what");
   });
 
   it("drops only the viewer's drafts when they're refused a project", () => {
@@ -277,15 +339,58 @@ describe("Factory ticket drafts", () => {
     ).toBe("Typed early");
   });
 
-  it("doesn't move early text over a draft the person already has", () => {
-    const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
-    act(() => anns.result.current[1]("Ann's draft"));
+  it("adds early text after a draft the person already has, so neither is lost", () => {
+    const draft = (ticketId: string | null, field: FactoryDraftField) =>
+      renderHook(() => useFactoryDraft("project-1", ticketId, field)).result;
+    const saved = { comment: draft("ticket-1", "comment"), title: draft(null, "title") };
+    const unchanged = draft(null, "description");
+    const longer = draft("ticket-2", "comment");
+    act(() => {
+      saved.comment.current[1]("Ann's draft");
+      saved.title.current[1]("Audit log");
+      unchanged.current[1]("Who changed what");
+      longer.current[1]("Please investigate this today");
+    });
     person.owner = "(signed out)";
     person.known = false;
-    const { result } = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
-    act(() => result.current[1]("Typed early"));
+    const early = {
+      comment: draft("ticket-1", "comment"),
+      title: draft(null, "title"),
+      description: draft(null, "description"),
+      part: draft("ticket-2", "comment"),
+    };
+    act(() => {
+      early.comment.current[1]("Typed early");
+      early.title.current[1]("for admins");
+      // The saved draft's own text isn't added twice, but text that's only part of it is kept.
+      early.description.current[1]("Who changed what");
+      early.part.current[1]("investigate");
+    });
     signInSettles("ann@example.com");
-    expect(result.current[0]).toBe("Ann's draft");
+    expect(early.comment.current[0]).toBe("Ann's draft\n\nTyped early");
+    expect(early.title.current[0]).toBe("Audit log for admins");
+    expect(early.description.current[0]).toBe("Who changed what");
+    expect(early.part.current[0]).toBe("Please investigate this today\n\ninvestigate");
+    expect(stored()).toHaveLength(4);
+    // Sign-in settling again adds nothing twice.
+    signInSettles("ann@example.com");
+    expect(early.comment.current[0]).toBe("Ann's draft\n\nTyped early");
+  });
+
+  it("keeps text typed while a known person's sign-in couldn't be checked for that person alone", () => {
+    const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => anns.result.current[1]("Ann's draft"));
+    // Should sign-in become unknown again while Ann is still the owner.
+    person.known = false;
+    const typing = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => typing.result.current[1]("Typed while unchecked"));
+    signInSettles("sam@example.com");
+    expect(typing.result.current[0]).toBe("");
+    expect(stored()).toHaveLength(1);
+    // Ann signs in again, and the owner change is heard.
+    signInSettles("ann@example.com");
+    typing.rerender();
+    expect(typing.result.current[0]).toBe("Ann's draft\n\nTyped while unchecked");
   });
 
   it("drops text typed before sign-in was known along with a refused project's drafts", () => {
