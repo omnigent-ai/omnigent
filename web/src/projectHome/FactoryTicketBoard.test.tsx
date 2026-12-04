@@ -1087,6 +1087,7 @@ describe("Factory project KPI definitions", () => {
   });
 
   it("creates an unmeasured definition and can explicitly clear the complete set", async () => {
+    vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
     let current = { revision: 0, kpis: [] as (typeof unmeasured)[] };
     const recorded = serve({
       owned: true,
@@ -1177,7 +1178,9 @@ describe("Factory project KPI definitions", () => {
           target: { value: " KEEP this DRAFT " },
         });
       fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
-      expect(await screen.findByRole("alert")).toHaveTextContent(message);
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        status === 403 ? `You can't do this: ${message}` : message,
+      );
       expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("Keep this draft");
       expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(1);
       if (status === 400 || status === 422) {
