@@ -2819,8 +2819,14 @@ class TestForwardLoopPostFailures:
         rejecting = _FakeAsyncClient(reject={"external_session_status": [404] * 3})
 
         def _dropped() -> bool:
+            # The outcome is persisted before every attempt; the third
+            # rejection is the poison drop.
             state = _read_state(bridge)
-            return state is not None and state.dropped_edge_status is not None
+            return (
+                len(rejecting.rejected_posts) >= 3
+                and state is not None
+                and state.dropped_edge_status is not None
+            )
 
         await _drive_loop(
             monkeypatch,
@@ -2851,7 +2857,7 @@ class TestForwardLoopPostFailures:
     async def test_pending_failed_edge_routes_failed_after_quiescence(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Quiescence preserves a failed edge before its retries reach poison drop."""
+        """An expired quiet window before poison drop leaves the failed edge for the fallback."""
         posted: list[tuple[str, str]] = []
         edge_attempts = 0
         now = 0.0
@@ -2876,7 +2882,10 @@ class TestForwardLoopPostFailures:
         monkeypatch.setattr(fwd, "_post_external_session_status", _fake_status)
 
         rows = [_prompt_row(), _turn_ended_row("failed", error_message="boom")]
-        await _drive_loop_until(tmp_path, rows, lambda: bool(posted), quiescence_s=300.0)
+        # A quiet wire never closes the turn; the pane dies after the poison drop.
+        await _drive_loop_until(
+            tmp_path, rows, lambda: bool(posted), pane_alive=lambda: edge_attempts < 3
+        )
         assert edge_attempts == 4
         assert posted == [("failed", "boom")]
 
