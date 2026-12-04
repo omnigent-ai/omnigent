@@ -171,27 +171,20 @@ it("Tab falls through with nothing highlighted", () => {
   expect(setText).not.toHaveBeenCalled();
 });
 
-it("Esc hides the list until the draft or session changes", () => {
-  const { view } = stage();
-  act(() => void view.result.current.handleKey(key("Escape"), intent));
-  expect(view.result.current.open).toBe(false);
-  expect(view.result.current.handleKey(key("ArrowDown"), intent)).toBe(false);
-  view.rerender({ text: "/model s", draftKey: "a" });
-  expect(view.result.current.open).toBe(true);
-  act(() => void view.result.current.handleKey(key("Escape"), intent));
-  view.rerender({ text: "/model s", draftKey: "b" });
-  expect(view.result.current.open).toBe(true);
-});
-
-it("reports the draft as dismissed after Esc until it changes", () => {
+it("Esc dismisses the draft until it or the session changes", () => {
   const { view } = stage();
   expect(view.result.current.dismissed).toBe(false);
   act(() => void view.result.current.handleKey(key("Escape"), intent));
   expect(view.result.current.open).toBe(false);
   expect(view.result.current.dismissed).toBe(true);
+  expect(view.result.current.handleKey(key("ArrowDown"), intent)).toBe(false);
   view.rerender({ text: "/model s", draftKey: "a" });
-  expect(view.result.current.dismissed).toBe(false);
   expect(view.result.current.open).toBe(true);
+  expect(view.result.current.dismissed).toBe(false);
+  act(() => void view.result.current.handleKey(key("Escape"), intent));
+  view.rerender({ text: "/model s", draftKey: "b" });
+  expect(view.result.current.open).toBe(true);
+  expect(view.result.current.dismissed).toBe(false);
 });
 
 it("the send chord falls through so the typed text sends", () => {

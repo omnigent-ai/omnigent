@@ -86,11 +86,9 @@ export function useSlashModelArgument({
       setDismissed(null);
     }
   }
-  // A filter that matches nothing closes the list: arrows reach the editor and Enter
-  // submits the text as typed.
-  // Whether Esc put the list away for this unchanged draft; the caller's submit
-  // intercept yields while it holds, so Esc then submit falls through as today.
+  // Esc hides the list for this exact draft; the submit intercept yields while it holds.
   const isDismissed = dismissed?.text === text && dismissed.draftKey === draftKey;
+  // No matching row closes the list, so arrows reach the editor and Enter sends as typed.
   const open = filter !== null && ranked.length > 0 && !isDismissed;
 
   // One set of rows carries one highlight: a new draft, session or row set starts over.

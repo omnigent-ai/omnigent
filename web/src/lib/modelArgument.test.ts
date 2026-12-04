@@ -59,9 +59,10 @@ describe("modelArgumentRows", () => {
     expect(rows[0]?.detail).toBeUndefined();
   });
 
-  it("excludes ids the handler would misapply: whitespace, reset keywords, Fusion", () => {
+  it("excludes ids the handler would misapply: empty, whitespace, reset keywords, Fusion", () => {
     const rows = modelArgumentRows(
       [
+        option(""),
         option("two words"),
         option("default"),
         option("OFF"),
@@ -74,7 +75,7 @@ describe("modelArgumentRows", () => {
     expect(values(rows)).toEqual(["opus"]);
   });
 
-  it("offers the Default row only with reset support", () => {
+  it("offers the Default row only with reset support, labelled as the reset", () => {
     const options = [option("opus")];
     expect(values(modelArgumentRows(options, { current: "opus", offersDefault: true }))).toEqual([
       "opus",
@@ -83,11 +84,7 @@ describe("modelArgumentRows", () => {
     expect(values(modelArgumentRows(options, { current: "opus", offersDefault: false }))).toEqual([
       "opus",
     ]);
-  });
-
-  it("labels the Default row as the reset to the agent's model", () => {
-    const rows = modelArgumentRows([], { current: null, offersDefault: true });
-    expect(rows).toEqual([
+    expect(modelArgumentRows([], { current: null, offersDefault: true })).toEqual([
       { value: "default", label: "Default", detail: "Resets to the agent's model", checked: true },
     ]);
   });

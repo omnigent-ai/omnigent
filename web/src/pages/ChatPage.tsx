@@ -4551,9 +4551,7 @@ function ComposerImpl(
     )
       return;
 
-    // On the CodeMirror input, a bare "/model" opens the inline model list instead of
-    // the settings dialog; choosing a row or typing an id then runs the command as typed.
-    // A draft the user just Esc'd out of falls through, so Enter still means today's move.
+    // Bare "/model" opens the inline list; after Esc it falls through to the settings dialog.
     if (cmd === "/model" && parts.length === 1 && modelListAvailable && !modelStage.dismissed) {
       dirtyRef.current = true;
       setValue("/model ");

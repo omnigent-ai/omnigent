@@ -44,7 +44,7 @@ export function modelArgumentRows(
   const rows: ModelArgumentRow[] = [];
   for (const option of options) {
     if (option.fusion !== undefined) continue;
-    if (/\s/.test(option.id)) continue;
+    if (!/^\S+$/.test(option.id)) continue;
     if (MODEL_RESET_KEYWORDS.includes(option.id.toLowerCase())) continue;
     const label = nativeModelLabel(option);
     rows.push({

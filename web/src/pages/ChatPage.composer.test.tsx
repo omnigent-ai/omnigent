@@ -11634,9 +11634,9 @@ describe("Composer /model list in the CodeMirror editor", () => {
   afterEach(() => {
     cleanup();
     resetCodeMirrorComposerLoadForTests();
-    useChatStore.setState(previous, true);
-    // Unbind this describe's conversation so its entry can't mirror into later suites.
+    // Unbind before the restore, so the conversation's entry can't re-mirror over it.
     bindConversationForTest(null);
+    useChatStore.setState(previous, true);
   });
 
   /** A CodeMirror composer on a claude-native session whose catalog is loaded. */
@@ -11704,7 +11704,7 @@ describe("Composer /model list in the CodeMirror editor", () => {
     expect(screen.getByText("notes.txt")).toBeTruthy();
     type(editor, "/model ");
     expect(screen.queryByTestId("slash-model-menu")).toBeNull();
-    // Today's behaviour: the text sends with the attachment as a message.
+    // With an attachment, the text sends as a plain message.
     fireEvent.keyDown(editor, { key: "Enter" });
     expect(onSend).toHaveBeenCalledWith("/model", [expect.any(File)]);
     expect(screen.queryByTestId("composer-agent-config-menu")).toBeNull();
@@ -11841,9 +11841,7 @@ describe("Composer /model list in the CodeMirror editor", () => {
     const { editor } = await renderModelComposer();
     type(editor, "/model");
     act(() => composerTargetOf(editor)?.blur());
-    const form = editor.closest("form");
-    if (form === null) throw new Error("composer form missing");
-    fireEvent.submit(form);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(await screen.findByTestId("slash-model-menu")).toBeTruthy();
     expect(editor).toHaveFocus();
     expect(
@@ -11916,7 +11914,7 @@ describe("Composer /model list in the CodeMirror editor", () => {
         if (form === null) throw new Error("composer form missing");
         fireEvent.submit(form);
       }
-      // Today's bare-/model move: the settings dialog, not a silent resend of the list.
+      // After Esc, bare /model opens the settings dialog rather than reopening the list.
       expect(await screen.findByTestId("composer-agent-config-menu")).toBeTruthy();
       expect(screen.queryByTestId("slash-model-menu")).toBeNull();
       expect(onSend).not.toHaveBeenCalled();
@@ -11927,10 +11925,11 @@ describe("Composer /model list in the CodeMirror editor", () => {
     const { editor } = await renderModelComposer(
       { onSendSlashCommand: vi.fn() },
       {
-        skills: [{ name: "model one", description: "Run one" }],
+        skills: [{ name: "model son", description: "Run the son flow" }],
       },
     );
-    type(editor, "/model one");
+    // "son" also prefixes a catalog row, so only the skill keeps the list closed.
+    type(editor, "/model son");
     expect(screen.queryByTestId("slash-model-menu")).toBeNull();
   });
 });
