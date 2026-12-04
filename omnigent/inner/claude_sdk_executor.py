@@ -71,6 +71,7 @@ from omnigent.inner.bundle_skills import (
 from omnigent.inner.hook_scripts import subagent_router
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.llms.adapters._content import parse_data_uri as _parse_replay_data_uri
+from omnigent.mcp_inheritance import McpInheritance
 from omnigent.models import model_catalog
 from omnigent.models.claude_model_vocabulary import (
     ALIAS_MODEL_ENV_VARS,
@@ -2589,6 +2590,7 @@ class ClaudeSDKExecutor(Executor):
         api_key_helper: str | None = None,
         system_prompt_preset: str | None = None,
         context_window: int | None = None,
+        mcp_inherit: bool = True,
     ) -> None:
         """Create a ClaudeSDKExecutor.
 
@@ -2696,6 +2698,10 @@ class ClaudeSDKExecutor(Executor):
         self._bundle_dir = bundle_dir
         self._agent_name = agent_name
         self._skills_filter = skills_filter
+        # ``mcp_inherit=False`` limits the CLI to Omnigent's MCP server, whatever the user says.
+        self._mcp_inheritance: McpInheritance | None = (
+            None if mcp_inherit else McpInheritance(inherit=False)
+        )
         # Write the bundle's plugin manifest now (idempotent) so that
         # ``--plugin-dir <bundle>`` produces clean
         # ``<agent-name>:<skill-name>`` labels in Claude's skill
@@ -4317,6 +4323,7 @@ class ClaudeSDKExecutor(Executor):
             ),
             executor="claude-sdk",
             active_harnesses=self._mcp_active_harnesses,
+            inheritance=self._mcp_inheritance,
             cwd=self._cwd,
             # The SDK starts the CLI with this process's environment plus *env*.
             env={**os.environ, **env},
@@ -4970,6 +4977,7 @@ class ClaudeSDKExecutor(Executor):
                             for name in claude_loaded_anyway(
                                 _init_mcp_server_names(data),
                                 active_harnesses=self._mcp_active_harnesses,
+                                inheritance=self._mcp_inheritance,
                             ):
                                 logger.warning("mcp_disabled_server_not_applied server=%s", name)
 

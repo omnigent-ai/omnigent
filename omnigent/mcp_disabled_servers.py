@@ -474,6 +474,7 @@ def apply_claude_settings(
     discover_inherited: bool = True,
     setting_sources: Collection[str] | None = None,
     claude_args: Sequence[str] = (),
+    inheritance: McpInheritance | None = None,
 ) -> dict[str, object]: ...
 
 
@@ -488,6 +489,7 @@ def apply_claude_settings(
     discover_inherited: bool = True,
     setting_sources: Collection[str] | None = None,
     claude_args: Sequence[str] = (),
+    inheritance: McpInheritance | None = None,
 ) -> str | None: ...
 
 
@@ -501,6 +503,7 @@ def apply_claude_settings(
     discover_inherited: bool = True,
     setting_sources: Collection[str] | None = None,
     claude_args: Sequence[str] = (),
+    inheritance: McpInheritance | None = None,
 ) -> dict[str, object] | str | None:
     """Add Claude deny and strict-mode allow entries without modifying the caller's settings.
 
@@ -512,13 +515,16 @@ def apply_claude_settings(
     settings again once the launch context is known.
     ``setting_sources`` narrows ordinary files to the CLI's effective scopes;
     managed policy always applies. ``claude_args`` supplies additional native
-    ``--mcp-config`` definitions for remote admission checks.
+    ``--mcp-config`` definitions for remote admission checks. ``inheritance`` replaces
+    the user's configured inheritance for this launch, so a session can be pinned to
+    Omnigent's own server; ``None`` reads the user's configuration.
 
     :raises McpStrictModeError: In strict mode, when the caller's settings or an
         inherited settings file cannot be read as a JSON object.
     """
     entries = _active_entries("claude", active_harnesses)
-    inheritance = resolve_mcp_inheritance(executor)
+    if inheritance is None:
+        inheritance = resolve_mcp_inheritance(executor)
     if not entries and inheritance.inherit:
         return settings
     try:
@@ -562,13 +568,17 @@ def apply_claude_settings(
 
 
 def claude_loaded_anyway(
-    loaded_names: Iterable[str], *, active_harnesses: Collection[str] | None
+    loaded_names: Iterable[str],
+    *,
+    active_harnesses: Collection[str] | None,
+    inheritance: McpInheritance | None = None,
 ) -> tuple[str, ...]:
     """Identify disabled names in an SDK init event, then any outside a strict allowlist."""
     entries = _active_entries("claude", active_harnesses)
     loaded = list(dict.fromkeys(loaded_names))
     found = [_claude_name(key) for key in entries if _claude_name(key) in loaded]
-    inheritance = resolve_mcp_inheritance("claude-sdk")
+    if inheritance is None:
+        inheritance = resolve_mcp_inheritance("claude-sdk")
     found.extend(name for name in loaded if not inheritance.allows(name) and name not in found)
     return tuple(found)
 

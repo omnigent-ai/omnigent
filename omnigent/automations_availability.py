@@ -19,6 +19,9 @@ SPACES_HEADER = "X-Omnigent-Spaces"
 ACCEPTED_TOOL_GROUPS_HEADER = "X-Omnigent-Accepted-Tool-Groups"
 # Tool groups a runner may not know; ones it doesn't list in that header are taken out.
 NEGOTIATED_TOOL_GROUPS: frozenset[str] = frozenset({"spaces", "assistant"})
+# Sent by a runner that honours a spec's ``mcp_inherit: false``. The server refuses such a
+# bundle to a runner without it: that runner would let the session load the host's MCP servers.
+MCP_PIN_HEADER = "X-Omnigent-Mcp-Pin"
 
 
 def without_scheduled_task_tools(spec: AgentSpec) -> AgentSpec:

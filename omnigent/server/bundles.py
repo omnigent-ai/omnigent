@@ -333,6 +333,37 @@ def bundle_without_tool_groups(source_bundle: bytes, groups: frozenset[str]) -> 
     return output.getvalue()
 
 
+def bundle_pins_inherited_mcp(source_bundle: bytes) -> bool:
+    """Whether an agent spec in *source_bundle* sets ``mcp_inherit: false``.
+
+    A runner that predates the pin would ignore the key and let the session load the
+    host's MCP servers, so the server refuses such a bundle to a runner that cannot pin.
+    Reads the specs the loader reads (:func:`_spec_member_names`).
+    """
+    import yaml
+
+    from omnigent.spec.parser import _ConfigYamlLoader
+
+    with (
+        gzip.GzipFile(fileobj=io.BytesIO(source_bundle)) as source,
+        tarfile.open(fileobj=source, mode="r") as archive,
+    ):
+        members = [
+            (member, archive.extractfile(member).read() if member.isfile() else None)  # type: ignore[union-attr]
+            for member in archive.getmembers()
+        ]
+    for member, data in members:
+        if data is None or _member_path(member.name) not in _spec_member_names(members):
+            continue
+        try:
+            config = yaml.load(data.decode("utf-8"), Loader=_ConfigYamlLoader)
+        except (UnicodeDecodeError, yaml.YAMLError):
+            continue
+        if isinstance(config, dict) and config.get("mcp_inherit") is False:
+            return True
+    return False
+
+
 def _member_path(name: str) -> str:
     """A tar member's path relative to the bundle root, without a leading ``./``."""
     return posixpath.normpath(name).lstrip("/") if name not in ("", ".") else ""

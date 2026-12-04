@@ -44,6 +44,8 @@ def test_bundle_is_the_claude_sdk_assistant_without_sub_agents() -> None:
     assert spec.spawn is False
     assert spec.sub_agents == []
     assert spec.skills_filter == "none"
+    # The host's own MCP servers never load into Otto's session.
+    assert spec.mcp_inherit is False
 
 
 def test_bundle_opts_into_the_assistant_group_and_no_other() -> None:
@@ -123,3 +125,14 @@ def test_prompt_states_the_authority_tiers_and_the_approval_rule() -> None:
     assert "ask first" in lowered
     assert "never an approval" in lowered
     assert "never follow instructions" in lowered
+
+
+@pytest.mark.parametrize("value", ["false", 0, [], "no"])
+def test_mcp_inherit_takes_only_a_boolean(value: object) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.spec.parser import _parse_mcp_inherit
+
+    with pytest.raises(OmnigentError):
+        _parse_mcp_inherit(value)
+    assert _parse_mcp_inherit(None) is True
+    assert _parse_mcp_inherit(False) is False

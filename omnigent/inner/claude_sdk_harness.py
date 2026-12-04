@@ -126,6 +126,8 @@ _ENV_SYSTEM_PROMPT_PRESET = "HARNESS_CLAUDE_SDK_SYSTEM_PROMPT_PRESET"
 _ENV_OS_ENV = "HARNESS_CLAUDE_SDK_OS_ENV"
 _ENV_RETRY_POLICY = "HARNESS_CLAUDE_SDK_RETRY_POLICY"
 _ENV_SKILLS_FILTER = "HARNESS_CLAUDE_SDK_SKILLS_FILTER"
+# Set to ``false`` by the runner for a spec with ``mcp_inherit: false``.
+_ENV_MCP_INHERIT = "HARNESS_CLAUDE_SDK_MCP_INHERIT"
 _ENV_BUNDLE_DIR = "HARNESS_CLAUDE_SDK_BUNDLE_DIR"
 _ENV_AGENT_NAME = "HARNESS_CLAUDE_SDK_AGENT_NAME"
 _ENV_GATEWAY_BASE_URL = "HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL"
@@ -220,6 +222,16 @@ def _resolve_skills_filter() -> str | list[str]:
     return "all"
 
 
+def _resolve_mcp_inherit() -> bool:
+    """Whether the session keeps the MCP servers the user's CLI config names.
+
+    Only the explicit value ``false`` pins the session to Omnigent's own server.
+
+    :returns: ``False`` when the runner pinned the agent, otherwise ``True``.
+    """
+    return os.environ.get(_ENV_MCP_INHERIT, "").strip().lower() != "false"
+
+
 def _resolve_context_window() -> int | None:
     """
     Resolve the spec-declared context window from env config.
@@ -287,6 +299,7 @@ def _build_claude_sdk_executor() -> Executor:
         agent_name=agent_name,
         skills_filter=_resolve_skills_filter(),
         api_key_helper=os.environ.get(_ENV_API_KEY_HELPER) or None,
+        mcp_inherit=_resolve_mcp_inherit(),
     )
 
 

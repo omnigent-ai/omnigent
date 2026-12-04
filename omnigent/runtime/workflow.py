@@ -1398,6 +1398,9 @@ def _build_claude_sdk_spawn_env(
         :meth:`HarnessProcessManager.get_client(env=...)`.
     """
     env: dict[str, str] = {}
+    if not spec.mcp_inherit:
+        # The agent keeps only Omnigent's MCP server, whatever the user's MCP config says.
+        env["HARNESS_CLAUDE_SDK_MCP_INHERIT"] = "false"
     model = _resolve_bound_launch_model(spec, "claude-sdk")
     if model is not None:
         from omnigent.inference_config import binding_for_harness, load_runtime_inference_config

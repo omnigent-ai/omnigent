@@ -33,6 +33,9 @@ tool_groups:
 async: false
 # No host skills: Otto's instructions are the only context it gets.
 skills: none
+# Otto keeps Omnigent's own MCP server only. The MCP servers in the host's CLI config
+# (Slack, mail, code hosts) never load, whatever the user's MCP settings say.
+mcp_inherit: false
 
 # No `os_env` and no `terminals`, so no shell tools are registered at all.
 

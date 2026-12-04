@@ -1719,6 +1719,7 @@ async def _resolve_agent_spec_from_server(
     """
     from omnigent.automations_availability import (
         ACCEPTED_TOOL_GROUPS_HEADER,
+        MCP_PIN_HEADER,
         NEGOTIATED_TOOL_GROUPS,
     )
     from omnigent.mcp_selection import MCP_SELECTION_HEADER
@@ -1742,6 +1743,8 @@ async def _resolve_agent_spec_from_server(
                     MCP_SELECTION_HEADER: "1",
                     # This runner parses every group, so the bundle comes as written.
                     ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+                    # This runner pins a spec's ``mcp_inherit: false`` in its harness.
+                    MCP_PIN_HEADER: "1",
                 },
             ),
             delays_s=_SPEC_FETCH_429_RETRY_DELAYS_S,

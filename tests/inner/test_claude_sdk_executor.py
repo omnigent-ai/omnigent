@@ -8927,6 +8927,7 @@ async def test_disabled_mcp_settings_launch_hook(
     assert actual == {
         "executor": "claude-sdk",
         "active_harnesses": active,
+        "inheritance": None,
         "cwd": str(workspace),
         "setting_sources": [] if hermetic else ("user", "project"),
     }

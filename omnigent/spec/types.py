@@ -1670,6 +1670,10 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     # filter — agents that want to suppress bundled skills do so by
     # not shipping them, not by setting this filter to ``"none"``.
     skills_filter: str | list[str] = "all"
+    # ``False`` pins the session to Omnigent's own MCP server: the MCP servers the user's
+    # CLI config names never load. Only a runner that reports it honours the pin, so the
+    # server refuses the bundle to older runners. Set by the spec's ``mcp_inherit`` key.
+    mcp_inherit: bool = True
     mcp_servers: list[MCPServerConfig] = field(default_factory=list)
     local_tools: list[LocalToolInfo] = field(default_factory=list)
     sub_agents: list[AgentSpec] = field(default_factory=list)

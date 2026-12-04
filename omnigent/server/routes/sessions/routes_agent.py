@@ -20,6 +20,7 @@ from fastapi.responses import Response
 from omnigent.automations_availability import (
     ACCEPTED_TOOL_GROUPS_HEADER,
     AUTOMATIONS_HEADER,
+    MCP_PIN_HEADER,
     NEGOTIATED_TOOL_GROUPS,
     SPACES_HEADER,
     USER_INBOX_HEADER,
@@ -59,6 +60,7 @@ from omnigent.server.auth import (
 )
 from omnigent.server.bundles import (
     bundle_location,
+    bundle_pins_inherited_mcp,
     bundle_without_tool_groups,
     redacted_agent_bundle,
     validate_agent_bundle,
@@ -358,6 +360,17 @@ def register_agent_routes(
         if (runner_spec_fetch or host_skill_read) and unknown_groups:
             bundle_bytes = await asyncio.to_thread(
                 bundle_without_tool_groups, bundle_bytes, frozenset(unknown_groups)
+            )
+        # A runner that cannot pin the MCP servers would let the agent load the host's own.
+        if (
+            runner_spec_fetch
+            and request.headers.get(MCP_PIN_HEADER) != "1"
+            and await asyncio.to_thread(bundle_pins_inherited_mcp, bundle_bytes)
+        ):
+            raise OmnigentError(
+                "This agent needs a newer Omnigent on the host to keep its tools isolated; "
+                "update Omnigent on the host, then start the session again",
+                code=ErrorCode.CONFLICT,
             )
         owner_lookup: list[str | None] = []
 

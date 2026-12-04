@@ -318,6 +318,8 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
     # the specified sub-agent types. Defaults to False — session
     # reads stay always-on, but every write grant is explicit.
     spawn = bool(raw.get("spawn", False))
+    # Top-level ``mcp_inherit: false`` pins the session to Omnigent's MCP server.
+    mcp_inherit = _parse_mcp_inherit(raw.get("mcp_inherit"))
     # Top-level ``tool_groups:`` opts out of framework-owned tool groups
     # that otherwise register on every agent; each group defaults to on.
     tool_groups = parse_tool_groups(raw.get("tool_groups"), spawn=spawn)
@@ -377,6 +379,7 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
         terminals=terminals,
         timers=timers,
         spawn=spawn,
+        mcp_inherit=mcp_inherit,
         tool_groups=tool_groups,
         agent_session_sharing=agent_session_sharing,
     )
@@ -533,6 +536,21 @@ _TOOL_GROUP_NAMES: frozenset[str] = frozenset(ToolGroupsConfig.__dataclass_field
 # Groups a release removed (``gadgets`` was renamed to ``spaces``); leftover keys
 # are ignored with a warning so old specs keep loading and never enable anything.
 _RETIRED_TOOL_GROUPS = frozenset({"gadgets"})
+
+
+def _parse_mcp_inherit(raw: object) -> bool:
+    """Parse the top-level ``mcp_inherit:`` flag; ``True``, the default, keeps the user's servers.
+
+    :raises OmnigentError: If the value is not a boolean.
+    """
+    if raw is None:
+        return True
+    if not isinstance(raw, bool):
+        raise OmnigentError(
+            f"mcp_inherit must be true or false, got {type(raw).__name__}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return raw
 
 
 def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
