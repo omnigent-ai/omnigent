@@ -58,6 +58,18 @@ beforeEach(() => {
 afterEach(() => vi.clearAllMocks());
 
 describe("a space beside a session", () => {
+  it("closes its comments from their panel and hands focus back to the Comments button", async () => {
+    renderView();
+    const commentsButton = screen.getByRole("button", { name: "Comments" });
+    fireEvent.click(commentsButton);
+    expect(screen.getByText("No open comments.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
+    expect(screen.queryByText("No open comments.")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Close comments" })).toBeNull();
+    await waitFor(() => expect(commentsButton).toHaveFocus());
+    expect(commentsButton).toHaveAttribute("aria-pressed", "false");
+  });
+
   it("runs its published page, sending its work to the session beside it", async () => {
     renderView();
     expect(await screen.findByTestId("space-frame")).toHaveTextContent("<p>board</p>");

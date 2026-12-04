@@ -176,6 +176,9 @@ the header menu), and each place is a separate entry point.
   The board’s **Team** button opens the mandate, roles and role-session controls.
   The owner’s **Factory** switch in Project settings enables or disables the board
   (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
+  Managers, the owner included, also get **Share** to list, grant and revoke
+  Viewer, Editor and Manager access; the server refuses levels its sharing mode
+  disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
 - `archive`: archived sessions leave the main list and appear in the archived
   view (Settings › Archived), which can be searched by title or message text,
   filtered by project, and paged. A search with no match names the query;
@@ -480,7 +483,9 @@ the header menu), and each place is a separate entry point.
   sessions keep this side panel even when
   `workspace_sidebar_v2` is on, because space tabs and full screen live only in
   it. A space's toolbar renames it in place from its name, and has **Comments**
-  (where **Address all** sends the open comments to its session), **Share** (only where
+  (where **Address all** sends the open comments to its session; below the `md`
+  breakpoint the comments stack under the space, with a **Close comments** control
+  that returns focus to **Comments**), **Share** (only where
   the server offers space sharing; the bundled SQL store doesn't yet), and a **⋯** menu with
   **Space details**, **Create automation** (for viewers who can edit it: New automation
   opens over the space, filled in from the revision's `automation`, or a generic refresh,
@@ -535,6 +540,8 @@ the header menu), and each place is a separate entry point.
   into one **Finished** strip that opens them together, cards in a cancelled
   stage are muted, and Editors change stages, end stages and their Done or
   Cancelled outcomes from the project menu's **Edit stages**.
+  Managers, the owner included, choose **Share** beside **Team** in the board
+  header to see who has access and grant, change or remove it.
   On desktop personal project boards, dismiss the
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the

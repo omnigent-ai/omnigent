@@ -855,6 +855,17 @@ def test_first_owner_enable_replaces_keys_left_by_an_older_server(
                 )
             )
         )
+    before = projects.get(project_id, user_id=OWNER)
+    assert before is not None
+    with pytest.raises(OmnigentError) as refused:
+        settings._identities.get_lead(project_id, actor_user_id=OWNER)
+    assert refused.value.code == ErrorCode.CONFLICT
+    assert str(refused.value) == "Turn Factory on for the project first; that creates its Lead."
+    assert settings._identities.get_identity(project_id, LEAD_IDENTITY_UUID) is None
+    unchanged = projects.get(project_id, user_id=OWNER)
+    assert unchanged == before
+    assert not factory_turned_on(settings.snapshot(unchanged))
+
     enabled = settings.update(
         project_id, actor_user_id=OWNER, changes={"enabled": True, "mandate": "Owner's choice"}
     )
@@ -863,32 +874,6 @@ def test_first_owner_enable_replaces_keys_left_by_an_older_server(
         "model": "m1",
         "factory": {"enabled": True, "mandate": "Owner's choice"},
     }
-    assert factory_turned_on(settings.snapshot(enabled))
-
-
-def test_get_lead_cannot_enable_settings_left_by_an_older_server(
-    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
-) -> None:
-    project_id = uuid.uuid4().hex
-    projects.create(project_id, "Legacy", OWNER)
-    config = {"factory": {"enabled": True, "mandate": "stale"}}
-    with projects._engine.begin() as connection:
-        connection.execute(
-            sa.update(SqlProject)
-            .where(SqlProject.workspace_id == 0, SqlProject.id == project_id)
-            .values(config=encode_config(config))
-        )
-    with pytest.raises(OmnigentError) as refused:
-        settings._identities.get_lead(project_id, actor_user_id=OWNER)
-    assert refused.value.code == ErrorCode.CONFLICT
-    assert str(refused.value) == "Turn Factory on for the project first; that creates its Lead."
-    assert settings._identities.get_identity(project_id, LEAD_IDENTITY_UUID) is None
-    unchanged = projects.get(project_id, user_id=OWNER)
-    assert unchanged is not None and unchanged.config == config
-    assert not factory_turned_on(settings.snapshot(unchanged))
-
-    enabled = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
-    assert enabled is not None and enabled.config == {"factory": {"enabled": True}}
     assert settings._identities.get_identity(project_id, LEAD_IDENTITY_UUID) is not None
     assert factory_turned_on(settings.snapshot(enabled))
 
