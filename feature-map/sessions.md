@@ -828,7 +828,7 @@ the open session from the bar lands where ⌘K's Archive does
 `web/src/shell/Sidebar.archive.test.tsx`).
 
 **Session header menu:** open a session and use the menu next to its title for
-pin, fork, export, rename, mark as unread, create automation, add to project,
+pin, fork, export, attachments, rename, mark as unread, create automation, add to project,
 archive or unarchive, and delete. Pin is hidden on nested members. Clicking the title also renames, and the title's folder
 tag also moves the session into a project. Sub-agent sessions hide owner-only
 actions. On phones, the sidebar toggle has a circular glass surface; host,

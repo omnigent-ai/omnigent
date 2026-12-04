@@ -675,7 +675,26 @@ def test_upload_quota_counts_only_filesystem_types(
     response = _upload(client, session_id, "bundle.zip")
     assert response.status_code == status, response.text
     if status == 413:
-        assert "file attachments" in response.text
+        # The web composer offers stored-attachment removal on this message's prefix.
+        assert response.json()["detail"].startswith("This session already holds ")
+
+
+@pytest.mark.parametrize("total_bytes_limit", [4, 6], ids=["spent", "partly-spent"])
+def test_upload_refused_once_the_session_byte_quota_is_spent(
+    upload_client: tuple[TestClient, str],
+    monkeypatch: pytest.MonkeyPatch,
+    total_bytes_limit: int,
+) -> None:
+    """An upload past the session's byte allowance is refused with the session-quota message."""
+    monkeypatch.setattr(
+        "omnigent.server.server_config.filesystem_attachment_total_bytes_limit",
+        lambda: total_bytes_limit,
+    )
+    client, session_id = upload_client
+    assert _upload(client, session_id, "a.zip").status_code == 201
+    response = _upload(client, session_id, "b.zip")
+    assert response.status_code == 413, response.text
+    assert response.json()["detail"].startswith("This session's file attachments would exceed ")
 
 
 async def test_parallel_uploads_cannot_overspend_the_filesystem_quota(
@@ -696,10 +715,10 @@ async def test_parallel_uploads_cannot_overspend_the_filesystem_quota(
     )
     real_read = routes_resources._read_upload_capped
 
-    async def slow_read(file, limit):  # type: ignore[no-untyped-def]
+    async def slow_read(file, limit, **kwargs):  # type: ignore[no-untyped-def]
         # Widen the gap between the quota check and the store.
         await asyncio.sleep(0.05)
-        return await real_read(file, limit)
+        return await real_read(file, limit, **kwargs)
 
     monkeypatch.setattr(routes_resources, "_read_upload_capped", slow_read)
     client, session_id = upload_client

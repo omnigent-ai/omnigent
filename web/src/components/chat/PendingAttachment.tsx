@@ -1,8 +1,10 @@
 import { FileTextIcon, ImageIcon, type LucideIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { formatFileSize } from "@/components/ComposerAttachments";
+import { SessionAttachmentsPanel } from "@/components/chat/SessionAttachments";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
+import { cn } from "@/lib/utils";
 import { uploadProgressKey, useUploadProgress, type UploadProgress } from "@/store/uploadProgress";
 import type { UploadFailure } from "@/store/types";
 
@@ -17,6 +19,7 @@ export function PendingAttachment({
   name,
   image = false,
   failure,
+  sessionId,
   fallback,
 }: {
   messageId: string;
@@ -24,11 +27,12 @@ export function PendingAttachment({
   name: string;
   image?: boolean;
   failure?: UploadFailure;
+  sessionId?: string | null;
   fallback: ReactNode;
 }) {
   const upload = useUploadProgress(uploadProgressKey(messageId, fileId));
   if (failure !== undefined && failure.fileId === fileId) {
-    return <FailedAttachment name={name} failure={failure} image={image} />;
+    return <FailedAttachment name={name} failure={failure} image={image} sessionId={sessionId} />;
   }
   if (upload !== undefined)
     return <UploadingAttachment name={name} upload={upload} image={image} />;
@@ -98,16 +102,23 @@ export function FailedAttachment({
   name,
   failure,
   image,
+  sessionId,
 }: {
   name: string;
   failure: UploadFailure;
   image: boolean;
+  /** The session the upload went to; with an over-limit failure, its attachments can be managed. */
+  sessionId?: string | null;
 }) {
   const Icon = attachmentIcon(image);
+  const [managing, setManaging] = useState(false);
   return (
     <div
       data-testid="failed-attachment"
-      className="flex w-60 max-w-full flex-col gap-1.5 rounded-lg border border-destructive/40 bg-muted px-2.5 py-2 text-sm text-muted-foreground"
+      className={cn(
+        "flex max-w-full flex-col gap-1.5 rounded-lg border border-destructive/40 bg-muted px-2.5 py-2 text-sm text-muted-foreground",
+        managing ? "w-80" : "w-60",
+      )}
     >
       <div className="flex min-w-0 items-center gap-1.5">
         <Icon className="size-3.5 shrink-0" aria-hidden="true" />
@@ -134,6 +145,20 @@ export function FailedAttachment({
         </Button>
       </div>
       <span className="text-xs text-destructive">{failure.message}</span>
+      {failure.overSessionQuota && sessionId != null && (
+        <>
+          <Button
+            variant="link"
+            size="sm"
+            className="h-auto self-start p-0 text-xs"
+            aria-expanded={managing}
+            onClick={() => setManaging((open) => !open)}
+          >
+            Manage attachments
+          </Button>
+          {managing && <SessionAttachmentsPanel sessionId={sessionId} />}
+        </>
+      )}
     </div>
   );
 }

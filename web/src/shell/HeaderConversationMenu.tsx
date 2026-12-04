@@ -12,6 +12,7 @@ import {
   GitForkIcon,
   InfoIcon,
   MailIcon,
+  PaperclipIcon,
   PencilIcon,
   PinIcon,
   PinOffIcon,
@@ -29,6 +30,7 @@ import {
   PIN_SESSION_KEYS,
 } from "@/components/KeyboardShortcut";
 import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
+import { SessionAttachmentsDialog } from "@/components/chat/SessionAttachments";
 import {
   Dialog,
   DialogContent,
@@ -149,6 +151,7 @@ export function HeaderConversationMenu({
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteBranch, setDeleteBranch] = useState(false);
   const [automationOpen, setAutomationOpen] = useState(false);
+  const [attachmentsOpen, setAttachmentsOpen] = useState(false);
   const automationsEnabled = useAutomationsEnabled();
   // This menu is only offered to the session's owner (see ChatHeader).
   const canCreateAutomation = canCreateAutomationFromSession({
@@ -186,6 +189,7 @@ export function HeaderConversationMenu({
     setDeleteOpen(false);
     setDeleteBranch(false);
     setAutomationOpen(false);
+    setAttachmentsOpen(false);
   }, [conversation.id]);
 
   useAddSiblingSessionHotkey(() => navigate(addAgentPath), !!canAddAgent);
@@ -410,6 +414,14 @@ export function HeaderConversationMenu({
         <DownloadIcon className="size-3.5" />
         Export
       </DropdownMenuItem>
+      <DropdownMenuItem
+        data-testid="header-session-attachments"
+        className={itemClass}
+        onSelect={() => setAttachmentsOpen(true)}
+      >
+        <PaperclipIcon className="size-3.5" />
+        Attachments
+      </DropdownMenuItem>
       {hasAgentInfo && onAgentInfo && (
         <DropdownMenuItem
           data-testid="header-agent-info"
@@ -591,6 +603,12 @@ export function HeaderConversationMenu({
           conversation={conversation}
           open
           onOpenChange={setAutomationOpen}
+        />
+      )}
+      {attachmentsOpen && (
+        <SessionAttachmentsDialog
+          sessionId={conversation.id}
+          onClose={() => setAttachmentsOpen(false)}
         />
       )}
       <RenameSessionDialog

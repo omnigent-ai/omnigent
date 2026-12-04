@@ -1126,6 +1126,7 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
     expect(screen.getAllByRole("menuitem").map((item) => item.textContent?.trim())).toEqual([
       "Pin",
       "Export",
+      "Attachments",
       "Rename",
       "Mark as unread",
       "Add to project",

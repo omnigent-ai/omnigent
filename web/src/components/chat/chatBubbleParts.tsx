@@ -1410,6 +1410,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
                       name={preview.label}
                       image
                       failure={bubble.uploadFailure}
+                      sessionId={sessionId}
                       fallback={
                         // Siblings of a failed message are not uploading: no spinner.
                         <ImageAttachmentPlaceholder
@@ -1473,6 +1474,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
                             fileId={att.file_id}
                             name={attachmentLabel(att)}
                             failure={bubble.uploadFailure}
+                            sessionId={sessionId}
                             fallback={chip}
                           />
                         );
@@ -1528,7 +1530,12 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
         </div>
         {bubble.uploadFailure !== undefined && bubble.uploadFailure.fileId === undefined && (
           <div className="flex justify-end pt-1">
-            <FailedAttachment name="this message" failure={bubble.uploadFailure} image={false} />
+            <FailedAttachment
+              name="this message"
+              failure={bubble.uploadFailure}
+              image={false}
+              sessionId={sessionId}
+            />
           </div>
         )}
         {bubble.undelivered && (
