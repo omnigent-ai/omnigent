@@ -1489,6 +1489,9 @@ function SidebarImpl({
           // shell, where it pushes the card below the traffic lights
           // (see the [data-electron-mac] rules in index.css).
           "conversations-sidebar flex flex-col md:bg-card md:select-none",
+          // Lets a palette brighten sidebar text when its muted text can't get any dimmer,
+          // so muted session titles still look muted.
+          "text-foreground [--foreground:var(--sidebar-foreground)]",
           "[&_[data-browser-pending]]:bg-[var(--sidebar-active)] [&_[data-browser-pending]]:text-[var(--sidebar-active-foreground)]",
           nativeSidebarSurface ? "omnigent-native-sidebar-surface" : "omnigent-sidebar-panel",
           !isElectronShell() && !nativeSidebarSurface && (open || peek) && "md:pl-1",

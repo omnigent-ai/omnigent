@@ -29,6 +29,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { startTimedInteraction } from "@/lib/analyticsEmit";
@@ -218,6 +219,11 @@ export interface Conversation {
   harness?: string | null;
   /** Outstanding approval prompts — powers the sidebar "needs attention" badge. */
   pending_elicitations_count?: number;
+  /**
+   * Changes on every park and resolve of the session's prompts, even when the
+   * count reads the same. Absent from servers that predate it.
+   */
+  pending_elicitations_revision?: number;
   /**
    * Work outlives the session's ended turn, such as a background shell or a
    * Codex goal. The sidebar shows the session as working; `status` stays as
@@ -670,11 +676,15 @@ export async function fetchConversationsPage({
   // Plain list pagination is indexed/fast, so it keeps no timeout.
   const signal = searchQuery ? AbortSignal.timeout(SEARCH_FETCH_TIMEOUT_MS) : requestSignal;
   const readMarker = muteReadMarker();
+  // Taken before the request, so a stream report that arrives while it is in flight can
+  // be told apart from the state this response describes.
+  const sinceOrder = currentPendingOrder();
   const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, { signal });
   // Carries the server's `code`, so a dead cursor stays recognizable as
   // `stale_cursor` instead of an opaque "400 Bad Request".
   if (!res.ok) throw await apiErrorFromResponse(res);
-  const page = (await res.json()) as ConversationsPage;
+  // Main list reads preserve newer streamed pending fields; pinned and project-folder reads are not guarded.
+  const page = keepNewerPendingState((await res.json()) as ConversationsPage, sinceOrder);
   // Seed the session→host map from every list row, not just sessions the user
   // has opened (which is all `sessionFromWire` covers). Two payoffs: (1) the
   // modal-host pick (`resolveModalHost`, latched on this query's first settle)
@@ -728,6 +738,38 @@ export async function fetchConversationsPage({
 // none of which are the user "open the list" action. A module-scoped flag times
 // exactly one fetch regardless of observer count, then stays latched.
 let initialListLoadTimed = false;
+
+/**
+ * Keep the newer pending state of rows a list read returned.
+ *
+ * A list read can finish after a stream frame that changed a row it also read, and
+ * then restore the older count. A stream report keeps its place over the read only
+ * when it arrived after the read started and carries a newer revision. A report from
+ * before the read started loses, so a server that reset its revisions still wins.
+ *
+ * @param page - The page a list read just returned.
+ * @param sinceOrder - The stream order taken when the read started.
+ * @returns The page, with rows' pending fields replaced where a newer stream report exists.
+ */
+export function keepNewerPendingState(
+  page: ConversationsPage,
+  sinceOrder: number,
+): ConversationsPage {
+  let changed = false;
+  const data = page.data.map((row) => {
+    const fetchedRevision = row.pending_elicitations_revision;
+    if (fetchedRevision === undefined) return row;
+    const streamed = streamPendingStateSince(row.id, sinceOrder);
+    if (streamed === undefined || streamed.revision <= fetchedRevision) return row;
+    changed = true;
+    return {
+      ...row,
+      pending_elicitations_count: streamed.count,
+      pending_elicitations_revision: streamed.revision,
+    };
+  });
+  return changed ? { ...page, data } : page;
+}
 
 export async function timeInitialConversationLoad(
   pageParam: unknown,

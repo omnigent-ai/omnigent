@@ -104,6 +104,7 @@ import contextlib
 import copy
 import hashlib
 import json
+import logging
 import math
 import posixpath
 import re
@@ -113,6 +114,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final
 
+from omnigent.spaces.changes import ChangeLog
 from omnigent.stores.space_store import (
     CapacityExceeded,
     Conflict,
@@ -141,6 +143,8 @@ __all__ = [
     "generate_document_id",
 ]
 
+_log = logging.getLogger(__name__)
+
 FORMAT_VERSION: Final = 1
 
 _CREATE: Final = "create"
@@ -150,6 +154,8 @@ _DELETE: Final = "delete"
 _PURGE: Final = "purge"
 _KINDS: Final = frozenset({_CREATE, _REPLACE, _DELETE, _PURGE})
 _GONE: Final = frozenset({_DELETE, _PURGE})
+# The revision kinds that change what list and get return.
+_CHANGING: Final = frozenset({_CREATE, _REPLACE, _DELETE})
 
 _IDENTIFIER_RE: Final = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _OPERATION_ID_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
@@ -475,11 +481,14 @@ class ImmutableDocumentStore:
         *,
         limits: StoreLimits = DEFAULT_LIMITS,
         clock: Callable[[], datetime] | None = None,
+        track_changes: bool = False,
     ) -> None:
         self._files = files
         self._root = _normalize_root(root_path)
         self._limits = limits
         self._clock = clock or (lambda: datetime.now(UTC))
+        # Set for the roots a space's data is read and written through (see changes.py).
+        self._changes = ChangeLog(files, self._root) if track_changes else None
 
     @property
     def limits(self) -> StoreLimits:
@@ -1027,6 +1036,16 @@ class ImmutableDocumentStore:
             ) from None
         if kind == _CREATE:
             self._index_create(ref, operation_id, number)
+        if self._changes is not None and kind in _CHANGING:
+            # Noted once the revision is committed, so a reader never passes a note whose
+            # write is still pending. A crash in between is covered by the periodic re-read.
+            try:
+                self._changes.note(ref.collection)
+            except (StoreError, OSError):
+                # The write is committed; its change is left to the periodic re-read.
+                _log.warning(
+                    "could not note a committed change in %s", ref.collection, exc_info=True
+                )
         return self._result(ref, self._parse_revision(ref, body, number))
 
     @contextlib.contextmanager
