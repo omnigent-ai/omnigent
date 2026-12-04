@@ -2,7 +2,7 @@ import { type InfiniteData, QueryClient, QueryClientProvider } from "@tanstack/r
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { saveSessionList } from "@/lib/savedSessionList";
+import { seedSavedSessionList } from "@/test/savedSessionListSeed";
 import { sidebarConfig } from "@/lib/sidebarConfig";
 import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
 import { sessionRowsPage, type ScopeCacheData } from "@/lib/sidebarData";
@@ -314,15 +314,9 @@ it("re-renders a by-id reader only when its own row changes", async () => {
 
 it("shows saved rows in the session list views only, while the viewer's list fails", async () => {
   viewer.id = "alice";
-  const previous = new QueryClient();
-  previous.setQueryData<ScopeCacheData>(MINE_QUERY_KEY, {
-    pages: [
-      sessionRowsPage([{ ...row("saved"), agent_id: "ag_saved", agent_name: "saved-agent" }]),
-    ],
-    pageParams: [undefined],
-    windowSize: 1,
-  });
-  saveSessionList(previous, MINE_QUERY_KEY, "alice", "updated_at")();
+  seedSavedSessionList("alice", [
+    { ...row("saved"), agent_id: "ag_saved", agent_name: "saved-agent" },
+  ]);
   fetchMock.mockImplementation((url: string) => {
     const { pathname, searchParams } = new URL(url, "http://localhost");
     const list = pathname === "/v1/sessions" && searchParams.get("pinned") !== "true";
@@ -361,15 +355,9 @@ it("shows saved rows in the session list views only, while the viewer's list fai
 
 it("starts no agent discovery from saved rows", async () => {
   viewer.id = "alice";
-  const previous = new QueryClient();
-  previous.setQueryData<ScopeCacheData>(MINE_QUERY_KEY, {
-    pages: [
-      sessionRowsPage([{ ...row("saved"), agent_id: "ag_saved", agent_name: "saved-agent" }]),
-    ],
-    pageParams: [undefined],
-    windowSize: 1,
-  });
-  saveSessionList(previous, MINE_QUERY_KEY, "alice", "updated_at")();
+  seedSavedSessionList("alice", [
+    { ...row("saved"), agent_id: "ag_saved", agent_name: "saved-agent" },
+  ]);
   const json = (body: unknown) => Promise.resolve(Response.json(body));
   fetchMock.mockImplementation((url: string) => {
     const { pathname, searchParams } = new URL(url, "http://localhost");

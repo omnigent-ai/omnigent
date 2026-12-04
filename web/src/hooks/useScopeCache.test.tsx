@@ -3,7 +3,7 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setOmnigentHostConfig } from "@/lib/host";
-import { readSavedSessionList, saveSessionList } from "@/lib/savedSessionList";
+import { readSavedSessionList } from "@/lib/savedSessionList";
 import {
   clearRecentlyCreated,
   insertCreatedRowIntoCaches,
@@ -24,6 +24,7 @@ import {
 import { useScopeCache } from "./useScopeCache";
 import type * as ConversationsModule from "./useConversations";
 import type * as IdentityModule from "@/lib/identity";
+import { seedSavedSessionList } from "@/test/savedSessionListSeed";
 
 vi.mock("./useConversations", async (importOriginal) => ({
   ...(await importOriginal<typeof ConversationsModule>()),
@@ -480,23 +481,13 @@ it("applies the refresh cap only after the initial configured page", async () =>
 
 describe("the saved session list", () => {
   const savedRow: Conversation = { ...rows(900, 1)[0], title: "Saved" };
-  // Save through another client, as a previous page load would have.
-  const seedSavedList = (saved: Conversation[]) => {
-    const previous = new QueryClient();
-    previous.setQueryData(key, {
-      pages: [sessionRowsPage(saved)],
-      pageParams: [undefined],
-      windowSize: saved.length,
-    } satisfies ScopeCacheData);
-    saveSessionList(previous, key, "alice", "updated_at")();
-  };
   const pageHidden = () => window.dispatchEvent(new Event("pagehide"));
   const saved = () => readSavedSessionList("alice") ?? [];
   const titles = (list: Conversation[] | undefined) => list?.map((row) => row.title);
   const shown = (data: ScopeCacheData | undefined) => titles(data?.pages.flatMap((p) => p.data));
 
   it("isn't shown during a normal load", async () => {
-    seedSavedList([savedRow]);
+    seedSavedSessionList("alice", [savedRow]);
     let finish!: (page: ConversationsPage) => void;
     fetchPage.mockImplementationOnce(
       () =>
@@ -515,7 +506,7 @@ describe("the saved session list", () => {
   });
 
   it("stands in as soon as an attempt fails, while the retry runs", async () => {
-    seedSavedList([savedRow]);
+    seedSavedSessionList("alice", [savedRow]);
     fetchPage
       .mockRejectedValueOnce(new Error("offline"))
       .mockImplementationOnce(() => new Promise(() => {}));
@@ -527,7 +518,7 @@ describe("the saved session list", () => {
   });
 
   it("keeps the failed query's state, and gives way when a retry succeeds", async () => {
-    seedSavedList([savedRow]);
+    seedSavedSessionList("alice", [savedRow]);
     fetchPage.mockRejectedValue(new ApiError("Unavailable", 503, null));
     const { result } = renderHook(() => useScopeCache("mine", false), { wrapper });
     await waitFor(() => expect(result.current.isError).toBe(true));
@@ -678,7 +669,7 @@ describe("the saved session list", () => {
   });
 
   it("neither shows nor keeps a saved list when the host turns saving off", async () => {
-    seedSavedList([savedRow]);
+    seedSavedSessionList("alice", [savedRow]);
     setOmnigentHostConfig({ persistSessionList: false });
     fetchPage.mockRejectedValue(new ApiError("Unavailable", 503, null));
     const { result } = renderHook(() => useScopeCache("mine", false), { wrapper });

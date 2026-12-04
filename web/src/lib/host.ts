@@ -153,8 +153,10 @@ export interface OmnigentHostConfig {
   serverIdentity?: string;
   /**
    * Whether the sidebar keeps a copy of the viewer's session list in browser
-   * storage, shown after a reload while the list can't be loaded. Saved only
-   * when `serverIdentity` (or the standalone origin) and the viewer are known.
+   * storage, shown after a reload while the list can't be loaded. Saved and
+   * read only when `serverIdentity` (or the standalone origin) and the viewer
+   * are known. The viewer comes from `GET /v1/me`, so the copy covers a failing
+   * session list, not a server that can't answer that request either.
    * Only an explicit `false` disables it, which also removes any saved copy.
    */
   persistSessionList?: boolean;

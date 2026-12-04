@@ -5,14 +5,13 @@
 import { QueryClient } from "@tanstack/react-query";
 import { cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { saveSessionList } from "@/lib/savedSessionList";
-import { sessionRowsPage, type ScopeCacheData } from "@/lib/sidebarData";
+import { sessionRowsPage } from "@/lib/sidebarData";
 import { conversation } from "@/test/sidebarMockHelpers";
 import { renderSidebar } from "@/test/sidebarTestHelpers";
+import { seedSavedSessionList } from "@/test/savedSessionListSeed";
 
 vi.mock("@/components/PermissionsModal", () => ({ PermissionsModal: () => null }));
 
-const MINE_KEY = ["conversations", "", false, null, "mine"];
 let ownListUp = false;
 
 function renderWithoutRetryDelay() {
@@ -25,14 +24,7 @@ function renderWithoutRetryDelay() {
 beforeEach(() => {
   localStorage.clear();
   ownListUp = false;
-  const previous = new QueryClient();
-  const saved = [conversation("conv_saved", { title: "Saved session" })];
-  previous.setQueryData<ScopeCacheData>(MINE_KEY, {
-    pages: [sessionRowsPage(saved)],
-    pageParams: [undefined],
-    windowSize: saved.length,
-  });
-  saveSessionList(previous, MINE_KEY, "alice", "updated_at")();
+  seedSavedSessionList("alice", [conversation("conv_saved", { title: "Saved session" })]);
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {

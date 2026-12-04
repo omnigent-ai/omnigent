@@ -120,6 +120,18 @@ describe("saving the session list", () => {
     client.setQueryData(LIST_KEY, listData(bumped));
     pageHidden();
     expect(savedIds()).toEqual(["s104", ...rows.slice(0, 99).map((saved) => saved.id)]);
+
+    // An older server returns other owners' sessions in this list too; the cap
+    // must not let them crowd out the viewer's own, which is all the list shows.
+    const othersNewer = Array.from({ length: SAVED_SESSION_LIST_MAX_ROWS }, (_, index) =>
+      row(`bob${index}`, { owner: "bob", updated_at: 3_000 + index }),
+    );
+    client.setQueryData(
+      LIST_KEY,
+      listData([...othersNewer, row("own", { owner: "alice", updated_at: 1 })]),
+    );
+    pageHidden();
+    expect(savedIds()).toEqual(["own"]);
   });
 
   it("keeps a created-order list in creation order", () => {
@@ -249,10 +261,79 @@ describe("reading a saved list", () => {
         rows: [row("a", { labels: { k: 1 } as never })],
       }),
     ],
+    ...(
+      [
+        ["an object harness", { harness: {} }],
+        ["a numeric status", { status: 3 }],
+        ["a text archived flag", { archived: "yes" }],
+        ["a numeric parent", { parent_session_id: 7 }],
+        ["a family without an id", { family: { pinned: false } }],
+        ["a pull request without a number", { pull_request: { url: "u", provider: "p" } }],
+      ] as const
+    ).map(([shape, fields]): [string, string] => [
+      shape,
+      JSON.stringify({
+        version: 1,
+        savedAt: Date.now(),
+        // The bad field sits on one row of several; the whole copy goes.
+        rows: [row("a"), { ...row("b"), ...fields }],
+      }),
+    ]),
   ])("ignores and removes %s", (_shape, raw) => {
     localStorage.setItem(savedSessionListKey("alice")!, raw);
     expect(readSavedSessionList("alice")).toBeNull();
     expect(localStorage.length).toBe(0);
+  });
+
+  it("accepts a row with every field a server sends", () => {
+    store({
+      version: 1,
+      savedAt: Date.now(),
+      rows: [
+        {
+          ...row("a", {
+            family: { id: "fam", representative_id: null, pinned: true, pinned_at: "1" },
+            owner: "alice",
+            runner_id: null,
+            host_id: "host_a",
+            workspace: "/work/example",
+            agent_id: "ag_1",
+            agent_name: null,
+            harness: "claude-native",
+            pending_elicitations_count: 1,
+            pending_elicitations_revision: 2,
+            background_work_running: false,
+            blocked_on: null,
+            runner_online: true,
+            host_online: null,
+            git_branch: "feature/example",
+            archived: false,
+            comments_count: 0,
+            comments_updated_at: null,
+            pull_request: {
+              url: "https://example.com/pull/1",
+              provider: "github",
+              provider_display: null,
+              repository: "example/repo",
+              number: 1,
+              state: "OPEN",
+              is_draft: false,
+              state_checked_at: 1,
+            },
+            pull_requests_synced: true,
+            shared_with_others: false,
+            viewer_last_seen: null,
+            viewer_unread: false,
+            search_snippet: null,
+            parent_session_id: null,
+            project_id: "proj_1",
+          }),
+          // A status this client doesn't name.
+          status: "waiting",
+        },
+      ],
+    });
+    expect(savedIds()).toEqual(["a"]);
   });
 
   it("accepts rows whose nullable fields a streamed update left unset", () => {

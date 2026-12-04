@@ -7,6 +7,7 @@ import type { Conversation, SessionSortBy } from "@/hooks/useConversations";
 import { durableServerScope } from "./durableServerScope";
 import { getOmnigentPersistSessionList } from "./host";
 import type { ConversationsInfiniteData } from "./sessionListCache";
+import { filterSessionScope } from "./sessionVisibility";
 import { compareSessionRows } from "./sidebarData";
 
 const STORAGE_PREFIX = "omnigent:session-list:v1:";
@@ -37,24 +38,101 @@ export function savedSessionListKey(userId: string | null): string | null {
   return `${STORAGE_PREFIX}${JSON.stringify([server, userId])}`;
 }
 
+type FieldCheck = (value: unknown) => boolean;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-// Streamed updates turn nullable fields to undefined, so those may be absent.
+const isString: FieldCheck = (value) => typeof value === "string";
+const isNumber: FieldCheck = (value) => typeof value === "number";
+const isBoolean: FieldCheck = (value) => typeof value === "boolean";
+const optional =
+  (check: FieldCheck): FieldCheck =>
+  (value) =>
+    value === undefined || check(value);
+// Streamed updates turn nulls to undefined, so a nullable field may also be absent.
+const nullable =
+  (check: FieldCheck): FieldCheck =>
+  (value) =>
+    value == null || check(value);
+const hasFields =
+  (fields: Record<string, FieldCheck>): FieldCheck =>
+  (value) =>
+    isRecord(value) && Object.entries(fields).every(([field, check]) => check(value[field]));
+
+const isFamily = hasFields({
+  id: isString,
+  representative_id: nullable(isString),
+  representative_title: nullable(isString),
+  pinned: isBoolean,
+  pinned_at: nullable(isString),
+});
+const isPullRequest = hasFields({
+  url: isString,
+  provider: isString,
+  provider_display: nullable(
+    hasFields({
+      id: isString,
+      display_name: isString,
+      request_name: isString,
+      number_prefix: isString,
+    }),
+  ),
+  repository: isString,
+  number: isNumber,
+  title: nullable(isString),
+  state: nullable(isString),
+  is_draft: optional(isBoolean),
+  state_checked_at: nullable(isNumber),
+});
+
+// Every field the sidebar may read, so a malformed copy can't break its render.
+const SAVED_ROW_FIELDS: { [Field in keyof Conversation]-?: FieldCheck } = {
+  family: nullable(isFamily),
+  id: isString,
+  object: (value) => value === "conversation",
+  title: nullable(isString),
+  created_at: isNumber,
+  updated_at: isNumber,
+  labels: (value) => isRecord(value) && Object.values(value).every(isString),
+  permission_level: nullable(isNumber),
+  owner: nullable(isString),
+  runner_id: nullable(isString),
+  host_id: nullable(isString),
+  workspace: nullable(isString),
+  agent_id: optional(isString),
+  agent_name: nullable(isString),
+  harness: nullable(isString),
+  pending_elicitations_count: optional(isNumber),
+  pending_elicitations_revision: optional(isNumber),
+  background_work_running: optional(isBoolean),
+  blocked_on: nullable(isString),
+  // Servers also report statuses this client doesn't name, such as "waiting".
+  status: optional(isString),
+  runner_online: nullable(isBoolean),
+  host_online: nullable(isBoolean),
+  git_branch: nullable(isString),
+  archived: optional(isBoolean),
+  provisional: optional(isBoolean),
+  nested_draft_source_id: optional(isString),
+  project_draft_name: optional(isString),
+  comments_count: optional(isNumber),
+  comments_updated_at: nullable(isNumber),
+  pull_request: nullable(isPullRequest),
+  pull_requests_synced: nullable(isBoolean),
+  shared_with_others: nullable(isBoolean),
+  viewer_last_seen: nullable(isNumber),
+  viewer_unread: optional(isBoolean),
+  search_snippet: nullable(isString),
+  parent_session_id: nullable(isString),
+  project_id: nullable(isString),
+};
+
+const hasSavedRowFields = hasFields(SAVED_ROW_FIELDS);
+
 function isSavedRow(value: unknown): value is Conversation {
-  if (!isRecord(value)) return false;
-  const { id, object, title, created_at, updated_at, labels, permission_level } = value;
-  return (
-    typeof id === "string" &&
-    object === "conversation" &&
-    (title == null || typeof title === "string") &&
-    typeof created_at === "number" &&
-    typeof updated_at === "number" &&
-    isRecord(labels) &&
-    Object.values(labels).every((label) => typeof label === "string") &&
-    (permission_level == null || typeof permission_level === "number")
-  );
+  return hasSavedRowFields(value);
 }
 
 function isSavedSessionList(value: unknown): value is SavedSessionList {
@@ -135,12 +213,18 @@ function writeSavedSessionList(
   key: string,
   data: ConversationsInfiniteData,
   sortBy: SessionSortBy,
+  userId: string | null,
 ): void {
-  // Streamed updates patch rows in place, so the cache isn't in display order.
-  const rows = data.pages
-    .flatMap((page) => page.data)
+  // Older servers return other owners' rows here too; keep the viewer's own,
+  // as the list shows them, before the cap.
+  const rows = filterSessionScope(
+    data.pages.flatMap((page) => page.data),
+    "mine",
+    userId,
+  )
     // A row still being created has no server session to open.
     .filter((row) => !row.provisional)
+    // Streamed updates patch rows in place, so the cache isn't in display order.
     .sort((a, b) => compareSessionRows(a, b, sortBy))
     .slice(0, SAVED_SESSION_LIST_MAX_ROWS);
   const entry: SavedSessionList = {
@@ -202,7 +286,7 @@ export function saveSessionList(
     const data = queryClient.getQueryData<ConversationsInfiniteData>(queryKey);
     if (data === undefined || data === saved) return;
     saved = data;
-    writeSavedSessionList(key, data, sortBy);
+    writeSavedSessionList(key, data, sortBy, userId);
   };
   const schedule = () => {
     timer ??= setTimeout(save, SAVED_SESSION_LIST_WRITE_DELAY_MS);

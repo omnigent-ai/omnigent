@@ -7,14 +7,15 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { readSavedSessionList, saveSessionList } from "@/lib/savedSessionList";
+import { readSavedSessionList } from "@/lib/savedSessionList";
 import { clearRecentlyCreated } from "@/lib/sessionListCache";
 import { isModalHostResolved, modalHostId } from "@/lib/sessionHost";
 import type { SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
-import { sessionRowsPage, type ScopeCacheData } from "@/lib/sidebarData";
+import { sessionRowsPage } from "@/lib/sidebarData";
 import { SessionUpdatesProvider } from "./SessionUpdatesProvider";
 import { clearSessionTombstones, type Conversation } from "./useConversations";
 import { SidebarDataProvider, useSidebarData } from "./useSidebarData";
+import { seedSavedSessionList } from "@/test/savedSessionListSeed";
 
 const socket = vi.hoisted(() => ({
   start: vi.fn(),
@@ -34,8 +35,6 @@ vi.mock("@/lib/sessionUpdatesSocket", () => ({
   },
 }));
 vi.mock("./useViewerId", () => ({ useViewerId: () => "alice" }));
-
-const MINE_KEY = ["conversations", "", false, null, "mine"];
 
 function row(id: string, hostId: string): Conversation {
   return {
@@ -86,13 +85,7 @@ beforeEach(() => {
   ownListUp = false;
   socket.start.mockClear();
   client = new QueryClient({ defaultOptions: { queries: { retryDelay: 0, gcTime: Infinity } } });
-  const previous = new QueryClient();
-  previous.setQueryData<ScopeCacheData>(MINE_KEY, {
-    pages: [sessionRowsPage([row("saved", "host_saved")])],
-    pageParams: [undefined],
-    windowSize: 1,
-  });
-  saveSessionList(previous, MINE_KEY, "alice", "updated_at")();
+  seedSavedSessionList("alice", [row("saved", "host_saved")]);
   vi.stubGlobal("fetch", fetchMock);
 });
 
