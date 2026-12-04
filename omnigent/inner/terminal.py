@@ -2020,7 +2020,26 @@ class TerminalInstance:
 
         try:
             if self._clipboard_bridge is not None:
-                self._clipboard_bridge.start()
+                try:
+                    self._clipboard_bridge.start()
+                except RuntimeError as exc:
+                    if str(exc) != "can't start new thread":
+                        raise
+                    logger.warning(
+                        "Continuing terminal launch without clipboard copying: "
+                        "worker thread creation was refused.",
+                        extra=debug_event(
+                            "terminal_clipboard_unavailable",
+                            session_id=self.lifecycle_trace.session_id,
+                            terminal_instance_id=self.diagnostic_id,
+                            terminal_launch_id=self.lifecycle_trace.launch_id,
+                            terminal_name=self.name,
+                            terminal_key=self.session_key,
+                            clipboard_available=False,
+                            reason="thread_start_refused",
+                            exception_type=type(exc).__name__,
+                        ),
+                    )
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
