@@ -108,7 +108,7 @@ _RESOLVE_ACCESS_CACHE_MAX_ENTRIES_ENV = "OMNIGENT_ACL_RESOLVE_CACHE_MAX_ENTRIES"
 _DEFAULT_RESOLVE_ACCESS_CACHE_MAX_ENTRIES = 50_000
 
 
-def _resolve_access_cache_ttl_s() -> float:
+def resolve_access_cache_ttl_s() -> float:
     """Read the resolve_access cache TTL (seconds) from the environment.
 
     Defaults to :data:`_DEFAULT_RESOLVE_ACCESS_CACHE_TTL_S`; a value <= 0
@@ -498,7 +498,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
         # instance, so each replica caches independently and tests get a fresh
         # cache with each store. ``_resolve_cache_clock`` is injectable for
         # deterministic TTL tests.
-        self._resolve_cache_ttl_s = _resolve_access_cache_ttl_s()
+        self._resolve_cache_ttl_s = resolve_access_cache_ttl_s()
         self._resolve_cache_max_entries = _resolve_access_cache_max_entries()
         self._resolve_cache: collections.OrderedDict[
             tuple[str, str, str | None], tuple[float, ResolvedAccess]

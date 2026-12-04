@@ -12,7 +12,8 @@ the TTL. A failed read keeps nothing.
 Only the polled ``/health`` route should use it. The session list and the live-update
 pushes read the same check without re-polling, so a stale answer could stick there.
 
-It also keeps, per viewer, which root sessions that viewer may read, for the same TTL.
+It also keeps, per viewer, which root sessions that viewer may read, for as long as the
+permission store keeps a granted access decision (``OMNIGENT_ACL_RESOLVE_CACHE_TTL_S``).
 Only granted answers are kept, each with the permission store's access generation, so a
 grant or share change on this server drops them at once and a new grant shows at once.
 """
@@ -28,6 +29,7 @@ from cachetools import LRUCache
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.stores.conversation_store import SessionConnectivity
+from omnigent.stores.permission_store.sqlalchemy_store import resolve_access_cache_ttl_s
 
 _logger = logging.getLogger(__name__)
 
@@ -62,14 +64,18 @@ class HealthLivenessReads:
         self,
         ttl_s: float | None = None,
         *,
+        access_ttl_s: float | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """
         :param ttl_s: Seconds to keep a read, e.g. ``2.0``; ``0`` reads through every
             time. Defaults to :func:`health_liveness_ttl_s`.
+        :param access_ttl_s: Seconds to keep a granted access answer, e.g. ``5.0``; ``0``
+            checks every time. Defaults to the permission store's access cache TTL.
         :param clock: Monotonic clock, replaceable in tests.
         """
         self._ttl_s = health_liveness_ttl_s() if ttl_s is None else ttl_s
+        self._access_ttl_s = resolve_access_cache_ttl_s() if access_ttl_s is None else access_ttl_s
         self._clock = clock
         # Each value is (expires_at, read); a session without a row is kept as None.
         self._sessions: WorkspaceScopedCache[str, tuple[float, SessionConnectivity | None]] = (
@@ -165,7 +171,7 @@ class HealthLivenessReads:
         :returns: The roots *viewer* may read.
         """
         wanted = list(dict.fromkeys(roots))
-        if not self._ttl_s:
+        if not self._access_ttl_s:
             return read(wanted)
         started = self._clock()
         readable: set[str] = set()
@@ -178,7 +184,7 @@ class HealthLivenessReads:
                 missing.append(root)
         if missing:
             fresh = read(missing) & set(missing)
-            expires_at = started + self._ttl_s
+            expires_at = started + self._access_ttl_s
             for root in fresh:
                 self._readable[(viewer, root)] = (expires_at, generation)
             readable |= fresh

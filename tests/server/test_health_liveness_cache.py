@@ -123,7 +123,7 @@ class _Access:
 
 def test_granted_access_is_kept_per_viewer_until_the_ttl_or_a_grant_changes() -> None:
     clock = _Clock()
-    reads = HealthLivenessReads(2.0, clock=clock)
+    reads = HealthLivenessReads(2.0, access_ttl_s=5.0, clock=clock)
     access = _Access({"a"})
 
     assert reads.readable_roots("ann", ["a", "b"], 5, access) == {"a"}
@@ -137,13 +137,16 @@ def test_granted_access_is_kept_per_viewer_until_the_ttl_or_a_grant_changes() ->
     # A refusal isn't kept either, so a new grant shows on the next poll too.
     access.readable = {"a"}
     assert reads.readable_roots("ann", ["a"], 6, access) == {"a"}
-    clock.now += 2.0
+    # Kept past the liveness reads' TTL, for the access TTL.
+    clock.now += 4.9
+    assert reads.readable_roots("ann", ["a"], 6, access) == {"a"}
+    clock.now += 0.1
     assert reads.readable_roots("ann", ["a"], 6, access) == {"a"}
     assert access.asked[-3:] == [["a"], ["a"], ["a"]]
 
 
 def test_access_is_read_through_when_keeping_is_off() -> None:
-    reads = HealthLivenessReads(0.0, clock=_Clock())
+    reads = HealthLivenessReads(2.0, access_ttl_s=0.0, clock=_Clock())
     access = _Access({"a"})
     reads.readable_roots("ann", ["a"], 1, access)
     reads.readable_roots("ann", ["a"], 1, access)
