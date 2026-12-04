@@ -115,11 +115,9 @@ def conversation_url(base_url: str, conversation_id: str) -> str:
                 "",
             )
         )
-    # A local server started with --base-path serves the SPA (and its
-    # BrowserRouter basename) under that prefix, so a bare /c/<id> link would
-    # load a shell whose router matches nothing and render blank. Prefix it for
-    # our own local managed server only; "" for remote/root (probe-free).
-    # Use the HTTPS origin when the local server serves one.
+    # For our own local managed server only, prefer its HTTPS origin and prefix
+    # its --base-path (a bare /c/<id> under a subpath renders a blank SPA).
+    # Remote and root servers keep the plain URL, without probing.
     from omnigent.host.local_server import local_server_base_path, local_server_browser_origin
 
     base_path = local_server_base_path(base_url)

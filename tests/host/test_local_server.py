@@ -8,6 +8,7 @@ Covers ``omnigent.host.local_server``: reuse-vs-respawn detection
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import subprocess
@@ -1910,9 +1911,12 @@ def test_runtime_module_subprocesses_use_safe_import_paths() -> None:
 
 
 def _patch_https_sidecar(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    """Point the HTTPS-port sidecar at *tmp_path* and clear any env opinion."""
+    """Point the HTTPS-port sidecar and certificates at *tmp_path* and clear any env opinion."""
+    from omnigent.host import local_https
+
     path = tmp_path / "local_server.https_port"
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_HTTPS_PORT_PATH", path)
+    monkeypatch.setattr(local_https, "tls_dir", lambda: tmp_path / "tls")
     monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "")
     monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS")
     return path
@@ -2018,6 +2022,36 @@ def test_drift_respawn_without_opinion_keeps_https(
 
     assert "--https-port" in spawns[0]["args"]
     assert sidecar.read_text().strip() == "6768"
+
+
+def test_reissued_certificate_respawns_a_matching_https_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The listener loads its certificate at boot, so renewing it must
+    replace a server that otherwise matches; an unchanged one is reused."""
+    from omnigent.host import local_https
+
+    _patch_spawn_env(monkeypatch, tmp_path)
+    sidecar = _patch_https_sidecar(monkeypatch, tmp_path)
+    sidecar.write_text("6768\n")
+    local_https.ensure_local_certificate()
+    (tmp_path / "local_server.sig").write_text(local_server.server_config_signature() + "\n")
+    monkeypatch.setattr(
+        local_server, "local_server_url_if_healthy", lambda: "http://127.0.0.1:6767"
+    )
+    stopped: list[bool] = []
+    monkeypatch.setattr(local_server, "stop_local_omnigent_server", lambda: stopped.append(True))
+    monkeypatch.setattr(local_server, "pick_local_port", lambda preferred=6767: preferred)
+    spawns = _spawn_capturing_args(monkeypatch)
+
+    assert local_server.ensure_local_omnigent_server().spawned is False
+    assert spawns == []
+
+    real_now = local_https._now()
+    monkeypatch.setattr(local_https, "_now", lambda: real_now + datetime.timedelta(days=340))
+    assert local_server.ensure_local_omnigent_server().spawned is True
+    assert stopped == [True]
+    assert "--https-port" in spawns[0]["args"]
 
 
 def test_no_https_respawns_plain_and_drops_the_sidecar(

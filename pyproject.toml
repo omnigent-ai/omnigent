@@ -143,7 +143,7 @@ dependencies = [
     # database and don't need the wheel.
     "tzdata>=2024.1; platform_system == 'Windows'",
     # Local CA and loopback certificate for `omnigent start --https`
-    # (omnigent/host/local_https.py); previously only a transitive dep.
+    # (omnigent/host/local_https.py).
     "cryptography>=42",
     # HTTPS + HTTP/2 listener beside uvicorn for `omnigent start --https`
     # (omnigent/server/https_listener.py). Imported only when it is enabled.

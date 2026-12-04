@@ -92,3 +92,48 @@ def test_graceful_timeout_honours_the_env_override(
     finally:
         monkeypatch.delenv("OMNIGENT_SERVER_SHUTDOWN_TIMEOUT_S", raising=False)
         importlib.reload(graceful_shutdown)
+
+
+class _CrashedListener:
+    """Stands in for an HTTPS listener whose serve task already failed."""
+
+    def __init__(self) -> None:
+        self.waited = False
+
+    def request_stop(self) -> None:
+        pass
+
+    async def wait_stopped(self, task: asyncio.Task[None]) -> None:
+        self.waited = True
+        await task
+
+
+@pytest.mark.parametrize("crashed_after_exit", [False, True])
+def test_a_crashed_https_listener_is_logged_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, crashed_after_exit: bool
+) -> None:
+    """A crash before shutdown is logged by the task callback; one during
+    shutdown (``should_exit`` already set) is logged by the shutdown wait."""
+
+    async def _base_shutdown(self: uvicorn.server.Server, sockets: object = None) -> None:
+        pass
+
+    monkeypatch.setattr(uvicorn.server.Server, "shutdown", _base_shutdown)
+    listener = _CrashedListener()
+    server = ShutdownSignalingServer(uvicorn.Config(_dummy_app), https_listener=listener)  # type: ignore[arg-type]
+    server.should_exit = crashed_after_exit
+
+    async def _crash() -> None:
+        raise OSError("listener socket closed")
+
+    async def _run() -> None:
+        server._https_task = asyncio.create_task(_crash())
+        server._https_task.add_done_callback(server._on_https_listener_done)
+        await asyncio.sleep(0.01)
+        await server.shutdown()
+
+    asyncio.run(_run())
+
+    assert listener.waited is crashed_after_exit
+    failures = [record for record in caplog.records if record.exc_info is not None]
+    assert [str(record.exc_info[1]) for record in failures] == ["listener socket closed"]

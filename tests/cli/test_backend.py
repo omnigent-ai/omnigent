@@ -736,13 +736,16 @@ def test_ensure_host_daemon_heals_offline_tunnel(
     assert "args" in captured  # fresh daemon spawned
 
 
-@pytest.mark.parametrize("replacement", ["config drift", "offline tunnel"])
+@pytest.mark.parametrize("replacement", ["config drift", "offline tunnel", "certificate renewal"])
 def test_host_daemon_replacement_keeps_local_https(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, replacement: str
 ) -> None:
     """Replacing the daemon/server unit keeps HTTPS for a later plain
-    ``omnigent start``, although stopping the server deletes its HTTPS record."""
-    from omnigent.host import local_server
+    ``omnigent start``, although stopping the server deletes its HTTPS record.
+    Renewing the certificate a running listener loaded also replaces it."""
+    import datetime
+
+    from omnigent.host import local_https, local_server
 
     captured: dict[str, object] = {}
     _patch_daemon_spawn(monkeypatch, tmp_path, captured)
@@ -758,6 +761,8 @@ def test_host_daemon_replacement_keeps_local_https(
     monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS")
     https_sidecar = tmp_path / "_local_server_https_port_path"
     https_sidecar.write_text("6768\n")
+    monkeypatch.setattr(local_https, "tls_dir", lambda: tmp_path / "tls")
+    local_https.ensure_local_certificate()
     https_signature = cli.server_config_signature()
     _write_daemon_registry_record(
         tmp_path,
@@ -772,9 +777,14 @@ def test_host_daemon_replacement_keeps_local_https(
     )
     monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: True)
     monkeypatch.setattr(cli.time, "time", lambda: 1_000_100.0)
-    monkeypatch.setattr(cli, "_daemon_tunnel_recovers", lambda record, **_kw: False)
+    monkeypatch.setattr(
+        cli, "_daemon_tunnel_recovers", lambda record, **_kw: replacement != "offline tunnel"
+    )
     monkeypatch.setattr(cli, "_record_daemon_stop_requested", lambda record, **_kw: None)
     monkeypatch.setattr(cli, "_terminate_daemon", lambda record, **_kw: "stopped")
+    if replacement == "certificate renewal":
+        real_now = local_https._now()
+        monkeypatch.setattr(local_https, "_now", lambda: real_now + datetime.timedelta(days=340))
 
     _ensure_host_daemon(None)
 
@@ -782,7 +792,9 @@ def test_host_daemon_replacement_keeps_local_https(
     env = captured["env"]
     assert isinstance(env, dict)
     assert env["OMNIGENT_LOCAL_HTTPS"] == "1"
-    assert env[cli.DAEMON_CONFIG_SIG_ENV_VAR] == https_signature
+    assert env[cli.DAEMON_CONFIG_SIG_ENV_VAR] == cli.server_config_signature()
+    renewed = env[cli.DAEMON_CONFIG_SIG_ENV_VAR] != https_signature
+    assert renewed is (replacement == "certificate renewal")
 
 
 def test_ensure_host_daemon_young_offline_daemon_not_torn_down(

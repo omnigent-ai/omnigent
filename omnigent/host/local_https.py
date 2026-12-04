@@ -40,12 +40,16 @@ _CA_VALIDITY = datetime.timedelta(days=3650)
 # Apple platforms reject TLS server certificates valid for more than 825 days.
 _LEAF_VALIDITY = datetime.timedelta(days=365)
 _LEAF_RENEW_BEFORE = datetime.timedelta(days=30)
+# X.509 caps a common name at 64 characters; the CA name stays within it in bytes.
+_COMMON_NAME_MAX_BYTES = 64
 
 _CA_CERT_NAME = "ca.pem"
 _CA_KEY_NAME = "ca-key.pem"
 _LEAF_CERT_NAME = "localhost.pem"
 _LEAF_KEY_NAME = "localhost-key.pem"
 _TRUST_MARKER_NAME = "trusted"
+# Replaced authorities that were trusted, kept until the trust store drops them.
+_RETIRED_DIR_NAME = "retired"
 
 
 @dataclass(frozen=True)
@@ -102,17 +106,30 @@ def https_url(port: int) -> str:
 def ensure_local_certificate(directory: Path | None = None) -> LocalCertificate:
     """Create the local authority and loopback certificate when needed.
 
-    The authority is created once and replaced only when its files are missing
-    or unreadable. The server certificate is reissued when it is missing,
-    expires within 30 days, does not match its key, or was not signed by the
-    current authority. Concurrent callers serialize on a lock file.
+    The authority is created once and replaced when its files are missing or
+    unreadable, or when it would expire before a new server certificate. A
+    replaced authority that was trusted is kept under ``retired/`` so
+    :func:`untrust_local_authority` can still remove it. The server
+    certificate is reissued when it is missing, expires within 30 days, does
+    not match its key, or was not signed by the current authority. Concurrent
+    callers serialize on a lock file.
 
     :param directory: Certificate directory; defaults to :func:`tls_dir`.
     :returns: The certificate paths.
+    :raises click.ClickException: If the files cannot be read or written.
     """
+    directory = directory if directory is not None else tls_dir()
+    try:
+        return _ensure_local_certificate(directory)
+    except OSError as exc:
+        raise click.ClickException(
+            f"Could not prepare the local HTTPS certificate in {directory}: {exc}"
+        ) from exc
+
+
+def _ensure_local_certificate(directory: Path) -> LocalCertificate:
     from filelock import FileLock
 
-    directory = directory if directory is not None else tls_dir()
     directory.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         directory.chmod(0o700)
@@ -123,7 +140,8 @@ def ensure_local_certificate(directory: Path | None = None) -> LocalCertificate:
     )
     with FileLock(str(directory / ".lock")):
         ca_key_path = directory / _CA_KEY_NAME
-        if not _certificate_matches_key(files.ca_cert_path, ca_key_path):
+        if not _authority_is_current(files.ca_cert_path, ca_key_path):
+            _retire_trusted_authority(directory)
             _write_authority(files.ca_cert_path, ca_key_path)
             # A new authority invalidates any recorded trust and the old leaf.
             with contextlib.suppress(OSError):
@@ -135,16 +153,60 @@ def ensure_local_certificate(directory: Path | None = None) -> LocalCertificate:
     return files
 
 
+def leaf_fingerprint(directory: Path | None = None) -> str:
+    """Return the SHA-256 of the loopback server certificate file.
+
+    :param directory: Certificate directory; defaults to :func:`tls_dir`.
+    :returns: Lowercase hex digest, or ``""`` when the certificate is missing.
+    """
+    directory = directory if directory is not None else tls_dir()
+    try:
+        return hashlib.sha256((directory / _LEAF_CERT_NAME).read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
 def _now() -> datetime.datetime:
     return datetime.datetime.now(datetime.UTC)
 
 
-def _authority_common_name() -> str:
+def _authority_is_current(cert_path: Path, key_path: Path) -> bool:
+    from cryptography import x509
+
+    if not _certificate_matches_key(cert_path, key_path):
+        return False
+    authority = x509.load_pem_x509_certificate(cert_path.read_bytes())
+    # A server certificate must not outlive the authority that signed it.
+    return authority.not_valid_after_utc - _now() > _LEAF_VALIDITY
+
+
+def _retire_trusted_authority(directory: Path) -> None:
+    """Keep the outgoing authority's certificate when the trust store holds it."""
+    if not authority_marked_trusted(directory):
+        return
+    from omnigent.host.local_server import _atomic_write
+
+    ca_cert_path = directory / _CA_CERT_NAME
+    retired = directory / _RETIRED_DIR_NAME
+    retired.mkdir(exist_ok=True)
+    sha256 = authority_info(ca_cert_path).sha256
+    _atomic_write(retired / f"{sha256}.pem", ca_cert_path.read_text())
+
+
+def _authority_common_name(key_id: str) -> str:
+    """Name the authority by owner and key, within the common-name length limit.
+
+    :param key_id: Short hex digest of the authority's public key, e.g. ``"1a2b3c4d"``.
+    :returns: E.g. ``"Omnigent local CA 1a2b3c4d (alice@laptop)"``.
+    """
     try:
         user = getpass.getuser()
     except (KeyError, OSError):
         user = "user"
-    return f"Omnigent local CA ({user}@{socket.gethostname()})"
+    prefix = f"Omnigent local CA {key_id} ("
+    budget = _COMMON_NAME_MAX_BYTES - len(prefix.encode()) - len(")")
+    owner = f"{user}@{socket.gethostname()}".encode()[:budget].decode("utf-8", "ignore")
+    return f"{prefix}{owner})"
 
 
 def _write_authority(cert_path: Path, key_path: Path) -> None:
@@ -154,14 +216,15 @@ def _write_authority(cert_path: Path, key_path: Path) -> None:
     from cryptography.x509.oid import NameOID
 
     key = ec.generate_private_key(ec.SECP256R1())
+    public_key = key.public_key()
+    key_id = x509.SubjectKeyIdentifier.from_public_key(public_key).digest.hex()[:8]
     name = x509.Name(
         [
             x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Omnigent local development"),
-            x509.NameAttribute(NameOID.COMMON_NAME, _authority_common_name()),
+            x509.NameAttribute(NameOID.COMMON_NAME, _authority_common_name(key_id)),
         ]
     )
     now = _now()
-    public_key = key.public_key()
     certificate = (
         x509.CertificateBuilder()
         .subject_name(name)
@@ -492,33 +555,61 @@ def trust_local_authority(platform: str = sys.platform) -> LocalCertificate:
     from omnigent.host.local_server import _atomic_write
 
     _atomic_write(files.ca_cert_path.parent / _TRUST_MARKER_NAME, f"{info.sha256}\n")
+    # Best effort: a retired authority that cannot be removed now stays
+    # recorded, and `omnigent https untrust` reports the failure.
+    with contextlib.suppress(click.ClickException):
+        _untrust_retired_authorities(files.ca_cert_path.parent, platform)
     return files
+
+
+def _untrust(info: AuthorityInfo, platform: str) -> str | None:
+    """Run the removal commands for *info*; describe the first failure, if any."""
+    for command in untrust_commands(info, platform):
+        result = _run(command)
+        if result.returncode != 0:
+            return _command_failure(command, result)
+    return None
+
+
+def _untrust_retired_authorities(directory: Path, platform: str) -> bool:
+    """Remove every retired authority from the store, forgetting each one removed.
+
+    :returns: Whether any retired authority was removed.
+    :raises click.ClickException: If a retired authority cannot be removed.
+    """
+    retired = sorted((directory / _RETIRED_DIR_NAME).glob("*.pem"))
+    for ca_cert_path in retired:
+        failure = _untrust(authority_info(ca_cert_path), platform)
+        if failure is not None:
+            raise click.ClickException(failure)
+        ca_cert_path.unlink()
+    return bool(retired)
 
 
 def untrust_local_authority(platform: str = sys.platform) -> bool:
     """Remove the authority from the user trust store.
 
-    A failed removal is reported as "not in the store" only when ``omnigent
-    https trust`` never recorded trusting this authority; otherwise it raises
-    and keeps the trust record, since the store may still trust it.
+    Authorities replaced after being trusted are removed too. A failed
+    removal is reported as "not in the store" only when ``omnigent https
+    trust`` never recorded trusting that authority; otherwise it raises and
+    keeps the trust record, since the store may still trust it.
 
     :param platform: ``sys.platform`` value; injectable for tests.
-    :returns: ``True`` when the store removed it, ``False`` when there was no
-        authority or it was never trusted and the store did not hold it.
+    :returns: ``True`` when the store removed an authority, ``False`` when there
+        was none or it was never trusted and the store did not hold it.
     :raises click.ClickException: If removing a trusted authority fails.
     """
     directory = tls_dir()
+    removed = _untrust_retired_authorities(directory, platform)
     ca_cert_path = directory / _CA_CERT_NAME
     if not ca_cert_path.is_file():
-        return False
-    info = authority_info(ca_cert_path)
+        return removed
     marked_trusted = authority_marked_trusted(directory)
-    for command in untrust_commands(info, platform):
-        result = _run(command)
-        if result.returncode != 0:
-            if not marked_trusted:
-                return False
-            raise click.ClickException(_command_failure(command, result))
+    failure = _untrust(authority_info(ca_cert_path), platform)
+    if failure is not None:
+        if not marked_trusted:
+            return removed
+        raise click.ClickException(failure)
     with contextlib.suppress(OSError):
         (directory / _TRUST_MARKER_NAME).unlink()
     return True

@@ -61,6 +61,7 @@ class ShutdownSignalingServer(uvicorn.server.Server):
         super().__init__(config)
         self._https_listener = https_listener
         self._https_task: asyncio.Task[None] | None = None
+        self._https_failure_logged = False
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         import asyncio
@@ -82,6 +83,7 @@ class ShutdownSignalingServer(uvicorn.server.Server):
         # The HTTPS origin is what the browser uses; without it the server
         # is not doing its job, so stop rather than serve plain HTTP alone.
         logger.error("HTTPS listener stopped unexpectedly", exc_info=task.exception())
+        self._https_failure_logged = True
         self.should_exit = True
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
@@ -100,7 +102,11 @@ class ShutdownSignalingServer(uvicorn.server.Server):
         # close; without this pause the generators write to an already-closing
         # transport and connections linger past the graceful window.
         await asyncio.sleep(0)
-        if self._https_listener is not None and self._https_task is not None:
+        if (
+            self._https_listener is not None
+            and self._https_task is not None
+            and not self._https_failure_logged
+        ):
             try:
                 await self._https_listener.wait_stopped(self._https_task)
             except Exception:
