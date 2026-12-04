@@ -9947,6 +9947,79 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
   });
 
   describe("session.input.consumed", () => {
+    it("keeps each queued message until the receipt that names it, when another input drains first", () => {
+      const message = (text: string, id: string): PendingUserMessage => ({
+        tempId: `pend_${id}`,
+        pendingId: `pending_${id}`,
+        posted: true,
+        sentMidTurn: true,
+        content: [{ type: "input_text", text }],
+      });
+      const consumed = (id: string, text: string): SessionInputConsumedEvent => ({
+        type: "session_input_consumed",
+        itemId: `item_${id}`,
+        itemType: "message",
+        clearedPendingId: `pending_${id}`,
+        data: { role: "user", content: [{ type: "input_text", text }] },
+      });
+      const text = (content: unknown) =>
+        (content as { text?: string }[]).map((part) => part.text ?? "").join("");
+      const shown = () => {
+        const state = useChatStore.getState();
+        return {
+          committed: state.blocks.map((block) =>
+            block.type === "user_message" ? text(block.content) : block.type,
+          ),
+          queued: state.pendingUserMessages.map((entry) => text(entry.content)),
+        };
+      };
+      useChatStore.setState({
+        blocks: [],
+        pendingUserMessages: [message("Message A", "a"), message("Message B", "b")],
+      });
+
+      // An automatic update queued ahead of them drains first, naming its own entry.
+      handleSessionEvent(consumed("update", "Automatic ticket update for the project."));
+      expect(shown()).toEqual({
+        committed: ["Automatic ticket update for the project."],
+        queued: ["Message A", "Message B"],
+      });
+
+      handleSessionEvent(consumed("a", "Message A"));
+      expect(shown()).toEqual({
+        committed: ["Automatic ticket update for the project.", "Message A"],
+        queued: ["Message B"],
+      });
+      // The delivered bubble keeps its React key, so it doesn't remount.
+      expect(useChatStore.getState().blocks[1]).toMatchObject({ stableKey: "pend_a" });
+
+      handleSessionEvent(consumed("b", "Message B"));
+      expect(shown()).toEqual({
+        committed: ["Automatic ticket update for the project.", "Message A", "Message B"],
+        queued: [],
+      });
+    });
+
+    it("still promotes the head when a receipt beats the send's own pending id", () => {
+      useChatStore.setState({
+        blocks: [],
+        pendingUserMessages: [
+          { tempId: "pend_racing", posted: true, content: [{ type: "input_text", text: "hi" }] },
+        ],
+      });
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: "item_racing",
+        itemType: "message",
+        clearedPendingId: "pending_not_adopted_yet",
+        data: { role: "user", content: [{ type: "input_text", text: "hi" }] },
+      });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+      expect(useChatStore.getState().blocks).toMatchObject([
+        { ctx: { itemId: "item_racing" }, stableKey: "pend_racing" },
+      ]);
+    });
+
     it.each([false, true])(
       "does not consume an unsent model-switch draft (already mirrored=%s)",
       (alreadyMirrored) => {

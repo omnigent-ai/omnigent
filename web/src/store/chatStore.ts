@@ -8437,6 +8437,21 @@ function withoutDeliveredSendFailureCards(
 }
 
 /**
+ * Whether a receipt naming `cleared` drained some other input than `entry`, such as
+ * an automatic update queued ahead of it: the bubble holds a different pending id
+ * and the receipt carries different content, so the bubble keeps waiting.
+ */
+function ownsAnotherPendingId(
+  entry: PendingUserMessage | undefined,
+  cleared: string | null | undefined,
+  eventContent: MessageContentBlock[] | null,
+): boolean {
+  if (!cleared || !entry?.pendingId || entry.pendingId === cleared || entry.tempId === cleared)
+    return false;
+  return eventContent === null || contentKeyOf(eventContent) !== contentKeyOf(entry.content);
+}
+
+/**
  * Build the committed user-message content from a consumed event,
  * preserving optimistic file blocks the native transcript drops.
  *
@@ -9436,7 +9451,11 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           if (unmatchedEnvelope || (eventContent !== null && isSystemUserContent(eventContent))) {
             return {};
           }
-          if (s.pendingUserMessages.length === 0 || s.pendingUserMessages[0]?.initialDraft)
+          if (
+            s.pendingUserMessages.length === 0 ||
+            s.pendingUserMessages[0]?.initialDraft ||
+            ownsAnotherPendingId(s.pendingUserMessages[0], cleared, eventContent)
+          )
             return {};
           return { pendingUserMessages: s.pendingUserMessages.slice(1) };
         }
@@ -9480,11 +9499,14 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         //    `[System: …]` notice DOES have a pending entry, but the server
         //    drains it and names it via `clearedPendingId`, so it lands on
         //    branch 1 and never reaches this fallback.
+        //    Also skipped when the head already holds a different pending id: the
+        //    receipt is another input's (an automatic update queued ahead of it).
         const head =
           settledShell ||
           unmatchedEnvelope ||
           (eventContent !== null && isSystemUserContent(eventContent)) ||
-          s.pendingUserMessages[0]?.initialDraft
+          s.pendingUserMessages[0]?.initialDraft ||
+          ownsAnotherPendingId(s.pendingUserMessages[0], cleared, eventContent)
             ? undefined
             : s.pendingUserMessages[0];
         if (head) {

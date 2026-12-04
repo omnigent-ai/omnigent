@@ -406,7 +406,7 @@ describe("UserBubble awaiting-agent marker", () => {
   const content: MessageContentBlock[] = [{ type: "input_text", text: "steer" }];
 
   it.each([false, true])(
-    "shares the timestamp row while keeping mobile pending status visible (mobile=%s)",
+    "shows the queued status on its own line, outside the hover-only actions (mobile=%s)",
     (mobile) => {
       vi.stubGlobal("matchMedia", () => ({
         matches: mobile,
@@ -419,29 +419,22 @@ describe("UserBubble awaiting-agent marker", () => {
       );
       if (pending.kind !== "user") throw new Error("Expected a pending user bubble");
       renderBubble({ ...pending, createdAtS: 1_762_000_000 });
-      const explanation = screen.getByTestId("message-awaiting-agent");
-      expect(explanation).toHaveTextContent("The agent will read this after its current step");
-      const footer = screen.getByTestId("message-timestamp").parentElement;
-      expect(explanation.parentElement).toBe(footer);
-      expect(explanation.nextElementSibling).toBe(screen.getByTestId("message-timestamp"));
+      const status = screen.getByTestId("message-awaiting-agent");
+      expect(status).toHaveTextContent(/^Queued · the agent reads it after its current step$/);
+      expect(status).toHaveAttribute("title", "Queued · the agent reads it after its current step");
+      for (const hidden of ["opacity-0", "md:opacity-0", "invisible"])
+        expect(status).not.toHaveClass(hidden);
+      // The timestamp and actions still wait for hover (or a tap on a phone).
+      const footer = screen.getByTestId("message-timestamp").parentElement!;
+      expect(footer).not.toContainElement(status);
       expect(footer).toContainElement(screen.getByRole("button", { name: "Copy" }));
-      expect(footer).toHaveClass("pt-1");
-      if (mobile) {
-        expect(footer).toHaveClass("opacity-100");
-        expect(footer).not.toHaveClass("invisible");
-      } else {
-        expect(footer).toHaveClass(
-          "md:opacity-0",
-          "md:group-hover:opacity-100",
-          "md:group-focus-within:opacity-100",
-        );
-      }
-      expect(explanation).toHaveClass("truncate");
-      expect(explanation.querySelector("svg")).toBeNull();
+      if (mobile) expect(footer).toHaveClass("invisible", "opacity-0");
+      else expect(footer).toHaveClass("md:opacity-0", "md:group-hover:opacity-100");
+      expect(status.querySelector(".truncate")).toHaveTextContent(/^Queued/);
     },
   );
 
-  it("keeps an attachment-only explanation visible without a focusable footer control", () => {
+  it("shows an attachment-only message's queued status without a focusable footer control", () => {
     const [pending] = buildPendingBubbles(
       [
         {
@@ -454,12 +447,9 @@ describe("UserBubble awaiting-agent marker", () => {
     );
     if (pending.kind !== "user") throw new Error("Expected a pending user bubble");
     renderBubble({ ...pending, createdAtS: 1_762_000_000 });
-    const explanation = screen.getByTestId("message-awaiting-agent");
-    const footer = explanation.parentElement;
+    expect(screen.getByTestId("message-awaiting-agent")).toHaveTextContent(/^Queued/);
     expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
     expect(screen.getByTestId("copy-message-link")).toBeDisabled();
-    expect(footer).toHaveClass("opacity-100");
-    expect(footer).not.toHaveClass("md:opacity-0");
   });
 
   it("stays hidden for a send that started a turn and for committed history", () => {
@@ -622,13 +612,17 @@ describe("UserBubble edit button", () => {
     cleanup();
     // Sent mid-turn, but the send request hasn't succeeded yet.
     renderEditable(pendingSend(false));
-    expect(screen.getByText("The agent will read this after its current step")).toBeInTheDocument();
+    expect(
+      screen.getByText("Queued · the agent reads it after its current step"),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Edit and resend" })).toBeNull();
   });
 
   it("offers Edit on a mid-turn message the agent hasn't read yet", () => {
     const onEdit = renderEditable(pendingSend(true));
-    expect(screen.getByText("The agent will read this after its current step")).toBeInTheDocument();
+    expect(
+      screen.getByText("Queued · the agent reads it after its current step"),
+    ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
     expect(onEdit).toHaveBeenCalledWith({ text: "hello" });
   });

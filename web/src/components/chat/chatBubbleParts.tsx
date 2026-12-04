@@ -20,6 +20,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   ChevronUpIcon,
+  Clock3Icon,
   CopyIcon,
   CornerDownRightIcon,
   FileTextIcon,
@@ -1130,7 +1131,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   const ts = formatBubbleTimestamp(bubble.createdAtS);
   const awaitingAgent = Boolean(bubble.pending && bubble.awaitingAgent);
   const { toggleActions, visibilityClassName, visibilityToggle, actionsId } =
-    useMessageActionVisibility(awaitingAgent, awaitingAgent && !text);
+    useMessageActionVisibility();
   const { isLinkCopied, handleCopyLink } = useCopyMessageLink(
     bubble.pending ? null : bubble.itemId,
   );
@@ -1397,6 +1398,19 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
             Still sending…
           </div>
         )}
+        {/* A status, not a control: it stays in view while the actions wait for hover. */}
+        {awaitingAgent && (
+          <div
+            className="flex max-w-full items-center justify-end gap-1 pt-1 text-xs leading-4 text-muted-foreground"
+            data-testid="message-awaiting-agent"
+            title="Queued · the agent reads it after its current step"
+          >
+            <Clock3Icon size={12} className="shrink-0" aria-hidden />
+            <span className="min-w-0 truncate">
+              Queued · the agent reads it after its current step
+            </span>
+          </div>
+        )}
         {visibilityToggle}
         <div
           id={actionsId}
@@ -1405,15 +1419,6 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
             visibilityClassName,
           )}
         >
-          {awaitingAgent && (
-            <span
-              className="min-w-0 truncate text-sm leading-4 text-muted-foreground"
-              data-testid="message-awaiting-agent"
-              title="The agent will read this after its current step"
-            >
-              The agent will read this after its current step
-            </span>
-          )}
           {ts && (
             <span
               className="shrink-0 select-none whitespace-nowrap text-sm leading-4 text-foreground/56"
