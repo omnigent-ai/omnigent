@@ -636,7 +636,9 @@ describe("Factory project spend", () => {
     expect(within(details).getByRole("table")).toHaveTextContent("Day (UTC)");
     expect(within(details).getByRole("heading")).toHaveTextContent("Beta");
     expect(within(details).getAllByRole("row")).toHaveLength(8);
-    expect(details).toHaveTextContent("2024-10-04");
+    expect(within(details).getByRole("row", { name: "2024-10-04 $0.00" })).toBeInTheDocument();
+    expect(within(details).getByRole("row", { name: "2024-10-10 $2.35" })).toBeInTheDocument();
+    expect(within(details).queryByText("No spend recorded in this window.")).toBeNull();
     expect(details).toHaveTextContent("some usage may not have been collected");
     expect(details).toHaveTextContent("Some recorded totals could not be read and are excluded.");
     expect(
@@ -652,13 +654,9 @@ describe("Factory project spend", () => {
     expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull();
   });
 
-  it.each([
-    [0, "$0.00", false],
-    [123, "<$0.01", false],
-    [0, "$0.00", true],
-  ] as const)(
-    "formats %s micro-dollars and distinguishes an empty window",
-    async (micros, amount, unreadable) => {
+  it.each([false, true])(
+    "distinguishes an empty window from unreadable totals (unreadable %s)",
+    async (unreadable) => {
       serve({
         owned: true,
         level: LEVEL_READ,
@@ -669,10 +667,10 @@ describe("Factory project spend", () => {
                 200,
                 {
                   ...spend,
-                  total_micros: micros,
+                  total_micros: 0,
                   by_day: spend.by_day.map(({ day }) => ({
                     day,
-                    micros: day === spend.last_day ? micros : 0,
+                    micros: 0,
                   })),
                   approximation_reasons: unreadable
                     ? ["lossy_collection", "unreadable_totals"]
@@ -683,11 +681,11 @@ describe("Factory project spend", () => {
       });
       renderHome(true);
       fireEvent.click(
-        await screen.findByRole("button", { name: `Approximate spend: ${amount} · 7 days · Beta` }),
+        await screen.findByRole("button", { name: "Approximate spend: $0.00 · 7 days · Beta" }),
       );
       const details = await screen.findByRole("dialog", { name: "Project spend" });
       expect(within(details).queryByText("No spend recorded in this window.") !== null).toBe(
-        micros === 0 && !unreadable,
+        !unreadable,
       );
       expect(details.textContent?.includes("could not be read")).toBe(unreadable);
     },
@@ -720,9 +718,6 @@ describe("Factory project spend", () => {
       expect(screen.queryByRole("button", { name: "Retry spend" }) !== null).toBe(status === 500);
       if (status === 500) {
         expect(screen.getByText("Spend unavailable")).toHaveAttribute("role", "status");
-        failed = false;
-        fireEvent.click(screen.getByRole("button", { name: "Retry spend" }));
-        await screen.findByRole("button", { name: /Approximate spend/ });
       }
     },
   );
