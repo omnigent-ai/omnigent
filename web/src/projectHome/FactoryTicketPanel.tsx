@@ -36,8 +36,12 @@ import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTickets";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
-import { FactoryTicketDecision } from "./FactoryTicketDecision";
-import { TicketAssigneePicker, TicketLabelChips, TicketLabelEditor } from "./FactoryTicketLabels";
+import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
+import {
+  TicketAssigneePicker,
+  TicketLabelChips,
+  TicketLabelEditor,
+} from "./FactoryTicketLabelControls";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
