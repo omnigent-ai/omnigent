@@ -55,6 +55,7 @@ from sqlalchemy import (
     bindparam,
     case,
     delete,
+    or_,
     select,
     tuple_,
     type_coerce,
