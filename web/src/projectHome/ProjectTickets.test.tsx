@@ -463,7 +463,7 @@ describe("Project ticket board", () => {
     const icons = await screen.findByRole("group", { name: "Ticket agents" });
     expect(within(icons).getAllByRole("button")).toHaveLength(4);
     const claude = within(icons).getByRole("button", { name: "Claude Code" });
-    expect(claude).toHaveClass("rounded-full", "bg-card");
+    expect(claude).toHaveClass("rounded-full", "bg-card-solid");
     expect(claude.closest("a")).toBeNull();
     expect(claude.querySelector('[data-harness-icon="claude"]')).not.toBeNull();
     expect(
@@ -1321,7 +1321,9 @@ describe("Project ticket board", () => {
     expect(icons).toHaveClass("-space-x-3");
     for (const orb of icons.children) {
       expect(orb.className).not.toMatch(/(^| )(hover:)?bg-muted( |$)|border-border\//);
-      expect(orb).toHaveClass("bg-card", "hover:z-10");
+      // Dark themes' card color is translucent, so the orbs use the solid card color.
+      expect(orb).toHaveClass("bg-card-solid", "ring-card-solid", "hover:z-10");
+      expect(orb.className).not.toMatch(/(^| )(bg|ring)-card( |$)/);
     }
     expect(
       within(icons)

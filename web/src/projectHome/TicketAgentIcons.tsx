@@ -5,12 +5,12 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/h
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
 import { sessionAgentIdentity, type SessionAgentIdentity } from "@/lib/sessionAgentIdentity";
 import { cn } from "@/lib/utils";
-// Stacked orbs overlap by half. Every layer is opaque, the border and hover tints included, so
-// no orb shows through another; the card-colored ring cuts each one out of the one beneath.
+// Stacked orbs overlap by half, and every layer is opaque so no orb shows through another.
+// Dark themes' card color is translucent glass, so the orbs use the palette's solid card color.
 const ORB_CLASS =
-  "relative size-6 rounded-full border border-[color-mix(in_srgb,var(--foreground)_14%,var(--card))] bg-card shadow-xs ring-2 ring-card hover:z-10 focus-visible:z-10";
+  "relative size-6 rounded-full border border-border bg-card-solid shadow-xs ring-2 ring-card-solid hover:z-10 focus-visible:z-10";
 /** An opaque hover tint, unlike the translucent `bg-muted`. */
-const ORB_HOVER_CLASS = "hover:bg-[color-mix(in_srgb,var(--foreground)_7%,var(--card))]";
+const ORB_HOVER_CLASS = "hover:bg-[color-mix(in_srgb,var(--foreground)_8%,var(--card-solid))]";
 /** Orbs shown before the rest fold into one "+N" orb. */
 export const VISIBLE_AGENT_ORBS = 3;
 /** The first orb's width, then what each stacked orb adds (size-6, -space-x-3), in px. */
