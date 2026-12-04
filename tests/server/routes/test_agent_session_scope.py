@@ -602,7 +602,10 @@ async def test_a_capped_runner_confirmation_never_rebinds_or_restarts_a_relay(
 ) -> None:
     from unittest.mock import AsyncMock
 
+    from omnigent.db.db_models import SqlSessionPermission, SqlUser
     from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
+    from omnigent.server.routes.sessions import routes_core
+    from tests._helpers.statements import recorded_statements
     from tests.server.helpers import register_test_runner
 
     app, client = multi_user_app, multi_user_client
@@ -617,6 +620,34 @@ async def test_a_capped_runner_confirmation_never_rebinds_or_restarts_a_relay(
     register_test_runner(app, replacement, owner=ALICE)
     posts = []
     binding_writes = []
+    owner_queries = []
+    owner_access = routes_core.check_session_access
+
+    def checked_owner_access(user_id, session_id, level, permissions, conversations, **kwargs):
+        assert isinstance(permissions, SqlAlchemyPermissionStore)
+        with recorded_statements(engines=[permissions._engine]) as statements:
+            allowed = owner_access(
+                user_id, session_id, level, permissions, conversations, **kwargs
+            )
+        permission_queries = [
+            statement
+            for statement in statements
+            if SqlUser.__tablename__ in statement
+            or SqlSessionPermission.__tablename__ in statement
+        ]
+        assert permission_queries, (
+            "The authenticated owner check must exercise the real permission store"
+        )
+        owner_queries.append(permission_queries)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("The handler's permission-store SQL ran on the event loop")
+        return allowed
+
+    monkeypatch.setattr(routes_core, "check_session_access", checked_owner_access)
     replace_runner_id = SqlAlchemyConversationStore.replace_runner_id
 
     def record_binding_write(conversations, session_id, runner_id, **kwargs):
@@ -660,6 +691,7 @@ async def test_a_capped_runner_confirmation_never_rebinds_or_restarts_a_relay(
             json={"runner_id": original},
         )
         assert checked == [True]
+        assert len(owner_queries) == 1
         assert response.status_code == (409 if moved else 200), response.text
         assert store.get_conversation(source).runner_id == (replacement if moved else original)
         assert binding_writes == ([replacement] if moved else [])
@@ -673,5 +705,6 @@ async def test_a_capped_runner_confirmation_never_rebinds_or_restarts_a_relay(
             json={"runner_id": owner_binding},
         )
         assert owned.status_code == 200, owned.text
+        assert len(owner_queries) == 2
         assert store.get_conversation(source).runner_id == owner_binding
         assert "/v1/sessions" in posts

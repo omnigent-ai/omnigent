@@ -320,6 +320,30 @@ def test_an_edit_chooses_its_change_from_the_locked_ticket(
             listing(project, after="x:y")
 
 
+def test_public_event_payload_filters_private_metadata_before_store_decoding() -> None:
+    payload = {
+        "text": "Ready for review",
+        ACTOR_LEVEL_CAP_PAYLOAD_KEY: LEVEL_EDIT,
+        HANDOFF_PAYLOAD_KEY: {"private": True},
+        ticket_store.BATCH_PAYLOAD_KEY: {"private": True},
+    }
+    event = ticket_store.TicketEvent(
+        workspace_id=0,
+        project_id="project",
+        ticket_id="ticket",
+        id="event",
+        position=0,
+        kind="comment",
+        actor=PERSON,
+        payload=payload,
+        created_at=0,
+        notification_state=NOTIFICATION_PENDING,
+    )
+    assert ACTOR_LEVEL_CAP_PAYLOAD_KEY in event.payload
+    assert ticket_store.public_event_payload(event) == {"text": "Ready for review"}
+    assert event.payload == payload and ACTOR_LEVEL_CAP_PAYLOAD_KEY in event.payload
+
+
 def test_events_take_consecutive_positions_and_count_comments(
     store: SqlAlchemyProjectTicketStore, project: str
 ) -> None:
