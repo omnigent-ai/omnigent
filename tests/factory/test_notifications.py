@@ -820,6 +820,8 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
         caller = FactoryCaller("away@example.com", away, LEVEL_MANAGE)
         ticket = tickets.create_ticket(board.factory, caller, title="Over there")
         tickets.comment_on_ticket(board.factory, caller, ticket["id"], text="There.")
+    # Usage recording also reads encrypted project data in the background.
+    board.factory._stores["usage_delivery"].close()
     board.flag_reads.clear()
     decoded_workspaces.clear()
     pending = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING])
@@ -919,7 +921,6 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     ticket = board.ticket(project, responder)
     other = _Board(db_uri)
     delivered = asyncio.Event()
-    scanned = asyncio.Event()
     allow_recovery = asyncio.Event()
 
     async def remote(session: Any, text: str, **options: Any) -> bool | None:
@@ -937,25 +938,23 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     original_pass = receiver.run_pass
 
     async def scan() -> bool:
-        if scanned.is_set():
-            await allow_recovery.wait()
-        result = await original_pass()
-        scanned.set()
-        return result
+        await allow_recovery.wait()
+        return await original_pass()
 
     monkeypatch.setattr(receiver, "run_pass", scan)
-    if recovery == "idle":
-        receiver.start(turn_end_enabled=lambda: True)
-        await asyncio.wait_for(scanned.wait(), 2)
-    board.comment(project, ticket, "Please continue")
-    assert await writer.run_pass()
-    assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
-    assert lead not in board.sent.to()
-    allow_recovery.set()
-    if recovery == "startup":
-        receiver.start(turn_end_enabled=lambda: True)
     try:
-        await asyncio.wait_for(delivered.wait(), 2)
+        if recovery == "idle":
+            # Complete the empty scan before starting the idle receiver.
+            await original_pass()
+            receiver.start(turn_end_enabled=lambda: True)
+        board.comment(project, ticket, "Please continue")
+        assert await writer.run_pass()
+        assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
+        assert lead not in board.sent.to()
+        allow_recovery.set()
+        if recovery == "startup":
+            receiver.start(turn_end_enabled=lambda: True)
+        await delivered.wait()
         assert other.sent.to() == [responder]
     finally:
         await receiver.stop()
