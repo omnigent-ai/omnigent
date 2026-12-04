@@ -25,10 +25,13 @@ export function TicketLabels({
   labels: allLabels,
   compact = false,
   waitingOn,
+  upstream = false,
   className,
 }: {
   labels: TicketLabel[];
   compact?: boolean;
+  /** The ticket's commits are upstream (it's merged), so its sign-off SHAs can link there. */
+  upstream?: boolean;
   /** Who the ask waits on; null hides an answered ask's tag, undefined keeps the generic one. */
   waitingOn?: TicketWaitingOn | null;
   /** Extra layout classes, e.g. `contents` to flow the chips into the parent's row. */
@@ -79,7 +82,13 @@ export function TicketLabels({
         ) : label.key === ASSIGNEE_LABEL_KEY && label.value ? (
           <AssigneeBadge key={label.key} name={label.value} />
         ) : isGateLabel(label) ? (
-          <GateShaBadge key={label.key} label={label} approvedSha={approvedSha} compact={compact} />
+          <GateShaBadge
+            key={label.key}
+            label={label}
+            approvedSha={approvedSha}
+            compact={compact}
+            upstream={upstream}
+          />
         ) : (
           <TicketLabelBadge key={label.key} label={label} compact={compact} />
         ),
@@ -100,6 +109,8 @@ export const APPROVED_LABEL_KEY = "approved";
 export const KIND_LABEL_KEY = "kind";
 export const VERIFIED_LABEL_KEY = "verified";
 const FULL_SHA = /^[0-9a-f]{40}$/;
+/** Where merged tickets' commits live: the project's upstream repository on GitHub. */
+const UPSTREAM_COMMIT_URL = "https://github.com/omnigent-ai/omnigent/commit/";
 
 /** `approved` and `verified` name the exact commit they sign off. */
 function isGateLabel(label: TicketLabel): label is TicketLabel & { value: string } {
@@ -123,11 +134,14 @@ function GateShaBadge({
   label,
   approvedSha,
   compact,
+  upstream,
 }: {
   label: TicketLabel & { value: string };
   approvedSha: string | null;
   /** On a card the icon names the gate; the key and the mismatch note move to the tooltip. */
   compact: boolean;
+  /** The commit has been pushed upstream, so its short SHA links to it there. */
+  upstream: boolean;
 }) {
   const verified = label.key === VERIFIED_LABEL_KEY;
   // Verification is for one commit; a newer approval means it no longer covers the head.
@@ -162,9 +176,23 @@ function GateShaBadge({
       ) : (
         <>
           {label.key}
-          <span className="font-mono text-[0.6875rem] tracking-tight">
-            {label.value.slice(0, 7)}
-          </span>
+          {/* Before it's merged the commit isn't upstream yet, so a link there would 404. */}
+          {upstream && !stale ? (
+            <a
+              href={`${UPSTREAM_COMMIT_URL}${label.value}`}
+              target="_blank"
+              rel="noreferrer"
+              title="Open this commit on GitHub"
+              aria-label={`Open commit ${label.value.slice(0, 7)} on GitHub`}
+              className="rounded-sm font-mono text-[0.6875rem] tracking-tight underline decoration-current/40 underline-offset-2 hover:decoration-current focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            >
+              {label.value.slice(0, 7)}
+            </a>
+          ) : (
+            <span className="font-mono text-[0.6875rem] tracking-tight">
+              {label.value.slice(0, 7)}
+            </span>
+          )}
           {stale && <span className="font-normal">≠ approved</span>}
         </>
       )}

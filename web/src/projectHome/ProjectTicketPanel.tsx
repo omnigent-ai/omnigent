@@ -65,6 +65,7 @@ import {
   isProjectFilePath,
   getTicket,
   getTicketPullRequests,
+  isCancelledStage,
   labelChanges,
   openProjectFile,
   ticketOutputs,
@@ -731,10 +732,18 @@ function TicketDetails({
       }}
     />
   );
+  // A merged ticket's commits are upstream; a cancelled one's never went there.
+  const ticketStage = stages.find((stage) => stage.id === ticket.stage_id);
+  const merged = ticketStage?.is_complete === true && !isCancelledStage(ticketStage);
   const labelControls = (className?: string) => (
     <>
       {ticket.labels.length > 0 && (
-        <TicketLabels labels={ticket.labels} waitingOn={ticket.waiting_on} className={className} />
+        <TicketLabels
+          labels={ticket.labels}
+          waitingOn={ticket.waiting_on}
+          upstream={merged}
+          className={className}
+        />
       )}
       {ticket.ship_status && <TicketShipStatusBadge status={ticket.ship_status} />}
       <LabelEditor

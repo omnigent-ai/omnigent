@@ -26,6 +26,47 @@ describe("gate labels", () => {
     expect(verified).not.toHaveTextContent("≠ approved");
   });
 
+  it("links a merged ticket's sign-off SHAs to their upstream commit, and only then", () => {
+    const labels = [
+      { key: "approved", value: APPROVED },
+      { key: "verified", value: APPROVED },
+    ];
+    const { unmount } = render(<TicketLabels labels={labels} />);
+    // Before it's merged the commit isn't upstream, so a link would 404.
+    expect(screen.queryAllByRole("link")).toHaveLength(0);
+    unmount();
+    render(<TicketLabels labels={labels} upstream />);
+    const links = screen.getAllByRole("link", { name: "Open commit 6f3cdf4 on GitHub" });
+    expect(links).toHaveLength(2);
+    for (const link of links) {
+      expect(link).toHaveAttribute(
+        "href",
+        `https://github.com/omnigent-ai/omnigent/commit/${APPROVED}`,
+      );
+      expect(link).toHaveAttribute("target", "_blank");
+      expect(link).toHaveTextContent(/^6f3cdf4$/);
+    }
+  });
+
+  it("leaves the SHA plain on a card and on a stale verification, even when merged", () => {
+    const { unmount } = render(
+      <TicketLabels compact upstream labels={[{ key: "verified", value: APPROVED }]} />,
+    );
+    expect(screen.queryAllByRole("link")).toHaveLength(0);
+    unmount();
+    render(
+      <TicketLabels
+        upstream
+        labels={[
+          { key: "approved", value: APPROVED },
+          { key: "verified", value: OLDER },
+        ]}
+      />,
+    );
+    expect(screen.getAllByRole("link")).toHaveLength(1);
+    expect(screen.getByTestId("ticket-gate-verified").querySelector("a")).toBeNull();
+  });
+
   it("flags a verification that no longer matches the approved commit", () => {
     render(
       <TicketLabels
