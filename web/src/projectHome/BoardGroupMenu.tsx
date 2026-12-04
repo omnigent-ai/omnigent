@@ -19,15 +19,18 @@ export function BoardGroupMenu({
   onChange: (grouping: BoardGrouping) => void;
 }) {
   const grouped = grouping !== "none";
+  const label = grouped ? `Group: ${GROUPING_LABELS[grouping]}` : "Group tickets into lanes";
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
         data-testid="ticket-board-group"
-        aria-label={grouped ? `Group: ${GROUPING_LABELS[grouping]}` : "Group tickets into lanes"}
+        aria-label={label}
+        title={label}
         className={buttonVariants({ variant: "ghost" })}
       >
         <Rows3Icon className="size-3.5" aria-hidden />
-        <span className="text-optical">
+        {/* A narrow toolbar keeps the icon and chevron, so it fits one row. */}
+        <span className="text-optical @max-[72rem]/topbar:hidden">
           {grouped ? `Group: ${GROUPING_LABELS[grouping]}` : "Group"}
         </span>
         <ChevronDownIcon className="size-3.5 opacity-60" aria-hidden />

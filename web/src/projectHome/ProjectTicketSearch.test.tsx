@@ -108,6 +108,14 @@ describe("ticket search", () => {
     expect(await screen.findByText("No tickets match “zebra”")).toBeTruthy();
   });
 
+  it("narrows in a tight board toolbar so the row stays one line", () => {
+    render(<TicketSearchBox value="" onChange={vi.fn()} />);
+    expect(screen.getByRole("searchbox", { name: "Search tickets" }).parentElement).toHaveClass(
+      "w-52",
+      "@max-[60rem]/topbar:w-36",
+    );
+  });
+
   it("clears the box on Escape", () => {
     const onChange = vi.fn();
     render(<TicketSearchBox value="login" onChange={onChange} />);

@@ -60,7 +60,8 @@ export function TicketSearchBox({
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   return (
-    <div className={cn("relative w-52 shrink-0 max-sm:w-full", className)}>
+    // In a narrow board toolbar the box gives up some width so the row stays one line.
+    <div className={cn("relative w-52 shrink-0 @max-[60rem]/topbar:w-36 max-sm:w-full", className)}>
       <SearchIcon
         aria-hidden
         className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
@@ -80,7 +81,7 @@ export function TicketSearchBox({
         placeholder="Search tickets…"
         aria-label="Search tickets"
         data-testid="ticket-search"
-        className="h-7 rounded-full pr-8 pl-8 text-[13px] [&::-webkit-search-cancel-button]:appearance-none"
+        className="h-7 rounded-full pr-8 pl-8 text-[13px] text-ellipsis [&::-webkit-search-cancel-button]:appearance-none"
       />
       {value && (
         <Button
