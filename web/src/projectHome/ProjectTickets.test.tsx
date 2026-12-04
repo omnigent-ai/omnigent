@@ -506,6 +506,13 @@ describe("Project ticket board", () => {
     );
     const number = await screen.findByRole("link", { name: "Open T-412 on its own page" });
     expect(number).toHaveAttribute("href", "/tickets/T-412");
+    // The bar names the ticket by number, stage and title; only the title gives way to truncation.
+    const bar = screen.getByTestId("ticket-bar-heading");
+    expect(bar).toHaveAttribute("title", expect.stringMatching(/^T-412 · .+ · Ship the board$/));
+    expect(bar.firstElementChild).toHaveTextContent(/^T-412 ·$/);
+    expect(bar.firstElementChild).toHaveClass("shrink-0");
+    expect(bar.lastElementChild).toHaveTextContent(/^Ship the board$/);
+    expect(bar.lastElementChild).toHaveClass("truncate");
     fireEvent.click(number);
     expect(onExpandedChange).toHaveBeenCalledWith(true);
   });

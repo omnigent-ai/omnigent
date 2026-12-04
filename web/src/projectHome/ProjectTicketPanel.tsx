@@ -69,6 +69,7 @@ import {
   openProjectFile,
   ticketOutputs,
   ticketEventStage,
+  ticketNumberLabel,
   type ProjectTicket,
   type TicketEvent,
   type TicketFinalUpdate,
@@ -178,8 +179,8 @@ function Panel({
   phonePage = false,
 }: {
   title: string;
-  /** Quiet bar text in place of *title*, when the body already shows the title. */
-  heading?: string;
+  /** The bar's "T-309 · Merged · <title>", for a ticket whose body also shows its title. */
+  heading?: { number?: number | null; stage: string };
   onClose: () => void;
   children: ReactNode;
   footer?: ReactNode;
@@ -210,8 +211,26 @@ function Panel({
           {heading ? (
             <>
               <h2 className="sr-only">{title}</h2>
-              <p aria-hidden className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-                {heading}
+              {/* The number and stage stay whole; a long title truncates, in full on hover. */}
+              <p
+                aria-hidden
+                data-testid="ticket-bar-heading"
+                title={[
+                  heading.number != null ? ticketNumberLabel(heading.number) : null,
+                  heading.stage,
+                  title,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+                className="flex min-w-0 flex-1 items-baseline gap-1.5 text-sm text-muted-foreground"
+              >
+                {heading.number != null && (
+                  <span className="shrink-0 tabular-nums">
+                    {ticketNumberLabel(heading.number)} ·
+                  </span>
+                )}
+                <span className="shrink-0">{heading.stage} ·</span>
+                <span className="min-w-0 truncate font-medium text-foreground">{title}</span>
               </p>
             </>
           ) : (
@@ -784,7 +803,10 @@ function TicketDetails({
         >
           <Panel
             title={ticket.title}
-            heading={`Ticket · ${stages.find((stage) => stage.id === ticket.stage_id)?.name ?? ticket.stage_id}`}
+            heading={{
+              number: ticket.number,
+              stage: stages.find((stage) => stage.id === ticket.stage_id)?.name ?? ticket.stage_id,
+            }}
             actions={
               <TicketCopyLinkButton
                 projectId={projectId}
