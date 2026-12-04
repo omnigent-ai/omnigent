@@ -40,7 +40,7 @@ import { Link, useSearchParams } from "@/lib/routing";
 import { absoluteTime, relativeTime } from "@/lib/relativeTime";
 import { getCurrentUserId } from "@/lib/identity";
 import { isCancelledStage, type ProjectTicket, type TicketStage } from "@/lib/projectTicketsApi";
-import { PersonAvatar, personLabel, RequesterName } from "./TicketActor";
+import { PersonAvatar, personLabel, personTitle, RequesterName } from "./TicketActor";
 import {
   boardLanes,
   OPEN_LANE_LIMIT,
@@ -1345,8 +1345,10 @@ function TicketCardContent({
       )}
       <TicketStatusLine ticket={ticket} />
       <div className="flex items-center justify-between gap-2 text-sm text-muted-foreground">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+        {/* One line at any width: the working note truncates first. */}
+        <div className="flex min-w-0 items-center gap-2">
           <time
+            className="shrink-0 whitespace-nowrap"
             dateTime={new Date(ticket.updated_at * 1000).toISOString()}
             title={`Updated ${absoluteTime(ticket.updated_at * 1000)}`}
           >
@@ -1462,9 +1464,23 @@ function TicketRequester({ ticket }: { ticket: ProjectTicket }) {
   const viewer = getCurrentUserId();
   const owner = ticket.owner_id ?? ticket.requested_by;
   if (!owner || owner === viewer) return null;
+  // An outside author or project has no initials, so it keeps its short label.
+  if (owner.startsWith("github:") || owner.startsWith("project:"))
+    return (
+      <span className="flex min-w-0 items-center" data-testid="ticket-requester">
+        <RequesterName requestedBy={owner} viewer={viewer} />
+      </span>
+    );
+  // A person shows as their initials, named on hover.
   return (
-    <span className="flex min-w-0 items-center" data-testid="ticket-requester">
-      <RequesterName requestedBy={owner} viewer={viewer} avatar />
+    <span
+      role="img"
+      aria-label={`Owner: ${personTitle(owner)}`}
+      title={personTitle(owner)}
+      className="flex shrink-0 items-center"
+      data-testid="ticket-requester"
+    >
+      <PersonAvatar userId={owner} className="size-5 text-[9px]" />
     </span>
   );
 }

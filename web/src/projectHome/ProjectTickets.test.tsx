@@ -1268,8 +1268,34 @@ describe("Project ticket board", () => {
     };
     renderBoard(<ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />);
     const card = await screen.findByRole("link", { name: "Open ticket: Ship the board" });
-    expect(within(card).getByTestId("ticket-requester")).toHaveTextContent("Bob");
+    expect(within(card).getByTestId("ticket-requester")).toHaveAccessibleName(/^Owner: Bob/);
+    // Initials only, named on hover, so the footer keeps to one line.
+    expect(card).not.toHaveTextContent("Bob");
     expect(card).not.toHaveTextContent("Ann");
+  });
+
+  it("stacks a card's agents, folding those past three into a +N that names them", async () => {
+    ticket.agents = ["Lead", "Reviewer", "Platform Engineer", "Docs Writer", "Analyst"].map(
+      (persona) => ({ agent_name: "claude-native-ui", harness: "claude-native", persona }),
+    );
+    const user = userEvent.setup();
+    renderBoard(<ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />);
+    const icons = await screen.findByRole("group", { name: "Ticket agents" });
+    expect(icons).toHaveClass("-space-x-2");
+    expect(
+      within(icons)
+        .getAllByRole("img")
+        .map((orb) => orb.getAttribute("title")),
+    ).toEqual(["Lead", "Reviewer", "Platform Engineer"]);
+    const more = within(icons).getByRole("button", { name: "2 more agents" });
+    expect(more).toHaveTextContent(/^\+2$/);
+    await user.click(more);
+    const names = await screen.findByRole("list");
+    expect(
+      within(names)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Docs Writer", "Analyst"]);
   });
 
   it("keeps snapshot and legacy history readable after stage rename or removal", async () => {
