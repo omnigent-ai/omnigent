@@ -71,6 +71,9 @@ DATABASE_FILES = {
     "omnigent/server/accounts_store.py",
     "omnigent/server/device_grant_store.py",
     # tests/stores calls these writers directly.
+    "omnigent/factory/file_folders.py",
+    "omnigent/factory/file_lifecycle.py",
+    "tests/_helpers/factory_files.py",
     "omnigent/server/host_session_recovery.py",
     "omnigent/server/journal_markers.py",
     "omnigent/server/routes/_sessions/helpers.py",

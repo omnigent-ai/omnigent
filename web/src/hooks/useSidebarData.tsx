@@ -40,7 +40,11 @@ import {
   PinCapacityContext,
   type SidebarConfig,
 } from "@/lib/sidebarConfig";
-import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
+import {
+  filterSessionScope,
+  sessionVisibility,
+  viewerFromOwnedRows,
+} from "@/lib/sessionVisibility";
 import { useIdentityReady, useViewerId } from "./useViewerId";
 import { sumPendingApprovals } from "@/lib/inbox";
 import { useAutomationInbox } from "./useAutomationInbox";
@@ -161,7 +165,13 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     [shared.data, sharedActive],
   );
   const pinnedRows = pinned.data?.conversations;
-  const viewerId = useViewerId();
+  const resolvedViewerId = useViewerId();
+  // While /v1/me is retried, owner-level mine and folder rows with one owner name the viewer.
+  const viewerId = useMemo(
+    () =>
+      resolvedViewerId ?? viewerFromOwnedRows([...rawMineRows, ...[...folders.values()].flat()]),
+    [resolvedViewerId, rawMineRows, folders],
+  );
   // Answers the server has not yet reflected are subtracted from the derived rows below.
   // Observation reads the raw counts, so the server's own count drops release them.
   const localResolutions = useLocalElicitationResolutions();
@@ -335,6 +345,8 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     sortBy,
     customOrder,
     identityReady,
+    viewerId,
+    resolvedViewerId,
     sharedAvailable: config.sharedAvailable,
     sharedActive,
     selectedView,
@@ -476,6 +488,12 @@ export function useLoadedConversation(id: string | null | undefined): Conversati
 /** Loaded rows when a SidebarDataProvider is mounted, else ``undefined``. */
 export function useOptionalLoadedConversations() {
   return useContext(SidebarDataContext)?.loadedData;
+}
+
+/** The sidebar's viewer, inferred while `/v1/me` retries, else the resolved viewer. */
+export function useSidebarViewerId(): string | null {
+  const resolvedViewerId = useViewerId();
+  return useContext(SidebarDataContext)?.viewerId ?? resolvedViewerId;
 }
 
 /** The sidebar's "Show" row metadata when a SidebarDataProvider is mounted, else none. */

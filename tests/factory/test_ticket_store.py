@@ -1321,6 +1321,19 @@ def test_ticket_pages_and_multi_field_writes_use_one_cipher_batch(
     events = store.list_events(project, ticket.id)
     assert len(events.items) == 2
     assert cipher.calls == [("decrypt", 0, 2)]
+    for number in range(2):
+        store.append_event(
+            project, ticket.id, kind="output", payload={"file": number}, actor=PERSON
+        )
+    cipher.calls.clear()
+    outputs = store.list_events_of_kind(project, ticket.id, "output", limit=1)
+    assert [item.payload for item in outputs.items] == [{"file": 1}]
+    assert outputs.next_cursor is not None
+    assert cipher.calls == [("decrypt", 0, 2)]
+    remaining = store.list_events_of_kind(
+        project, ticket.id, "output", after=outputs.next_cursor, limit=1
+    )
+    assert [item.payload for item in remaining.items] == [{"file": 0}]
     cipher.damage = 0
     caplog.clear()
     with pytest.raises(envelope.EnvelopeDecodeError):
@@ -1331,6 +1344,105 @@ def test_ticket_pages_and_multi_field_writes_use_one_cipher_batch(
     cipher.failure = "decrypt"
     with pytest.raises(envelope.EnvelopeCipherUnavailableError):
         store.list_tickets(project)
+
+
+def test_project_cleanup_sees_children_committed_before_the_ticket_lock(
+    store: SqlAlchemyProjectTicketStore, project: str, db_uri: str
+) -> None:
+    if store._engine.dialect.name == "sqlite":
+        pytest.skip("SQLite serializes writers before candidate selection.")
+    SqlAlchemyProjectStore(db_uri).create(project, "Cleanup", PERSON.user_id)
+    ticket = _create(store, project, "Concurrent children")
+    writer = SqlAlchemyProjectTicketStore(db_uri)
+    committed = False
+
+    def commit_children(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        nonlocal committed
+        if (
+            not committed
+            and "FROM project_tickets" in statement
+            and "ORDER BY project_tickets.id" in statement
+            and "FOR UPDATE" not in statement
+        ):
+            # This read has established the cleanup snapshot, but no ticket is locked yet.
+            assert conn.in_transaction()
+            committed = True
+            assert writer.link_session(project, ticket.id, uuid.uuid4().hex) is not None
+            assert (
+                writer.append_event(
+                    project,
+                    ticket.id,
+                    kind="comment",
+                    payload={"text": "Concurrent"},
+                    actor=PERSON,
+                )
+                is not None
+            )
+
+    sa.event.listen(store._engine, "after_cursor_execute", commit_children)
+    try:
+        progress = store.delete_project_ticket_batch(project)
+    finally:
+        sa.event.remove(store._engine, "after_cursor_execute", commit_children)
+    assert committed and progress["deleted"] == 1
+    assert store.get_ticket(project, ticket.id) is None
+    with store._session("check_cleanup_children") as session:
+        for model, _ in ticket_store._CHILDREN:
+            assert (
+                session.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(model)
+                    .where(*ticket_store._child_filter(model, (0, project, ticket.id)))
+                )
+                == 0
+            )
+    assert progress == {"deleted": 1, "removed_rows": 4, "remaining": 0}
+
+
+def test_project_cleanup_locks_only_the_ticket_it_works_on(
+    store: SqlAlchemyProjectTicketStore, project: str, db_uri: str
+) -> None:
+    SqlAlchemyProjectStore(db_uri).create(project, "Cleanup", PERSON.user_id)
+    tickets = sorted(
+        [_create(store, project, "Large history"), _create(store, project, "Later ticket")],
+        key=lambda ticket: ticket.id,
+    )
+    with store._session("seed_large_history") as session:
+        session.execute(
+            sa.insert(SqlProjectTicketEvent),
+            [
+                {
+                    "workspace_id": 0,
+                    "project_id": project,
+                    "ticket_id": tickets[0].id,
+                    "id": uuid.uuid4().hex,
+                    "position": index + 1,
+                    "kind": 2,
+                    "payload": {},
+                    "created_at": 0,
+                    "notification_state": 0,
+                }
+                for index in range(ticket_store.DELETE_BATCH + 1)
+            ],
+        )
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.delete_project_ticket_batch(project) == {
+            "deleted": 0,
+            "removed_rows": ticket_store.DELETE_BATCH,
+            "remaining": 2,
+        }
+    ticket_reads = [query for query in _selects(statements) if "FROM project_tickets" in query]
+    candidates = ticket_reads[0]
+    assert "ORDER BY project_tickets.id" in candidates and "LIMIT" in candidates
+    assert "FOR UPDATE" not in candidates
+    if store._engine.dialect.name != "sqlite":
+        locks = [query for query in statements if "FOR UPDATE" in query]
+        assert "FROM projects" in locks[0]
+        ticket_locks = [query for query in locks if "FROM project_tickets" in query]
+        assert len(ticket_locks) == 1
+        assert "project_tickets.id =" in ticket_locks[0]
+        assert "LIMIT" not in ticket_locks[0]
+    assert store.get_ticket(project, tickets[1].id) == tickets[1]
 
 
 @pytest.mark.parametrize("interrupted", [False, True])

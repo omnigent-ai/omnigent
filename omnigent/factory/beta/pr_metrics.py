@@ -440,11 +440,9 @@ def record(runtime: "FactoryRuntime", project_id: str, arguments: dict[str, Any]
             if runtime.beta.get_doc(project_id, "line_stats", stats.sha) is not None:
                 continue
             payload = {"v": 1, **stats.model_dump(exclude={"sha"})}
-            inserted = runtime.beta.insert_doc(
-                project_id, "line_stats", stats.sha, payload, lease=lease
+            inserted = runtime.beta.put_doc(
+                project_id, "line_stats", stats.sha, payload, insert_only=True, lease=lease
             )
-            if inserted is None:
-                raise BetaStoreError("Factory is off for this project")
             recorded += int(inserted)
         return recorded
 

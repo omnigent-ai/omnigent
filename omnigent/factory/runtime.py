@@ -55,7 +55,7 @@ from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
-from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket
+from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.conversation_store import (
@@ -82,12 +82,15 @@ if TYPE_CHECKING:
     from fastapi import FastAPI, Request
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+    from omnigent.factory.file_lifecycle import FactoryFileLifecycle
     from omnigent.factory.identity_store import ProjectIdentity
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server.auth import AuthProvider
     from omnigent.stores import AgentStore
     from omnigent.stores.artifact_store import ArtifactStore
+    from omnigent.stores.comment_store import CommentStore
     from omnigent.stores.conversation_store import ConversationStore
+    from omnigent.stores.file_store import FileStore
 
 _logger = logging.getLogger(__name__)
 _ROLE_LINEAGE_MAX = 32
@@ -232,7 +235,9 @@ class FactoryRuntime:
     :param agent_store: Reads the agents identities run and keeps project agents;
         without one, identity sessions can't start.
     :param agent_cache: Reads those agents' specs.
-    :param artifact_store: Holds the bundles that forking copies.
+    :param artifact_store: Holds agent bundles and project file bytes.
+    :param file_store: Keeps project file rows under each project's files scope.
+    :param comment_store: Keeps review comments on project files, keyed by the files scope.
     :param monotonic: The clock the beta gate's cache ages by.
     :param session_ids: Deployment session-id codec, resolved when each store opens.
     :param beta_ready: Whether beta storage is ready on this server, asked by every beta
@@ -254,6 +259,8 @@ class FactoryRuntime:
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
         artifact_store: ArtifactStore | None = None,
+        file_store: FileStore | None = None,
+        comment_store: CommentStore | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         beta_ready: Callable[[], bool] | None = None,
         background_enabled: Callable[[], bool] | None = None,
@@ -264,6 +271,8 @@ class FactoryRuntime:
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store
+        self.file_store = file_store
+        self.comment_store = comment_store
         self._enabled_for = enabled_for
         self._may_be_enabled = may_be_enabled
         self._background_enabled = background_enabled
@@ -616,10 +625,13 @@ class FactoryRuntime:
 
         return remove
 
-    def ticket_events_written(self, ticket: Ticket) -> None:
+    def ticket_events_written(self, ticket: Ticket | TicketEvent) -> None:
         """Tell the listeners a ticket write recorded activity. Runs no query."""
         change = TicketActivityChange(
-            current_workspace_id(), ticket.project_id, ticket.id, ticket.next_event_position - 1
+            current_workspace_id(),
+            ticket.project_id,
+            ticket.ticket_id if isinstance(ticket, TicketEvent) else ticket.id,
+            ticket.position if isinstance(ticket, TicketEvent) else ticket.next_event_position - 1,
         )
         with self._lock:
             listeners = tuple(self._ticket_listeners)
@@ -1197,6 +1209,14 @@ class FactoryRuntime:
         )
 
     @property
+    def file_lifecycle(self) -> FactoryFileLifecycle:
+        from omnigent.factory.file_lifecycle import FactoryFileLifecycle
+
+        return self._store(
+            "file_lifecycle", lambda: FactoryFileLifecycle(self.file_store, self._storage_location)
+        )
+
+    @property
     def tickets(self) -> SqlAlchemyProjectTicketStore:
         return self._store(
             "tickets",
@@ -1257,6 +1277,17 @@ class FactoryRuntime:
                 self._cost_buffer_closed = False
             self._stop_beta_hooks = hooks.register(self)
 
+    def prepare_project_deletion(self, project: Project) -> bool:
+        """Drain files, folders and file comments while the project still exists so
+        incomplete cleanup can retry."""
+        if FACTORY_CONFIG_KEY not in project.config:
+            return True
+        if self.tickets.count_project_tickets(project.id, limit=1):
+            return False
+        if not self._delete_project_files(project.id):
+            return False
+        return self._delete_project_file_review(project.id)
+
     def delete_project_data(
         self, project: Project, *, user_ids: Sequence[str] | None = None
     ) -> bool:
@@ -1283,6 +1314,93 @@ class FactoryRuntime:
             self._remember(project.id, None)
             self._access_provider.on_project_deleted(project)
         return True
+
+    def _delete_project_files(self, project_id: str) -> bool:
+        """Delete the project's files in bounded batches; ``False`` while some remain."""
+        # Imported here because the files module builds on this one.
+        from omnigent.factory.file_lifecycle import FactoryFileLifecycle, scope, supported
+        from omnigent.factory.files import delete_project_files
+
+        if self.artifact_store is None or not supported(self.file_store, self._storage_location):
+            from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+            # A changed storage configuration must not strand older file rows.
+            original = SqlAlchemyFileStore(self._storage_location)
+            # Cached lifecycles or other servers may still write the original database.
+            FactoryFileLifecycle(original, self._storage_location).mark_project_deleting(
+                project_id
+            )
+            stores: list[FileStore] = [original]
+            if self.file_store is not None:
+                stores.append(self.file_store)
+            try:
+                return not any(
+                    store.list(session_id=scope(project_id, state), limit=1).data
+                    for store in stores
+                    for state in ("active", "pending", "deleting")
+                )
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning(
+                    "Project file storage verification deferred: %s", type(exc).__name__
+                )
+                return False
+        return delete_project_files(
+            self,
+            project_id,
+            max_batches=PROJECT_DELETE_MAX_BATCHES,
+        )
+
+    def _delete_project_file_review(self, project_id: str) -> bool:
+        """Drain the project database, then configured stores, in bounded batches;
+        ``False`` while folders or comments remain or cleanup fails."""
+        from omnigent.factory.file_comments import delete_project_comments
+        from omnigent.factory.file_folders import delete_project_folders
+        from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+        from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+        try:
+            # Storage may have changed since these scopes were written. Drain the
+            # project database first, then any independently configured store.
+            original_files = SqlAlchemyFileStore(self._storage_location)
+            file_stores: list[FileStore] = [original_files]
+            if self.file_store is not None and (
+                not isinstance(self.file_store, SqlAlchemyFileStore)
+                or self.file_store._engine is not original_files._engine
+            ):
+                file_stores.append(self.file_store)
+            for file_store in file_stores:
+                if not delete_project_folders(
+                    file_store, project_id, max_batches=PROJECT_DELETE_MAX_BATCHES
+                ):
+                    return False
+
+            original_comments = SqlAlchemyCommentStore(self._storage_location)
+            comment_stores: list[CommentStore] = [original_comments]
+            if self.comment_store is not None and (
+                not isinstance(self.comment_store, SqlAlchemyCommentStore)
+                or self.comment_store._engine is not original_comments._engine
+            ):
+                comment_stores.append(self.comment_store)
+            for comment_store in comment_stores:
+                if not delete_project_comments(
+                    comment_store, project_id, max_batches=PROJECT_DELETE_MAX_BATCHES
+                ):
+                    return False
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning("Project file review cleanup deferred: %s", type(exc).__name__)
+            return False
+
+    def delete_ticket(self, project_id: str, ticket_id: str) -> bool:
+        """Delete a ticket and its files; return whether it existed.
+
+        Internal only: concurrent attachments are unsafe. Before wiring a route/tool,
+        delete file rows and output events in the same locked ticket transaction.
+        """
+        from omnigent.factory.files import delete_ticket_files
+
+        delete_ticket_files(self, project_id, ticket_id)
+        return self.tickets.delete_ticket(project_id, ticket_id)
 
     def project_cleanup_users(self, project: Project) -> list[str]:
         """The project's owner and grantees, at most ``PROJECT_DELETE_MAX_BATCHES``

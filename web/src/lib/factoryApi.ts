@@ -1,6 +1,7 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
 import { authenticatedFetch } from "./identity";
+import { formatSessionCostUsd } from "./formatCost";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 
@@ -36,20 +37,93 @@ export interface StageEdit {
 /** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
 export interface FactorySettings {
   enabled: boolean;
+  /** Older servers omit this: beta views must wait for explicit availability. */
+  beta_available?: boolean;
   mandate: string;
   stages: { stages: FactoryStage[] };
+  /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
+  review_stage?: string | null;
   permission_level: number;
+  /** Whether this server filters tickets by owner; older servers omit it. */
+  ticket_filters?: boolean;
+  /**
+   * The groups this server's database compares exactly: Owner only once owner ids do.
+   * Older servers omit it.
+   */
+  ticket_filter_groups?: string[];
+}
+
+/** What the board can split its stage columns into lanes by. */
+export type TicketGroup = "owner";
+
+const TICKET_GROUPS: readonly TicketGroup[] = ["owner"];
+
+/**
+ * The groupings the board may offer: only those the server lists as compared exactly, since
+ * an inexact comparison (of owner ids, say) would merge distinct values into one lane. A
+ * server without the list offers none.
+ */
+export function ticketGroupings(settings: FactorySettings): TicketGroup[] {
+  if (settings.ticket_filters !== true) return [];
+  const exact = settings.ticket_filter_groups ?? [];
+  return TICKET_GROUPS.filter((group) => exact.includes(group));
+}
+
+/** Approximate project spend, in integer millionths of a US dollar, by UTC epoch day. */
+export interface FactorySpend {
+  unit: "micro_usd";
+  first_day: number;
+  last_day: number;
+  by_day: { day: number; micros: number }[];
+  total_micros: number;
+  approximate: boolean;
+  approximation_reasons: string[];
+}
+
+/** Display the beta API's integer millionths of a US dollar. */
+export function formatMicroUsd(micros: number): string {
+  return formatSessionCostUsd(micros / 1_000_000);
+}
+
+/** Display an API epoch day as an ISO date, independent of the viewer's time zone. */
+export function formatUtcDay(day: number): string {
+  return new Date(day * 86_400_000).toISOString().slice(0, 10);
+}
+
+/** Counts of surviving usage events, rather than unique people or completed work. */
+export interface FactoryTelemetry {
+  object: "project.telemetry";
+  project_id: string;
+  first_day: number;
+  last_day: number;
+  counts: Record<string, number>;
+  by_day: { day: number; counts: Record<string, number> }[];
+  approximate: boolean;
+  reasons: string[];
 }
 
 export interface TicketLabel {
   key: string;
   value: string;
+  /** On a role assignee, as reads show it: the role's id, and whether it's retired or removed. */
+  identity_id?: string;
+  retired?: boolean;
+  removed?: boolean;
 }
 
-/** The open ask on a ticket: why it waits on a person, and its question. */
+/** The open ask on a ticket: why it waits on a person, who it's routed to, and its question. */
 export interface TicketAsk {
+  /** `question`, or the sign-off it waits on. */
   reason: string;
   question: string | null;
+  /** The people the server routed it to. */
+  responders?: string[];
+  /** Where its `ask` event sits in the ticket's activity. */
+  position?: number | null;
+  raised_at?: number | null;
+  /** The person who raised it; null when an agent did. */
+  raised_by_user_id?: string | null;
+  raised_by_session_id?: string | null;
 }
 
 export interface Ticket {
@@ -63,6 +137,8 @@ export interface Ticket {
   comment_count: number;
   last_position: number;
   updated_at: number;
+  /** The tickets this one lists as related, by id. */
+  related_ids?: string[];
   /** Present on single-ticket reads and writes. */
   ask?: TicketAsk | null;
   /** Single-ticket reads and writes: when it entered its end stages, or null if unrecorded. */
@@ -84,6 +160,21 @@ export interface TicketSession {
   involvement: string | null;
 }
 
+/**
+ * One linked pull request's GitHub state as the viewer saw it: read when the ticket opens (reusing
+ * one from the last minute), when its page's links change, and when a chat over it closes. The
+ * server may answer with its own read from the last minute, or five without a GitHub account.
+ */
+export interface TicketPullRequestStatus {
+  url: string;
+  state: "OPEN" | "CLOSED" | "MERGED";
+  is_draft: boolean;
+  merge_state_status: string | null;
+  /** False when GitHub wouldn't show the head commit's checks. */
+  checks_supported?: boolean;
+  checks: { failing: number; pending: number; total: number; partial?: boolean };
+}
+
 export interface TicketReadState {
   ticket_id: string;
   unread: boolean;
@@ -95,6 +186,33 @@ export interface StageCount {
   more: boolean;
 }
 
+/** One lane of a grouping: the tickets holding `value` exactly, or, if `no_value`, none. */
+export interface TicketGroupLane {
+  /** Empty only for the `no_value` lane. */
+  value: string;
+  no_value?: boolean;
+}
+
+/** `GET …/tickets/lanes`: one page of a grouping's lanes; the `no_value` lane ends the last. */
+export interface TicketGroupLanePage {
+  group: TicketGroup;
+  lanes: TicketGroupLane[];
+  has_more: boolean;
+  next_cursor: string | null;
+}
+
+/** `GET …/tickets/counts`: each lane's tickets in every stage, capped as `more`. */
+export interface TicketGroupCounts {
+  group: TicketGroup;
+  lanes: { value: string; stages: StageCount[] }[];
+}
+
+/** One lane as a ticket filter; an empty `value` selects tickets without one. */
+export interface TicketFilter {
+  group: TicketGroup;
+  value: string;
+}
+
 export interface Page<T> {
   data: T[];
   next_cursor: string | null;
@@ -104,15 +222,27 @@ export interface TicketEdit {
   title?: string;
   description?: string;
   stage_id?: string;
+  /** Labels to add, replacing same-key ones; the server guards sign-offs and caps the count. */
+  add_labels?: TicketLabel[];
+  remove_labels?: string[];
 }
 
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
 export const factoryKeys = {
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
+  spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
+  telemetry: (projectId: string, days: number) =>
+    ["factory", projectId, "telemetry", days] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
+  /** The ticket's linked pull requests, under its `ticket` key. */
+  ticketPullRequests: (projectId: string, ticketId: string) =>
+    ["factory", projectId, "ticket", ticketId, "pull-requests"] as const,
+  /** Every page's pull request statuses, outside the `ticket` key so its writes don't read GitHub. */
+  ticketPullRequestStatuses: (projectId: string, ticketId: string) =>
+    ["factory", projectId, "pull-request-status", ticketId] as const,
   /** Every ticket's query, as a prefix of each `ticket` key. */
   tickets: (projectId: string) => ["factory", projectId, "ticket"] as const,
 };
@@ -135,10 +265,14 @@ function ticketPath(projectId: string, ticketId: string, rest = ""): string {
   return projectPath(projectId, `/tickets/${encodeURIComponent(ticketId)}${rest}`);
 }
 
-function query(params: Record<string, string | number | null | undefined>): string {
+/** A query string; an empty value stays (`owner=`), and a list repeats its key. */
+function query(
+  params: Record<string, string | number | readonly string[] | null | undefined>,
+): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
-    if (value !== null && value !== undefined) search.set(key, String(value));
+    if (value === null || value === undefined) continue;
+    for (const item of Array.isArray(value) ? value : [value]) search.append(key, String(item));
   }
   const text = search.toString();
   return text ? `?${text}` : "";
@@ -162,6 +296,14 @@ export function getFactorySettings(projectId: string): Promise<FactorySettings> 
   return request(projectPath(projectId, "/factory"));
 }
 
+export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
+  return request(projectPath(projectId, `/factory/beta/spend${query({ days })}`));
+}
+
+export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
+  return request(projectPath(projectId, `/telemetry${query({ days })}`));
+}
+
 export function getTicketSummary(projectId: string): Promise<{ stages: StageCount[] }> {
   return request(projectPath(projectId, "/tickets/summary"));
 }
@@ -180,6 +322,53 @@ export function listTickets(
   return request(
     projectPath(projectId, `/tickets${query({ stage_id: stageId, after, limit: PAGE })}`),
   );
+}
+
+/** Tickets a page in one cell; a stage's column holds a cell per open lane. */
+const CELL_PAGE = 10;
+
+/**
+ * One page of a board cell, a stage's tickets in one lane, newest first. Its cursor
+ * continues only this cell, and a page can be short while more remain.
+ */
+export function listCellTickets(
+  projectId: string,
+  stageId: string,
+  filter: TicketFilter,
+  after: string | null,
+  signal?: AbortSignal,
+): Promise<Page<Ticket>> {
+  const params = { stage_id: stageId, [filter.group]: filter.value, after, limit: CELL_PAGE };
+  return request(projectPath(projectId, `/tickets${query(params)}`), { signal });
+}
+
+/** One page of the lanes the board splits into when grouped by *group*. */
+export function listTicketLanes(
+  projectId: string,
+  group: TicketGroup,
+  after: string | null,
+  signal?: AbortSignal,
+): Promise<TicketGroupLanePage> {
+  return request(projectPath(projectId, `/tickets/lanes${query({ group, after })}`), { signal });
+}
+
+/** Most lanes one counts request takes. */
+export const TICKET_COUNTS_MAX_LANES = 8;
+
+/** How many tickets each of *values*' lanes holds in each stage, at most 8 lanes. */
+export function getTicketCounts(
+  projectId: string,
+  group: TicketGroup,
+  values: readonly string[],
+  signal?: AbortSignal,
+): Promise<TicketGroupCounts> {
+  const path = projectPath(projectId, `/tickets/counts${query({ group, value: values })}`);
+  return request(path, { signal });
+}
+
+/** A capped count as shown: "100+" past the cap. */
+export function formatTicketCount(count: { count: number; more: boolean }): string {
+  return `${count.count}${count.more ? "+" : ""}`;
 }
 
 /** Which of the same page of a stage's tickets have activity the caller hasn't read. */
@@ -229,6 +418,24 @@ export function listTicketSessions(
   after: string | null = null,
 ): Promise<Page<TicketSession>> {
   return request(ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE })}`));
+}
+
+/** One page of the ticket's linked pull requests, newest first; a link can recur later. */
+export function listTicketPullRequests(
+  projectId: string,
+  ticketId: string,
+  after: string | null = null,
+): Promise<Page<{ url: string }>> {
+  return request(ticketPath(projectId, ticketId, `/pull-requests${query({ after })}`));
+}
+
+/** The linked pull requests on the page at *after* that GitHub shows; others are left out. */
+export function getTicketPullRequestStatuses(
+  projectId: string,
+  ticketId: string,
+  after: string | null = null,
+): Promise<{ data: TicketPullRequestStatus[] }> {
+  return request(ticketPath(projectId, ticketId, `/pull-requests/status${query({ after })}`));
 }
 
 /** File a ticket in the project's first stage. */
@@ -495,4 +702,21 @@ export function setFactoryReviewer(
   identityId: string | null,
 ): Promise<{ identity_id: string | null }> {
   return send(projectPath(projectId, "/factory/reviewer"), "PUT", { identity_id: identityId });
+}
+
+/** Most labels a ticket holds; the server refuses more. */
+export const TICKET_LABELS_MAX = 20;
+
+/** One page of the existing tickets *ticketId* lists as related, by id. */
+export function listRelatedTickets(
+  projectId: string,
+  ticketId: string,
+  after: string | null = null,
+): Promise<Page<Ticket>> {
+  return request(ticketPath(projectId, ticketId, `/related${query({ after, limit: PAGE })}`));
+}
+
+/** Choose the stage whose tickets go to the Reviewer (the owner, in person). */
+export function setReviewStage(projectId: string, stageId: string): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", { review_stage: stageId });
 }
