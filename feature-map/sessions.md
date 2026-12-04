@@ -553,6 +553,9 @@ the header menu), and each place is a separate entry point.
   pick the role from **Assignee**. The person an open question waits on answers it
   with one of its choice buttons. Related tickets open in the panel, and file paths
   in the description open in the Lead's session when the viewer can read it.
+  Under **Pull requests**, each linked PR opens on its code host and shows its
+  Draft, Open, Closed or Merged state with conflict and CI pills once GitHub
+  answers; **Show older pull requests** loads earlier links.
   Choose **Expand** for more room, then **Restore** to return to the side panel;
   unsaved title, description and comment drafts survive both actions. Expanded
   panels at least 900 px wide show properties in a separately scrolling column;
