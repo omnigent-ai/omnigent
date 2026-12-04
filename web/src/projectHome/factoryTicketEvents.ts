@@ -37,10 +37,15 @@ export function agentNoteFoldKeys(
   previous: ReadonlyMap<string, string>,
 ): Map<string, string> {
   const keys = new Map<string, string>();
+  const claimed = new Set<string>();
   for (const group of groups) {
     if (!Array.isArray(group)) continue;
-    const kept = group.map((note) => previous.get(note.id)).find((key) => key !== undefined);
-    for (const note of group) keys.set(note.id, kept ?? group[0].id);
+    const kept = group
+      .map((note) => previous.get(note.id))
+      .find((key) => key !== undefined && !claimed.has(key));
+    const key = kept ?? group[0].id;
+    claimed.add(key);
+    for (const note of group) keys.set(note.id, key);
   }
   return keys;
 }

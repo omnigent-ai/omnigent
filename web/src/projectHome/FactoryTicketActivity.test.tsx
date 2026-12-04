@@ -4,6 +4,7 @@ import {
   QueryClientProvider,
   QueryObserver,
   InfiniteQueryObserver,
+  type InfiniteData,
 } from "@tanstack/react-query";
 import { Link, MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -21,6 +22,7 @@ import type * as FactoryApi from "@/lib/factoryApi";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
+import type { LanePage } from "./FactoryTicketBoard";
 
 vi.mock("@/lib/factoryApi", async (original) => ({
   ...(await original<typeof FactoryApi>()),
@@ -118,12 +120,7 @@ function open({
       defaultOptions: { queries: { retry: false, gcTime: Infinity } },
     });
   clients.push(client);
-  if (initialReadState !== undefined) {
-    client.setQueryData([...factoryKeys.board("project"), "lane", "open"], {
-      pages: [{ tickets: [], readState: [initialReadState], unread: [], next_cursor: null }],
-      pageParams: [null],
-    });
-  }
+  if (initialReadState !== undefined) cacheReadState(client, initialReadState);
   let activityProps = { projectId: "project", ticketId: "ticket", viewerId };
   const view = () => (
     <QueryClientProvider client={client}>
@@ -772,19 +769,86 @@ describe("Factory activity paging", () => {
 
   it("keeps the pre-open divider stable after acknowledgement and newer activity", async () => {
     fetchEvents.mockResolvedValueOnce({ data: [entry(3), entry(2)], next_cursor: null });
-    const { client } = open({ readState: readState(1, 3) });
+    vi.mocked(markTicketSeen).mockImplementationOnce(async (_project, ticket) => ({
+      ticket_id: ticket,
+      seen_position: 3,
+    }));
+    vi.mocked(markTicketSeen).mockImplementationOnce(() => new Promise(() => {}));
+    const { client } = open({ readState: readState(1, 4) });
 
     await screen.findByText("Comment 3");
     expectDividerBefore(2);
     await waitFor(() => expect(markTicketSeen).toHaveBeenCalledWith("project", "ticket", 3));
 
-    cacheReadState(client, readState(3, 4));
     client.setQueryData([...factoryKeys.ticket("project", "ticket"), "events", true], {
       pages: [{ data: [entry(4), entry(3), entry(2)], next_cursor: null }],
       pageParams: [null],
     });
     await screen.findByText("Comment 4");
     expectDividerBefore(2);
+    expect(
+      client.getQueryData<InfiniteData<LanePage>>([...factoryKeys.board("project"), "lane", "open"])
+        ?.pages[0].readState[0],
+    ).toMatchObject({ seen_position: 3, last_position: 4, unread: true });
+  });
+
+  it("does not recapture a read row that arrives after the ticket opens", async () => {
+    vi.mocked(markTicketSeen).mockImplementationOnce(() => new Promise(() => {}));
+    fetchEvents.mockResolvedValueOnce({ data: [entry(3), entry(2)], next_cursor: null });
+    const { client, rerenderActivity } = open();
+    await screen.findByText("Comment 3");
+
+    cacheReadState(client, readState(1, 3));
+    rerenderActivity({});
+    expect(screen.queryByText("Unread")).not.toBeInTheDocument();
+  });
+
+  it("updates the cached marker so reopening does not restore the divider", async () => {
+    fetchEvents.mockResolvedValue({ data: [entry(3), entry(2)], next_cursor: null });
+    const first = open({ readState: readState(1, 3) });
+    await screen.findByText("Comment 3");
+    expectDividerBefore(2);
+    await waitFor(() =>
+      expect(
+        first.client.getQueryData<InfiniteData<LanePage>>([
+          ...factoryKeys.board("project"),
+          "lane",
+          "open",
+        ])?.pages[0].readState[0],
+      ).toMatchObject({ seen_position: 3, unread: false }),
+    );
+
+    first.unmount();
+    open({ queryClient: first.client });
+    await screen.findByText("Comment 3");
+    expect(screen.queryByText("Unread")).not.toBeInTheDocument();
+  });
+
+  it("does not move the cached marker back when acknowledgements resolve out of order", async () => {
+    const finish = new Map<number, (value: { ticket_id: string; seen_position: number }) => void>();
+    vi.mocked(markTicketSeen).mockImplementation(
+      (_project, _ticket, position) =>
+        new Promise((resolve) => {
+          finish.set(position, resolve);
+        }),
+    );
+    fetchEvents.mockResolvedValueOnce({ data: [entry(2)], next_cursor: null });
+    const { client } = open({ readState: readState(0, 3) });
+    await screen.findByText("Comment 2");
+    await waitFor(() => expect(finish.has(2)).toBe(true));
+
+    client.setQueryData([...factoryKeys.ticket("project", "ticket"), "events", true], {
+      pages: [{ data: [entry(3), entry(2)], next_cursor: null }],
+      pageParams: [null],
+    });
+    await waitFor(() => expect(finish.has(3)).toBe(true));
+    await act(async () => finish.get(3)!({ ticket_id: "ticket", seen_position: 3 }));
+    await act(async () => finish.get(2)!({ ticket_id: "ticket", seen_position: 2 }));
+
+    expect(
+      client.getQueryData<InfiniteData<LanePage>>([...factoryKeys.board("project"), "lane", "open"])
+        ?.pages[0].readState[0],
+    ).toMatchObject({ seen_position: 3, unread: false });
   });
 
   it("resets the captured boundary across account, ticket, and project scopes", async () => {
@@ -802,7 +866,7 @@ describe("Factory activity paging", () => {
     expectDividerBefore(2);
 
     rerenderActivity({ viewerId: "other@example.test" });
-    await waitFor(() => expectDividerBefore(4));
+    expect(screen.queryByText("Unread")).not.toBeInTheDocument();
 
     cacheReadState(client, readState(0, 5, "ticket-2"));
     rerenderActivity({ ticketId: "ticket-2" });

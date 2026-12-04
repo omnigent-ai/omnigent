@@ -80,25 +80,21 @@ function cachedTicketReadState(
 /** Captures a loaded marker once for this account/project/ticket, before mark-seen runs. */
 function useInitialUnreadPosition(projectId: string, ticketId: string, viewerId: string | null) {
   const client = useQueryClient();
-  const captured = useRef<{
+  const capture = () => ({
+    projectId,
+    ticketId,
+    viewerId,
+    hasKnownViewer: viewerId !== null,
+    position: getFirstUnreadPosition(cachedTicketReadState(client, projectId, ticketId)),
+  });
+  const [captured, setCaptured] = useState<{
     projectId: string;
     ticketId: string;
     viewerId: string | null;
     hasKnownViewer: boolean;
     position: number | null;
-  } | null>(null);
-  const current = captured.current;
-  if (current === null) {
-    const position = getFirstUnreadPosition(cachedTicketReadState(client, projectId, ticketId));
-    captured.current = {
-      projectId,
-      ticketId,
-      viewerId,
-      hasKnownViewer: viewerId !== null,
-      position,
-    };
-    return position;
-  }
+  }>(capture);
+  let current = captured;
   const scopeChanged = current.projectId !== projectId || current.ticketId !== ticketId;
   const viewerChanged = current.viewerId !== viewerId;
   // The first null-to-known transition resolves the account that supplied the cached row.
@@ -108,20 +104,17 @@ function useInitialUnreadPosition(projectId: string, ticketId: string, viewerId:
     current.viewerId === null &&
     viewerId !== null &&
     !current.hasKnownViewer;
-  let next = current;
-  if (scopeChanged || (viewerChanged && !initialViewerResolution)) {
-    next = {
-      projectId,
-      ticketId,
-      viewerId,
-      hasKnownViewer: current.hasKnownViewer || viewerId !== null,
-      position: getFirstUnreadPosition(cachedTicketReadState(client, projectId, ticketId)),
-    };
+  if (viewerChanged && !initialViewerResolution) {
+    current = { ...current, projectId, ticketId, viewerId, hasKnownViewer: true, position: null };
+    setCaptured(current);
   } else if (viewerChanged) {
-    next = { ...current, viewerId, hasKnownViewer: true };
+    current = { ...current, viewerId, hasKnownViewer: true };
+    setCaptured(current);
+  } else if (scopeChanged) {
+    current = capture();
+    setCaptured(current);
   }
-  captured.current = next;
-  return next.position;
+  return current.position;
 }
 
 /** Event positions fit the store's signed 32-bit position column. */
@@ -541,16 +534,33 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
           (data) =>
             data && {
               ...data,
-              pages: data.pages.map((page) => ({
-                ...page,
-                unread: page.unread.filter(
-                  (id) =>
-                    id !== ticketId ||
-                    page.tickets.some(
-                      (ticket) => ticket.id === id && ticket.last_position > seen_position,
-                    ),
-                ),
-              })),
+              pages: data.pages.map((page) => {
+                const readState = page.readState?.find((row) => row.ticket_id === ticketId);
+                const ticketPosition = page.tickets.find(
+                  (ticket) => ticket.id === ticketId,
+                )?.last_position;
+                const effectiveSeen = Math.max(readState?.seen_position ?? -1, seen_position);
+                const effectiveLast = Math.max(
+                  readState?.last_position ?? -1,
+                  ticketPosition ?? -1,
+                );
+                return {
+                  ...page,
+                  readState: page.readState?.map((row) =>
+                    row.ticket_id === ticketId
+                      ? {
+                          ...row,
+                          last_position: effectiveLast,
+                          seen_position: effectiveSeen,
+                          unread: effectiveLast > effectiveSeen,
+                        }
+                      : row,
+                  ),
+                  unread: page.unread.filter(
+                    (id) => id !== ticketId || effectiveLast > effectiveSeen,
+                  ),
+                };
+              }),
             },
         );
         for (const { query, meta } of interrupted) {
