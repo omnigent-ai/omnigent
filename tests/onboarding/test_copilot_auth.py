@@ -12,6 +12,7 @@ a run / setup readout falls back rather than crashing. Mirrors
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from omnigent.onboarding import copilot_auth, extra_install
 from omnigent.onboarding import secrets as secret_store
 from omnigent.onboarding.copilot_auth import (
     COPILOT_SECRET_NAME,
+    copilot_cli_login_present,
     copilot_github_token_configured,
     copilot_github_token_ref,
     copilot_github_token_settings,
@@ -363,3 +365,36 @@ def test_install_copilot_sdk_false_on_spawn_failure(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(extra_install.shutil, "which", lambda name: None)
     monkeypatch.setattr(copilot_auth.subprocess, "run", _boom)
     assert install_copilot_sdk() is False
+
+
+@pytest.fixture
+def copilot_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    home = tmp_path / "copilot-home"
+    home.mkdir()
+    monkeypatch.setenv("COPILOT_HOME", str(home))
+    return home
+
+
+def _write_cli_config(home: Path, body: object) -> None:
+    # The CLI writes ``//`` comment lines above the JSON body.
+    (home / "config.json").write_text("// managed by the CLI\n" + json.dumps(body), "utf-8")
+
+
+def test_cli_login_present_reads_login_and_host_labels(copilot_home: Path) -> None:
+    assert copilot_cli_login_present() is False
+    user = {"host": "https://github.com", "login": "someone"}
+    _write_cli_config(copilot_home, {"lastLoggedInUser": user, "loggedInUsers": [user]})
+    assert copilot_cli_login_present() is True
+    assert copilot_cli_login_present("github.com") is True
+    assert copilot_cli_login_present("acme.ghe.com") is False
+
+
+@pytest.mark.parametrize("users", [5, "someone", {"login": "someone"}, None])
+def test_cli_login_ignores_malformed_user_list(copilot_home: Path, users: object) -> None:
+    _write_cli_config(copilot_home, {"loggedInUsers": users})
+    assert copilot_cli_login_present() is False
+
+
+def test_cli_login_ignores_unparseable_config(copilot_home: Path) -> None:
+    (copilot_home / "config.json").write_text("// note\n{not json", encoding="utf-8")
+    assert copilot_cli_login_present() is False

@@ -584,6 +584,19 @@ class CopilotExecutor(Executor):
         state.client = client
         state.session = session
 
+    def _start_failure_message(self, exc: Exception) -> str:
+        """Describe a session start failure, adding the sign-in hint when no credential exists."""
+        from omnigent.onboarding.copilot_auth import COPILOT_LOGIN_HINT, copilot_cli_login_present
+
+        message = f"Failed to start copilot-sdk session: {exc}"
+        if (
+            not isinstance(exc, ImportError)
+            and not self._github_token
+            and not copilot_cli_login_present(self._github_host)
+        ):
+            message += f". {COPILOT_LOGIN_HINT}"
+        return message
+
     async def run_turn(
         self,
         messages: list[Message],
@@ -620,7 +633,7 @@ class CopilotExecutor(Executor):
             await self._ensure_session(state, model, tools, system_prompt, reasoning_effort)
         except Exception as exc:  # noqa: BLE001 — surfaced as ExecutorError (CancelledError propagates)
             await self.close_session(session_key)
-            yield ExecutorError(message=f"Failed to start copilot-sdk session: {exc}")
+            yield ExecutorError(message=self._start_failure_message(exc))
             return
 
         prompt = _build_copilot_prompt(messages, is_first_turn=is_first_turn)
@@ -879,10 +892,12 @@ class CopilotExecutor(Executor):
 
 
 def _ambient_github_token(host: str | None = None) -> str | None:
-    """Return an ambient GitHub token: env vars first, then the ``gh`` CLI login.
+    """Return an ambient GitHub token, in the Copilot CLI's credential order.
 
-    The env vars come first because the Copilot CLI honors them in this same
-    precedence. The ``gh`` fallback covers the common "I ran ``gh auth login``"
+    Token env vars come first, then a ``copilot login`` session (``None`` is
+    returned so the SDK signs in as that user; a ``gh`` token without Copilot
+    access would be rejected with 403), then the ``gh`` CLI login. The ``gh``
+    fallback covers the common "I ran ``gh auth login``"
     case: Copilot only picks a ``gh`` login up by reading ``oauth_token`` from
     ``~/.config/gh/hosts.yml``, which is absent whenever ``gh`` stores the token
     in an OS keychain instead (the default on macOS).
@@ -894,9 +909,12 @@ def _ambient_github_token(host: str | None = None) -> str | None:
         value = os.environ.get(var)
         if value:
             return value
-    from omnigent.onboarding.copilot_auth import gh_cli_github_token
+    from omnigent.onboarding.copilot_auth import copilot_cli_login_present, gh_cli_github_token
 
-    return gh_cli_github_token(host if host is not None else _configured_github_host())
+    host = host if host is not None else _configured_github_host()
+    if copilot_cli_login_present(host):
+        return None
+    return gh_cli_github_token(host)
 
 
 def _configured_github_host() -> str | None:

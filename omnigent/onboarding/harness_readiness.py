@@ -293,6 +293,7 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         # the environment. A bad / Copilot-less token surfaces at run time.
         from omnigent.onboarding.copilot_auth import (
             COPILOT_TOKEN_ENV_VARS,
+            copilot_cli_login_present,
             copilot_github_host,
             copilot_github_token_configured,
             gh_cli_github_token,
@@ -302,9 +303,10 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
             os.environ.get(var) for var in COPILOT_TOKEN_ENV_VARS
         ):
             return True
-        # A ``gh auth login`` session is a usable Copilot credential, so a
-        # logged-in user is ready without pasting a token into setup.
-        return gh_cli_github_token(copilot_github_host()) is not None
+        # A ``copilot login`` or ``gh auth login`` session is a usable Copilot
+        # credential, so a logged-in user is ready without pasting a token.
+        host = copilot_github_host()
+        return copilot_cli_login_present(host) or gh_cli_github_token(host) is not None
     if (
         canonical not in _HARNESS_FAMILY
         and canonical not in _PI_HARNESSES

@@ -3249,7 +3249,7 @@ def test_antigravity_overview_install_command_is_selection_only(
 
 
 @pytest.fixture()
-def _copilot_sdk_absent(monkeypatch):
+def _copilot_sdk_absent(monkeypatch, tmp_path):
     """Force the ``github-copilot-sdk`` extra absent and clear ambient Copilot tokens.
 
     Copilot is the third soft-SDK-extra harness (like Cursor / Antigravity): its
@@ -3259,9 +3259,11 @@ def _copilot_sdk_absent(monkeypatch):
     command as its selection-only description.
 
     :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Pytest tmp dir hosting an empty Copilot CLI home.
     """
     for var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
         monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path / "copilot-home"))
     monkeypatch.setattr("omnigent.onboarding.copilot_auth.copilot_sdk_installed", lambda: False)
 
 
@@ -3282,6 +3284,24 @@ def test_copilot_overview_install_command_is_selection_only(
     copilot = names.index("Copilot")
     assert "omnigent[copilot]" in Text.from_markup(descriptions[copilot]).plain
     assert "pip install" not in Text.from_markup(options[copilot]).plain
+
+
+def test_copilot_overview_row_ready_with_copilot_login(
+    isolated_config, _copilot_sdk_absent, monkeypatch, tmp_path
+) -> None:
+    """A ``copilot login`` session marks the Copilot row ready without a token."""
+    import json
+
+    from rich.text import Text
+
+    user = {"host": "https://github.com", "login": "someone"}
+    (tmp_path / "copilot-home").mkdir()
+    (tmp_path / "copilot-home" / "config.json").write_text(
+        json.dumps({"lastLoggedInUser": user}), encoding="utf-8"
+    )
+    options, selectable, _, _, _max_visible = _capture_setup_overview(monkeypatch)
+    copilot = _overview_row_names(options, selectable).index("Copilot")
+    assert "copilot login" in Text.from_markup(options[copilot]).plain
 
 
 @pytest.mark.parametrize(
