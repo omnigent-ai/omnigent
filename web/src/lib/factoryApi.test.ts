@@ -56,6 +56,16 @@ describe("Factory filtered reads", () => {
     expect(await requestedPath(() => listCellTickets("p1", "open", filter, after))).toBe(path);
   });
 
+  it("passes the caller's abort signal to each grouped read", async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(() => Promise.resolve(new Response("{}")));
+    const { signal } = new AbortController();
+    await listCellTickets("p1", "open", { group: "owner", value: "" }, null, signal);
+    await listTicketLanes("p1", "owner", null, signal);
+    await getTicketCounts("p1", "owner", [""], signal);
+    const inits = vi.mocked(authenticatedFetch).mock.calls.map(([, init]) => init);
+    expect(inits.map((init) => init?.signal)).toEqual([signal, signal, signal]);
+  });
+
   it("repeats each counted value, keeping the empty one", async () => {
     expect(await requestedPath(() => getTicketCounts("p1", "owner", ["BuildBot", ""]))).toBe(
       `${PROJECT}/tickets/counts?group=owner&value=BuildBot&value=`,

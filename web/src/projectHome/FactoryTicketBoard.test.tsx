@@ -1787,6 +1787,8 @@ describe("Factory board groups", () => {
         [
           { value: "sam@example.com" },
           { value: "pat@example.com" },
+          { value: "BuildBot" },
+          { value: "buildbot" },
           { value: "none" },
           { value: "", no_value: true },
         ],
@@ -1797,8 +1799,12 @@ describe("Factory board groups", () => {
         "none|done": [[ticket({ id: hexId(3), title: "Owner called none", stage_id: "done" })]],
         "|open": [[ticket({ id: hexId(4), title: "Filed for no one" })]],
         "pat@example.com|open": [[ticket()]],
+        // Owner ids compare exactly, so ids differing only in case keep their own lanes.
+        "BuildBot|open": [[ticket({ id: hexId(8), title: "Upper-case owner" })]],
+        "buildbot|open": [[ticket({ id: hexId(9), title: "Lower-case owner" })]],
       },
       capped: ["pat@example.com|open"],
+      level: LEVEL_MANAGE,
       override: async (_method, path) => {
         if (path.endsWith("/tickets/counts")) await countsHeld;
         return undefined;
@@ -1817,7 +1823,7 @@ describe("Factory board groups", () => {
     await waitFor(() =>
       expect(recorded.some(({ path }) => path.includes("/tickets/counts"))).toBe(true),
     );
-    expect(await screen.findAllByLabelText("Loading Open")).toHaveLength(4);
+    expect(await screen.findAllByLabelText("Loading Open")).toHaveLength(6);
     expect(recorded.filter(({ path }) => path.includes("owner="))).toEqual([]);
     releaseCounts();
 
@@ -1827,11 +1833,17 @@ describe("Factory board groups", () => {
       }),
     ).toBeInTheDocument();
     expect(laneLabels()).toEqual([
+      "buildbot lane",
+      "BuildBot lane",
       "none lane",
       "pat@example.com lane",
       "sam@example.com lane",
       "No owner lane",
     ]);
+    const upper = await laneCell("BuildBot");
+    await within(upper).findByRole("link", { name: /Upper-case owner/ });
+    expect(within(upper).queryByRole("link", { name: /Lower-case owner/ })).toBeNull();
+    await within(await laneCell("buildbot")).findByRole("link", { name: /Lower-case owner/ });
     await within(await laneCell("none", "Done")).findByRole("link", { name: /Owner called none/ });
     await within(await laneCell("No owner")).findByRole("link", { name: /Filed for no one/ });
     expect(await within(await laneCell("pat@example.com")).findByText("100+")).toBeInTheDocument();
@@ -1845,16 +1857,21 @@ describe("Factory board groups", () => {
     const pat = screen.getByRole("region", { name: "pat@example.com lane" });
     expect(within(pat).getByRole("button", { name: /pat@example\.com/ })).toHaveTextContent("100+");
     expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
+    // The grouped board keeps the stage columns' toolbar.
+    expect(screen.getAllByRole("button", { name: "Team" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Share" })).toHaveLength(1);
 
     const paths = recorded.map(({ path }) => path);
     expect(paths).toContain(`${PROJECT}/tickets/lanes?group=owner`);
     expect(paths.filter((path) => path.includes("/tickets/counts"))).toEqual([
-      countsPath(["none", "pat@example.com", "sam@example.com", ""]),
+      countsPath(["buildbot", "BuildBot", "none", "pat@example.com", "sam@example.com", ""]),
     ]);
     expect(paths.filter((path) => path.includes("owner=")).toSorted()).toEqual(
       [
         cellPath("done", "owner", "none"),
         cellPath("open", "owner", ""),
+        cellPath("open", "owner", "BuildBot"),
+        cellPath("open", "owner", "buildbot"),
         cellPath("open", "owner", "pat@example.com"),
         cellPath("open", "owner", "sam@example.com"),
       ].toSorted(),
@@ -2275,9 +2292,16 @@ describe("Factory board groups", () => {
       recorded.filter(({ path }) => path === cellPath("open", "owner", "pat@example.com"));
     await chooseGroup("Group tickets into lanes", "Owner");
     await waitFor(() => expect(cellRequests()).toHaveLength(1));
-    // Leave the grouping while its first cell read is out; it answers over the stage columns.
+    // Leave the grouping and come back while its first cell read is still out.
     await chooseGroup("Group: Owner", "None");
     await screen.findByRole("link", { name: /Fix the login redirect/ });
+    const grouped = { queryKey: [...factoryKeys.board(PROJECT_ID), "group"] };
+    await waitFor(() => expect(client.getQueryCache().findAll(grouped)).toEqual([]));
+    await chooseGroup("Group tickets into lanes", "Owner");
+    const cell = await laneCell("pat@example.com");
+    expect(await within(cell).findByRole("link", { name: /Fresh ticket/ })).toBeInTheDocument();
+    expect(cellRequests()).toHaveLength(2);
+    // The abandoned read answers only now; its ticket never shows.
     await act(async () => {
       answerLate();
       await new Promise((resolve) => {
@@ -2285,14 +2309,53 @@ describe("Factory board groups", () => {
       });
     });
     expect(screen.queryByRole("link", { name: /Late ticket/ })).toBeNull();
-    expect(screen.queryAllByTestId("factory-group-lane")).toEqual([]);
-    // Its answer isn't kept for the grouping's return, which reads the cell again.
-    const grouped = { queryKey: [...factoryKeys.board(PROJECT_ID), "group"] };
-    await waitFor(() => expect(client.getQueryCache().findAll(grouped)).toEqual([]));
+    expect(within(cell).getAllByTestId("factory-ticket-card")).toHaveLength(1);
+  });
+
+  it("starts a reopened lane's cells from the first page while a next page is out", async () => {
+    let answerNext = () => {};
+    const patNext = cellCursor("owner", "pat@example.com|open", 1);
+    const recorded = serveGroups({
+      lanePages: [[{ value: "pat@example.com" }]],
+      cells: {
+        "pat@example.com|open": [
+          [ticket({ title: "Pat's first" })],
+          [ticket({ id: hexId(15), title: "Pat's second" })],
+        ],
+      },
+      override: (_method, path, url) =>
+        path === `${PROJECT}/tickets` && url.searchParams.get("after") === patNext
+          ? new Promise<undefined>((resolve) => {
+              answerNext = () => resolve(undefined);
+            })
+          : undefined,
+    });
+    renderHome(true);
+    const reads = (after?: string) =>
+      recorded.filter(({ path }) => path === cellPath("open", "owner", "pat@example.com", after));
     await chooseGroup("Group tickets into lanes", "Owner");
+    const lane = await screen.findByRole("region", { name: "pat@example.com lane" });
     const cell = await laneCell("pat@example.com");
-    expect(await within(cell).findByRole("link", { name: /Fresh ticket/ })).toBeInTheDocument();
-    expect(cellRequests()).toHaveLength(2);
+    await within(cell).findByRole("link", { name: /Pat's first/ });
+    fireEvent.click(within(cell).getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(reads(patNext)).toHaveLength(1));
+    // Close and reopen the lane while that page is still out.
+    const toggle = within(lane).getByRole("button", { name: /pat@example\.com/ });
+    fireEvent.click(toggle);
+    await waitFor(() => expect(within(lane).queryByRole("group", { name: "Open" })).toBeNull());
+    fireEvent.click(toggle);
+    const reopened = await laneCell("pat@example.com");
+    await within(reopened).findByRole("link", { name: /Pat's first/ });
+    expect(reads()).toHaveLength(2);
+    // The abandoned next page answers now, and isn't appended.
+    await act(async () => {
+      answerNext();
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(within(reopened).queryByRole("link", { name: /Pat's second/ })).toBeNull();
+    expect(within(reopened).getAllByTestId("factory-ticket-card")).toHaveLength(1);
   });
 
   it("keeps loaded lanes when the next lanes page fails, and retries it", async () => {
@@ -2318,6 +2381,45 @@ describe("Factory board groups", () => {
     fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("region", { name: "sam@example.com lane" })).toBeInTheDocument();
     expect(laneLabels()).toEqual(["pat@example.com lane", "sam@example.com lane"]);
+  });
+
+  it("starts the lanes again from their first page when the grouping returns while more are out", async () => {
+    let answerNext = () => {};
+    const nextLanes = laneCursor("owner", 1);
+    const recorded = serveGroups({
+      lanePages: [[{ value: "pat@example.com" }], [{ value: "sam@example.com" }]],
+      override: (_method, path, url) =>
+        path.endsWith("/tickets/lanes") && url.searchParams.get("after") === nextLanes
+          ? new Promise<undefined>((resolve) => {
+              answerNext = () => resolve(undefined);
+            })
+          : undefined,
+    });
+    const client = renderHome(true);
+    const lanesRead = (after?: string) => {
+      const query = new URLSearchParams({ group: "owner", ...(after && { after }) });
+      return recorded.filter(({ path }) => path === `${PROJECT}/tickets/lanes?${query}`);
+    };
+    await chooseGroup("Group tickets into lanes", "Owner");
+    await screen.findByRole("region", { name: "pat@example.com lane" });
+    fireEvent.click(screen.getByRole("button", { name: "Load more lanes" }));
+    await waitFor(() => expect(lanesRead(nextLanes)).toHaveLength(1));
+    // Leave the grouping and come back while that page is still out.
+    await chooseGroup("Group: Owner", "None");
+    await screen.findByTestId("factory-ticket-board");
+    const grouped = { queryKey: [...factoryKeys.board(PROJECT_ID), "group"] };
+    await waitFor(() => expect(client.getQueryCache().findAll(grouped)).toEqual([]));
+    await chooseGroup("Group tickets into lanes", "Owner");
+    await screen.findByRole("region", { name: "pat@example.com lane" });
+    expect(lanesRead()).toHaveLength(2);
+    // The abandoned page answers now, and isn't appended.
+    await act(async () => {
+      answerNext();
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(laneLabels()).toEqual(["pat@example.com lane"]);
   });
 
   it("drops Owner when a later lane's own counts refuse it", async () => {
@@ -2378,47 +2480,17 @@ describe("Factory board groups", () => {
       ),
     );
     expect(screen.queryByRole("alert")).toBeNull();
-  });
-
-  it("offers only Owner where the server compares owner ids exactly, keeping each id's lane", async () => {
-    const recorded = serveGroups({
-      lanePages: [[{ value: "buildbot" }, { value: "BuildBot" }, { value: "", no_value: true }]],
-      cells: {
-        "BuildBot|open": [[ticket({ title: "Upper-case owner" })]],
-        "buildbot|open": [[ticket({ id: hexId(9), title: "Lower-case owner" })]],
-        "|open": [[ticket({ id: hexId(11), title: "Filed for no one" })]],
-      },
-      groups: () => ["kind", "owner", "assignee"],
-      level: LEVEL_MANAGE,
+    // A later refresh whose counts fail keeps the lane's tickets.
+    countsDown = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
     });
-    renderHome(true);
-    fireEvent.keyDown(await screen.findByRole("button", { name: "Group tickets into lanes" }), {
-      key: "ArrowDown",
-    });
-    const options = await screen.findAllByRole("menuitemradio");
-    // Groups this board doesn't offer are ignored.
-    expect(options.map((option) => option.textContent)).toEqual(["None", "Owner"]);
-    fireEvent.click(screen.getByRole("menuitemradio", { name: "Owner" }));
-    const upper = await laneCell("BuildBot");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load the lane counts.");
     expect(
-      await within(upper).findByRole("link", { name: /Upper-case owner/ }),
+      within(await laneCell("pat@example.com")).getByRole("link", {
+        name: /Fix the login redirect/,
+      }),
     ).toBeInTheDocument();
-    expect(
-      await within(await laneCell("buildbot")).findByRole("link", { name: /Lower-case owner/ }),
-    ).toBeInTheDocument();
-    expect(within(upper).queryByRole("link", { name: /Lower-case owner/ })).toBeNull();
-    expect(laneLabels()).toHaveLength(3);
-    expect(laneLabels().at(-1)).toBe("No owner lane");
-    // The grouped board keeps the stage columns' toolbar.
-    expect(screen.getAllByRole("button", { name: "Team" })).toHaveLength(1);
-    expect(screen.getAllByRole("button", { name: "Share" })).toHaveLength(1);
-    const paths = recorded.map(({ path }) => path);
-    for (const owner of ["BuildBot", "buildbot", ""])
-      expect(paths).toContain(`${PROJECT}/tickets?stage_id=open&owner=${owner}&limit=10`);
-    const counted = () => recorded.filter(({ path }) => path.includes("/tickets/counts"));
-    await waitFor(() => expect(counted()).toHaveLength(1));
-    const values = new URL(counted()[0].path, "http://localhost").searchParams.getAll("value");
-    expect(values.toSorted()).toEqual(["", "BuildBot", "buildbot"].toSorted());
   });
 });
 

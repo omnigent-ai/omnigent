@@ -282,9 +282,10 @@ export function listCellTickets(
   stageId: string,
   filter: TicketFilter,
   after: string | null,
+  signal?: AbortSignal,
 ): Promise<Page<Ticket>> {
   const params = { stage_id: stageId, [filter.group]: filter.value, after, limit: CELL_PAGE };
-  return request(projectPath(projectId, `/tickets${query(params)}`));
+  return request(projectPath(projectId, `/tickets${query(params)}`), { signal });
 }
 
 /** One page of the lanes the board splits into when grouped by *group*. */
@@ -292,8 +293,9 @@ export function listTicketLanes(
   projectId: string,
   group: TicketGroup,
   after: string | null,
+  signal?: AbortSignal,
 ): Promise<TicketGroupLanePage> {
-  return request(projectPath(projectId, `/tickets/lanes${query({ group, after })}`));
+  return request(projectPath(projectId, `/tickets/lanes${query({ group, after })}`), { signal });
 }
 
 /** Most lanes one counts request takes. */
@@ -304,8 +306,10 @@ export function getTicketCounts(
   projectId: string,
   group: TicketGroup,
   values: readonly string[],
+  signal?: AbortSignal,
 ): Promise<TicketGroupCounts> {
-  return request(projectPath(projectId, `/tickets/counts${query({ group, value: values })}`));
+  const path = projectPath(projectId, `/tickets/counts${query({ group, value: values })}`);
+  return request(path, { signal });
 }
 
 /** A capped count as shown: "100+" past the cap. */

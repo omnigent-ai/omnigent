@@ -47,8 +47,9 @@ const GROUP_LABELS: Record<TicketGroup, string> = { owner: "Owner" };
 
 const NO_VALUE_LABELS: Record<TicketGroup, string> = { owner: "No owner" };
 
-// Dropped once nothing shows them, so reopening a lane, or returning to a grouping,
-// starts each cell again from its first page. A refusal such as a 409 isn't retried.
+// Dropped once unobserved, with any read still out cancelled through its abort signal, so
+// reopening a lane or returning to a grouping starts each cell from its first page. A
+// refusal such as a 409 isn't retried.
 const GROUP_QUERY = {
   gcTime: 0,
   retry: (failures: number, error: Error) => failures < 3 && isRetryableRequestError(error),
@@ -173,7 +174,7 @@ export function FactoryTicketGroups({
 }) {
   const lanePages = useInfiniteQuery({
     queryKey: [...groupKey(projectId, group), "lanes"],
-    queryFn: ({ pageParam }) => listTicketLanes(projectId, group, pageParam),
+    queryFn: ({ pageParam, signal }) => listTicketLanes(projectId, group, pageParam, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
     ...GROUP_QUERY,
@@ -205,7 +206,7 @@ export function FactoryTicketGroups({
     .map((lane) => lane.value);
   const sharedCounts = useQuery({
     queryKey: [...groupKey(projectId, group), "counts", "shared", sharedValues],
-    queryFn: () => getTicketCounts(projectId, group, sharedValues),
+    queryFn: ({ signal }) => getTicketCounts(projectId, group, sharedValues, signal),
     enabled: sharedValues.length > 0,
     // Totals stay while opening or closing a lane changes which lanes are counted.
     placeholderData: keepPreviousData,
@@ -345,7 +346,7 @@ function GroupLane({
 }) {
   const ownCounts = useQuery({
     queryKey: [...groupKey(projectId, group), "counts", "lane", lane.value],
-    queryFn: () => getTicketCounts(projectId, group, [lane.value]),
+    queryFn: ({ signal }) => getTicketCounts(projectId, group, [lane.value], signal),
     enabled: open && sharedCounts === undefined,
     ...GROUP_QUERY,
   });
@@ -445,7 +446,8 @@ function GroupCell({
   const empty = count !== undefined && count.count === 0 && !count.more;
   const cell = useInfiniteQuery({
     queryKey: [...groupKey(projectId, group), "cell", value, stage.id],
-    queryFn: ({ pageParam }) => listCellTickets(projectId, stage.id, { group, value }, pageParam),
+    queryFn: ({ pageParam, signal }) =>
+      listCellTickets(projectId, stage.id, { group, value }, pageParam, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
     enabled: !countsPending && !empty,
