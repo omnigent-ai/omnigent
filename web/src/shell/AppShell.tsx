@@ -2416,7 +2416,11 @@ function AppShellImpl() {
   // A pinned sidebar stays put, matching a click on its own nav rows.
   const dismissTransientSidebar = useCallback(() => {
     setSidebarPeek(false);
-    if (isMobileViewport() && !isSideBySideSidebarViewport()) setSidebarOpen(false);
+    if (isMobileViewport() && !isSideBySideSidebarViewport()) {
+      // Leaving Settings must not restore the drawer over the destination.
+      sidebarOpenBeforeSettingsRef.current = null;
+      setSidebarOpen(false);
+    }
   }, [setSidebarOpen]);
   const handleSidebarOpen = useCallback(
     (peek = false) => {
