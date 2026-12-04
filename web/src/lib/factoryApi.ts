@@ -38,6 +38,8 @@ export interface FactorySettings {
   enabled: boolean;
   mandate: string;
   stages: { stages: FactoryStage[] };
+  /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
+  review_stage?: string | null;
   permission_level: number;
 }
 
@@ -525,4 +527,9 @@ export function listRelatedTickets(
   after: string | null = null,
 ): Promise<Page<Ticket>> {
   return request(ticketPath(projectId, ticketId, `/related${query({ after, limit: PAGE })}`));
+}
+
+/** Choose the stage whose tickets go to the Reviewer (the owner, in person). */
+export function setReviewStage(projectId: string, stageId: string): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", { review_stage: stageId });
 }
