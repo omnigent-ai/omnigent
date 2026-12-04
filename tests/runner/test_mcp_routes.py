@@ -381,6 +381,69 @@ async def test_builtin_self_compaction_uses_the_route_session() -> None:
     assert h.compaction_requests == [SESSION]
 
 
+@pytest.mark.parametrize("stale", ["replaced", "released"])
+async def test_compaction_policy_reply_keeps_its_origin_after_a_new_turn(stale: str) -> None:
+    """A late policy reply cannot acquire the turn that replaced its caller."""
+    from omnigent.runner.mcp_execution_registry import MCP_OPERATION_ID_PARAM
+    from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+
+    h = Harness()
+    epoch = 1
+    calls: list[dict[str, Any]] = []
+
+    async def policy_reply(request: httpx.Request) -> httpx.Response:
+        nonlocal epoch
+        payload = json.loads(request.content)
+        operation_id = payload["params"][MCP_OPERATION_ID_PARAM]
+        body = {
+            **_call("sys_session_compact", arguments={}),
+            "_omnigent_operation": {"id": operation_id, "step": "call"},
+        }
+        calls.append(body)
+        if len(calls) == 1:
+            # Policy approval arrives only after the original turn was stopped.
+            epoch = 2
+            if stale == "released":
+                h.registry.release_operation(SESSION, operation_id)
+        status, result = await h.execute(body)
+        return httpx.Response(
+            status,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {"content": [{"type": "text", "text": result["result"]["output"]}]},
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(policy_reply)
+    ) as client:
+        original = ProxyMcpManager(
+            SESSION,
+            client,
+            execution_registry=h.registry,
+            compaction_admission_guard=lambda: epoch == 1,
+        )
+        refused = await original.call_tool(None, "sys_session_compact", {})
+        assert json.loads(refused)["error"] == "The requesting turn is no longer active."
+        assert h.compaction_requests == []
+        replacement = ProxyMcpManager(
+            SESSION,
+            client,
+            execution_registry=h.registry,
+            compaction_admission_guard=lambda: epoch == 2,
+        )
+        accepted = await replacement.call_tool(None, "sys_session_compact", {})
+        assert json.loads(accepted) == {"queued": True}
+        assert h.compaction_requests == [SESSION]
+        # Reattaching to the accepted result must never execute the request again.
+        epoch = 3
+        replayed_status, replayed = await h.execute(calls[-1])
+        assert replayed_status == 200
+        assert json.loads(replayed["result"]["output"]) == {"queued": True}
+        assert h.compaction_requests == [SESSION]
+
+
 async def test_builtin_tool_dispatch_passes_session_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -7830,6 +7830,10 @@ def create_runner_app(
                                             publish_event=_publish_event,
                                             execution_registry=mcp_execution_registry,
                                             reattach_client_factory=mcp_reattach_client_factory,
+                                            compaction_admission_guard=lambda: (
+                                                _owns_live_turn()
+                                                and conv_id not in _compaction_stopped_turns
+                                            ),
                                         )
                                         _dispatch_tasks.append(
                                             _asyncio.create_task(
@@ -9498,7 +9502,7 @@ def create_runner_app(
     def _request_session_compaction(session_id: str) -> _JsonObject:
         if _shutting_down.is_set():
             return {"session_id": session_id, "error": "Runner is shutting down."}
-        if session_id in _interrupted_sessions or session_id in _compaction_stopped_turns:
+        if session_id in _compaction_stopped_turns:
             return {"session_id": session_id, "error": "The current turn is being interrupted."}
         result = _session_compaction.request(session_id)
         if "error" not in result and is_native_harness(_session_harness_name(session_id)):
