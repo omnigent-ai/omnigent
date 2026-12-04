@@ -61,7 +61,7 @@ from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
     retired_identities,
-    reviewer_identity,
+    reviewer_identities,
 )
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
@@ -549,7 +549,7 @@ def _with_ask(
 @dataclass(frozen=True)
 class _Reads:
     """What a write reads before its transaction: who an ask it raises can be routed
-    to, and whether the caller's session is the project's reviewer or router."""
+    to, and whether the caller's session is one of the project's reviewers or its router."""
 
     members: Mapping[str, int] = field(default_factory=dict)
     role_names: tuple[str, ...] = ()
@@ -584,7 +584,7 @@ def _reads(
     return _Reads(
         members,
         role_names,
-        from_reviewer=acting_as == reviewer_identity(settings),
+        from_reviewer=acting_as in reviewer_identities(settings),
         from_router=from_router,
     )
 

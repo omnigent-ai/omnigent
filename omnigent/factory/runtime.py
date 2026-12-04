@@ -244,6 +244,10 @@ class FactoryRuntime:
         path on top of the flag and the project's opt-in; ``None`` is always ready.
     :param background_enabled: Query-free deployment-wide gate for usage callbacks.
         Without one, callbacks use ``may_be_enabled``.
+    :param factory_tables_ready: Whether project deletion may use Factory tables.
+        The server shares the project store's readiness snapshot. None means True.
+    :param sql_grants_ready: Whether deletion may clean up SQL grants and member markers.
+        None follows factory_tables_ready.
     """
 
     def __init__(
@@ -265,8 +269,12 @@ class FactoryRuntime:
         beta_ready: Callable[[], bool] | None = None,
         background_enabled: Callable[[], bool] | None = None,
         session_ids: Callable[[], SessionIdCodec] | None = None,
+        factory_tables_ready: Callable[[], bool] | None = None,
+        sql_grants_ready: Callable[[], bool] | None = None,
     ) -> None:
         self._storage_location = storage_location
+        self._tables_ready = factory_tables_ready or (lambda: True)
+        self._sql_grants_ready = sql_grants_ready or self.tables_ready
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.agent_store = agent_store
         self.agent_cache = agent_cache
@@ -310,6 +318,10 @@ class FactoryRuntime:
     def enabled_for(self, owner_id: str | None) -> bool:
         """Whether the ``factory`` flag is on for *owner_id*. Runs no query."""
         return self._enabled_for(owner_id)
+
+    def tables_ready(self) -> bool:
+        """Whether project deletion may use Factory tables."""
+        return self._tables_ready()
 
     def record_usage(
         self,
@@ -356,12 +368,13 @@ class FactoryRuntime:
         try:
             if not self.may_be_enabled() or not self.beta_ready():
                 return
-            from omnigent.factory.beta.usage import EVENT_PROPERTIES, UsageDelivery
+            from omnigent.factory.beta.usage import EVENT_PROPERTIES, UsageDelivery, count_dropped
 
             if name not in EVENT_PROPERTIES:
                 return
             created_at = int(time.time())
             if not self._lock.acquire(blocking=False):
+                count_dropped("busy_lock")
                 return
             try:
                 if self._cost_buffer_closed:
@@ -505,7 +518,12 @@ class FactoryRuntime:
     ) -> str | None:
         """Check foreign board gates and target access before tool policies run."""
         from omnigent.factory.access import project_access
-        from omnigent.factory.board_reads import core_project, preflight
+        from omnigent.factory.board_reads import (
+            core_project,
+            preflight,
+            require_open,
+            require_reader,
+        )
 
         try:
             body = await request.json()
@@ -516,8 +534,7 @@ class FactoryRuntime:
         params = body.get("params")
         if not isinstance(params, dict) or params.get("name") != "project_board_read":
             return None
-        if not self.may_be_enabled() or not self.beta_ready():
-            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        require_open(self)
         arguments = params.get("arguments")
         target = arguments.get("project_id") if isinstance(arguments, dict) else None
         if conversation is None:
@@ -534,8 +551,7 @@ class FactoryRuntime:
             own, project = await asyncio.to_thread(
                 preflight, self, conversation, target if isinstance(target, str) else ""
             )
-            if own.id not in (factory_settings(project.config).get("board_readers") or []):
-                return "Project not found"
+            require_reader(own, project)
             await asyncio.to_thread(
                 project_access, self, project.id, (actor or {}).get("run_as") or None
             )
@@ -1328,7 +1344,7 @@ class FactoryRuntime:
     def prepare_project_deletion(self, project: Project) -> bool:
         """Drain files, folders and file comments while the project still exists so
         incomplete cleanup can retry."""
-        if FACTORY_CONFIG_KEY not in project.config:
+        if not self.tables_ready() or FACTORY_CONFIG_KEY not in project.config:
             return True
         if self.tickets.count_project_tickets(project.id, limit=1):
             return False
@@ -1345,23 +1361,42 @@ class FactoryRuntime:
         or project opt-in is turned off, so deletion leaves no core rows behind.
         Beta documents and events are removed by retention outside this request.
         Queue storage needs deleted-project cleanup before a production consumer is enabled.
+        External providers still receive their post-commit notification when
+        Factory tables are unavailable; the SQL provider's callback is skipped.
 
         :returns: ``False`` without mutations when tickets remain, so the
             caller must keep the project row and try again; otherwise ``True``.
         """
         if FACTORY_CONFIG_KEY not in project.config:
             return True
-        if self.tickets.count_project_tickets(project.id, limit=1):
+        tables_ready = self.tables_ready()
+        if tables_ready and self.tickets.count_project_tickets(project.id, limit=1):
             return False
         try:
-            self.identities.delete_project_identities(project.id)
-            self.seen.delete_project(
-                project.id, self.project_cleanup_users(project) if user_ids is None else user_ids
-            )
+            if tables_ready:
+                self.identities.delete_project_identities(project.id)
+                if self._sql_grants_ready():
+                    self.seen.delete_project(
+                        project.id,
+                        self.project_cleanup_users(project) if user_ids is None else user_ids,
+                    )
         finally:
             self._remember(project.id, None)
-            self._access_provider.on_project_deleted(project)
+            self._notify_project_deleted(
+                project, tables_ready=tables_ready and self._sql_grants_ready()
+            )
         return True
+
+    def _notify_project_deleted(self, project: Project, *, tables_ready: bool) -> None:
+        """Notify external providers even when SQL cleanup is unavailable."""
+        from omnigent.factory.share_provider import SqlProjectShareProvider
+        from omnigent.factory.sharing_policy import SharingPolicyProvider
+
+        provider = self._access_provider
+        while isinstance(provider, SharingPolicyProvider):
+            provider = provider.inner
+        if tables_ready or not isinstance(provider, SqlProjectShareProvider):
+            self._access_provider.on_project_deleted(project)
 
     def _delete_project_files(self, project_id: str) -> bool:
         """Delete the project's files in bounded batches; ``False`` while some remain."""
@@ -1454,6 +1489,8 @@ class FactoryRuntime:
         """The project's owner and grantees, at most ``PROJECT_DELETE_MAX_BATCHES``
         pages of grants, whose read state goes with it."""
         users = [project.user_id or RESERVED_USER_LOCAL]
+        if not self.tables_ready() or not self._sql_grants_ready():
+            return users
         after: str | None = None
         for _ in range(PROJECT_DELETE_MAX_BATCHES):
             page = self._access_provider.grants(project, after=after, limit=SHARED_PROJECT_PAGE)

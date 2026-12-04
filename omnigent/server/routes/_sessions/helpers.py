@@ -11821,6 +11821,12 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
+    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+
+    if MANAGER_TARGET_LABEL in labels:
+        raise OmnigentError(
+            "Factory manager labels are server-owned", code=ErrorCode.INVALID_INPUT
+        )
     from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
     from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_PREFIX
 

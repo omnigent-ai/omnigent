@@ -31,13 +31,18 @@ def record_doc_reads(
 
     The store reads one row past the requested limit to see whether another page
     follows, so a call that returns a next cursor has fetched its limit and one row more.
+    Terminal pages also count rows whose envelopes could not be read.
     """
     reads: list[int] = []
     original = store.list_docs
 
     def record(*args: Any, **kwargs: Any) -> Any:
         page = original(*args, **kwargs)
-        reads.append(kwargs["limit"] + 1 if page.next_cursor is not None else len(page.items))
+        reads.append(
+            kwargs["limit"] + 1
+            if page.next_cursor is not None
+            else len(page.items) + page.unreadable
+        )
         return page
 
     monkeypatch.setattr(store, "list_docs", record)

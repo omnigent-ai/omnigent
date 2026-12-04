@@ -8,6 +8,7 @@ import {
   listCellTickets,
   listTicketEvents,
   listTicketLanes,
+  searchTickets,
   ticketGroupings,
   type FactorySettings,
 } from "./factoryApi";
@@ -138,5 +139,24 @@ describe("Factory filtered reads", () => {
       ticket_filter_groups: exact,
     };
     expect(ticketGroupings(settings)).toEqual(groupings);
+  });
+});
+
+describe("searchTickets", () => {
+  it("encodes the cursor and forwards cancellation to the request", async () => {
+    const page = { object: "list", data: [], next_cursor: null };
+    const controller = new AbortController();
+    vi.mocked(authenticatedFetch).mockResolvedValue(new Response(JSON.stringify(page)));
+
+    await expect(
+      searchTickets("project", "login redirect", "4:cursor+part", controller.signal),
+    ).resolves.toEqual(page);
+
+    const [path, init] = vi.mocked(authenticatedFetch).mock.calls[0]!;
+    const url = new URL(String(path), "https://example.test");
+    expect(url.pathname).toBe("/v1/projects/project/tickets/search");
+    expect(url.searchParams.get("q")).toBe("login redirect");
+    expect(url.searchParams.get("after")).toBe("4:cursor+part");
+    expect(init?.signal).toBe(controller.signal);
   });
 });
