@@ -146,6 +146,9 @@ def test_hourly_limits_count_attempts_but_not_repeats_and_open_next_hour(
             "reserved"
         )
         clock.now += 1
+    # Failed and unconfirmed attempts still occupy their hourly slots.
+    assert record_reply_outcome(store, project, "reply-1", "failed")
+    assert record_reply_outcome(store, project, "reply-2", "unconfirmed")
     refused_thread = "1700000000.999999" if limit == "project" else THREAD
     assert _reserve(store, project, "too-many", thread=refused_thread) == ReplyReservation(
         "rate_limited", retry_after=3600 - int(clock.now) % 3600
