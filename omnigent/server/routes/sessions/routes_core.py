@@ -246,6 +246,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_cost_control_label_authority,
     _require_permission_mode_forward,
     _require_runner_owned_label_authority,
+    _require_subagent_label_authority,
     _resolve_harness,
     _runner_supports_side_chat_settings,
     _RunnerForwardResult,
@@ -2381,6 +2382,7 @@ def register_core_routes(
                     user_id=user_id,
                     permission_store=permission_store,
                     liveness_lookup=liveness_lookup,
+                    runner_tunnel_tokens=runner_tunnel_tokens,
                     file_store=file_store,
                     artifact_store=artifact_store,
                     background_title_coordinator=background_title_coordinator,
@@ -2789,6 +2791,14 @@ def register_core_routes(
                 conversation_store=conversation_store,
                 runner_router=runner_router,
             )
+        _require_subagent_label_authority(
+            labels=parsed_metadata.labels,
+            agent_call=ORCHESTRATION_SOURCE_HEADER in request.headers,
+            tunnel_token=request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER),
+            inherited_runner_id=inherited_runner_id,
+            allowed_tunnel_tokens=runner_tunnel_tokens,
+            multi_user=permission_store is not None,
+        )
 
         sandbox_profile = await prepare_profile(
             request,

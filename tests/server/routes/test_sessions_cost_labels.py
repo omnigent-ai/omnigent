@@ -17,7 +17,9 @@ routes against file-backed SQLite stores with header auth and assert:
   client-writable;
 - single-user servers skip the proof gate (local runners may register under
   stable, non-token-bound ids);
-- session creation rejects ``cost_control.*`` seeds outright.
+- session creation rejects ``cost_control.*`` seeds outright;
+- session creation refuses sub-agent ids unless the dispatching runner proves it
+  (the child's inherited runner), and refuses them from agent calls.
 """
 
 from __future__ import annotations
@@ -36,7 +38,9 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
+from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, UnifiedAuthProvider
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes.sessions import create_sessions_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -115,14 +119,22 @@ def _multi_user_app(
     :returns: A FastAPI app mounting the sessions router at ``/v1``.
     """
     conversation_store, agent_store, permission_store = stores
+    auth_provider = UnifiedAuthProvider(source="header")
     app = FastAPI()
     _install_error_handler(app)
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    # The session-create path reads the agent scope and the tunnel allow-list, as the real app
+    # sets them.
+    app.state.agent_session_scope = AgentSessionScope(
+        conversation_store, permission_store=permission_store, auth_provider=auth_provider
+    )
+    app.state.runner_tunnel_tokens = runner_tunnel_tokens
     app.include_router(
         create_sessions_router(
             conversation_store=conversation_store,
             agent_store=agent_store,
             artifact_store=artifact_store,
-            auth_provider=UnifiedAuthProvider(source="header"),
+            auth_provider=auth_provider,
             permission_store=permission_store,
             runner_tunnel_tokens=runner_tunnel_tokens,
         ),
@@ -142,6 +154,10 @@ def _single_user_app(
     conversation_store, agent_store, _ = stores
     app = FastAPI()
     _install_error_handler(app)
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    app.state.agent_session_scope = AgentSessionScope(
+        conversation_store, permission_store=None, auth_provider=None
+    )
     app.include_router(
         create_sessions_router(
             conversation_store=conversation_store,
@@ -713,3 +729,282 @@ def test_create_still_seeds_the_native_bridge_id(
     conv = conversation_store.get_conversation(resp.json()["id"])
     assert conv is not None
     assert conv.labels[_BRIDGE_ID_LABEL_KEY] == "bridge_seed"
+
+
+# ── Create: sub-agent ids need the dispatching runner's proof ───────────────
+
+_SUBAGENT_DISPATCH_LABEL_KEY = "omnigent.subagent.dispatch_id"
+_SUBAGENT_DELIVERED_LABEL_KEY = "omnigent.subagent.delivered_id"
+_SUBAGENT_CREATE_KEYS = (_SUBAGENT_DISPATCH_LABEL_KEY, _SUBAGENT_DELIVERED_LABEL_KEY)
+_SUBAGENT_ID_VALUE = "subagent_a1b2c3d4e5f6"
+_OTHER_RUNNER_TOKEN = "other-binding-token-xyz789"
+_POOL_TOKEN = "pool-token"
+_AGENT_ID = "087b7cb7ac30abf4debfaa578d052ec6"
+_CREATE_HEADERS = {"X-Forwarded-Email": ALICE, "Origin": OMNIGENT_INTERNAL_WS_ORIGIN}
+_CALLER_HOST_ID = "0" * 32
+
+
+def _dispatch_create_body(parent_id: str, labels: dict[str, str]) -> dict[str, object]:
+    """
+    Return the JSON body the dispatching runner posts for a sub-agent child.
+
+    :param parent_id: The dispatching session, e.g. ``"conv_parent123"``.
+    :param labels: The child's create labels, e.g. ``{"omnigent.subagent.dispatch_id": "x"}``.
+    :returns: The create body.
+    """
+    return {
+        "agent_id": _AGENT_ID,
+        "parent_session_id": parent_id,
+        "title": "worker:worker-1",
+        "sub_agent_name": "worker",
+        "labels": labels,
+    }
+
+
+@pytest.mark.parametrize("label_key", _SUBAGENT_CREATE_KEYS)
+def test_person_create_refuses_each_subagent_id(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+    label_key: str,
+) -> None:
+    """A person's create cannot pre-fill a sub-agent id; the runner's proof is required."""
+    _seed_session(stores)  # ensures the test agent exists
+    app = _multi_user_app(stores)
+
+    resp = TestClient(app).post(
+        "/v1/sessions",
+        json={"agent_id": _AGENT_ID, "labels": {label_key: _SUBAGENT_ID_VALUE}},
+        headers=_CREATE_HEADERS,
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"]["message"] == (
+        f"label {label_key!r} is server-internal and cannot be set by clients"
+    )
+
+
+def test_bundled_create_refuses_subagent_id_without_proof(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+    tmp_path: Path,
+) -> None:
+    """The multipart bundled create reaches the same gate as the JSON create."""
+    import json as _json
+
+    from tests.server.helpers import build_agent_bundle
+
+    app = _multi_user_app(stores, artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")))
+    resp = TestClient(app).post(
+        "/v1/sessions",
+        data={
+            "metadata": _json.dumps(
+                {"labels": {_SUBAGENT_DISPATCH_LABEL_KEY: _SUBAGENT_ID_VALUE}}
+            ),
+        },
+        files={
+            "bundle": ("agent.tar.gz", build_agent_bundle(name="test-agent"), "application/gzip")
+        },
+        headers=_CREATE_HEADERS,
+    )
+    assert resp.status_code == 400
+    assert _SUBAGENT_DISPATCH_LABEL_KEY in resp.json()["error"]["message"]
+
+
+def test_dispatching_runner_create_seeds_subagent_id_with_bound_proof(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """The runner's sub-agent dispatch create still works: its token proves the parent's runner.
+
+    The child inherits the parent's runner, so the token must prove that runner.
+    """
+    conversation_store = stores[0]
+    runner_id = token_bound_runner_id(_RUNNER_TOKEN)
+    parent_id = _seed_session(stores, owner=ALICE, runner_id=runner_id)
+    app = _multi_user_app(stores)
+
+    resp = TestClient(app).post(
+        "/v1/sessions",
+        json=_dispatch_create_body(parent_id, {_SUBAGENT_DISPATCH_LABEL_KEY: _SUBAGENT_ID_VALUE}),
+        headers={**_CREATE_HEADERS, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN},
+    )
+    assert resp.status_code == 201, resp.text
+    child = conversation_store.get_conversation(resp.json()["id"])
+    assert child is not None
+    assert child.runner_id == runner_id
+    assert child.labels[_SUBAGENT_DISPATCH_LABEL_KEY] == _SUBAGENT_ID_VALUE
+
+
+@pytest.mark.parametrize("token", ["forged-token", _OTHER_RUNNER_TOKEN])
+def test_dispatch_create_with_unproven_token_is_refused(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+    token: str,
+) -> None:
+    """A forged token, or another runner's token, does not prove the parent's runner."""
+    parent_id = _seed_session(stores, owner=ALICE, runner_id=token_bound_runner_id(_RUNNER_TOKEN))
+    app = _multi_user_app(stores)
+
+    resp = TestClient(app).post(
+        "/v1/sessions",
+        json=_dispatch_create_body(parent_id, {_SUBAGENT_DISPATCH_LABEL_KEY: _SUBAGENT_ID_VALUE}),
+        headers={**_CREATE_HEADERS, RUNNER_TUNNEL_TOKEN_HEADER: token},
+    )
+    assert resp.status_code == 400
+    assert _SUBAGENT_DISPATCH_LABEL_KEY in resp.json()["error"]["message"]
+
+
+def _agent_caller(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+    token: str,
+) -> str:
+    """Seed an owned, private caller session with a host and workspace, bound to *token*'s runner.
+
+    :param stores: The shared store fixture.
+    :param token: Binding token of the caller's runner, e.g. ``"test-binding-token-abc123"``.
+    :returns: The caller session id.
+    """
+    conversation_store, _, permission_store = stores
+    _seed_session(stores)  # ensures the test agent exists
+    caller = conversation_store.create_conversation(
+        title="caller", agent_id=_AGENT_ID, host_id=_CALLER_HOST_ID, workspace="/work/caller"
+    )
+    permission_store.ensure_user(ALICE)
+    permission_store.grant(ALICE, caller.id, LEVEL_OWNER)
+    conversation_store.replace_runner_id(caller.id, token_bound_runner_id(token))
+    return caller.id
+
+
+def test_agent_call_cannot_seed_subagent_id_even_with_allowlisted_token(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """An agent's named call is refused even when its token proves the runner.
+
+    The caller's runner is allow-listed, so the proof check would pass for any
+    runner; only the agent-call refusal rejects this top-level create.
+    """
+    caller_id = _agent_caller(stores, _POOL_TOKEN)
+    app = _multi_user_app(stores, runner_tunnel_tokens=frozenset({_POOL_TOKEN}))
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "session_orchestration"})
+
+    resp = TestClient(app).post(
+        "/v1/sessions/orchestrated",
+        json={"agent_id": _AGENT_ID, "labels": {_SUBAGENT_DISPATCH_LABEL_KEY: _SUBAGENT_ID_VALUE}},
+        headers={
+            **_CREATE_HEADERS,
+            ORCHESTRATION_SOURCE_HEADER: caller_id,
+            RUNNER_TUNNEL_TOKEN_HEADER: _POOL_TOKEN,
+        },
+    )
+    assert resp.status_code == 400
+    assert _SUBAGENT_DISPATCH_LABEL_KEY in resp.json()["error"]["message"]
+
+
+def test_agent_call_with_forged_token_is_refused(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """An agent call whose token does not prove the caller's runner is refused."""
+    caller_id = _agent_caller(stores, _RUNNER_TOKEN)
+    app = _multi_user_app(stores)
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "session_orchestration"})
+
+    resp = TestClient(app).post(
+        "/v1/sessions/orchestrated",
+        json={"agent_id": _AGENT_ID, "labels": {_SUBAGENT_DISPATCH_LABEL_KEY: _SUBAGENT_ID_VALUE}},
+        headers={
+            **_CREATE_HEADERS,
+            ORCHESTRATION_SOURCE_HEADER: caller_id,
+            RUNNER_TUNNEL_TOKEN_HEADER: "forged-token",
+        },
+    )
+    assert resp.status_code == 403
+    assert "bound runner" in resp.json()["error"]["message"]
+
+
+def test_allowlisted_pool_token_seeds_subagent_id(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """A server allow-listed pool token proves any runner, as on the PATCH gate."""
+    conversation_store = stores[0]
+    parent_id = _seed_session(stores, owner=ALICE, runner_id=token_bound_runner_id(_RUNNER_TOKEN))
+    app = _multi_user_app(stores, runner_tunnel_tokens=frozenset({_POOL_TOKEN}))
+
+    resp = TestClient(app).post(
+        "/v1/sessions",
+        json=_dispatch_create_body(parent_id, {_SUBAGENT_DISPATCH_LABEL_KEY: _SUBAGENT_ID_VALUE}),
+        headers={**_CREATE_HEADERS, RUNNER_TUNNEL_TOKEN_HEADER: _POOL_TOKEN},
+    )
+    assert resp.status_code == 201, resp.text
+    child = conversation_store.get_conversation(resp.json()["id"])
+    assert child is not None
+    assert child.labels[_SUBAGENT_DISPATCH_LABEL_KEY] == _SUBAGENT_ID_VALUE
+
+
+def test_single_user_server_skips_subagent_id_proof(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """Single-user servers skip the proof, as the PATCH gate does."""
+    conversation_store = stores[0]
+    _seed_session(stores, owner=None)  # ensures the test agent exists
+    app = _single_user_app(stores)
+
+    resp = TestClient(app).post(
+        "/v1/sessions",
+        json={"agent_id": _AGENT_ID, "labels": {_SUBAGENT_DISPATCH_LABEL_KEY: _SUBAGENT_ID_VALUE}},
+    )
+    assert resp.status_code == 201, resp.text
+    conv = conversation_store.get_conversation(resp.json()["id"])
+    assert conv is not None
+    assert conv.labels[_SUBAGENT_DISPATCH_LABEL_KEY] == _SUBAGENT_ID_VALUE
+
+
+@pytest.mark.parametrize(
+    ("agent_call", "tunnel_token", "allowed_tokens", "multi_user", "refused"),
+    [
+        # A person's create needs proof of the inherited runner on multi-user servers.
+        (False, None, None, True, True),
+        (False, "forged-token", None, True, True),
+        (False, _RUNNER_TOKEN, None, True, False),
+        (False, _POOL_TOKEN, frozenset({_POOL_TOKEN}), True, False),
+        # Single-user servers skip the proof, but an agent call is always refused.
+        (False, None, None, False, False),
+        (True, None, None, False, True),
+        (True, _RUNNER_TOKEN, None, True, True),
+        (True, _POOL_TOKEN, frozenset({_POOL_TOKEN}), True, True),
+    ],
+)
+def test_subagent_label_authority_branches(
+    agent_call: bool,
+    tunnel_token: str | None,
+    allowed_tokens: frozenset[str] | None,
+    multi_user: bool,
+    refused: bool,
+) -> None:
+    """Each branch of the sub-agent create gate, with the inherited runner on ``_RUNNER_TOKEN``."""
+    from omnigent.server.routes._sessions.helpers import _require_subagent_label_authority
+
+    labels = {_SUBAGENT_DISPATCH_LABEL_KEY: _SUBAGENT_ID_VALUE, "team": "ml"}
+    kwargs = {
+        "labels": labels,
+        "agent_call": agent_call,
+        "tunnel_token": tunnel_token,
+        "inherited_runner_id": token_bound_runner_id(_RUNNER_TOKEN),
+        "allowed_tunnel_tokens": allowed_tokens,
+        "multi_user": multi_user,
+    }
+    if refused:
+        with pytest.raises(OmnigentError) as excinfo:
+            _require_subagent_label_authority(**kwargs)
+        assert excinfo.value.http_status == 400
+        assert _SUBAGENT_DISPATCH_LABEL_KEY in excinfo.value.message
+    else:
+        _require_subagent_label_authority(**kwargs)
+
+
+def test_subagent_label_authority_ignores_ordinary_creates() -> None:
+    """Creates without sub-agent keys skip the gate entirely, even from an agent."""
+    from omnigent.server.routes._sessions.helpers import _require_subagent_label_authority
+
+    _require_subagent_label_authority(
+        labels={"team": "ml"},
+        agent_call=True,
+        tunnel_token=None,
+        inherited_runner_id=None,
+        allowed_tunnel_tokens=None,
+        multi_user=True,
+    )

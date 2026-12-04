@@ -103,6 +103,7 @@ from omnigent.policies.types import (
     EvaluationContext,
     PolicyResult,
 )
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
@@ -388,6 +389,7 @@ from omnigent.server.routes._sessions.helpers import (
     _repl_terminal_ui_labels,
     _require_declared_subagent,
     _require_external_status_forward,
+    _require_subagent_label_authority,
     _resolve_harness,
     _resolve_llm_model,
     _resolve_subagent_spec,
@@ -13585,6 +13587,7 @@ async def _create_session_from_existing_agent(
     ) = None,
     identity_source_session_id: str | None = None,
     conversation_id: str | None = None,
+    runner_tunnel_tokens: frozenset[str] | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -14156,6 +14159,14 @@ async def _create_session_from_existing_agent(
                 runner_owner = runner_router.runner_owner(inherited_runner_id)
                 if runner_owner is not None and runner_owner != user_id:
                     inherited_runner_id = None
+    _require_subagent_label_authority(
+        labels=body.labels,
+        agent_call=ORCHESTRATION_SOURCE_HEADER in request.headers,
+        tunnel_token=request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER),
+        inherited_runner_id=inherited_runner_id,
+        allowed_tunnel_tokens=runner_tunnel_tokens,
+        multi_user=permission_store is not None,
+    )
 
     registry_labels: dict[str, str] = {}
     if body.mcp_registry_services:

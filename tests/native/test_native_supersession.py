@@ -30,6 +30,19 @@ def test_clear_replacement_title_fits_the_create_limit(
     assert "workspace" not in body
 
 
+def test_clear_replacement_does_not_carry_subagent_ids() -> None:
+    """A /clear create carries no sub-agent ids; its bridge id still carries."""
+    labels = {
+        "omnigent.claude_native.bridge_id": "bridge_abc",
+        "omnigent.subagent.dispatch_id": "subagent_a1b2c3d4e5f6",
+        "omnigent.subagent.delivered_id": "subagent_a1b2c3d4e5f6",
+    }
+
+    body = clear_replacement_create_body({}, agent_id="ag", labels=labels)
+
+    assert body["labels"] == {"omnigent.claude_native.bridge_id": "bridge_abc"}
+
+
 @pytest.mark.parametrize(
     ("status_code", "old_session", "retries"),
     [

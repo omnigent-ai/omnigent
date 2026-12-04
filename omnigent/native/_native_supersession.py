@@ -44,8 +44,9 @@ def clear_replacement_create_body(
     :param old_session: ``GET /v1/sessions/{id}`` snapshot of the session
         being cleared, e.g. ``{"title": "Fix login", "project_id": "proj_1"}``.
     :param agent_id: Agent for the replacement, e.g. ``"agent_claude"``.
-    :param labels: Labels for the replacement, including its bridge id. Server-owned
-        ``omnigent.*`` labels are dropped; the server stamps them on create.
+    :param labels: Labels for the replacement, including its bridge id, which carries over
+        so the live terminal keeps its bridge dir. Other server-owned ``omnigent.*`` labels
+        and the sub-agent ids are dropped; the server stamps its own on create.
     :returns: JSON body for the create request.
     """
     client_labels = {

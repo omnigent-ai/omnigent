@@ -165,8 +165,13 @@ ASSISTANT_LABEL_KEY = "omnigent.assistant"
 # routing or a closed or side-chat state never belong here.
 OMNIGENT_LABEL_PREFIX = "omnigent."
 CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY = "omnigent.claude_native.bridge_id"
+# Sub-agent dispatch and delivery ids, stamped on a child by the runner that dispatched it.
+# A create may set them only with that runner's proof, see ``_require_subagent_label_authority``.
+SUBAGENT_RUNNER_OWNED_LABEL_KEYS = frozenset(
+    {"omnigent.subagent.delivered_id", "omnigent.subagent.dispatch_id"}
+)
 # Written by the session's bound runner; a PATCH needs the runner's proof, see
-# :func:`runner_only_label_keys`. A client may still seed one on create: native
+# :func:`runner_only_label_keys`. A client may still seed a bridge id on create: native
 # harnesses seed their bridge id there, and a forged id only reaches a bridge dir
 # under the creator's own per-user tmp root on a single-owner host. Shared hosts or
 # pools need server-derived ids first.
@@ -176,8 +181,7 @@ RUNNER_OWNED_OMNIGENT_LABEL_KEYS = frozenset(
         CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY,
         "omnigent.codex_native.bridge_id",
         "omnigent.opencode_native.bridge_id",
-        "omnigent.subagent.delivered_id",
-        "omnigent.subagent.dispatch_id",
+        *SUBAGENT_RUNNER_OWNED_LABEL_KEYS,
     }
 )
 CLIENT_SETTABLE_OMNIGENT_LABEL_KEYS = RUNNER_OWNED_OMNIGENT_LABEL_KEYS | frozenset(
@@ -227,9 +231,16 @@ def carries_to_clear_replacement(key: str) -> bool:
     """
     Return whether a native /clear replacement may copy the label *key*.
 
+    Sub-agent ids are never copied: the rotation's create comes from a person's
+    bearer, which the create gate refuses for them, and the replacement is a
+    top-level session that sub-agent recovery never reads.
+
     :param key: A label key from the predecessor session, e.g. ``"omnigent.pinned"``.
-    :returns: ``True`` for client-settable keys and for the carried continuation keys.
+    :returns: ``True`` for client-settable keys and for the carried continuation keys,
+        except the sub-agent ids.
     """
+    if key in SUBAGENT_RUNNER_OWNED_LABEL_KEYS:
+        return False
     return is_client_settable_label_key(key) or key in CLEAR_CARRIED_CONTINUATION_LABEL_KEYS
 
 
@@ -449,6 +460,9 @@ _INSTANCE_SCOPED_LABEL_KEYS = frozenset(
     {
         "omnigent.claude_native.bridge_id",
         "omnigent.codex_native.bridge_id",
+        "omnigent.antigravity_native.bridge_id",
+        "omnigent.opencode_native.bridge_id",
+        *SUBAGENT_RUNNER_OWNED_LABEL_KEYS,
         "omnigent.last_context_tokens",
         "omnigent.last_context_window",
         "omnigent.startup",

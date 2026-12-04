@@ -357,6 +357,7 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
+    SUBAGENT_RUNNER_OWNED_LABEL_KEYS,
     ConversationNotFoundError,
     NameAlreadyExistsError,
     muted_label_key,
@@ -12307,6 +12308,50 @@ def _require_runner_owned_label_authority(
     )
 
 
+def _require_subagent_label_authority(
+    *,
+    labels: Mapping[str, str],
+    agent_call: bool,
+    tunnel_token: str | None,
+    inherited_runner_id: str | None,
+    allowed_tunnel_tokens: frozenset[str] | None,
+    multi_user: bool,
+) -> None:
+    """
+    Refuse a create that seeds a sub-agent dispatch or delivery id without the runner's proof.
+
+    The dispatching runner creates the child with its tunnel token, and the child
+    inherits the parent's runner. An agent's named call is always refused, as on
+    PATCH. On multi-user servers the token must prove the inherited runner, or be
+    allow-listed. Single-user servers skip the proof, as the PATCH gate does.
+
+    :param labels: The create's label mapping, e.g.
+        ``{"omnigent.subagent.dispatch_id": "subagent_a1b2c3d4e5f6"}``.
+    :param agent_call: Whether the request carries the orchestration-source header.
+    :param tunnel_token: Value of the ``X-Omnigent-Runner-Tunnel-Token`` header.
+    :param inherited_runner_id: The runner the new session is bound to through its
+        parent, e.g. ``"runner_abc123"``, or ``None``.
+    :param allowed_tunnel_tokens: The server's tunnel-token allow-list, or ``None``.
+    :param multi_user: ``True`` when the server enforces per-user permissions.
+    :raises OmnigentError: 400 when a sub-agent key is refused.
+    """
+    seeded = sorted(key for key in labels if key in SUBAGENT_RUNNER_OWNED_LABEL_KEYS)
+    if not seeded:
+        return
+    if agent_call or (
+        multi_user
+        and not _runner_tunnel_proves_bound_runner(
+            tunnel_token=tunnel_token,
+            bound_runner_id=inherited_runner_id,
+            allowed_tunnel_tokens=allowed_tunnel_tokens,
+        )
+    ):
+        raise OmnigentError(
+            f"label {seeded[0]!r} is server-internal and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
 def _persist_stored_session_bundle(
     conversation_store: ConversationStore,
     artifact_store: ArtifactStore,
@@ -13985,6 +14030,7 @@ __all__ = [
     "_require_host_conn_for_worktree",
     "_require_permission_mode_forward",
     "_require_runner_owned_label_authority",
+    "_require_subagent_label_authority",
     "_resolve_harness",
     "_resolve_llm_model",
     "_resolve_skill_meta_text_via_runner",
