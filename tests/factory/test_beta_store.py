@@ -966,7 +966,7 @@ def test_refusals_name_their_limit_and_when_to_retry(
 
 
 def test_oversized_values_are_refused_without_counting(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, db_uri: str
 ) -> None:
     with pytest.raises(BetaValueTooLargeError):
         store.put_doc(project, "note", "k" * 129, {"v": 1})
@@ -982,6 +982,13 @@ def test_oversized_values_are_refused_without_counting(
     assert store.get_doc(project, "note", "big") is None
     for index in range(5):
         assert store.put_doc(project, "note", f"k{index}", {"v": 1}) is True
+    counters = _docs(db_uri, project, kinds.COUNTER_KIND_CODE)
+    for raw_key in ("k0", b"k" * 129):
+        with recorded_statements(engines=[store._engine]) as statements:
+            with pytest.raises(BetaStoreError, match="physical document key"):
+                store.delete_doc_by_raw_key(project, "note", raw_key)
+        assert statements == []
+        assert _docs(db_uri, project, kinds.COUNTER_KIND_CODE) == counters
 
 
 def test_document_writes_are_rate_limited_per_project_and_kind(
