@@ -993,7 +993,7 @@ def test_queue_writes_are_rate_limited_per_project_and_queue(
 
 
 def test_events_append_to_their_day_and_read_in_bounded_pages(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, record_property: Any
 ) -> None:
     day = day_of(clock.now)
     assert store.append_events(project, "usage", [{"v": 1, "n": n} for n in range(3)]) == 3
@@ -1020,6 +1020,126 @@ def test_events_append_to_their_day_and_read_in_bounded_pages(
         store.read_events(project, "usage", first_day=day, last_day=day + 31)
     with pytest.raises(BetaStoreError):
         store.append_events(project, "usage", [{"v": 1}] * 51)
+
+    # A cursor outside the requested days must not change the selected window.
+    before = store.read_events(
+        project, "usage", first_day=day, last_day=day + 1, after=f"{day - 1}:" + "f" * 32
+    )
+    assert [(event.day, event.id) for event in before.items] == [
+        (event.day, event.id) for page in pages for event in page
+    ]
+    assert (
+        store.read_events(
+            project, "usage", first_day=day, last_day=day + 1, after=f"{day + 2}:" + "0" * 32
+        ).items
+        == []
+    )
+    if store._engine.dialect.name == "sqlite":
+        with store._engine.connect() as connection:
+            template = dict(
+                connection.execute(sa.select(SqlBetaFactoryEvent.__table__).limit(1))
+                .mappings()
+                .one()
+            )
+        deep_project = uuid.uuid4().hex
+        steps: dict[int, int] = {}
+        plans: dict[int, list[str]] = {}
+        instructions: list[int] = []
+        connections: set[Any] = set()
+        reads: list[tuple[str, Any]] = []
+
+        def capture(connection: Any, _cursor: Any, sql: str, parameters: Any, *_args: Any) -> None:
+            if sql.startswith("SELECT") and "FROM beta_factory_events" in sql:
+                reads.append((sql, parameters))
+                raw = connection.connection.driver_connection
+                connections.add(raw)
+                raw.set_progress_handler(lambda: instructions.append(1) or 0, 1)
+
+        for earlier_rows in (1000, 10000):
+            start = 0 if earlier_rows == 1000 else 1000
+            rows = [
+                dict(template, project_id=deep_project, day=day, id=f"{index:032x}")
+                for index in range(start, earlier_rows)
+            ]
+            if start == 0:
+                rows.extend(
+                    dict(template, project_id=deep_project, day=day + 1, id=f"{index:032x}")
+                    for index in range(3)
+                )
+            with store._engine.begin() as connection:
+                connection.execute(sa.insert(SqlBetaFactoryEvent.__table__), rows)
+                connection.exec_driver_sql("ANALYZE beta_factory_events")
+            instructions.clear()
+            connections.clear()
+            reads.clear()
+
+            sa.event.listen(store._engine, "before_cursor_execute", capture)
+            try:
+                page = store.read_events(
+                    deep_project,
+                    "usage",
+                    first_day=day,
+                    last_day=day + 1,
+                    after=f"{day + 1}:" + "0" * 32,
+                    limit=1,
+                )
+                assert [event.id for event in page.items] == [f"{1:032x}"]
+                assert page.next_cursor == f"{day + 1}:{1:032x}"
+                assert instructions, "Measure the connection the store actually uses"
+                steps[earlier_rows] = len(instructions)
+            finally:
+                sa.event.remove(store._engine, "before_cursor_execute", capture)
+                for raw in connections:
+                    raw.set_progress_handler(None, 0)
+            with store._engine.connect() as connection:
+                plans[earlier_rows] = [
+                    str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args).all())
+                    for sql, args in reads
+                ]
+        record_property("continuation_vm_steps", str(steps))
+        record_property("continuation_plans", str(plans))
+        assert max(steps.values()) < 1000, (steps, plans)
+        assert steps[10000] <= steps[1000] * 2 + 100, (steps, plans)
+
+
+@pytest.mark.parametrize(
+    "day",
+    [
+        "2147483648",
+        "9223372036854775808",
+        "-2147483649",
+        "-9223372036854775809",
+        "day",
+        "+1",
+        "1_0",
+        " 1",
+        "١",
+        "00000000000",
+    ],
+)
+def test_event_cursors_refuse_invalid_days_before_reading(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, day: str
+) -> None:
+    today = day_of(clock.now)
+    with recorded_statements(engines=(store._engine,)) as statements:
+        with pytest.raises(BetaStoreError, match=r"^malformed cursor$"):
+            store.read_events(
+                project, "usage", first_day=today, last_day=today, after=f"{day}:" + "b" * 32
+            )
+    assert statements == []
+
+
+@pytest.mark.parametrize("day", [0, 2**31 - 1])
+def test_event_cursors_accept_the_day_columns_bounds(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, day: int
+) -> None:
+    today = day_of(clock.now)
+    assert (
+        store.read_events(
+            project, "usage", first_day=today, last_day=today, after=f"{day}:" + "b" * 32
+        ).items
+        == []
+    )
 
 
 @pytest.mark.parametrize("stream", ["usage", "slack_audit"])

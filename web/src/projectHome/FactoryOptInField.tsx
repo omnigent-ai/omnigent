@@ -2,8 +2,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useProjects } from "@/hooks/useConversations";
-import { getFactorySettings, setFactoryEnabled, writeErrorMessage } from "@/lib/factoryApi";
-import { ApiError } from "@/lib/sessionsApi";
+import {
+  factoryKeys,
+  getFactoryOptInSettings,
+  setFactoryEnabled,
+  writeErrorMessage,
+} from "@/lib/factoryApi";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 
@@ -18,21 +22,14 @@ export function FactoryOptInField({ projectId }: { projectId: string }) {
 function OwnerFactorySwitch({ projectId }: { projectId: string }) {
   const queryClient = useQueryClient();
   const settings = useQuery({
-    queryKey: ["factory", projectId, "opt-in"],
-    queryFn: async () => {
-      try {
-        return await getFactorySettings(projectId);
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 404) return null;
-        throw error;
-      }
-    },
+    queryKey: factoryKeys.optIn(projectId),
+    queryFn: () => getFactoryOptInSettings(projectId),
     retry: false,
   });
   const toggle = useMutation({
     mutationFn: (enabled: boolean) => setFactoryEnabled(projectId, enabled),
     onSuccess: async (confirmed) => {
-      queryClient.setQueryData(["factory", projectId, "opt-in"], confirmed);
+      queryClient.setQueryData(factoryKeys.optIn(projectId), confirmed);
       await queryClient.invalidateQueries({ queryKey: ["factory", projectId] });
     },
   });

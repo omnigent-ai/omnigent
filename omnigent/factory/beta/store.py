@@ -16,7 +16,7 @@ data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't op
   rows updated in the write's transaction.
 - **Totals:** ``add_to_totals`` adds integers to documents in place, under row
   locks, and never writes over a total it can't read.
-- **Event limits:** lossy. Each pod keeps a token bucket and a day count per
+- **Event limits:** ``append_events`` is lossy. Each pod keeps a token bucket and a day count per
   (project, stream), and drops the excess. Counts are per pod and reset on restart,
   so with N pods a day can reach N times its cap.
 - **Queue:** claims lease due items through ``FOR UPDATE SKIP LOCKED``; items that
@@ -1452,6 +1452,68 @@ class SqlAlchemyBetaFactoryStore:
 
     # ── Events ──────────────────────────────────────────────────────────────
 
+    def record_board_read(
+        self, project_id: str, source_project_id: str, payload: dict[str, Any]
+    ) -> bool:
+        """Atomically reserve one of 300 reads per hour and write its audit entry.
+
+        The target project row serializes writers across replicas, including the
+        first read of a source project. Unlike usage events, these entries cannot
+        be dropped: a quota, storage or encryption failure refuses the read.
+        """
+        project, source = _project(project_id), _project(source_project_id)
+        spec = _doc_kind("board_read_window", project)
+        stream = _stream("board_reads")
+        key = _key(spec, source)
+        _require_version(payload)
+        if not self._gate(project):
+            return False
+        workspace = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            exists = session.execute(
+                select(SqlProject.id)
+                .where(SqlProject.workspace_id == workspace, SqlProject.id == project)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if exists is None:
+                return False
+            now = int(self._clock())
+            stored = session.execute(
+                select(type_coerce(SqlBetaFactoryDoc.payload, LargeBinary))
+                .where(*_doc_pk(workspace, project, spec.code, key))
+                .with_for_update()
+            ).scalar_one_or_none()
+            previous = _payload(stored) if stored is not None else {"v": 1, "times": []}
+            times = previous.get("times")
+            if (
+                previous.get("v") != 1
+                or not isinstance(times, list)
+                or len(times) > 300
+                or any(type(value) is not int or value < 0 for value in times)
+            ):
+                raise BetaStoreError("the board read quota cannot be read")
+            recent = [value for value in times if value > now - 3600]
+            if len(recent) >= 300:
+                raise BetaRateLimitError("300 board reads per hour", retry_after_seconds=3600)
+            self._upsert(
+                session, workspace, project, spec, key, now, {"v": 1, "times": [*recent, now]}
+            )
+            session.add(
+                SqlBetaFactoryEvent(
+                    workspace_id=workspace,
+                    project_id=project,
+                    stream=stream.code,
+                    day=day_of(now),
+                    id=f"{now * 1000:012x}{os.urandom(10).hex()}",
+                    created_at=now,
+                    payload=payload,
+                )
+            )
+            return True
+
+        return self._write("record_board_read", write)
+
     def append_events(
         self,
         project_id: str,
@@ -1594,18 +1656,49 @@ class SqlAlchemyBetaFactoryStore:
                 SqlBetaFactoryEvent.workspace_id == current_workspace_id(),
                 SqlBetaFactoryEvent.project_id == project,
                 SqlBetaFactoryEvent.stream == spec.code,
-                SqlBetaFactoryEvent.day.between(first_day, last_day),
             )
         )
+        cursor: tuple[int, str] | None = None
         if after is not None:
             day, _, last_id = after.partition(":")
+            # Match the event day's signed 32-bit column range.
+            if re.fullmatch(r"[0-9]{1,10}", day) is None or int(day) > 2**31 - 1:
+                raise BetaStoreError("malformed cursor")
             try:
                 cursor = (int(day), _project(last_id))
             except ValueError as exc:
                 raise BetaStoreError("malformed cursor") from exc
-            stmt = stmt.where(keyset_after(self._engine.dialect.name, columns, cursor))
         with self._session("read_events") as session:
-            rows = list(session.execute(stmt.order_by(*columns).limit(limit + 1)))
+            if cursor is not None and first_day <= cursor[0] <= last_day:
+                # Fix the day before seeking by id, including on older SQLite versions.
+                rows = list(
+                    session.execute(
+                        stmt.where(
+                            SqlBetaFactoryEvent.day == cursor[0],
+                            SqlBetaFactoryEvent.id > cursor[1],
+                        )
+                        .order_by(*columns)
+                        .limit(limit + 1)
+                    )
+                )
+                if len(rows) < limit + 1 and cursor[0] < last_day:
+                    rows.extend(
+                        session.execute(
+                            stmt.where(SqlBetaFactoryEvent.day.between(cursor[0] + 1, last_day))
+                            .order_by(*columns)
+                            .limit(limit + 1 - len(rows))
+                        )
+                    )
+            elif cursor is None or cursor[0] < first_day:
+                rows = list(
+                    session.execute(
+                        stmt.where(SqlBetaFactoryEvent.day.between(first_day, last_day))
+                        .order_by(*columns)
+                        .limit(limit + 1)
+                    )
+                )
+            else:
+                rows = []
         page = rows[:limit]
         payloads = open_json_envelope_page(
             current_workspace_id(),
