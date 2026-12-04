@@ -159,11 +159,18 @@ export function MonacoCodeEditor({
     dismissExternalUpdate,
     markSaved,
     beginServerCheck,
-  } = useMarkdownEditorSync({ content, path, isSettled, onDirtyChange, setContentRef });
+  } = useMarkdownEditorSync({
+    content,
+    path,
+    conversationId,
+    isSettled,
+    onDirtyChange,
+    setContentRef,
+  });
 
   return (
     <MonacoCodeEditorInner
-      key={editorKey}
+      key={`${conversationId}:${editorKey}`}
       position={position}
       content={content}
       conversationId={conversationId}

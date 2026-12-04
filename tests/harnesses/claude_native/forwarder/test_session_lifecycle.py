@@ -32,10 +32,12 @@ from tests.harnesses.claude_native.forwarder._support import (
 @pytest.mark.parametrize(
     "project_available", [True, False], ids=["project-available", "project-not-found"]
 )
+@pytest.mark.parametrize("as_role", [False, True], ids=["ordinary", "role"])
 async def test_clear_hook_rotates_active_session_without_reprocessing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     project_available: bool,
+    as_role: bool,
 ) -> None:
     """
     Claude ``/clear`` creates a fresh Omnigent session and consumes the hook.
@@ -48,6 +50,15 @@ async def test_clear_hook_rotates_active_session_without_reprocessing(
     project the server reports as not found (deleted, or owned by another
     user) gets one unfiled retry and the same transaction.
     """
+    role_labels = (
+        {
+            "omnigent.project_identity_id": "identity_role",
+            "omnigent.role_approval_required": "1",
+            "omnigent.role_continuation_source": "conv_old",
+        }
+        if as_role
+        else {}
+    )
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     bridge_dir = prepare_bridge_dir(
         "conv_old",
@@ -83,6 +94,7 @@ async def test_clear_hook_rotates_active_session_without_reprocessing(
                     "labels": {
                         "omnigent.ui": "terminal",
                         BRIDGE_ID_LABEL_KEY: "bridge_shared",
+                        **role_labels,
                     },
                     "title": "Fix login flow",
                     "project_id": "proj_alpha",
@@ -142,7 +154,11 @@ async def test_clear_hook_rotates_active_session_without_reprocessing(
     assert (bridge_dir / "hook_forwarder.json").exists()
     unfiled_body = {
         "agent_id": "ag_claude",
-        "labels": {"omnigent.ui": "terminal", BRIDGE_ID_LABEL_KEY: "bridge_shared"},
+        "labels": {
+            "omnigent.ui": "terminal",
+            BRIDGE_ID_LABEL_KEY: "bridge_shared",
+            **role_labels,
+        },
         "title": "Fix login flow",
     }
     filed_body = {**unfiled_body, "project_id": "proj_alpha", "workspace": None, "git": None}
@@ -557,27 +573,50 @@ async def test_post_clear_supersession_skips_when_old_equals_new() -> None:
 
 
 @pytest.mark.asyncio
-async def test_post_clear_supersession_swallows_post_failure() -> None:
+@pytest.mark.parametrize(
+    ("redirect_statuses", "redirect_posts"),
+    [
+        pytest.param([500, 500, 500], 3, id="server keeps failing"),
+        pytest.param([500, 200], 2, id="server recovers"),
+        pytest.param([404], 1, id="refused"),
+        pytest.param([None], 1, id="unreachable"),
+    ],
+)
+async def test_post_clear_supersession_swallows_post_failure(
+    monkeypatch: pytest.MonkeyPatch, redirect_statuses: list[int | None], redirect_posts: int
+) -> None:
     """
     A failed notice/redirect POST is swallowed, not raised.
 
     The rotation has already completed and reset forwarder state by the
     time this runs, so a notification error must not break the poll loop.
+    A server error is retried a few times; a refusal is not,
+    nor is a server that can't be reached, which would stall the poll loop.
     """
+    monkeypatch.setattr("omnigent.native._native_supersession._REDIRECT_RETRY_SECONDS", 0)
+    redirects: list[int | None] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        """Fail every POST so both best-effort calls hit their except path."""
-        return httpx.Response(500, json={"error": {"message": "boom"}})
+        """Fail the status and notice POSTs; answer the redirect as scripted."""
+        if json.loads(request.content)["type"] != "external_session_superseded":
+            return httpx.Response(500, json={"error": {"message": "boom"}})
+        status = redirect_statuses[len(redirects)]
+        redirects.append(status)
+        if status is None:
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(status, json={})
 
     transport = httpx.MockTransport(handler)
     async with httpx.AsyncClient(transport=transport, base_url="http://ap") as client:
-        # Must not raise despite both POSTs returning 500.
+        # Must not raise despite the failed POSTs.
         await forwarder._post_clear_supersession(
             client,
             old_session_id="conv_old",
             new_session_id="conv_new",
             agent_name="claude-native-ui",
         )
+
+    assert len(redirects) == redirect_posts
 
 
 @pytest.mark.asyncio

@@ -526,6 +526,15 @@ def test_configured_container_manifests_have_consumer_coverage(scope_module):
             )
 
 
+def test_bug_burndown_fixture_runs_web_contract_on_pr_and_push(scope_module):
+    path = "tests/spaces/bug_burndown_guard_rules.json"
+    workflow = yaml.safe_load((ROOT / ".github/workflows/web-tests.yml").read_text())
+    for event in ("pull_request", "push"):
+        assert path in workflow[True][event]["paths"]
+    selection = scope_module.select_scope([{"filename": path, "status": "modified"}])
+    assert selection["web"] == "true"
+
+
 def test_cross_ecosystem_bundle_retains_each_consumer(scope_module):
     changes = {
         path: values
@@ -832,21 +841,62 @@ def test_workflows_connect_selection_to_jobs():
         step = next(step for step in web_steps if step.get("name") == name)
         assert "if" not in step
     assert workflows["web-tests"]["jobs"]["web-test"]["name"] == "web test"
-    coverage = next(step for step in web_steps if step.get("name") == "Run tests with coverage")
-    assert coverage["if"] == "github.event_name == 'push'"
-    assert "test:coverage" in coverage["run"]
-    for name in ("Summarize coverage", "Upload UI coverage summary"):
-        step = next(step for step in web_steps if step.get("name") == name)
-        assert step["if"] == "always() && github.event_name == 'push'"
     vitest = workflows["web-tests"]["jobs"]["web-vitest"]
     assert vitest["needs"] == "scope"
     assert vitest["if"] == (
-        "${{ github.event_name == 'pull_request' && !github.event.pull_request.draft "
-        "&& needs.scope.outputs.web == 'true' }}"
+        "${{ !github.event.pull_request.draft && needs.scope.outputs.web == 'true' }}"
     )
+    coverage = next(
+        step for step in vitest["steps"] if step.get("name") == "Run tests with coverage"
+    )
+    assert coverage["if"] == "github.event_name == 'push'"
+    assert coverage["run"] == (
+        "pnpm --filter web exec vitest run "
+        "--shard=${{ matrix.shard }}/${{ strategy.job-total }} "
+        "--coverage --reporter=blob "
+        "--outputFile=vitest-reports/blob-${{ matrix.shard }}.json"
+    )
+    blob_upload = next(
+        step for step in vitest["steps"] if step.get("name") == "Upload coverage blob"
+    )
+    assert blob_upload["if"] == "always() && github.event_name == 'push'"
+    assert blob_upload["with"]["name"] == (
+        "ui-coverage-blob-${{ github.run_id }}-${{ matrix.shard }}"
+    )
+    assert blob_upload["with"]["path"] == "web/vitest-reports/"
+    merge = workflows["web-tests"]["jobs"]["web-coverage"]
+    assert merge["needs"] == ["scope", "web-vitest"]
+    assert merge["if"] == (
+        "${{ always() && github.event_name == 'push' && needs.scope.outputs.web == 'true' }}"
+    )
+    merge_steps = merge["steps"]
+    download = next(step for step in merge_steps if step.get("name") == "Download coverage blobs")
+    assert download["with"]["pattern"] == "ui-coverage-blob-${{ github.run_id }}-*"
+    assert download["with"]["path"] == blob_upload["with"]["path"]
+    assert download["with"]["merge-multiple"] is True
+    blob_guard = next(step for step in merge_steps if step.get("id") == "coverage-blobs")
+    assert "if" not in blob_guard
+    assert "-ne 4" in blob_guard["run"]
+    merge_run = next(step for step in merge_steps if step.get("name") == "Merge coverage reports")
+    assert "if" not in merge_run
+    assert merge_run["run"] == (
+        "pnpm --filter web exec vitest --merge-reports=vitest-reports --coverage"
+    )
+    assert (
+        merge_steps.index(download) < merge_steps.index(blob_guard) < merge_steps.index(merge_run)
+    )
+    for name in ("Summarize coverage", "Upload UI coverage summary"):
+        step = next(step for step in merge_steps if step.get("name") == name)
+        assert step["if"] == (
+            "always() && github.event_name == 'push' && steps.coverage-blobs.outcome == 'success'"
+        )
+        assert merge_steps.index(merge_run) < merge_steps.index(step)
+    assert "web-coverage" in workflows["web-tests"]["jobs"]["result"]["needs"]
     assert vitest["strategy"]["fail-fast"] is False
     assert vitest["strategy"]["matrix"]["shard"] == [1, 2, 3, 4]
-    vitest_run = next(step["run"] for step in vitest["steps"] if step.get("name") == "Run tests")
+    vitest_step = next(step for step in vitest["steps"] if step.get("name") == "Run tests")
+    assert vitest_step["if"] == "github.event_name == 'pull_request'"
+    vitest_run = vitest_step["run"]
     # pnpm's `--` is forwarded to Vitest and disables --shard. exec must pass it.
     assert vitest_run == (
         "pnpm --filter web exec vitest run --shard=${{ matrix.shard }}/${{ strategy.job-total }}"
@@ -923,8 +973,7 @@ def test_workflows_connect_selection_to_jobs():
     seatbelt_test = next(
         step
         for step in seatbelt_job["steps"]
-        if step.get("name")
-        == "Test Seatbelt process, CLI skill/hook, hardlink, and Keychain boundaries"
+        if step.get("name") == "Test Seatbelt containment and standalone shell ownership"
     )
     assert seatbelt_test["env"]["OMNIGENT_CLAUDE_CLI_E2E"] == "1"
     assert "--reruns 0" in seatbelt_test["run"]
@@ -934,7 +983,21 @@ def test_workflows_connect_selection_to_jobs():
     assert "test_real_cli_bash_tool_round_trip_and_inline_skill_finish" in seatbelt_test["run"]
     assert "test_real_cli_hook_cannot_retrieve_login_keychain_canary" in seatbelt_test["run"]
     assert any(step.get("with", {}).get("harness") == "claude" for step in seatbelt_job["steps"])
-    assert "len(cases) != 8 or skipped" in seatbelt_test["run"]
+    assert "test_standalone_shell_dispatch.py" in seatbelt_test["run"]
+    assert (
+        "test_real_claude_sdk_requests_have_private_relays_and_parent_owned_credentials[darwin-seatbelt]"
+        in seatbelt_test["run"]
+    )
+    assert (
+        "test_high_numbered_control_sockets_support_both_startup_directions"
+        in seatbelt_test["run"]
+    )
+    assert "len(cases) != 40 or skipped" in seatbelt_test["run"]
+    assert "-k 'not linux-bwrap'" in seatbelt_test["run"]
+    assert (
+        "test_real_runner_shell_bounds_output_and_preserves_invalid_byte_timeouts"
+        in seatbelt_test["run"]
+    )
     for name in ("pytest", "stores-postgres", "stores-cockroachdb", "stores-mysql"):
         assert jobs[name]["needs"] == "scope"
         output = "backend" if name == "pytest" else "database"
@@ -977,11 +1040,39 @@ def test_workflows_connect_selection_to_jobs():
             )
             assert (process.returncode == 0) == (status == "success")
         assert "checkout@" in result["steps"][1]["uses"]
-        validate = result["steps"][-1]
+        validate = next(
+            step
+            for step in result["steps"]
+            if step.get("name") == "Require selected consumer results"
+        )
         assert validate["env"]["NEEDS"] == "${{ toJSON(needs) }}"
         assert validate["run"] == f"python3 .github/scripts/ci/require_results.py {suite}"
         if suite == "web":
             assert validate["env"]["EVENT_NAME"] == "${{ github.event_name }}"
+
+
+@pytest.mark.parametrize("blob_count", [0, 3, 4, 5])
+def test_web_coverage_requires_all_blobs(tmp_path: Path, blob_count: int):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/web-tests.yml").read_text())
+    guard = next(
+        step
+        for step in workflow["jobs"]["web-coverage"]["steps"]
+        if step.get("id") == "coverage-blobs"
+    )
+    blobs = tmp_path / "web/vitest-reports"
+    blobs.mkdir(parents=True)
+    for shard in range(1, blob_count + 1):
+        (blobs / f"blob-{shard}.json").write_text("{}")
+    process = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", guard["run"]],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (process.returncode == 0) == (blob_count == 4)
+    if blob_count != 4:
+        assert f"Expected 4 coverage blobs, found {blob_count}" in process.stdout
 
 
 def _run_merge_gate(

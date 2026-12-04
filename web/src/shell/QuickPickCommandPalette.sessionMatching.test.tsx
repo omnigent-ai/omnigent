@@ -7,6 +7,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SidebarDataContext } from "@/hooks/useSidebarData";
+import type * as SidebarDataModule from "@/hooks/useSidebarData";
 
 import { PULL_REQUEST_NOT_FOUND, QuickPickCommandPalette } from "./QuickPickCommandPalette";
 
@@ -17,6 +18,14 @@ vi.mock("@/lib/routing", () => ({
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () => ({ session_search_scope: true }),
+}));
+// The palette reads the sidebar's rows through its selector hooks; feed them the same rows.
+const sidebarPages = vi.hoisted(() => ({
+  current: undefined as { pages: { data: unknown[] }[] } | undefined,
+}));
+vi.mock("@/hooks/useSidebarData", async (importOriginal) => ({
+  ...(await importOriginal<typeof SidebarDataModule>()),
+  ...(await import("@/test/loadedRowsMock")).loadedRowsSelectorMocks(() => sidebarPages.current),
 }));
 const useConversations = vi.fn();
 const useSessionSearch = vi.fn((..._args: unknown[]): unknown => ({ isFetching: false }));
@@ -44,6 +53,7 @@ function sidebarDataWith(loadedRows: Record<string, unknown>[]) {
 
 function renderPalette(sidebarRows?: Record<string, unknown>[]) {
   const sidebarData = sidebarRows ? sidebarDataWith(sidebarRows) : null;
+  sidebarPages.current = sidebarRows ? { pages: [{ data: sidebarRows }] } : undefined;
   const palette = (
     <QuickPickCommandPalette
       open
@@ -115,6 +125,40 @@ describe("QuickPickCommandPalette session matching", () => {
     await waitFor(() => expect(sessionNames()).toHaveLength(2));
     expect(sessionNames()[0]).toContain("Kestrel notes");
     expect(sessionNames()[1]).toContain("Kestrel plan");
+  });
+
+  it("shows where a session's messages matched under a loose name match, the query marked", async () => {
+    listLoaded([{ id: "c1", title: "Refactor the payment retry worker", agent_name: null }]);
+    useSessionSearch.mockImplementation((query: unknown, scope: unknown) =>
+      scope === "content" && query === "rotate"
+        ? {
+            isFetching: false,
+            data: {
+              pages: [
+                {
+                  data: [
+                    {
+                      id: "c1",
+                      title: "Refactor the payment retry worker",
+                      agent_name: null,
+                      search_snippet: "We should rotate the staging keys soon.",
+                    },
+                  ],
+                },
+              ],
+            },
+          }
+        : { isFetching: false },
+    );
+    const { input } = renderPalette();
+    fireEvent.change(input, { target: { value: "rotate" } });
+    const row = await screen.findByRole("option", { name: /rotate the staging keys/ });
+    // One row, under the name it matched by, with the excerpt as its second line.
+    expect(sessionNames()).toHaveLength(1);
+    expect(row).toHaveTextContent("Refactor the payment retry worker");
+    expect(screen.queryByRole("group", { name: "In messages" })).toBeNull();
+    const marked = [...row.querySelectorAll("mark")].map((mark) => mark.textContent);
+    expect(marked).toContain("rotate");
   });
 
   it("keeps a loaded session archived since it loaded, marked archived", () => {

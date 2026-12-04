@@ -51,6 +51,17 @@ const ANNOUNCEMENTS = {
 // No id a strip entry can have, for a tab that isn't draggable.
 const NOT_DRAGGABLE = "\u0000not-draggable";
 
+/** Where a tab dragged out of the strip may go, such as a pane beside the chat. */
+export interface StripDragOut {
+  /** The pointer moved to `point` while dragging `key`; null once the drag is over. */
+  over: (key: string, point: { x: number; y: number } | null) => void;
+  /**
+   * Dropped at `point`, before `over` hears the drag is over: true when it went there, so it
+   * isn't also reordered.
+   */
+  drop: (key: string, point: { x: number; y: number }) => boolean;
+}
+
 /**
  * Lets the entries keyed `keys` be dragged; a drop calls `onReorder` with the two entries.
  * A pinned entry, keyed in `pinnedKeys`, lands only among the pinned ones, and another only
@@ -60,11 +71,14 @@ export function StripDragContext({
   keys,
   pinnedKeys,
   onReorder,
+  dragOut,
   children,
 }: {
   keys: readonly string[];
   pinnedKeys: ReadonlySet<string>;
   onReorder: (activeKey: string, overKey: string) => void;
+  /** Lets a tab be dropped outside the strip; its pointer is followed while it drags. */
+  dragOut?: StripDragOut;
   children: ReactNode;
 }) {
   const sensors = useSensors(
@@ -76,16 +90,54 @@ export function StripDragContext({
   const travel = useRef<StripDragTravel | null>(null);
   const modifiers = useMemo(() => [alongTheStrip(travel)], []);
   const collisionDetection = useMemo(() => withinItsGroup(pinnedKeys), [pinnedKeys]);
+  // The pointer, followed while a tab drags, for a drop outside the strip.
+  const pointer = useRef<{ key: string; point: { x: number; y: number } | null } | null>(null);
+  const latestDragOut = useRef(dragOut);
+  latestDragOut.current = dragOut;
+  const stopFollowing = useRef<(() => void) | null>(null);
+  // dnd-kit reports no end when the strip unmounts mid-drag, as on a session switch: stop
+  // following the pointer and tell the drop target the drag is over.
+  useEffect(
+    () => () => {
+      stopFollowing.current?.();
+      stopFollowing.current = null;
+      if (pointer.current) latestDragOut.current?.over(pointer.current.key, null);
+      pointer.current = null;
+    },
+    [],
+  );
   const endDrag = () => {
     travel.current = null;
     setDragging(false);
+    stopFollowing.current?.();
+    stopFollowing.current = null;
+    if (pointer.current) latestDragOut.current?.over(pointer.current.key, null);
+    pointer.current = null;
   };
-  const onDragStart = ({ activatorEvent }: DragStartEvent) => {
+  const onDragStart = ({ active, activatorEvent }: DragStartEvent) => {
     travel.current = measureStripDragTravel(activatorEvent.target);
     setDragging(true);
+    if (!latestDragOut.current) return;
+    const key = String(active.id);
+    pointer.current = { key, point: null };
+    const follow = (event: PointerEvent | MouseEvent) => {
+      const point = { x: event.clientX, y: event.clientY };
+      pointer.current = { key, point };
+      latestDragOut.current?.over(key, point);
+    };
+    window.addEventListener("pointermove", follow, true);
+    stopFollowing.current = () => window.removeEventListener("pointermove", follow, true);
   };
   const onDragEnd = ({ active, over }: DragEndEvent) => {
-    endDrag();
+    const point = pointer.current?.point ?? null;
+    // Dropped before the drag ends, so the drop still sees the spot its preview shows.
+    let droppedOut = false;
+    try {
+      droppedOut = !!point && !!latestDragOut.current?.drop(String(active.id), point);
+    } finally {
+      endDrag();
+    }
+    if (droppedOut) return;
     if (over && active.id !== over.id) onReorder(String(active.id), String(over.id));
   };
   return (

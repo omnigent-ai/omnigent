@@ -33,17 +33,21 @@ SCHEDULED_TASK_GRANT_LEVELS: frozenset[int] = frozenset({LEVEL_READ})
 # The permission store enforces it; widening it needs no migration.
 WORKFLOW_GRANT_LEVELS: frozenset[int] = frozenset({LEVEL_READ})
 
-# Levels a gadget may grant: Can view, Can edit (records and versions) and Can manage.
-# "Can use as template": create one's own gadget from its published code, without opening it.
+# Levels a space may grant: Can view, Can edit (records and versions) and Can manage.
+# "Can use as template": create one's own space from its published code, without opening it.
 # Below Can view, so a grant at any other level (or a group's) gives more.
-LEVEL_GADGET_TEMPLATE = 0
-GADGET_GRANT_LEVELS: frozenset[int] = frozenset(
-    {LEVEL_GADGET_TEMPLATE, LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE}
+LEVEL_SPACE_TEMPLATE = 0
+SPACE_GRANT_LEVELS: frozenset[int] = frozenset(
+    {LEVEL_SPACE_TEMPLATE, LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE}
 )
-# The levels each share mode takes: a template-mode gadget only "Can use as template".
-GADGET_GRANT_LEVELS_BY_MODE: dict[str, frozenset[int]] = {
-    "gadget": frozenset({LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE}),
-    "template": frozenset({LEVEL_GADGET_TEMPLATE}),
+# Levels a read-only sharing mode allows for a space on top of Can view: "Can use as template",
+# which gives less than Can view (published code only, never the space's data). Only space
+# grants add this; sessions, automations and workflows get READ_ONLY_MODE_LEVELS alone.
+SPACE_EXTRA_READ_ONLY_LEVELS: frozenset[int] = frozenset({LEVEL_SPACE_TEMPLATE})
+# The levels each share mode takes: a template-mode space only "Can use as template".
+SPACE_GRANT_LEVELS_BY_MODE: dict[str, frozenset[int]] = {
+    "space": frozenset({LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE}),
+    "template": frozenset({LEVEL_SPACE_TEMPLATE}),
 }
 
 
@@ -66,6 +70,7 @@ def require_sharing_mode_allows_grant(
     level: int,
     load_workspace: Callable[[], str | None],
     allow_unknown_workspace: bool = True,
+    also_read_only: frozenset[int] = frozenset(),
 ) -> None:
     """Raise unless the sharing mode allows a new grant at *level*.
 
@@ -73,7 +78,7 @@ def require_sharing_mode_allows_grant(
     The mode is read once. Checks run in this order: ``OFF`` refuses everything;
     ``RESTRICTED_READ_ONLY`` refuses a home or root workspace, even for read, and an
     unknown one unless *allow_unknown_workspace*; read-only modes refuse any level
-    outside :data:`READ_ONLY_MODE_LEVELS`.
+    outside :data:`READ_ONLY_MODE_LEVELS` and *also_read_only*.
 
     :param state: ``app.state``, which carries the live policy callables.
     :param level: The level to grant, e.g. ``LEVEL_READ``.
@@ -83,6 +88,9 @@ def require_sharing_mode_allows_grant(
     :param allow_unknown_workspace: Whether ``RESTRICTED_READ_ONLY`` allows a grant
         without a known workspace. The session share route allows it; automation
         runs fail closed instead.
+    :param also_read_only: Levels the caller's resource adds to what read-only modes allow
+        (a space: :data:`SPACE_EXTRA_READ_ONLY_LEVELS`). Read at call time with
+        :data:`READ_ONLY_MODE_LEVELS`, so a deployment that patches that constant still applies.
     :raises OmnigentError: ``FORBIDDEN`` naming the refused policy.
     """
     mode = _sharing_mode(state)
@@ -107,7 +115,7 @@ def require_sharing_mode_allows_grant(
                 code=ErrorCode.FORBIDDEN,
             )
     read_only = mode in (SharingMode.READ_ONLY, SharingMode.RESTRICTED_READ_ONLY)
-    if read_only and level not in READ_ONLY_MODE_LEVELS:
+    if read_only and level not in READ_ONLY_MODE_LEVELS | also_read_only:
         raise OmnigentError(
             "Sharing is limited to read-only access on this Omnigent server.",
             code=ErrorCode.FORBIDDEN,

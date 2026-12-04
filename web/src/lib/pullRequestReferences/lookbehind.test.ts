@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { expect, it } from "vitest";
 
 // The build targets Safari 15, which can't parse a lookbehind: one would fail as the module loads.
