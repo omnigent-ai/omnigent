@@ -1622,6 +1622,71 @@ async def test_an_archived_lead_backs_off_until_heal_replaces_it(
     assert len(store.list_pending_inputs(replacement.id)) == 1
 
 
+async def test_a_replaced_lead_gets_the_updates_without_waiting_out_the_backoff(
+    project_client, project_app, db_uri, monkeypatch
+):
+    """Backing off from a Lead that's gone, the next flush tries a new Lead at once."""
+    store = SqlAlchemyConversationStore(db_uri)
+    project, _ = await _project_with_comment(project_client, "Replaced")
+    store.update_conversation(project["main_session_id"], archived=True)
+    service = project_app.state.project_ticket_notifications
+    _clock, attempts = _tracked(service, monkeypatch)
+    await service.flush_page(project_app)
+    await service.flush_page(project_app)
+    assert attempts == [project["id"]]
+
+    replacement = store.create_conversation(project_id=project["id"])
+    store.set_host_id(replacement.id, uuid4().hex, "/tmp/project")
+    service.projects.set_main_session(
+        project["id"],
+        replacement.id,
+        user_id=None,
+        expected_main_session_id=project["main_session_id"],
+    )
+    # Well inside the backoff: no clock change.
+    await service.flush_page(project_app)
+    assert attempts == [project["id"], project["id"]]
+    assert service.tickets.pending_notifications() == []
+    assert len(store.list_pending_inputs(replacement.id)) == 1
+
+
+async def test_updates_wait_on_the_board_while_the_lead_has_one_unsent(
+    project_client, project_app, db_uri
+):
+    """A second batch isn't queued behind an unsent one: once that goes out, the next
+    flush sends everything since in one turn."""
+    store = SqlAlchemyConversationStore(db_uri)
+    project, ticket = await _project_with_comment(project_client, "Held")
+    lead = project["main_session_id"]
+    store.set_host_id(lead, uuid4().hex, "/tmp/project")
+    service = project_app.state.project_ticket_notifications
+    await service.flush_page(project_app, force_digest=True)
+    assert len(store.list_pending_inputs(lead)) == 1
+    base = f"/v1/projects/{project['id']}/tickets/{ticket['id']}/comments"
+    for text in ("First follow-up", "Second follow-up"):
+        await project_client.post(base, json={"text": text})
+        await service.flush_page(project_app, force_digest=True)
+    assert len(store.list_pending_inputs(lead)) == 1
+    assert len(service.tickets.pending_notifications()) == 2
+
+    _router_takes_its_updates(store, lead)
+    await service.flush_page(project_app, force_digest=True)
+    turns = store.list_pending_inputs(lead)
+    assert len(turns) == 2
+    text = turns[-1].data.content[0]["text"]
+    assert "First follow-up" in text and "Second follow-up" in text
+    assert service.tickets.pending_notifications() == []
+
+
+def _router_takes_its_updates(store: SqlAlchemyConversationStore, session_id: str) -> None:
+    """Mark the session's queued ticket updates sent, as a running router's would be."""
+    for item in store.list_pending_inputs(session_id):
+        if item.status == "in_progress":
+            store.transition_pending_input(
+                session_id, item.id, expected="in_progress", status="incomplete"
+            )
+
+
 async def test_a_persons_burst_of_ticket_edits_reaches_the_lead_in_one_turn(
     project_client, project_app, db_uri
 ):
@@ -1654,6 +1719,7 @@ async def test_a_persons_burst_of_ticket_edits_reaches_the_lead_in_one_turn(
     await project_client.patch(
         f"{base}/{created['id']}", json={"labels": [{"key": "needs-human", "value": "Ship?"}]}
     )
+    _router_takes_its_updates(store, lead)
     await service.flush_page(project_app)
     assert len(turns()) == 2
     assert all(f"Bulk {number}" in turns()[1] for number in range(5))
@@ -1665,6 +1731,7 @@ async def test_a_persons_burst_of_ticket_edits_reaches_the_lead_in_one_turn(
     await service.flush_page(project_app)
     assert len(turns()) == 2
     service.person_edit_seconds = 0
+    _router_takes_its_updates(store, lead)
     await service.flush_page(project_app)
     assert len(turns()) == 3
     assert all(f"Late {number}" in turns()[2] for number in range(3))
@@ -1702,6 +1769,7 @@ async def test_worker_notes_wait_for_digest_until_an_urgent_event_flushes_them(
     await service.flush_page(project_app)
     assert len(store.list_pending_inputs(session_id)) == 1
 
+    _router_takes_its_updates(store, session_id)
     await service.flush_page(project_app, force_digest=True)
     digest = store.list_pending_inputs(session_id)[-1].data.content[0]["text"]
     assert digest.startswith("Ticket update digest")
@@ -1720,6 +1788,7 @@ async def test_worker_notes_wait_for_digest_until_an_urgent_event_flushes_them(
         UpdateTicket(labels=[{"key": "needs-human"}], comment="Which option?"),
         actor,
     )
+    _router_takes_its_updates(store, session_id)
     await service.flush_page(project_app)
     urgent = store.list_pending_inputs(session_id)[-1].data.content[0]["text"]
     assert urgent.startswith("Automatic ticket update")
@@ -1762,6 +1831,7 @@ async def test_person_comments_go_to_the_tickets_worker_and_fall_back_to_the_orc
     tickets.comment(project["id"], ticket["id"], CommentOnTicket(text="Yes, B is next."), actor)
     events = (await project_client.get(f"{path}/events")).json()["data"]
     assert events[-1]["payload"]["audience"] == "human"
+    _router_takes_its_updates(store, orchestrator)
     await service.flush_page(project_app, force_digest=True)
     digest_input = store.list_pending_inputs(orchestrator)[-1]
     assert digest_input.data.startup_options.automatic == "ticket_update"
@@ -1773,12 +1843,14 @@ async def test_person_comments_go_to_the_tickets_worker_and_fall_back_to_the_orc
     await project_client.post(f"{path}/comments", json={"text": "Any update?"})
     await service.flush_page(project_app)
     assert len(store.list_pending_inputs(worker)) == 2
+    _router_takes_its_updates(store, orchestrator)
     await service.flush_page(project_app)
     escalated = store.list_pending_inputs(orchestrator)[-1].data.content[0]["text"]
     assert "Any update?" in escalated and "No worker linked to this ticket replied" in escalated
 
     store.update_conversation(worker, archived=True)
     await project_client.post(f"{path}/comments", json={"text": "Anyone there?"})
+    _router_takes_its_updates(store, orchestrator)
     await service.flush_page(project_app)
     fallback = store.list_pending_inputs(orchestrator)[-1].data.content[0]["text"]
     assert fallback.startswith("Automatic ticket update") and "Anyone there?" in fallback
@@ -1816,6 +1888,7 @@ async def test_a_person_comment_wakes_one_agent_not_every_linked_session(
 
     async def person_says(text: str) -> set[str]:
         await project_client.post(f"{path}/comments", json={"text": text})
+        _router_takes_its_updates(store, lead)
         await service.flush_page(project_app)
         await asyncio.gather(*ticket_routes._mention_tasks)
         return {s for s in (lead, first, second) if heard(text, s)}
@@ -1842,6 +1915,7 @@ async def test_a_person_comment_wakes_one_agent_not_every_linked_session(
         json={"text": "Paused this until Friday."},
         headers={ORCHESTRATION_SOURCE_HEADER: lead},
     )
+    _router_takes_its_updates(store, lead)
     await service.flush_page(project_app, force_digest=True)
     assert await person_says("Why Friday?") == {lead}
     # An @mention goes only to the named identity, even when workers are linked.

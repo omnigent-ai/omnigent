@@ -536,16 +536,23 @@ class ManagedStartupInputs:
             (failed if item.status == "failed" else queued).append(entry)
         return queued, failed, saved
 
-    async def has_unsent_automatic(self, session_id: str, kind: str) -> bool:
+    async def has_unsent_automatic(
+        self, session_id: str, kind: str, *, other_than: str | None = None
+    ) -> bool:
         """
         Whether an automatic input of ``kind`` is queued for the session and not sent yet.
 
         A sender whose content the board already holds can wait for it to go out and
         then send one combined turn, instead of queueing another behind it.
+
+        :param other_than: An input id to leave out, e.g. the one the caller is about
+            to re-send after a crash, which dedupes instead of queueing again.
         """
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
         return any(
-            item.status == "in_progress" and automatic_kind(item, session_id) == kind
+            item.status == "in_progress"
+            and item.id != other_than
+            and automatic_kind(item, session_id) == kind
             for item in items
         )
 

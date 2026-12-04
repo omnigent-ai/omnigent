@@ -16,8 +16,9 @@ import time
 from collections import Counter
 from typing import Any, Literal
 
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities.project import Project, ProjectIdentity
+from omnigent.server import session_queue_stats
 from omnigent.server.project_orchestrator import (
     ticket_batch_message,
     ticket_comment_for_worker_message,
@@ -159,6 +160,8 @@ class ProjectTicketNotifications:
         # Each failing project's consecutive failures and next try; in memory, so a restart
         # retries at once, and the give-up sweep still bounds how long anything waits.
         self._retry: dict[tuple[str, str], tuple[int, float]] = {}
+        # The router each backing-off project last failed to reach, and its owner.
+        self._failed_router: dict[tuple[int, str], tuple[str, str | None]] = {}
         self._swept_at = 0.0
         self._random = rng or random.Random()
         self._wake = asyncio.Event()
@@ -213,7 +216,10 @@ class ProjectTicketNotifications:
                 continue
             retry = self._retry.get(key)
             if retry is not None and now < retry[1] and not force_digest:
-                continue
+                if not await self._router_changed(app, key):
+                    continue
+                # A healed or replaced router can take the updates now.
+                self._retry.pop(key, None)
             if project.get("person_edits"):
                 self._person_delivered_at[key] = now
             with workspace_scope(project["workspace_id"]):
@@ -522,15 +528,24 @@ class ProjectTicketNotifications:
         if not digest_due and not any(event["urgent"] for event in remaining):
             return "idle"
         router_session = await router_session_id(app, project)
+        key = (current_workspace_id(), project.id)
         if router_session is None:
+            self._failed_router.pop(key, None)
             return "failed"
+        stable_id = _batch_stable_id(remaining)
+        if await self.inputs.has_unsent_automatic(
+            router_session, "ticket_update", other_than=stable_id
+        ):
+            # The router hasn't been sent its last update yet: these stay on the board
+            # and go out folded into one turn once that one has gone.
+            return "idle"
         # A stable input ID derived from the batch means a crash after enqueue but
         # before marking cannot duplicate an agent turn.
         if await self.deliver_to_session(
             app,
             project,
             router_session,
-            stable_id=_batch_stable_id(remaining),
+            stable_id=stable_id,
             text=ticket_batch_message(
                 project.id, remaining, worker_reply_seconds=self.worker_reply_seconds
             ),
@@ -542,5 +557,23 @@ class ProjectTicketNotifications:
                 project.id,
                 [(event["ticket_id"], event["id"]) for event in remaining],
             )
+            # Each event past the first rides in one turn instead of its own.
+            for _ in remaining[1:]:
+                session_queue_stats.record(router_session, "automatic", "merged")
+            self._failed_router.pop(key, None)
             return "delivered"
+        self._failed_router[key] = (router_session, project.user_id)
         return "failed"
+
+    async def _router_changed(self, app: Any, key: tuple[int, str]) -> bool:
+        """Whether a project backing off now has a different router than the one that failed."""
+        failed = self._failed_router.get(key)
+        if failed is None:
+            return False
+        failed_session, owner = failed
+        with workspace_scope(key[0]):
+            project = await asyncio.to_thread(self.projects.get, key[1], user_id=owner)
+            if project is None:
+                return False
+            current = await router_session_id(app, project, restore=False)
+        return current is not None and current != failed_session
