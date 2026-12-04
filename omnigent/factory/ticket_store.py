@@ -1800,7 +1800,10 @@ class SqlAlchemyProjectTicketStore:
             return count_project_tickets(session, project_id, limit=limit)
 
     def delete_project_ticket_batch(self, project_id: str) -> dict[str, int]:
-        """Remove at most :data:`DELETE_BATCH` rows, including activity, without decryption."""
+        """Remove at most :data:`DELETE_BATCH` rows, including activity, without decryption.
+
+        Lock only the tickets this batch actually works on.
+        """
 
         def write(session: Session) -> dict[str, int]:
             if _lock_project(session, project_id) is None:
@@ -1814,13 +1817,17 @@ class SqlAlchemyProjectTicketStore:
                     .where(*scope)
                     .order_by(model.id)
                     .limit(TICKET_PAGE_MAX)
-                    .with_for_update()
                 )
             )
             budget = DELETE_BATCH
             deleted = 0
             for ticket_id in ids:
                 key = (current_workspace_id(), project_id, ticket_id)
+                locked_id = session.scalar(
+                    select(model.id).where(*scope, model.id == ticket_id).with_for_update()
+                )
+                if locked_id is None:
+                    continue
                 for child, order in _CHILDREN:
                     budget -= _delete_child_batch(session, child, order, key, limit=budget)
                     if budget == 0:
@@ -1913,6 +1920,8 @@ def _delete_child_batch(
         .where(*_child_filter(model, key))
         .order_by(order)
         .limit(limit)
+        # Use a current read so an earlier snapshot cannot hide committed children.
+        .with_for_update()
     )
     ids = list(session.execute(batch).scalars())
     if ids:
