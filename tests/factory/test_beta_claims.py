@@ -260,6 +260,18 @@ def test_a_claim_is_taken_over_only_once_its_holder_is_gone(
         _link(store, taker, uuid.uuid4().hex, "C0VAGUE")
     assert _claims(store)["C0VAGUE"]["project_id"] == vague
 
+    moved = uuid.uuid4().hex
+    _live(db_uri, moved)
+    _link(store, moved, uuid.uuid4().hex, "C0MOVED")
+    _damage(db_uri, moved, BINDING, {"v": 1, "channel_id": "C0ELSEWHERE"})
+    replacement = uuid.uuid4().hex
+    assert _link(store, taker, replacement, "C0MOVED") == Claimed(took_over=True)
+    assert _claims(store)["C0MOVED"] == {
+        "v": 1,
+        "project_id": taker,
+        "holder_key": replacement,
+    }
+
     # Unsupported and malformed binding versions leave ownership undecidable.
     for version in (2, None):
         for matching in (True, False):
@@ -523,7 +535,25 @@ def test_a_workspace_that_can_t_be_opened_doesn_t_hold_up_the_others(
         return sweep_claims(*args, **kwargs)
 
     monkeypatch.setattr(store, "sweep_claims", page_swept)
+    acquire, release = store.acquire_lease, store.release_lease
+    lease_operations = []
+
+    def acquire_without_principal(*args: Any, **kwargs: Any) -> Any:
+        assert principal.get() is None
+        assert beta_store.current_workspace_id() == 0
+        lease_operations.append("acquire")
+        return acquire(*args, **kwargs)
+
+    def release_without_principal(*args: Any, **kwargs: Any) -> Any:
+        assert principal.get() is None
+        assert beta_store.current_workspace_id() == 0
+        lease_operations.append("release")
+        return release(*args, **kwargs)
+
+    monkeypatch.setattr(store, "acquire_lease", acquire_without_principal)
+    monkeypatch.setattr(store, "release_lease", release_without_principal)
     _sweep(store)
+    assert lease_operations.count("acquire") > 1 and lease_operations[-1] == "release"
     if down in ("decrypt", "encrypt"):
         assert pages[:2] == [4, 9] and pages.count(4) == 1
     assert _expiry(db_uri, "C0GONE", 9) is None

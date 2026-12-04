@@ -241,7 +241,8 @@ async def test_links_change_nothing_and_answer_503_while_the_cipher_is_unavailab
             await client.request(method, path, json=body) for method, path, body in requests
         ]
     assert [response.status_code for response in responses] == [503] * len(requests)
-    assert all(response.json()["error"]["code"] == "unavailable" for response in responses)
+    assert all(response.json()["error"]["code"] == "storage_unavailable" for response in responses)
+    assert all(response.headers["Retry-After"] == "1" for response in responses)
     claim = _claim(app)
     assert claim is not None and claim["project_id"] == holder
     assert _claim(app, "C0OTHER") is None

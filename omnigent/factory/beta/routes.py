@@ -34,6 +34,7 @@ from omnigent.factory.beta.store import (
     BetaCapError,
     BetaRateLimitError,
     BetaStoreError,
+    BetaUnreadableCounterError,
     cipher_unavailable,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
@@ -152,10 +153,12 @@ class BetaRoute(APIRoute):
                 )
             except (BetaStoreError, EnvelopeCipherUnavailableError, StatementError) as exc:
                 if cipher_unavailable(exc):
-                    # Nothing was changed, so the same request works once the cipher is back.
-                    return _refusal(
-                        503, "unavailable", "This can't be done right now. Try again soon"
-                    )
+                    # Let the application build its existing storage-outage response.
+                    underlying = exc.orig if isinstance(exc, StatementError) else exc
+                    if isinstance(underlying, BetaUnreadableCounterError):
+                        underlying = underlying.__cause__
+                    assert isinstance(underlying, EnvelopeCipherUnavailableError)
+                    raise underlying from None
                 if not isinstance(exc, BetaStoreError):
                     raise
                 raise OmnigentError(

@@ -317,10 +317,7 @@ def _sweep_claims(
             if workspace is None:
                 break
             try:
-                with claim_scope(workspace):
-                    run.batch(
-                        partial(_claims_page, store, state, name, workspace, key), state=state
-                    )
+                run.batch(partial(_claims_page, store, state, name, workspace, key), state=state)
             except BackgroundScopeUnavailableError:
                 _logger.warning("Background principal unavailable in workspace %d", workspace)
                 state["claims_after"] = [name, workspace, None]
@@ -343,7 +340,8 @@ def _claims_page(
     workspace: int,
     key: str | None,
 ) -> beta_store.PurgeBatch:
-    """Sweep one page of *workspace*'s claims and note in *state* where the next starts."""
-    result = store.sweep_claims(name, key)
+    """Sweep one page under its workspace principal and note where the next starts."""
+    with claim_scope(workspace):
+        result = store.sweep_claims(name, key)
     state["claims_after"] = [name, workspace, result.cursor[0] if result.cursor else None]
     return result
