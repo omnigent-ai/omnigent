@@ -10,8 +10,6 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from fastapi import APIRouter, FastAPI
-from fastapi.testclient import TestClient
 
 from omnigent.db import envelope
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
@@ -20,9 +18,8 @@ from omnigent.factory import tickets as ticket_api
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.beta import cleanup, kinds, kpi_values, kpis, pr_metrics
 from omnigent.factory.beta.cost import total_key
-from omnigent.factory.beta.kpi_models import SetProjectKpis
+from omnigent.factory.beta.kpi_models import ProjectKpi, SetProjectKpis
 from omnigent.factory.beta.kpi_values import DAY, attribution, values
-from omnigent.factory.beta.routes import BetaGate, BetaRoute
 from omnigent.factory.beta.store import (
     BetaCapError,
     BetaStoreError,
@@ -35,8 +32,9 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import EventActor
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _BatchCipher
-from tests.factory._beta_helpers import FakeClock, opt_in_runtime
+from tests.factory._beta_helpers import URL, FakeClock, _session, opt_in_runtime
 
 NOW = 1_800_000_000
 TODAY = day_of(NOW)
@@ -165,8 +163,9 @@ def test_ticket_metrics_deduplicate_reopens_cancelled_and_latency(
     assert sum(row["value"] for row in rows["tickets_shipped"]["by_day"]) == 2
 
 
+@pytest.mark.parametrize("closed_source", ["cost_day", "stage_moves"])
 def test_spend_ratio_windows_and_target_trends(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, closed_source: str
 ) -> None:
     root = uuid.uuid4().hex
     runtime.beta.add_to_totals(
@@ -195,25 +194,54 @@ def test_spend_ratio_windows_and_target_trends(
         assert row["status"] == row["trend"]["status"] == "met"
         assert row["trend"]["value"] == 9
         assert len(row["trend"]["by_day"]) == 7
+    empty = values(runtime, project, days=1, now=(TODAY - 1) * DAY)["kpis"][1]
+    assert empty["value"] is None and empty["status"] == "no_data"
+    read = runtime.beta.list_docs
+    closed_reads = []
+
+    def disabled_during_scan(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("kind") == closed_source:
+            closed_reads.append(closed_source)
+            with monkeypatch.context() as patch:
+                patch.setattr(runtime.beta, "_gate", lambda _: False)
+                with recorded_statements(engines=[runtime.beta._engine]) as sql:
+                    try:
+                        return read(*args, **kwargs)
+                    finally:
+                        assert sql == []
+        return read(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.beta, "list_docs", disabled_during_scan)
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            values(runtime, project, days=1, now=NOW)
+        if closed_source == "cost_day":
+            with pytest.raises(BetaStoreError, match="Factory is off"):
+                attribution(runtime, project, days=2, now=NOW)
+    assert closed_reads
+    assert values(runtime, project, days=1, now=NOW) == result
     define(runtime, project, "spend_usd", target=8, direction="at_most")
     assert values(runtime, project, now=NOW)["kpis"][0]["status"] == "missed"
     define(runtime, project, "tickets_shipped", target=2)
     assert values(runtime, project, now=NOW)["kpis"][0]["status"] == "missed"
 
 
-def test_nearest_rank_and_empty_samples(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    start = (TODAY - 3) * DAY
-    for hours in (1, 3, 9, 10):
-        ticket(runtime, project, monkeypatch, [(start, OPEN), (start + hours * 3600, DONE)])
-    define(runtime, project, "time_to_merged_median_hours", "time_to_merged_p90_hours")
-    rows = values(runtime, project, now=NOW)["kpis"]
-    assert [row["value"] for row in rows] == [6, 10]
-    rows = values(runtime, project, days=1, now=NOW)["kpis"]
-    assert all(row["value"] is None and row["status"] == "no_data" for row in rows)
-    define(runtime, project, "spend_per_finished_ticket_usd")
-    assert values(runtime, project, days=1, now=NOW)["kpis"][0]["status"] == "no_data"
+def test_nearest_rank_and_empty_samples() -> None:
+    day = TODAY - 1
+    samples = [(day, str(index), hours) for index, hours in enumerate((1, 3, 9, 10))]
+    for metric, expected in (("time_to_merged_median_hours", 6), ("time_to_merged_p90_hours", 10)):
+        assert kpi_values._aggregate(metric, samples, day, day) == (expected, 4)
+        assert kpi_values._aggregate(metric, samples, day + 1, day + 1) == (None, 0)
+        definition = ProjectKpi.model_validate(
+            {
+                "name": metric,
+                "metric": metric,
+                "why": "Measure delivery time.",
+                "target": 1,
+                "direction": "at_least",
+            }
+        )
+        assert kpi_values._status(definition, None, True) == "no_data"
 
 
 @pytest.mark.parametrize("change", ["stable", "pending", "replaced", "legacy", "invalid", "gate"])
@@ -401,6 +429,47 @@ def test_role_values_use_assigned_tickets_and_role_roots(
     assert result["partial"] is False and result["skipped"] == 0
     assert result["skipped_by_source"] == {}
 
+    # The session supplies membership, and an unassigned ticket supplies the date.
+    child_id = _session(runtime, project, parent_conversation_id=root.id)
+    child = runtime.conversation_store.get_conversation(child_id)
+    assert child is not None and child.root_conversation_id == root.id
+    assert not child.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+    entity = runtime.project(project)
+    assert entity is not None
+    caller = FactoryCaller(None, entity, LEVEL_MANAGE)
+    monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: (TODAY - 2) * DAY)
+    unassigned = ticket_api.create_ticket(runtime, caller, title="Ship unassigned work")["id"]
+    runtime.tickets.append_event(
+        project,
+        unassigned,
+        kind="output",
+        actor=EventActor(),
+        payload={"type": "pull_request", "url": URL},
+    )
+    monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: (TODAY - 1) * DAY)
+    ticket_api.update_ticket(runtime, caller, unassigned, stage_id="done")
+    pr_metrics.refresh(runtime, entity)
+    merged = runtime.beta.get_doc(project, "merged_prs", pr_metrics.pr_key(URL))
+    assert merged is not None and merged.payload["session_id"] == child_id
+    assert merged.payload["ticket_ids"] == [unassigned]
+    assert merged.payload["merged_at"] == (TODAY - 1) * DAY
+    define(runtime, project, "merged_prs")
+    assert values(runtime, project, now=NOW)["kpis"][0]["value"] == 1
+    hydrate = runtime.conversation_store.get_conversations
+    batches = []
+
+    def hydrated(ids: Any, **kwargs: Any) -> Any:
+        batches.append(list(ids))
+        return hydrate(ids, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.conversation_store, "get_conversations", hydrated)
+        scoped = values(runtime, project, identity_id=role.id, now=NOW)
+    assert scoped["kpis"][0]["value"] == scoped["kpis"][0]["trend"]["value"] == 1
+    assert batches == [[child_id], [root.id]]
+    if lead:
+        assert values(runtime, project, identity_id="orchestrator", now=NOW) == scoped
+
 
 @pytest.mark.parametrize("proven_by", [None, "ticket", "session"])
 def test_role_values_do_not_treat_the_ticket_sample_as_exhaustive(
@@ -488,10 +557,9 @@ def test_attribution_weights_activity_links_and_unknowns_exactly(
 
 
 @pytest.mark.parametrize("days", [0, 401, -1, True, 1.5])
-def test_invalid_windows(runtime: FactoryRuntime, project: str, days: Any) -> None:
-    for read in (values, attribution):
-        with pytest.raises(BetaStoreError, match="days"):
-            read(runtime, project, days=days, now=NOW)
+def test_invalid_windows(days: Any) -> None:
+    with pytest.raises(BetaStoreError, match="days"):
+        kpi_values._days(days, NOW)
 
 
 def test_source_paging_caps_and_corrupt_rows(
@@ -534,39 +602,6 @@ def test_source_paging_caps_and_corrupt_rows(
     )
     with pytest.raises(kpi_values.KpiHistoryLimitError, match="full history is too large"):
         attribution(runtime, project, days=1, now=NOW)
-
-    # Exercise both actual route boundaries and their normal cap mapping.
-    app = FastAPI()
-    app.state.factory = runtime
-    router = APIRouter(route_class=BetaRoute)
-    kpi_values.add_routes(router, BetaGate(None))
-    app.include_router(router)
-    runtime.beta.add_to_totals(
-        project,
-        "cost_day",
-        {total_key(day_of(kpi_values.time.time()), "a" * 32): 1},
-        field="micros",
-    )
-    paths = [
-        f"/v1/projects/{project}/kpis/values",
-        f"/v1/projects/{project}/factory/beta/spend/attribution",
-    ]
-    with TestClient(app) as client:
-        for path in paths:
-            response = client.get(path, params={"days": 1})
-            assert response.status_code == 409
-            assert response.json() == {
-                "error": {
-                    "code": "kpi_history_limit",
-                    "message": "This project's full history is too large for KPI values yet.",
-                }
-            }
-        # A different cap retains its existing public error code.
-        monkeypatch.setattr(kpi_values, "EVENT_MAX", 10_000)
-        monkeypatch.setattr(kpi_values, "SOURCE_MAX", 1)
-        response = client.get(paths[0])
-        assert response.status_code == 409
-        assert response.json()["error"]["code"] == "conflict"
 
 
 def test_cache_fallback_and_project_cleanup(

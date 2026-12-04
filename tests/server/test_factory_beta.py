@@ -28,7 +28,7 @@ from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta import cost, hooks, kinds, kpis, routes, tools, workers
+from omnigent.factory.beta import cost, hooks, kinds, kpi_values, kpis, routes, tools, workers
 from omnigent.factory.beta.cost import total_key
 from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.memory import (
@@ -1775,7 +1775,9 @@ def test_usage_callback_does_not_register_for_a_per_user_flag(
 
 
 @pytest.mark.asyncio
-async def test_kpi_values_and_attribution_are_viewer_reads(make: Any, db_uri: str) -> None:
+async def test_kpi_values_and_attribution_are_viewer_reads(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     paths = [
         f"/v1/projects/{project}/kpis/values",
@@ -1825,3 +1827,33 @@ async def test_kpi_values_and_attribution_are_viewer_reads(make: Any, db_uri: st
     ]
     SqlProjectShareProvider(db_uri).revoke(entity, BOB, actor=ALICE)
     assert (await provider.call(conversation, "kpi_values_get", {}, {"run_as": BOB}))["isError"]
+
+    # Use the same server and sources to check the two history-limit envelopes.
+    assert (
+        await client.put(f"/v1/projects/{project}/kpis", json={"kpis": [KPI_DEFINITION]})
+    ).status_code == 200
+    for title in ("First bounded ticket", "Second bounded ticket"):
+        assert (
+            await client.post(f"/v1/projects/{project}/tickets", json={"title": title})
+        ).status_code == 200
+    runtime.beta.add_to_totals(
+        project,
+        "cost_day",
+        {total_key(int(time.time() // 86_400), conversation.id): 1},
+        field="micros",
+    )
+    monkeypatch.setattr(kpi_values, "EVENT_MAX", 1)
+    for path in paths:
+        response = await client.get(path, params={"days": 1})
+        assert response.status_code == 409
+        assert response.json() == {
+            "error": {
+                "code": "kpi_history_limit",
+                "message": "This project's full history is too large for KPI values yet.",
+            }
+        }
+    monkeypatch.setattr(kpi_values, "EVENT_MAX", 10_000)
+    monkeypatch.setattr(kpi_values, "SOURCE_MAX", 1)
+    response = await client.get(paths[0])
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "conflict"

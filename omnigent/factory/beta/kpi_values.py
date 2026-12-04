@@ -217,6 +217,7 @@ def _spend_rows(
         skipped=skipped,
         project_id=project,
         kind="cost_day",
+        require_enabled=True,
         first_prefix=total_key(first, ""),
         last_prefix=total_key(last, ""),
     )
@@ -267,7 +268,12 @@ def _ticket_series(
     cached = {
         doc.key: doc.payload
         for doc in _pages(
-            runtime.beta.list_docs, 20_000, skipped=skipped, project_id=project, kind="stage_moves"
+            runtime.beta.list_docs,
+            20_000,
+            skipped=skipped,
+            project_id=project,
+            kind="stage_moves",
+            require_enabled=True,
         )
     }
     entity = runtime.project(project)
@@ -466,10 +472,14 @@ def values(
                         if payload["session_id"] is not None
                     },
                 )
+                root_of = {key: session.root_conversation_id for key, session in sessions.items()}
+                missing = {root for root in root_of.values() if root not in sessions}
+                sessions.update(_sessions(runtime, project, missing))
                 role_sessions = (role_sessions or set()) | {
                     key
-                    for key, session in sessions.items()
-                    if session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity_id
+                    for key, root in root_of.items()
+                    if root in sessions
+                    and sessions[root].labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity_id
                 }
             for key, payload in validated:
                 at = payload["merged_at"]
