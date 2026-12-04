@@ -620,14 +620,17 @@ async def test_project_tools_list_and_file_running_sessions(auth_client, peers, 
     assert store.get_conversation(source["id"]).live_status == "running"
     assert not captured.get("posts")
 
-    created = await _project_tool(
+    # With Factory off, an agent filed in a project can't move a session out to another
+    # one. Main lets it; this branch keeps a filed agent inside its project.
+    refused = await _project_tool(
         auth_client, source, "sys_session_update", session_id=target["id"], project="Follow-ups"
     )
-    assert created["project_created"] is True and created["status"] == "updated"
-    filtered = await _project_tool(auth_client, source, "sys_project_list", project="Follow-ups")
-    assert [row["session_id"] for row in filtered["sessions"]] == [target["id"]]
+    assert "only use the project its session is filed in" in refused["error"]
+    assert store.get_conversation(target["id"]).project_id == existing_id
+    filtered = await _project_tool(auth_client, source, "sys_project_list", project="Release prep")
+    assert {row["session_id"] for row in filtered["sessions"]} == {source["id"], target["id"]}
     again = await _project_tool(
-        auth_client, source, "sys_session_update", session_id=target["id"], project="Follow-ups"
+        auth_client, source, "sys_session_update", session_id=target["id"], project="Release prep"
     )
     assert again["status"] == "unchanged"
     unfiled = await _project_tool(
@@ -635,6 +638,19 @@ async def test_project_tools_list_and_file_running_sessions(auth_client, peers, 
     )
     assert unfiled["status"] == "updated" and unfiled["project"] is None
     assert store.get_conversation(target["id"]).project_id is None
+
+    # The person can still file it in another project.
+    as_person = {"X-Forwarded-Email": "alice", RUNNER_TUNNEL_TOKEN_HEADER: ""}
+    created = await auth_client.post(
+        "/v1/projects", json={"name": "Elsewhere", "config": {}}, headers=as_person
+    )
+    assert created.status_code == 200, created.text
+    elsewhere = created.json()["id"]
+    moved = await auth_client.patch(
+        f"/v1/sessions/{target['id']}", json={"project_id": elsewhere}, headers=as_person
+    )
+    assert moved.status_code == 200, moved.text
+    assert store.get_conversation(target["id"]).project_id == elsewhere
 
 
 @_ONE_ENVIRONMENT
