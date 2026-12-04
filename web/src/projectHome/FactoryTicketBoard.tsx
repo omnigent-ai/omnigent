@@ -30,7 +30,6 @@ import {
   canEditBoard,
   factoryKeys,
   formatTicketCount,
-  getFactorySettings,
   getReadState,
   getTicketSummary,
   listTickets,
@@ -63,7 +62,11 @@ import {
   usePhoneLane,
 } from "./factoryBoardLanes";
 import { PROJECT_PANEL_CHAT_PARAM, PROJECT_PANEL_TICKET_PARAM } from "./projectHomeNavigation";
-import { AmbiguousFactoryProjectError, useFactoryProject } from "./useFactoryProject";
+import {
+  AmbiguousFactoryProjectError,
+  readFactorySettings,
+  useFactoryProject,
+} from "./useFactoryProject";
 import { useFinishedFold } from "./useFinishedFold";
 
 const SEARCH_DEBOUNCE_MS = 250;
@@ -159,7 +162,7 @@ function FactoryProjectHome({
 }) {
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId),
-    queryFn: () => getFactorySettings(projectId),
+    queryFn: () => readFactorySettings(projectId),
     retry: false,
     staleTime: 30_000,
   });

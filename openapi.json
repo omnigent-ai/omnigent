@@ -30051,6 +30051,62 @@
         ]
       }
     },
+    "/v1/spaces/sessions/{session_id}/choices": {
+      "get": {
+        "description": "A page of every space the caller can show beside one of their sessions,\n`{\"session_id\", \"items\", \"next_cursor\"}`: the shown ones, then those hidden from it,\neach with `shown`.",
+        "operationId": "session_space_choices_v1_spaces_sessions__session_id__choices_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 20,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Session Space Choices",
+        "tags": [
+          "spaces"
+        ]
+      }
+    },
     "/v1/spaces/shared": {
       "get": {
         "description": "A page of other people's spaces shared with the caller, `{\"items\", \"next_cursor\"}`, each with `shared_via` (`\"user\"` or `\"group\"`) and\n`owner_email` (the owner's display name). A page can be short and continue.",

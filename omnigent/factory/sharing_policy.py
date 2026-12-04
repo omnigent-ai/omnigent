@@ -17,6 +17,8 @@ from collections.abc import Callable, Iterable, Sequence
 from types import SimpleNamespace
 from typing import Any
 
+from sqlalchemy.orm import Session
+
 from omnigent.entities import Project
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_READ, SharingMode, workspace_sharing_blocked
@@ -175,3 +177,8 @@ class SharingPolicyProvider:
 
     def on_project_deleted(self, project: Project) -> None:
         self.inner.on_project_deleted(project)
+
+    def cleanup_project_grants(self, project: Project, *, session: Session) -> bool:
+        """Forward cleanup without consulting access levels or rollout flags."""
+        cleanup = getattr(self.inner, "cleanup_project_grants", None)
+        return True if cleanup is None else cleanup(project, session=session)

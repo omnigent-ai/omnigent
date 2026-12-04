@@ -137,6 +137,10 @@ OPENED_REFRESH_S = 3600
 MAX_COPIED_RECORDS = 2000
 MAX_COPY_PAGES = 64
 MAX_SESSION_SPACES = 20
+# Spaces the viewer hid from a session, newest first, kept so the session can show them again.
+MAX_HIDDEN_SESSION_SPACES = 50
+# Every space a session can show, shown and hidden: one page of them at most this long.
+MAX_SESSION_CHOICES = MAX_SESSION_SPACES + MAX_HIDDEN_SESSION_SPACES
 # The most a space's first description may take, as JSON (a document holds 32 KiB, and JSON
 # escapes control and non-ASCII characters, so the bound is on the encoded size).
 MAX_DRAFT_DESCRIPTION_BYTES = 16 * 1024
@@ -321,6 +325,11 @@ def _revision_id(value: Any) -> str:
     if not isinstance(value, str) or _REVISION.fullmatch(value) is None:
         raise InvalidInput("Invalid frontend revision")
     return value
+
+
+def _ids(value: Any) -> list[str]:
+    """The space IDs in a shelf list, dropping anything that isn't one."""
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
 
 
 def _session_id(value: Any) -> str:
@@ -1714,15 +1723,54 @@ class SpaceService:
             self._save_shelf("pins", "all", current, {"items": others})
         return self.shelf()
 
+    def _session_lists(self, session_id: str) -> tuple[Any, list[str], list[str]]:
+        """The session's shelf document, the spaces shown beside it, and those hidden from it.
+
+        A document written before hidden spaces were kept has no ``hidden`` list.
+        """
+        current = self._shelf.get("sessions", self._session_key(session_id))
+        value = current.value if current is not None else {}
+        shown = _ids(value.get("spaces"))
+        hidden = _ids(value.get("hidden"))
+        return current, shown, hidden
+
+    def session_space_choices(
+        self, session_id: str, limit: Any = MAX_SESSION_CHOICES, cursor: Any = None
+    ) -> dict:
+        """One page of every space the viewer can show beside a session: the shown ones, then
+        the hidden ones.
+
+        :returns: ``{"session_id", "items", "next_cursor"}``; each item is a space as
+            :meth:`session_spaces` gives it, with ``"shown"`` true while it is shown beside the
+            session. A space the viewer can no longer read is left out of its page, which can
+            then be short and still continue.
+        """
+        session_id = _session_id(session_id)
+        _, shown, hidden = self._session_lists(session_id)
+        everything = [*((value, True) for value in shown), *((value, False) for value in hidden)]
+        start = _position_cursor(cursor)
+        page = everything[start : start + _page_limit(limit, MAX_SESSION_CHOICES)]
+        items = []
+        for app_id, is_shown in page:
+            try:
+                space, permissions = self._resolve(app_id)
+            except (NotFound, CorruptData):
+                continue
+            items.append({**self._app(space, permissions), "shown": is_shown})
+        following = start + len(page)
+        return {
+            "session_id": session_id,
+            "items": items,
+            "next_cursor": _encode_position(following) if following < len(everything) else None,
+        }
+
     def session_spaces(
         self, session_id: str, limit: Any = MAX_SESSION_SPACES, cursor: Any = None
     ) -> dict:
         """One page of the spaces shown beside a session, skipping any the viewer can no
         longer read: ``{"session_id", "items", "next_cursor"}``."""
         session_id = _session_id(session_id)
-        current = self._shelf.get("sessions", self._session_key(session_id))
-        ids = current.value.get("spaces") if current is not None else None
-        shown = ids if isinstance(ids, list) else []
+        _, shown, _ = self._session_lists(session_id)
         start = _position_cursor(cursor)
         page = shown[start : start + _page_limit(limit, MAX_SESSION_SPACES)]
         items = []
@@ -1764,9 +1812,7 @@ class SpaceService:
         if not isinstance(handles_actions, bool):
             raise InvalidInput("handles_actions must be true or false")
         key = self._session_key(session_id)
-        current = self._shelf.get("sessions", key)
-        ids = current.value.get("spaces") if current is not None else None
-        shown = [value for value in ids if isinstance(value, str)] if isinstance(ids, list) else []
+        current, shown, hidden = self._session_lists(session_id)
         if linked:
             space, permissions = self._resolve(app_id)
             self._require_session(session_id)
@@ -1775,25 +1821,23 @@ class SpaceService:
                 shown.append(app_id)
             if len(shown) > MAX_SESSION_SPACES:
                 raise CapacityExceeded(f"A session can show at most {MAX_SESSION_SPACES} spaces")
+            hidden = [value for value in hidden if value != app_id]
             # Shown beside a session whose agent can't do the viewer's space work (someone
             # else's, or shared with edit access), it only shows the space there.
             if permissions.publish and handles_actions and self._takes_actions(session_id):
                 self._register_space_session(space, session_id)
-        else:
+        elif app_id in shown:
             shown = [value for value in shown if value != app_id]
-            if not shown and current is not None:
-                # Nothing left beside the session: removed rather than kept empty, so a
-                # live session document always means spaces shown there.
-                self._shelf.delete(
-                    "sessions",
-                    key,
-                    current.version,
-                    "sessions-" + _digest([current.version, "removed"]),
-                    self.viewer.user_id,
-                )
-                self._after_owned_write()
-                return self.session_spaces(session_id)
-        self._save_shelf("sessions", key, current, {"session_id": session_id, "spaces": shown})
+            hidden = [app_id, *(value for value in hidden if value != app_id)][
+                :MAX_HIDDEN_SESSION_SPACES
+            ]
+        value = {"session_id": session_id, "spaces": shown, "hidden": hidden}
+        # Kept after its last shown space is hidden: a hide and show cycle must not replay the
+        # create that first wrote the document, which the store answers without writing.
+        # Nothing is stored for a session that never showed a space.
+        if current is None and not shown and not hidden:
+            return self.session_spaces(session_id)
+        self._save_shelf("sessions", key, current, value)
         return self.session_spaces(session_id)
 
     # -- comments ---------------------------------------------------------------------

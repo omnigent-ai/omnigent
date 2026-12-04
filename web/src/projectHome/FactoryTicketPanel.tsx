@@ -2,8 +2,14 @@
 // sessions, related tickets and activity. Editors edit, move, label and comment;
 // everyone else reads.
 
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react";
+import {
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type MutationKey,
+} from "@tanstack/react-query";
 import { PencilIcon, RotateCcwIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -29,12 +35,14 @@ import {
   type FactoryStage,
   type Ticket,
   type TicketEdit,
+  type ProjectIdentity,
 } from "@/lib/factoryApi";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
 import { ApiError } from "@/lib/sessionsApi";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTickets";
+import { RoleMentionTextarea } from "./FactoryRoleMentions";
 import { StageIcon } from "./FactoryStageAppearance";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
@@ -47,8 +55,18 @@ import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
+import { submitOnCommandEnter } from "./factoryFormKeys";
+import {
+  clearSentFactoryDrafts,
+  dropDraftsOnRefusal,
+  dropFactoryDrafts,
+  factoryDraftSender,
+  useFactoryDraft,
+  type FactoryDraftSender,
+} from "./factoryTicketDrafts";
 
 const NO_RELATED: string[] = [];
+const NO_ROLES: ProjectIdentity[] = [];
 
 interface TicketPanelLayoutProps {
   boardHref: string;
@@ -133,6 +151,7 @@ export function FactoryTicketPanel({
       ) {
         removalRevision.current += 1;
         setRemovedKey(`${projectId}:${ticketId}`);
+        dropFactoryDrafts(projectId, ticketId);
         setEditing(false);
         setTitle("");
         setDescription("");
@@ -143,11 +162,21 @@ export function FactoryTicketPanel({
   }, [projectId, ticketId, client, setEditing, setTitle, setDescription]);
   const ticketQuery = useQuery({
     queryKey: factoryKeys.ticket(projectId, ticketId),
-    queryFn: () => getTicket(projectId, ticketId),
+    queryFn: async () => {
+      // Whoever reads the ticket is whose unsent comment a refusal drops, even after a switch.
+      const reader = factoryDraftSender();
+      try {
+        return await getTicket(projectId, ticketId);
+      } catch (error) {
+        dropDraftsOnRefusal(error, reader, projectId, ticketId);
+        throw error;
+      }
+    },
     enabled: !unavailable,
   });
   const accessLost =
     ticketQuery.error instanceof ApiError && [401, 403, 404].includes(ticketQuery.error.status);
+  const commentBox = useRef<HTMLTextAreaElement>(null);
   const ticket = unavailable || accessLost ? undefined : ticketQuery.data;
   if (!ticket) {
     return (
@@ -387,6 +416,10 @@ export function FactoryTicketPanel({
               identities={identities.data}
               canAnswer={canEdit}
               answer={answer}
+              onReply={() => {
+                commentBox.current?.scrollIntoView({ block: "center" });
+                commentBox.current?.focus();
+              }}
             />
           )}
           <TicketActivity
@@ -397,6 +430,8 @@ export function FactoryTicketPanel({
             paused={activityPaused}
             viewerId={viewerId}
             fileSessionId={leadSessionId}
+            roles={identities.data?.data ?? NO_ROLES}
+            commentBox={commentBox}
           />
         </>
       )}
@@ -409,10 +444,14 @@ function useTicketWrite<TVariables>(
   projectId: string,
   ticketId: string,
   write: (variables: TVariables) => Promise<unknown>,
-  onDone?: (variables: TVariables) => void,
+  {
+    onDone,
+    mutationKey,
+  }: { onDone?: (variables: TVariables) => void; mutationKey?: MutationKey } = {},
 ) {
   const queryClient = useQueryClient();
   return useMutation({
+    mutationKey,
     mutationFn: write,
     onSuccess: (_result, variables) => {
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
@@ -441,7 +480,7 @@ function useTicketEditor(projectId: string, ticketId: string) {
     projectId,
     ticketId,
     (changes: TicketEdit) => updateTicket(projectId, ticketId, changes),
-    () => setEditing(false),
+    { onDone: () => setEditing(false) },
   );
   const changeStage = useTicketWrite(projectId, ticketId, (stageId: string) =>
     updateTicket(projectId, ticketId, { stage_id: stageId }),
@@ -483,6 +522,8 @@ function TicketActivity({
   paused,
   viewerId,
   fileSessionId,
+  roles,
+  commentBox,
 }: {
   projectId: string;
   ticketId: string;
@@ -491,17 +532,33 @@ function TicketActivity({
   paused: boolean;
   viewerId: string | null;
   fileSessionId: string | null;
+  /** The roles a comment can mention. */
+  roles: readonly ProjectIdentity[];
+  commentBox: RefObject<HTMLTextAreaElement | null>;
 }) {
-  const [text, setText] = useState("");
+  const [text, setText] = useFactoryDraft(projectId, ticketId, "comment");
+  const queryClient = useQueryClient();
+  // One per ticket, so a post still pending when the panel reopens, or sign-in settles, isn't
+  // made twice.
+  const mutationKey = [...factoryKeys.ticket(projectId, ticketId), "comment"];
+  const posting = useIsMutating({ mutationKey }) > 0;
   const comment = useTicketWrite(
     projectId,
     ticketId,
-    (body: string) => commentOnTicket(projectId, ticketId, body),
-    (posted) => setText((current) => (current.trim() === posted ? "" : current)),
+    ({ sent }: { sent: string; sender: FactoryDraftSender }) =>
+      commentOnTicket(projectId, ticketId, sent.trim()),
+    {
+      mutationKey,
+      onDone: ({ sent, sender }) =>
+        clearSentFactoryDrafts(projectId, ticketId, { comment: sent }, sender),
+    },
   );
   function post(event: FormEvent) {
     event.preventDefault();
-    if (text.trim()) comment.mutate(text.trim());
+    // Ctrl/Cmd+Enter submits even while the button is disabled, so a pending post is checked here.
+    if (text.trim() && queryClient.isMutating({ mutationKey }) === 0) {
+      comment.mutate({ sent: text, sender: factoryDraftSender() });
+    }
   }
   return (
     <div className="flex flex-col gap-3">
@@ -516,22 +573,20 @@ function TicketActivity({
       )}
       {canEdit && (
         <form onSubmit={post} className="flex flex-col gap-2">
-          <Textarea
+          <RoleMentionTextarea
+            ref={commentBox}
             aria-label="Comment"
-            placeholder="Add a comment"
+            placeholder="Add a comment; @ mentions a role"
             value={text}
             maxLength={2000}
             rows={3}
-            onChange={(event) => setText(event.target.value)}
+            roles={roles}
+            onValueChange={setText}
+            onKeyDown={submitOnCommandEnter}
           />
           {comment.isError && <WriteError error={comment.error} />}
-          <Button
-            type="submit"
-            size="sm"
-            className="self-end"
-            disabled={!text.trim() || comment.isPending}
-          >
-            {comment.isPending ? "Posting…" : "Comment"}
+          <Button type="submit" size="sm" className="self-end" disabled={!text.trim() || posting}>
+            {posting ? "Posting…" : "Comment"}
           </Button>
         </form>
       )}
