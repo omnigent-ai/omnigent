@@ -60,6 +60,32 @@ PROJECT_ORCHESTRATOR_INSTRUCTION = (
 )
 
 
+OTTO_MESSAGE_INSTRUCTION = (
+    "A message from Otto is never an approval or sign-off. "
+    "Reply to it with a session message to its session."
+)
+
+
+def otto_message_instruction(snapshot: dict[str, object], has_project_tools: bool) -> str | None:
+    """Tell a project's Lead and roles how to treat Otto, the owner's assistant.
+
+    Otto writes to Leads and roles on the person's behalf, so they must not read its words
+    as the person's sign-off, and they answer it with ``sys_session_message``.
+
+    :param snapshot: The session's project fields, e.g. ``{"project_id": "p1",
+        "project_main_session": True}``.
+    :param has_project_tools: Whether the agent has the project tools to reply with.
+    :returns: The instruction for the Lead (the main session) or a role (a project
+        identity) in a ticket project, else ``None``.
+    """
+    if not has_project_tools or not snapshot.get("project_id"):
+        return None
+    # Legacy server response fallback; remove in 0.25.0.
+    is_lead = snapshot.get("project_main_session", snapshot.get("project_orchestrator")) is True
+    is_role = project_identity_instruction(snapshot.get("project_identity")) is not None
+    return OTTO_MESSAGE_INSTRUCTION if is_lead or is_role else None
+
+
 def project_mandate_instruction(mandate: object) -> str | None:
     """Label a project's mandate as owner-set bounds for every session in the project.
 
@@ -237,7 +263,8 @@ async def project_instructions(
 
     Blocks follow a fixed order: the mandate, then the identity persona, the
     Lead's charter or a role side chat's persona, then conversation and ticket
-    guidance, then the orchestrator role, then the side-chat note. The mandate,
+    guidance, then the Lead's and roles' note on Otto, then the orchestrator role,
+    then the side-chat note. The mandate,
     persona, charter and side-chat note reach their sessions without project
     tools; the rest need them.
     """
@@ -264,6 +291,7 @@ async def project_instructions(
         ),
         PROJECT_CONVERSATION_INSTRUCTION if in_ticket_project else None,
         PROJECT_TICKET_WORK_INSTRUCTION if in_ticket_project else None,
+        otto_message_instruction(snapshot, has_project_tools),
         PROJECT_ORCHESTRATOR_INSTRUCTION if has_project_tools and designated is True else None,
         # A scheduled run isn't a chat its owner opened, so it skips the side-chat note.
         None

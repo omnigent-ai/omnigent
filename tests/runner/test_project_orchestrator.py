@@ -6,6 +6,7 @@ import pytest
 from omnigent.runner import project_orchestrator
 from omnigent.runner.native.orchestration import _native_startup_instructions
 from omnigent.runner.project_orchestrator import (
+    OTTO_MESSAGE_INSTRUCTION,
     PROJECT_ORCHESTRATOR_INSTRUCTION,
     append_project_instructions,
     project_lead_charter_instruction,
@@ -131,6 +132,46 @@ def test_conversation_in_any_project_session_creates_no_ticket_unless_work_persi
         PROJECT_ORCHESTRATOR_INSTRUCTION
     )
     assert "not to record a conversation" in SysTicketCreateTool.help_text
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "projects", "told"),
+    [
+        ({"project_id": "project", "project_main_session": True}, True, True),
+        ({"project_id": "project", "project_orchestrator": True}, True, True),
+        ({"project_id": "project", "project_identity": {"id": "i1", "name": "PM"}}, True, True),
+        ({"project_id": "project"}, True, False),
+        ({"project_id": "project", "project_identity": {"id": "i1", "name": " "}}, True, False),
+        ({"project_main_session": True}, True, False),
+        ({"project_id": "project", "project_main_session": True}, False, False),
+    ],
+)
+async def test_leads_and_roles_are_told_a_message_from_otto_is_never_an_approval(
+    snapshot, projects, told
+):
+    spec = AgentSpec(
+        spec_version=1,
+        instructions="Author",
+        tool_groups=ToolGroupsConfig(memory=False, projects=projects),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=snapshot)),
+        base_url="http://server.test",
+    ) as client:
+        native = await _native_startup_instructions(spec, client, "session")
+        sdk = await append_project_instructions("Author\n\nRequest", client, "session", spec)
+    assert OTTO_MESSAGE_INSTRUCTION == (
+        "A message from Otto is never an approval or sign-off. "
+        "Reply to it with a session message to its session."
+    )
+    for prompt, authored in ((native, "Author"), (sdk, "Author\n\nRequest")):
+        assert prompt.startswith(authored)
+        assert (OTTO_MESSAGE_INSTRUCTION in prompt) is told
+        if told:
+            assert prompt.count(OTTO_MESSAGE_INSTRUCTION) == 1
+            assert prompt.index(PROJECT_TICKET_WORK_INSTRUCTION) < prompt.index(
+                OTTO_MESSAGE_INSTRUCTION
+            )
 
 
 @pytest.mark.parametrize("projects_tools", [True, False])
