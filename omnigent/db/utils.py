@@ -8,6 +8,7 @@ import logging
 import os
 import random
 import re
+import select
 import threading
 import time
 import uuid
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from sqlalchemy import Engine, create_engine, event, inspect, text
+from sqlalchemy import exc as sa_exc
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.exc import DBAPIError, NoSuchModuleError
 
@@ -342,11 +344,16 @@ def _create_engine(db_uri: str) -> Engine:
     pool_recycle = (
         _LAKEBASE_POOL_RECYCLE_SECONDS if token_provider else _SERVER_POOL_RECYCLE_SECONDS
     )
+    ping_idle_seconds = _env_float(PING_IDLE_SECONDS_ENV, _DEFAULT_PING_IDLE_SECONDS, minimum=0.0)
     engine_kwargs: dict[str, Any] = {
-        # Verify connections are alive before checking them out
-        # from the pool. Prevents "server has gone away" errors
-        # after idle periods.
-        "pool_pre_ping": True,
+        # Verify connections are alive before use. With a ping window (the
+        # default), _install_checkout_liveness pings only connections idle
+        # past it or whose socket shows the server closed or wrote to them;
+        # a zero window pings on every checkout.
+        "pool_pre_ping": ping_idle_seconds == 0,
+        # Reuse the most recently returned connection, so the busy ones stay
+        # inside the ping window and the rest age out to pool_recycle.
+        "pool_use_lifo": True,
         # Recycle connections older than this window. Prevents stale
         # connections when the database server restarts or closes idle
         # connections; in Lakebase token mode the shorter window also keeps
@@ -395,9 +402,70 @@ def _create_engine(db_uri: str) -> Engine:
                 f"if needed)."
             ) from exc
         raise
+    if ping_idle_seconds > 0:
+        _install_checkout_liveness(engine, ping_idle_seconds)
     if token_provider:
         _install_lakebase_token_refresh(engine, token_provider)
     return engine
+
+
+# How long a returned connection is trusted without a ping, if its socket is quiet.
+PING_IDLE_SECONDS_ENV = "OMNIGENT_DB_PING_IDLE_S"
+_DEFAULT_PING_IDLE_SECONDS = 10.0
+_RETURNED_AT_KEY = "omnigent_returned_at"
+
+
+def _install_checkout_liveness(engine: Engine, idle_seconds: float) -> None:
+    """Ping a pooled connection on checkout only when it may have gone away.
+
+    A connection returned within *idle_seconds* whose socket is quiet is used
+    without the ``SELECT 1`` round trip. A server that closes or terminates a
+    connection (a restart, ``pg_terminate_backend``) writes to or closes its
+    socket, which shows as readable here. Anything else is pinged as before, and
+    a failed ping retires the whole pool, as ``pool_pre_ping`` does.
+    """
+
+    @event.listens_for(engine, "checkin")
+    def _note_returned(dbapi_connection: Any, connection_record: Any) -> None:
+        if dbapi_connection is not None:
+            connection_record.info[_RETURNED_AT_KEY] = time.monotonic()
+
+    @event.listens_for(engine, "checkout")
+    def _check_alive(dbapi_connection: Any, connection_record: Any, _proxy: Any) -> None:
+        returned_at = connection_record.info.get(_RETURNED_AT_KEY)
+        if returned_at is None:
+            # Never returned yet: it was just connected, which the pool doesn't ping either.
+            return
+        if time.monotonic() - returned_at < idle_seconds and not _server_spoke(dbapi_connection):
+            return
+        try:
+            alive = engine.dialect.do_ping(dbapi_connection)
+        except engine.dialect.loaded_dbapi.Error as error:
+            if engine.dialect.is_disconnect(error, dbapi_connection, None):
+                raise sa_exc.InvalidatePoolError() from error
+            raise
+        if not alive:
+            raise sa_exc.InvalidatePoolError()
+
+
+def _server_spoke(dbapi_connection: Any) -> bool:
+    """Whether an idle connection's socket is readable or gone: the server closed or wrote to it.
+
+    ``True`` whenever that can't be told, so the caller pings.
+    """
+    if getattr(dbapi_connection, "closed", False) or getattr(dbapi_connection, "broken", False):
+        return True
+    poll = getattr(select, "poll", None)
+    if poll is None:
+        return True
+    try:
+        pgconn = getattr(dbapi_connection, "pgconn", None)
+        socket_fd = pgconn.socket if pgconn is not None else dbapi_connection.fileno()
+        poller = poll()
+        poller.register(socket_fd, select.POLLIN | select.POLLERR | select.POLLHUP)
+        return bool(poller.poll(0))
+    except Exception:  # noqa: BLE001 — a socket that can't be checked gets the ping
+        return True
 
 
 def _translate_missing_driver_error(db_uri: str, exc: ModuleNotFoundError) -> ModuleNotFoundError:

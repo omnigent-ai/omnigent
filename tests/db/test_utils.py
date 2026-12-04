@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+import sqlite3
+import time
+import types
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -60,40 +63,48 @@ def _clean_engine_cache() -> None:
     clear_engine_cache()
 
 
+@pytest.mark.parametrize(
+    ("ping_idle", "pre_ping", "window"),
+    [(None, False, 10.0), ("0", True, None), ("2.5", False, 2.5)],
+)
 def test_non_sqlite_engine_has_pool_settings(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, ping_idle: str | None, pre_ping: bool, window: float | None
 ) -> None:
     """
-    Non-SQLite engines must be created with pool_pre_ping=True and
-    pool_recycle=1800 to prevent stale/dead connections.
+    Non-SQLite engines check connections on checkout and recycle them after 1800 s.
+
+    By default a connection returned within the ping window is checked without a
+    round trip; ``OMNIGENT_DB_PING_IDLE_S=0`` pings on every checkout instead.
     """
+    from omnigent.db import utils
+
     captured_kwargs: dict[str, Any] = {}
+    installed: list[float] = []
     mock_engine = MagicMock()
 
     def _capturing_create_engine(uri: str, **kwargs: Any) -> MagicMock:
         captured_kwargs.update(kwargs)
         return mock_engine
 
+    monkeypatch.setattr("omnigent.db.utils.create_engine", _capturing_create_engine)
     monkeypatch.setattr(
-        "omnigent.db.utils.create_engine",
-        _capturing_create_engine,
+        utils, "_install_checkout_liveness", lambda engine, seconds: installed.append(seconds)
     )
     # Skip migrations -- we only care about engine creation kwargs.
-    monkeypatch.setattr(
-        "omnigent.db.utils._run_migrations",
-        lambda engine, db_uri: None,
-    )
+    monkeypatch.setattr("omnigent.db.utils._run_migrations", lambda engine, db_uri: None)
+    if ping_idle is None:
+        monkeypatch.delenv(utils.PING_IDLE_SECONDS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(utils.PING_IDLE_SECONDS_ENV, ping_idle)
 
     get_or_create_engine("postgresql://user:pass@localhost/testdb")
 
-    # pool_pre_ping=True prevents "server has gone away" errors
-    # after idle periods. Failure means dead connections won't be
-    # detected before checkout, causing intermittent query failures.
-    assert captured_kwargs.get("pool_pre_ping") is True
-
+    assert captured_kwargs.get("pool_pre_ping") is pre_ping
+    assert installed == ([] if window is None else [window])
+    # The busiest connections stay inside the ping window.
+    assert captured_kwargs.get("pool_use_lifo") is True
     # pool_recycle=1800 (30 min) prevents stale connections when
     # the database server restarts or closes idle connections.
-    # Failure means connections could persist indefinitely and break.
     assert captured_kwargs.get("pool_recycle") == 1800
 
 
@@ -119,6 +130,7 @@ def test_cockroachdb_engine_settings(monkeypatch: pytest.MonkeyPatch) -> None:
         return mock_engine
 
     monkeypatch.setattr(utils, "create_engine", capture)
+    monkeypatch.setattr(utils, "_install_checkout_liveness", lambda engine, seconds: None)
     engine = utils._create_engine("cockroachdb://root@host/db")
 
     assert engine is mock_engine
@@ -329,6 +341,7 @@ def test_paas_postgres_scheme_is_normalized_by_the_engine_factory(
         return MagicMock()
 
     monkeypatch.setattr(utils, "create_engine", capture)
+    monkeypatch.setattr(utils, "_install_checkout_liveness", lambda engine, seconds: None)
     utils._create_engine("postgres://user:secret@host:5432/db")
 
     assert captured["uri"] == "postgresql+psycopg://user:secret@host:5432/db"
@@ -1485,3 +1498,124 @@ def test_run_migrations_with_retry_rejects_bad_max_attempts() -> None:
     """max_attempts < 1 is a programming error, not a runtime retry."""
     with pytest.raises(ValueError, match="max_attempts"):
         run_migrations_with_retry("postgresql://x", max_attempts=0)
+
+
+def _counted_pings(engine: Any, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    pings: list[int] = []
+    real_ping = engine.dialect.do_ping
+
+    def counted(dbapi_connection: Any) -> bool:
+        pings.append(1)
+        return real_ping(dbapi_connection)
+
+    monkeypatch.setattr(engine.dialect, "do_ping", counted)
+    return pings
+
+
+def test_checkout_pings_only_an_idle_or_spoken_to_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fresh or just-returned, quiet connection skips the ping; anything else gets one."""
+    from sqlalchemy import create_engine as real_create_engine
+    from sqlalchemy import text as sql_text
+
+    from omnigent.db import utils
+
+    engine = real_create_engine(f"sqlite:///{tmp_path / 'ping.db'}", pool_size=1, max_overflow=0)
+    utils._install_checkout_liveness(engine, 30.0)
+    pings = _counted_pings(engine, monkeypatch)
+    spoke = [False]
+    monkeypatch.setattr(utils, "_server_spoke", lambda _connection: spoke[0])
+
+    def read() -> None:
+        with engine.connect() as connection:
+            connection.execute(sql_text("select 1"))
+
+    read()
+    assert pings == []  # just connected
+    read()
+    assert pings == []  # returned moments ago, socket quiet
+    spoke[0] = True
+    read()
+    assert pings == [1]  # the server wrote to or closed it
+    spoke[0] = False
+    clock = [time.monotonic() + 60]
+    monkeypatch.setattr(utils.time, "monotonic", lambda: clock[0])
+    read()
+    assert pings == [1, 1]  # idle past the window
+
+
+def test_a_failed_checkout_ping_retires_the_pool_and_reconnects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import create_engine as real_create_engine
+    from sqlalchemy import text as sql_text
+
+    from omnigent.db import utils
+
+    engine = real_create_engine(f"sqlite:///{tmp_path / 'gone.db'}", pool_size=1, max_overflow=0)
+    utils._install_checkout_liveness(engine, 30.0)
+    monkeypatch.setattr(utils, "_server_spoke", lambda _connection: True)
+    with engine.connect() as connection:
+        first = connection.connection.dbapi_connection
+    gone = [True]
+
+    def ping(_dbapi_connection: Any) -> bool:
+        if gone[0]:
+            gone[0] = False
+            raise sqlite3.OperationalError("server closed the connection")
+        return True
+
+    monkeypatch.setattr(engine.dialect, "do_ping", ping)
+    monkeypatch.setattr(engine.dialect, "is_disconnect", lambda *_args: True)
+    with engine.connect() as connection:
+        assert connection.execute(sql_text("select 1")).scalar() == 1
+        assert connection.connection.dbapi_connection is not first
+
+
+def test_server_spoke_reads_the_socket_without_a_round_trip() -> None:
+    import socket as socket_module
+
+    from omnigent.db import utils
+
+    ours, peer = socket_module.socketpair()
+    connection = types.SimpleNamespace(pgconn=types.SimpleNamespace(socket=ours.fileno()))
+    try:
+        assert utils._server_spoke(connection) is False
+        peer.sendall(b"E")  # an error or notice sent to an idle connection
+        assert utils._server_spoke(connection) is True
+        ours.recv(1)
+        assert utils._server_spoke(connection) is False
+        peer.close()  # the server closed it
+        assert utils._server_spoke(connection) is True
+    finally:
+        ours.close()
+    assert utils._server_spoke(types.SimpleNamespace(closed=True)) is True
+    assert utils._server_spoke(object()) is True  # can't tell, so ping
+
+
+def test_a_terminated_postgres_connection_is_replaced_without_an_error(db_uri: str) -> None:
+    """Postgres closes a terminated backend's socket, so the next checkout reconnects."""
+    from sqlalchemy import text as sql_text
+
+    if not db_uri.startswith(("postgresql", "cockroachdb")) or db_uri.startswith("cockroachdb"):
+        pytest.skip("needs Postgres")
+    from sqlalchemy import create_engine as real_create_engine
+    from sqlalchemy.pool import NullPool
+
+    engine = get_or_create_engine(db_uri)
+    with engine.connect() as connection:
+        before = connection.execute(sql_text("select pg_backend_pid()")).scalar()
+    # From outside the pool, so the pooled connection is the one terminated.
+    outside = real_create_engine(db_uri, poolclass=NullPool)
+    with outside.connect() as other:
+        other.execute(sql_text("select pg_terminate_backend(:pid)"), {"pid": before})
+        other.commit()
+    outside.dispose()
+    for _ in range(50):  # the server's close reaches the pooled socket asynchronously
+        time.sleep(0.02)
+        with engine.connect() as connection:
+            after = connection.execute(sql_text("select pg_backend_pid()")).scalar()
+        if after != before:
+            break
+    assert after != before
