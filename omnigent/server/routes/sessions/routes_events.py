@@ -1647,7 +1647,11 @@ def register_events_routes(
             body.type not in _RUNNER_SESSION_EVENT_TYPES and body.type not in _STOPPING_EVENT_TYPES
         )
         if starts_turn or body.type in _CHILD_REGISTRATION_EVENT_TYPES:
-            origin = getattr(request.state, "verified_agent_origin", None)
+            origin = (
+                getattr(request.state, "verified_agent_origin", None)
+                if isinstance(request, Request)
+                else None
+            )
             if (
                 isinstance(request, Request)
                 and ORCHESTRATION_SOURCE_HEADER in request.headers
