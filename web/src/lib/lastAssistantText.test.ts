@@ -3,10 +3,15 @@ import {
   extractAssistantText,
   extractErrorText,
   fetchLastAssistantText,
+  fetchPreviousAssistantMessage,
   latestOutput,
   leadingSentences,
   previewText,
 } from "./lastAssistantText";
+
+function okResponse(data: unknown[]): Response {
+  return { ok: true, json: async () => ({ data }) } as unknown as Response;
+}
 
 describe("extractAssistantText", () => {
   it("joins output_text blocks from an assistant message", () => {
@@ -171,10 +176,6 @@ describe("fetchLastAssistantText", () => {
     vi.unstubAllGlobals();
   });
 
-  function okResponse(data: unknown[]): Response {
-    return { ok: true, json: async () => ({ data }) } as unknown as Response;
-  }
-
   it("returns the first assistant text scanning newest-first", async () => {
     // order=desc: newest item first. A trailing tool call precedes the
     // assistant message; we should skip it and find the message.
@@ -220,5 +221,57 @@ describe("fetchLastAssistantText", () => {
     } finally {
       delete window.__OMNIGENT_BASE_PATH__;
     }
+  });
+});
+
+describe("fetchPreviousAssistantMessage", () => {
+  const fetchMock = vi.fn();
+
+  beforeEach(() => {
+    vi.stubGlobal("fetch", fetchMock);
+    fetchMock.mockReset();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const reply = (text: string) => ({
+    type: "message",
+    role: "assistant",
+    content: [{ type: "output_text", text }],
+  });
+
+  it("finds the reply behind more tool activity than the trailing window scans", async () => {
+    // A tool-heavy turn pushes the last reply past the notification path's
+    // 12-item trailing window; the board's scan must still reach it.
+    const toolRun = Array.from({ length: 60 }, (_, index) => ({
+      type: "function_call",
+      name: "Bash",
+      call_id: `call_${index}`,
+    }));
+    fetchMock.mockResolvedValue(okResponse([...toolRun, reply("Started the nested reviews.")]));
+    expect(await fetchPreviousAssistantMessage("conv_a")).toBe("Started the nested reviews.");
+    const url = fetchMock.mock.calls[0][0] as string;
+    expect(url).toContain("/v1/sessions/conv_a/items");
+    // The server filters to message items, so tool activity never consumes
+    // the scan window.
+    expect(url).toContain("type=message");
+    expect(url).toContain("order=desc");
+    expect(url).toContain("limit=50");
+  });
+
+  it("skips user messages to reach the newest assistant reply", async () => {
+    fetchMock.mockResolvedValue(
+      okResponse([
+        { type: "message", role: "user", content: [{ type: "input_text", text: "and next?" }] },
+        reply("Export queued for Friday."),
+      ]),
+    );
+    expect(await fetchPreviousAssistantMessage("conv_a")).toBe("Export queued for Friday.");
+  });
+
+  it("returns undefined on a non-ok response", async () => {
+    fetchMock.mockResolvedValue({ ok: false, status: 500 } as unknown as Response);
+    expect(await fetchPreviousAssistantMessage("conv_a")).toBeUndefined();
   });
 });

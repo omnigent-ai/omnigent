@@ -69,7 +69,7 @@ import {
 import { useViewerId } from "@/hooks/useViewerId";
 import { isSingleUserMode } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { fetchLastAssistantMessage, leadingSentences } from "@/lib/lastAssistantText";
+import { fetchPreviousAssistantMessage, leadingSentences } from "@/lib/lastAssistantText";
 import { Link } from "@/lib/routing";
 import { hasSessionDraft, useSessionDraftIds } from "@/lib/sessionDrafts";
 import { isSessionStoppable } from "@/lib/sessionStop";
@@ -675,9 +675,19 @@ function KanbanCardMenu({
  * per finished turn; a running turn keeps showing the previous response.
  */
 function useLastResponsePreview(conversation: Conversation): string | undefined {
+  // A mid-turn fetch can come back without a newer reply once tool activity
+  // outpaces the scan; the card keeps showing the reply it already had.
+  const lastResponseRef = useRef(new Map<string, string>());
   const { data } = useQuery({
     queryKey: ["kanban-last-response", conversation.id, conversation.updated_at],
-    queryFn: async () => (await fetchLastAssistantMessage(conversation.id)) ?? null,
+    queryFn: async () => {
+      const text = await fetchPreviousAssistantMessage(conversation.id);
+      if (text !== undefined) {
+        lastResponseRef.current.set(conversation.id, text);
+        return text;
+      }
+      return lastResponseRef.current.get(conversation.id) ?? null;
+    },
     staleTime: Infinity,
     placeholderData: keepPreviousData,
   });

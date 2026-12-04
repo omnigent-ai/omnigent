@@ -1,18 +1,19 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
-import { markConversationUnread } from "@/hooks/useUnseenConversations";
-import { fetchLastAssistantMessage } from "@/lib/lastAssistantText";
+import { isConversationUnseen, markConversationUnread } from "@/hooks/useUnseenConversations";
+import { fetchPreviousAssistantMessage } from "@/lib/lastAssistantText";
 import type * as LastAssistantText from "@/lib/lastAssistantText";
 import { statusBucket } from "@/shell/sidebarNav";
 import { KanbanCardBody } from "./ProjectKanbanBoard";
-import { kanbanColumns } from "./projectKanban";
+import { kanbanColumns, type KanbanCard } from "./projectKanban";
 
 vi.mock("@/lib/lastAssistantText", async (importOriginal) => ({
   ...(await importOriginal<typeof LastAssistantText>()),
   fetchLastAssistantMessage: vi.fn(async () => null),
+  fetchPreviousAssistantMessage: vi.fn(async () => null),
 }));
 
 afterEach(cleanup);
@@ -27,17 +28,31 @@ const session = (id: string, title: string, fields: Partial<Conversation>) =>
     labels: { "omnigent.last_task_error_at": String(fields.updated_at) },
     ...fields,
   }) as Conversation;
-const columnOf = (c: Conversation) => statusBucket(c, false, false);
+// The board's own classifier: the Unread lane comes from the browser's unread
+// marks, so a fixture must be marked unread to land there.
+const columnOf = (c: Conversation) =>
+  statusBucket(c, isConversationUnseen(c.id, c.updated_at, c.status), false);
 
-function renderCard(...members: Conversation[]) {
-  const card = [...kanbanColumns(members, columnOf).values()].flat()[0];
-  render(
-    <QueryClientProvider client={new QueryClient()}>
+const cardOf = (...members: Conversation[]): KanbanCard =>
+  [...kanbanColumns(members, columnOf).values()].flat()[0];
+
+function renderCardBody(
+  card: KanbanCard,
+  hideAwaitingTag = false,
+  queryClient = new QueryClient(),
+) {
+  return render(
+    <QueryClientProvider client={queryClient}>
       <TooltipProvider>
-        <KanbanCardBody card={card} />
+        <KanbanCardBody card={card} hideAwaitingTag={hideAwaitingTag} />
       </TooltipProvider>
     </QueryClientProvider>,
   );
+}
+
+function renderCard(...members: Conversation[]) {
+  const card = cardOf(...members);
+  renderCardBody(card);
   return card;
 }
 
@@ -78,49 +93,16 @@ describe("KanbanCardBody", () => {
     expect(screen.queryByTestId("kanban-card-nested-attention")).toBeNull();
   });
 
-  it("shows the last response on working cards, with the working dot in the unread dot's slot", async () => {
-    vi.mocked(fetchLastAssistantMessage).mockResolvedValueOnce(
-      "Fixed the flaky ordering test. Two more suites remain green.",
-    );
-    renderCard(session("head", "Ship the fix", { status: "running", updated_at: 100 }));
-    expect(await screen.findByTestId("kanban-card-response")).toHaveTextContent(
-      "Fixed the flaky ordering test.",
-    );
-    const dot = screen.getByRole("img", { name: "Session running" });
-    // The unread dot's slot: the state-badge span beside the title in the header row.
-    const slot = dot.parentElement!;
-    expect(slot).toHaveClass("shrink-0");
-    expect(screen.getByText("Ship the fix").parentElement).toContainElement(slot);
-    expect(screen.queryByRole("status", { name: "Working" })).toBeNull();
-  });
-
-  it("shows the last response on needs-attention cards", async () => {
-    vi.mocked(fetchLastAssistantMessage).mockResolvedValueOnce(
-      "The staging deploy needs a database approval.",
-    );
-    const card = renderCard(
-      session("head", "Approve the deploy", {
-        status: "running",
-        updated_at: 100,
-        pending_elicitations_count: 1,
-      }),
-    );
-    expect(card.column).toBe("Needs attention");
-    expect(await screen.findByTestId("kanban-card-response")).toHaveTextContent(
-      "The staging deploy needs a database approval.",
-    );
-    expect(screen.getByRole("img", { name: "1 approval prompt waiting" })).toBeVisible();
-  });
-
   const laneCases = [
     {
-      lane: "Working",
+      column: "Working",
       session: { id: "lane-working", status: "running", updated_at: 100 },
       badge: "Session running",
+      badgeVisible: true,
       markUnread: false,
     },
     {
-      lane: "Needs attention",
+      column: "Needs attention",
       session: {
         id: "lane-awaiting",
         status: "running",
@@ -128,47 +110,57 @@ describe("KanbanCardBody", () => {
         pending_elicitations_count: 1,
       },
       badge: "1 approval prompt waiting",
+      // The lane title already says it, so the board hides the awaiting tag.
+      badgeVisible: false,
       markUnread: false,
     },
     {
-      lane: "Needs attention",
+      column: "Needs attention",
       session: { id: "lane-failed", status: "failed", updated_at: 100 },
       badge: "Latest message is an error",
+      badgeVisible: true,
       markUnread: false,
     },
     {
-      lane: "Unread",
+      column: "Unread",
       session: { id: "lane-unread", status: "idle", updated_at: 100 },
       badge: "New messages",
+      badgeVisible: true,
       markUnread: true,
     },
     {
-      lane: "Done",
+      column: "Done",
       session: { id: "lane-done", status: "idle", updated_at: 100 },
       badge: null,
+      badgeVisible: false,
       markUnread: false,
     },
   ] as const;
 
   it.each(laneCases)(
-    "shows the last response on $lane cards and asks the session for it",
-    async ({ session: cardSession, badge, markUnread }) => {
+    "shows the last response on $column cards and asks the session for it",
+    async ({ column, session: cardSession, badge, badgeVisible, markUnread }) => {
       if (markUnread) markConversationUnread(cardSession.id, cardSession.updated_at);
-      vi.mocked(fetchLastAssistantMessage).mockResolvedValue("Found the stale status check.");
-      renderCard(session(cardSession.id, "Triage the report", cardSession));
+      vi.mocked(fetchPreviousAssistantMessage).mockResolvedValue("Found the stale status check.");
+      const card = cardOf(session(cardSession.id, "Triage the report", cardSession));
+      expect(card.column).toBe(column);
+      renderCardBody(card, column === "Needs attention");
       expect(await screen.findByTestId("kanban-card-response")).toHaveTextContent(
         "Found the stale status check.",
       );
-      expect(fetchLastAssistantMessage).toHaveBeenCalledWith(cardSession.id);
+      expect(fetchPreviousAssistantMessage).toHaveBeenCalledWith(cardSession.id);
       if (badge === null) {
         expect(screen.queryByTestId("session-state-badge")).toBeNull();
-      } else {
+      } else if (badgeVisible) {
         expect(screen.getByRole("img", { name: badge })).toBeVisible();
+      } else {
+        expect(screen.queryByRole("img", { name: badge })).toBeNull();
       }
     },
   );
 
-  it("renders the unread and working dots in the same header slot", () => {
+  it("renders the unread and working dots in the same header slot", async () => {
+    vi.mocked(fetchPreviousAssistantMessage).mockResolvedValue("Found the stale status check.");
     const badgeSlot = (badgeLabel: string, title: string) => {
       const dot = screen.getByRole("img", { name: badgeLabel });
       const slot = dot.parentElement as HTMLElement;
@@ -178,12 +170,49 @@ describe("KanbanCardBody", () => {
     };
 
     markConversationUnread("slot-unread", 100);
-    renderCard(session("slot-unread", "Review the export", { status: "idle", updated_at: 100 }));
+    renderCardBody(
+      cardOf(session("slot-unread", "Review the export", { status: "idle", updated_at: 100 })),
+    );
     const unreadSlot = badgeSlot("New messages", "Review the export");
     cleanup();
 
-    renderCard(session("slot-working", "Ship the fix", { status: "running", updated_at: 100 }));
+    renderCardBody(
+      cardOf(session("slot-working", "Ship the fix", { status: "running", updated_at: 100 })),
+    );
     const workingSlot = badgeSlot("Session running", "Ship the fix");
     expect(workingSlot).toEqual(unreadSlot);
+    // The body-level working indicator is gone; only the header dot remains.
+    expect(screen.queryByRole("status", { name: "Working" })).toBeNull();
+    expect(await screen.findByTestId("kanban-card-response")).toBeVisible();
+  });
+
+  it("keeps the shown response when a newer fetch comes back without one", async () => {
+    vi.mocked(fetchPreviousAssistantMessage)
+      .mockResolvedValueOnce("First reply. Second sentence.")
+      .mockResolvedValueOnce(undefined);
+    // Earlier tests in this file share the mock, so count this test's calls.
+    const callsBefore = vi.mocked(fetchPreviousAssistantMessage).mock.calls.length;
+    const queryClient = new QueryClient();
+    const view = renderCardBody(
+      cardOf(session("head", "Ship the fix", { status: "running", updated_at: 100 })),
+      false,
+      queryClient,
+    );
+    expect(await screen.findByTestId("kanban-card-response")).toHaveTextContent("First reply.");
+    // Mid-turn activity bumps updated_at and the refetch finds no newer reply;
+    // the card must keep the response it was already showing.
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <KanbanCardBody
+            card={cardOf(session("head", "Ship the fix", { status: "running", updated_at: 200 }))}
+          />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() =>
+      expect(fetchPreviousAssistantMessage).toHaveBeenCalledTimes(callsBefore + 2),
+    );
+    expect(screen.getByTestId("kanban-card-response")).toHaveTextContent("First reply.");
   });
 });
