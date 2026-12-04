@@ -36,20 +36,27 @@ These instructions authorize no deployment or production change.
 
 ## Singleton recipient reservations
 
-An event without room for a full manifest keeps its first recipient in a private
-beta document before any delivery attempt. The atomic reservation returns the
-existing recipient when another worker has already chosen one. Retries keep that
-recipient even after the configured router changes, and skip the notification if
-that recipient is gone. The document contains event identity and recipient only;
-it does not copy the event text. It expires one day after reservation, without
-renewal, and the event's existing 24-hour delivery deadline still applies.
+An event too large for a full frozen manifest reserves only its recipient in its
+core ticket-event envelope, under the existing private `notification_batch` key.
+The compact version-1 shape is `{"version": 1, "singleton": "<session id>"}`. It
+copies no event text and uses no beta storage. The event row lock freezes the
+first recipient and pending state together. Retries retain that recipient after a
+router change and skip if that session is gone. The stable input ID remains based
+on the event, and the original 24-hour event deadline does not change.
 
-Keep a worker capable of reading these recipient reservations until pending
-singletons have drained or been explicitly settled before downgrading the worker.
-An older intermediate writer can ignore the saved recipient and reroute a retry.
-This worker requirement does not change the compatible-reader floor above.
-Missing recipient metadata is never reconstructed from the current router: the
-notification stays pending until metadata recovers or the event expires.
+A compact reservation that still cannot fit, or is unreadable, is retried at the
+normal 30-second retry interval and skipped at the original event deadline. It is
+never delivered to a newly selected router without a durable recipient.
+
+The compatible-reader floor remains the release containing `df8a614f`: those
+readers hide the entire reserved key regardless of its contents. The compact
+shape is used only with `SINGLETON_PENDING`; ordinary batch manifests retain
+their existing version and author-only semantics. Older intermediate workers can
+ignore the compact recipient or expect the discarded beta reservation. Before a
+worker downgrade, fence writers and let a compact-aware worker drain or settle
+all pending singleton reservations. The existing fenced cleanup removes compact
+metadata too, after settlement. No beta document cleanup is required by this
+format, and no new table, column, index or code registry entry is introduced.
 
 ## Reservation expiry
 

@@ -1472,10 +1472,12 @@ async def test_digest_does_not_send_the_router_its_own_edits(
         kind="execution",
         actor=board.agent(project, worker).actor,
         payload={"text": "Reserved router activity"},
-        notification_state=ticket_store.NOTIFICATION_SINGLETON_PENDING,
+        notification_state=NOTIFICATION_DIGEST_PENDING,
     )
     assert reserved is not None
-    assert board.worker._singleton_recipient(reserved, router) == router
+    reserved = board.factory.tickets.reserve_notification_singleton(reserved, session_id=router)
+    assert reserved is not None
+    assert ticket_store.notification_singleton_recipient(reserved) == router
     await board.worker.run_pass()
     assert board.sent.to() == [router, router]
     assert "Reserved router activity" in board.sent.turns[-1].text
@@ -1694,6 +1696,12 @@ async def test_a_singleton_without_manifest_headroom_reuses_its_input_id(
     lead = board.lead(project)
     ticket = board.ticket(project)
     payload = {"text": base64.b64encode(random.Random(0).randbytes(16_000)).decode()}
+    monkeypatch.setattr(board.factory, "beta_ready", lambda: False)
+
+    def no_beta(_runtime):
+        raise AssertionError("core notifications must not access beta storage")
+
+    monkeypatch.setattr(type(board.factory), "beta", property(no_beta))
     event = board.factory.tickets.append_event(
         project.id, ticket, kind="created", actor=EventActor(user_id=OWNER), payload=payload
     )
@@ -1704,7 +1712,11 @@ async def test_a_singleton_without_manifest_headroom_reuses_its_input_id(
         board.states(project, ticket, "created")[-1] == ticket_store.NOTIFICATION_SINGLETON_PENDING
     )
     router = board.role(project, "Coordinator")
-    assert board.worker._singleton_recipient(event, router.active_session_id) == lead
+    reserved = board.factory.tickets.reserve_notification_singleton(
+        event, session_id=router.active_session_id
+    )
+    assert reserved is not None
+    assert ticket_store.notification_singleton_recipient(reserved) == lead
     settle = board.factory.tickets.set_notification_state
 
     def crash_after_accept(event, state, **options):
@@ -1743,25 +1755,57 @@ async def test_a_singleton_without_manifest_headroom_reuses_its_input_id(
     await second_replica.run_pass()
     assert board.sent.turns == before
 
-    expired = board.factory.tickets.append_event(
+    # Refused compact metadata is paced and cannot extend the original deadline.
+    pending = board.factory.tickets.append_event(
         project.id,
         ticket,
         kind="created",
         actor=EventActor(user_id=OWNER),
         payload=payload,
+    )
+    assert pending is not None
+    clock = [pending.created_at]
+    monkeypatch.setattr(second_replica, "_clock", lambda: clock[0])
+    attempts = 0
+
+    def refuse(*_args, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise ticket_store.TicketValueTooLargeError("compact metadata does not fit")
+
+    monkeypatch.setattr(board.factory.tickets, "reserve_notification_singleton", refuse)
+    await second_replica.run_pass()
+    await second_replica.run_pass()
+    assert attempts == 1 and board.sent.turns == before
+    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
+    await second_replica.run_pass()
+    assert board.states(project, ticket, "created")[-1] == NOTIFICATION_SKIPPED
+    assert attempts == 1 and board.sent.turns == before
+
+    damaged = board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="created",
+        actor=EventActor(user_id=OWNER),
+        payload={**payload, ticket_store.BATCH_PAYLOAD_KEY: {"version": 1, "singleton": 42}},
         notification_state=ticket_store.NOTIFICATION_SINGLETON_PENDING,
     )
-    assert expired is not None
+    assert damaged is not None
+    reads = 0
 
-    def unavailable(*_args, **_kwargs):
-        raise envelope.EnvelopeCipherUnavailableError("recipient unavailable")
+    read_recipient = notifications.notification_singleton_recipient
 
-    monkeypatch.setattr(board.factory.beta, "get_doc", unavailable)
-    monkeypatch.setattr(
-        second_replica,
-        "_clock",
-        lambda: expired.created_at + notifications.NO_ROUTER_MAX_AGE_SECONDS,
-    )
+    def unreadable(event):
+        nonlocal reads
+        reads += 1
+        return read_recipient(event)
+
+    monkeypatch.setattr(notifications, "notification_singleton_recipient", unreadable)
+    clock[0] = damaged.created_at
+    await second_replica.run_pass()
+    await second_replica.run_pass()
+    assert reads == 1 and board.sent.turns == before
+    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
     await second_replica.run_pass()
     assert board.states(project, ticket, "created")[-1] == NOTIFICATION_SKIPPED
     assert board.sent.turns == before

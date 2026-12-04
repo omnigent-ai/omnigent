@@ -381,6 +381,24 @@ def notification_batch(event: TicketEvent) -> NotificationBatch:
         raise EnvelopeDecodeError("invalid notification reservation") from exc
 
 
+def notification_singleton_recipient(event: TicketEvent) -> str | None:
+    """Read the compact recipient from the existing private reservation key."""
+    metadata = event.payload.get(BATCH_PAYLOAD_KEY)
+    if metadata is None:
+        return None
+    try:
+        recipient = metadata["singleton"]
+        if (
+            metadata["version"] != 1
+            or not isinstance(recipient, str)
+            or parse_id(recipient) != recipient
+        ):
+            raise ValueError("invalid singleton")
+        return recipient
+    except (KeyError, TypeError, ValueError) as exc:
+        raise EnvelopeDecodeError("invalid singleton notification reservation") from exc
+
+
 @dataclass(frozen=True)
 class TicketChange:
     """What one ticket write does, chosen from the ticket as locked.
@@ -1727,6 +1745,48 @@ class SqlAlchemyProjectTicketStore:
         return _sized(
             lambda: run_write_transaction(
                 self._session_immediate, "reserve_ticket_notification_batch", write
+            )
+        )
+
+    def reserve_notification_singleton(
+        self, event: TicketEvent, *, session_id: str
+    ) -> TicketEvent | None:
+        """Freeze one recipient and its pending state under the core event's row lock.
+
+        The compact manifest copies no event text. If it cannot fit, the write
+        rolls back and the worker retries only until the original event expires.
+        """
+        if current_workspace_id() != event.workspace_id:
+            raise EnvelopeWorkspaceError("notification reservation requires its workspace scope")
+        if not isinstance(session_id, str) or parse_id(session_id) != session_id:
+            raise TicketStoreError("invalid singleton recipient")
+
+        def write(session: Session) -> TicketEvent | None:
+            row = get_envelope_row(
+                session,
+                SqlProjectTicketEvent,
+                (event.workspace_id, event.project_id, event.ticket_id, event.id),
+                with_for_update=True,
+            )
+            if row is None or row.user_id != event.actor.user_id:
+                return None
+            if row.notification_state == NOTIFICATION_SINGLETON_PENDING:
+                reserved = _event(row, self._session_ids)
+                notification_singleton_recipient(reserved)
+                return reserved
+            if row.notification_state != NOTIFICATION_DIGEST_PENDING:
+                return None
+            row.payload = {
+                **row.payload,
+                BATCH_PAYLOAD_KEY: {"version": 1, "singleton": session_id},
+            }
+            row.notification_state = NOTIFICATION_SINGLETON_PENDING
+            flush_envelope_rows(session)
+            return _event(row, self._session_ids)
+
+        return _sized(
+            lambda: run_write_transaction(
+                self._session_immediate, "reserve_ticket_notification_singleton", write
             )
         )
 

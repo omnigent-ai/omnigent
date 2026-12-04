@@ -51,7 +51,6 @@ from omnigent.db.envelope import (
 from omnigent.factory.asks import ASK_EVENT, needs_human
 from omnigent.factory.assignees import ASSIGNEE_LABEL, assigned_identity
 from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
-from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
@@ -89,6 +88,7 @@ from omnigent.factory.ticket_store import (
     TicketEvent,
     TicketValueTooLargeError,
     notification_batch,
+    notification_singleton_recipient,
 )
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
@@ -421,7 +421,6 @@ class FactoryNotifications:
                     SQLAlchemyError,
                     EnvelopeDecodeError,
                     EnvelopeCipherUnavailableError,
-                    BetaStoreError,
                 ):
                     _logger.warning("Could not deliver a digest page (%d events)", len(digests))
                     again = True
@@ -505,6 +504,10 @@ class FactoryNotifications:
     ) -> bool:
         if not await asyncio.to_thread(self._batch_writes_enabled):
             return True
+        if len(events) == 1 and self._clock() < self._retry_at.get(
+            self._singleton_input_id(events[0]), 0
+        ):
+            return True
         try:
             batch = await asyncio.to_thread(
                 self._runtime.tickets.reserve_notification_batch,
@@ -520,84 +523,56 @@ class FactoryNotifications:
                     again |= await self._reserve_digest(project, part, session_id)
                 return again
             event = events[0]
-            recipient = await asyncio.to_thread(self._singleton_recipient, event, session_id)
-            if recipient is None:
+            try:
+                reserved = await asyncio.to_thread(
+                    self._runtime.tickets.reserve_notification_singleton,
+                    event,
+                    session_id=session_id,
+                )
+            except (
+                TicketValueTooLargeError,
+                SQLAlchemyError,
+                EnvelopeDecodeError,
+                EnvelopeCipherUnavailableError,
+            ):
+                self._defer_batch(self._singleton_input_id(event))
                 return True
-            reserved = await asyncio.to_thread(
-                self._runtime.tickets.set_notification_state,
-                event,
-                NOTIFICATION_SINGLETON_PENDING,
-                expected=NOTIFICATION_DIGEST_PENDING,
-            )
-            if not reserved:
+            if reserved is None:
                 return True
-            return await self._deliver_singleton(project, event)
+            return await self._deliver_singleton(project, reserved)
         if batch is None:
             return True
         return await self._deliver_batch(project, batch)
 
-    def _singleton_recipient(
-        self, event: TicketEvent, session_id: str | None = None
-    ) -> str | None:
-        """Reserve or read the first recipient, outside the event's size-limited payload."""
-        store = self._runtime.beta
-        key = f"r:{event.id}"
-        identity = {"ticket": event.ticket_id, "event": event.id, "author": event.actor.user_id}
-        if session_id is not None:
-            proposed = {"v": 1, **identity, "session": session_id}
-            reservation = store.reserve_doc(
-                event.project_id,
-                "notification_singleton",
-                key,
-                proposed,
-                marker=f"m:{event.id}",
-                limits=(),
-            )
-            if reservation is None:
-                return None
-            payload = proposed if reservation.created else reservation.existing or {}
-        else:
-            doc = store.get_doc(event.project_id, "notification_singleton", key)
-            if doc is None:
-                return None
-            payload = doc.payload
-        recipient = payload.get("session")
-        if (
-            payload.get("v") != 1
-            or any(payload.get(key) != value for key, value in identity.items())
-            or not isinstance(recipient, str)
-            or not recipient
-        ):
-            raise EnvelopeDecodeError("invalid singleton notification reservation")
-        return recipient
+    @staticmethod
+    def _singleton_input_id(event: TicketEvent) -> str:
+        key = f"factory-digest-singleton-v1:{event.workspace_id}:{event.project_id}:{event.id}"
+        return hashlib.sha256(key.encode()).hexdigest()[:32]
 
     async def _deliver_batch(self, project: Project, batch: NotificationBatch) -> bool:
         return await self._deliver_digest(project, batch, batch.input_id)
 
     async def _deliver_singleton(self, project: Project, event: TicketEvent) -> bool:
+        input_id = self._singleton_input_id(event)
+        expired = self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS
+        if not expired and self._clock() < self._retry_at.get(input_id, 0):
+            return True
         try:
-            recipient = await asyncio.to_thread(self._singleton_recipient, event)
-        except (
-            SQLAlchemyError,
-            EnvelopeDecodeError,
-            EnvelopeCipherUnavailableError,
-            BetaStoreError,
-        ):
-            if self._clock() - event.created_at < NO_ROUTER_MAX_AGE_SECONDS:
-                raise
+            recipient = notification_singleton_recipient(event)
+        except EnvelopeDecodeError:
             recipient = None
         if recipient is None:
-            # Missing old or unavailable metadata must never select another router.
-            if self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS:
+            if expired:
                 await asyncio.to_thread(
                     self._runtime.tickets.set_notification_state,
                     event,
                     NOTIFICATION_SKIPPED,
                     expected=NOTIFICATION_SINGLETON_PENDING,
                 )
+                self._retry_at.pop(input_id, None)
                 return False
+            self._defer_batch(input_id)
             return True
-        key = f"factory-digest-singleton-v1:{event.workspace_id}:{event.project_id}:{event.id}"
         batch = NotificationBatch(
             event.workspace_id,
             event.project_id,
@@ -607,9 +582,7 @@ class FactoryNotifications:
             ticket_batch_turn([event]),
             event.created_at,
         )
-        return await self._deliver_digest(
-            project, batch, hashlib.sha256(key.encode()).hexdigest()[:32], singleton=event
-        )
+        return await self._deliver_digest(project, batch, input_id, singleton=event)
 
     async def _settle_digest(
         self, batch: NotificationBatch, state: int, singleton: TicketEvent | None
