@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -66,7 +66,12 @@ export function FactoryProjectKpis({
     refetchOnReconnect: false,
   });
   const denied = kpis.error instanceof ApiError && [401, 403, 404].includes(kpis.error.status);
-  if (open && denied) setOpen(false);
+  useEffect(() => {
+    if (denied) {
+      setOpen(false);
+      setEditing(null);
+    }
+  }, [denied]);
   if (denied) return null;
   const current = kpis.data;
   return (
@@ -83,7 +88,10 @@ export function FactoryProjectKpis({
           KPIs · Beta
         </Button>
       </DialogTrigger>
-      <DialogContent showCloseButton={!busy} className="max-h-[85dvh] overflow-y-auto sm:max-w-2xl">
+      <DialogContent
+        showCloseButton={!busy}
+        className="@container/kpis max-h-[85dvh] overflow-y-auto sm:max-w-2xl"
+      >
         <DialogHeader>
           <DialogTitle>Project KPI definitions · Beta</DialogTitle>
           <DialogDescription>
@@ -108,16 +116,18 @@ export function FactoryProjectKpis({
             {current.kpis.length === 0 ? (
               <p className="text-sm text-muted-foreground">No KPI definitions yet.</p>
             ) : (
-              <ul className="grid gap-3 sm:grid-cols-2">
+              <ul className="grid gap-3 @lg/kpis:grid-cols-2">
                 {current.kpis.map((kpi) => (
                   <li key={kpi.name} className="space-y-2 rounded-lg border p-3">
                     <h3 className="font-medium wrap-break-word">{kpi.name}</h3>
                     <p className="text-sm text-muted-foreground">{kpi.why}</p>
-                    <p className="text-sm">{FACTORY_KPI_METRICS[kpi.metric].label}</p>
+                    <p className="text-sm">
+                      {FACTORY_KPI_METRICS[kpi.metric]?.label ?? kpi.metric}
+                    </p>
                     {kpi.target !== null && (
                       <p className="text-sm">
                         Target: {kpi.direction === "at_most" ? "At most" : "At least"}{" "}
-                        {kpi.target.toLocaleString()} {FACTORY_KPI_METRICS[kpi.metric].unit}
+                        {kpi.target.toLocaleString()} {FACTORY_KPI_METRICS[kpi.metric]?.unit ?? ""}
                       </p>
                     )}
                     {kpi.not_measured_reason && (
@@ -260,8 +270,9 @@ function KpiFields({
   onRemove: () => void;
 }) {
   const label = (name: string) => `KPI ${index + 1} ${name}`;
+  const metricInfo = FACTORY_KPI_METRICS[row.metric];
   return (
-    <fieldset disabled={disabled} className="grid gap-3 rounded-lg border p-3 sm:grid-cols-2">
+    <fieldset disabled={disabled} className="grid gap-3 rounded-lg border p-3 @lg/kpis:grid-cols-2">
       <legend className="px-1 text-sm font-medium">KPI {index + 1}</legend>
       <label className="space-y-1 text-sm">
         Name
@@ -281,7 +292,7 @@ function KpiFields({
           onValueChange={(metric) => onChange({ metric: metric as FactoryKpi["metric"] })}
         >
           <SelectTrigger className="w-full" aria-label={label("metric")}>
-            <SelectValue />
+            <SelectValue>{metricInfo?.label ?? row.metric}</SelectValue>
           </SelectTrigger>
           <SelectContent>
             {Object.entries(FACTORY_KPI_METRICS).map(([id, metric]) => (
@@ -292,7 +303,7 @@ function KpiFields({
           </SelectContent>
         </Select>
       </div>
-      <label className="space-y-1 text-sm sm:col-span-2">
+      <label className="space-y-1 text-sm @lg/kpis:col-span-2">
         Why it matters
         <Input
           aria-label={label("why it matters")}
@@ -303,7 +314,7 @@ function KpiFields({
         />
       </label>
       {row.metric === "none" && (
-        <label className="space-y-1 text-sm sm:col-span-2">
+        <label className="space-y-1 text-sm @lg/kpis:col-span-2">
           Why it is not measured yet
           <Input
             aria-label={label("reason it is not measured")}
@@ -335,7 +346,9 @@ function KpiFields({
       <label className="space-y-1 text-sm">
         {row.metric === "none"
           ? "Target (optional)"
-          : `Target (${FACTORY_KPI_METRICS[row.metric].unit})`}
+          : metricInfo?.unit
+            ? `Target (${metricInfo.unit})`
+            : "Target"}
         <Input
           aria-label={label("target")}
           type="number"
