@@ -1631,25 +1631,37 @@ def register_events_routes(
         )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
+        if body.type not in _STOPPING_EVENT_TYPES and has_level_cap(conv.labels):
+            try:
+                await refuse_running_capped_session(
+                    getattr(request.app.state, "factory", None), conv
+                )
+            except OmnigentError:
+                # Stop the live turn before refusing this report or input. The
+                # runner stop path surfaces a failure to stop rather than hiding it.
+                await _stop_session_via_runner(session_id, runner_router)
+                raise
         if body.type in _CHILD_REGISTRATION_EVENT_TYPES:
             refuse_capped_source(conv, "start other sessions")
         starts_turn = (
             body.type not in _RUNNER_SESSION_EVENT_TYPES and body.type not in _STOPPING_EVENT_TYPES
         )
         if starts_turn or body.type in _CHILD_REGISTRATION_EVENT_TYPES:
+            origin = getattr(request.state, "verified_agent_origin", None)
             if (
                 isinstance(request, Request)
                 and ORCHESTRATION_SOURCE_HEADER in request.headers
-                and level_caps_enabled_for(request, user_id)
+                and (origin is not None or level_caps_enabled_for(request, user_id))
             ):
-                origin = await asyncio.to_thread(
-                    resolve_agent_origin,
-                    request,
-                    owner=user_id,
-                    auth_provider=auth_provider,
-                    conversation_store=conversation_store,
-                    permission_store=permission_store,
-                )
+                if origin is None:
+                    origin = await asyncio.to_thread(
+                        resolve_agent_origin,
+                        request,
+                        owner=user_id,
+                        auth_provider=auth_provider,
+                        conversation_store=conversation_store,
+                        permission_store=permission_store,
+                    )
                 if origin.source is None:
                     raise OmnigentError(
                         "Session input requires a verified source session",
@@ -1657,9 +1669,6 @@ def register_events_routes(
                     )
                 if origin.source.id != conv.id:
                     refuse_capped_source(origin.source, "send messages to other sessions")
-        if starts_turn:
-            # Input would start or continue a turn; a runner's report or a stop wouldn't.
-            await refuse_running_capped_session(getattr(request.app.state, "factory", None), conv)
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)

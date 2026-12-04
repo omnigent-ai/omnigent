@@ -1199,10 +1199,10 @@ def create_scheduled_tasks_router(
             to verify the one the request names, if any.
         :raises OmnigentError: ``FORBIDDEN`` for a capped source session or runner.
         """
-        if not level_caps_enabled_for(request, owner):
+        origin = getattr(request.state, "verified_agent_origin", None)
+        if origin is None and not level_caps_enabled_for(request, owner):
             return
         if ORCHESTRATION_SOURCE_HEADER in request.headers:
-            origin = getattr(request.state, "verified_agent_origin", None)
             if origin is None:
                 origin = await asyncio.to_thread(
                     resolve_agent_origin,

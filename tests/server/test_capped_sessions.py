@@ -1167,3 +1167,55 @@ async def test_without_a_cap_sessions_run_as_before_while_factory_is_off(
         await app.state.session_inputs.shutdown()
         await runner.aclose()
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
+
+
+@pytest.mark.parametrize("off", ["server", "owner"])
+async def test_a_capped_report_stops_the_turn_after_factory_is_disabled(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    off: str,
+) -> None:
+    client = client_for("factory")
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    capped = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+    session_id, _token = _session_of(capped)
+    store = SqlAlchemyConversationStore(db_uri)
+    app, forwarded, runner = _deliveries(client, capped, monkeypatch)
+    factory = app.state.factory
+    owner_reads: list[str] = []
+    get_owner = factory._session_owner
+
+    def owner(session: Any) -> str | None:
+        owner_reads.append(session.id)
+        return get_owner(session)
+
+    monkeypatch.setattr(factory, "_session_owner", owner)
+    try:
+        started = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json=_message("Start the capped turn"),
+            headers=HEADERS,
+        )
+        assert started.status_code == 202, started.text
+        await poll_until_async(
+            lambda: "Start the capped turn" in json.dumps(forwarded), timeout_s=5
+        )
+        _turn_factory(client, factory, off)
+        before = store.get_conversation(session_id)
+        items = store.list_items(session_id).data
+        owner_reads.clear()
+        report = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "external_background_work", "data": {"running": True}},
+            headers=_runner_of(capped),
+        )
+        assert report.status_code == 409, report.text
+        assert {"type": "stop_session"} in forwarded
+        assert store.get_conversation(session_id).labels == before.labels
+        assert store.list_items(session_id).data == items
+        assert owner_reads == ([session_id] if off == "owner" else [])
+    finally:
+        app.state.factory = factory
+        await app.state.session_inputs.shutdown()
+        await runner.aclose()

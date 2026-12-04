@@ -5676,17 +5676,19 @@ def register_core_routes(
             refuse_capped_source(
                 source, "start side chats" if body.side_chat else "be forked into a new session"
             )
-        if ORCHESTRATION_SOURCE_HEADER in request.headers and level_caps_enabled_for(
-            request, user_id
+        origin = getattr(request.state, "verified_agent_origin", None)
+        if ORCHESTRATION_SOURCE_HEADER in request.headers and (
+            origin is not None or level_caps_enabled_for(request, user_id)
         ):
-            origin = await asyncio.to_thread(
-                resolve_agent_origin,
-                request,
-                owner=user_id,
-                auth_provider=auth_provider,
-                conversation_store=conversation_store,
-                permission_store=permission_store,
-            )
+            if origin is None:
+                origin = await asyncio.to_thread(
+                    resolve_agent_origin,
+                    request,
+                    owner=user_id,
+                    auth_provider=auth_provider,
+                    conversation_store=conversation_store,
+                    permission_store=permission_store,
+                )
             if origin.source is None:
                 raise OmnigentError(
                     "Session creation requires a verified source session", code=ErrorCode.FORBIDDEN

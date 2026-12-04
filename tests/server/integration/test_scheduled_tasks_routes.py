@@ -9974,3 +9974,47 @@ async def test_uncertain_loop_activation_is_reported_and_can_be_stopped(
     stopped = await auth_client.delete(url, params={"origin": "loop"}, headers=_headers())
     assert stopped.json() == {"timer_id": timer_id, "status": "cancelled"}
     assert tasks.get(timer_id) is None
+
+
+@pytest.mark.parametrize("off", ["server", "owner"])
+@pytest.mark.parametrize("mutation", ["create", "update"])
+async def test_verified_capped_automation_mutations_stay_refused_after_disable(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    off: str,
+    mutation: str,
+) -> None:
+    from tests.server.test_factory_feature_gate import _AllowlistFlags
+
+    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source_id = _session_with_history(db_uri)
+    token = "disabled-capped-agent"
+    conversations.set_runner_id(source_id, token_bound_runner_id(token))
+    conversations.set_labels(source_id, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    made = await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    assert made.status_code == 200, made.text
+    task_id = made.json()["id"]
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    before = tasks.list()
+    headers = {
+        **_headers(),
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+        ORCHESTRATION_SOURCE_HEADER: source_id,
+    }
+    valid = await auth_client.get(f"/v1/sessions/{source_id}", headers=headers)
+    assert valid.status_code == 200, valid.text
+    auth_app.state.feature_flags = (
+        _AllowlistFlags() if off == "owner" else resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    )
+    if mutation == "create":
+        response = await auth_client.post(
+            "/v1/scheduled-tasks", json=_create_body(), headers=headers
+        )
+    else:
+        response = await auth_client.patch(
+            f"/v1/scheduled-tasks/{task_id}", json={"state": "paused"}, headers=headers
+        )
+    assert response.status_code == 403 and "level cap" in response.text, response.text
+    assert tasks.list() == before
