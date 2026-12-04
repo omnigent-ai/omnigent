@@ -47,16 +47,21 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import EventActor, Page
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.session_pull_requests import parse_reports
-from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.stores.project_store.access import DefaultProjectAccessProvider
-from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.session_pull_request_store import (
     FetchedState,
     SessionPullRequestStore,
 )
 from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
-from tests.factory._beta_helpers import COUNTS, URL, FakeClock, _docs, _project, _session
+from tests.factory._beta_helpers import (
+    COUNTS,
+    URL,
+    FakeClock,
+    _docs,
+    _project,
+    _session,
+    opt_in_runtime,
+)
 
 SHA = "a" * 40
 
@@ -65,17 +70,8 @@ SHA = "a" * 40
 def runtime(
     db_uri: str, store: SqlAlchemyBetaFactoryStore, project: str
 ) -> Iterator[FactoryRuntime]:
-    SqlAlchemyProjectStore(db_uri).create(project, "PR board", None)
-    factory = FactoryRuntime(
-        db_uri,
-        enabled_for=lambda _: True,
-        access_provider=DefaultProjectAccessProvider(),
-        conversation_store=SqlAlchemyConversationStore(db_uri),
-    )
-    factory.settings.update(project, actor_user_id=None, changes={"enabled": True})
-    factory._stores["beta"] = store
-    yield factory
-    factory.close()
+    with opt_in_runtime(db_uri, project, store) as factory:
+        yield factory
 
 
 def _ticket(

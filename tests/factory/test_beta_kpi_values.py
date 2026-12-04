@@ -32,11 +32,8 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import EventActor
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
-from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.stores.project_store.access import DefaultProjectAccessProvider
-from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.db.test_envelope import _BatchCipher
-from tests.factory._beta_helpers import FakeClock
+from tests.factory._beta_helpers import FakeClock, opt_in_runtime
 
 NOW = 1_800_000_000
 TODAY = day_of(NOW)
@@ -58,17 +55,8 @@ REFRESH = {
 def runtime(
     db_uri: str, project: str, store: SqlAlchemyBetaFactoryStore
 ) -> Iterator[FactoryRuntime]:
-    SqlAlchemyProjectStore(db_uri).create(project, "KPI values", None)
-    factory = FactoryRuntime(
-        db_uri,
-        enabled_for=lambda _: True,
-        access_provider=DefaultProjectAccessProvider(),
-        conversation_store=SqlAlchemyConversationStore(db_uri),
-    )
-    factory.settings.update(project, actor_user_id=None, changes={"enabled": True})
-    factory._stores["beta"] = store
-    yield factory
-    factory.close()
+    with opt_in_runtime(db_uri, project, store) as factory:
+        yield factory
 
 
 def define(
@@ -225,7 +213,7 @@ def test_nearest_rank_and_empty_samples(
     assert values(runtime, project, days=1, now=NOW)["kpis"][0]["status"] == "no_data"
 
 
-@pytest.mark.parametrize("change", ["stable", "pending", "replaced", "legacy", "invalid"])
+@pytest.mark.parametrize("change", ["stable", "pending", "replaced", "legacy", "invalid", "gate"])
 def test_merged_snapshot_excludes_undated_and_unfinished_refresh(
     runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -244,6 +232,11 @@ def test_merged_snapshot_excludes_undated_and_unfinished_refresh(
     read = runtime.beta.list_docs
 
     def interleaved(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("kind") == "merged_prs" and change == "gate":
+            # The cached gate reopens before a second marker read could notice it.
+            with monkeypatch.context() as patch:
+                patch.setattr(runtime.beta, "_gate", lambda _: False)
+                return read(*args, **kwargs)
         if kwargs.get("kind") == "merged_prs" and change in {"pending", "replaced"}:
             # Replacement can complete in the same second; only its generation differs.
             runtime.beta.put_doc(
@@ -256,6 +249,12 @@ def test_merged_snapshot_excludes_undated_and_unfinished_refresh(
         return read(*args, **kwargs)
 
     monkeypatch.setattr(runtime.beta, "list_docs", interleaved)
+    if change == "gate":
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            values(runtime, project, now=NOW)
+        marker_doc = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh")
+        assert marker_doc is not None and marker_doc.payload["complete"] is True
+        return
     result = values(runtime, project, now=NOW)
     row = result["kpis"][0]
     if change == "stable":

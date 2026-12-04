@@ -173,6 +173,7 @@ def _refresh_marker(
         skipped=skipped,
         project_id=project,
         kind="merged_prs_refresh",
+        require_enabled=True,
     )
     status = pr_metrics._refresh_status(markers[0]) if markers else None
     if markers and status is None:
@@ -409,6 +410,7 @@ def values(
                 skipped=skipped,
                 project_id=project,
                 kind="merged_prs",
+                require_enabled=True,
             )
             latest = _refresh_marker(runtime, project, skipped)
             if (
