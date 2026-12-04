@@ -43,6 +43,8 @@ from omnigent.factory.beta.store import (
 )
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import DONE, project_stages
+from omnigent.git_providers import EnvInstances
+from omnigent.git_providers.github import PROVIDER as GITHUB_PROVIDER
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.session_pull_requests import open_store
 from omnigent.stores.session_pull_request_store import _RELATIONSHIP_RANK
@@ -64,13 +66,19 @@ _PR_PATH = re.compile(
 
 
 def canonical_pr_url(url: str) -> str:
-    """Lowercase the scheme and host, and discard query, fragment and PR subpages."""
+    """Normalize recognized GitHub PRs, preserving repository case on other hosts."""
     match = re.fullmatch(r"(https?)://([^/?#]+)([^?#]*)(?:[?#].*)?", url.strip(), re.I)
     if match is None:
         raise BetaStoreError("A PR output must have an HTTP or HTTPS URL")
     path = match[3]
     pr = _PR_PATH.match(path)
-    return f"{match[1].lower()}://{match[2].lower()}{(pr[0] if pr else path).rstrip('/')}"
+    canonical = f"{match[1].lower()}://{match[2].lower()}{(pr[0] if pr else path).rstrip('/')}"
+    instances = EnvInstances()
+    if GITHUB_PROVIDER.matches_host(match[2].lower(), instances):
+        parsed = GITHUB_PROVIDER.parse_pr_url(canonical, instances)
+        if parsed is not None:
+            return parsed.url
+    return canonical
 
 
 def pr_key(url: str) -> str:
@@ -189,15 +197,17 @@ def derive(runtime: "FactoryRuntime", project: "Project") -> dict[str, dict[str,
     }
 
 
-def _stored(runtime: "FactoryRuntime", project_id: str) -> dict[str, Doc]:
-    docs = {}
+def _stored(runtime: "FactoryRuntime", project_id: str) -> tuple[dict[str, Doc], set[bytes]]:
+    docs: dict[str, Doc] = {}
+    raw_keys: set[bytes] = set()
     cursor = None
     for _ in range(DOC_KINDS["merged_prs"].cap // PAGE_MAX + 1):
         page = runtime.beta.list_docs(project_id, "merged_prs", after=cursor, limit=PAGE_MAX)
         docs.update((doc.key, doc) for doc in page.items)
+        raw_keys.update(page.raw_keys)
         cursor = page.next_cursor
         if cursor is None:
-            return docs
+            return docs, raw_keys
     raise BetaCapError("merged_prs", DOC_KINDS["merged_prs"].cap)
 
 
@@ -238,10 +248,11 @@ def _refresh(
     pending = {"v": 1, "complete": False, "generation": generation}
     if not store.put_doc(project_id, "merged_prs_refresh", "refresh", pending):
         raise BetaStoreError("Factory is off for this project")
-    wanted, stored = derive(runtime, project), _stored(runtime, project_id)
-    for key in sorted(stored.keys() - wanted.keys()):
+    wanted = derive(runtime, project)
+    stored, raw_keys = _stored(runtime, project_id)
+    for key in sorted(raw_keys - {key.encode() for key in wanted}):
         check()
-        store.delete_doc(project_id, "merged_prs", key)
+        store.delete_doc_by_raw_key(project_id, "merged_prs", key)
     for key, payload in sorted(wanted.items()):
         check()
         if key not in stored or stored[key].payload != payload:

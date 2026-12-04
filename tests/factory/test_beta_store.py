@@ -142,6 +142,22 @@ def test_document_caps_count_new_keys_exactly(
         store.put_doc(project, "note", "k5", {"v": 1})
     assert store.delete_doc(project, "note", "k0") is True
     assert store.put_doc(project, "note", "k5", {"v": 1}) is True
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(
+                SqlBetaFactoryDoc.workspace_id == 0,
+                SqlBetaFactoryDoc.project_id == project,
+                SqlBetaFactoryDoc.kind == 901,
+                SqlBetaFactoryDoc.doc_key == b"k1",
+            )
+            .values(doc_key=b"bad\xff", payload={"text": "no version"})
+        )
+    page = store.list_docs(project, "note")
+    assert page.unreadable == 1 and b"bad\xff" in page.raw_keys
+    assert store.delete_doc_by_raw_key(project, "note", b"bad\xff") is True
+    assert store.delete_doc_by_raw_key(project, "note", b"bad\xff") is False
+    assert store.put_doc(project, "note", "k6", {"v": 1}) is True
     assert store.put_doc(uuid.uuid4().hex, "note", "k6", {"v": 1}) is True
 
     # Writers race new keys past the cap of 5, and on an empty project they also
@@ -696,7 +712,9 @@ def test_reads_skip_payloads_they_cannot_open(
         [{"v": 1, "n": 1}],
     ]
     # Each page counts the rows it left out, so a caller can say that it did.
-    assert store.list_docs(project, "note", limit=len(docs)).unreadable == len(docs)
+    damaged = store.list_docs(project, "note", limit=len(docs))
+    assert damaged.unreadable == len(docs)
+    assert damaged.raw_keys == tuple(key for key, _ in docs)
     first_events = store.read_events(
         project, "usage", first_day=day, last_day=day, limit=len(payloads)
     )
@@ -722,6 +740,7 @@ def test_rows_are_scoped_to_their_workspace(
     with workspace_scope(2):
         assert store.get_doc(project, "note", "k") is None
         assert store.list_docs(project, "note").items == []
+        assert store.delete_doc_by_raw_key(project, "note", b"k") is False
         assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
         for index in range(5):
             assert store.put_doc(project, "note", f"k{index}", {"v": 1}) is True
@@ -796,6 +815,7 @@ def test_a_closed_gate_drops_every_call_without_a_query(
         assert store.get_doc(project, "note", "k") is None
         assert store.list_docs(project, "note").items == []
         assert store.delete_doc(project, "note", "k") is False
+        assert store.delete_doc_by_raw_key(project, "note", b"k") is False
         assert store.append_events(project, "usage", [{"v": 1}]) == 0
         assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
     assert statements == []

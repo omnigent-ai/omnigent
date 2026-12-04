@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections.abc import Iterator
 from dataclasses import replace
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 import sqlalchemy as sa
@@ -79,7 +81,9 @@ def _session(
     session = conversations.create_conversation(conversation_id=uuid.uuid4().hex)
     conversations.set_conversation_project(session.id, project)
     prs = SessionPullRequestStore(conversations.storage_location)
-    report = PullRequestReport(url, "github", "example.com", "team/repo", 7, relationship, 1, 2)
+    host = urlsplit(url).hostname
+    assert host is not None
+    report = PullRequestReport(url, "github", host, "team/repo", 7, relationship, 1, 2)
     prs.apply_report(
         session.id,
         [report],
@@ -119,22 +123,39 @@ def test_urls_are_canonicalized_without_changing_repository_case(suffix: str) ->
     assert pr_key(mixed_case + suffix) == pr_key(mixed_case) != pr_key(URL)
 
 
+@pytest.mark.parametrize("host", ["example.com", "github.com"])
 def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
-    runtime: FactoryRuntime, project: str
+    runtime: FactoryRuntime, project: str, host: str
 ) -> None:
-    attached = _session(runtime, project, URL + "/files", relationship="attached")
-    created = _session(runtime, project)
-    _session(runtime, project, URL + "8", state="OPEN")
-    first = _ticket(runtime, project)
-    second = _ticket(runtime, project, URL + "?tab=checks")
-    _ticket(runtime, project, URL + "9", done=False)
+    url = f"https://{host}/team/repo/pull/7"
+    output_url = url if host == "example.com" else f"https://{host}/Team/Repo/pull/7"
+    attached = _session(runtime, project, url + "/files", relationship="attached")
+    created = _session(runtime, project, url)
+    _session(runtime, project, url + "8", state="OPEN")
+    first = _ticket(runtime, project, output_url)
+    second = _ticket(runtime, project, output_url + "?tab=checks")
+    _ticket(runtime, project, url + "9", done=False)
     _ticket(runtime, project, None)
-    items = derive(runtime, _project(runtime, project))
-    assert set(items) == {pr_key(URL)}
-    item = items[pr_key(URL)]
+    entity = _project(runtime, project)
+    items = derive(runtime, entity)
+    assert set(items) == {pr_key(url)}
+    item = items[pr_key(url)]
+    assert item["url"] == url
     assert item["session_id"] == created != attached
     assert item["ticket_ids"] == sorted([first, second])
-    assert item["merged_at"] is not None
+    assert item["merged_at"] == min(
+        event.created_at
+        for ticket in (first, second)
+        for event in runtime.tickets.list_events(project, ticket).items
+        if event.kind == "updated" and event.payload.get("changes", {}).get("stage_id") == "done"
+    )
+    # Refresh also removes keys derived from the old case-sensitive identity.
+    old_key = hashlib.sha256(output_url.encode()).hexdigest()[:32]
+    runtime.beta.put_doc(project, "merged_prs", old_key, {"v": 1, "url": output_url})
+    assert refresh(runtime, entity)["count"] == 1
+    assert [doc.key for doc in runtime.beta.list_docs(project, "merged_prs").items] == [
+        pr_key(url)
+    ]
 
 
 def test_undated_session_prs_stay_undated_and_other_projects_and_workspaces_do_not_count(
@@ -175,7 +196,7 @@ def test_only_a_done_ticket_with_a_recorded_move_and_pr_output_counts(
 
 
 def test_refresh_replaces_stale_rows_and_keeps_a_marker(
-    runtime: FactoryRuntime, project: str, db_uri: str
+    runtime: FactoryRuntime, project: str, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     entity = _project(runtime, project)
     ticket = _ticket(runtime, project)
@@ -204,6 +225,36 @@ def test_refresh_replaces_stale_rows_and_keeps_a_marker(
     )
     assert refresh(runtime, entity)["count"] == 0
     assert runtime.beta.list_docs(project, "merged_prs").items == []
+
+    monkeypatch.setitem(
+        kinds.DOC_KINDS, "merged_prs", replace(kinds.DOC_KINDS["merged_prs"], cap=2)
+    )
+    tickets.update_ticket(
+        runtime, FactoryCaller(None, entity, LEVEL_MANAGE), ticket, stage_id="done"
+    )
+    stale = _ticket(runtime, project, URL + "8")
+    assert refresh(runtime, entity)["count"] == 2
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(
+                SqlBetaFactoryDoc.workspace_id == 0,
+                SqlBetaFactoryDoc.project_id == project,
+                SqlBetaFactoryDoc.kind == kinds.DOC_KINDS["merged_prs"].code,
+                SqlBetaFactoryDoc.doc_key == pr_key(URL + "8").encode(),
+            )
+            .values(payload={"url": URL + "8"})
+        )
+    tickets.update_ticket(
+        runtime, FactoryCaller(None, entity, LEVEL_MANAGE), stale, stage_id="open"
+    )
+    _ticket(runtime, project, URL + "9")
+    assert runtime.beta.list_docs(project, "merged_prs").unreadable == 1
+    assert refresh(runtime, entity)["complete"] is True
+    assert {doc.payload["url"] for doc in runtime.beta.list_docs(project, "merged_prs").items} == {
+        URL,
+        URL + "9",
+    }
 
 
 def test_rate_refusal_leaves_an_incomplete_marker_and_retry_skips_finished_writes(

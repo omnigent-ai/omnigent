@@ -264,11 +264,13 @@ class Page(Generic[_ItemT]):
     """One keyset page; pass ``next_cursor`` back as ``after``, ``None`` on the last.
 
     ``unreadable`` counts the rows in the page that couldn't be read and were left out.
+    Document pages also return all physical keys in ``raw_keys`` for reconciliation.
     """
 
     items: list[_ItemT]
     next_cursor: str | None = None
     unreadable: int = 0
+    raw_keys: tuple[bytes, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -763,7 +765,12 @@ class SqlAlchemyBetaFactoryStore:
             if (doc := self._doc(project, kind, row, payload)) is not None
         ]
         next_cursor = page[-1].doc_key.hex() if len(rows) > limit else None
-        return Page(docs, next_cursor, unreadable=len(page) - len(docs))
+        return Page(
+            docs,
+            next_cursor,
+            unreadable=len(page) - len(docs),
+            raw_keys=tuple(row.doc_key for row in page),
+        )
 
     def delete_doc(self, project_id: str, kind: str, key: str) -> bool:
         """Delete a document, freeing its place under the caps.
@@ -772,7 +779,20 @@ class SqlAlchemyBetaFactoryStore:
         """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
-        raw_key = _key(spec, key)
+        return self._delete_doc(project, spec, _key(spec, key))
+
+    def delete_doc_by_raw_key(self, project_id: str, kind: str, key: bytes) -> bool:
+        """Delete a physical key from ``list_docs``, including one that cannot be decoded."""
+        project = _project(project_id)
+        spec = _doc_kind(kind, project)
+        if not isinstance(key, bytes) or len(key) > BETA_FACTORY_DOC_KEY_MAX_BYTES:
+            raise BetaStoreError(
+                "a physical document key must be bytes no longer than "
+                f"{BETA_FACTORY_DOC_KEY_MAX_BYTES} bytes"
+            )
+        return self._delete_doc(project, spec, key)
+
+    def _delete_doc(self, project: str, spec: DocKind, raw_key: bytes) -> bool:
         if not self._gate(project):
             return False
         workspace = current_workspace_id()
