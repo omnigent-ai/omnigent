@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -135,17 +135,25 @@ describe("Factory ticket search results", () => {
 
   it("retries a failed refresh without treating it as pagination", async () => {
     const result = ticket("found", "Login issue", { field: "title", snippet: "" });
+    const refreshed = ticket("refreshed", "Refreshed login issue", {
+      field: "title",
+      snippet: "",
+    });
     vi.mocked(api.searchTickets)
       .mockResolvedValueOnce(page([result]))
       .mockRejectedValueOnce(new Error("unavailable"))
-      .mockResolvedValueOnce(page([result]));
+      .mockResolvedValueOnce(page([refreshed]));
     const { client } = view("login");
     expect(await screen.findByRole("link", { name: /Login issue/ })).toBeInTheDocument();
 
     await act(async () => client.invalidateQueries({ queryKey: api.factoryKeys.board("project") }));
     expect(await screen.findByText("Couldn’t refresh search results.")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Login issue/ })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findByText("1 matching ticket")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText("Couldn’t refresh search results.")).toBeNull());
+    expect(screen.getByText("1 matching ticket")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Refreshed login issue/ })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /^Login issue/ })).toBeNull();
     expect(api.searchTickets).toHaveBeenCalledTimes(3);
   });
 

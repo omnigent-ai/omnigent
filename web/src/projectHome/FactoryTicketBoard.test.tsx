@@ -2614,6 +2614,11 @@ describe("Factory board groups", () => {
     expect(screen.queryByRole("button", { name: "Group: Owner" })).toBeNull();
     expect(screen.getAllByRole("button", { name: "Team" })).toHaveLength(1);
     expect(screen.getAllByRole("button", { name: "Share" })).toHaveLength(1);
+
+    act(() => useProjectBoardSearchStore.getState().setQuery(""));
+    expect(await screen.findByRole("button", { name: "Group: Owner" })).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: "pat@example.com lane" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Ticket search results" })).toBeNull();
   });
 
   it("pages each cell on its own and starts every cell again when the grouping changes", async () => {
@@ -3503,11 +3508,13 @@ function serveStages({
   ticketStage,
   counts,
   opened = { stage_id: ticketStage },
+  searchResults = [],
 }: {
   stages: { id: string; name: string; is_complete: boolean; outcome: string | null }[];
   ticketStage: string;
   counts: Record<string, number>;
   opened?: Record<string, unknown>;
+  searchResults?: unknown[];
 }) {
   const project = `/v1/projects/${PROJECT_ID}`;
   const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
@@ -3527,7 +3534,7 @@ function serveStages({
         return [200, list(stage === ticketStage ? [ticket({ stage_id: ticketStage })] : [])];
       }
       if (path === `${project}/read-state`) return [200, list([])];
-      if (path === `${project}/tickets/search`) return [200, list([])];
+      if (path === `${project}/tickets/search`) return [200, list(searchResults)];
       if (path === `${project}/tickets/${TICKET_ID}` && method === "PATCH") {
         const move = body as { stage_id?: string };
         Object.assign(opened, move, move.stage_id === "open" && { completed_at: null });
@@ -3835,7 +3842,7 @@ describe("Factory board controls", () => {
   });
 
   // Two active and two end stages, with the ticket in Open.
-  const serveTwoEnds = () =>
+  const serveTwoEnds = (searchResults: unknown[] = []) =>
     serveStages({
       stages: [
         { id: "open", name: "Open", is_complete: false, outcome: null },
@@ -3845,6 +3852,7 @@ describe("Factory board controls", () => {
       ],
       ticketStage: "open",
       counts: { open: 1 },
+      searchResults,
     });
 
   /** A board *px* wide; 800 has room for three open lanes and a strip, not four lanes. */
@@ -3931,7 +3939,53 @@ describe("Factory board controls", () => {
     expect(await screen.findByRole("button", { name: /^Finished/ })).toHaveFocus();
   });
 
-  it("offers no lane collapse or drag while searching", async () => {
+  it("cleans up a drag when search replaces the board and restores lane controls", async () => {
+    const recorded = serveTwoEnds([
+      { ...ticket(), match: { field: "title", snippet: "Fix the login redirect" } },
+    ]);
+    renderHome(true, "/projects/Payments");
+    const open = await screen.findByRole("region", { name: "Open" });
+    const card = await within(open).findByRole("link", { name: /Fix the login redirect/ });
+    expect(await screen.findByRole("button", { name: /^Finished:/ })).toBeInTheDocument();
+    layOutLanes({ "factory-lane-working": [300, 0, 200, 600] });
+    await act(async () => {
+      fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
+      fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+    });
+    expect(card).toHaveClass("opacity-40");
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 340, clientY: 80 });
+    });
+    expect(screen.getByRole("region", { name: "Working" })).toHaveClass("ring-2");
+
+    act(() => useProjectBoardSearchStore.getState().setQuery("login"));
+    expect(
+      await screen.findByRole("region", { name: "Ticket search results" }),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Collapse Open" })).toBeNull());
+    await dragSettled();
+    fireEvent.click(screen.getByRole("link", { name: /Fix the login redirect/ }));
+    expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+
+    await act(async () => {
+      fireEvent.mouseUp(document, { clientX: 340, clientY: 80 });
+    });
+
+    act(() => useProjectBoardSearchStore.getState().setQuery(""));
+    const returned = await within(await screen.findByRole("region", { name: "Open" })).findByRole(
+      "link",
+      { name: /Fix the login redirect/ },
+    );
+    expect(returned).not.toHaveClass("opacity-40");
+    expect(screen.getAllByRole("link", { name: /Fix the login redirect/ })).toEqual([returned]);
+    expect(screen.getByRole("button", { name: "Collapse Open" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Finished:/ })).toBeInTheDocument();
+    expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Collapse Open" }));
+    expect(screen.getByRole("region", { name: "Open" })).toHaveAttribute("data-collapsed");
+  });
+
+  it("cancels a pending drag when search replaces the board", async () => {
     const recorded = serve({
       owned: true,
       level: LEVEL_EDIT,
@@ -3941,10 +3995,7 @@ describe("Factory board controls", () => {
               200,
               {
                 data: [
-                  {
-                    ...ticket(),
-                    match: { field: "description", snippet: "The login redirect is broken" },
-                  },
+                  { ...ticket(), match: { field: "title", snippet: "Fix the login redirect" } },
                 ],
                 next_cursor: null,
               },
@@ -3952,15 +4003,27 @@ describe("Factory board controls", () => {
           : undefined,
     });
     renderHome(true, "/projects/Payments");
-    await screen.findByRole("region", { name: "Open" });
-    act(() => useProjectBoardSearchStore.getState().setQuery("login"));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Collapse Open" })).toBeNull());
-    // The same drag that moves a card on the board leaves a search result where it is.
-    const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+    const open = await screen.findByRole("region", { name: "Open" });
+    const card = await within(open).findByRole("link", { name: /Fix the login redirect/ });
     layOutLanes();
-    await dragCardToDone(card);
+    await act(async () => {
+      fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
+    });
+
+    act(() => useProjectBoardSearchStore.getState().setQuery("login"));
+    expect(
+      await screen.findByRole("region", { name: "Ticket search results" }),
+    ).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+    });
+    await dragSettled();
+    fireEvent.click(screen.getByRole("link", { name: /Fix the login redirect/ }));
+    expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
     expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
-    act(() => useProjectBoardSearchStore.getState().setQuery(""));
+    await act(async () => {
+      fireEvent.mouseUp(document, { clientX: 30, clientY: 70 });
+    });
   });
 
   it("shows one stage at a time on phones, from tabs that remember the last one", async () => {

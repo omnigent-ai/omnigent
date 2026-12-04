@@ -22,4 +22,10 @@ describe("Factory search highlighting", () => {
     expect(factorySearchRanges("\u0264", "\ua7cb \u0264")).toEqual([{ start: 2, end: 3 }]);
     expect(factorySearchRanges("\u10d0", "\u1c90")).toEqual([{ start: 0, end: 1 }]);
   });
+
+  it("preserves source offsets after case-fold expansions and supplementary characters", () => {
+    expect(factorySearchRanges("strasse", "😀Straße")).toEqual([{ start: 2, end: 8 }]);
+    expect(factorySearchRanges("x", "ß😀x")).toEqual([{ start: 3, end: 4 }]);
+    expect(factorySearchRanges("𐐨", "𐐀")).toEqual([{ start: 0, end: 2 }]);
+  });
 });
