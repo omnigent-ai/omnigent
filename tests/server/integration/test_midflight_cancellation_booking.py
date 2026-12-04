@@ -2,34 +2,20 @@
 
 **Scenario:** a request handler is cancelled mid-flight (the shape a client
 disconnect / request teardown produces downstream) and lets a *bare*
-``CancelledError`` escape before any response is sent. Starlette's
-``BaseHTTPMiddleware`` runs the downstream app inside a child coroutine whose
-``except Exception`` guard does not catch ``CancelledError`` (a
-``BaseException``), so the child exits having sent nothing and captured no
-exception; ``call_next`` then hits ``anyio.EndOfStream`` and raises
-``RuntimeError("No response returned.")`` into the server's request-metrics
-middleware::
+``CancelledError`` escape before any response is sent, while the request
+itself is not being cancelled. Once, that surfaced through the catch-all
+exception handler as ``Unhandled exception: No response returned.`` — an
+UNKNOWN/BLOCKING 500 booked against the server for what is a benign
+client-gone teardown.
 
-    File ".../starlette/middleware/base.py", in call_next
-        message = await recv_stream.receive()
-    anyio.EndOfStream
-    ...
-    File ".../starlette/middleware/base.py", in call_next
-        raise RuntimeError("No response returned.")
-
-Unhandled, that surfaced through the catch-all exception handler as
-``Unhandled exception: No response returned.`` — an UNKNOWN/BLOCKING 500 booked
-against the server for what is a benign client-gone teardown.
-
-**Expected behavior (asserted here):** the ``_record_server_metrics``
-middleware absorbs that specific ``RuntimeError`` as a client-disconnect
-outcome — a 499 ("client closed request") response with no unhandled-exception
-error log — while a *genuine* handler exception still books as an unhandled
-500 ``internal_error``.
+**Expected behavior (asserted here):** the server's request-metrics
+middleware books it as a client-disconnect outcome — a 499 ("client closed
+request") response with no unhandled-exception error log — while a *genuine*
+handler exception still books as an unhandled 500 ``internal_error``.
 
 The fault routes are mounted on the **real** ``create_app`` ASGI stack, so the
-tests drive the genuine ``_record_server_metrics`` middleware and the genuine
-catch-all ``Exception`` handler.
+tests drive the genuine request-metrics middleware and the genuine catch-all
+``Exception`` handler.
 """
 
 from __future__ import annotations
@@ -64,9 +50,7 @@ def _build_fault_router() -> APIRouter:
     ``CancelledError`` escape before any response is produced — the
     downstream cancellation a client disconnect / request teardown injects
     into an in-flight handler. FastAPI never gets to serialize a response,
-    so the inner ASGI app under ``_record_server_metrics`` completes with
-    nothing sent and no ``Exception`` (``CancelledError`` is a
-    ``BaseException``).
+    so the app under the request-metrics middleware sends nothing.
 
     ``_BOOM_PATH`` raises a genuine ``RuntimeError`` — the unhandled-server-
     error shape that must keep booking as a 500.
@@ -128,10 +112,9 @@ async def test_midflight_cancellation_books_as_client_disconnect(
 ) -> None:
     """A cancelled in-flight handler yields a benign 499, not an unhandled 500.
 
-    The ``_record_server_metrics`` middleware must absorb the
-    ``RuntimeError("No response returned.")`` Starlette raises for a
-    cancelled downstream app instead of letting the catch-all handler log it
-    as ``Unhandled exception: No response returned.`` and answer 500.
+    The request-metrics middleware must answer a cancelled downstream app
+    itself instead of letting the catch-all handler log it as
+    ``Unhandled exception: No response returned.`` and answer 500.
     """
     app = _make_app(db_uri, tmp_path)
 
@@ -176,9 +159,9 @@ async def test_genuine_handler_error_still_books_as_unhandled_500(
 ) -> None:
     """A real handler exception keeps the unhandled-500 booking.
 
-    Guards the middleware's narrow catch: only the cancellation-shaped
-    ``RuntimeError("No response returned.")`` is absorbed; any other error
-    still flows to the catch-all handler and answers 500 ``internal_error``.
+    Guards the middleware's narrow catch: only the cancellation is absorbed;
+    any other error still flows to the catch-all handler and answers 500
+    ``internal_error``.
     """
     app = _make_app(db_uri, tmp_path)
 

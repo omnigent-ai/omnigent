@@ -34,6 +34,7 @@ import functools
 import logging
 import os
 import re
+import sys
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
@@ -432,14 +433,67 @@ def instrument_fastapi_app(app: FastAPI) -> None:
 
     :param app: FastAPI app instance to instrument.
     """
+    # The deployed app is instrumented by ``opentelemetry-instrument`` instead.
+    _remember_fastapi_span_routes()
     if not _fastapi_instrumentation_enabled():
         return
     try:
         from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
         FastAPIInstrumentor.instrument_app(app, server_request_hook=_fastapi_session_id_hook)
+        _remember_fastapi_span_routes()
     except Exception:
         _logger.exception("failed to initialize FastAPI OpenTelemetry instrumentation")
+
+
+_SPAN_ROUTE_MEMO_SIZE = 4096
+_SPAN_ROUTE_MEMO_ATTR = "_omnigent_span_route_memo"
+_SPAN_ROUTE_LOOKUP = "_get_route_details"
+
+
+def _remember_fastapi_span_routes() -> None:
+    """
+    Match each request path against the app's routes once to name its server span.
+
+    The FastAPI instrumentor names a server span by trying every route in the app on
+    every request. Its answer depends only on the routes and the scope's type, method,
+    root path and path, so one match serves each request that shares them. An app with
+    a host route, which matches on a header, keeps the match per request. A no-op until
+    the instrumentor is imported.
+    """
+    module = sys.modules.get("opentelemetry.instrumentation.fastapi")
+    lookup = getattr(module, _SPAN_ROUTE_LOOKUP, None)
+    if module is None or lookup is None or hasattr(lookup, "__wrapped__"):
+        return
+
+    @functools.wraps(lookup)
+    def remembered(scope: Any) -> str | None:
+        app = scope.get("app")
+        router = getattr(app, "router", None)
+        routes = getattr(router, "routes", None)
+        if routes is None:
+            return lookup(scope)
+        version = (id(routes), len(routes))
+        memo = getattr(router, _SPAN_ROUTE_MEMO_ATTR, None)
+        if memo is None or memo[0] != version:
+            from starlette.routing import Host
+
+            memo = (version, None if any(isinstance(route, Host) for route in routes) else {})
+            setattr(router, _SPAN_ROUTE_MEMO_ATTR, memo)
+        known: dict[Any, str | None] | None = memo[1]
+        if known is None:
+            return lookup(scope)
+        get = scope.get
+        key = (get("type"), get("method"), get("root_path", ""), get("path"))
+        if key in known:
+            return known[key]
+        route = lookup(scope)
+        if len(known) >= _SPAN_ROUTE_MEMO_SIZE:
+            known.clear()
+        known[key] = route
+        return route
+
+    setattr(module, _SPAN_ROUTE_LOOKUP, remembered)
 
 
 def _instrument_httpx() -> None:

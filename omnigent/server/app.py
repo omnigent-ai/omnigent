@@ -1,6 +1,7 @@
 """FastAPI application — main entry point for the omnigent server."""
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import logging
@@ -9,13 +10,13 @@ import os
 import re
 import tarfile
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from importlib import import_module
 from itertools import batched, groupby
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 import yaml
@@ -26,6 +27,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy.exc import StatementError
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
@@ -792,9 +794,8 @@ _POLLY_AGENT_NAME = "polly"
 _UNMATCHED_ROUTE_TEMPLATE = "<unmatched>"
 _SESSION_PATH_RE = re.compile(r"/v1/sessions/([^/]+)")
 
-# The exact message Starlette's BaseHTTPMiddleware.call_next raises when the
-# downstream app sent nothing and raised no Exception — which only a bare
-# CancelledError escaping a cancelled in-flight handler produces.
+# The message Starlette's BaseHTTPMiddleware.call_next raises when the downstream
+# app sent nothing and raised no Exception; a nested one still answers with it.
 _NO_RESPONSE_RETURNED = "No response returned."
 
 # Nginx's nonstandard "client closed request" status: the request was torn
@@ -889,21 +890,6 @@ _POLLY_BUNDLE_SOURCE = resolve_repo_symlink(Path(_examples_resources.__file__).p
 _PROACTIVE_BUNDLE_SOURCE = Path(_proactive_resources.__file__).parent / "bundle"
 
 
-class _FastAPICallNext(Protocol):
-    """
-    Protocol for FastAPI's middleware continuation callable.
-    """
-
-    def __call__(self, request: Request) -> Awaitable[Response]:
-        """
-        Execute the next middleware or route handler.
-
-        :param request: Incoming FastAPI request.
-        :returns: Awaitable that resolves to the downstream response.
-        """
-        ...
-
-
 class _WebSocketMetricsMiddleware:
     """
     ASGI middleware that tracks accepted WebSocket connections.
@@ -954,6 +940,143 @@ class _WebSocketMetricsMiddleware:
         finally:
             if counted:
                 self._metrics.websocket_disconnected()
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestStart:
+    """What the request bookkeeping noted before the handler ran."""
+
+    request: Request
+    request_id: str
+    operation: str
+    audit_route: str
+    audit_session_id: str | None
+    started_at: float
+
+
+def _final_body() -> Message:
+    return {"type": "http.response.body", "body": b"", "more_body": False}
+
+
+class _RequestMetricsMiddleware:
+    """
+    Plain-ASGI host for the per-request bookkeeping: metrics, audit events, the access log.
+
+    It sends the server what Starlette's ``BaseHTTPMiddleware`` sent, without that
+    middleware's task group and memory streams per request. The response start gains
+    ``X-Request-Id``; each non-empty body chunk goes on with ``more_body`` set and an empty
+    chunk ends the body, even when the handler fails mid-stream; and nothing sent after
+    that end reaches the server. *finish* runs when the response starts, before the
+    access-log line, in the context the handler started from, so attribution the handler
+    sets for its own logs never reaches the request's records. A handler that sends
+    nothing, or lets a bare ``CancelledError`` escape, gets the client-closed 499.
+
+    :param app: Downstream ASGI app.
+    :param begin: Records the request's start and returns what *finish* needs.
+    :param finish: Records the request's end given its status (``None`` when it failed
+        before responding) and whether it raised; returns its duration in seconds.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        begin: Callable[[Request], _RequestStart],
+        finish: Callable[[_RequestStart, int | None, bool, StatementTally | None], float],
+    ) -> None:
+        self._app = app
+        self._begin = begin
+        self._finish = finish
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        start = self._begin(Request(scope, receive))
+        context = contextvars.copy_context()
+        statement_tally: StatementTally | None = None
+        started = False
+        ended = False
+
+        def finish(status_code: int | None, failed: bool) -> None:
+            duration = context.run(self._finish, start, status_code, failed, statement_tally)
+            set_request_duration_for_access_log(duration)
+
+        async def relayed_receive() -> Message:
+            if ended:
+                return {"type": "http.disconnect"}
+            return await receive()
+
+        async def relayed_send(message: Message) -> None:
+            nonlocal started, ended
+            if ended:
+                return
+            if not started:
+                if message["type"] != "http.response.start":
+                    await send(message)
+                    return
+                started = True
+                finish(message["status"], False)
+                headers = MutableHeaders(raw=list(message.get("headers", [])))
+                headers["X-Request-Id"] = start.request_id
+                status, raw = message["status"], headers.raw
+                await send({"type": "http.response.start", "status": status, "headers": raw})
+                return
+            if message["type"] == "http.response.body":
+                if body := message.get("body", b""):
+                    await send({"type": "http.response.body", "body": body, "more_body": True})
+                if not message.get("more_body", False):
+                    ended = True
+                    await send(_final_body())
+                return
+            ended = message["type"] == "http.response.pathsend"
+            await send(message)
+
+        async def end_body() -> None:
+            nonlocal ended
+            if not ended:
+                ended = True
+                await send(_final_body())
+
+        try:
+            # The handler inherits the tally; the bookkeeping context above doesn't.
+            with tally_statements() as statement_tally:
+                await self._app(scope, relayed_receive, relayed_send)
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                if not started:
+                    finish(None, False)
+                raise
+            # A bare CancelledError escaped the handler; the request itself goes on.
+            if started:
+                await end_body()
+                return
+        except Exception as exc:
+            if started:
+                await end_body()
+                raise
+            if not (isinstance(exc, RuntimeError) and str(exc) == _NO_RESPONSE_RETURNED):
+                finish(None, True)
+                raise exc from exc.__cause__ or exc.__context__
+        if started:
+            await end_body()
+            return
+        # Torn down before responding (client disconnect / request teardown): a benign
+        # 499, not an unhandled 500.
+        request = start.request
+        context.run(
+            _logger.info,
+            "Request cancelled before a response was sent "
+            "(client disconnect / request teardown): %s %s",
+            request.method,
+            request.url.path,
+        )
+        finish(_HTTP_CLIENT_CLOSED_REQUEST, False)
+        response = Response(
+            status_code=_HTTP_CLIENT_CLOSED_REQUEST, headers={"X-Request-Id": start.request_id}
+        )
+        await response(scope, receive, send)
 
 
 def request_route_template_for_metrics(request: Request) -> str:
@@ -3286,11 +3409,7 @@ def create_app(
     if single_flight_enabled():
         app.add_middleware(PollSingleFlightMiddleware)
 
-    @app.middleware("http")
-    async def _record_server_metrics(
-        request: Request,
-        call_next: _FastAPICallNext,
-    ) -> Response:
+    def _begin_request(request: Request) -> _RequestStart:
         """
         Count each HTTP request and enrich access logs.
 
@@ -3300,9 +3419,7 @@ def create_app(
         formatter.
 
         :param request: Incoming FastAPI request, e.g. ``GET /health``.
-        :param call_next: FastAPI middleware continuation that executes
-            the matched route and returns its response.
-        :returns: The downstream route response.
+        :returns: What :func:`_finish_request` needs once the response starts.
         """
         request_id = new_request_id()
         request.state.audit_request_id = request_id
@@ -3358,142 +3475,133 @@ def create_app(
                 request_id=request_id,
                 **client_audit,
             )
+        return _RequestStart(
+            request=request,
+            request_id=request_id,
+            operation=operation,
+            audit_route=audit_route,
+            audit_session_id=audit_session_id,
+            started_at=server_metrics.request_started(),
+        )
 
-        failed = False
-        status_code: int | None = None
-        statement_tally: StatementTally | None = None
-        started_at = server_metrics.request_started()
-        try:
-            # The handler runs in a child context, which inherits the tally.
-            with tally_statements() as statement_tally:
-                response = await call_next(request)
-            status_code = response.status_code
-            response.headers["X-Request-Id"] = request_id
-            return response
-        except RuntimeError as exc:
-            if str(exc) != _NO_RESPONSE_RETURNED:
-                failed = True
-                raise
-            # The downstream app was cancelled mid-flight (client disconnect /
-            # request teardown) before sending anything: BaseHTTPMiddleware
-            # captures every Exception it raises, so an empty response stream
-            # means a bare CancelledError escaped. A client-gone teardown, not
-            # a server fault — book a benign 499 instead of letting the
-            # catch-all log it as an unhandled UNKNOWN 500.
-            status_code = _HTTP_CLIENT_CLOSED_REQUEST
-            _logger.info(
-                "Request cancelled before a response was sent "
-                "(client disconnect / request teardown): %s %s",
-                request.method,
-                request.url.path,
+    def _finish_request(
+        start: _RequestStart,
+        status_code: int | None,
+        failed: bool,
+        statement_tally: StatementTally | None,
+    ) -> float:
+        """
+        Record the request's end: metrics, the slow-request log and the audit end event.
+
+        :param start: What :func:`_begin_request` noted.
+        :param status_code: The response's status, or ``None`` when the handler
+            failed or was cancelled before responding.
+        :param failed: Whether the handler raised before responding.
+        :param statement_tally: The statements the handler ran so far.
+        :returns: The request's duration in seconds.
+        """
+        request = start.request
+        operation = start.operation
+        audit_route = start.audit_route
+        request_failed = failed or (status_code is not None and status_code >= 500)
+        duration_seconds = server_metrics.request_finished(
+            started_at=start.started_at,
+            failed=request_failed,
+        )
+        route = request_route_template_for_metrics(request)
+        slow_request_log.observe(
+            request.method,
+            route,
+            duration_seconds,
+            status_code,
+            in_flight=server_metrics.in_flight,
+            statements=statement_tally,
+        )
+        # Handler-attached attributes ride the end event. A handler that
+        # learns the session id mid-request (create_session, launch_runner —
+        # routes with no {session_id} path param) puts it in the bag; this runs
+        # in the context the handler started from, so a ContextVar it sets
+        # would not be visible here, but the bag is a shared dict, so it is.
+        # The bag's session_id becomes the row's column (not an attribute).
+        # Other reserved keys are dropped so a handler can never shadow an
+        # envelope field or collide with an _emit_audit_event argument
+        # (session_id / phase would raise TypeError).
+        _bag = current_request_audit_attrs()
+        if operation == "create_session":
+            creation_failed = failed or status_code is None or status_code >= 400
+            creation_log = _logger.error if creation_failed else _logger.info
+            creation_log(
+                "Session creation request finished",
+                extra=debug_event(
+                    "session_creation_failed" if creation_failed else "session_creation_accepted",
+                    session_id=_bag.get("session_id"),
+                    runner_id=_bag.get("runner_id"),
+                    operation="create",
+                    creation_kind=_bag.get("creation_kind", "unknown"),
+                    host_type=_bag.get("host_type", "unknown"),
+                    create_persistence_ms=_bag.get("create_persistence_ms"),
+                    create_identity_ms=_bag.get("create_identity_ms"),
+                    create_acl_ms=_bag.get("create_acl_ms"),
+                    create_host_launch_ms=_bag.get("create_host_launch_ms"),
+                    stage="create_request",
+                    status_code=status_code,
+                    error_code=(
+                        _bag.get("code")
+                        or (f"http_{status_code}" if status_code else "request_interrupted")
+                    )
+                    if creation_failed
+                    else None,
+                ),
             )
-            return Response(
-                status_code=_HTTP_CLIENT_CLOSED_REQUEST,
-                headers={"X-Request-Id": request_id},
-            )
-        except Exception:
-            failed = True
-            raise
-        finally:
-            request_failed = failed or (status_code is not None and status_code >= 500)
-            duration_seconds = server_metrics.request_finished(
-                started_at=started_at,
-                failed=request_failed,
-            )
-            set_request_duration_for_access_log(duration_seconds)
-            route = request_route_template_for_metrics(request)
-            slow_request_log.observe(
-                request.method,
-                route,
-                duration_seconds,
-                status_code,
-                in_flight=server_metrics.in_flight,
-                statements=statement_tally,
-            )
-            # Handler-attached attributes ride the end event. A handler that
-            # learns the session id mid-request (create_session, launch_runner —
-            # routes with no {session_id} path param) puts it in the bag; the
-            # BaseHTTPMiddleware runs the handler in a child context, so a
-            # ContextVar it sets there would not be visible here, but the bag is a
-            # shared dict, so it is. The bag's session_id becomes the row's column
-            # (not an attribute). Other reserved keys are dropped so a handler can
-            # never shadow an envelope field or collide with an _emit_audit_event
-            # argument (session_id / phase would raise TypeError).
-            _bag = current_request_audit_attrs()
-            if operation == "create_session":
-                creation_failed = failed or status_code is None or status_code >= 400
-                creation_log = _logger.error if creation_failed else _logger.info
-                creation_log(
-                    "Session creation request finished",
-                    extra=debug_event(
-                        "session_creation_failed"
-                        if creation_failed
-                        else "session_creation_accepted",
-                        session_id=_bag.get("session_id"),
-                        runner_id=_bag.get("runner_id"),
-                        operation="create",
-                        creation_kind=_bag.get("creation_kind", "unknown"),
-                        host_type=_bag.get("host_type", "unknown"),
-                        create_persistence_ms=_bag.get("create_persistence_ms"),
-                        create_identity_ms=_bag.get("create_identity_ms"),
-                        create_acl_ms=_bag.get("create_acl_ms"),
-                        create_host_launch_ms=_bag.get("create_host_launch_ms"),
-                        stage="create_request",
-                        status_code=status_code,
-                        error_code=(
-                            _bag.get("code")
-                            or (f"http_{status_code}" if status_code else "request_interrupted")
-                        )
-                        if creation_failed
-                        else None,
-                    ),
-                )
-            # A handler can suppress the whole envelope for this request (e.g. a
-            # transient POST /events echo). An error still logs — a failure is
-            # never noise, and the exception handler carries the detail.
-            if _bag.get("_suppress") and not request_failed:
-                pass
-            else:
-                end_session_id = _bag.get("session_id") or audit_session_id
-                _reserved = {
-                    "_suppress",
-                    "session_id",
-                    "phase",
-                    "route",
-                    "method",
-                    "request_id",
-                    "status",
-                    "duration_ms",
-                }
-                end_attributes = {k: v for k, v in _bag.items() if k not in _reserved}
-                end_attributes.update(
-                    route=audit_route,
-                    method=request.method,
-                    request_id=request_id,
-                    status=str(status_code) if status_code is not None else "none",
-                    duration_ms=str(round(duration_seconds * 1000)),
-                )
-                _emit_audit_event(
-                    operation,
-                    "error" if request_failed else "ok",
-                    session_id=end_session_id,
-                    **end_attributes,
-                )
-            # Per-route tally (low-cardinality template key) for offline
-            # request-breakdown analysis, e.g. the benchmark harness's
-            # per-journey network appendix. Cheap; independent of the OTel path.
-            server_metrics.record_route(request.method, route)
-            metrics_status_code = _request_status_code_for_metrics(
-                status_code,
-                failed=failed,
-            )
-            server_metrics_otel.record_request_duration(
-                duration_seconds=duration_seconds,
-                failed=request_failed,
+        # A handler can suppress the whole envelope for this request (e.g. a
+        # transient POST /events echo). An error still logs — a failure is
+        # never noise, and the exception handler carries the detail.
+        if _bag.get("_suppress") and not request_failed:
+            pass
+        else:
+            end_session_id = _bag.get("session_id") or start.audit_session_id
+            _reserved = {
+                "_suppress",
+                "session_id",
+                "phase",
+                "route",
+                "method",
+                "request_id",
+                "status",
+                "duration_ms",
+            }
+            end_attributes = {k: v for k, v in _bag.items() if k not in _reserved}
+            end_attributes.update(
+                route=audit_route,
                 method=request.method,
-                route=route,
-                status_code=metrics_status_code,
+                request_id=start.request_id,
+                status=str(status_code) if status_code is not None else "none",
+                duration_ms=str(round(duration_seconds * 1000)),
             )
+            _emit_audit_event(
+                operation,
+                "error" if request_failed else "ok",
+                session_id=end_session_id,
+                **end_attributes,
+            )
+        # Per-route tally (low-cardinality template key) for offline
+        # request-breakdown analysis, e.g. the benchmark harness's
+        # per-journey network appendix. Cheap; independent of the OTel path.
+        server_metrics.record_route(request.method, route)
+        metrics_status_code = _request_status_code_for_metrics(
+            status_code,
+            failed=failed,
+        )
+        server_metrics_otel.record_request_duration(
+            duration_seconds=duration_seconds,
+            failed=request_failed,
+            method=request.method,
+            route=route,
+            status_code=metrics_status_code,
+        )
+        return duration_seconds
+
+    app.add_middleware(_RequestMetricsMiddleware, begin=_begin_request, finish=_finish_request)
 
     @app.exception_handler(OmnigentError)
     async def _handle_omnigent_error(

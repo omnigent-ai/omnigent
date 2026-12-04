@@ -827,6 +827,59 @@ def test_fastapi_session_id_hook_ignores_non_session_paths(
     assert "session.id" not in (exported[-1].attributes or {})
 
 
+def test_fastapi_span_route_is_matched_once_per_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    The instrumentor's span route comes from one match per scope type, method and path.
+
+    Each answer equals the instrumentor's own match, a repeat is served without matching
+    again, and a changed route list or an app with a host route matches afresh.
+    """
+    from opentelemetry.instrumentation import fastapi as fastapi_instrumentation
+    from starlette.routing import Host
+
+    original = fastapi_instrumentation._get_route_details
+    matched: list[str] = []
+
+    def counting(scope: dict[str, object]) -> str | None:
+        matched.append(str(scope["path"]))
+        return original(scope)
+
+    monkeypatch.setattr(fastapi_instrumentation, "_get_route_details", counting)
+    telemetry._remember_fastapi_span_routes()
+    remembered = fastapi_instrumentation._get_route_details
+    app = FastAPI()
+    app.get("/v1/sessions/{session_id}")(lambda session_id: None)
+    app.post("/v1/sessions")(lambda: None)
+    app.websocket("/v1/sessions/{session_id}/ws")(lambda websocket: None)
+
+    def scope(kind: str, method: str | None, path: str) -> dict[str, object]:
+        return {"type": kind, "method": method, "path": path, "root_path": "", "app": app}
+
+    scopes = [
+        scope("http", "GET", "/v1/sessions/abc"),
+        scope("http", "GET", "/v1/sessions"),  # matches the POST route's path only
+        scope("http", "GET", "/v1/nowhere"),
+        scope("websocket", None, "/v1/sessions/abc/ws"),
+    ]
+    for _ in range(2):
+        assert [remembered(each) for each in scopes] == [original(each) for each in scopes]
+    assert [original(each) for each in scopes] == [
+        "/v1/sessions/{session_id}",
+        "/v1/sessions",
+        None,
+        "/v1/sessions/{session_id}/ws",
+    ]
+    assert len(matched) == len(scopes)
+
+    app.get("/v1/nowhere")(lambda: None)
+    assert remembered(scopes[2]) == "/v1/nowhere"
+    hosted = FastAPI()
+    hosted.router.routes.append(Host("example.com", app=app))
+    for _ in range(2):
+        remembered({**scopes[0], "app": hosted, "headers": [(b"host", b"example.com")]})
+    assert len(matched) == len(scopes) + 3
+
+
 def test_tracing_context_stamps_session_id_on_agent_span(
     in_memory_exporter: InMemorySpanExporter,
 ) -> None:
