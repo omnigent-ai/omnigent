@@ -812,6 +812,60 @@
         "title": "AssistantSeen",
         "type": "object"
       },
+      "AssistantSendBody": {
+        "additionalProperties": false,
+        "description": "A message the assistant sends another session.",
+        "properties": {
+          "expects_reply": {
+            "default": false,
+            "title": "Expects Reply",
+            "type": "boolean"
+          },
+          "reply_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The thread this answers.",
+            "title": "Reply To"
+          },
+          "reply_within_seconds": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 604800.0,
+                "minimum": 60.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reply Within Seconds"
+          },
+          "text": {
+            "maxLength": 31488,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          },
+          "to": {
+            "description": "Destination session ID.",
+            "title": "To",
+            "type": "string"
+          }
+        },
+        "required": [
+          "to",
+          "text"
+        ],
+        "title": "AssistantSendBody",
+        "type": "object"
+      },
       "AssistantStatus": {
         "description": "What the Otto page shows for the person.",
         "properties": {
@@ -5939,6 +5993,48 @@
           "transport"
         ],
         "title": "MCPServerSummary",
+        "type": "object"
+      },
+      "MailNoteBody": {
+        "additionalProperties": false,
+        "description": "Whether the assistant told the person about some of its mail, and why.",
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "seqs": {
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "title": "Seqs",
+            "type": "array"
+          },
+          "status": {
+            "enum": [
+              "told",
+              "not_told"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seqs",
+          "status"
+        ],
+        "title": "MailNoteBody",
         "type": "object"
       },
       "MandateProposalObject": {
@@ -11144,6 +11240,61 @@
           "session_id"
         ],
         "title": "RelayWorker",
+        "type": "object"
+      },
+      "ReminderBody": {
+        "additionalProperties": false,
+        "description": "A reminder the assistant sets for the person: when, and in their words.",
+        "properties": {
+          "at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "ISO-8601 time with a UTC offset, e.g. 2026-12-11T09:00:00+01:00.",
+            "title": "At"
+          },
+          "delay_seconds": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delay Seconds"
+          },
+          "text": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "IANA zone to show the time in.",
+            "title": "Timezone"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "ReminderBody",
         "type": "object"
       },
       "ResetSessionModelOverrideRequest": {
@@ -24206,6 +24357,89 @@
         ]
       }
     },
+    "/v1/assistant/activity": {
+      "get": {
+        "description": "The person's Activity log, newest first: what their assistant sent, received\nand did, and whether it told them. For the person only, never an agent.",
+        "operationId": "activity_v1_assistant_activity_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Comma-separated entry kinds.",
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Comma-separated entry kinds.",
+              "title": "Kind"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Activity V1 Assistant Activity Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Activity",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
     "/v1/assistant/agent/flags": {
       "post": {
         "operationId": "agent_flag_v1_assistant_agent_flags_post",
@@ -24610,6 +24844,139 @@
         ]
       }
     },
+    "/v1/assistant/doorbell": {
+      "get": {
+        "description": "Whether the caller's assistant can be reached. For the person, not agents.",
+        "operationId": "doorbell_v1_assistant_doorbell_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Doorbell V1 Assistant Doorbell Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Doorbell",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
+    "/v1/assistant/mail": {
+      "get": {
+        "description": "Acknowledge mail through *since*, then return what's unread in `seq` order.",
+        "operationId": "read_mail_v1_assistant_mail_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Since"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Read Mail V1 Assistant Mail Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Mail",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
+    "/v1/assistant/mail/notes": {
+      "post": {
+        "description": "Record whether the assistant told the person about mail rows, and why.",
+        "operationId": "note_mail_v1_assistant_mail_notes_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MailNoteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Note Mail V1 Assistant Mail Notes Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Note Mail",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
     "/v1/assistant/needs-you": {
       "get": {
         "operationId": "get_needs_you_v1_assistant_needs_you_get",
@@ -24775,6 +25142,156 @@
         ]
       }
     },
+    "/v1/assistant/reminders": {
+      "get": {
+        "description": "The caller's open reminders, soonest first: upcoming ones, or due ones.",
+        "operationId": "list_reminders_v1_assistant_reminders_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "default": "upcoming",
+              "enum": [
+                "upcoming",
+                "due"
+              ],
+              "title": "State",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Reminders V1 Assistant Reminders Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Reminders",
+        "tags": [
+          "assistant"
+        ]
+      },
+      "post": {
+        "description": "Set a reminder for the person, due at an absolute time up to 90 days ahead.\n\nFrom its due time it's in their Needs-you list, whether or not the assistant's\nhost is awake, and the doorbell rings for it.",
+        "operationId": "add_reminder_v1_assistant_reminders_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReminderBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Add Reminder V1 Assistant Reminders Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Add Reminder",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
+    "/v1/assistant/reminders/{seq}/{action}": {
+      "post": {
+        "description": "Mark a reminder done, or cancel it; either way it leaves Needs you.",
+        "operationId": "resolve_reminder_v1_assistant_reminders__seq___action__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "seq",
+            "required": true,
+            "schema": {
+              "title": "Seq",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "action",
+            "required": true,
+            "schema": {
+              "enum": [
+                "done",
+                "cancel"
+              ],
+              "title": "Action",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Resolve Reminder V1 Assistant Reminders  Seq   Action  Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resolve Reminder",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
     "/v1/assistant/seen": {
       "post": {
         "operationId": "mark_assistant_seen_v1_assistant_seen_post",
@@ -24804,6 +25321,50 @@
           }
         },
         "summary": "Mark Assistant Seen",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
+    "/v1/assistant/send": {
+      "post": {
+        "description": "Send a message as the assistant, recording it and its reply deadline.",
+        "operationId": "send_v1_assistant_send_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssistantSendBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Send V1 Assistant Send Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Send",
         "tags": [
           "assistant"
         ]
