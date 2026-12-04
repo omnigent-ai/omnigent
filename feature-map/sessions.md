@@ -183,8 +183,10 @@ the header menu), and each place is a separate entry point.
   `web/src/projectHome/FactoryTicketDetails.test.tsx`,
   `web/src/projectHome/FactoryTicketActivity.test.tsx`).
   The board’s **Team** button opens the mandate, roles and role-session controls.
-  The owner’s **Factory** switch in Project settings enables or disables the board
-  (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
+  With the `factory` feature on, New project offers a **Factory** switch, on by
+  default. The owner can also enable or disable the board in Project settings
+  (`web/src/shell/NewProjectButton.test.tsx`,
+  `web/src/projectHome/FactoryTeamDialog.test.tsx`).
   Managers, the owner included, also get **Share** to list, grant and revoke
   Viewer, Editor and Manager access; the server refuses levels its sharing mode
   disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
@@ -259,7 +261,12 @@ the header menu), and each place is a separate entry point.
   a URL and optional branch into **Clone into** (default `~/<repo>`) before the
   project is saved, and the dialog stays locked until the clone and save finish.
   On a sandbox, only the repository is offered and it is saved, not cloned, until a
-  session starts. Older servers keep the folder-only dialog.
+  session starts. Older servers keep the folder-only dialog. With the `factory`
+  feature on, the dialog also offers Factory, on by default, and turns it on after
+  creating the project. If setup cannot be confirmed, it keeps the created project
+  for retry, including when the open dialog is reopened from ⌘K. Turning the switch
+  off creates the project without a Factory request
+  (`web/src/shell/NewProjectButton.test.tsx`).
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session

@@ -485,8 +485,15 @@ export const NewProjectButton = memo(function NewProjectButton({
     );
   };
 
-  // A fresh dialog each time, from the button or ⌘K.
+  // Start fresh unless the open dialog still needs to finish its Factory setup.
   const openDialog = () => {
+    if (
+      open &&
+      (factoryProject !== null ||
+        factoryInFlight.current ||
+        (factoryAvailable && factoryEnabled && isPending))
+    )
+      return;
     submissionGeneration.current += 1;
     setName("");
     setFactoryEnabledChoice(null);

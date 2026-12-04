@@ -83,7 +83,7 @@ const projectServerInfo = {
   sandbox_providers: ["modal", "daytona"],
 };
 
-function projectButton(hostId: string | null, hosts: Host[] = []) {
+function projectButton(hostId: string | null, hosts: Host[] = [], inPalette = false) {
   return (
     <QueryClientProvider
       client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
@@ -94,17 +94,18 @@ function projectButton(hostId: string | null, hosts: Host[] = []) {
           hostId={hostId}
           hosts={hosts}
           hostsLoading={false}
+          inPalette={inPalette}
         />
       </TooltipProvider>
     </QueryClientProvider>
   );
 }
 
-function renderButton(hosts: Host[] = []) {
-  const view = render(projectButton("host_1", hosts));
+function renderButton(hosts: Host[] = [], inPalette = false) {
+  const view = render(projectButton("host_1", hosts, inPalette));
   fireEvent.click(screen.getByRole("button", { name: "New project" }));
   return {
-    rerenderHost: (hostId: string | null) => view.rerender(projectButton(hostId, hosts)),
+    rerenderHost: (hostId: string | null) => view.rerender(projectButton(hostId, hosts, inPalette)),
   };
 }
 
@@ -847,6 +848,9 @@ describe("Factory during project creation", () => {
     ).toBeVisible();
     expect(mocks.getFactorySettings).not.toHaveBeenCalled();
     expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
+    expect(
+      screen.getByText(/Factory will be turned on after the project is created/),
+    ).toBeVisible();
   });
 
   it("turns Factory on once after the project is created", async () => {
@@ -856,6 +860,44 @@ describe("Factory during project creation", () => {
     expect(mocks.createProject).toHaveBeenCalledTimes(1);
     expect(mocks.setFactoryEnabled).toHaveBeenCalledExactlyOnceWith("new-project", true);
     expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull();
+  });
+
+  it("keeps Factory recovery when the palette command reopens a pending or failed setup", async () => {
+    let rejectSetup!: (error: Error) => void;
+    mocks.setFactoryEnabled.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectSetup = reject;
+        }),
+    );
+    usePaletteCommandsStore.setState({ groups: {} });
+    mocks.serverInfo = { features: { factory: true, quick_pick_palette: true } };
+    renderButton([], true);
+    chooseName();
+    const command = registeredPaletteCommands().find((candidate) => candidate.id === "project.new");
+    expect(command).toBeDefined();
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    expect(mocks.setFactoryEnabled).toHaveBeenCalledExactlyOnceWith("new-project", true);
+
+    act(() => command!.run());
+    await act(async () => rejectSetup(new Error("Unavailable")));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The project was created, but Factory setup could not be confirmed.",
+    );
+    act(() => command!.run());
+    expect(screen.getByRole("alert")).toBeVisible();
+    expect(screen.getByPlaceholderText("Project name…")).toHaveValue("Garden");
+    expect(screen.getByPlaceholderText("Project name…")).toBeDisabled();
+    expect(mocks.onCreated).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Retry Factory setup" }));
+    await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden"));
+    expect(mocks.setFactoryEnabled).toHaveBeenCalledTimes(2);
+    expect(mocks.setFactoryEnabled).toHaveBeenNthCalledWith(2, "new-project", true);
+    expect(mocks.createProject).toHaveBeenCalledTimes(1);
+
+    act(() => command!.run());
+    expect(screen.getByPlaceholderText("Project name…")).toHaveValue("");
+    expect(screen.getByTestId("new-project-confirm")).toHaveTextContent("Create");
   });
 
   it.each(["rejected", "unconfirmed"])(
@@ -893,14 +935,18 @@ describe("Factory during project creation", () => {
         saved = () => options.onSuccess({ id: "new-project", name: "Garden" });
       },
     );
-    mocks.serverInfo = { features: { factory: true } };
-    const { rerenderHost } = renderButton();
+    usePaletteCommandsStore.setState({ groups: {} });
+    mocks.serverInfo = { features: { factory: true, quick_pick_palette: true } };
+    const { rerenderHost } = renderButton([], true);
     chooseName();
     fireEvent.click(screen.getByTestId("new-project-confirm"));
     mocks.projectPending = true;
     rerenderHost("host_2");
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
     expect(screen.getByRole("dialog", { name: "New project" })).toBeVisible();
+    const command = registeredPaletteCommands().find((candidate) => candidate.id === "project.new");
+    expect(command).toBeDefined();
+    act(() => command!.run());
     await act(async () => saved());
     expect(mocks.setFactoryEnabled).toHaveBeenCalledExactlyOnceWith("new-project", true);
     expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden");
@@ -931,10 +977,27 @@ describe("Factory during project creation", () => {
     offerFactory();
     fireEvent.click(screen.getByRole("switch", { name: "Factory" }));
     expect(screen.getByRole("switch", { name: "Factory" })).not.toBeChecked();
+    expect(screen.getByText(/Factory will stay off after the project is created/)).toBeVisible();
+    expect(screen.queryByText(/Factory will be turned on after the project is created/)).toBeNull();
     fireEvent.click(screen.getByTestId("new-project-confirm"));
     await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledWith("Garden"));
     expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
     expect(mocks.getFactorySettings).not.toHaveBeenCalled();
+  });
+
+  it("starts fresh after the owner closes an unconfirmed Factory setup", async () => {
+    mocks.setFactoryEnabled.mockRejectedValueOnce(new Error("Unavailable"));
+    offerFactory();
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await screen.findByRole("alert");
+    fireEvent.click(screen.getAllByRole("button", { name: "Close" })[0]);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "New project" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByPlaceholderText("Project name…")).toHaveValue("");
+    expect(screen.getByPlaceholderText("Project name…")).toBeEnabled();
+    expect(screen.getByTestId("new-project-confirm")).toHaveTextContent("Create");
+    expect(mocks.createProject).toHaveBeenCalledTimes(1);
   });
 
   it("leaves creation unchanged and makes no Factory request with the flag off", async () => {

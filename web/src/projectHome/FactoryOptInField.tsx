@@ -38,7 +38,9 @@ export function FactoryOptInControl({
         keeps their data.{" "}
         {saveImmediately
           ? "Changes save immediately, independently of the project settings form."
-          : "Factory will be turned on after the project is created."}
+          : checked
+            ? "Factory will be turned on after the project is created."
+            : "Factory will stay off after the project is created."}
       </p>
     </div>
   );
