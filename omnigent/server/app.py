@@ -5480,7 +5480,9 @@ def create_app(
             from omnigent.server.routes.ticket_requests import create_ticket_requests_router
 
             app.include_router(
-                create_ticket_requests_router(ticket_store, auth_provider=auth_provider),
+                create_ticket_requests_router(
+                    ticket_store, auth_provider=auth_provider, project_store=project_store
+                ),
                 prefix="/v1",
                 tags=["project tickets"],
             )

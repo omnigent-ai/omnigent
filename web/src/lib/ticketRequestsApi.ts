@@ -30,6 +30,11 @@ export interface TicketRequest {
   raised_by_user_id?: string | null;
   /** The asking agent's latest comment, when it left one. */
   question: string | null;
+  /**
+   * Which board the ask belongs to, on asks: `"factory"` when Factory runs the project,
+   * so it was routed as Factory recorded it; `"board"` for the feature board.
+   */
+  board?: "board" | "factory";
 }
 
 export interface TicketRequestPage {
