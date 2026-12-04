@@ -89,6 +89,9 @@ class FactoryFileLifecycle:
         self._read = make_named_managed_session_maker(
             file_store._engine, query_name_prefix="omnigent.factory.files"
         )
+        # Publish and finish_delete keep their write transaction open across blob I/O, so
+        # late writes can't escape cleanup and deletions stay retryable. On SQLite that holds
+        # the database-wide writer reservation: slow storage can delay or time out other writes.
         publications = 1 if file_store._engine.dialect.name == "sqlite" else 4
         self._publications = threading.BoundedSemaphore(publications)
 
