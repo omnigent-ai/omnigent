@@ -4568,3 +4568,88 @@ def test_space_code_never_learns_who_its_viewers_are(spaces: Fixture) -> None:
         assert record["created_by"] == theirs["id"]
         assert record["updated_by"] == theirs["id"]
     assert person(2) not in json.dumps([created, listed, fetched])
+
+
+def test_a_space_made_with_a_description_is_a_draft_until_a_session_takes_it(
+    spaces: Fixture,
+) -> None:
+    service = spaces.service()
+    app = service.create("Reading list", "A reading list for my team")
+    assert app["draft"] == {"description": "A reading list for my team"}
+    assert service.list_owned()["items"][0]["draft"] == app["draft"]
+    # A fresh service, as after a reload of the page, sees the same draft.
+    assert spaces.service().get(app["id"])["draft"] == app["draft"]
+
+    service.set_space_session(app["id"], {"session_id": "s_build"})
+    assert service.get(app["id"])["draft"] is None
+
+
+def test_a_blank_space_is_a_draft_with_no_description_until_it_is_published(
+    spaces: Fixture,
+) -> None:
+    service = spaces.service()
+    app = service.create("Scratch")
+    assert app["draft"] == {"description": ""}
+    revision = ruled_revision(service, app["id"], [])
+    service.publish(app["id"], {"revision_id": revision, "if_version": None})
+    assert service.get(app["id"])["draft"] is None
+
+
+def test_a_shared_space_is_never_a_draft_for_the_viewer_it_is_shared_with(spaces: Fixture) -> None:
+    owner = spaces.service()
+    app = owner.create("Reading list", "Shared later")
+    spaces.access.share(app, 2, READ)
+    assert owner.get(app["id"])["draft"] is not None
+    assert spaces.service(2).get(app["id"])["draft"] is None
+
+
+def test_a_description_too_long_is_refused_before_a_space_is_made(spaces: Fixture) -> None:
+    service = spaces.service()
+    with pytest.raises(InvalidInput):
+        service.create("Too long", "x" * (service_module.MAX_DRAFT_DESCRIPTION_BYTES + 1))
+    # Control characters take six bytes each as JSON: far fewer characters than the bound
+    # still exceed it, and nothing may be left behind.
+    with pytest.raises(InvalidInput):
+        service.create("Escaped", "\x00" * 8000)
+    # Accented text is refused for the same reason: escaped, 3,000 characters are 18 KB.
+    with pytest.raises(InvalidInput):
+        service.create("Accented", "é" * 3000)
+    assert service.list_owned() == {"items": [], "next_cursor": None}
+    # The longest ASCII text the bound takes is accepted.
+    accepted = service.create("Boundary", "x" * 16382)
+    assert accepted["draft"] == {"description": "x" * 16382}
+
+
+def test_a_discarded_draft_is_gone_and_its_description_goes_with_it(spaces: Fixture) -> None:
+    service = spaces.service()
+    app = service.create("Reading list", "Discarded before it was built")
+    assert service.discard_unbuilt(app["id"]) == {"id": app["id"], "deleted": True}
+    assert service.list_owned()["items"] == []
+    with pytest.raises(NotFound):
+        service.get(app["id"])
+    # The viewer's private folder for it, description included, goes with it.
+    own = spaces.store._user_dir(person(1)) / "spaces" / app["id"]
+    assert not own.exists() or not [path for path in own.rglob("*") if path.is_file()]
+
+
+def test_a_failed_draft_write_leaves_neither_space_nor_folder_behind(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_create = service_module.ImmutableDocumentStore.create
+
+    def fail_after_the_draft_is_written(self, collection, *args, **kwargs):  # type: ignore[no-untyped-def]
+        result = real_create(self, collection, *args, **kwargs)
+        if collection == "draft":
+            # The write lands, then the request fails: a partial folder is left behind.
+            raise RuntimeError("document write failed")
+        return result
+
+    monkeypatch.setattr(
+        service_module.ImmutableDocumentStore, "create", fail_after_the_draft_is_written
+    )
+    service = spaces.service()
+    with pytest.raises(RuntimeError):
+        service.create("Reading list", "Lost before it was written")
+    assert service.list_owned() == {"items": [], "next_cursor": None}
+    user_dir = spaces.store._user_dir(person(1))
+    assert not [path for path in user_dir.rglob("*") if path.is_file()]
