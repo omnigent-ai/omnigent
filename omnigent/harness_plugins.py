@@ -1111,6 +1111,18 @@ def _validate_community_contribution(
             mismatches.append(f"native providers lack matching agents: {missing_agents}")
         return f"community harness plugin {entry_point_name!r} " + "; ".join(mismatches)
 
+    for agent in contribution.native_agents:
+        undeclared = [
+            field_name
+            for field_name in ("valid_harnesses", "native_harnesses")
+            if agent.harness not in getattr(contribution, field_name)
+        ]
+        if undeclared:
+            return (
+                f"community harness plugin {entry_point_name!r} native agent {agent.key!r} "
+                f"harness {agent.harness!r} is missing from: {undeclared}"
+            )
+
     for provider in contribution.native_providers:
         missing_hooks = [
             hook for hook in _NATIVE_PROVIDER_REQUIRED_HOOKS if not getattr(provider, hook)
