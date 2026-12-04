@@ -1697,10 +1697,19 @@ async def test_a_session_an_agent_starts_in_auto_still_asks_before_scheduling(
     try:
         elicitation_id = await asyncio.wait_for(drain, timeout=5)
         assert not evaluate.done()
-        response = await auth_client.post(
-            f"/v1/sessions/{created_id}/elicitations/{elicitation_id}/resolve",
-            json={"action": "decline"},
-        )
+        # The person answers the prompt: an agent's runner headers are refused there.
+        agent_headers = {
+            key: auth_client.headers.pop(key)
+            for key in (RUNNER_TUNNEL_TOKEN_HEADER, ORCHESTRATION_SOURCE_HEADER)
+            if key in auth_client.headers
+        }
+        try:
+            response = await auth_client.post(
+                f"/v1/sessions/{created_id}/elicitations/{elicitation_id}/resolve",
+                json={"action": "decline"},
+            )
+        finally:
+            auth_client.headers.update(agent_headers)
         assert response.status_code == 202, response.text
         response = await asyncio.wait_for(evaluate, timeout=5)
         assert response.json()["result"] == "POLICY_ACTION_DENY"
