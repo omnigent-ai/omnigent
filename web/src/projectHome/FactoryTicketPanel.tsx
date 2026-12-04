@@ -35,6 +35,7 @@ import {
   type FactoryStage,
   type Ticket,
   type TicketEdit,
+  type TicketPullRequestOutput,
   type ProjectIdentity,
 } from "@/lib/factoryApi";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
@@ -54,6 +55,7 @@ import {
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
+import { FactoryTicketPullRequestInput } from "./FactoryTicketPullRequestInput";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
 import { submitOnCommandEnter } from "./factoryFormKeys";
 import {
@@ -536,6 +538,11 @@ function TicketActivity({
   commentBox: RefObject<HTMLTextAreaElement | null>;
 }) {
   const [text, setText] = useFactoryDraft(projectId, ticketId, "comment");
+  const [pullRequestUrl, setPullRequestUrl] = useFactoryDraft(
+    projectId,
+    ticketId,
+    "pullRequestUrl",
+  );
   const queryClient = useQueryClient();
   // One per ticket, so a post still pending when the panel reopens, or sign-in settles, isn't
   // made twice.
@@ -544,19 +551,38 @@ function TicketActivity({
   const comment = useTicketWrite(
     projectId,
     ticketId,
-    ({ sent }: { sent: string; sender: FactoryDraftSender }) =>
-      commentOnTicket(projectId, ticketId, sent.trim()),
+    ({
+      sent,
+      outputs,
+    }: {
+      sent: string;
+      sender: FactoryDraftSender;
+      outputs: TicketPullRequestOutput[];
+    }) => commentOnTicket(projectId, ticketId, sent.trim(), outputs),
     {
       mutationKey,
-      onDone: ({ sent, sender }) =>
-        clearSentFactoryDrafts(projectId, ticketId, { comment: sent }, sender),
+      onDone: ({ sent, sender, outputs }) => {
+        clearSentFactoryDrafts(projectId, ticketId, { comment: sent }, sender);
+        clearSentFactoryDrafts(
+          projectId,
+          ticketId,
+          { pullRequestUrl: outputs[0]?.url ?? "" },
+          sender,
+        );
+      },
     },
   );
   function post(event: FormEvent) {
     event.preventDefault();
     // Ctrl/Cmd+Enter submits even while the button is disabled, so a pending post is checked here.
     if (text.trim() && queryClient.isMutating({ mutationKey }) === 0) {
-      comment.mutate({ sent: text, sender: factoryDraftSender() });
+      comment.mutate({
+        sent: text,
+        sender: factoryDraftSender(),
+        outputs: pullRequestUrl.trim()
+          ? [{ type: "pull_request", url: pullRequestUrl.trim() }]
+          : [],
+      });
     }
   }
   return (
@@ -582,6 +608,11 @@ function TicketActivity({
             roles={roles}
             onValueChange={setText}
             onKeyDown={submitOnCommandEnter}
+          />
+          <FactoryTicketPullRequestInput
+            value={pullRequestUrl}
+            onChange={setPullRequestUrl}
+            disabled={posting}
           />
           {comment.isError && <WriteError error={comment.error} />}
           <Button type="submit" size="sm" className="self-end" disabled={!text.trim() || posting}>

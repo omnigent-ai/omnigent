@@ -29,7 +29,7 @@ const droppedAt = new Map<string, number>();
 const SINGLE_VALUE_FIELDS: ReadonlySet<string> = new Set(["pullRequestUrl"]);
 
 /** What a draft is for: a ticket's comment, or a new ticket's title or description. */
-export type FactoryDraftField = "comment" | "title" | "description";
+export type FactoryDraftField = "comment" | "title" | "description" | "pullRequestUrl";
 
 /** Whose draft it is, and for what: a project, a ticket (or the new-ticket form) and a field. */
 type DraftScope = [owner: string, projectId: string, ticket: string, field: string];

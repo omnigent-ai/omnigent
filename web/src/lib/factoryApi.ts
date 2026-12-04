@@ -517,12 +517,21 @@ export function updateTicket(
   return send(ticketPath(projectId, ticketId), "PATCH", edit);
 }
 
+export interface TicketPullRequestOutput {
+  type: "pull_request";
+  url: string;
+}
+
 export function commentOnTicket(
   projectId: string,
   ticketId: string,
   text: string,
+  outputs?: TicketPullRequestOutput[],
 ): Promise<{ ticket: Ticket; comment: TicketEvent }> {
-  return send(ticketPath(projectId, ticketId, "/comments"), "POST", { text });
+  return send(ticketPath(projectId, ticketId, "/comments"), "POST", {
+    text,
+    ...(outputs?.length ? { outputs } : {}),
+  });
 }
 
 /** Record that the caller has read *ticketId* up to *position*. */

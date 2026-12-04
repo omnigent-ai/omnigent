@@ -2,6 +2,7 @@ import { useId, useRef, useState } from "react";
 import { GitPullRequestIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { submitOnCommandEnter } from "./factoryFormKeys";
 
 /** The parent keeps the URL with the comment draft and submits both together. */
 export function FactoryTicketPullRequestInput({
@@ -48,6 +49,7 @@ export function FactoryTicketPullRequestInput({
             value={value}
             disabled={disabled}
             onChange={(event) => onChange(event.target.value)}
+            onKeyDown={submitOnCommandEnter}
           />
           <Button
             type="button"
