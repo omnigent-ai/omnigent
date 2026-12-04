@@ -5379,7 +5379,6 @@ function ComposerImpl(
                   }}
                 />
               )}
-              {/* Inline model choices — floats above the composer box */}
               {argumentStage.stage && (
                 <SlashArgumentMenu
                   listId={argumentListId}
