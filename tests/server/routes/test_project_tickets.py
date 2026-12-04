@@ -49,6 +49,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.project_ticket_store import ProjectTicketStore
+from tests._helpers.db_checkouts import meter_checkouts
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import post_session_bundle
 from tests.server.helpers import build_agent_bundle, register_test_runner
@@ -1504,11 +1505,23 @@ async def test_viewers_share_one_card_activity_build_but_see_only_their_own_sess
         return row["has_running_agents"], row["agents"]
 
     identity = [{"agent_name": "project-agent", "harness": "codex", "persona": None}]
-    assert await card(alice) == (True, identity)
+    with meter_checkouts() as building:
+        assert await card(alice) == (True, identity)
     # A linked session the viewer can't open leaves its running state unknown.
-    assert await card(bob) == (None, identity)
+    with meter_checkouts() as kept:
+        assert await card(bob) == (None, identity)
     # One build for both viewers, over every linked session.
     assert builds == [sorted([worker.id, personal.id])]
+    # One connection each for the page with the board's team, the shared card build, and
+    # the viewer's session access with their unread marks. Sharing the project cleared the
+    # kept team, so the first read rebuilt it on a fresh one.
+    page, cards, viewer = (
+        "omnigent.project_tickets.list_tickets",
+        "omnigent.project_tickets.read_ticket_activity_sessions",
+        "omnigent.permission_store.read_session_access",
+    )
+    assert building.names == [page, "omnigent.project_store.select_project_team", cards, viewer]
+    assert kept.names == [page, viewer]
     # Losing access takes effect at once, without a new build.
     permissions.revoke(ALICE, personal.id)
     assert await card(alice) == (None, identity)
@@ -1525,7 +1538,9 @@ async def test_viewers_share_one_card_activity_build_but_see_only_their_own_sess
     slow_build = True
     assert await asyncio.gather(card(alice), card(bob)) == [(None, identity)] * 2
     assert len(builds) == 4
-    assert (await client.get(base, headers=_as_user("carol@example.com"))).status_code == 404
+    with meter_checkouts() as refused:
+        outsider = await client.get(base, headers=_as_user("carol@example.com"))
+    assert (outsider.status_code, refused.checkouts) == (404, 1), refused.names
 
 
 def test_card_activity_is_kept_for_its_version_and_a_few_seconds(monkeypatch):
@@ -1544,7 +1559,12 @@ def test_card_activity_is_kept_for_its_version_and_a_few_seconds(monkeypatch):
 async def test_ticket_cards_resolve_each_agents_harness_once_not_per_card(
     multi_user_client, db_uri, monkeypatch
 ):
-    """Cards on one agent bundle share one harness lookup, across reads; an override needs none."""
+    """Cards on one agent bundle share one harness lookup, across reads; an override needs none.
+
+    A lookup may load the agent's bundle from storage, so it runs with no connection held.
+    """
+    from omnigent.db import utils as db_utils
+
     client = multi_user_client
     headers = _as_user(ALICE)
     project = (await client.post("/v1/projects", json={"name": "Harness"}, headers=headers)).json()
@@ -1564,9 +1584,11 @@ async def test_ticket_cards_resolve_each_agents_harness_once_not_per_card(
         assert linked.status_code == 200
     resolve = ticket_routes._resolve_harness
     lookups = []
+    connection_held = []
 
     def counted(row, **kwargs):
         lookups.append(row.agent_id)
+        connection_held.append(db_utils._shared_read_sessions.get() is not None)
         return resolve(row, **kwargs)
 
     monkeypatch.setattr(ticket_routes, "_resolve_harness", counted)
@@ -1580,6 +1602,7 @@ async def test_ticket_cards_resolve_each_agents_harness_once_not_per_card(
     first = (await client.get(base, headers=headers)).json()["data"]
     harnesses = sorted(row["agents"][0]["harness"] or "" for row in first)
     assert lookups == [PROJECT_AGENT_ID]
+    assert connection_held == [False]
     ticket_routes._card_activity.clear()  # rebuild the cards, keeping the harness memo
     second = (await client.get(base, headers=headers)).json()["data"]
     assert sorted(row["agents"][0]["harness"] or "" for row in second) == harnesses

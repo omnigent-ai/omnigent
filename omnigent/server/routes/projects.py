@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import APIRouter, Query, Request
 from sqlalchemy.exc import IntegrityError
 
+from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Project
 from omnigent.entities.mandate_sections import proposal_is_stale, proposal_target, text_hash
 from omnigent.entities.project import (
@@ -56,6 +57,7 @@ from omnigent.server.project_identities import (
     identity_session_state,
     identity_session_states,
     orchestrator_identity_response,
+    read_identity_session_states,
     session_state_of,
 )
 from omnigent.server.project_main_session import (
@@ -69,6 +71,7 @@ from omnigent.server.project_main_session import (
     main_session_state,
     main_session_states,
     project_session_payload,
+    read_main_session_state,
     validate_main_assignment,
 )
 from omnigent.server.project_router import (
@@ -1003,13 +1006,23 @@ def create_projects_router(
         project: Project, identities: list[ProjectIdentity]
     ) -> bool | None:
         """The owner's admin check, made once for every session state a listing reads."""
+        if not _owner_admin_needed(project, identities):
+            return None
+        return await asyncio.to_thread(_read_owner_admin, project, identities)
+
+    def _owner_admin_needed(project: Project, identities: list[ProjectIdentity]) -> bool:
         if project.user_id is None or permission_store is None:
-            return None
-        if project.main_session_id is None and not any(
+            return False
+        return project.main_session_id is not None or any(
             identity.active_session_id for identity in identities
-        ):
+        )
+
+    def _read_owner_admin(project: Project, identities: list[ProjectIdentity]) -> bool | None:
+        """:func:`_owner_acts_as_admin` for a worker thread."""
+        if not _owner_admin_needed(project, identities):
             return None
-        return await asyncio.to_thread(acts_as_admin, project.user_id, permission_store)
+        assert project.user_id is not None and permission_store is not None
+        return acts_as_admin(project.user_id, permission_store)
 
     def _identity_id(identity_id: str) -> str:
         normalized = normalize_uuid(identity_id)
@@ -1264,21 +1277,61 @@ def create_projects_router(
         Each entry's ``router`` marks the one that receives routed events.
         """
         user_id = require_user(request, auth_provider)
-        # The kept team; the caller's access to it is still checked on every call.
-        team = await asyncio.to_thread(project_store.get_team, project_id, user_id=user_id)
-        if team is None:
-            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        project, identities = team
-        owner = project.user_id
-        owner_is_admin = await _owner_acts_as_admin(project, identities)
+
+        def read_team() -> tuple[
+            Project,
+            list[ProjectIdentity],
+            bool | None,
+            MainSessionState | None,
+            dict[str, IdentitySessionState],
+        ]:
+            # The kept team and every session state it shows, over one connection. The
+            # caller's access to the team is still checked on every call.
+            with shared_read_scope():
+                team = project_store.get_team(project_id, user_id=user_id)
+                if team is None:
+                    raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+                project, identities = team
+                owner_is_admin = _read_owner_admin(project, identities)
+                lead_state = (
+                    read_main_session_state(
+                        project,
+                        conversation_store,
+                        permission_store,
+                        owner_is_admin=owner_is_admin,
+                    )
+                    if lead_present(project, identities)
+                    else None
+                )
+                states = read_identity_session_states(
+                    project,
+                    [identity.active_session_id for identity in identities],
+                    conversation_store,
+                    permission_store,
+                    owner_is_admin=owner_is_admin,
+                )
+            return project, identities, owner_is_admin, lead_state, states
+
+        kept, identities, owner_is_admin, kept_lead_state, states = await asyncio.to_thread(
+            read_team
+        )
         # Every identity keeps one live session; this listing is what the board polls.
         project, lead_state = await heal_main_session(
-            request, project, kept_identities=identities, owner_is_admin=owner_is_admin
+            request,
+            kept,
+            kept_identities=identities,
+            owner_is_admin=owner_is_admin,
+            kept_state=kept_lead_state,
         )
-        if project.user_id != owner:
+        if project.user_id != kept.user_id:
             owner_is_admin = None
         healed = await heal_identity_sessions(
-            request, project, identities, owner_is_admin=owner_is_admin
+            request,
+            project,
+            identities,
+            owner_is_admin=owner_is_admin,
+            # A Lead heal reads the project again, and the states read with the kept one go stale.
+            states=states if project is kept else None,
         )
         identities = [identity for identity, _ in healed]
         data = [identity_response(identity, state) for identity, state in healed]
@@ -1925,18 +1978,21 @@ def create_projects_router(
         identities: list[ProjectIdentity],
         *,
         owner_is_admin: bool | None = None,
+        states: dict[str, IdentitySessionState] | None = None,
     ) -> list[tuple[ProjectIdentity, IdentitySessionState]]:
         """Give every identity without a live session a new one; failures retry later.
 
-        Returns each identity with its session's state, read in one batch for all of them.
+        Returns each identity with its session's state, read in one batch for all of them,
+        or taken from *states* when the caller just read them.
         """
-        states = await identity_session_states(
-            project,
-            [identity.active_session_id for identity in identities],
-            conversation_store,
-            permission_store,
-            owner_is_admin=owner_is_admin,
-        )
+        if states is None:
+            states = await identity_session_states(
+                project,
+                [identity.active_session_id for identity in identities],
+                conversation_store,
+                permission_store,
+                owner_is_admin=owner_is_admin,
+            )
         healed = []
         for identity in identities:
             state = session_state_of(states, identity.active_session_id)
@@ -1992,13 +2048,15 @@ def create_projects_router(
         *,
         kept_identities: list[ProjectIdentity] | None = None,
         owner_is_admin: bool | None = None,
+        kept_state: MainSessionState | None = None,
     ) -> tuple[Project, MainSessionState | None]:
         """Start a fresh Lead when the project's one is deleted or was never made.
 
         An archived main is left alone (a rollover keeps the pointer on its archived
         predecessor until the switch), and so is any project mid-rollover. With
         *kept_identities*, *project* is a kept team: a Lead healthy there needs no
-        fresh read. Returns the project and its Lead's state when that was read.
+        fresh read. *kept_state* is that Lead's state when the caller just read it.
+        Returns the project and its Lead's state when that was read.
         """
         from omnigent.server.project_orchestrator_rollover import (
             rollover_in_progress,
@@ -2013,9 +2071,10 @@ def create_projects_router(
         if kept_identities is not None:
             if not lead_present(project, kept_identities):
                 return project, None
-            kept_state = await main_session_state(
-                project, conversation_store, permission_store, owner_is_admin=owner_is_admin
-            )
+            if kept_state is None:
+                kept_state = await main_session_state(
+                    project, conversation_store, permission_store, owner_is_admin=owner_is_admin
+                )
             if kept_state not in ("absent", "missing"):
                 if not paused(project.id):
                     await _retitle_legacy_lead(project)

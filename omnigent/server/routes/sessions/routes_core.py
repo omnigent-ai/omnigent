@@ -382,6 +382,8 @@ ClearSessionIntoFreshSession = Callable[
     [Request, Conversation, Callable[[], Awaitable[None]]], Awaitable[str]
 ]
 _SESSION_LIST_BATCH_SIZE = 1000
+# A project session's project, its role when it holds one, and the team for the Lead or a role.
+_ProjectContext = tuple[Project | None, ProjectIdentity | None, list[ProjectIdentity] | None]
 
 
 def _require_attachment_compatible_history(
@@ -2769,9 +2771,11 @@ def register_core_routes(
         user_id = _get_user_id(request, auth_provider)
 
         # One read burst over a single pool checkout: authorization, the
-        # conversation row, the bound agent row and the side-chat owner
-        # grant, each reused by the snapshot instead of re-read.
-        def _read_inputs() -> tuple[SessionAccess, Conversation, Agent | None, bool]:
+        # conversation row, the bound agent row, the side-chat owner grant and
+        # the project context, each reused by the snapshot instead of re-read.
+        def _read_inputs() -> tuple[
+            SessionAccess, Conversation, Agent | None, bool, _ProjectContext | None
+        ]:
             with shared_read_scope():
                 access, conv, agent = _read_session_snapshot_inputs(
                     user_id,
@@ -2780,9 +2784,35 @@ def register_core_routes(
                     conversation_store,
                     agent_store,
                 )
-                return access, conv, agent, _side_chat_allowed_sync(user_id, conv)
+                side_chat_ok = _side_chat_allowed_sync(user_id, conv)
+                context = (
+                    _read_project_context(conv)
+                    if conv.project_id is not None and project_store is not None
+                    else None
+                )
+                return access, conv, agent, side_chat_ok, context
 
-        access, conv, agent, side_chat_ok = await asyncio.to_thread(_read_inputs)
+        # The project, and for the Lead or a role the team, which holds the session's
+        # role and decides the router.
+        def _read_project_context(conv: Conversation) -> _ProjectContext:
+            assert conv.project_id is not None and project_store is not None
+            kept = project_store.get_team(conv.project_id, user_id=user_id)
+            if kept is None:
+                return None, None, None
+            project = kept[0]
+            identity_id = (conv.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
+            is_main = project.main_session_id == conv.id and not conv.archived
+            may_hold_role = bool(identity_id) and not conv.archived
+            team = kept[1] if is_main or may_hold_role else None
+            identity = (
+                next((row for row in team or () if row.id == identity_id), None)
+                if may_hold_role
+                else None
+            )
+            holds_role = identity is not None and identity.active_session_id == conv.id
+            return project, identity, team if is_main or holds_role else None
+
+        access, conv, agent, side_chat_ok, context = await asyncio.to_thread(_read_inputs)
         snapshot = await _get_session_snapshot(
             conversation_store,
             session_id,
@@ -2803,32 +2833,9 @@ def register_core_routes(
             request=request,
         )
         snapshot.side_chat_allowed = side_chat_ok
-        if conv.project_id is not None and project_store is not None:
-            project_id = conv.project_id
+        if context is not None:
             identity_id = (conv.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
-
-            # One read burst over one pool checkout: the project and, for the Lead or a
-            # role, the team, which holds the session's role and decides the router.
-            def _read_project_context() -> tuple[
-                Project | None, ProjectIdentity | None, list[ProjectIdentity] | None
-            ]:
-                with shared_read_scope():
-                    kept = project_store.get_team(project_id, user_id=user_id)
-                    if kept is None:
-                        return None, None, None
-                    project = kept[0]
-                    is_main = project.main_session_id == conv.id and not conv.archived
-                    may_hold_role = bool(identity_id) and not conv.archived
-                    team = kept[1] if is_main or may_hold_role else None
-                    identity = (
-                        next((row for row in team or () if row.id == identity_id), None)
-                        if may_hold_role
-                        else None
-                    )
-                    holds_role = identity is not None and identity.active_session_id == conv.id
-                    return project, identity, team if is_main or holds_role else None
-
-            project, identity, identities = await asyncio.to_thread(_read_project_context)
+            project, identity, identities = context
             snapshot.project_main_session = (
                 project is not None and project.main_session_id == conv.id and not conv.archived
             )

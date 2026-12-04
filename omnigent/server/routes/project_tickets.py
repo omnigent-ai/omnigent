@@ -1067,13 +1067,23 @@ def create_project_tickets_router(
         levels = await session_levels(who, session_ids)
         return [sid for sid in session_ids if sid in levels]
 
+    def reads_session_levels(who: TicketActor, session_ids: list[str]) -> bool:
+        """Whether :func:`read_session_levels` reads the database for these sessions."""
+        return permissions is not None and bool(session_ids) and who.user_id is not None
+
     async def session_levels(who: TicketActor, session_ids: list[str]) -> dict[str, int]:
         """The viewer's level on each session they can see; unseen ones are absent."""
+        if not reads_session_levels(who, session_ids):
+            return read_session_levels(who, session_ids)
+        return await asyncio.to_thread(read_session_levels, who, session_ids)
+
+    def read_session_levels(who: TicketActor, session_ids: list[str]) -> dict[str, int]:
+        """:func:`session_levels` for a worker thread."""
         if permissions is None or not session_ids:
             return dict.fromkeys(session_ids, LEVEL_OWNER)
         if who.user_id is None:
             return {}
-        access = await asyncio.to_thread(permissions.session_access, who.user_id, session_ids)
+        access = permissions.session_access(who.user_id, session_ids)
         # Members of a shared project see every session filed in it.
         via_project = access.project_levels
         levels: dict[str, int] = {}
@@ -1122,28 +1132,34 @@ def create_project_tickets_router(
         key: tuple[Any, ...],
         version: _CardVersion,
     ) -> _CardActivity:
-        links = await asyncio.to_thread(
-            store.activity_sessions, project_id, ticket_ids, user_id=who.user_id
-        )
-        session_ids = sorted({sid for link in links.values() for sid in link.session_ids})
-        sessions = await asyncio.to_thread(conversations.get_session_activity, session_ids)
+        project = uuid_to_bytes(project_id).hex()
 
-        def identities() -> dict[str, tuple[str, str | None, str | None]]:
-            rows = conversations.get_session_agents(session_ids)
-            project = uuid_to_bytes(project_id).hex()
-            known_agents = (
-                agents.get_many(list({row.agent_id for row in rows.values() if row.agent_id}))
-                if agents is not None
-                else {}
-            )
-            # The same for every member until a role or the Lead changes, which clears it.
-            personas = (
-                project_status_cache.get_or_compute(
-                    project, "roles", None, lambda: _persona_names(project)
+        def read() -> _CardActivity:
+            # The links, their sessions' activity and their agents over one connection.
+            with shared_read_scope():
+                links = store.activity_sessions(project_id, ticket_ids, user_id=who.user_id)
+                session_ids = sorted({sid for link in links.values() for sid in link.session_ids})
+                sessions = conversations.get_session_activity(session_ids)
+                rows = conversations.get_session_agents(session_ids)
+                known_agents = (
+                    agents.get_many(list({row.agent_id for row in rows.values() if row.agent_id}))
+                    if agents is not None
+                    else {}
                 )
-                if rows
-                else {}
-            )
+                # The same for every member until a role or the Lead changes, which clears it.
+                personas = (
+                    project_status_cache.get_or_compute(
+                        project, "roles", None, lambda: _persona_names(project)
+                    )
+                    if rows
+                    else {}
+                )
+            # Outside the scope: resolving a harness may load an agent's bundle from storage.
+            return _CardActivity(links, sessions, identities(rows, known_agents, personas))
+
+        def identities(
+            rows: dict[str, Any], known_agents: dict[str, Any], personas: dict[str, str]
+        ) -> dict[str, tuple[str, str | None, str | None]]:
             return {
                 session_id: (
                     row.sub_agent_name or known_agents[row.agent_id].name,
@@ -1175,7 +1191,7 @@ def create_project_tickets_router(
                     names[session_id] = LEAD_NAME
             return names
 
-        activity = _CardActivity(links, sessions, await asyncio.to_thread(identities))
+        activity = await asyncio.to_thread(read)
         # A build that spans a ticket write or role change may predate it, so it isn't kept.
         if card_version(project_id) == version:
             _keep_card_activity(key, version, activity)
@@ -1193,24 +1209,31 @@ def create_project_tickets_router(
             return
         shared = await card_activity(project_id, [ticket["id"] for ticket in tickets], who)
         links = shared.links
-        # Each viewer sees only the linked sessions they may open.
-        levels = await session_levels(
-            who, sorted({sid for link in links.values() for sid in link.session_ids})
+        linked_ids = sorted({sid for link in links.values() for sid in link.session_ids})
+        # Seen state belongs to the person viewing the board, not to agents reading tickets.
+        reads_unseen = who.session_id is None
+
+        def read_viewer_state() -> tuple[dict[str, int], dict[str, dict[str, Any]]]:
+            # Each viewer sees only the linked sessions they may open, and their own unread
+            # marks: both over one connection.
+            with shared_read_scope():
+                levels = read_session_levels(who, linked_ids)
+                unseen = (
+                    store.unseen_activity(
+                        project_id, [ticket["id"] for ticket in tickets], user_id=who.user_id
+                    )
+                    if reads_unseen
+                    else {}
+                )
+            return levels, unseen
+
+        levels, unseen = (
+            await asyncio.to_thread(read_viewer_state)
+            if reads_unseen or reads_session_levels(who, linked_ids)
+            else read_viewer_state()
         )
         sessions = {sid: shared.sessions[sid] for sid in levels if sid in shared.sessions}
         metadata = {sid: shared.identities[sid] for sid in levels if sid in shared.identities}
-
-        # Seen state belongs to the person viewing the board, not to agents reading tickets.
-        unseen = (
-            await asyncio.to_thread(
-                store.unseen_activity,
-                project_id,
-                [ticket["id"] for ticket in tickets],
-                user_id=who.user_id,
-            )
-            if who.session_id is None
-            else {}
-        )
         # Approvals parked on a ticket's linked sessions, so the ticket and its card
         # show them; a person looking at the ticket never has to find the role's chat.
         # Only from sessions this person may answer in: a prompt carries the request's
@@ -1306,15 +1329,12 @@ def create_project_tickets_router(
             row.update(times.get(row["id"], {"completed_at": None, "landed_at": None}))
 
     async def board_stall(
-        request: Request, page: dict[str, Any], who: TicketActor
+        request: Request, page: dict[str, Any], team: tuple[Any, list[Any]] | None
     ) -> BoardStall | None:
-        """The project's stall settings and router sessions, for a page of board cards."""
-        notifications = getattr(request.app.state, "project_ticket_notifications", None)
-        if notifications is None or not page["data"]:
-            return None
-        team = await asyncio.to_thread(
-            notifications.projects.get_team, page["data"][0]["project_id"], user_id=who.user_id
-        )
+        """The project's stall settings and router sessions, for a page of board cards.
+
+        *team* is the page's project and roles, read with the page.
+        """
         if team is None:
             return None
         project, identities = team
@@ -1381,24 +1401,39 @@ def create_project_tickets_router(
                 store.completed_since, project_id, completed_since, user_id=who.user_id
             )
         )
-        page = await asyncio.to_thread(
-            store.list,
-            project_id,
-            user_id=who.user_id,
-            stage_id=stage_id,
-            after=after,
-            limit=limit,
-            owned_by=who.user_id if mine else None,
-            ticket_ids=finished,
-            updated_since=updated_since,
-        )
+        # Agents read the list as data and never draw cards, so they skip the stall lookup.
+        notifications = getattr(request.app.state, "project_ticket_notifications", None)
+        teams = notifications.projects if notifications is not None else None
+        draws_cards = who.session_id is None
+
+        def read_page() -> tuple[dict[str, Any], tuple[Any, list[Any]] | None]:
+            # The page and the board's team over one connection. The page reads first:
+            # its kept copy is checked against a version read before its transaction starts.
+            with shared_read_scope():
+                page = store.list(
+                    project_id,
+                    user_id=who.user_id,
+                    stage_id=stage_id,
+                    after=after,
+                    limit=limit,
+                    owned_by=who.user_id if mine else None,
+                    ticket_ids=finished,
+                    updated_since=updated_since,
+                )
+                team = (
+                    teams.get_team(page["data"][0]["project_id"], user_id=who.user_id)
+                    if draws_cards and teams is not None and page["data"]
+                    else None
+                )
+            return page, team
+
+        page, team = await asyncio.to_thread(read_page)
         if include_times or completed_since is not None:
             await asyncio.to_thread(add_ticket_times, project_id, page, who.user_id)
         # Project sessions already carry this guidance in their instructions.
         if include_guidance and who.session_id is not None:
             page["agent_guidance"] = PROJECT_TICKET_WORK_INSTRUCTION
-        # Agents read the list as data and never draw cards, so they skip the stall lookup.
-        board = await board_stall(request, page, who) if who.session_id is None else None
+        board = await board_stall(request, page, team) if draws_cards else None
         await enrich(project_id, page["data"], who, board=board)
         return page
 

@@ -76,17 +76,27 @@ async def main_session_state(
 
     *owner_is_admin* is the project owner's admin check when the caller already made it.
     """
+    if project.main_session_id is None or conversations is None:
+        return read_main_session_state(project, conversations, permissions)
+    return await asyncio.to_thread(
+        read_main_session_state, project, conversations, permissions, owner_is_admin=owner_is_admin
+    )
+
+
+def read_main_session_state(
+    project: Project,
+    conversations: ConversationStore | None,
+    permissions: PermissionStore | None,
+    *,
+    owner_is_admin: bool | None = None,
+) -> MainSessionState:
+    """:func:`main_session_state` for a worker thread, such as inside a shared read scope."""
     if project.main_session_id is None:
         return "absent"
     if conversations is None:
         return "unavailable"
-    return await asyncio.to_thread(
-        _main_session_state,
-        project,
-        project.main_session_id,
-        conversations,
-        permissions,
-        owner_is_admin,
+    return _main_session_state(
+        project, project.main_session_id, conversations, permissions, owner_is_admin
     )
 
 

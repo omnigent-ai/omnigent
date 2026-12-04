@@ -574,6 +574,13 @@ class SqlAlchemyProjectStore(ProjectStore):
             query_name_prefix="omnigent.project_store",
             immediate=True,
         )
+        # The kept team is read in its own transaction even inside a shared read scope,
+        # so it can't come from a snapshot or loaded rows older than its generation.
+        self._session_fresh = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.project_store",
+            reuse_shared_reads=False,
+        )
 
     def _name_taken(
         self,
@@ -661,7 +668,7 @@ class SqlAlchemyProjectStore(ProjectStore):
             return _to_entity(row)
 
     def _read_team(self, project_id: str) -> tuple[Project, builtins.list[ProjectIdentity]] | None:
-        with self._session("select_project_team") as session:
+        with self._session_fresh("select_project_team") as session:
             row = session.get(SqlProject, (current_workspace_id(), project_id))
             if row is None:
                 return None

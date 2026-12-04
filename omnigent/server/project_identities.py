@@ -53,14 +53,33 @@ async def identity_session_states(
     Keyed by session id; read a role's entry with :func:`session_state_of`.
     *owner_is_admin* is the project owner's admin check when the caller already made it.
     """
+    if conversations is None or not any(session_id is not None for session_id in session_ids):
+        return read_identity_session_states(project, session_ids, conversations, permissions)
+    return await asyncio.to_thread(
+        read_identity_session_states,
+        project,
+        session_ids,
+        conversations,
+        permissions,
+        owner_is_admin=owner_is_admin,
+    )
+
+
+def read_identity_session_states(
+    project: Project,
+    session_ids: Sequence[str | None],
+    conversations: ConversationStore | None,
+    permissions: PermissionStore | None,
+    *,
+    owner_is_admin: bool | None = None,
+) -> dict[str, IdentitySessionState]:
+    """:func:`identity_session_states` for a worker thread, such as inside a shared read scope."""
     wanted = [session_id for session_id in session_ids if session_id is not None]
     if not wanted:
         return {}
     if conversations is None:
         return dict.fromkeys(wanted, "unavailable")
-    return await asyncio.to_thread(
-        _identity_session_states, project, wanted, conversations, permissions, owner_is_admin
-    )
+    return _identity_session_states(project, wanted, conversations, permissions, owner_is_admin)
 
 
 def session_state_of(

@@ -58,6 +58,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.db_checkouts import meter_checkouts
 from tests.server.helpers import build_agent_bundle
 
 ALICE = "alice@example.com"
@@ -920,9 +921,13 @@ async def test_a_role_session_read_takes_its_role_from_one_team_read(
     monkeypatch.setattr(SqlAlchemyProjectStore, "get_team", counted_team_read)
     monkeypatch.setattr(SqlAlchemyProjectStore, "get_identity", separate_role_read)
 
-    role = await project_client.get(
-        f"/v1/sessions/{pm['active_session_id']}", params={"include_project_mandate": "true"}
-    )
+    # What a runner and the chat poll: no items, liveness or usage.
+    polled = {"include_items": "false", "include_liveness": "false", "include_usage": "false"}
+    with meter_checkouts() as role_meter:
+        role = await project_client.get(
+            f"/v1/sessions/{pm['active_session_id']}",
+            params={**polled, "include_project_mandate": "true"},
+        )
     assert role.status_code == 200, role.text
     body = role.json()
     assert body["project_identity"] == {"id": pm["id"], "name": "PM", "instructions": "Plan."}
@@ -930,10 +935,20 @@ async def test_a_role_session_read_takes_its_role_from_one_team_read(
     assert team_reads == [created["id"]]
 
     team_reads.clear()
-    lead = (await project_client.get(f"/v1/sessions/{created['main_session_id']}")).json()
+    with meter_checkouts() as lead_meter:
+        lead = (
+            await project_client.get(f"/v1/sessions/{created['main_session_id']}", params=polled)
+        ).json()
     assert (lead["project_main_session"], lead["project_router"]) == (True, True)
     assert lead["project_identity"] is None
     assert team_reads == [created["id"]]
+    # Access, the session, its agent and the kept team share one connection. Adding the
+    # roles cleared the kept team, so the role's read rebuilt it on a fresh one.
+    assert role_meter.names[1:] == ["omnigent.project_store.select_project_team"]
+    assert (role_meter.checkouts, lead_meter.checkouts) == (2, 1), (
+        role_meter.names,
+        lead_meter.names,
+    )
 
 
 async def test_a_deleted_orchestrator_comes_back_but_an_archived_one_waits(
@@ -2254,7 +2269,8 @@ async def test_the_team_poll_reads_the_kept_team_and_checks_the_owner_admin_once
     for viewer in (owner, bob):
         for calls in (team_reads, admin_checks, lead_reads):
             calls.clear()
-        listed = await client.get(f"{path}/identities", headers=viewer)
+        with meter_checkouts() as meter:
+            listed = await client.get(f"{path}/identities", headers=viewer)
         assert [(row["name"], row["active_session_state"]) for row in listed.json()["data"]] == [
             ("Lead", "active"),
             ("PM", "idle"),
@@ -2264,9 +2280,20 @@ async def test_the_team_poll_reads_the_kept_team_and_checks_the_owner_admin_once
             [ALICE],
             [created["main_session_id"]],
         )
-    assert (
-        await client.get(f"{path}/identities", headers=_as_user("carol@example.com"))
-    ).status_code == 404
+        # The kept team, the owner's admin check and every session state: one connection.
+        assert meter.checkouts == 1, (viewer, meter.names)
+    with meter_checkouts() as meter:
+        outsider = await client.get(f"{path}/identities", headers=_as_user("carol@example.com"))
+    assert (outsider.status_code, meter.checkouts) == (404, 1), meter.names
+    # A member's polled read of the Lead checks their share on the same connection.
+    polled = {"include_items": "false", "include_liveness": "false", "include_usage": "false"}
+    lead_read = f"/v1/sessions/{created['main_session_id']}"
+    with meter_checkouts() as meter:
+        lead = await client.get(lead_read, params=polled, headers=bob)
+    assert (lead.status_code, lead.json()["project_main_session"]) == (200, True)
+    assert meter.checkouts == 1, meter.names
+    stranger = await client.get(lead_read, params=polled, headers=_as_user("carol@example.com"))
+    assert stranger.status_code in (403, 404)
 
     monkeypatch.undo()
     await client.patch(f"{path}/identities/{pm['id']}", json={"name": "Planner"}, headers=owner)
