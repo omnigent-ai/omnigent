@@ -178,9 +178,9 @@ the header menu), and each place is a separate entry point.
   long ones, and folds runs of agent notes until opened or linked to. Viewers can
   read; Editors and Managers can create, edit, label, assign and move tickets, and
   the server still refuses protected labels. On servers with ticket filters,
-  **Group** splits the stage columns into server-listed Assignee or Kind lanes,
-  and Owner lanes where the database compares owner ids exactly; each cell pages
-  on its own, and lanes past the eighth start collapsed. Older servers without
+  **Group** splits the stage columns into the lanes the server lists: Owner
+  lanes, where the database compares owner ids exactly. Each cell pages on its
+  own, and lanes past the eighth start collapsed. Older servers without
   ticket-service availability retain the sessions board
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactoryTicketDetails.test.tsx`,
