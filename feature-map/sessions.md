@@ -44,7 +44,9 @@ the header menu), and each place is a separate entry point.
 - `custom-order`: with `sidebar_grouping_ui` (on by default), drop one of your sessions onto
   another row of the same list, project or group (or use Move up/down) to switch
   Ordering to Custom. Positions are saved on this device and new sessions appear
-  above them; a drop on another project's row still files the session there.
+  above them, except that, best effort, a fork made in this tab is saved right
+  below its source when the same list, project or group shows both; a drop on
+  another project's row still files the session there.
 - `rename`: from the row, the header menu, the header title, or Cmd/Ctrl+Alt+R
   on desktop; long titles are limited.
 - `title-instructions`: Settings → General → Sessions → **Title instructions**
@@ -175,18 +177,24 @@ the header menu), and each place is a separate entry point.
   a "Waiting on" line for others), each role's session status and related
   tickets. Activity names each entry's role or person, says what changed, tags
   final and work updates, renders comments as Markdown with **Show more** for
-  long ones, and folds runs of agent notes until opened or linked to. Viewers can
-  read; Editors and Managers can create, edit, label, assign and move tickets, and
-  the server still refuses protected labels. On servers with ticket filters,
-  **Group** splits the stage columns into the lanes the server lists: Owner
-  lanes, where the database compares owner ids exactly. Each cell pages on its
-  own with **Load more**, and **Load more lanes** fetches the next lanes. Lanes
-  past the eighth start collapsed and load when expanded; folded end stages show
-  as one Finished column there too, reading none of their cells. Older servers without
-  ticket-service availability retain the sessions board
-  (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
+  long ones, and folds runs of agent notes until opened or linked to. The comment
+  box suggests the project's roles after "@" (a mention sends the comment to that
+  role), Ctrl+Enter or Cmd+Enter posts it (and, in the New ticket description,
+  files the ticket), and the question's **Reply in your own words** goes to it. Unsent
+  comments and new tickets stay as drafts in this browser window for the
+  signed-in person, and a ticket's or project's go once
+  the viewer is refused it. Viewers can read; Editors and Managers can create,
+  edit, label, assign and move tickets, and the server still refuses protected
+  labels. On servers with ticket filters, **Group** splits the stage columns into
+  the lanes the server lists: Owner lanes, where the database compares owner ids
+  exactly. Each cell pages on its own with **Load more**, and **Load more lanes**
+  fetches the next lanes. Lanes past the eighth start collapsed and load when
+  expanded; folded end stages show as one Finished column there too, reading none
+  of their cells. Older servers without ticket-service availability retain the
+  sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactoryTicketDetails.test.tsx`,
-  `web/src/projectHome/FactoryTicketActivity.test.tsx`).
+  `web/src/projectHome/FactoryTicketActivity.test.tsx`,
+  `web/src/projectHome/FactoryRoleMentions.test.tsx`).
   When beta is available, the board's spend control is marked **Beta** and shows
   the last seven UTC days of approximate spend. Its daily breakdown identifies
   unreadable totals and offers retry after service errors. Shared Viewers can
@@ -197,8 +205,17 @@ the header menu), and each place is a separate entry point.
   recorded ticket, session, message, role and board activity over seven UTC days.
   It identifies incomplete collections and read limits. Opening it loads the
   counts; closing it stops automatic refreshes. Shared Viewers can read it.
-  The owner’s **Factory** switch in Project settings enables or disables the board
-  (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
+  With the `factory` feature on, New project offers a **Factory** switch, on by
+  default. The owner can also enable or disable the board in Project settings
+  (`web/src/shell/NewProjectButton.test.tsx`,
+  `web/src/projectHome/FactoryTeamDialog.test.tsx`).
+  When Factory and beta storage are available, the owner also gets **Slack
+  channels · Beta** in Project settings to page through current links and link
+  or unlink a channel immediately. The server remains authoritative for owner
+  access and channel uniqueness; conflicts and failures preserve the form and
+  current list. Disabled Factory or beta storage, non-owners and older servers
+  make no Slack-link requests
+  (`web/src/projectHome/FactorySlackLinksSettings.test.tsx`).
   Managers, the owner included, also get **Share** to list, grant and revoke
   Viewer, Editor and Manager access; the server refuses levels its sharing mode
   disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
@@ -279,7 +296,12 @@ the header menu), and each place is a separate entry point.
   a URL and optional branch into **Clone into** (default `~/<repo>`) before the
   project is saved, and the dialog stays locked until the clone and save finish.
   On a sandbox, only the repository is offered and it is saved, not cloned, until a
-  session starts. Older servers keep the folder-only dialog.
+  session starts. Older servers keep the folder-only dialog. With the `factory`
+  feature on, the dialog also offers Factory, on by default, and turns it on after
+  creating the project. If setup cannot be confirmed, it keeps the created project
+  for retry, including when the open dialog is reopened from ⌘K. Turning the switch
+  off creates the project without a Factory request
+  (`web/src/shell/NewProjectButton.test.tsx`).
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
@@ -547,9 +569,11 @@ the header menu), and each place is a separate entry point.
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
   **Delete space**, as the viewer's access allows; the confirmation says it can't be
   undone. A space nothing has built yet is a **Draft** row (**Resume build** reopens its
-  build, **Discard draft** asks first and is also final). Closing a space's tab takes it out
-  of that session's side panel for the viewer who closed it only; it stays linked for
-  others who show it there.
+  build, **Discard draft** asks first and is also final). The × on a space's tab is named **Hide from this session**. It takes the space out of
+  that session's side panel for the viewer only; the space stays linked for others who
+  show it there. A hidden space comes back from the panel's **Open new** menu or the
+  session header's **Show space…**, both marked **Hidden** when hidden, and from the
+  Spaces list or a `?space=` link, which shows it in that session again.
 
 ## How to get to it (user POV)
 
@@ -557,6 +581,8 @@ the header menu), and each place is a separate entry point.
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
   name must identify exactly one shared project. Select a ticket card to open
   `?ticket=<ticket-id>`, search tickets from the header, or choose **New ticket**.
+  In the ungrouped board, Editors can also choose **New ticket** from the empty
+  first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day
   UTC breakdown and collection notices; Escape or clicking outside closes it.
   Choose **Insights · Beta** when available to view recorded activity and its UTC
@@ -1246,7 +1272,11 @@ feature overrides cannot enable unavailable ticket routes.
   drag have web unit coverage in `web/src/shell/Sidebar.pinReorder.test.tsx`. No
   test drives a touch drag: in a narrow window open the drawer, press and hold a
   row, drop it on another row of its list, and expect the new order without the
-  session opening.
+  session opening. A fork's slot below its source has web unit coverage only:
+  `web/src/shell/sidebarNav.test.ts` (lists, groups and nests) and
+  `web/src/shell/Sidebar.test.tsx` (a Custom-order folder, including a fork
+  listed before its source is remembered and one listed with a cutoff-second
+  session, and Updated left unchanged).
 - **`title-instructions`:**
   `tests/e2e_ui/sessions/test_session_title_instructions_setting.py` saves and
   clears the field in the browser, then checks the next Claude SDK session's

@@ -304,6 +304,18 @@ async def test_an_owner_builds_publishes_and_uses_a_space(
     assert [item["id"] for item in linked.json()["items"]] == [space["id"]]
     shown = await client.get(f"/v1/spaces/sessions/{other}", headers=_as(ALICE))
     assert [item["id"] for item in shown.json()["items"]] == [space["id"]]
+    choices = await client.get(f"/v1/spaces/sessions/{other}/choices", headers=_as(ALICE))
+    assert [(item["id"], item["shown"]) for item in choices.json()["items"]] == [
+        (space["id"], True)
+    ]
+    hidden = await client.put(
+        f"{base}/sessions/{other}", json={"linked": False}, headers=_as(ALICE)
+    )
+    assert hidden.json()["items"] == []
+    choices = await client.get(f"/v1/spaces/sessions/{other}/choices", headers=_as(ALICE))
+    assert [(item["id"], item["shown"]) for item in choices.json()["items"]] == [
+        (space["id"], False)
+    ]
     # Showing it beside a session also made that the space session.
     assert (await client.get(f"{base}/session", headers=_as(ALICE))).json()["session_id"] == other
 

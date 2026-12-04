@@ -49,7 +49,6 @@ import {
   editStages,
   setReviewStage,
   factoryKeys,
-  getFactorySettings,
   getTicketSummary,
   writeErrorMessage,
   type FactorySettings,
@@ -70,6 +69,7 @@ import {
   stageProblem,
   type EditedStage,
 } from "./factoryStageEdit";
+import { readFactorySettings } from "./useFactoryProject";
 
 const STAGES_MAX = 20;
 const stageToken = customAlphabet("abcdefghijklmnopqrstuvwxyz0123456789", 12);
@@ -87,7 +87,7 @@ export function FactoryStagesDialog({
   // Edit only what the server says now: a cached copy could undo another editor's change.
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId),
-    queryFn: () => getFactorySettings(projectId),
+    queryFn: () => readFactorySettings(projectId),
     staleTime: 0,
   });
   const summary = useQuery({
