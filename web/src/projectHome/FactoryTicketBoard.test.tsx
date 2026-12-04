@@ -1163,10 +1163,15 @@ describe("Factory project KPI definitions", () => {
     expect(recorded.some(({ method }) => method === "PUT")).toBe(false);
   });
 
-  it.each([401, 403, 404])(
-    "hides the dialog and trigger when the server refuses the read (%s)",
-    async (status) => {
-      let denied = false;
+  it.each([
+    { status: 401, cached: true },
+    { status: 403, cached: true },
+    { status: 404, cached: true },
+    { status: 404, cached: false },
+  ])(
+    "hides the dialog and trigger when the server refuses the read ($status, cached: $cached)",
+    async ({ status, cached }) => {
+      let denied = !cached;
       serve({
         owned: true,
         level: LEVEL_MANAGE,
@@ -1180,12 +1185,14 @@ describe("Factory project KPI definitions", () => {
       });
       const client = renderHome(true);
       fireEvent.click(await screen.findByRole("button", { name: "KPIs · Beta" }));
-      fireEvent.click(await screen.findByRole("button", { name: "Edit KPIs" }));
-      expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue(measured.name);
-      denied = true;
-      await act(async () => {
-        await client.invalidateQueries({ queryKey: factoryKeys.kpis(PROJECT_ID) });
-      });
+      if (cached) {
+        fireEvent.click(await screen.findByRole("button", { name: "Edit KPIs" }));
+        expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue(measured.name);
+        denied = true;
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: factoryKeys.kpis(PROJECT_ID) });
+        });
+      }
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       expect(screen.queryByRole("button", { name: "KPIs · Beta" })).toBeNull();
       expect(screen.queryByText(measured.name)).toBeNull();
