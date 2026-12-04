@@ -177,8 +177,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   `slash_command` so it runs on an in-process harness. A built-in the session
   doesn't offer (e.g. `/compact` or `/model` where gated off) is not handled
   locally: a skill of the same name runs, otherwise the text is sent. `/side`
-  is the exception: outside Codex native it always opens a side chat. A native
-  terminal side chat shows no menu and sends slash text to the vendor TUI.
+  is the exception: outside Codex native it always opens a side chat. Where it is
+  offered, a bare `/side` opens an empty side-chat tab at once on every harness,
+  and its first question creates the side chat; `/side <question>` creates it
+  before the tab opens. A native terminal side chat shows no menu and sends slash text to the vendor TUI.
   Claude Code and Codex native sessions offer `/clear` only when `/v1/info`
   lists `clear` in `session_event_types`; claude-sdk sessions only when it
   reports `session_claude_sdk_clear`. Otherwise a typed `/clear` goes to the
