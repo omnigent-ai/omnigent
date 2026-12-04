@@ -5,11 +5,23 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Collection
+from contextvars import ContextVar
 from typing import Any
 
 from fastapi.responses import Response
 
 _logger = logging.getLogger(__name__)
+_pending_compaction_timeout: ContextVar[asyncio.Timeout | None] = ContextVar(
+    "pending_compaction_timeout", default=None
+)
+
+
+def mark_compaction_dispatched() -> None:
+    """End the admission deadline before starting the harness's own control."""
+    timeout = _pending_compaction_timeout.get()
+    if timeout is not None:
+        timeout.reschedule(None)
+        _pending_compaction_timeout.set(None)
 
 
 class SessionCompactionBusy(Exception):
@@ -70,20 +82,24 @@ class SessionCompactionQueue:
 
     async def _run(self, session_id: str) -> None:
         try:
-            async with asyncio.timeout(self._turn_wait_timeout_s):
-                while True:
-                    while self._busy(session_id):
-                        await asyncio.sleep(self._poll_interval_s)
-                    if self._harness(session_id) not in self._supported_harnesses:
-                        raise RuntimeError("Compaction is unavailable for this harness.")
-                    try:
-                        response = await self._compact(session_id)
-                    except SessionCompactionBusy:
-                        await asyncio.sleep(self._poll_interval_s)
-                        continue
-                    if response.status_code != 200:
-                        self._report_error(session_id, response)
-                    return
+            async with asyncio.timeout(self._turn_wait_timeout_s) as timeout:
+                token = _pending_compaction_timeout.set(timeout)
+                try:
+                    while True:
+                        while self._busy(session_id):
+                            await asyncio.sleep(self._poll_interval_s)
+                        if self._harness(session_id) not in self._supported_harnesses:
+                            raise RuntimeError("Compaction is unavailable for this harness.")
+                        try:
+                            response = await self._compact(session_id)
+                        except SessionCompactionBusy:
+                            await asyncio.sleep(self._poll_interval_s)
+                            continue
+                        if response.status_code != 200:
+                            self._report_error(session_id, response)
+                        return
+                finally:
+                    _pending_compaction_timeout.reset(token)
         except Exception as error:  # noqa: BLE001 - report background control failures.
             self._report_error(session_id, error)
         finally:

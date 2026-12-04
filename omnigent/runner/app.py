@@ -9396,7 +9396,11 @@ def create_runner_app(
     _opencode_native_model_options = _native_controls.opencode_native_model_options
     _teardown_session_terminals = _native_controls.teardown_session_terminals
 
-    from omnigent.runner.session_compaction import SessionCompactionBusy, SessionCompactionQueue
+    from omnigent.runner.session_compaction import (
+        SessionCompactionBusy,
+        SessionCompactionQueue,
+        mark_compaction_dispatched,
+    )
 
     _compact_handlers: dict[str, Callable[[str], Coroutine[Any, Any, Response]]] = {
         "claude-native": _handle_claude_native_compact,
@@ -9443,6 +9447,7 @@ def create_runner_app(
             handler = _compact_handlers.get(harness or "")
             if handler is None:
                 return Response(status_code=204)
+            mark_compaction_dispatched()
             dispatch = asyncio.create_task(handler(session_id))
             try:
                 return await asyncio.shield(dispatch)

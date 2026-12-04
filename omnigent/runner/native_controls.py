@@ -2425,6 +2425,9 @@ def build_native_controls(
                     loaded.append(new_item)
                     _session_histories[conv_id] = loaded
 
+                from omnigent.runner.session_compaction import mark_compaction_dispatched
+
+                mark_compaction_dispatched()
                 _begin_turn_slot(conv_id)
                 _publish_turn_status(conv_id, "running")
                 _turn_task = asyncio.create_task(

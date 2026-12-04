@@ -11,6 +11,7 @@ from fastapi.responses import Response
 from omnigent.runner.session_compaction import (
     SessionCompactionBusy,
     SessionCompactionQueue,
+    mark_compaction_dispatched,
 )
 from tests._helpers.polling import poll_until_async
 
@@ -163,6 +164,43 @@ async def test_retries_if_a_new_turn_wins_the_ingest_gate() -> None:
         assert calls == 2
         on_error.assert_not_called()
     finally:
+        await queue.cancel_all()
+
+
+async def test_dispatch_finishes_after_its_admission_deadline() -> None:
+    admitted = asyncio.Event()
+    checked = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def compact(_session_id: str) -> Response:
+        mark_compaction_dispatched()
+        admitted.set()
+        # A child must not inherit an expired admission scope on a later turn.
+        await asyncio.create_task(asyncio.to_thread(mark_compaction_dispatched))
+        await finish.wait()
+        return Response(status_code=200)
+
+    on_error = Mock()
+    queue = SessionCompactionQueue(
+        compact=compact,
+        busy=lambda _session_id: False,
+        harness=lambda _session_id: "codex-native",
+        supported_harnesses=_SUPPORTED_HARNESSES,
+        on_error=on_error,
+        turn_wait_timeout_s=0.01,
+    )
+    try:
+        queue.request("session-one")
+        await asyncio.wait_for(admitted.wait(), timeout=1)
+        asyncio.get_running_loop().call_later(0.03, checked.set)
+        await asyncio.wait_for(checked.wait(), timeout=1)
+        assert queue.has_pending
+        on_error.assert_not_called()
+        finish.set()
+        await poll_until_async(lambda: not queue.has_pending, timeout_s=1)
+        on_error.assert_not_called()
+    finally:
+        finish.set()
         await queue.cancel_all()
 
 
