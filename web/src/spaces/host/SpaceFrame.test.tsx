@@ -1165,7 +1165,8 @@ describe("SpaceFrame", () => {
       await waitFor(
         () =>
           expect(
-            queryClient.getQueryState(["inbox-elicitations", "parent", 1, 1_700_000_900])?.status,
+            queryClient.getQueryState(["inbox-elicitations", "parent", 1, null, 1_700_000_900])
+              ?.status,
           ).toBe("error"),
         { timeout: 3_000 },
       );

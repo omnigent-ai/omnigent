@@ -11721,6 +11721,13 @@
             "title": "Pending Elicitations Count",
             "type": "integer"
           },
+          "pending_elicitations_revision": {
+            "default": 0,
+            "description": "Changes on every park and resolve of this session's prompts, so a client sees a re-asked prompt even when the count reads the same. Clients fall back to the count and `updated_at` when a server omits it.",
+            "format": "int64",
+            "title": "Pending Elicitations Revision",
+            "type": "integer"
+          },
           "permission_level": {
             "anyOf": [
               {
