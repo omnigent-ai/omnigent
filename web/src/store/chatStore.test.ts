@@ -3708,6 +3708,11 @@ describe("chatStore — send (first-send ordering)", () => {
     expect(useChatStore.getState().blocks.filter((b) => b.type === "error")).toMatchObject([
       { code: "queue_full", message: full },
     ]);
+    // Refused, so the typed text goes back to the composer.
+    expect(useChatStore.getState().failedSendDraft).toMatchObject({
+      conversationId: "conv_existing",
+      text: "hi",
+    });
   });
 
   it("holds a send whose host is offline and sends it once released", async () => {
