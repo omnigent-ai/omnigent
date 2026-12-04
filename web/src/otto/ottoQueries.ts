@@ -9,10 +9,12 @@ import { type ActivityFilter, listOttoActivity } from "./activityApi";
 import {
   type OttoStatus,
   type SnoozeChoice,
+  answerOttoPrompt,
   getOttoStatus,
   listNeedsYou,
   getOttoNotificationPrefs,
   listOttoItems,
+  listOttoPrompts,
   markOttoSeen,
   openOtto,
   saveOttoNotificationPrefs,
@@ -28,6 +30,7 @@ export const OTTO_QUERY_KEYS = {
   open: ["otto", "open"] as const,
   needsYou: ["otto", "needs-you"] as const,
   items: (sessionId: string) => ["otto", "items", sessionId] as const,
+  prompts: (sessionId: string) => ["otto", "prompts", sessionId] as const,
   activity: (filter: ActivityFilter) => ["otto", "activity", filter] as const,
   notificationPrefs: ["otto", "notification-prefs"] as const,
 };
@@ -101,6 +104,40 @@ export function useOttoItems(status: OttoStatus | undefined) {
     if (unreadMissing) void refetch();
   }, [unreadMissing, unreadItemId, refetch]);
   return query;
+}
+
+/** The "Ask first" cards Otto is waiting on, read as often as its chat. */
+export function useOttoPrompts(status: OttoStatus | undefined) {
+  const sessionId = status?.sessionId ?? null;
+  return useQuery({
+    queryKey: OTTO_QUERY_KEYS.prompts(sessionId ?? ""),
+    queryFn: () => listOttoPrompts(sessionId ?? ""),
+    enabled: sessionId !== null,
+    refetchInterval: isBusy(status) ? OTTO_BUSY_POLL_MS : OTTO_IDLE_POLL_MS,
+  });
+}
+
+export function useAnswerOttoPrompt(sessionId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      elicitationId,
+      action,
+    }: {
+      elicitationId: string;
+      action: "accept" | "decline";
+    }) => {
+      if (sessionId === null) throw new Error("Otto isn't ready yet.");
+      return answerOttoPrompt(sessionId, elicitationId, action);
+    },
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: OTTO_QUERY_KEYS.prompts(sessionId ?? "") }),
+        queryClient.invalidateQueries({ queryKey: OTTO_QUERY_KEYS.items(sessionId ?? "") }),
+        queryClient.invalidateQueries({ queryKey: OTTO_QUERY_KEYS.status }),
+      ]);
+    },
+  });
 }
 
 export function useSendToOtto(sessionId: string | null) {

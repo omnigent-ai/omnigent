@@ -5,7 +5,13 @@
 // server's shapes into the page's.
 import type { ConversationItem } from "@/lib/conversationItems";
 import { authenticatedFetch } from "@/lib/identity";
-import { apiErrorFromResponse, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
+import {
+  apiErrorFromResponse,
+  approve,
+  fetchSessionItemsPage,
+  getSessionSlim,
+  postEvent,
+} from "@/lib/sessionsApi";
 import {
   type OttoNotificationPrefs,
   type OttoNotificationPrefsPatch,
@@ -13,6 +19,7 @@ import {
   notificationPrefsFromWire,
   notificationPrefsPatchToWire,
 } from "./ottoNotifications";
+import { type OttoPrompt, ottoPromptsFromPending } from "./ottoPrompts";
 
 /** Whether Otto's session can take a turn right now; `not_started` until Otto is first opened. */
 export type OttoState = "ready" | "starting" | "working" | "offline" | "not_started";
@@ -228,6 +235,20 @@ export async function saveOttoNotificationPrefs(
     body: JSON.stringify(notificationPrefsPatchToWire(patch)),
   });
   return notificationPrefsFromWire(await readJson<Partial<OttoNotificationPrefsWire>>(res));
+}
+
+/** The "Ask first" cards waiting on the person in Otto's session. */
+export async function listOttoPrompts(sessionId: string): Promise<OttoPrompt[]> {
+  return ottoPromptsFromPending((await getSessionSlim(sessionId)).pendingElicitations ?? []);
+}
+
+/** Confirm or cancel an "Ask first" card, through the person's own approval route. */
+export async function answerOttoPrompt(
+  sessionId: string,
+  elicitationId: string,
+  action: "accept" | "decline",
+): Promise<void> {
+  await approve(sessionId, elicitationId, { action });
 }
 
 /** `POST /v1/assistant/seen {item_id}`: the person has seen the chat up to this item. The

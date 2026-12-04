@@ -4,11 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import type { ConversationItem } from "@/lib/conversationItems";
+import type { OttoPrompt } from "@/otto/ottoPrompts";
 import {
   type NeedsYouItem,
   type OttoStatus,
   getOttoStatus,
   openOtto,
+  listOttoPrompts,
+  answerOttoPrompt,
   listNeedsYou,
   listOttoItems,
   markOttoOpened,
@@ -26,6 +29,8 @@ vi.mock("@/otto/ottoApi", async (importOriginal) => ({
   ...(await importOriginal<typeof OttoApiModule>()),
   getOttoStatus: vi.fn(),
   openOtto: vi.fn(),
+  listOttoPrompts: vi.fn(),
+  answerOttoPrompt: vi.fn(),
   listNeedsYou: vi.fn(),
   listOttoItems: vi.fn(),
   markOttoOpened: vi.fn(),
@@ -88,6 +93,8 @@ const tool = (name: string, args: unknown) =>
 
 beforeEach(() => {
   vi.mocked(openOtto).mockImplementation(() => getOttoStatus());
+  vi.mocked(listOttoPrompts).mockResolvedValue([]);
+  vi.mocked(answerOttoPrompt).mockResolvedValue();
   vi.mocked(getOttoStatus).mockResolvedValue(status());
   vi.mocked(listNeedsYou).mockResolvedValue({ items: [], hasMore: false });
   vi.mocked(markOttoOpened).mockResolvedValue();
@@ -400,6 +407,119 @@ describe("Otto's states", () => {
     const panel = await screen.findByRole("complementary", { name: "Needs you" });
     expect(await within(panel).findByRole("alert")).toHaveTextContent(
       "Couldn't load what needs you.",
+    );
+  });
+});
+
+describe("Ask-first cards", () => {
+  const card: OttoPrompt = {
+    elicitationId: "e1",
+    title: "File ticket",
+    action: "ticket_create",
+    project: { id: "p1", name: "web-app" },
+    fields: [
+      { key: "title", label: "Title", value: "Fix the flaky login test" },
+      { key: "labels", label: "Labels", value: ["kind: fix", "area: auth"] },
+    ],
+    items: [],
+    requestedBy: "web-app Lead",
+    exactRequest: '{\n  "title": "Fix the flaky login test"\n}',
+    message: null,
+  };
+
+  it("shows everything the change will send before anything happens", async () => {
+    vi.mocked(listOttoPrompts).mockResolvedValue([card]);
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const shown = await screen.findByRole("region", { name: "Ask first: File ticket" });
+    expect(shown).toHaveTextContent("The web-app Lead asked me to do this.");
+    expect(shown).toHaveTextContent("In web-app");
+    expect(shown).toHaveTextContent("Fix the flaky login test");
+    expect(shown).toHaveTextContent("• kind: fix");
+    expect(shown).toHaveTextContent("• area: auth");
+    expect(within(shown).getByText("Exact request")).toBeInTheDocument();
+    expect(answerOttoPrompt).not.toHaveBeenCalled();
+  });
+
+  it("lists every session an archive covers", async () => {
+    vi.mocked(listOttoPrompts).mockResolvedValue([
+      {
+        ...card,
+        title: "Archive 2 sessions",
+        action: "sessions_archive",
+        project: null,
+        fields: [],
+        items: [
+          { id: "s1", title: "Fix flaky test" },
+          { id: "s2", title: "Old spike" },
+        ],
+      },
+    ]);
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const shown = await screen.findByRole("region", { name: "Ask first: Archive 2 sessions" });
+    expect(
+      within(shown)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Fix flaky test", "Old spike"]);
+  });
+
+  it("confirms through the person's approval route", async () => {
+    vi.mocked(listOttoPrompts).mockResolvedValue([card]);
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const shown = await screen.findByRole("region", { name: "Ask first: File ticket" });
+    fireEvent.click(within(shown).getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(answerOttoPrompt).toHaveBeenCalledWith("otto-1", "e1", "accept"));
+    expect(await within(shown).findByRole("status")).toHaveTextContent(
+      "Confirmed. Otto is doing it now.",
+    );
+  });
+
+  it("cancels, changing nothing", async () => {
+    vi.mocked(listOttoPrompts).mockResolvedValue([card]);
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const shown = await screen.findByRole("region", { name: "Ask first: File ticket" });
+    fireEvent.click(within(shown).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(answerOttoPrompt).toHaveBeenCalledWith("otto-1", "e1", "decline"));
+    expect(await within(shown).findByRole("status")).toHaveTextContent(
+      "Cancelled. Nothing changed.",
+    );
+  });
+
+  it("cancels and hands the person the chat box to say what to change", async () => {
+    vi.mocked(listOttoPrompts).mockResolvedValue([card]);
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const shown = await screen.findByRole("region", { name: "Ask first: File ticket" });
+    fireEvent.click(within(shown).getByRole("button", { name: "Change…" }));
+    await waitFor(() => expect(answerOttoPrompt).toHaveBeenCalledWith("otto-1", "e1", "decline"));
+    expect(await within(shown).findByRole("status")).toHaveTextContent(
+      "Cancelled. Tell Otto what to change.",
+    );
+    expect(screen.getByLabelText("Message Otto")).toHaveFocus();
+  });
+
+  it("says when the answer couldn't be sent, and keeps the buttons", async () => {
+    vi.mocked(listOttoPrompts).mockResolvedValue([card]);
+    vi.mocked(answerOttoPrompt).mockRejectedValue(new Error("500"));
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const shown = await screen.findByRole("region", { name: "Ask first: File ticket" });
+    fireEvent.click(within(shown).getByRole("button", { name: "Confirm" }));
+    expect(await within(shown).findByRole("alert")).toHaveTextContent(
+      "Couldn't send your answer. Try again.",
+    );
+    expect(within(shown).getByRole("button", { name: "Confirm" })).toBeEnabled();
+  });
+
+  it("reads out a card that arrives after the page opened", async () => {
+    vi.mocked(listOttoPrompts).mockResolvedValueOnce([]).mockResolvedValue([card]);
+    vi.mocked(getOttoStatus).mockResolvedValue(status({ state: "working" }));
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    await screen.findByLabelText("Message Otto");
+    expect(screen.getByTestId("otto-announcer")).not.toHaveTextContent("Otto asks you to confirm");
+    expect(
+      await screen.findByRole("region", { name: "Ask first: File ticket" }, { timeout: 5_000 }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("otto-announcer")).toHaveTextContent(
+      "Otto asks you to confirm: File ticket",
     );
   });
 });

@@ -4,11 +4,13 @@ import { authenticatedFetch } from "@/lib/identity";
 import { ApiError } from "@/lib/sessionsApi";
 import {
   OTTO_CHAT_WINDOW,
+  answerOttoPrompt,
   getOttoNotificationPrefs,
   getOttoStatus,
   isInAppPath,
   listNeedsYou,
   listOttoItems,
+  listOttoPrompts,
   needsYouFromWire,
   needsYouListFromWire,
   markOttoOpened,
@@ -276,6 +278,30 @@ describe("the live client", () => {
 
     vi.mocked(authenticatedFetch).mockRejectedValue(new TypeError("offline"));
     await expect(markOttoOpened()).resolves.toBeUndefined();
+  });
+
+  it("reads Otto's waiting cards from its session and answers one as the person", async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async () =>
+      json({
+        id: "s1",
+        pending_elicitations: [
+          {
+            elicitation_id: "e1",
+            params: { assistant_card: { version: 1, title: "File ticket", fields: [] } },
+          },
+        ],
+      }),
+    );
+    expect((await listOttoPrompts("s1")).map((prompt) => prompt.title)).toEqual(["File ticket"]);
+    expect(String(vi.mocked(authenticatedFetch).mock.calls[0][0])).toMatch(
+      /^\/v1\/sessions\/s1\?include_items=false/,
+    );
+
+    vi.mocked(authenticatedFetch).mockResolvedValue(json({ queued: false }));
+    await answerOttoPrompt("s1", "e1", "decline");
+    const [url, init] = vi.mocked(authenticatedFetch).mock.calls[1];
+    expect(url).toBe("/v1/sessions/s1/elicitations/e1/resolve");
+    expect(init).toMatchObject({ method: "POST", body: JSON.stringify({ action: "decline" }) });
   });
 
   it("snoozes an item until a time, in epoch seconds, with the choice made", async () => {

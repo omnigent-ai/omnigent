@@ -15,10 +15,14 @@ import { NeedsYouList, NeedsYouPanel } from "@/otto/NeedsYouPanel";
 import { OttoAlertsBlockedNote } from "@/otto/OttoNotificationSettings";
 import { OttoChatEntries, OttoComposer, OttoGreeting } from "@/otto/OttoChatView";
 import { markOttoOpened } from "@/otto/ottoApi";
+import { OttoConfirmCard, type OttoPromptAnswer } from "@/otto/OttoConfirmCard";
+import type { OttoPrompt } from "@/otto/ottoPrompts";
 import {
+  useAnswerOttoPrompt,
   useMarkOttoSeen,
   useOpenOtto,
   useOttoItems,
+  useOttoPrompts,
   useOttoStatus,
   useSendToOtto,
 } from "@/otto/ottoQueries";
@@ -62,12 +66,26 @@ function useNewestOttoAnnouncement(
   return newest.text;
 }
 
+/** Text for the live region when an "Ask first" card arrives after the page first loaded. */
+function useNewestPromptAnnouncement(prompts: OttoPrompt[] | undefined): string {
+  const firstSeen = useRef<Set<string> | undefined>(undefined);
+  if (prompts === undefined) return "";
+  firstSeen.current ??= new Set(prompts.map((prompt) => prompt.elicitationId));
+  const fresh = prompts.findLast((prompt) => !firstSeen.current?.has(prompt.elicitationId));
+  return fresh ? `Otto asks you to confirm: ${fresh.title}` : "";
+}
+
 export function OttoPage() {
   const opened = useOpenOtto();
   const status = useOttoStatus();
   const sessionId = status.data?.sessionId ?? null;
   const items = useOttoItems(status.data);
   const send = useSendToOtto(sessionId);
+  const prompts = useOttoPrompts(status.data);
+  const answerMutation = useAnswerOttoPrompt(sessionId);
+  const [answers, setAnswers] = useState<Record<string, OttoPromptAnswer>>({});
+  const [failedPromptId, setFailedPromptId] = useState<string | null>(null);
+  const promptAnnouncement = useNewestPromptAnnouncement(prompts.data);
   const isMobile = useIsMobileViewport();
   const [draft, setDraft] = useState("");
   const [sheetOpen, setSheetOpen] = useState(false);
@@ -98,7 +116,21 @@ export function OttoPage() {
   useEffect(() => {
     const scroller = scrollRef.current;
     if (scroller) scroller.scrollTop = scroller.scrollHeight;
-  }, [entries.length]);
+  }, [entries.length, prompts.data?.length]);
+
+  const answerPrompt = (elicitationId: string, answer: OttoPromptAnswer) => {
+    setFailedPromptId(null);
+    answerMutation.mutate(
+      { elicitationId, action: answer === "accept" ? "accept" : "decline" },
+      {
+        onSuccess: () => {
+          setAnswers((current) => ({ ...current, [elicitationId]: answer }));
+          if (answer === "change") inputRef.current?.focus();
+        },
+        onError: () => setFailedPromptId(elicitationId),
+      },
+    );
+  };
 
   const sendText = (text: string) => {
     send.mutate(text, {
@@ -183,6 +215,19 @@ export function OttoPage() {
             </div>
           )}
           <OttoChatEntries entries={entries} onOpenThread={openActivity} />
+          {(prompts.data ?? []).map((prompt) => (
+            <OttoConfirmCard
+              key={prompt.elicitationId}
+              prompt={prompt}
+              answered={answers[prompt.elicitationId] ?? null}
+              busy={
+                answerMutation.isPending &&
+                answerMutation.variables?.elicitationId === prompt.elicitationId
+              }
+              failed={failedPromptId === prompt.elicitationId}
+              onAnswer={(answer) => answerPrompt(prompt.elicitationId, answer)}
+            />
+          ))}
           {send.isError && (
             <p role="alert" className="text-sm text-destructive">
               Your message wasn't sent. It's still in the box below, so you can try again.
@@ -190,7 +235,7 @@ export function OttoPage() {
           )}
         </div>
         <div aria-live="polite" className="sr-only" data-testid="otto-announcer">
-          {announcement}
+          {promptAnnouncement || announcement}
         </div>
         <div className="flex flex-col gap-2 px-4 pb-4 md:px-6">
           <OttoAlertsBlockedNote className="text-sm text-muted-foreground" />

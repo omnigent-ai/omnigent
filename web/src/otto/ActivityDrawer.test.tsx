@@ -4,7 +4,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConversationItem } from "@/lib/conversationItems";
 import { OttoPage } from "@/pages/OttoPage";
 import { type ActivityPage, listOttoActivity } from "./activityApi";
-import { getOttoStatus, listNeedsYou, listOttoItems, markOttoSeen, openOtto } from "./ottoApi";
+import {
+  answerOttoPrompt,
+  getOttoStatus,
+  listNeedsYou,
+  listOttoItems,
+  listOttoPrompts,
+  markOttoSeen,
+  openOtto,
+} from "./ottoApi";
 import { renderWithOtto } from "./testUtils";
 import type * as ActivityApiModule from "./activityApi";
 import type * as OttoApiModule from "./ottoApi";
@@ -17,6 +25,8 @@ vi.mock("./ottoApi", async (importOriginal) => ({
   ...(await importOriginal<typeof OttoApiModule>()),
   getOttoStatus: vi.fn(),
   openOtto: vi.fn(),
+  listOttoPrompts: vi.fn(),
+  answerOttoPrompt: vi.fn(),
   listNeedsYou: vi.fn(),
   listOttoItems: vi.fn(),
   markOttoSeen: vi.fn(),
@@ -69,6 +79,8 @@ const LEAD_THREAD: ActivityPage = {
 
 beforeEach(() => {
   vi.mocked(openOtto).mockImplementation(() => getOttoStatus());
+  vi.mocked(listOttoPrompts).mockResolvedValue([]);
+  vi.mocked(answerOttoPrompt).mockResolvedValue();
   vi.mocked(getOttoStatus).mockResolvedValue({
     sessionId: "otto-1",
     state: "ready",
