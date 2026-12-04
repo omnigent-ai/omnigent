@@ -63,7 +63,7 @@ directly instead of going through `data_dir()`.
 | `cache/` | Derived caches: `model-catalogs/` (per-harness model lists) and `codex-model-probe/` **†**. | `omnigent/models/model_catalog_store.py`, `omnigent/harnesses/codex_native/app_server.py` |
 | `models/` **†** | Downloaded models, e.g. `dictation/asr` and `dictation/punct`. | `omnigent/server/dictation.py` |
 | `agents/` **†** | User-level agent directory (`_GLOBAL_AGENTS_DIR`). | `omnigent/cli.py` |
-| `tls/` | Local HTTPS certificate authority (`ca.pem`, `ca-key.pem`), the leaf `localhost.pem` and `localhost-key.pem`, and the `trusted` marker written by `omnigent https trust`. Keys are user-only. | `omnigent/host/local_https.py` |
+| `tls/` | Local HTTPS certificate authority (`ca.pem`, `ca-key.pem`), the leaf `localhost.pem` and `localhost-key.pem`, the `trusted` marker written by `omnigent https trust`, and `retired/` for replaced authorities that are still trusted until `omnigent https untrust` removes them. Keys are user-only. | `omnigent/host/local_https.py` |
 | `profiles/` | cProfile output when CLI profiling is enabled. | `omnigent/cli.py` |
 | `debug/` **†** | Per-session JSONL event tapes, `events-<session_id>.jsonl`. | `omnigent/repl/_event_tape.py` |
 
