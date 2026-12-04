@@ -180,7 +180,8 @@ the header menu), and each place is a separate entry point.
   the server still refuses protected labels. On servers with ticket filters,
   **Group** splits the stage columns into the lanes the server lists: Owner
   lanes, where the database compares owner ids exactly. Each cell pages on its
-  own, and lanes past the eighth start collapsed. Older servers without
+  own with **Load more**, and **Load more lanes** fetches the next lanes. Lanes
+  past the eighth start collapsed and load when expanded. Older servers without
   ticket-service availability retain the sessions board
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactoryTicketDetails.test.tsx`,
@@ -582,7 +583,8 @@ the header menu), and each place is a separate entry point.
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
   lanes that don't fit collapse from the right. Phones show one stage at a time
-  from tabs that remember the last one.
+  from tabs that remember the last one. Dragging, collapsing and phone tabs apply
+  to the ungrouped stage columns; the Owner-grouped view keeps its stage grid.
   Managers, the owner included, choose **Share** beside **Team** in the board
   header to see who has access and grant, change or remove it.
   On desktop personal project boards, dismiss the
