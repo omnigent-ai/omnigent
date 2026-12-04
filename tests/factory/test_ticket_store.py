@@ -170,21 +170,6 @@ def test_digest_reservations_enforce_scope_author_page_and_envelope_limits(
         store.notification_event(large).notification_state
         == ticket_store.NOTIFICATION_DIGEST_PENDING
     )
-    for _ in range(35):
-        store.append_event(
-            project,
-            ticket.id,
-            kind="execution",
-            actor=PERSON,
-            payload={},
-            notification_state=ticket_store.NOTIFICATION_DIGEST_PENDING,
-        )
-    pages = _pages(
-        lambda cursor: store.pending_notifications(
-            [ticket_store.NOTIFICATION_DIGEST_PENDING], after=cursor
-        )
-    )
-    assert [len(page) for page in pages] == [32, 6]
 
 
 @pytest.fixture
@@ -895,16 +880,17 @@ def test_the_delivery_outbox_reads_states_across_workspaces_in_key_order(
             project = uuid.uuid4().hex
             ticket = _create(store, project, f"w{workspace}")
             events.append(store.list_events(project, ticket.id).items[0])
-            queued = store.append_event(
-                project,
-                ticket.id,
-                kind="comment",
-                payload={},
-                actor=PERSON,
-                notification_state=NOTIFICATION_QUEUED,
-            )
-            assert queued is not None
-            events.append(queued)
+            for state in (NOTIFICATION_QUEUED, ticket_store.NOTIFICATION_DIGEST_PENDING):
+                event = store.append_event(
+                    project,
+                    ticket.id,
+                    kind="comment",
+                    payload={},
+                    actor=PERSON,
+                    notification_state=state,
+                )
+                assert event is not None
+                events.append(event)
             store.append_event(
                 project,
                 ticket.id,
@@ -913,7 +899,7 @@ def test_the_delivery_outbox_reads_states_across_workspaces_in_key_order(
                 actor=PERSON,
                 notification_state=NOTIFICATION_SKIPPED,
             )
-    wanted = (NOTIFICATION_PENDING, NOTIFICATION_QUEUED)
+    wanted = (NOTIFICATION_PENDING, NOTIFICATION_QUEUED, ticket_store.NOTIFICATION_DIGEST_PENDING)
     expected = sorted(
         events,
         key=lambda event: (
@@ -925,7 +911,7 @@ def test_the_delivery_outbox_reads_states_across_workspaces_in_key_order(
         ),
     )
     pages = _pages(lambda after: store.pending_notifications(wanted, after=after, limit=3))
-    assert [len(page) for page in pages] == [3, 1]
+    assert [len(page) for page in pages] == [3, 3]
     assert [event.id for page in pages for event in page] == [event.id for event in expected]
 
     # Move a row between state scans so both result sets include its full key.
@@ -966,7 +952,7 @@ def test_the_delivery_outbox_reads_states_across_workspaces_in_key_order(
     assert raced.next_cursor is not None
     assert [
         event.id for event in store.pending_notifications(wanted, after=raced.next_cursor).items
-    ] == [expected[3].id]
+    ] == [event.id for event in expected[3:]]
     assert store.set_notification_state(expected[0], NOTIFICATION_PENDING)
 
     first = expected[0]
@@ -986,7 +972,9 @@ def test_the_delivery_outbox_reads_states_across_workspaces_in_key_order(
     ]
     assert store.set_notification_state(first, NOTIFICATION_SKIPPED) is True
     remaining = store.pending_notifications(wanted).items
-    assert first.id not in {event.id for event in remaining} and len(remaining) == 3
+    assert (
+        first.id not in {event.id for event in remaining} and len(remaining) == len(expected) - 1
+    )
 
     with workspace_scope(first.workspace_id):
         assert store.set_notification_state(

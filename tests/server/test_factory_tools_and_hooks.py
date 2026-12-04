@@ -563,13 +563,13 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
             return super().enabled_for(feature, user_id)
 
     workers: list[FactoryNotifications] = []
-    delivered: list[str] = []
+    delivered: list[tuple[str, str | None, str, str]] = []
 
     async def idle(worker: FactoryNotifications) -> None:
         workers.append(worker)
 
     async def deliver(session: Conversation, text: str, **kwargs: Any) -> bool:
-        delivered.append(session.id)
+        delivered.append((session.id, kwargs["automatic"], text, kwargs["stable_id"]))
         return True
 
     monkeypatch.setattr(FactoryNotifications, "_run", idle)
@@ -595,6 +595,7 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
             description="",
             stage_id="open",
             actor=EventActor(None),
+            payload={"title": "Check the fix"},
             events=[("comment", {"text": "@Lead please check"})],
         )
         assert factory_enabled(app.state.feature_flags) is False
@@ -605,4 +606,15 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         assert statements == [] and delivered == []
         app.state.factory_background_gate = True
         await worker.run_pass()
-        assert delivered == [session.id]
+        mention_handoff, creation_digest = delivered
+        assert mention_handoff[:2] == (session.id, None)
+        assert "@Lead please check" in mention_handoff[2]
+        assert creation_digest[:2] == (session.id, "ticket_update")
+        assert "Ticket activity for you as the project's router" in creation_digest[2]
+        assert "Check the fix" in creation_digest[2]
+        assert mention_handoff[3] and creation_digest[3]
+        assert mention_handoff[3] != creation_digest[3]
+        await worker.run_pass()
+        replica = FactoryNotifications(factory, deliver)
+        await replica.run_pass()
+        assert delivered == [mention_handoff, creation_digest]

@@ -86,7 +86,6 @@ from omnigent.factory.ticket_store import (
     FILTER_COUNT_LANES_MAX,
     FILTER_FIELDS,
     FILTER_NULL,
-    HANDOFF_PAYLOAD_KEY,
     RELATED_IDS_MAX,
     TICKET_EVENT_CAP,
     TICKET_PAGE_MAX,
@@ -98,6 +97,7 @@ from omnigent.factory.ticket_store import (
     TicketSession,
     TicketStoreError,
     parse_id,
+    public_event_payload,
     ticket_cursor,
     ticket_filter,
 )
@@ -484,7 +484,7 @@ def _event_labels(event: TicketEvent) -> list[Mapping[str, Any]]:
 
 def event_view(event: TicketEvent, roles: Roles) -> dict[str, Any]:
     """An activity entry as plain data; labels it records show roles by current name."""
-    payload = {key: value for key, value in event.payload.items() if key != HANDOFF_PAYLOAD_KEY}
+    payload = public_event_payload(event)
     changes = payload.get("changes")
     if isinstance(changes, dict) and isinstance(changes.get("labels"), list):
         payload["changes"] = {**changes, "labels": shown_labels(changes["labels"], roles)}

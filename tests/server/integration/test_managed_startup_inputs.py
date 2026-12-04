@@ -1112,6 +1112,40 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
         retry = await env.client.post(f"/v1/sessions/{session_id}/events", json=event)
         assert retry.json() == response.json()
         texts.append(text)
+    from starlette.datastructures import Headers
+
+    from omnigent.factory.ticket_store import NotificationBatch
+
+    batch = NotificationBatch(
+        0,
+        uuid4().hex,
+        "local",
+        session_id,
+        ((uuid4().hex, uuid4().hex),),
+        "Ticket snapshots",
+        1000,
+    )
+    automatic = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "stable_id": batch.input_id,
+            "content": [{"type": "input_text", "text": batch.text}],
+        },
+    )
+    for _ in range(2):
+        await env.app.state.startup_inputs.enqueue(
+            session_id,
+            automatic,
+            user_id="local",
+            headers=Headers(),
+            first=False,
+            automatic="ticket_update",
+        )
+    texts.append(batch.text)
+    pending = env.conv_store.list_pending_inputs(session_id)
+    assert len(pending) == len(texts)
+    assert pending[-1].id == batch.input_id and pending[-1].created_by == "local"
     snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["host_id"] is None and snapshot["runner_id"] is None
     assert [item["content"][-1]["text"] for item in snapshot["pending_inputs"]] == texts
@@ -1126,50 +1160,6 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
     turns = [event for event in forwarded if event.get("type") == "message"]
     assert [turn["content"][-1]["text"] for turn in turns] == texts
     assert env.conv_store.list_pending_inputs(session_id) == []
-
-
-async def test_frozen_ticket_batch_ids_deduplicate_in_the_saved_input_queue(
-    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from omnigent.factory.ticket_store import NotificationBatch
-
-    env = startup_env
-    session_id = await _create(env, initial_input=None)
-    startup = env.app.state.startup_inputs
-    batch = NotificationBatch(
-        0, uuid4().hex, None, session_id, ((uuid4().hex, uuid4().hex),), "Ticket snapshots", 1000
-    )
-    event = SessionEventInput(
-        type="message",
-        data={
-            "role": "user",
-            "stable_id": batch.input_id,
-            "content": [{"type": "input_text", "text": batch.text}],
-        },
-    )
-    from starlette.datastructures import Headers
-
-    for _ in range(2):
-        await startup.enqueue(
-            session_id,
-            event,
-            user_id="local",
-            headers=Headers(),
-            first=False,
-            automatic="ticket_update",
-        )
-    pending = env.conv_store.list_pending_inputs(session_id)
-    assert len(pending) == 1 and pending[0].id == batch.input_id
-    assert pending[0].created_by == "local"
-    _bind(env, session_id)
-    forwarded: list[dict[str, Any]] = []
-    runner = _stub_runner(monkeypatch, forwarded)
-    try:
-        await startup._deliver(env.app, session_id, pending[0])
-    finally:
-        await runner.aclose()
-    turns = [item for item in forwarded if item.get("type") == "message"]
-    assert len(turns) == 1 and batch.text in json.dumps(turns[0])
 
 
 async def test_native_mirror_retry_does_not_consume_next_identical_input(

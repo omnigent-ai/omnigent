@@ -39,6 +39,7 @@ from omnigent.factory.responder import (
     WORKER,
     comment_turn,
     responder_order,
+    ticket_batch_turn,
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -52,6 +53,7 @@ from omnigent.factory.ticket_store import (
     NOTIFICATION_QUEUED,
     NOTIFICATION_SKIPPED,
     EventActor,
+    TicketEvent,
 )
 from omnigent.factory.tools import FactoryTools
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
@@ -210,6 +212,78 @@ def test_the_responder_order_runs_from_the_asker_to_the_router() -> None:
     order = responder_order(asker="a", latest="b", assignee="c", workers=["d", "b"], router="r")
     assert order == [("a", ASKER), ("b", LATEST), ("c", ASSIGNEE), ("d", WORKER), ("r", ROUTER)]
     assert responder_order(asker=None, latest=None, assignee=None, workers=[], router=None) == []
+
+
+@pytest.mark.parametrize("count", [20, 21, 32])
+def test_ticket_batch_turn_keeps_every_short_snapshot(count: int) -> None:
+    events = [
+        TicketEvent(
+            0,
+            "a" * 32,
+            "b" * 32,
+            f"{number:032x}",
+            number,
+            "updated",
+            EventActor(user_id=OWNER),
+            {"title": f"changed-value-{number:02}"},
+            1_800_000_001,
+            NOTIFICATION_DIGEST_PENDING,
+        )
+        for number in range(count)
+    ]
+    text = ticket_batch_turn(events)
+    assert len(text.encode()) <= 8192
+    assert all(f"changed-value-{number:02}" in text for number in range(count))
+
+
+@pytest.mark.asyncio
+async def test_large_snapshots_split_into_frozen_parts_without_losing_members(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+    board.lead(project)
+    ticket = board.ticket(project)
+    clock = 1_800_000_000
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock)
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock + 180)
+    events = [
+        board.factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="updated",
+            actor=EventActor(user_id=OWNER),
+            payload={"changes": {"title": f"changed-value-{number:02}"}, "padding": "🦉" * 500},
+            notification_state=NOTIFICATION_DIGEST_PENDING,
+        )
+        for number in range(32)
+    ]
+
+    async def uncertain(session: Any, text: str, **options: Any) -> None:
+        await board.sent(session, text, **options)
+
+    replica = FactoryNotifications(board.factory, uncertain, clock=lambda: clock + 180)
+    await replica.run_pass()
+    first = list(board.sent.turns)
+    assert len(first) > 1
+    assert all(len(turn.text.encode()) <= 8192 for turn in first)
+    assert all("[truncated]" in turn.text and "�" not in turn.text for turn in first)
+    for number in range(32):
+        assert sum(f"changed-value-{number:02}" in turn.text for turn in first) == 1
+    batches = {
+        ticket_store.notification_batch(board.factory.tickets.notification_event(event))
+        for event in events
+    }
+    members = [member for batch in batches for member in batch.members]
+    assert len(members) == len(set(members)) == 32
+    assert set(members) == {(event.ticket_id, event.id) for event in events}
+    assert {batch.input_id for batch in batches} == {turn.stable_id for turn in first}
+    board.sent.turns.clear()
+    retry = FactoryNotifications(board.factory, board.sent, clock=lambda: clock + 180)
+    await retry.run_pass()
+    assert {(turn.stable_id, turn.text) for turn in board.sent.turns} == {
+        (turn.stable_id, turn.text) for turn in first
+    }
+    assert board.states(project, ticket, "updated") == [NOTIFICATION_QUEUED] * 32
 
 
 @pytest.mark.asyncio
@@ -1487,6 +1561,7 @@ async def test_legacy_backlog_cannot_starve_new_tickets_or_read_payloads_when_di
 ) -> None:
     from tests._helpers.statements import recorded_statements
 
+    monkeypatch.setattr(notifications, "PAGES_PER_PASS", 3)
     # Usage has its own background worker; this recorder measures notification work.
     monkeypatch.setattr(board.factory, "queue_usage", lambda *_args, **_options: None)
     project = board.project(project_id="f" * 32)

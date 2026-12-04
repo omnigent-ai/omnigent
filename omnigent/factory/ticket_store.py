@@ -280,6 +280,15 @@ class TicketEvent:
     notification_state: int
 
 
+def public_event_payload(event: TicketEvent) -> dict[str, Any]:
+    """An activity payload without the notification worker's private metadata."""
+    return {
+        key: value
+        for key, value in event.payload.items()
+        if key not in (HANDOFF_PAYLOAD_KEY, BATCH_PAYLOAD_KEY)
+    }
+
+
 @dataclass(frozen=True)
 class PendingNotification:
     """Routing metadata safe to read before entering the event's workspace."""

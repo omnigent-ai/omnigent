@@ -70,7 +70,6 @@ from omnigent.factory.responder import (
 )
 from omnigent.factory.stages import project_stages, review_stage
 from omnigent.factory.ticket_store import (
-    BATCH_TEXT_MAX_BYTES,
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_BATCH_PENDING,
     NOTIFICATION_DIGEST,
@@ -471,13 +470,7 @@ class FactoryNotifications:
             group = [event for event in group if event.actor.session_id != router.id]
             if not group:
                 continue
-            text = ticket_batch_turn(group)
-            # A very long author label or fence must not push a batch past its byte bound.
-            if len(text.encode()) > BATCH_TEXT_MAX_BYTES:
-                for event in group:
-                    again |= await self._reserve_digest(project, [event], router.id)
-            else:
-                again |= await self._reserve_digest(project, group, router.id)
+            again |= await self._reserve_digest(project, group, router.id)
         return again
 
     async def _reserve_digest(
@@ -493,8 +486,9 @@ class FactoryNotifications:
         except TicketValueTooLargeError:
             if len(events) > 1:
                 again = False
-                for event in events:
-                    again |= await self._reserve_digest(project, [event], session_id)
+                middle = len(events) // 2
+                for part in (events[:middle], events[middle:]):
+                    again |= await self._reserve_digest(project, part, session_id)
                 return again
             event = events[0]
             reserved = await asyncio.to_thread(
