@@ -29,6 +29,9 @@ describe("submitting a ticket form from the keyboard", () => {
     expect(press({})).toEqual({ submitted: true, prevented: true });
     expect(press({ ctrlKey: false })).toEqual({ submitted: false, prevented: false });
     expect(press({ shiftKey: true })).toEqual({ submitted: false, prevented: false });
+    expect(press({ altKey: true })).toEqual({ submitted: false, prevented: false });
+    // A held key repeats; only the first press submits.
+    expect(press({ repeat: true })).toEqual({ submitted: false, prevented: false });
     expect(press({ key: "a" })).toEqual({ submitted: false, prevented: false });
   });
 

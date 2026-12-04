@@ -532,7 +532,6 @@ function TicketActivity({
   paused: boolean;
   viewerId: string | null;
   fileSessionId: string | null;
-  /** The roles a comment can mention. */
   roles: readonly ProjectIdentity[];
   commentBox: RefObject<HTMLTextAreaElement | null>;
 }) {

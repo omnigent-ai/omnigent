@@ -1521,47 +1521,41 @@ describe("Factory ticket board levels", () => {
     expect(drafts()).toEqual([]);
   });
 
-  it.each([
-    [403, "drops", 0],
-    [401, "keeps, for after signing in again,", 1],
-  ])(
-    "on a %i reading the project, %s its unsent new ticket but no other project's",
-    async (status, _what, kept) => {
-      let refused = false;
-      serve({
-        owned: true,
-        level: LEVEL_EDIT,
-        override: (_method, path) =>
-          refused && path === `/v1/projects/${PROJECT_ID}/factory`
-            ? [status, { error: { message: "No" } }]
-            : undefined,
-      });
-      const client = renderHome(true);
-      fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
-      fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
-        target: { value: "Add an audit log" },
-      });
-      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-      // A draft this window keeps for another project.
-      const other = JSON.stringify(["(signed out)", "other-project", "new", "title"]);
-      sessionStorage.setItem(
-        `omnigent:review-drafts:v1:factory-tickets:${encodeURIComponent(other)}`,
-        JSON.stringify({ v: 1, key: other, value: "Elsewhere" }),
+  it("on a 401 reading the project, keeps, for after signing in again, its unsent new ticket", async () => {
+    let refused = false;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        refused && path === `/v1/projects/${PROJECT_ID}/factory`
+          ? [401, { error: { message: "No" } }]
+          : undefined,
+    });
+    const client = renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Add an audit log" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    // A draft this window keeps for another project.
+    const other = JSON.stringify(["(signed out)", "other-project", "new", "title"]);
+    sessionStorage.setItem(
+      `omnigent:review-drafts:v1:factory-tickets:${encodeURIComponent(other)}`,
+      JSON.stringify({ v: 1, key: other, value: "Elsewhere" }),
+    );
+    const draftsFor = (projectId: string) =>
+      Object.keys(sessionStorage).filter(
+        (key) => key.includes("factory-tickets") && key.includes(projectId),
       );
-      const draftsFor = (projectId: string) =>
-        Object.keys(sessionStorage).filter(
-          (key) => key.includes("factory-tickets") && key.includes(projectId),
-        );
-      expect(draftsFor(PROJECT_ID)).toHaveLength(1);
-      refused = true;
-      await act(() => client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) }));
-      await waitFor(() =>
-        expect(client.getQueryState(factoryKeys.settings(PROJECT_ID))?.status).toBe("error"),
-      );
-      await waitFor(() => expect(draftsFor(PROJECT_ID)).toHaveLength(kept));
-      expect(draftsFor("other-project")).toHaveLength(1);
-    },
-  );
+    expect(draftsFor(PROJECT_ID)).toHaveLength(1);
+    refused = true;
+    await act(() => client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) }));
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.settings(PROJECT_ID))?.status).toBe("error"),
+    );
+    expect(draftsFor(PROJECT_ID)).toHaveLength(1);
+    expect(draftsFor("other-project")).toHaveLength(1);
+  });
 
   it("keeps an unsent new ticket across closing the form, and files it with Ctrl+Enter", async () => {
     serve({ owned: true, level: LEVEL_EDIT });
@@ -2270,12 +2264,31 @@ describe("Factory board background refresh", () => {
     });
     const client = renderHome(true, undefined, { client: new QueryClient() });
     await openTicketCard();
+    // An unsent new ticket for this project, and a draft this window keeps for another.
+    fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Add an audit log" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    const other = JSON.stringify(["(signed out)", "other-project", "new", "title"]);
+    sessionStorage.setItem(
+      `omnigent:review-drafts:v1:factory-tickets:${encodeURIComponent(other)}`,
+      JSON.stringify({ v: 1, key: other, value: "Elsewhere" }),
+    );
+    const draftsFor = (projectId: string) =>
+      Object.keys(sessionStorage).filter(
+        (key) => key.includes("factory-tickets") && key.includes(projectId),
+      );
+    expect(draftsFor(PROJECT_ID)).toHaveLength(1);
     denied = true;
     await act(async () => {
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
     });
     await waitFor(() => expect(screen.queryByTestId("factory-ticket-board")).toBeNull());
     expect(screen.queryByRole("textbox", { name: "Comment" })).toBeNull();
+    // The refusal drops this project's drafts, but no other project's.
+    expect(draftsFor(PROJECT_ID)).toEqual([]);
+    expect(draftsFor("other-project")).toHaveLength(1);
     if (status === 404) expect(screen.getByTestId("sessions-board")).toBeInTheDocument();
     else expect(screen.getByRole("alert")).toBeInTheDocument();
   });

@@ -623,17 +623,12 @@ describe("Factory ticket details", () => {
     expect(box).toHaveValue("Only once");
     expect(screen.getByRole("button", { name: "Posting…" })).toBeDisabled();
     fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
-    // Long enough for a second post's request to go out, had one been made.
-    await act(async () => {
-      await new Promise((resolve) => {
-        setTimeout(resolve, 20);
-      });
-    });
-    expect(writes(recorded, "POST", `${TICKET}/comments`)).toHaveLength(1);
     await act(async () => {
       finish([200, { ticket: ticket(), comment: {} }]);
     });
     await waitFor(() => expect(box).toHaveValue(""));
+    // Every press has been handled by now, so a second post would have been recorded.
+    expect(writes(recorded, "POST", `${TICKET}/comments`)).toEqual([{ text: "Only once" }]);
   });
 
   it("takes the person an ask waits on to the comment box to reply in their own words", async () => {
@@ -646,11 +641,20 @@ describe("Factory ticket details", () => {
       raised_by_user_id: null,
       raised_by_session_id: "eng-1",
     };
-    serve({ labels: [{ key: "needs-human", value: "" }], ask });
+    const recorded = serve({ labels: [{ key: "needs-human", value: "" }], ask });
     await renderPanel(true);
     const box = await screen.findByRole("region", { name: "Question for you" });
     fireEvent.click(within(box).getByRole("button", { name: "Or reply in your own words" }));
-    expect(screen.getByRole("textbox", { name: "Comment" })).toHaveFocus();
+    const comment = screen.getByRole("textbox", { name: "Comment" });
+    expect(comment).toHaveFocus();
+    // The reply goes as written, with no answer prefix.
+    fireEvent.change(comment, { target: { value: "Factory only, but not before Friday" } });
+    fireEvent.keyDown(comment, { key: "Enter", ctrlKey: true });
+    await waitFor(() =>
+      expect(writes(recorded, "POST", `${TICKET}/comments`)).toEqual([
+        { text: "Factory only, but not before Friday" },
+      ]),
+    );
   });
 
   it.each([

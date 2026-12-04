@@ -72,7 +72,28 @@ function save(key: string, text: string, known: boolean) {
   if (known && !stored) drafts.save(key, null);
   if (stored || text === "") unstored.delete(key);
   else unstored.set(key, { text, early: !known });
+  if (!known && text !== "") settleOnceSignedIn();
+  else stopSettlingIfDone();
   changed();
+}
+
+let stopAwaitingSettle: (() => void) | null = null;
+
+/** Store early text for its person once sign-in is known, even if every form has closed. */
+function settleOnceSignedIn() {
+  stopAwaitingSettle ??= subscribeIdentity(() => {
+    if (!signInKnown()) return;
+    settleEarlyText();
+    stopSettlingIfDone();
+  });
+}
+
+/** Stop listening once no early text is left, settled, cleared or dropped. */
+function stopSettlingIfDone() {
+  if (!stopAwaitingSettle) return;
+  for (const { early } of unstored.values()) if (early) return;
+  stopAwaitingSettle();
+  stopAwaitingSettle = null;
 }
 
 /**
@@ -217,6 +238,7 @@ export function dropFactoryDrafts(projectId: string, ticketId?: string, owner = 
   };
   for (const { key } of drafts.loadAll()) if (matches(key)) drafts.save(key, null);
   for (const [key, { early }] of unstored) if (matches(key, early)) unstored.delete(key);
+  stopSettlingIfDone();
   for (const key of joinedEarly.keys()) if (matches(key)) joinedEarly.delete(key);
   changed();
 }
@@ -227,7 +249,11 @@ let stopAwaitingSignIn: (() => void) | null = null;
 
 /** Drop these drafts for whoever this window signs in as, as soon as that's known. */
 function dropOnceSignedIn(projectId: string, ticketId?: string) {
-  refusedBeforeSignIn.push({ projectId, ticketId });
+  // One entry per project or ticket, however often it's refused before sign-in settles.
+  const queued = refusedBeforeSignIn.some(
+    (refused) => refused.projectId === projectId && refused.ticketId === ticketId,
+  );
+  if (!queued) refusedBeforeSignIn.push({ projectId, ticketId });
   stopAwaitingSignIn ??= subscribeIdentity(() => {
     if (!signInKnown()) return;
     stopAwaitingSignIn?.();
@@ -267,6 +293,8 @@ export function clearFactoryDraftsForTests() {
   refusedBeforeSignIn.length = 0;
   stopAwaitingSignIn?.();
   stopAwaitingSignIn = null;
+  stopAwaitingSettle?.();
+  stopAwaitingSettle = null;
   changed();
 }
 

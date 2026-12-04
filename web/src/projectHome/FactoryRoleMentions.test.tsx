@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type KeyboardEvent } from "react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { ProjectIdentity } from "@/lib/factoryApi";
@@ -76,7 +76,15 @@ describe("role mentions", () => {
   });
 });
 
-function Box({ roles, initial = "" }: { roles: ProjectIdentity[]; initial?: string }) {
+function Box({
+  roles,
+  initial = "",
+  onKeyDown,
+}: {
+  roles: ProjectIdentity[];
+  initial?: string;
+  onKeyDown?: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
+}) {
   const [value, setValue] = useState(initial);
   return (
     <RoleMentionTextarea
@@ -84,12 +92,31 @@ function Box({ roles, initial = "" }: { roles: ProjectIdentity[]; initial?: stri
       value={value}
       onValueChange={setValue}
       roles={roles}
+      onKeyDown={onKeyDown}
     />
   );
 }
 
 describe("the role mention box", () => {
   const roles = [role("Engineer"), role("Engineer 2"), role("Lead")];
+
+  it("leaves Ctrl+Enter and an Enter ending an IME composition to the form, with suggestions open", () => {
+    const reached: string[] = [];
+    const record = (event: KeyboardEvent<HTMLTextAreaElement>) =>
+      reached.push(event.ctrlKey || event.metaKey ? `mod+${event.key}` : event.key);
+    render(<Box roles={roles} onKeyDown={record} />);
+    const box = screen.getByRole("textbox", { name: "Comment" });
+    fireEvent.change(box, { target: { value: "Ask @eng" } });
+    expect(screen.getByRole("listbox", { name: "Roles to mention" })).toBeInTheDocument();
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(box, { key: "Enter", metaKey: true });
+    // An Enter that ends a composition picks nothing, however the browser reports it.
+    fireEvent.keyDown(box, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(box, { key: "Enter", keyCode: 229 });
+    expect(box).toHaveValue("Ask @eng");
+    expect(reached).toEqual(["mod+Enter", "mod+Enter", "Enter", "Enter"]);
+    expect(screen.getByRole("listbox", { name: "Roles to mention" })).toBeInTheDocument();
+  });
 
   it("keeps a picked role's mention when a longer role starts with its name", () => {
     render(<Box roles={roles} />);
