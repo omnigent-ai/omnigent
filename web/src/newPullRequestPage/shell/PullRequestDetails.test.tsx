@@ -1024,16 +1024,22 @@ describe("on the new pull request page", () => {
     expect(edits[0].body).toEqual({ pr_url: PR_URL, body: `${body}More.` });
   });
 
-  it("saves nothing for an unchanged body with mixed line endings", async () => {
+  it("closes without a request for an unchanged body, untouched or typed and put back", async () => {
     const { edits } = stubFetch();
     renderDetails({ pageV2: true, body: "one\r\ntwo\nthree" });
+    const saveAndClose = async () => {
+      pressSave();
+      await waitFor(() =>
+        expect(screen.queryByRole("toolbar", { name: "Formatting" })).not.toBeInTheDocument(),
+      );
+    };
+    fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+    await saveAndClose();
+    // The textarea reads the mixed line endings as LF, which still matches the body.
     fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
     typeAtEnd("!");
     fireEvent.change(composer(), { target: { value: "one\ntwo\nthree" } });
-    pressSave();
-    await waitFor(() =>
-      expect(screen.queryByRole("toolbar", { name: "Formatting" })).not.toBeInTheDocument(),
-    );
+    await saveAndClose();
     expect(edits).toHaveLength(0);
   });
 
@@ -1177,16 +1183,5 @@ describe("on the new pull request page", () => {
     await act(async () => uploads[0].respond(attachment("image/png")));
     expect(composer().value).toBe("Old body fresh");
     expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
-  });
-
-  it("closes without a request when nothing changed", async () => {
-    const { edits } = stubFetch();
-    renderDetails({ pageV2: true, body: "* keep\n* these\n" });
-    fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
-    pressSave();
-    await waitFor(() =>
-      expect(screen.queryByRole("toolbar", { name: "Formatting" })).not.toBeInTheDocument(),
-    );
-    expect(edits).toHaveLength(0);
   });
 });

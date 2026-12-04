@@ -319,6 +319,7 @@ beforeEach(() => {
   mocks.moveToNest.mutate.mockReset();
   mocks.searchRows = [];
   mocks.leave.mutate.mockReset();
+  mocks.viewerId = "viewer@example.com";
   mocks.projects = [];
   mocks.projectIcons = {};
   // Default every test to the desktop viewport; the mobile flyout test opts in.
@@ -930,6 +931,28 @@ describe("leave a shared session", () => {
       { id: "conv_1", viewerId: "viewer@example.com" },
       expect.anything(),
     );
+  });
+
+  it("revokes no grant while /v1/me is unresolved, even once rows name the viewer", () => {
+    mocks.viewerId = null;
+    mockConversations([
+      {
+        ...CONV,
+        id: "conv_own",
+        title: "Own session",
+        owner: "viewer@example.com",
+        permission_level: 4,
+      },
+      { ...CONV, owner: "other@example.com", permission_level: 1 },
+    ]);
+    renderSidebar();
+    openSharedTab();
+
+    fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
+    fireEvent.click(screen.getByTestId("leave-conversation"));
+    fireEvent.click(screen.getByTestId("confirm-leave-conversation"));
+
+    expect(mocks.leave.mutate).not.toHaveBeenCalled();
   });
 
   it("shows Delete instead of Leave on a row the viewer owns", () => {

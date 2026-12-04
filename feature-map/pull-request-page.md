@@ -47,6 +47,11 @@ answer, how a pending review is finished or discarded, and the commit history.
   choice applies to that repository for every session on the host. The menu
   waits while a change to the repository is unconfirmed.
 
+- `chat-link-menu`: A pull request link in chat opens a menu that links it to
+  the session, opens it in a tab of the workspace sidebar or on GitHub, or copies
+  its link or number; ⌘K offers the same while the link has focus. See
+  `chat-link-menu` in [Pull request conversations](./pull-request-conversations.md).
+
 ## How to get to it (user POV)
 
 - `tabs-sidebar`: Start the server with
@@ -103,6 +108,7 @@ manual steps after them check the labels.
   account tests in `web/src/newPullRequestPage/shell/PullRequestPanel.test.tsx`.
   Manually, open a pull request and confirm the top-right **@login** matches the
   account `gh` uses for that repository on the session's host.
+- `chat-link-menu`: see [Pull request conversations](./pull-request-conversations.md).
 
 The flag's default is covered by
 `tests/server/test_feature_flags.py::test_pull_requests_v2_is_opt_in_and_does_not_follow_workspace_sidebar_v2`.

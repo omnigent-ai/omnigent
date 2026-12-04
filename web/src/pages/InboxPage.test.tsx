@@ -20,6 +20,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { InboxPage } from "./InboxPage";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import type * as approvalCard from "@/components/blocks/ApprovalCard";
 import type * as InboxPaletteCommandsModule from "./inboxPaletteCommands";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -628,6 +629,95 @@ describe("InboxPage approval items", () => {
     await waitFor(() =>
       expect(screen.getByTestId("approval-card")).toHaveAttribute("data-status", "pending"),
     );
+  });
+
+  it("shows a session's new prompt, not the one it answered before, when its count comes back", async () => {
+    // WHY: a prompt answered elsewhere drops its row to zero, and the session's next prompt brings
+    // the count back to one with the same `updated_at`. That repeats the snapshot query key, and
+    // the query still holds the answered prompt. Inside the app's stale time it is served as-is.
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
+    });
+    const page = (count: number) => {
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(
+        conversationsStub([conversation({ id: "sess_1", pending_elicitations_count: count })]),
+      );
+      return (
+        <QueryClientProvider client={queryClient}>
+          <SidebarDataProvider>
+            <MemoryRouter>
+              <InboxPage />
+            </MemoryRouter>
+          </SidebarDataProvider>
+        </QueryClientProvider>
+      );
+    };
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q1", "Which format?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    const { rerender } = render(page(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Which format?"),
+    );
+
+    // Answered elsewhere: the row drops out of the Inbox.
+    rerender(page(0));
+    await waitFor(() => expect(screen.queryByTestId("approval-card")).not.toBeInTheDocument());
+
+    // The session asks again, with the same `updated_at`.
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q2", "Ship it behind a flag?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    rerender(page(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Ship it behind a flag?"),
+    );
+    expect(screen.getByTestId("approval-card")).not.toHaveTextContent("Which format?");
+  });
+
+  it("refetches a re-asked prompt when only the pending revision changes", async () => {
+    // WHY: the count and `updated_at` stay the same across the re-ask (a count of one before and
+    // after an answer inside one stream tick). Only the pending revision tells the Inbox to read
+    // the snapshot again, so the new prompt replaces the answered one.
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
+    });
+    const page = (revision: number) => {
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(
+        conversationsStub([
+          conversation({
+            id: "sess_1",
+            pending_elicitations_count: 1,
+            pending_elicitations_revision: revision,
+          }),
+        ]),
+      );
+      return (
+        <QueryClientProvider client={queryClient}>
+          <SidebarDataProvider>
+            <MemoryRouter>
+              <InboxPage />
+            </MemoryRouter>
+          </SidebarDataProvider>
+        </QueryClientProvider>
+      );
+    };
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q1", "Which format?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    const { rerender } = render(page(10));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Which format?"),
+    );
+
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q2", "Ship it behind a flag?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    rerender(page(11));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Ship it behind a flag?"),
+    );
+    expect(screen.getByTestId("approval-card")).not.toHaveTextContent("Which format?");
   });
 
   it("routes the verdict to the child session when the prompt is mirrored", async () => {

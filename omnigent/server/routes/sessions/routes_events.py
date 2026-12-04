@@ -103,6 +103,12 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import (
+    agent_scope_enabled,
+    require_session_events,
+    require_session_scope,
+    visible_sessions,
+)
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -318,6 +324,7 @@ from omnigent.server.schemas import (
     McpServerStartup,
     SessionEventInput,
 )
+from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_live_state import (
     forget_live_status,
     handoff_count,
@@ -325,7 +332,7 @@ from omnigent.server.session_live_state import (
 )
 from omnigent.server.session_metadata_logging import log_session_metadata
 from omnigent.server.session_orchestration import require_orchestration_source
-from omnigent.server.startup_inputs import StartupDispatch, StartupInputContext
+from omnigent.server.startup_inputs import StartupDispatch, StartupInputContext, session_inputs
 from omnigent.server.subagent_activity import (
     native_subagent_terminal_status,
     record_subagent_activity,
@@ -776,6 +783,7 @@ async def _resume_codex_side_chat(
             return conv
     runner_client, conv = await _recover_side_chat_runner_via_source(
         conv,
+        request=request,
         app_state=request.app.state,
         conversation_store=conversation_store,
         runner_router=runner_router,
@@ -801,6 +809,7 @@ async def _resume_codex_side_chat(
     # Parent initialization can advance its runner generation.
     runner_client, conv = await _recover_side_chat_runner_via_source(
         conv,
+        request=request,
         app_state=request.app.state,
         conversation_store=conversation_store,
         runner_router=runner_router,
@@ -865,6 +874,7 @@ async def _recover_retry_session(
     permission_store: PermissionStore | None,
 ) -> dict[str, bool | str]:
     """Recover runner/terminal readiness without creating transcript input."""
+    await require_session_scope(request, session_id)
     conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
     if conv is None:
         raise _session_not_found()
@@ -888,6 +898,7 @@ async def _recover_retry_session(
         if runner_client is None:
             runner_client, conv = await _recover_side_chat_runner_via_source(
                 conv,
+                request=request,
                 app_state=request.app.state,
                 conversation_store=conversation_store,
                 runner_router=runner_router,
@@ -901,7 +912,7 @@ async def _recover_retry_session(
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
         runner_relaunched = conv.runner_id != original_runner_id
-    startup = getattr(request.app.state, "startup_inputs", None)
+    startup = session_inputs(request.app)
     saved_inputs = (
         await asyncio.to_thread(conversation_store.list_pending_inputs, session_id)
         if startup
@@ -1229,18 +1240,22 @@ def register_events_routes(
         entries. Messages count as in flight for the whole request, including
         runner launch.
         """
+        if isinstance(body, list):
+            if not body:
+                raise OmnigentError(
+                    "session event batch must not be empty",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if len(body) > MAX_SESSION_EVENT_BATCH_EVENTS:
+                raise OmnigentError(
+                    "session event batch exceeds the 100-event limit",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+        await require_session_events(
+            request, session_id, body if isinstance(body, list) else [body]
+        )
         with contextlib.ExitStack() as in_flight:
             if isinstance(body, list):
-                if not body:
-                    raise OmnigentError(
-                        "session event batch must not be empty",
-                        code=ErrorCode.INVALID_INPUT,
-                    )
-                if len(body) > MAX_SESSION_EVENT_BATCH_EVENTS:
-                    raise OmnigentError(
-                        "session event batch exceeds the 100-event limit",
-                        code=ErrorCode.INVALID_INPUT,
-                    )
                 # A sub-agent transcript arrives as one array of up to 100 items with a
                 # 10 s client timeout, and persisting it per entry on a store with
                 # per-append overhead outlasts that. Each run of batchable entries is
@@ -1258,6 +1273,7 @@ def register_events_routes(
                                     in_flight=in_flight
                                     if event.type in _IN_FLIGHT_EVENT_TYPES
                                     else None,
+                                    scope_checked=True,
                                 )
                             )
                         continue
@@ -1273,6 +1289,7 @@ def register_events_routes(
                 session_id,
                 body,
                 in_flight=in_flight if body.type in _IN_FLIGHT_EVENT_TYPES else None,
+                scope_checked=True,
             )
 
     router.include_router(event_router)
@@ -1419,7 +1436,11 @@ def register_events_routes(
         return sources
 
     async def _store_reported_pull_requests(
-        session_id: str, conv: Conversation, user_id: str | None, body: SessionEventInput
+        request: Any,
+        session_id: str,
+        conv: Conversation,
+        user_id: str | None,
+        body: SessionEventInput,
     ) -> None:
         """Merge the PRs a runner discovered; the runner retries until this succeeds.
 
@@ -1431,6 +1452,8 @@ def register_events_routes(
         if not reports:
             return
         targets = [session_id, *await _editable_side_chat_sources(user_id, conv)]
+        for target_id in targets:
+            await require_session_scope(request, target_id)
         for target_id in targets:
             try:
                 await asyncio.to_thread(pull_request_store.apply_report, target_id, reports)
@@ -1446,6 +1469,8 @@ def register_events_routes(
         session_id: str,
         body: SessionEventInput,
         in_flight: contextlib.ExitStack | None = None,
+        *,
+        scope_checked: bool = False,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -1551,6 +1576,8 @@ def register_events_routes(
                 _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
             ),
         )
+        if not scope_checked:
+            await require_session_events(request, session_id, [body])
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
@@ -1878,7 +1905,7 @@ def register_events_routes(
             if body.type == _RETRY_SESSION_TYPE:
                 return {"queued": False, "recovered": True, "recovery": "native_side_chat_ready"}
         if body.type == _RETRY_SESSION_TYPE:
-            startup = getattr(request.app.state, "startup_inputs", None)
+            startup = session_inputs(request.app)
             result = await _retry_session_single_flight(
                 request=cast("Request", request),
                 session_id=session_id,
@@ -1892,8 +1919,7 @@ def register_events_routes(
             if recoverer is not None:
                 await asyncio.to_thread(recoverer.stop_recovery, conv, only_pending=True)
             if startup is not None and await startup.retry(session_id):
-                if conv.host_id is not None:
-                    startup.host_changed(request.app, conv.host_id)
+                await startup.deliver_pending(request.app, session_id)
                 return {**result, "queued": True}
             return result
         # Refuse input the session's saved provider can't serve before saving it.
@@ -1904,7 +1930,7 @@ def register_events_routes(
 
             await validate_saved_selection(cast("Request", request), conv, conv.model_override)
 
-        startup = getattr(request.app.state, "startup_inputs", None)
+        startup = session_inputs(request.app)
         may_wait_for_startup = (
             not isinstance(request, (StartupInputContext, _RunnerEventContext))
             and startup is not None
@@ -1934,8 +1960,7 @@ def register_events_routes(
             saved = await startup.enqueue(
                 session_id, body, user_id=user_id, headers=request.headers, first=False
             )
-            if current.host_id is not None:
-                startup.host_changed(request.app, current.host_id)
+            await startup.deliver_pending(request.app, session_id, current)
             return {
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
@@ -2242,7 +2267,7 @@ def register_events_routes(
             recoverer = getattr(request.app.state, "host_session_recoverer", None)
             if recoverer is not None:
                 await asyncio.to_thread(recoverer.stop_recovery, conv)
-            startup = getattr(request.app.state, "startup_inputs", None)
+            startup = session_inputs(request.app)
             if startup is not None:
                 await startup.cancel(session_id)
         stop_codex_side_chat = (
@@ -3095,6 +3120,13 @@ def register_events_routes(
             # means the turn completed normally; "failed" means it errored.
             # No latency or token deltas are available on this path.
             if status in {"idle", "failed"}:
+                await notify_stored_turn_end(
+                    session_id,
+                    "completed" if status == "idle" else "failed",
+                    conversation_store,
+                    owner_id=user_id,
+                    before_position=conv.next_position,
+                )
                 _tel_emit(
                     _TelTurnEndEvent(
                         installation_id=_get_installation_id(),
@@ -3279,7 +3311,7 @@ def register_events_routes(
             _publish_mcp_startup(session_id, mcp_servers)
             return {"queued": False}
         if body.type == _EXTERNAL_PULL_REQUESTS_TYPE:
-            await _store_reported_pull_requests(session_id, conv, user_id, body)
+            await _store_reported_pull_requests(request, session_id, conv, user_id, body)
             return {"queued": False}
         if body.type == _EXTERNAL_SESSION_USAGE_TYPE:
             # Persist the harness-reported cumulative usage so the
@@ -3534,6 +3566,7 @@ def register_events_routes(
             try:
                 runner_client, conv = await _recover_side_chat_runner_via_source(
                     conv,
+                    request=request,
                     app_state=request.app.state,
                     conversation_store=conversation_store,
                     runner_router=runner_router,
@@ -4379,8 +4412,9 @@ def register_events_routes(
                     order="desc",
                     sort_by="created_at",
                 )
+                visible = await visible_sessions(request, page.data)
                 summaries = await _child_session_summaries_from_conversations(
-                    page.data,
+                    visible,
                     session_id,
                     conversation_store,
                 )
@@ -4529,6 +4563,10 @@ def register_events_routes(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        if agent_scope_enabled(request):
+            await asyncio.to_thread(
+                request.app.state.agent_session_scope.require_subtree, request, session_id
+            )
         # Capture relay IDs before subtree deletion removes parent links.
         descendant_ids = await _best_effort_stop(session_id, conversation_store, runner_router)
         # Runner-side resource cleanup is best-effort: if the bound

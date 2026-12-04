@@ -12,6 +12,7 @@ from omnigent.runner.identity import (
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import Feature
+from omnigent.server.permissions import project_shares_input
 from omnigent.server.schemas import SessionStartupInput
 from omnigent.server.sharing_settings import peer_session_messaging_enabled
 from omnigent.stores.conversation_store import (
@@ -21,7 +22,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
-from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 
 def _shared_with_editors(session_id: str, user_id: str, permissions: PermissionStore) -> bool:
@@ -58,10 +59,24 @@ def require_owned_session(
     permissions: PermissionStore,
     *,
     private: bool = False,
+    allow_inactive: bool = False,
+    label_keys: tuple[str, ...] | None = None,
 ) -> Conversation:
     """Resolve actual ownership and inherited sharing, without administrator bypass."""
+    if label_keys is not None:
+        label_keys = tuple(
+            dict.fromkeys(
+                (*label_keys, CLOSED_LABEL_KEY, SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
+            )
+        )
+
+    def get(session_id: str) -> Conversation | None:
+        if label_keys is None:
+            return conversations.get_conversation(session_id)
+        return conversations.get_conversation(session_id, label_keys=label_keys)
+
     session_id = normalize_uuid(identifier)
-    session = conversations.get_conversation(session_id) if session_id else None
+    session = get(session_id) if session_id else None
     current, seen = session, set()
     # Named only where the chain would otherwise be accepted, so every other refusal
     # wins and callers who don't own the chain learn nothing new.
@@ -75,7 +90,7 @@ def require_owned_session(
             unusable = current
         seen.add(current.id)
         if current.parent_conversation_id is not None:
-            current = conversations.get_conversation(current.parent_conversation_id)
+            current = get(current.parent_conversation_id)
             continue
         grant = permissions.get(user_id, current.id)
         if grant is None or grant.level != LEVEL_OWNER:
@@ -83,7 +98,9 @@ def require_owned_session(
         if private:
             # Child access comes from the root. Read-only viewers, including the
             # public grant, cannot add input, so they cannot steer other sessions.
-            if _shared_with_editors(current.id, user_id, permissions):
+            if _shared_with_editors(current.id, user_id, permissions) or project_shares_input(
+                user_id, current
+            ):
                 raise OmnigentError(
                     "Sessions shared with edit access cannot send messages, launch "
                     "independent sessions or organize other sessions and projects",
@@ -92,10 +109,10 @@ def require_owned_session(
             if current.labels.get(SIDE_CHAT_LABEL_KEY) == "1":
                 # Side chats keep their own grants but inherit source restrictions.
                 source_id = current.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
-                current = conversations.get_conversation(source_id) if source_id else None
+                current = get(source_id) if source_id else None
                 continue
         assert session is not None
-        if unusable is not None:
+        if unusable is not None and not allow_inactive:
             raise _unusable_session_error(identifier, session, unusable)
         return session
     raise OmnigentError("Session is not owned or available", code=ErrorCode.FORBIDDEN)

@@ -86,6 +86,14 @@ export function useSessionControlSlotRef(
   );
 }
 
+/** Whether the session's `slot` is offered now, for example by an open Open session menu. */
+export function useSessionControlSlotOffered(
+  sessionId: string | null,
+  slot: SessionControlSlot,
+): boolean {
+  return useSessionControlSlot(sessionId, slot) !== null;
+}
+
 function useSessionControlSlot(
   sessionId: string | null,
   slot: SessionControlSlot | undefined,

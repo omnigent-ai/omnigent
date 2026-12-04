@@ -386,7 +386,10 @@ def _cursor_chats_root() -> Path:
 
 def _workspace_hash(workspace: str) -> str:
     """Return cursor's chat-dir key for *workspace* (``md5`` of the path)."""
-    return hashlib.md5(workspace.encode("utf-8")).hexdigest()
+    # The algorithm is cursor's own chat-dir naming scheme, so it must stay
+    # md5 for store discovery to find cursor's dirs; usedforsecurity=False
+    # keeps it working on FIPS-enabled OpenSSL builds.
+    return hashlib.md5(workspace.encode("utf-8"), usedforsecurity=False).hexdigest()
 
 
 def _chat_created_ms(chat_dir: Path) -> int:

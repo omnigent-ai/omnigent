@@ -135,6 +135,32 @@ class FileStore(ABC):
         ...
 
     @abstractmethod
+    def merge_source_metadata(
+        self,
+        file_id: str,
+        session_id: str,
+        key: str,
+        changes: dict[str, Any],
+        *,
+        max_bytes: int,
+    ) -> StoredFile | None:
+        """
+        Merge *changes* into the dict at ``source_metadata[key]`` of a session's file.
+
+        Runs under the row's lock and keeps every other metadata key and the row's
+        session. A change whose value is ``None`` removes that key.
+
+        :param file_id: The file to change.
+        :param session_id: The session the file must belong to.
+        :param key: The top-level metadata key holding the dict to merge into.
+        :param changes: The keys to set or, with ``None``, remove.
+        :param max_bytes: The most bytes the encoded metadata may take.
+        :returns: The changed file, or ``None`` when it isn't in the session.
+        :raises ValueError: When the merged metadata exceeds *max_bytes*.
+        """
+        ...
+
+    @abstractmethod
     def delete(
         self,
         file_id: str,
