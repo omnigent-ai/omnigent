@@ -18,7 +18,7 @@ export function FactoryTicketAttachments({
 }) {
   const [fileId, setFileId] = useState<string | null>(null);
   const attachments = useInfiniteQuery({
-    queryKey: [...factoryKeys.ticket(projectId, ticketId), "attachments"],
+    queryKey: factoryKeys.ticketAttachments(projectId, ticketId),
     queryFn: ({ pageParam }) => listTicketAttachments(projectId, ticketId, pageParam),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,

@@ -269,6 +269,8 @@ export const factoryKeys = {
   folders: (projectId: string) => ["factory", projectId, "files", "folders"] as const,
   file: (projectId: string, fileId: string) =>
     ["factory", projectId, "files", "detail", fileId] as const,
+  ticketAttachments: (projectId: string, ticketId: string) =>
+    ["factory", projectId, "ticket", ticketId, "attachments"] as const,
 };
 
 /** One owner-managed Slack channel link for a Factory project. */
