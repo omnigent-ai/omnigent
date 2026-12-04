@@ -497,7 +497,8 @@ the header menu), and each place is a separate entry point.
   **Build**, or open a template's **Preview** and press **Use template**; Blank
   is made in one click. Hill climber starts with a target chosen from scanned
   sessions or entered directly, evaluates feasibility and proposes a plan. The
-  person can revise the plan or approve it with **Go**, then follow the climb,
+  plan step lists the proposed hypotheses, and the person can add an idea with
+  **Add** there. The person can revise the plan or approve it with **Go**, then follow the climb,
   hypotheses and metric series and answer approvals, questions, or blocked tasks
   in **Waiting on you**. KPI keeper starts with a KPI or SLO chosen the same way,
   checks that the metric and its change sources (deploy history, feature-flag
