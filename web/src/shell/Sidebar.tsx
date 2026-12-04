@@ -345,7 +345,6 @@ import {
 import { ExtensionPrimaryNavigation } from "@/extensions/ExtensionPrimaryNavigation";
 import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
 import { SpaceSidebarNav, useFullScreenSpaceId } from "@/spaces/ui/SpaceSidebarNav";
-import { useViewerId } from "@/hooks/useViewerId";
 import { useExtensions } from "@/extensions/ExtensionProvider";
 import { extensionPathParts, resolveExtensionPageFromPath } from "@/extensions/catalog";
 import { NewProjectButton } from "./NewProjectButton";
@@ -2035,8 +2034,7 @@ function ProjectFolder({
     visibleCount: number,
   ) => void;
 }) {
-  const { registerFolder, sortBy, customOrder, applyLocalResolutions } = useSidebarData();
-  const viewerId = useViewerId();
+  const { registerFolder, sortBy, customOrder, applyLocalResolutions, viewerId } = useSidebarData();
   const query = useProjectSessions(name, expanded && !placeholder, sortBy, archived);
   const watchedRows = useMemo(
     () => query.data?.pages.flatMap((page) => page.data) ?? [],
@@ -2340,7 +2338,14 @@ function ProjectFolder({
           onProjectAssigned={onProjectAssigned}
           reorderGroup={reorderable ? `project:${name}` : undefined}
           emptyMessage={
-            loadingFirstPage ? undefined : archived ? (
+            loadingFirstPage ? undefined : query.isError ? (
+              <span className="block text-destructive">
+                Couldn't load sessions.{" "}
+                <button type="button" onClick={() => void query.refetch()}>
+                  Retry
+                </button>
+              </span>
+            ) : archived ? (
               "No archived sessions"
             ) : placeholder ? (
               "No sessions"
@@ -2569,7 +2574,6 @@ function ConversationList({
   }, []);
   // Row-invariant values resolved once here and shared with rows via context
   // (see IsMobileContext etc.), so each row doesn't run its own copy.
-  const viewerId = useViewerId();
   const isMobile = useIsMobileViewport();
   const serverInfo = useServerInfo();
   // Host metadata is shared by every row tooltip. Resolve it once at the list
@@ -2593,6 +2597,7 @@ function ConversationList({
     loadedRows,
     sharedActive,
     splitShared,
+    viewerId,
   } = useSidebarData();
   const updateView = useStableCallback((patch: Partial<SidebarViewPreferences>) => {
     // Regrouping swaps which sections (and selection scopes) exist, so leave
@@ -8482,7 +8487,7 @@ function BulkActionBar({
   const bulkDelete = useBulkDeleteConversations();
   const bulkMove = useBulkMoveToProject();
   const { data: projects = [] } = useProjects();
-  const viewerId = useViewerId();
+  const { viewerId } = useSidebarData();
 
   const selectedConversations = useMemo(
     () => allConversations.filter((c) => selectedIds.has(c.id)),

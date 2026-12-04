@@ -79,6 +79,8 @@ const {
   pinnedIdsRef,
   projectSessionsMock,
   projectSessionsLoadingRef,
+  projectSessionsErrorRef,
+  projectSessionsRefetch,
   projectSessionsNextPage,
   useHostsMock,
   usePullRequestInfoMock,
@@ -112,6 +114,8 @@ const {
   // prove a folder fetches its members independently of the global window.
   projectSessionsMock: { current: {} as Record<string, unknown[]> },
   projectSessionsLoadingRef: { current: false },
+  projectSessionsErrorRef: { current: null as Error | null },
+  projectSessionsRefetch: vi.fn(),
   // Per-project server-page stub: a folder listed here reports another page
   // and calls its function from fetchNextPage.
   projectSessionsNextPage: { current: {} as Record<string, () => unknown> },
@@ -169,6 +173,7 @@ vi.mock("@/hooks/useConversations", async () => {
     useProjectSessions: (project: string, enabled: boolean, _sortBy: unknown, archived = false) => {
       const override = projectSessionsMock.current[project];
       const loading = enabled && projectSessionsLoadingRef.current;
+      const error = enabled ? projectSessionsErrorRef.current : null;
       const rows = !enabled
         ? []
         : (override ??
@@ -178,15 +183,16 @@ vi.mock("@/hooks/useConversations", async () => {
           ));
       return {
         data:
-          enabled && !loading
+          enabled && !loading && !error
             ? {
                 pages: [{ data: rows, first_id: null, last_id: null, has_more: false }],
                 pageParams: [undefined],
               }
             : undefined,
         isLoading: loading,
-        isError: false,
-        error: null,
+        isError: error !== null,
+        error,
+        refetch: projectSessionsRefetch,
         fetchNextPage: projectSessionsNextPage.current[project] ?? vi.fn(),
         hasNextPage: enabled && project in projectSessionsNextPage.current,
         isFetchingNextPage: false,
@@ -389,6 +395,8 @@ beforeEach(() => {
   fetchProjectSessionIdsMock.mockResolvedValue([]);
   projectSessionsMock.current = {};
   projectSessionsLoadingRef.current = false;
+  projectSessionsErrorRef.current = null;
+  projectSessionsRefetch.mockReset();
   projectSessionsNextPage.current = {};
   pinnedIdsRef.current = [];
   // Default to a multi-user server so the tab-based tests see the tabs.
@@ -3099,6 +3107,52 @@ describe("Sidebar project sections", () => {
     const projectSection = screen.getByText("Customer X").closest("section")!;
     expect(within(projectSection).getByText("conv_far_1")).toBeInTheDocument();
     expect(within(projectSection).getByText("conv_far_2")).toBeInTheDocument();
+  });
+
+  it("keeps the viewer's sessions listed while identity is still unresolved", () => {
+    // A transient /v1/me failure leaves the viewer unknown until a retry succeeds.
+    const viewer = vi.spyOn(identity, "getCurrentUserId").mockReturnValue(null);
+    try {
+      projectsMock.push("Customer X");
+      const owned = { owner: "viewer@example.com", permission_level: 4 };
+      const filed = { ...owned, labels: { omni_project: "Customer X" } };
+      mockConversations([
+        conv("conv_unfiled", "Claude Code", owned),
+        conv("conv_filed", "Claude Code", filed),
+        conv("conv_shared_filed", "Claude Code", {
+          owner: "other@example.com",
+          permission_level: 1,
+          labels: { omni_project: "Customer X" },
+        }),
+      ]);
+      projectSessionsMock.current["Customer X"] = [conv("conv_far", "Claude Code", filed)];
+      renderSidebar();
+      selectSessionFilter("mine");
+
+      fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
+      const projectSection = screen.getByText("Customer X").closest("section")!;
+      expect(within(projectSection).getByText("conv_filed")).toBeInTheDocument();
+      expect(within(projectSection).getByText("conv_far")).toBeInTheDocument();
+      expect(within(projectSection).queryByText("conv_shared_filed")).toBeNull();
+      expect(within(projectSection).queryByText(/No sessions/)).toBeNull();
+      expect(screen.getByText("conv_unfiled")).toBeInTheDocument();
+    } finally {
+      viewer.mockRestore();
+    }
+  });
+
+  it("offers a retry instead of the empty state when a folder's fetch fails", () => {
+    projectsMock.push("Customer X");
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    projectSessionsErrorRef.current = new Error("429 Too Many Requests");
+    renderSidebar();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
+    const projectSection = screen.getByText("Customer X").closest("section")!;
+    expect(within(projectSection).queryByText(/No sessions/)).toBeNull();
+    expect(within(projectSection).getByText(/Couldn't load sessions/)).toBeInTheDocument();
+    fireEvent.click(within(projectSection).getByRole("button", { name: "Retry" }));
+    expect(projectSessionsRefetch).toHaveBeenCalled();
   });
 
   it("shows a window member inside the folder even when the folder's own fetch lacks it", () => {
