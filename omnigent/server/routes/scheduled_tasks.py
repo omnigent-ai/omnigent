@@ -200,6 +200,10 @@ _WORKFLOW_PROMPT_WRAPPED_MSG = (
 _STOP_WORKFLOW_NEEDS_PROMPT_MSG = (
     "workflow_id null stops running the saved workflow, so it needs a new prompt that runs none"
 )
+_DRAFT_NEEDS_INSTRUCTIONS_MSG = (
+    "this automation has no instructions yet: add a prompt, a saved workflow, or a source "
+    "session before it runs"
+)
 # A continued session cannot follow a change to these, so the next run starts a new one.
 _SESSION_BOUND_FIELDS = frozenset(
     {"agent_id", "host_id", "workspace", "base_branch", "execution_target", "mcp_services"}
@@ -309,6 +313,8 @@ class CreateScheduledTaskRequest(BaseModel):
     workflow_id: str | None = Field(default=None, min_length=1)
     # This run's specifics, sent after the workflow's run request; only with workflow_id.
     workflow_details: str | None = None
+    # "paused" saves a draft that never fires until resumed; its prompt may be empty.
+    state: Literal["active", "paused"] = "active"
 
     @model_validator(mode="after")
     def _validate_create(self) -> CreateScheduledTaskRequest:
@@ -401,6 +407,15 @@ class UpdateScheduledTaskRequest(BaseModel):
         if "agent_id" in self.model_fields_set and self.agent_id is None:
             raise ValueError("agent_id cannot be null")
         return self
+
+
+def _require_instructions(
+    prompt: str | None, workflow_id: str | None, source_session_id: str | None
+) -> None:
+    """Refuse to run or resume a task that has nothing to send, such as an unfinished draft."""
+    if (prompt or "").strip() or workflow_id is not None or source_session_id is not None:
+        return
+    raise OmnigentError(_DRAFT_NEEDS_INSTRUCTIONS_MSG, code=ErrorCode.INVALID_INPUT)
 
 
 def retries_supported(request: Request) -> bool:
@@ -1814,10 +1829,12 @@ def create_scheduled_tasks_router(
                     execution_target=execution_target,
                     first_run_at=body.first_run_at,
                     kind=body.kind,
-                    # A clone of a paused automation stays paused, so it can't run unasked.
+                    # A draft, or a clone of a paused automation, stays paused so it can't
+                    # run unasked.
                     state=(
                         "paused"
-                        if cloned_from is not None and cloned_from.state == "paused"
+                        if body.state == "paused"
+                        or (cloned_from is not None and cloned_from.state == "paused")
                         else "active"
                     ),
                     # An interval schedule's phase follows the creation time, so a
@@ -2404,6 +2421,7 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(task)
+        _require_instructions(task.prompt, task.workflow_id, task.source_session_id)
         restricted = await require_automation_scope(request, task.session_id, task.project_id)
         authorized_session = task.session_id if restricted else None
         if getattr(request.app.state, "scheduled_task_dispatch_enabled", False):
@@ -2477,6 +2495,13 @@ def create_scheduled_tasks_router(
         derives_workflow_prompt = await _apply_workflow_update(request, existing, fields, owner)
         if await asyncio.to_thread(_align_stored_workflow, existing, fields):
             derives_workflow_prompt = True
+        if fields.get("state") == "active" and existing.state != "active":
+            # A draft saved without instructions can't start firing until it has some.
+            _require_instructions(
+                fields.get("prompt", existing.prompt),
+                fields.get("workflow_id", existing.workflow_id),
+                existing.source_session_id,
+            )
         # Whether a new agent needs the prompt's skill prefix rewritten was decided on the
         # snapshot, so a workflow attached since then conflicts too.
         if fields.get("agent_id") not in (None, existing.agent_id):

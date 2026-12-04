@@ -253,6 +253,11 @@ export interface CreateScheduledTaskInput {
    * and may be empty. The created task's `sourceSessionId` is the copy's id.
    */
   sourceSessionId?: string;
+  /**
+   * `"paused"` saves a draft that doesn't run until resumed, on a server that advertises
+   * `scheduled_task_drafts`; its prompt may then be empty. Omit to create it active.
+   */
+  state?: ScheduledTaskState;
 }
 
 /**
@@ -745,6 +750,8 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
   if (input.executionTarget !== undefined) body.execution_target = input.executionTarget;
   if (input.projectId != null) body.project_id = input.projectId;
   if (input.sourceSessionId != null) body.source_session_id = input.sourceSessionId;
+  // Only a draft sends it, so a server without drafts still accepts every other create.
+  if (input.state === "paused") body.state = "paused";
   const templateId = input.templateId ?? "custom";
   const interaction = startTimedInteraction("create_scheduled_task", undefined, templateId);
   try {
@@ -851,6 +858,13 @@ export async function cloneScheduledTask(
 }
 
 /** The toast after a clone: what the copy is, and what's left to do. */
+/** The toast after a create: a draft says it won't run until it is resumed. */
+export function automationCreatedMessage(task: Pick<ScheduledTask, "state">): string {
+  return task.state === "paused"
+    ? "Draft saved. It won't run until you resume it."
+    : "Automation created";
+}
+
 export function cloneCreatedMessage(clone: Pick<ScheduledTask, "state" | "nextRunAt">): string {
   if (clone.state === "paused") return "Automation cloned. The copy is paused like the original.";
   // An active copy is always armed, so no next run means a finite schedule ran out.

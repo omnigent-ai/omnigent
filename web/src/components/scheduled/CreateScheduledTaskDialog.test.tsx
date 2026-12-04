@@ -582,6 +582,57 @@ describe("cost limit", () => {
   });
 });
 
+describe("save as draft", () => {
+  const DRAFTS = { scheduled_task_drafts: true };
+
+  it("is offered only by a server that saves drafts", () => {
+    renderDialog();
+    expect(screen.queryByTestId("create-scheduled-task-save-draft")).toBeNull();
+  });
+
+  it("saves an unnamed draft without instructions as a paused automation", async () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, { info: DRAFTS });
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "" } });
+    expect(screen.getByTestId("create-scheduled-task-submit")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("create-scheduled-task-save-draft"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0]).toMatchObject({
+      name: "Untitled draft",
+      prompt: "",
+      state: "paused",
+    });
+  });
+
+  it("creates an active automation from Create", async () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, { info: DRAFTS });
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("state");
+  });
+
+  it.each([
+    ["paused", false],
+    ["active", true],
+  ] as const)("edits a %s automation without instructions (blocked: %s)", (state, blocked) => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ state, prompt: "" })}
+      />,
+      { info: DRAFTS },
+    );
+    expect(screen.queryByTestId("create-scheduled-task-save-draft")).toBeNull();
+    const save = screen.getByTestId("create-scheduled-task-submit");
+    if (blocked) expect(save).toBeDisabled();
+    else expect(save).toBeEnabled();
+  });
+});
+
 describe("notifications", () => {
   const supportsNotifications = { info: { scheduled_task_notifications: true } };
 

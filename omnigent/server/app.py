@@ -388,6 +388,9 @@ class ServerInfoResponse(BaseModel):
     # Scheduled tasks accept ``workflow_id`` and ``workflow_details`` and write the prompt
     # that runs the saved workflow; older servers reject them.
     scheduled_task_workflow_id: bool = True
+    # Scheduled task creates accept ``state: "paused"`` to save a draft, whose prompt may
+    # be empty until it is resumed; older servers reject the field.
+    scheduled_task_drafts: bool = True
     # Connected hosts and continued sandbox sessions accept ten-minute schedules.
     scheduled_task_subhour: bool = True
     # A sandbox that starts a new session each run also accepts ten-minute schedules;

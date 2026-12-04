@@ -62,6 +62,7 @@ import {
   sharedAutomationsListed,
 } from "@/lib/permissionsApi";
 import {
+  automationCreatedMessage,
   cloneCreatedMessage,
   cloneFailedMessage,
   ScheduledTaskApiError,
@@ -237,7 +238,7 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
 
   // After an automation is created, show the list with filters cleared so the
   // new row is visible (creating from a template starts on the gallery view).
-  function handleCreated() {
+  function handleCreated(task: Pick<ScheduledTask, "state">) {
     setFilter("all");
     setSearch("");
     if (view !== "yours") {
@@ -248,7 +249,7 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
         return next;
       });
     }
-    showToast("Automation created");
+    showToast(automationCreatedMessage(task));
   }
 
   function handleManualOpenChange(next: boolean) {
