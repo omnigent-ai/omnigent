@@ -300,3 +300,6 @@ def test_store_support_uses_engine_identity_not_uri_spelling(lifecycle: Any, db_
     files.storage_location = "a different display spelling"
     assert file_lifecycle.supported(files, db_uri)
     assert not file_lifecycle.supported(None, db_uri)
+    assert not file_lifecycle.supported(SimpleNamespace(_engine=files._engine), db_uri)
+    assert not file_lifecycle.supported(SimpleNamespace(transaction_engine=None), db_uri)
+    assert not file_lifecycle.supported(SimpleNamespace(transaction_engine=object()), db_uri)

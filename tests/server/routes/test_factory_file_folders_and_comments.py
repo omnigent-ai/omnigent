@@ -318,6 +318,19 @@ async def test_file_comments_live_under_the_files_scope_at_each_level(
 ) -> None:
     client, app, project_id = board
     store = _with_comments(app, db_uri)
+
+    class ForwardingStore:
+        def __init__(self, wrapped: Any) -> None:
+            self.wrapped = wrapped
+
+        def __getattr__(self, name: str) -> Any:
+            if name.startswith("_"):
+                raise AttributeError(name)
+            return getattr(self.wrapped, name)
+
+    # Public capability forwarding suffices without exposing a concrete store's internals.
+    app.state.factory.file_store = ForwardingStore(app.state.factory.file_store)
+    app.state.factory.comment_store = ForwardingStore(store)
     url = f"/v1/projects/{project_id}/files"
     doc = _created(await _upload(client, url, "design.md", b"# Design\nUse folders."))
     other = _created(await _upload(client, url, "other.md"))
@@ -415,6 +428,15 @@ async def test_file_comments_live_under_the_files_scope_at_each_level(
         await client.patch(alice_comment, json={"status": "draft"}, headers=AS_ALICE)
     ).status_code == 404
     assert store.get(alices["id"], files.files_scope(project_id)) is not None
+
+    # Declining the capability keeps writes fenced even if reads still delegate.
+    app.state.factory.comment_store.transaction_engine = None
+    refused = await client.post(
+        f"{url}/{other['id']}/comments",
+        json={"body": "Unsupported", **anchor},
+        headers=AS_ALICE,
+    )
+    assert refused.status_code == 409
 
 
 @pytest.mark.parametrize("comment_storage", ["original", "missing", "replacement"])
