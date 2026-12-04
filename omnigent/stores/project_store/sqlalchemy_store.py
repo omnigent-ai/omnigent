@@ -1883,6 +1883,27 @@ class SqlAlchemyProjectStore(ProjectStore):
         )
         return builtins.list(session.execute(stmt).scalars().all())
 
+    def identities_by_project(
+        self, projects: Sequence[Project]
+    ) -> dict[str, builtins.list[ProjectIdentity]]:
+        grouped: dict[str, builtins.list[ProjectIdentity]] = {
+            project.id: [] for project in projects
+        }
+        if not grouped:
+            return grouped
+        with self._session("list_identities_of_listed_projects") as session:
+            rows = session.execute(
+                select(SqlProjectIdentity)
+                .where(
+                    SqlProjectIdentity.workspace_id == current_workspace_id(),
+                    SqlProjectIdentity.project_id.in_(builtins.list(grouped)),
+                )
+                .order_by(asc(SqlProjectIdentity.created_at), asc(SqlProjectIdentity.id))
+            ).scalars()
+            for row in rows:
+                grouped[row.project_id].append(_identity_entity(row))
+        return grouped
+
     def list_identities(
         self, project_id: str, *, user_id: str | None
     ) -> builtins.list[ProjectIdentity]:

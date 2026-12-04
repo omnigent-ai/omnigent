@@ -67,6 +67,7 @@ from omnigent.server.project_main_session import (
     default_project_agent_id,
     expected_main_id,
     main_session_state,
+    main_session_states,
     project_session_payload,
     validate_main_assignment,
 )
@@ -571,19 +572,35 @@ def create_projects_router(
     """
     router = APIRouter()
 
-    async def response(project: Project, viewer: str | None) -> dict[str, Any]:
-        identities = await asyncio.to_thread(
-            project_store.list_identities, project.id, user_id=project.user_id
-        )
+    def project_body(
+        project: Project,
+        viewer: str | None,
+        identities: list[ProjectIdentity],
+        state: MainSessionState,
+    ) -> dict[str, Any]:
         router_choice = choose_router(project, identities)
         return {
             **_to_response(project),
             "router": {"identity_id": router_choice.identity_id, "name": router_choice.name},
             "shared": project.user_id != viewer,
-            "main_session_state": await main_session_state(
-                project, conversation_store, permission_store
-            ),
+            "main_session_state": state,
         }
+
+    async def response(project: Project, viewer: str | None) -> dict[str, Any]:
+        identities = await asyncio.to_thread(
+            project_store.list_identities, project.id, user_id=project.user_id
+        )
+        state = await main_session_state(project, conversation_store, permission_store)
+        return project_body(project, viewer, identities, state)
+
+    async def responses(projects: list[Project], viewer: str | None) -> list[dict[str, Any]]:
+        """:func:`response` for each listed project, its per-project reads batched."""
+        identities = await asyncio.to_thread(project_store.identities_by_project, projects)
+        states = await main_session_states(projects, conversation_store, permission_store)
+        return [
+            project_body(project, viewer, identities.get(project.id, []), states[project.id])
+            for project in projects
+        ]
 
     async def _require_private_source(request: Request, user_id: str | None) -> None:
         """Refuse an agent-tool write whose calling session is shared with edit access."""
@@ -713,7 +730,7 @@ def create_projects_router(
                 raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
             return {
                 "object": "list",
-                "data": [await response(p, user_id) for p in page],
+                "data": await responses(page, user_id),
                 "first_id": page[0].id if page else None,
                 "last_id": page[-1].id if page else None,
                 "has_more": has_more,
@@ -728,7 +745,7 @@ def create_projects_router(
             )
 
         projects = await asyncio.to_thread(read_projects)
-        return {"object": "list", "data": [await response(p, user_id) for p in projects]}
+        return {"object": "list", "data": await responses(projects, user_id)}
 
     @router.get(
         "/projects/order", response_model=None, responses={200: {"model": ProjectOrderResponse}}

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -17,7 +17,11 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.role_session_modes import drop_stored_skip_modes
-from omnigent.server.routes._auth_helpers import can_access_loaded_session, require_access
+from omnigent.server.routes._auth_helpers import (
+    accessible_loaded_sessions,
+    can_access_loaded_session,
+    require_access,
+)
 from omnigent.server.routes._session_create_validation import _authorize_host_for_workspace
 from omnigent.server.routes._workspace_validation import WorkspaceValidationError, _ask_host_stat
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore
@@ -84,6 +88,60 @@ async def main_session_state(
         permissions,
         owner_is_admin,
     )
+
+
+async def main_session_states(
+    projects: Sequence[Project],
+    conversations: ConversationStore | None,
+    permissions: PermissionStore | None,
+) -> dict[str, MainSessionState]:
+    """:func:`main_session_state` for each listed project, keyed by project id.
+
+    The Lead sessions are read in one batch, and their owners' access once per owner.
+    """
+    return await asyncio.to_thread(_main_session_states, projects, conversations, permissions)
+
+
+def _main_session_states(
+    projects: Sequence[Project],
+    conversations: ConversationStore | None,
+    permissions: PermissionStore | None,
+) -> dict[str, MainSessionState]:
+    states: dict[str, MainSessionState] = {}
+    pending = []
+    for project in projects:
+        if project.main_session_id is None:
+            states[project.id] = "absent"
+        elif conversations is None:
+            states[project.id] = "unavailable"
+        else:
+            pending.append(project)
+    if conversations is None or not pending:
+        return states
+    with shared_read_scope():
+        loaded = conversations.get_conversations(
+            [p.main_session_id for p in pending if p.main_session_id]
+        )
+        by_owner: dict[str | None, list[Any]] = {}
+        for project in pending:
+            conversation = loaded.get(project.main_session_id or "")
+            if conversation is not None and conversation.project_id == project.id:
+                by_owner.setdefault(project.user_id, []).append(conversation)
+        allowed: dict[str | None, set[str]] = {
+            owner: accessible_loaded_sessions(owner, owned, LEVEL_READ, permissions, conversations)
+            for owner, owned in by_owner.items()
+        }
+    for project in pending:
+        conversation = loaded.get(project.main_session_id or "")
+        if conversation is None:
+            states[project.id] = "missing"
+        elif conversation.project_id != project.id or conversation.id not in allowed.get(
+            project.user_id, set()
+        ):
+            states[project.id] = "unavailable"
+        else:
+            states[project.id] = "archived" if conversation.archived else "active"
+    return states
 
 
 def _main_session_state(

@@ -792,6 +792,100 @@ async def test_the_polled_team_listing_reads_each_role_in_a_batch(
     assert len(data) == 7
 
 
+async def test_listing_projects_reads_them_in_batches_not_once_per_project(
+    multi_user_client: httpx.AsyncClient,
+) -> None:
+    """More projects add no statements; owned and shared ones keep their router and Lead."""
+    alice, bob = _as_user(ALICE), _as_user(BOB)
+    shared = await multi_user_client.post("/v1/projects", json={"name": "Bob's"}, headers=bob)
+    shared_id = shared.json()["id"]
+    added = await multi_user_client.post(
+        f"/v1/projects/{shared_id}/shares", json={"user_id": ALICE}, headers=bob
+    )
+    assert added.status_code == 200, added.text
+    statements: list[str] = []
+
+    def count_statement(conn, cursor, statement, params, context, executemany):  # type: ignore[no-untyped-def]
+        if context is not None and not context.execution_options.get(_SESSION_SETUP_OPTION):
+            statements.append(statement)
+
+    async def listing_with_own(count: int) -> tuple[int, list[dict[str, Any]]]:
+        listed = (await multi_user_client.get("/v1/projects", headers=alice)).json()["data"]
+        for number in range(len(listed) - 1, count):
+            made = await multi_user_client.post(
+                "/v1/projects", json={"name": f"Own {number}"}, headers=alice
+            )
+            assert made.status_code == 200, made.text
+        statements.clear()
+        listing = await multi_user_client.get("/v1/projects", headers=alice)
+        assert listing.status_code == 200, listing.text
+        return len(statements), listing.json()["data"]
+
+    event.listen(Engine, "before_cursor_execute", count_statement)
+    try:
+        with_two, _ = await listing_with_own(2)
+        with_six, data = await listing_with_own(6)
+    finally:
+        event.remove(Engine, "before_cursor_execute", count_statement)
+    assert with_six == with_two, (with_two, with_six)
+    # Projects, order, roles, Lead sessions, and admin and grants per distinct owner.
+    assert with_six <= 10, with_six
+    assert len(data) == 7
+    by_name = {project["name"]: project for project in data}
+    assert by_name["Bob's"]["shared"] is True
+    assert {project["main_session_state"] for project in data} == {"active"}
+    assert {project["router"]["name"] for project in data} == {"Lead"}
+    assert all(not project["shared"] for name, project in by_name.items() if name != "Bob's")
+
+
+async def test_each_listed_project_matches_its_own_read_in_every_lead_state(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """The batched listing decides each Lead's state and router as the one-project read does."""
+    alice, bob = _as_user(ALICE), _as_user(BOB)
+    projects = SqlAlchemyProjectStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+
+    async def made(name: str, headers: dict[str, str]) -> dict[str, Any]:
+        response = await multi_user_client.post(
+            "/v1/projects", json={"name": name}, headers=headers
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    await made("Active", alice)
+    archived = await made("Archived", alice)
+    await multi_user_client.patch(
+        f"/v1/sessions/{archived['main_session_id']}", json={"archived": True}, headers=alice
+    )
+    moved = await made("Moved", alice)
+    conversations.set_conversation_project(moved["main_session_id"], None)
+    projects.create(uuid.uuid4().hex, "Absent", ALICE)
+    missing = projects.create(uuid.uuid4().hex, "Missing", ALICE)
+    projects.update(missing.id, user_id=ALICE, main_session_id=uuid.uuid4().hex)
+    shared = await made("Bob's", bob)
+    await multi_user_client.post(
+        f"/v1/projects/{shared['id']}/shares", json={"user_id": ALICE}, headers=bob
+    )
+    identities = f"/v1/projects/{shared['id']}/identities"
+    await multi_user_client.post(
+        identities, json={"name": "PM", "instructions": "Plan."}, headers=bob
+    )
+
+    listed = (await multi_user_client.get("/v1/projects", headers=alice)).json()["data"]
+    for project in listed:
+        alone = await multi_user_client.get(f"/v1/projects/{project['id']}", headers=alice)
+        assert alone.json() == project, project["name"]
+    assert {project["name"]: project["main_session_state"] for project in listed} == {
+        "Active": "active",
+        "Archived": "archived",
+        "Moved": "unavailable",
+        "Absent": "absent",
+        "Missing": "missing",
+        "Bob's": "active",
+    }
+
+
 async def test_a_role_session_read_takes_its_role_from_one_team_read(
     project_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

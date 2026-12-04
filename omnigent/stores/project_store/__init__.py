@@ -457,6 +457,18 @@ class ProjectStore(ABC):
         """List an owned project's identities, oldest first; empty if not owned."""
         raise NotImplementedError
 
+    def identities_by_project(
+        self, projects: Sequence[Project]
+    ) -> dict[str, builtins.list[ProjectIdentity]]:
+        """Each listed project's identities, oldest first, keyed by project id.
+
+        For projects the caller has already listed: each is read as its owner reads it.
+        """
+        return {
+            project.id: self.list_identities(project.id, user_id=project.user_id)
+            for project in projects
+        }
+
     def get_team(
         self, project_id: str, *, user_id: str | None
     ) -> tuple[Project, builtins.list[ProjectIdentity]] | None:
