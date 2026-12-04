@@ -333,6 +333,9 @@ def identity_ids(session: Session, project_id: str) -> list[str]:
     """The project's identity ids, oldest first; the count cap keeps this one page."""
     stmt = (
         select(SqlProjectIdentity.id)
+        .with_hint(
+            SqlProjectIdentity, "FORCE INDEX (ix_project_identities_created)", dialect_name="mysql"
+        )
         .where(
             SqlProjectIdentity.workspace_id == current_workspace_id(),
             SqlProjectIdentity.project_id == project_id,
@@ -416,16 +419,23 @@ def delete_project_identities_batch(session: Session, project_id: str) -> int:
     ids = list(
         session.scalars(
             select(SqlProjectIdentity.id)
+            .with_hint(SqlProjectIdentity, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
             .where(
                 SqlProjectIdentity.workspace_id == current_workspace_id(),
                 SqlProjectIdentity.project_id == project_id,
             )
+            .order_by(SqlProjectIdentity.id)
             .limit(DELETE_BATCH)
         )
     )
     if ids:
         session.execute(
-            delete(SqlProjectIdentity).where(
+            delete(SqlProjectIdentity)
+            .prefix_with(
+                "/* queryName=omnigent.factory.identity_store.delete_project_identities */",
+                dialect="mysql",
+            )
+            .where(
                 SqlProjectIdentity.workspace_id == current_workspace_id(),
                 SqlProjectIdentity.project_id == project_id,
                 SqlProjectIdentity.id.in_(ids),
@@ -576,6 +586,7 @@ class SqlAlchemyProjectIdentityStore:
         """Casefolded names of the project's identities besides the Lead (at most the cap)."""
         stmt = (
             select(SqlProjectIdentity.id, type_coerce(SqlProjectIdentity.name, LargeBinary))
+            .with_hint(SqlProjectIdentity, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
             .where(
                 SqlProjectIdentity.workspace_id == current_workspace_id(),
                 SqlProjectIdentity.project_id == project_id,
@@ -617,6 +628,9 @@ class SqlAlchemyProjectIdentityStore:
         stmt = select(SqlProjectIdentity).where(
             SqlProjectIdentity.workspace_id == current_workspace_id(),
             SqlProjectIdentity.project_id == parsed,
+        )
+        stmt = stmt.with_hint(
+            SqlProjectIdentity, "FORCE INDEX (ix_project_identities_created)", dialect_name="mysql"
         )
         if after is not None:
             created_at, _, last_id = after.partition(":")

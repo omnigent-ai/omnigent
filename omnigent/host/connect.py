@@ -4372,12 +4372,19 @@ class HostProcess:
         :returns: The catalog listing, or ``None`` when unavailable.
         """
         from omnigent.harnesses.claude_native.main import (
+            PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S,
             claude_launch_catalog,
             resolve_native_claude_config,
+            reusing_live_claude_discovery,
         )
 
+        def _resolve_prelaunch_config():
+            # The picker polls; a recent live model discovery answers it.
+            with reusing_live_claude_discovery(PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S):
+                return resolve_native_claude_config(spec=None)
+
         try:
-            config = await asyncio.to_thread(resolve_native_claude_config, spec=None)
+            config = await asyncio.to_thread(_resolve_prelaunch_config)
             rows = await claude_launch_catalog(config)
         except Exception:  # no catalog, never a crash
             _logger.warning("Claude model catalog unavailable", exc_info=True)

@@ -1,7 +1,7 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
 import { authenticatedFetch } from "./identity";
-import { LEVEL_EDIT } from "./permissionsApi";
+import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 
 /**
@@ -44,12 +44,25 @@ export interface FactorySettings {
 export interface TicketLabel {
   key: string;
   value: string;
+  /** On a role assignee, as reads show it: the role's id, and whether it's retired or removed. */
+  identity_id?: string;
+  retired?: boolean;
+  removed?: boolean;
 }
 
-/** The open ask on a ticket: why it waits on a person, and its question. */
+/** The open ask on a ticket: why it waits on a person, who it's routed to, and its question. */
 export interface TicketAsk {
+  /** `question`, or the sign-off it waits on. */
   reason: string;
   question: string | null;
+  /** The people the server routed it to. */
+  responders?: string[];
+  /** Where its `ask` event sits in the ticket's activity. */
+  position?: number | null;
+  raised_at?: number | null;
+  /** The person who raised it; null when an agent did. */
+  raised_by_user_id?: string | null;
+  raised_by_session_id?: string | null;
 }
 
 export interface Ticket {
@@ -63,6 +76,8 @@ export interface Ticket {
   comment_count: number;
   last_position: number;
   updated_at: number;
+  /** The tickets this one lists as related, by id. */
+  related_ids?: string[];
   /** Present on single-ticket reads and writes. */
   ask?: TicketAsk | null;
   /** Single-ticket reads and writes: when it entered its end stages, or null if unrecorded. */
@@ -104,6 +119,9 @@ export interface TicketEdit {
   title?: string;
   description?: string;
   stage_id?: string;
+  /** Labels to add, replacing same-key ones; the server guards sign-offs and caps the count. */
+  add_labels?: TicketLabel[];
+  remove_labels?: string[];
 }
 
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
@@ -270,6 +288,61 @@ export function listSharedFactoryProjects(
   after: string | null,
 ): Promise<Page<{ id: string; name: string }>> {
   return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`);
+}
+
+/** The levels a Factory project is shared at, lowest first, as its share routes name them. */
+export const FACTORY_SHARE_LEVELS = ["viewer", "editor", "manager"] as const;
+export type FactoryShareLevel = (typeof FACTORY_SHARE_LEVELS)[number];
+
+/** A person the project is shared with; its owner always manages it and is never listed. */
+export interface FactoryShare {
+  user_id: string;
+  level: FactoryShareLevel;
+  /** Listed shares only: who granted the current level. */
+  granted_by?: string | null;
+  /** Whether their own Factory flag is on; off, they still use the project at their level. */
+  factory_enabled: boolean;
+}
+
+/** Only a Manager, the owner included, may list, grant or revoke a project's shares. */
+export function canManageShares(level: number): boolean {
+  return level >= LEVEL_MANAGE;
+}
+
+/** A project's shares, apart from `factoryKeys` so a share change refreshes only them. */
+export function factorySharesKey(projectId: string) {
+  return ["factory", projectId, "shares"] as const;
+}
+
+/** The share route's page cap. */
+const SHARE_PAGE = 100;
+
+function sharePath(projectId: string, userId?: string): string {
+  const base = projectPath(projectId, "/factory/shares");
+  return userId === undefined ? base : `${base}/${encodeURIComponent(userId)}`;
+}
+
+/** One page of the project's shares, by user id (Manager, in person). */
+export function listFactoryShares(
+  projectId: string,
+  after: string | null,
+): Promise<Page<FactoryShare>> {
+  return request(`${sharePath(projectId)}${query({ after, limit: SHARE_PAGE })}`);
+}
+
+/** Share the project with a person at *level*, replacing their earlier level (Manager). */
+export function shareFactoryProject(
+  projectId: string,
+  userId: string,
+  level: FactoryShareLevel,
+): Promise<FactoryShare> {
+  return send(sharePath(projectId, userId), "PUT", { level });
+}
+
+/** Take a person's share away; it answers 204 with no body (Manager). */
+export async function revokeFactoryShare(projectId: string, userId: string): Promise<void> {
+  const res = await authenticatedFetch(sharePath(projectId, userId), { method: "DELETE" });
+  if (!res.ok) throw await apiErrorFromResponse(res);
 }
 
 /** A project identity: a named role whose sessions do the project's work. */
@@ -440,4 +513,16 @@ export function setFactoryReviewer(
   identityId: string | null,
 ): Promise<{ identity_id: string | null }> {
   return send(projectPath(projectId, "/factory/reviewer"), "PUT", { identity_id: identityId });
+}
+
+/** Most labels a ticket holds; the server refuses more. */
+export const TICKET_LABELS_MAX = 20;
+
+/** One page of the existing tickets *ticketId* lists as related, by id. */
+export function listRelatedTickets(
+  projectId: string,
+  ticketId: string,
+  after: string | null = null,
+): Promise<Page<Ticket>> {
+  return request(ticketPath(projectId, ticketId, `/related${query({ after, limit: PAGE })}`));
 }

@@ -8787,6 +8787,11 @@
             "title": "Space Copy",
             "type": "boolean"
           },
+          "space_drafts": {
+            "default": false,
+            "title": "Space Drafts",
+            "type": "boolean"
+          },
           "space_shared_list": {
             "default": false,
             "title": "Space Shared List",
@@ -11714,6 +11719,13 @@
             "description": "Number of approval prompts currently waiting on this session. Powers the sidebar's \"needs attention\" badge so a user with several sessions running can tell which ones are blocked on them without opening each chat. Sourced from the Omnigent server's in-memory `omnigent.runtime.pending_elicitations` index, which mirrors every `response.elicitation_request` event passing through `session_stream` and decrements when a verdict is dispatched. `0` when the session has no outstanding elicitations.",
             "format": "int64",
             "title": "Pending Elicitations Count",
+            "type": "integer"
+          },
+          "pending_elicitations_revision": {
+            "default": 0,
+            "description": "Changes on every park and resolve of this session's prompts, so a client sees a re-asked prompt even when the count reads the same. Clients fall back to the count and `updated_at` when a server omits it.",
+            "format": "int64",
+            "title": "Pending Elicitations Revision",
             "type": "integer"
           },
           "permission_level": {
@@ -29944,13 +29956,16 @@
         ]
       },
       "post": {
-        "description": "Create a private space from `{\"name\"}`; answers the space with 201.",
+        "description": "Create a private space from `{\"name\", \"description\"?}`; answers the space with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space).",
         "operationId": "create_space_v1_spaces_post",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
                 "properties": {
+                  "description": {
+                    "type": "string"
+                  },
                   "name": {
                     "type": "string"
                   }

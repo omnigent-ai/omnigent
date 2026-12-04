@@ -50,6 +50,7 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     day_of,
     is_reserved_scope,
+    paired_kinds,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from tests._helpers.statements import recorded_statements
@@ -375,17 +376,19 @@ def test_forgetting_a_scope_leaves_only_expiring_documents_and_counters(
     assert store.get_user_scope(user_id) == new
 
 
-def test_replacing_a_user_document_keeps_its_counters_until_its_new_expiry(
+@pytest.mark.parametrize("kind", ["user_note", "ws_note"])
+def test_replacing_a_reserved_scope_document_keeps_its_counters_until_its_new_expiry(
     store: SqlAlchemyBetaFactoryStore,
     clock: FakeClock,
     db_uri: str,
+    kind: str,
 ) -> None:
-    scope = store.ensure_user_scope("alice@example.com")
+    scope = WORKSPACE_SCOPE if kind == "ws_note" else store.ensure_user_scope("alice@example.com")
     assert scope is not None
     for index in range(5):
-        store.put_doc(scope, "user_note", f"k{index}", {"v": 1})
+        store.put_doc(scope, kind, f"k{index}", {"v": 1})
     clock.now += 29 * 86_400
-    store.put_doc(scope, "user_note", "k0", {"v": 2})
+    store.put_doc(scope, kind, "k0", {"v": 2})
     expiry = day_of(clock.now) + 30
     clock.now += 2 * 86_400
     assert store.purge_steps()[0]().deleted == 4
@@ -398,11 +401,45 @@ def test_replacing_a_user_document_keeps_its_counters_until_its_new_expiry(
         ).all()
     assert len(counters) == 2
     assert all(row.payload["n"] == 1 and row.expires_day == expiry for row in counters)
-    assert store.get_doc(scope, "user_note", "k0") is not None
-    store.delete_doc(scope, "user_note", "k0")
+    assert store.get_doc(scope, kind, "k0") is not None
+    store.delete_doc(scope, kind, "k0")
     clock.now += 29 * 86_400
     assert store.purge_steps()[0]().deleted == 2
     assert store.purge_steps()[0]().deleted == 0
+
+
+@pytest.mark.parametrize("kind", ["note", "user_note", "ws_note"])
+def test_counter_expiry_on_increments_and_decrements(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    kind: str,
+) -> None:
+    scope = {
+        "note": project,
+        "user_note": store.ensure_user_scope("alice@example.com"),
+        "ws_note": WORKSPACE_SCOPE,
+    }[kind]
+    assert scope is not None
+    reserved = kind != "note"
+    expiry = day_of(clock.now) + 30 if reserved else None
+    keys = (kinds.DOC_KINDS[kind].code.to_bytes(2, "big"), beta_store._TOTAL_KEY)
+    store.put_doc(scope, kind, "a", {"v": 1})
+    assert _docs(db_uri, scope, kinds.COUNTER_KIND_CODE) == {
+        key: ({"v": 1, "n": 1}, expiry) for key in keys
+    }
+    clock.now += 86_400
+    store.put_doc(scope, kind, "b", {"v": 1})
+    expiry = day_of(clock.now) + 30 if reserved else None
+    assert _docs(db_uri, scope, kinds.COUNTER_KIND_CODE) == {
+        key: ({"v": 1, "n": 2}, expiry) for key in keys
+    }
+    clock.now += 86_400
+    store.delete_doc(scope, kind, "a")
+    assert _docs(db_uri, scope, kinds.COUNTER_KIND_CODE) == {
+        key: ({"v": 1, "n": 1}, expiry) for key in keys
+    }
 
 
 def test_a_rewrite_between_purge_batches_keeps_its_place_under_the_caps(
@@ -471,6 +508,12 @@ def test_every_kind_refuses_free_text_keys_on_writes_and_reads(
     text = "Q4 revenue goal"
     for name, kind in kinds.DOC_KINDS.items():
         scope = scopes[kind.scope]
+        if name in paired_kinds():
+            # Only the paired writes change these; reads take the same keys.
+            with pytest.raises(BetaStoreError, match="has the form"):
+                store.get_doc(scope, name, text)
+            assert store.get_doc(scope, name, kind.key.example()) is None
+            continue
         for call in (
             partial(store.put_doc, scope, name, text, {"v": 1}),
             partial(store.get_doc, scope, name, text),
@@ -602,6 +645,26 @@ def test_events_append_to_their_day_and_read_in_bounded_pages(
         store.read_events(project, "usage", first_day=day, last_day=day + 31)
     with pytest.raises(BetaStoreError):
         store.append_events(project, "usage", [{"v": 1}] * 51)
+
+
+@pytest.mark.parametrize("stream", ["usage", "slack_audit"])
+def test_event_ids_keep_milliseconds_within_the_same_second(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, stream: str
+) -> None:
+    clock.now += 0.125
+    first_milliseconds = int(clock.now * 1000)
+    assert store.append_events(project, stream, [{"v": 1, "sequence": 1}]) == 1
+    clock.now += 0.25
+    second_milliseconds = int(clock.now * 1000)
+    assert store.append_events(project, stream, [{"v": 1, "sequence": 2}]) == 1
+    day = day_of(clock.now)
+    events = store.read_events(project, stream, first_day=day, last_day=day).items
+    assert [event.payload["sequence"] for event in events] == [1, 2]
+    assert [int(event.id[:12], 16) for event in events] == [
+        first_milliseconds,
+        second_milliseconds,
+    ]
+    assert events[0].created_at == events[1].created_at == int(clock.now)
 
 
 def test_events_past_the_pod_rate_or_day_count_are_dropped(

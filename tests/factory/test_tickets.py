@@ -6,7 +6,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -35,13 +35,15 @@ FINAL = (
 
 
 @pytest.fixture
-def factory(db_uri: str) -> FactoryRuntime:
-    return FactoryRuntime(
+def factory(db_uri: str) -> Iterator[FactoryRuntime]:
+    runtime = FactoryRuntime(
         db_uri,
         enabled_for=lambda _owner: True,
         access_provider=DefaultProjectAccessProvider(),
         conversation_store=SqlAlchemyConversationStore(db_uri),
     )
+    yield runtime
+    runtime.close()
 
 
 def _project(db_uri: str, factory: FactoryRuntime, owner: str | None = OWNER) -> Project:
@@ -1331,10 +1333,13 @@ def test_ticket_views_batch_fields_role_names_and_latest_ask(
             {"key": "needs-human", "value": "Proceed?"},
         ],
     )
+    assert factory._stores["usage_delivery"].flush()
     for detail, read in enumerate(
         (
             lambda: tickets.get_ticket(factory, caller, filed["id"]),
             lambda: tickets.list_tickets(factory, caller),
+            lambda: tickets.list_tickets(factory, caller, stage_id=filed["stage_id"], owner=OWNER),
+            lambda: tickets.list_tickets(factory, caller, owner=OWNER),
         )
     ):
         cipher.calls.clear()
@@ -1357,6 +1362,7 @@ def test_ticket_views_batch_fields_role_names_and_latest_ask(
             assert view["ask"]["responders"] == filed["ask"]["responders"]
 
     unassigned = tickets.create_ticket(factory, caller, title="Unassigned")
+    assert factory._stores["usage_delivery"].flush()
     seen = []
     cursor = None
     for _ in range(2):
@@ -1484,7 +1490,7 @@ def test_damaged_role_name_only_blocks_views_that_need_roles(
 @pytest.mark.parametrize(
     "kind", ["bug", "off_list_id", "private prose", "Bug", "a" * 65, "", " bug "]
 )
-def test_kind_labels_preserved_and_only_listed_ids_projected(
+def test_kind_labels_preserved_without_a_filter_projection(
     factory: FactoryRuntime, project: Project, kind: str
 ) -> None:
     caller = _as(project)
@@ -1502,5 +1508,178 @@ def test_kind_labels_preserved_and_only_listed_ids_projected(
                 SqlProjectTicket.project_id == project.id
             )
         )
-        expected = "bug" if kind == "bug" else None
-        assert dict(rows.all()) == {created["id"]: expected, ticket: expected}
+        assert dict(rows.all()) == {created["id"]: None, ticket: None}
+
+
+def _newest_ids(listed: list[dict[str, Any]]) -> list[str]:
+    ordered = sorted(listed, key=lambda ticket: (ticket["created_at"], ticket["id"]), reverse=True)
+    return [ticket["id"] for ticket in ordered]
+
+
+def _file_without_owner(factory: FactoryRuntime, project: Project) -> str:
+    """A ticket no signed-in person asked for, as only the store can file one."""
+    ticket = factory.tickets.create_ticket(
+        project.id,
+        title="Unowned",
+        description="",
+        stage_id="open",
+        actor=EventActor(user_id=OWNER),
+        requested_by=None,
+    )
+    return ticket.id
+
+
+def test_owner_filters_page_newest_first_and_bind_their_cursors(
+    factory: FactoryRuntime, project: Project
+) -> None:
+    owner, peer = _as(project), _as(project, LEVEL_EDIT)
+    filed = [
+        tickets.create_ticket(factory, filer, title=title, **stage)
+        for filer, title, stage in (
+            (owner, "a", {}),
+            (owner, "b", {"stage_id": "review"}),
+            (owner, "c", {}),
+            (peer, "d", {}),
+        )
+    ]
+    reads: list[Callable[[FactoryCaller], object]] = [
+        lambda caller: tickets.list_tickets(factory, caller, owner=OWNER),
+        lambda caller: tickets.ticket_lanes(factory, caller, "owner"),
+        lambda caller: tickets.ticket_counts(factory, caller, "owner", [OWNER]),
+    ]
+    for read in reads:
+        # Filtered reads need a signed-in reader, like every board read.
+        _refused(lambda read=read: read(FactoryCaller(None, project, LEVEL_MANAGE)))
+    caller = _as(project, LEVEL_READ)
+    assert len(tickets.list_tickets(factory, caller)["data"]) == 4
+
+    first = tickets.list_tickets(factory, caller, owner=OWNER, limit=2)
+    rest = tickets.list_tickets(factory, caller, owner=OWNER, after=first["next_cursor"], limit=2)
+    assert rest["next_cursor"] is None
+    assert [ticket["id"] for ticket in first["data"] + rest["data"]] == _newest_ids(filed[:3])
+    in_review = tickets.list_tickets(factory, caller, owner=OWNER, stage_id="review")["data"]
+    assert [ticket["id"] for ticket in in_review] == [filed[1]["id"]]
+    # A cursor resumes only the owner and stage it came from.
+    unfiltered = tickets.list_tickets(factory, caller, limit=1)["next_cursor"]
+    for mismatched in (
+        {"owner": PEER},
+        {"owner": OWNER, "stage_id": "open"},
+        {"owner": ""},
+        {},
+    ):
+        message = _refused(
+            lambda mismatched=mismatched: tickets.list_tickets(
+                factory, caller, after=first["next_cursor"], **mismatched
+            ),
+            ErrorCode.INVALID_INPUT,
+        ).message
+        assert "different filter" in message
+    for refused in (
+        {"owner": OWNER, "after": unfiltered},
+        {"owner": "a\x00b"},
+        {"owner": "x" * 257},
+        # The completed_since scan reads unfiltered tickets, so it takes no owner.
+        {"owner": OWNER, "completed_since": 0},
+        {"owner": "", "completed_since": 0},
+    ):
+        _refused(
+            lambda refused=refused: tickets.list_tickets(factory, caller, **refused),
+            ErrorCode.INVALID_INPUT,
+        )
+    # Owner lanes are the requesters' ids as they are, with no other name.
+    assert tickets.ticket_lanes(factory, caller, "owner") == {
+        "group": "owner",
+        "lanes": [{"value": OWNER}, {"value": PEER}],
+        "has_more": False,
+        "next_cursor": None,
+    }
+
+
+def test_owner_filters_wait_for_exact_comparisons(
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tickets.create_ticket(factory, _as(project), title="t")
+    caller = _as(project, LEVEL_READ)
+    monkeypatch.setattr(factory.tickets, "owner_comparisons_exact", lambda: False)
+    owner_reads: list[Callable[[], object]] = [
+        lambda: tickets.list_tickets(factory, caller, owner=OWNER),
+        lambda: tickets.ticket_lanes(factory, caller, "owner"),
+        lambda: tickets.ticket_counts(factory, caller, "owner", [OWNER]),
+    ]
+    for read in owner_reads:
+        assert "owner" in _refused(read, ErrorCode.CONFLICT).message
+    # A field tickets don't filter on is invalid, even where owner comparisons aren't exact.
+    for unknown in (
+        lambda: tickets.ticket_lanes(factory, caller, "assignee"),
+        lambda: tickets.ticket_counts(factory, caller, "kind", ["bug"]),
+    ):
+        assert "not a ticket filter" in _refused(unknown, ErrorCode.INVALID_INPUT).message
+    # Unfiltered lists don't compare owners, so they keep working.
+    assert len(tickets.list_tickets(factory, caller)["data"]) == 1
+    monkeypatch.setattr(factory.tickets, "owner_comparisons_exact", lambda: True)
+    assert len(tickets.list_tickets(factory, caller, owner=OWNER)["data"]) == 1
+    assert tickets.ticket_lanes(factory, caller, "owner")["lanes"] == [{"value": OWNER}]
+
+
+def test_owner_lanes_and_counts_page_and_cap(
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    filed: dict[str, list[str]] = {}
+    for filer in (_as(project), _as(project), _as(project, LEVEL_EDIT)):
+        ticket = tickets.create_ticket(factory, filer, title="t")
+        filed.setdefault(filer.user_id or "", []).append(ticket["id"])
+    filed[""] = [_file_without_owner(factory, project) for _ in range(2)]
+    caller = _as(project, LEVEL_READ)
+
+    nobody = {"value": "", "no_value": True}
+    lanes = tickets.ticket_lanes(factory, caller, "owner")
+    assert lanes == {
+        "group": "owner",
+        "lanes": [{"value": OWNER}, {"value": PEER}, nobody],
+        "has_more": False,
+        "next_cursor": None,
+    }
+    # One lane a page: the cursor resumes its group, and the last page holds "no owner".
+    with monkeypatch.context() as patch:
+        patch.setattr(ticket_store, "FILTER_LANES_MAX", 1)
+        first = tickets.ticket_lanes(factory, caller, "owner")
+        assert first["lanes"] == [{"value": OWNER}] and first["has_more"]
+        second = tickets.ticket_lanes(factory, caller, "owner", after=first["next_cursor"])
+        assert second["lanes"] == [{"value": PEER}, nobody] and second["next_cursor"] is None
+        refused = [
+            # A cursor names its group, so another group's cursor isn't this one's.
+            first["next_cursor"].replace("l1.owner.", "l1.other.", 1),
+            # Stray characters a decoder would skip don't make another valid cursor.
+            first["next_cursor"] + "!!!!",
+            "l1.owner.!!",
+            "x",
+        ]
+        for cursor in refused:
+            _refused(
+                lambda cursor=cursor: tickets.ticket_lanes(factory, caller, "owner", after=cursor),
+                ErrorCode.INVALID_INPUT,
+            )
+
+    def listed(owner: str) -> set[str]:
+        return {
+            ticket["id"] for ticket in tickets.list_tickets(factory, caller, owner=owner)["data"]
+        }
+
+    assert listed(OWNER) == set(filed[OWNER])
+    assert listed(PEER) == set(filed[PEER])
+    assert listed("") == set(filed[""])
+
+    monkeypatch.setattr(tickets, "FILTER_COUNT_MAX", 1)
+    counts = tickets.ticket_counts(factory, caller, "owner", [OWNER, PEER, ""])
+    assert [lane["stages"][0] for lane in counts["lanes"]] == [
+        {"id": "open", "count": 1, "more": True},
+        {"id": "open", "count": 1, "more": False},
+        {"id": "open", "count": 1, "more": True},
+    ]
+    stage_ids = [stage["id"] for stage in counts["lanes"][0]["stages"]]
+    assert stage_ids == ["open", "in_progress", "review", "done"]
+    for values in ([], [f"user{n}@example.com" for n in range(9)]):
+        _refused(
+            lambda values=values: tickets.ticket_counts(factory, caller, "owner", values),
+            ErrorCode.INVALID_INPUT,
+        )

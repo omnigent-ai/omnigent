@@ -539,7 +539,11 @@ def test_listing_pages_by_creation_and_deletes_run_in_batches(
         if statement.lstrip().upper().startswith("SELECT"):
             assert context.compiled is not None
             limit = context.compiled.statement._limit_clause
-            batch_limits.append(limit.value if limit is not None else None)
+            batch_limits.append(
+                context.compiled_parameters[0][context.compiled.bind_names[limit]]
+                if limit is not None
+                else None
+            )
         elif statement.lstrip().upper().startswith("DELETE"):
             batch_sizes.append(cursor.rowcount)
 
@@ -576,7 +580,6 @@ def test_every_read_names_a_key_or_carries_a_limit(
     SqlAlchemyFactorySettingsStore(db_uri).update(
         project, actor_user_id=OWNER, changes={"enabled": True}
     )
-    store.get_lead(project, actor_user_id=OWNER)
     statements: list[str] = []
 
     def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
@@ -585,6 +588,7 @@ def test_every_read_names_a_key_or_carries_a_limit(
 
     sa.event.listen(store._engine, "before_cursor_execute", record)
     try:
+        store.get_lead(project, actor_user_id=OWNER)
         identity = store.create_identity(project, actor_user_id=OWNER, name="Bounded")
         store.update_identity(project, identity.id, actor_user_id=OWNER, name="Still bounded")
         store.get_identity(project, identity.id)
