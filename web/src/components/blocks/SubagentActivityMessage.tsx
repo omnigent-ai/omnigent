@@ -12,7 +12,8 @@ export function SubagentActivityMessage({ data }: { data: Record<string, unknown
   const activity = readSubagentActivity(data);
   if (!activity) return null;
   const params = new URLSearchParams(sessionNavigationSearch(search));
-  if (!isMobile) params.set("panel", "agents");
+  if (isMobile) params.set("view", "chat");
+  else params.set("panel", "agents");
   const to = {
     pathname: `/c/${encodeURIComponent(activity.sessionId)}`,
     search: params.toString(),

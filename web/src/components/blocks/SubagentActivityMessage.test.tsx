@@ -112,10 +112,10 @@ describe("sub-agent activity", () => {
   });
 
   it.each([
-    [true, false, "/c/parent"],
-    [false, false, "/c/conv_child?panel=agents"],
-    [false, true, "/c/conv_child"],
-    [true, true, "/c/conv_child"],
+    [true, false, "/c/parent?panel=agents&debug=1"],
+    [false, false, "/c/conv_child?debug=1&panel=agents"],
+    [false, true, "/c/conv_child?debug=1&view=chat"],
+    [true, true, "/c/conv_child?debug=1&view=chat"],
   ] as const)("panel %s, mobile %s opens %s", (enabled, mobile, path) => {
     vi.spyOn(viewport, "useIsMobileViewport").mockReturnValue(mobile);
     writeOpenSubagentsInPanel(enabled);
@@ -136,7 +136,7 @@ describe("sub-agent activity", () => {
       return <output data-testid="current-path">{pathname + search}</output>;
     }
     render(
-      <MemoryRouter initialEntries={["/c/parent"]}>
+      <MemoryRouter initialEntries={["/c/parent?panel=agents&debug=1"]}>
         <SubagentPanelOpenerContext.Provider value={opener}>
           <BubbleView bubble={bubble!} />
         </SubagentPanelOpenerContext.Provider>
