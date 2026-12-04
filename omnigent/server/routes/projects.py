@@ -1255,28 +1255,30 @@ def create_projects_router(
 
     async def _with_branches(request: Request, project: Any, data: list[dict[str, Any]]) -> None:
         """Add each role's live branches, which the Team lists under it."""
-        from omnigent.server.project_branches import team_branches
+        from omnigent.server.project_branches import team_branches_by_role
         from omnigent.server.project_memory import project_memory_enabled
 
-        if not project_memory_enabled(request.app, project):
-            # Branches are built on project memory: they stay, but aren't offered.
-            for entry in data:
-                entry["branches"] = []
-            return
-        memory = getattr(request.app.state, "memory_store", None)
+        main_sessions: dict[str, str] = {}
         for entry in data:
+            entry["branches"] = []
             main_id = (
                 project.main_session_id
                 if entry["id"] == ORCHESTRATOR_IDENTITY_ID
                 else entry.get("active_session_id")
             )
-            entry["branches"] = (
-                await asyncio.to_thread(
-                    team_branches, conversation_store, memory, project.id, entry["id"], main_id
-                )
-                if main_id and conversation_store is not None
-                else []
-            )
+            if main_id:
+                main_sessions[entry["id"]] = main_id
+        if not project_memory_enabled(request.app, project) or conversation_store is None:
+            # Branches are built on project memory: they stay, but aren't offered.
+            return
+        if not main_sessions:
+            return
+        memory = getattr(request.app.state, "memory_store", None)
+        listed = await asyncio.to_thread(
+            team_branches_by_role, conversation_store, memory, project.id, main_sessions
+        )
+        for entry in data:
+            entry["branches"] = listed.get(entry["id"], [])
 
     @router.put("/projects/{project_id}/routing")
     async def set_project_routing(

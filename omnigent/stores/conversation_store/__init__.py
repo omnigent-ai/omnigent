@@ -931,6 +931,24 @@ class ConversationStore(ABC):
         """
         ...
 
+    def list_side_chat_ids_by_parent(
+        self, parent_ids: list[str], *, limit_per_parent: int = 100
+    ) -> dict[str, list[str]]:
+        """:meth:`list_side_chat_ids`'s first page for several parents at once.
+
+        Same access rule as :meth:`list_side_chat_ids`. This default reads one
+        parent at a time; SQL stores read every parent in one query.
+
+        :param parent_ids: Sessions whose side chats to list; duplicates are fine.
+        :param limit_per_parent: Maximum ids per parent.
+        :returns: Every unique parent id mapped to its side-chat ids in id order,
+            e.g. ``{"conv_abc123": ["conv_side1"], "conv_def456": []}``.
+        """
+        return {
+            parent_id: self.list_side_chat_ids(parent_id, limit=limit_per_parent)
+            for parent_id in dict.fromkeys(parent_ids)
+        }
+
     @abstractmethod
     def get_item(self, conversation_id: str, item_id: str) -> ConversationItem | None:
         """

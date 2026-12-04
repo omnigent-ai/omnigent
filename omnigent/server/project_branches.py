@@ -15,9 +15,12 @@ there is no working state to review, so a finished branch simply retires.
 from __future__ import annotations
 
 import difflib
+from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import batched
 from typing import Any
 
+from omnigent.db.utils import shared_read_scope
 from omnigent.server.project_memory import (
     branch_area,
     branch_working_state_path,
@@ -45,6 +48,8 @@ DEFAULT_IDLE_HOURS = 72.0
 DEFAULT_MERGE_GRACE_MINUTES = 30.0
 # Side chats read per main session; far more than a role keeps.
 _MAX_SIDE_CHATS = 200
+# Side chats read per batched conversation read, to keep each query's id list bounded.
+_SIDE_CHAT_READ_CHUNK = 500
 # The differences sent to the main session are cut to this many characters.
 _MAX_DIFF_CHARS = 8000
 
@@ -69,14 +74,10 @@ def _number(labels: dict[str, str], key: str) -> float | None:
         return None
 
 
-def list_branches(conversations: Any, main_session_id: str) -> list[Branch]:
-    """Every numbered branch of *main_session_id*, live or not, by number.
-
-    Two queries however many side chats there are: their ids, then one batched read.
-    """
+def _branches(conversations: Iterable[Any]) -> list[Branch]:
+    """The numbered branches among *conversations*, by number."""
     found: list[Branch] = []
-    side_ids = conversations.list_side_chat_ids(main_session_id, limit=_MAX_SIDE_CHATS)
-    for conversation in conversations.get_conversations(side_ids).values() if side_ids else []:
+    for conversation in conversations:
         labels = conversation.labels or {}
         number = _number(labels, BRANCH_NUMBER_LABEL)
         if number is None:
@@ -95,6 +96,15 @@ def list_branches(conversations: Any, main_session_id: str) -> list[Branch]:
             )
         )
     return sorted(found, key=lambda branch: branch.number)
+
+
+def list_branches(conversations: Any, main_session_id: str) -> list[Branch]:
+    """Every numbered branch of *main_session_id*, live or not, by number.
+
+    Two queries however many side chats there are: their ids, then one batched read.
+    """
+    side_ids = conversations.list_side_chat_ids(main_session_id, limit=_MAX_SIDE_CHATS)
+    return _branches(conversations.get_conversations(side_ids).values() if side_ids else [])
 
 
 def next_branch_number(conversations: Any, main_session_id: str, new_session_id: str) -> int:
@@ -124,34 +134,51 @@ def merge_state(memory: Any, project_id: str, role_id: str, session_id: str) -> 
     )
 
 
-def team_branches(
-    conversations: Any, memory: Any | None, project_id: str, role_id: str, main_session_id: str
-) -> list[dict[str, Any]]:
-    """The branches the Team lists under their role: every one not yet retired."""
-    listed = []
-    for branch in list_branches(conversations, main_session_id):
-        if branch.retired:
-            continue
-        merging = (
-            branch.archived or branch.prompted_at is not None or branch.fallback_at is not None
+def team_branches_by_role(
+    conversations: Any, memory: Any | None, project_id: str, main_sessions: dict[str, str]
+) -> dict[str, list[dict[str, Any]]]:
+    """The branches the Team lists under each role: every one not yet retired.
+
+    *main_sessions* maps each role id to its main session id. The side chats of
+    every main session come from one query and one batched read.
+    """
+    # The conversation reads share one pooled connection.
+    with shared_read_scope():
+        side_ids = conversations.list_side_chat_ids_by_parent(
+            list(main_sessions.values()), limit_per_parent=_MAX_SIDE_CHATS
         )
-        if not merging and memory is not None:
-            # A decided branch retires on the loop's next pass, so a proposal is all to check.
-            actor = project_memory_actor(project_id)
-            merging = (
-                memory.get(actor, merge_proposal_path(role_id, branch.session_id)) is not None
-            )
-        listed.append(
-            {
-                "session_id": branch.session_id,
-                "number": branch.number,
-                "title": branch.title,
-                "last_activity_at": branch.activity_at,
-                "busy": branch.busy,
-                "merging": merging,
-            }
-        )
+        rows: dict[str, Any] = {}
+        for chunk in batched(
+            dict.fromkeys(i for ids in side_ids.values() for i in ids), _SIDE_CHAT_READ_CHUNK
+        ):
+            rows.update(conversations.get_conversations(list(chunk)))
+    actor = project_memory_actor(project_id)
+    listed: dict[str, list[dict[str, Any]]] = {}
+    # A separate scope: a remote memory store's reads must not pin the database connection.
+    with shared_read_scope():
+        for role_id, main_session_id in main_sessions.items():
+            branches = _branches(rows[i] for i in side_ids[main_session_id] if i in rows)
+            listed[role_id] = [
+                _team_entry(branch, memory, actor, role_id)
+                for branch in branches
+                if not branch.retired
+            ]
     return listed
+
+
+def _team_entry(branch: Branch, memory: Any | None, actor: Any, role_id: str) -> dict[str, Any]:
+    merging = branch.archived or branch.prompted_at is not None or branch.fallback_at is not None
+    if not merging and memory is not None:
+        # A decided branch retires on the loop's next pass, so a proposal is all to check.
+        merging = memory.get(actor, merge_proposal_path(role_id, branch.session_id)) is not None
+    return {
+        "session_id": branch.session_id,
+        "number": branch.number,
+        "title": branch.title,
+        "last_activity_at": branch.activity_at,
+        "busy": branch.busy,
+        "merging": merging,
+    }
 
 
 def idle_seconds(config: dict[str, Any]) -> float:

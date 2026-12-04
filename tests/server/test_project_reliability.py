@@ -53,6 +53,11 @@ class FakeConversations:
     def list_side_chat_ids(self, parent_id: str, **_: Any) -> list[str]:
         return [c.id for c in self.convs.values() if c.side_chat_parent_id == parent_id]
 
+    def list_side_chat_ids_by_parent(
+        self, parent_ids: list[str], **_: Any
+    ) -> dict[str, list[str]]:
+        return {parent_id: self.list_side_chat_ids(parent_id) for parent_id in parent_ids}
+
     def update_conversation(self, session_id: str, *, archived: bool) -> None:
         self.convs[session_id].archived = archived
 
@@ -987,7 +992,9 @@ async def test_finished_branches_are_asked_merged_and_retired_with_their_copy(
     # Archived with no changes: decided "no changes" and retired without asking anyone.
     assert unchanged.labels[branches.BRANCH_RETIRED_LABEL] == "1"
     assert entries[f"{root}/merges/b4"].startswith("Outcome: declined")
-    listed = branches.team_branches(world.conversations, Memory(), "p1", "orchestrator", "lead")
+    listed = branches.team_branches_by_role(
+        world.conversations, Memory(), "p1", {"orchestrator": "lead"}
+    )["orchestrator"]
     assert [(b["session_id"], b["merging"]) for b in listed] == [
         ("b2", True),
         ("b3", True),

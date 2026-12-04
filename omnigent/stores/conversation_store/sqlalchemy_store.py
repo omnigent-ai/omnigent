@@ -1878,6 +1878,41 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("list_side_chat_ids") as session:
             return list(session.scalars(stmt.order_by(meta.id).limit(limit)))
 
+    def list_side_chat_ids_by_parent(
+        self, parent_ids: list[str], *, limit_per_parent: int = 100
+    ) -> dict[str, list[str]]:
+        """One query on the side-chat parent index, numbering each parent's rows to cap them."""
+        if limit_per_parent <= 0:
+            raise ValueError("limit_per_parent must be positive")
+        unique_ids = list(dict.fromkeys(parent_ids))
+        result: dict[str, list[str]] = {parent_id: [] for parent_id in unique_ids}
+        if not unique_ids:
+            return result
+        meta = SqlConversationMetadata
+        ranked = (
+            select(
+                meta.side_chat_parent_id.label("parent_id"),
+                meta.id.label("id"),
+                func.row_number()
+                .over(partition_by=meta.side_chat_parent_id, order_by=meta.id)
+                .label("row_num"),
+            )
+            .where(
+                meta.workspace_id == current_workspace_id(),
+                meta.side_chat_parent_id.in_(unique_ids),
+            )
+            .subquery()
+        )
+        stmt = (
+            select(ranked.c.parent_id, ranked.c.id)
+            .where(ranked.c.row_num <= limit_per_parent)
+            .order_by(ranked.c.parent_id, ranked.c.id)
+        )
+        with self._session("list_side_chat_ids_by_parent") as session:
+            for parent_id, side_id in session.execute(stmt).all():
+                result[parent_id].append(side_id)
+        return result
+
     def set_labels(
         self,
         conversation_id: str,

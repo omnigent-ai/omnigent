@@ -437,6 +437,95 @@ async def test_branching_a_role_starts_a_side_chat_with_a_copy_of_its_working_st
     assert stranger.status_code == 404
 
 
+async def test_the_team_reads_every_roles_branches_in_one_batch(client, db_uri, memory_app):
+    """Each role with branches costs a fixed few statements, and its listing is unchanged."""
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    from omnigent.db.utils import _SESSION_SETUP_OPTION
+    from omnigent.server.project_branches import BRANCH_RETIRED_LABEL
+    from omnigent.server.project_memory import merge_proposal_path, project_memory_actor
+    from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
+
+    project = (
+        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
+    ).json()
+    identities = f"/v1/projects/{project['id']}/identities"
+    conversations = SqlAlchemyConversationStore(db_uri)
+    roles: list[tuple[dict, list[str]]] = []
+
+    async def add_role() -> None:
+        name = f"Role {len(roles)}"
+        role = (
+            await client.post(
+                identities, json={"name": name, "instructions": "Plan."}, headers=_as_user(ALICE)
+            )
+        ).json()
+        branched = []
+        for _ in range(2):
+            made = await client.post(
+                f"{identities}/{role['id']}/branches", json={}, headers=_as_user(ALICE)
+            )
+            assert made.status_code == 200, made.text
+            branched.append(made.json()["session_id"])
+        roles.append((role, branched))
+
+    statements: list[str] = []
+
+    def count_statement(conn, cursor, statement, params, context, executemany):  # type: ignore[no-untyped-def]
+        if context is not None and not context.execution_options.get(_SESSION_SETUP_OPTION):
+            statements.append(statement)
+
+    async def listing() -> tuple[int, dict[str, list[dict]]]:
+        # The first read after new roles may heal their sessions; count the next one.
+        assert (await client.get(identities, headers=_as_user(ALICE))).status_code == 200
+        statements.clear()
+        event.listen(Engine, "before_cursor_execute", count_statement)
+        try:
+            listed = await client.get(identities, headers=_as_user(ALICE))
+        finally:
+            event.remove(Engine, "before_cursor_execute", count_statement)
+        assert listed.status_code == 200, listed.text
+        return len(statements), {role["id"]: role["branches"] for role in listed.json()["data"]}
+
+    for _ in range(2):
+        await add_role()
+    first, (retired, proposed) = roles[0]
+    # A retired branch isn't listed, one that proposed a merge shows as merging, and a
+    # plain side chat of the role's main session is no branch.
+    conversations.set_labels(retired, {BRANCH_RETIRED_LABEL: "1"})
+    memory_app.state.memory_store.write(
+        project_memory_actor(project["id"]),
+        merge_proposal_path(first["id"], proposed),
+        "Take the launch date.",
+    )
+    conversations.create_conversation(
+        title="A side question",
+        project_id=project["id"],
+        side_chat_parent_id=first["active_session_id"],
+        labels={SIDE_CHAT_SOURCE_LABEL_KEY: first["active_session_id"]},
+    )
+    with_two, _ = await listing()
+    for _ in range(4):
+        await add_role()
+    with_six, branches = await listing()
+
+    def shown(role_id: str) -> list[tuple]:
+        return [
+            (b["session_id"], b["number"], b["title"], b["merging"]) for b in branches[role_id]
+        ]
+
+    assert shown(first["id"]) == [(proposed, 2, "Role 0 · branch", True)]
+    for role, (one, two) in roles[1:]:
+        assert shown(role["id"]) == [
+            (one, 1, f"{role['name']} · branch", False),
+            (two, 2, f"{role['name']} · branch", False),
+        ]
+    assert branches["orchestrator"] == []
+    # Per role: its access check and one memory read per live branch, nothing per side chat.
+    assert (with_six - with_two) / 4 <= 3, (with_two, with_six)
+
+
 @pytest.mark.parametrize(
     ("features", "personal"),
     [("memory", True), ("", False), ("-memory", False)],

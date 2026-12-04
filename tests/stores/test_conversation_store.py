@@ -452,6 +452,38 @@ def test_side_chats_page_by_parent_in_id_order(tmp_path: Path) -> None:
             assert "TEMP B-TREE" not in plan, plan
 
 
+def test_side_chats_of_several_parents_read_in_one_query_capped_per_parent(
+    tmp_path: Path,
+) -> None:
+    """Each parent gets its own first page, in id order, from a single query."""
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path}/omnigent.db", f"sqlite:///{tmp_path}/conversations.db"
+    )
+    busy, quiet, empty = (store.create_conversation() for _ in range(3))
+    busy_chats = sorted(
+        store.create_conversation(side_chat_parent_id=busy.id).id for _ in range(3)
+    )
+    quiet_chat = store.create_conversation(side_chat_parent_id=quiet.id).id
+    queries = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append(statement)
+
+    event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        listed = store.list_side_chat_ids_by_parent(
+            [busy.id, quiet.id, empty.id, busy.id], limit_per_parent=2
+        )
+    finally:
+        event.remove(store._engine, "before_cursor_execute", capture)
+    assert listed == {busy.id: busy_chats[:2], quiet.id: [quiet_chat], empty.id: []}
+    assert len(queries) == 1
+    # Each parent's page matches what the one-parent read returns.
+    assert listed[busy.id] == store.list_side_chat_ids(busy.id, limit=2)
+    assert store.list_side_chat_ids_by_parent([]) == {}
+
+
 def test_fork_lists_a_side_chat_and_marks_what_it_copied(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
