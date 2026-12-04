@@ -653,7 +653,7 @@ async def test_manual_manager_unlink_pauses_instead_of_deleting(manager: Any) ->
     "replacement", ["active_manual", "paused_manual", "paused_shared_automatic"]
 )
 async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
-    manager: Any, replacement: str
+    manager: Any, replacement: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.factory.beta.slack_manager import ensure_manager
 
@@ -674,6 +674,22 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
     if replacement != "active_manual":
         env.tasks.update(task_id, state="paused")
     original = env.tasks.get(task_id)
+
+    def refuse_creation(*args: Any, **kwargs: Any) -> Any:
+        raise OmnigentError("Replacement failed", code=ErrorCode.CONFLICT)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(env.tasks, "create", refuse_creation)
+        with pytest.raises(OmnigentError, match="Replacement failed"):
+            ensure_manager(
+                env.app.state.factory,
+                env.app.state.factory.project(env.project),
+                env.binding,
+                original.agent_id,
+            )
+    assert env.tasks.get(task_id).state == original.state
+    saved = env.app.state.factory.beta.get_doc(env.project, "slack_binding", env.binding)
+    assert saved.payload["manager_task_id"] == task_id
     result = ensure_manager(
         env.app.state.factory,
         env.app.state.factory.project(env.project),

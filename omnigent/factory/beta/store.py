@@ -1225,6 +1225,54 @@ class SqlAlchemyBetaFactoryStore:
         expected_metadata: dict[str, Any] | None = None,
     ) -> bool:
         """Update an existing holder without changing its channel or recreating it."""
+        return self._update_claim_metadata(
+            project_id,
+            kind,
+            key,
+            metadata,
+            claim_kind=claim_kind,
+            expected_metadata=expected_metadata,
+            take_quota=True,
+        )
+
+    def cleanup_claim_metadata(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        metadata: dict[str, Any],
+        *,
+        claim_kind: str,
+        expected_metadata: dict[str, Any],
+    ) -> bool:
+        """Release or roll back acquired metadata without consuming another write token.
+
+        Cleanup only changes an existing holder after checking its expected metadata.
+        Like deleting a holder, it remains available when the write quota is exhausted.
+        """
+        if not expected_metadata:
+            raise BetaStoreError("Claim cleanup requires expected metadata")
+        return self._update_claim_metadata(
+            project_id,
+            kind,
+            key,
+            metadata,
+            claim_kind=claim_kind,
+            expected_metadata=expected_metadata,
+            take_quota=False,
+        )
+
+    def _update_claim_metadata(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        metadata: dict[str, Any],
+        *,
+        claim_kind: str,
+        expected_metadata: dict[str, Any] | None,
+        take_quota: bool,
+    ) -> bool:
         project = _project(project_id)
         pair = _pair(kind, project, claim_kind)
         if pair.key_field in metadata or "v" in metadata:
@@ -1233,7 +1281,8 @@ class SqlAlchemyBetaFactoryStore:
         if not self._gate(project):
             return False
         workspace, now = current_workspace_id(), int(self._clock())
-        self._take_write(workspace, project, kind, pair.holder)
+        if take_quota:
+            self._take_write(workspace, project, kind, pair.holder)
         pk = _doc_pk(workspace, project, pair.holder.code, raw_key)
 
         def write(session: Session) -> bool:

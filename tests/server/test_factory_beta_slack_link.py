@@ -496,7 +496,16 @@ async def test_link_provisions_one_private_continuing_manager(make: Any, durable
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "drift",
-    ["paused", "scope", "deleted", "completed", "new-mode", "missing-session", "offline-host"],
+    [
+        "paused",
+        "scope",
+        "deleted",
+        "completed",
+        "new-mode",
+        "missing-session",
+        "offline-host",
+        "failed-update",
+    ],
 )
 async def test_manager_drift_is_visible_and_repairable(
     make: Any, drift: str, monkeypatch: pytest.MonkeyPatch
@@ -518,7 +527,7 @@ async def test_manager_drift_is_visible_and_repairable(
         tasks.update(task_id, prompt=task.prompt.replace(CHANNEL, "C0OTHER"))
     elif drift == "new-mode":
         tasks.update(task_id, session_mode="new")
-    elif drift in ("missing-session", "offline-host"):
+    elif drift in ("missing-session", "offline-host", "failed-update"):
         tasks.update(task_id, session_id=uuid.uuid4().hex)
         if drift == "offline-host":
             offline_host, online_host = uuid.uuid4().hex, uuid.uuid4().hex
@@ -542,6 +551,22 @@ async def test_manager_drift_is_visible_and_repairable(
         )
     visible = (await client.get(_links(project))).json()["data"][0]
     assert visible["manager_state"] == ("paused" if drift == "paused" else "needs_repair")
+    if drift == "failed-update":
+        update = tasks.update
+
+        def refuse_configuration(task_id: str, **kwargs: Any) -> Any:
+            if "prompt" in kwargs:
+                raise OmnigentError("Configuration failed", code=ErrorCode.CONFLICT)
+            return update(task_id, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(tasks, "update", refuse_configuration)
+            failed = await client.post(f"{_links(project)}/{binding['id']}/repair")
+        assert failed.status_code == 409, failed.text
+        assert tasks.get(task_id).state == "active"
+        assert (await client.get(_links(project))).json()["data"][0][
+            "manager_state"
+        ] == "needs_repair"
     repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
     assert repaired.status_code == 200, repaired.text
     assert repaired.json()["manager_state"] == (
@@ -641,8 +666,14 @@ async def test_deleted_project_sweep_stops_manager_before_discarding_link(
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
-    assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=ALICE)
     tasks = app.state.scheduled_task_store
+    task_id = binding["manager_task_id"]
+    monkeypatch.setattr(tasks, "_cleanup_batch_size", 2)
+    # No persistent scheduler participates: repeated retention passes must finish cleanup.
+    app.state.scheduled_task_dispatch_enabled = False
+    for scheduled_at in range(5):
+        tasks.create_run(uuid.uuid4().hex, task_id, "succeeded", scheduled_at)
+    assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=ALICE)
     delete = tasks.delete
     stopped: list[str] = []
 
@@ -654,19 +685,33 @@ async def test_deleted_project_sweep_stops_manager_before_discarding_link(
             is not None
         )
         stopped.append(task_id)
-        return delete(task_id, **kwargs)
+        before = len(tasks.list_runs(task_id)[0])
+        removed = delete(task_id, **kwargs)
+        assert len(tasks.list_runs(task_id)[0]) == max(0, before - 2)
+        return removed
 
     monkeypatch.setattr(tasks, "delete", stop_while_bound)
-    run_sweep(
-        app.state.factory.beta,
-        holder="slack-manager-test",
-        before_delete=lambda project_id: stop_deleted_project_managers(
-            app.state.factory, project_id
-        ),
-    )
-    assert stopped == [binding["manager_task_id"]]
-    task = app.state.scheduled_task_store.get(binding["manager_task_id"])
-    assert task is None or task.state == "deleted"
+    for sweep in range(4):
+        run_sweep(
+            app.state.factory.beta,
+            holder="slack-manager-test",
+            before_delete=lambda project_id: stop_deleted_project_managers(
+                app.state.factory, project_id
+            ),
+        )
+        if sweep == 0:
+            assert tasks.list_runs(task_id)[0]  # The doc and event walks may each visit it once.
+        task = tasks.get(task_id)
+        if task is not None:
+            assert task.state == "deleted" and task.next_run_at is None
+            assert (
+                app.state.factory.beta.get_doc_after_gate(
+                    project, slack_link.BINDING_KIND, binding["id"]
+                )
+                is not None
+            )
+    assert stopped == [task_id] * 4
+    assert tasks.get(task_id) is None
     assert (
         app.state.factory.beta.list_docs_after_gate(project, slack_link.BINDING_KIND).items == []
     )
@@ -778,6 +823,58 @@ async def test_unlink_recovers_an_abandoned_manager_operation_after_ten_minutes(
     assert store.get_doc(project, slack_link.BINDING_KIND, binding["id"]) is None
     task = tasks.get(binding["manager_task_id"])
     assert task is None or task.state == "deleted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["quota", "storage"])
+@pytest.mark.parametrize("operation_fails", [False, True])
+async def test_manager_operation_release_preserves_the_result(
+    make: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+    operation_fails: bool,
+) -> None:
+    from omnigent.factory.beta.store import BetaRateLimitError
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    store = app.state.factory.beta
+    primary = OmnigentError("Original operation failed", code=ErrorCode.CONFLICT)
+
+    def exhausted(*args: Any, **kwargs: Any) -> Any:
+        raise BetaRateLimitError("Write quota exhausted", retry_after_seconds=1)
+
+    def unavailable(*args: Any, **kwargs: Any) -> Any:
+        raise sa.exc.OperationalError("private database detail", {}, Exception())
+
+    def operate() -> None:
+        with slack_link.manager_operation(store, project, binding["id"]):
+            fault.setattr(store, "_take_write", exhausted)
+            if failure == "storage":
+                fault.setattr(store, "_write", unavailable)
+            if operation_fails:
+                raise primary
+
+    with monkeypatch.context() as fault:
+        if operation_fails:
+            with pytest.raises(OmnigentError) as raised:
+                operate()
+            assert raised.value is primary
+        else:
+            operate()
+    if failure == "quota":
+        assert (
+            store.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload[
+                "manager_operation"
+            ]
+            is None
+        )
+        with slack_link.manager_operation(store, project, binding["id"]):
+            pass
+    else:
+        assert "Could not release the Slack manager operation" in caplog.text
+        assert "private database detail" not in caplog.text
 
 
 @pytest.mark.asyncio

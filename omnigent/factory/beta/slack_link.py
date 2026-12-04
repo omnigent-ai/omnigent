@@ -265,14 +265,20 @@ def manager_operation(
             raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
         yield current.payload
     finally:
-        store.update_claim_metadata(
-            project_id,
-            BINDING_KIND,
-            binding_id,
-            {"manager_operation": None},
-            claim_kind=CLAIM_KIND,
-            expected_metadata={"manager_operation": marker},
-        )
+        try:
+            store.cleanup_claim_metadata(
+                project_id,
+                BINDING_KIND,
+                binding_id,
+                {"manager_operation": None},
+                claim_kind=CLAIM_KIND,
+                expected_metadata={"manager_operation": marker},
+            )
+        except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError) as error:
+            # Cleanup must not replace the operation's result or its original error.
+            _logger.warning(
+                "Could not release the Slack manager operation (%s)", type(error).__name__
+            )
 
 
 def unlink(
