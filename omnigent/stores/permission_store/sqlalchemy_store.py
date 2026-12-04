@@ -331,6 +331,7 @@ def _grant_page(
     *,
     limit: int,
     after_user_id: str | None,
+    cap_owner: bool = False,
 ) -> tuple[list[_Grant], str | None]:
     """Read one page of a resource's grants ordered by grantee.
 
@@ -349,6 +350,12 @@ def _grant_page(
         .order_by(model.user_id.asc())
         .limit(limit + 1)
     )
+    if cap_owner and model is SqlSessionPermission:
+        # The primary key can scan unrelated sessions to satisfy the user ordering.
+        # Read this session's indexed range before applying the page limit.
+        stmt = stmt.with_hint(
+            SqlSessionPermission, "FORCE INDEX (ix_session_permissions_conversation_id)", "mysql"
+        )
     if after_user_id is not None:
         stmt = stmt.where(model.user_id > after_user_id)
     rows = session.execute(stmt).scalars().all()
@@ -968,6 +975,27 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 _to_entity,
                 limit=limit,
                 after_user_id=after_user_id,
+            )
+
+    def list_direct_for_session(
+        self,
+        conversation_id: str,
+        *,
+        limit: int = 100,
+        after_user_id: str | None = None,
+        cap_owner: bool = False,
+    ) -> tuple[list[SessionPermission], str | None]:
+        if not cap_owner:
+            return self.list_for_session(conversation_id, limit=limit, after_user_id=after_user_id)
+        with self._session("resolve_capped_session_owner_grants") as session:
+            return _grant_page(
+                session,
+                SqlSessionPermission,
+                SqlSessionPermission.conversation_id == conversation_id,
+                _to_entity,
+                limit=limit,
+                after_user_id=after_user_id,
+                cap_owner=True,
             )
 
     def list_for_sessions(

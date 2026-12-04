@@ -788,10 +788,7 @@ class ManagedStartupInputs:
                 from omnigent.server.session_level_cap import SESSION_CANNOT_RUN_ERROR_CODE
 
                 if attempt.error_code == SESSION_CANNOT_RUN_ERROR_CODE:
-                    # Refused before any runner was bound, so the next pass would try
-                    # again at once. End this startup instead, so the worker backs
-                    # off; a later message starts the session through the message
-                    # path, once it can run.
+                    # Refused before binding; end this startup so the worker backs off.
                     await self.record_launch_failure(session_id, reason)
                     return False
             return True

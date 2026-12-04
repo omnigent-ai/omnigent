@@ -248,6 +248,7 @@ class PermissionStore(ABC):
         *,
         limit: int = 100,
         after_user_id: str | None = None,
+        cap_owner: bool = False,
     ) -> tuple[list[SessionPermission], str | None]:
         """Return the grants set on a session itself, paged as :meth:`list_for_session`.
 
@@ -258,8 +259,11 @@ class PermissionStore(ABC):
         :param limit: Max grants to return.
         :param after_user_id: Exclusive cursor — return grants with
             user_id > this value.
+        :param cap_owner: Allow a backend to constrain the access path for a capped
+            session's owner check. Ordinary sharing reads keep their existing path.
         :returns: Tuple of (grants, next_cursor), as :meth:`list_for_session` returns.
         """
+        del cap_owner  # The default uses the store's existing paginated reader.
         return self.list_for_session(conversation_id, limit=limit, after_user_id=after_user_id)
 
     @abstractmethod

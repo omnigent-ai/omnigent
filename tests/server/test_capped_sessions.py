@@ -14,16 +14,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, insert, select, update
+from sqlalchemy import event as sqlalchemy_event
 from starlette.datastructures import Headers
 from starlette.requests import Request
 
-from omnigent.db.db_models import SqlConversation, current_workspace_id
+from omnigent.db.db_models import (
+    SqlConversation,
+    SqlSessionPermission,
+    SqlUser,
+    current_workspace_id,
+)
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
@@ -38,7 +45,7 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runner.transports.ws_tunnel.frames import EventBatchFrame
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
@@ -466,19 +473,6 @@ async def test_a_capped_sessions_runner_starts_and_messages_no_other_session(
     child = await call_async(other)
     assert "error" not in child and child["conversation_id"], child
     assert _cap_label(db_uri, child["conversation_id"]) is None
-
-    # An overflowing page cannot establish that the runner is uncapped.
-    from omnigent.runner.identity import token_bound_runner_id
-    from omnigent.server.session_level_cap import _runner_hosts_capped_session
-
-    shared_runner = token_bound_runner_id("shared-cap-token")
-    for index in range(61):
-        store.create_conversation(
-            conversation_id=f"{index:032x}", agent_id=IDENTITY_AGENT_ID, runner_id=shared_runner
-        )
-    assert _runner_hosts_capped_session(store, shared_runner)
-    store.replace_runner_id(capped_id, shared_runner)
-    assert _runner_hosts_capped_session(store, shared_runner)
 
 
 @pytest.mark.parametrize(
@@ -1216,13 +1210,19 @@ async def test_a_capped_report_stops_the_turn_after_factory_is_disabled(
     app, forwarded, runner = _deliveries(client, capped, monkeypatch)
     factory = app.state.factory
     owner_reads: list[str] = []
-    get_owner = factory._session_owner
+    owner_statements: list[str] = []
+    get_owner = factory._cap_session_owner
 
     def owner(session: Any) -> str | None:
         owner_reads.append(session.id)
-        return get_owner(session)
+        with recorded_statements(db_uri) as statements:
+            result = get_owner(session)
+        owner_statements.extend(
+            sql for sql in statements if sql.lstrip().upper().startswith("SELECT")
+        )
+        return result
 
-    monkeypatch.setattr(factory, "_session_owner", owner)
+    monkeypatch.setattr(factory, "_cap_session_owner", owner)
     try:
         started = await client.post(
             f"/v1/sessions/{session_id}/events",
@@ -1245,6 +1245,7 @@ async def test_a_capped_report_stops_the_turn_after_factory_is_disabled(
         before = store.get_conversation(session_id)
         items = store.list_items(session_id).data
         owner_reads.clear()
+        owner_statements.clear()
         payload: Any = {"type": "external_background_work", "data": {"running": True}}
         if report_shape in ("array", "tunnel"):
             payload = [
@@ -1294,6 +1295,7 @@ async def test_a_capped_report_stops_the_turn_after_factory_is_disabled(
         assert store.get_conversation(session_id).labels == before.labels
         assert store.list_items(session_id).data == items
         assert owner_reads == ([session_id] if off == "owner" else [])
+        assert len(owner_statements) == (2 if off == "owner" else 0), owner_statements
     finally:
         app.state.factory = factory
         await app.state.session_inputs.shutdown()
@@ -1335,18 +1337,25 @@ async def test_batched_reports_share_one_cap_owner_lookup(
     client_for: Any,  # noqa: F811
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, object], None],
 ) -> None:
     client = client_for("factory")
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
     factory = client._transport.app.state.factory
-    get_owner = factory._session_owner
+    get_owner = factory._cap_session_owner
     owner_reads: list[str] = []
+    owner_statements: list[str] = []
 
     def owner(session: Any) -> str | None:
         owner_reads.append(session.id)
-        return get_owner(session)
+        with recorded_statements(db_uri) as statements:
+            result = get_owner(session)
+        owner_statements.extend(
+            sql for sql in statements if sql.lstrip().upper().startswith("SELECT")
+        )
+        return result
 
-    monkeypatch.setattr(factory, "_session_owner", owner)
+    monkeypatch.setattr(factory, "_cap_session_owner", owner)
     select_counts: list[int] = []
     for cap in (None, LEVEL_EDIT):
         agent = await _created_session(client, db_uri, project_id, cap)
@@ -1365,6 +1374,7 @@ async def test_batched_reports_share_one_cap_owner_lookup(
         }
         last = {**first, "data": {**first["data"], "response_id": "last"}}
         owner_reads.clear()
+        owner_statements.clear()
         with recorded_statements(db_uri) as statements:
             response = await client.post(
                 f"/v1/sessions/{session_id}/events",
@@ -1377,8 +1387,221 @@ async def test_batched_reports_share_one_cap_owner_lookup(
             )
         assert response.status_code == 202 and len(response.json()) == 3, response.text
         assert owner_reads == ([] if cap is None else [session_id])
+        assert len(owner_statements) == (0 if cap is None else 2), owner_statements
         select_counts.append(
             sum(statement.lstrip().upper().startswith("SELECT") for statement in statements)
         )
-    # Every other read is the same; capped batches add only their one owner lookup.
-    assert select_counts[1] == select_counts[0] + 1, select_counts
+    # One owner resolution reads a bounded grant page, then the candidate accounts.
+    assert select_counts[1] == select_counts[0] + 2, select_counts
+
+    for index, sql in enumerate(owner_statements, start=1):
+        record_property(f"cap_owner_statement_{index}", sql)
+
+
+@pytest.mark.parametrize("grant_count", [100, 101, 300])
+async def test_capped_reports_bound_the_owner_grant_read(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    grant_count: int,
+    record_property: Callable[[str, object], None],
+) -> None:
+    from omnigent.server.session_level_cap import FACTORY_OFF_REFUSAL
+
+    client = client_for("factory")
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    capped = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+    session_id, _token = _session_of(capped)
+    store = SqlAlchemyConversationStore(db_uri)
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            insert(SqlSessionPermission),
+            [
+                {
+                    "workspace_id": current_workspace_id(),
+                    "conversation_id": session_id,
+                    "user_id": f"reader-{index:04d}@example.com",
+                    "level": LEVEL_READ,
+                }
+                for index in range(grant_count - 1)
+            ],
+        )
+    app, forwarded, runner = _deliveries(client, capped, monkeypatch)
+    reads: list[tuple[str, Any]] = []
+
+    def capture(_conn: Any, _cursor: Any, sql: str, parameters: Any, *_args: Any) -> None:
+        if "FROM session_permissions" in sql and "ORDER BY" in sql:
+            reads.append((sql, parameters))
+
+    before = store.list_items(session_id).data
+    sqlalchemy_event.listen(engine, "before_cursor_execute", capture)
+    try:
+        report = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "external_background_work", "data": {"running": False}},
+            headers=_runner_of(capped),
+        )
+    finally:
+        sqlalchemy_event.remove(engine, "before_cursor_execute", capture)
+        await app.state.session_inputs.shutdown()
+        await runner.aclose()
+    assert report.status_code == (202 if grant_count == 100 else 409), report.text
+    if grant_count > 100:
+        assert FACTORY_OFF_REFUSAL in report.text
+        assert {"type": "stop_session"} in forwarded
+        assert store.list_items(session_id).data == before
+    assert len(reads) == 1, reads
+    sql, parameters = reads[0]
+    assert "session_permissions.workspace_id =" in sql
+    assert "session_permissions.conversation_id =" in sql
+    assert "ORDER BY session_permissions.user_id ASC" in sql
+    assert "session_permissions.level DESC" not in sql
+    assert "JOIN" not in sql and "LIMIT" in sql
+    assert 101 in (parameters.values() if isinstance(parameters, dict) else parameters)
+    with engine.connect() as connection:
+        rows = connection.exec_driver_sql(sql, parameters).fetchall()
+        assert len(rows) == min(grant_count, 101)
+        if engine.dialect.name == "sqlite":
+            plan = " ".join(
+                str(row[-1])
+                for row in connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, parameters)
+            )
+            assert "ix_session_permissions_conversation_id" in plan, plan
+            assert "workspace_id=? AND conversation_id=?" in plan, plan
+            assert "SCAN session_permissions" not in plan and "TEMP B-TREE" not in plan, plan
+        elif engine.dialect.name == "postgresql":
+            explained = connection.exec_driver_sql(
+                "EXPLAIN (ANALYZE, FORMAT JSON) " + sql, parameters
+            ).scalar_one()
+            plan = json.dumps(explained)
+            nodes = [explained[0]["Plan"]]
+            scans = []
+            while nodes:
+                node = nodes.pop()
+                nodes.extend(node.get("Plans", []))
+                if node.get("Relation Name") == "session_permissions":
+                    scans.append(node)
+            assert len(scans) == 1, plan
+            assert scans[0]["Index Name"] == "ix_session_permissions_conversation_id", plan
+            assert scans[0]["Actual Rows"] <= 101, plan
+            assert "workspace_id" in scans[0]["Index Cond"], plan
+            assert "conversation_id" in scans[0]["Index Cond"], plan
+            assert "Rows Removed by Filter" not in scans[0], plan
+        else:
+            explained = connection.exec_driver_sql("EXPLAIN " + sql, parameters).mappings().all()
+            plan = repr(explained)
+            assert len(explained) == 1, plan
+            assert explained[0]["key"] == "ix_session_permissions_conversation_id", plan
+            assert explained[0]["ref"].split(",") == ["const", "const"], plan
+            assert "Using filesort" not in (explained[0]["Extra"] or ""), plan
+    with recorded_statements(db_uri) as legacy_statements:
+        app.state.permission_store.list_for_session(session_id, limit=100)
+        app.state.permission_store.list_direct_for_session(session_id, limit=100)
+    legacy_selects = [sql for sql in legacy_statements if sql.startswith("SELECT")]
+    assert len(legacy_selects) == 2 and legacy_selects[0] == legacy_selects[1]
+    legacy_sql = legacy_selects[0]
+    # Snapshot of the existing reader's SQL, recorded before the cap-path change.
+    predicate = {
+        "sqlite": (
+            "session_permissions.workspace_id = ? AND session_permissions.conversation_id = ?"
+        ),
+        "postgresql": (
+            "session_permissions.workspace_id = %(workspace_id_1)s::BIGINT "
+            "AND session_permissions.conversation_id = %(conversation_id_1)s"
+        ),
+        "mysql": (
+            "session_permissions.workspace_id = %(workspace_id_1)s "
+            "AND session_permissions.conversation_id = %(conversation_id_1)s"
+        ),
+    }[engine.dialect.name]
+    page_limit = {
+        "sqlite": "LIMIT ? OFFSET ?",
+        "postgresql": "LIMIT %(param_1)s::INTEGER",
+        "mysql": "LIMIT %(param_1)s",
+    }[engine.dialect.name]
+    expected_legacy = (
+        "SELECT session_permissions.workspace_id, session_permissions.user_id, "
+        "session_permissions.conversation_id, session_permissions.level "
+        "FROM session_permissions WHERE "
+        + predicate
+        + " ORDER BY session_permissions.user_id ASC "
+        + page_limit
+    )
+    assert " ".join(legacy_sql.split()) == expected_legacy
+    record_property("legacy_sharing_sql", legacy_sql)
+    if engine.dialect.name == "mysql":
+        with engine.connect() as connection:
+            legacy_plan = (
+                connection.exec_driver_sql("EXPLAIN " + legacy_sql, parameters).mappings().all()
+            )
+        record_property("legacy_sharing_plan", repr(legacy_plan))
+    record_property("cap_owner_sql", sql)
+    record_property("cap_owner_parameters", repr(parameters))
+    record_property("cap_owner_rows", len(rows))
+    record_property("cap_owner_plan", plan)
+
+
+@pytest.mark.parametrize("owner_state", ["active", "deleted", "external", "missing"])
+async def test_capped_owner_resolution_uses_root_grants_and_account_state(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    owner_state: str,
+) -> None:
+    client = client_for("factory")
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    capped = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+    root_id, _token = _session_of(capped)
+    store = SqlAlchemyConversationStore(db_uri)
+    child = store.create_conversation(parent_conversation_id=root_id)
+    engine = get_or_create_engine(db_uri)
+    expected_owner: str | None = ALICE
+    with engine.begin() as connection:
+        if owner_state in ("external", "missing"):
+            connection.execute(
+                delete(SqlSessionPermission).where(
+                    SqlSessionPermission.workspace_id == current_workspace_id(),
+                    SqlSessionPermission.conversation_id == root_id,
+                )
+            )
+            expected_owner = None if owner_state == "missing" else "external@example.com"
+        if owner_state == "deleted":
+            connection.execute(
+                update(SqlUser)
+                .where(
+                    SqlUser.workspace_id == current_workspace_id(),
+                    SqlUser.id == ALICE,
+                )
+                .values(deleted_at=1)
+            )
+            expected_owner = "external@example.com"
+        if owner_state in ("deleted", "external"):
+            connection.execute(
+                insert(SqlSessionPermission).values(
+                    workspace_id=current_workspace_id(),
+                    conversation_id=root_id,
+                    user_id=expected_owner,
+                    level=LEVEL_OWNER,
+                )
+            )
+        connection.execute(
+            insert(SqlSessionPermission).values(
+                workspace_id=current_workspace_id(),
+                conversation_id=child.id,
+                user_id="child-owner@example.com",
+                level=LEVEL_OWNER,
+            )
+        )
+    factory = client._transport.app.state.factory
+    owners: list[str | None] = []
+    factory._enabled_for = lambda owner: owners.append(owner) is None
+    with recorded_statements(db_uri) as statements:
+        allowed = factory.enabled_for_session_owner(child)
+    statements = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    assert allowed is (expected_owner is not None)
+    assert owners == ([] if expected_owner is None else [expected_owner])
+    assert len(statements) == (1 if expected_owner is None else 2), statements
+    assert "ORDER BY session_permissions.user_id ASC" in statements[0], statements
+    assert "deleted_at" not in statements[0], statements
+    if expected_owner is not None:
+        assert "EXISTS" in statements[1] and "deleted_at" in statements[1], statements

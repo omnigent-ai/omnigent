@@ -151,7 +151,11 @@ from omnigent.server.performance_metrics import (
     set_request_session_id_for_access_log,
     set_request_user_agent_for_access_log,
 )
-from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
+from omnigent.server.permissions import (
+    ProjectSessionAccessMiddleware,
+    capped_session_owner_id,
+    session_owner_id,
+)
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import routed_slice_key
@@ -3058,6 +3062,11 @@ def create_app(
             access_provider=app.state.project_access_provider,
             conversation_store=conversation_store,
             session_owner=partial(session_owner_id, conversation_store, permission_store),
+            cap_session_owner=(
+                partial(capped_session_owner_id, permission_store)
+                if permission_store is not None
+                else None
+            ),
             project_store=project_store,
             session_ids=lambda: (
                 getattr(app.state, "factory_session_ids", None) or UUID_SESSION_IDS
