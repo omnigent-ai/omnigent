@@ -91,6 +91,7 @@ const SEGMENTS: PullRequestHeaderFit = {
 // The PR's status as the composer's chip names it; each test says what it is.
 let mergeStatus: PullRequestStatusDisplay | undefined;
 let freshness: PullRequestDetailsState["freshness"] = null;
+let updatingToLatestPush = false;
 
 function state(over: Partial<PullRequestDetailsState["tabs"]> = {}): PullRequestDetailsState {
   return {
@@ -109,6 +110,7 @@ function state(over: Partial<PullRequestDetailsState["tabs"]> = {}): PullRequest
     files: [{ path: "a.ts" }, { path: "b.ts" }] as unknown as PullRequestDetailsState["files"],
     mergeStatus,
     freshness,
+    updatingToLatestPush,
     lifecycle: {
       conversationId: "conv_1",
       prUrl: "https://github.com/acme/app/pull/362",
@@ -163,6 +165,7 @@ beforeEach(() => {
   fit.current = SEGMENTS;
   mergeStatus = undefined;
   freshness = null;
+  updatingToLatestPush = false;
 });
 
 describe("PullRequestPageHeader", () => {
@@ -415,6 +418,18 @@ describe("the header's freshness mark", () => {
   it("shows no mark once the page's data is this run's", () => {
     const view = render(<Harness />);
     expect(view.container.querySelector("[data-pull-request-freshness]")).toBeNull();
+  });
+
+  it("says Changes is updating to the latest push until it shows it", () => {
+    updatingToLatestPush = true;
+    const view = render(<Harness />);
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent("Updating to the latest push…");
+    expect(status.closest('[data-header-part="actions"]')).not.toBeNull();
+
+    updatingToLatestPush = false;
+    view.rerender(<Harness />);
+    expect(screen.queryByText("Updating to the latest push…")).toBeNull();
   });
 });
 

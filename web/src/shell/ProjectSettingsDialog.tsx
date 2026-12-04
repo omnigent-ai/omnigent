@@ -20,6 +20,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { FactoryOptInField } from "@/projectHome/FactoryOptInField";
 import { Switch } from "@/components/ui/switch";
 import { nativeEffortOptions } from "@/components/HarnessConfigControls";
 import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
@@ -662,6 +663,8 @@ export function ProjectSettingsDialog({
               </Select>
             </Field>
           )}
+
+          {projectId !== null && <FactoryOptInField projectId={projectId} />}
 
           {loadFailed && (
             <p

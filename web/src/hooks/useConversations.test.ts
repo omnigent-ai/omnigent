@@ -10,6 +10,7 @@ import type { Session } from "@/lib/types";
 import { ApiError } from "@/lib/sessionsApi";
 import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import * as identity from "@/lib/identity";
+import * as projectsApi from "@/lib/projectsApi";
 import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
 import {
   deleteConversation,
@@ -4346,6 +4347,148 @@ describe("useArchiveConversation", () => {
 });
 
 describe("useDeleteProject", () => {
+  beforeEach(() => {
+    const preview = vi
+      .spyOn(projectsApi, "deleteProjectTickets")
+      .mockResolvedValue({ deleted: 0, removed_rows: 0, remaining: 0 });
+    onTestFinished(() => preview.mockRestore());
+  });
+
+  it("confirms tickets before any session change and preserves running confirmation", async () => {
+    vi.mocked(projectsApi.deleteProjectTickets).mockResolvedValue({
+      deleted: 0,
+      removed_rows: 0,
+      remaining: 2,
+    });
+    fetchMock.mockResolvedValue(
+      mockResponse({ data: [{ id: "busy", status: "running" }], has_more: false }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+    await act(async () => {
+      expect(await result.current.mutateAsync({ id: "p_1", name: "Board" })).toEqual({
+        status: "needs_running_confirmation",
+        runningCount: 1,
+      });
+    });
+    expect(projectsApi.deleteProjectTickets).not.toHaveBeenCalled();
+    await act(async () => {
+      expect(
+        await result.current.mutateAsync({ id: "p_1", name: "Board", stopRunning: true }),
+      ).toEqual({ status: "needs_ticket_confirmation", ticketCount: 2 });
+    });
+    expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(
+      true,
+    );
+    expect(projectsApi.deleteProjectTickets).toHaveBeenCalledWith("p_1", true);
+    const clear = vi
+      .spyOn(projectsApi, "clearProjectTickets")
+      .mockRejectedValue(new Error("Cleanup offline"));
+    onTestFinished(() => clear.mockRestore());
+    fetchMock
+      .mockReset()
+      .mockResolvedValueOnce(
+        mockResponse({ data: [{ id: "busy", status: "running" }], has_more: false }),
+      )
+      .mockResolvedValueOnce(archivedConv("busy"));
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({
+          id: "p_1",
+          name: "Board",
+          stopRunning: true,
+          deleteTickets: true,
+        }),
+      ).rejects.toThrow("Cleanup offline");
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][1].method).toBe("PATCH");
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["factory", "p_1"] });
+    const order: string[] = [];
+    let deletionFails = true;
+    fetchMock.mockImplementation(async (_url, init) => {
+      if (init?.method === "PATCH") {
+        order.push("archive");
+        return archivedConv("busy");
+      }
+      if (init?.method === "DELETE") {
+        order.push("delete");
+        return deletionFails
+          ? mockResponse(
+              { error: { message: "Share cleanup incomplete" } },
+              { ok: false, status: 409 },
+            )
+          : mockResponse({ deleted: true });
+      }
+      return mockResponse({ data: [{ id: "busy", status: "running" }], has_more: false });
+    });
+    clear.mockImplementation(async () => {
+      order.push("tickets");
+    });
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({
+          id: "p_1",
+          name: "Board",
+          stopRunning: true,
+          deleteTickets: true,
+        }),
+      ).rejects.toThrow("Share cleanup incomplete");
+    });
+    expect(order).toEqual(["archive", "tickets", "delete"]);
+    deletionFails = false;
+    order.length = 0;
+    await act(async () => {
+      await result.current.mutateAsync({
+        id: "p_1",
+        name: "Board",
+        stopRunning: true,
+        deleteTickets: true,
+      });
+    });
+    expect(order).toEqual(["archive", "tickets", "delete"]);
+  });
+  it("requires ticket confirmation before an older server can delete tickets", async () => {
+    vi.mocked(projectsApi.deleteProjectTickets).mockRestore();
+    const order: string[] = [];
+    fetchMock.mockImplementation(async (url, init) => {
+      if (url.includes("tickets:delete-all")) {
+        expect(url).toContain("dry_run=true");
+        return mockResponse({ detail: "Not Found" }, { ok: false, status: 404 });
+      }
+      if (url === "/v1/info") return mockResponse({ accounts_enabled: false });
+      if (init?.method === "PATCH") {
+        order.push("archive");
+        return archivedConv("idle");
+      }
+      if (init?.method === "DELETE") {
+        order.push("delete");
+        return mockResponse({ deleted: true });
+      }
+      return mockResponse({ data: [{ id: "idle", status: "idle" }], has_more: false });
+    });
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+    await act(async () => {
+      expect(await result.current.mutateAsync({ id: "p_1", name: "Board" })).toEqual({
+        status: "needs_ticket_confirmation",
+        ticketCount: "unknown",
+      });
+    });
+    expect(order).toEqual([]);
+    await act(async () => {
+      expect(
+        await result.current.mutateAsync({ id: "p_1", name: "Board", deleteTickets: true }),
+      ).toMatchObject({ status: "deleted" });
+    });
+    expect(order).toEqual(["archive", "delete"]);
+  });
+
   function archivedConv(id: string) {
     return mockResponse({
       id,

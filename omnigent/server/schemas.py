@@ -1804,6 +1804,8 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     # main's ordering. Concrete public models narrow the wire type below.
     agent_id: Any
     project_id: str | None = None
+    # A role in a Factory project to start this session as; ignored where Factory is off.
+    project_identity_id: str | None = None
     initial_items: list[SessionEventInput] = Field(default_factory=list)
     initial_input: SessionStartupInput | None = None
     workflow_id: str | None = None
@@ -3872,6 +3874,10 @@ class SessionListItem(BaseModel):
         passing through ``session_stream`` and decrements when a
         verdict is dispatched. ``0`` when the session has no
         outstanding elicitations.
+    :param pending_elicitations_revision: Changes on every park and resolve
+        of this session's prompts, so a client sees a re-asked prompt even when
+        the count reads the same. Clients fall back to the count and
+        ``updated_at`` when a server omits it.
     :param background_work_running: ``True`` while work outlives the
         session's ended turn, such as a background shell or a Codex goal that
         keeps running between turns. The sidebar shows such a session as
@@ -3954,6 +3960,10 @@ class SessionListItem(BaseModel):
     external_session_id: str | None = None
     shared_with_others: bool | None = None
     pending_elicitations_count: int = 0
+    # Changes on every park and resolve of this session's prompts, even when the
+    # count reads the same (a re-ask within one stream tick). Clients key their
+    # prompt snapshot on it. Absent from older servers.
+    pending_elicitations_revision: int = 0
     background_work_running: bool = False
     blocked_on: str | None = None
     workspace: str | None = None
@@ -6485,6 +6495,13 @@ class ProjectObject(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
+class SharedProjectObject(ProjectObject):
+    """A shared project with the caller's permission level."""
+
+    shared: Literal[True] = True
+    permission_level: int
+
+
 class ProjectList(BaseModel):
     """Response for ``GET /v1/projects``.
 
@@ -6494,6 +6511,8 @@ class ProjectList(BaseModel):
 
     object: Literal["list"] = "list"
     data: list[ProjectObject]
+    shared_projects: list[SharedProjectObject] | None = None
+    shared_next_cursor: str | None = None
 
 
 class SessionProjectSummary(BaseModel):

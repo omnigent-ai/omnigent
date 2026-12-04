@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { OttoIcon } from "@/components/icons/OttoIcon";
 import { createTextFieldMirror } from "@/lib/textFieldMirror";
 
@@ -175,7 +175,7 @@ function caretPointFor(field: HTMLElement): ScreenPoint | null {
  * nodes, so tracking never re-renders React. Respects
  * `prefers-reduced-motion` by leaving the pupils centered.
  */
-export function OttoEyes({ className }: { className?: string }) {
+export const OttoEyes = memo(function OttoEyes({ className }: { className?: string }) {
   const svgRef = useRef<SVGSVGElement>(null);
 
   useEffect(() => {
@@ -361,4 +361,4 @@ export function OttoEyes({ className }: { className?: string }) {
       aria-hidden={false}
     />
   );
-}
+});

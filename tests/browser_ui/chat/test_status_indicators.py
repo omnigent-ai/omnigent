@@ -124,7 +124,9 @@ def test_mobile_layout_reveals_timestamps_and_pending_steering(
         }"""
     )
     assert notice_box is not None and timestamp_box is not None
-    assert notice_box["y"] + notice_box["height"] <= timestamp_box["y"]
+    assert notice_box["y"] + notice_box["height"] / 2 == pytest.approx(
+        timestamp_box["y"] + timestamp_box["height"] / 2, abs=1
+    )
     body = page.get_by_test_id("user-message-body")
     expect(body).to_have_css("opacity", "0.7")
     _assert_steering_hint_aligned(notice)
@@ -134,7 +136,7 @@ def test_mobile_layout_reveals_timestamps_and_pending_steering(
 
 
 def _assert_steering_hint_aligned(notice: Locator) -> None:
-    """The full hint wraps inside the chat and ends at the bubble's right edge."""
+    """The full hint wraps inside the chat beside the right-aligned actions."""
     geometry = notice.evaluate(
         """notice => {
           const bubble = notice.closest('[data-testid="message-bubble"]');
@@ -149,9 +151,9 @@ def _assert_steering_hint_aligned(notice: Locator) -> None:
         }"""
     )
     hint, body, row = geometry["hint"], geometry["body"], geometry["row"]
-    assert hint["right"] == pytest.approx(body["right"], abs=1)
+    assert hint["right"] <= row["left"]
     assert row["right"] == pytest.approx(body["right"], abs=1)
-    assert hint["bottom"] <= row["top"]
+    assert hint["top"] + hint["height"] / 2 == pytest.approx(row["top"] + row["height"] / 2, abs=1)
     assert hint["left"] >= geometry["container"]["left"] - 1
     assert not geometry["clipped"]
 

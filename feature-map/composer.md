@@ -177,8 +177,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   `slash_command` so it runs on an in-process harness. A built-in the session
   doesn't offer (e.g. `/compact` or `/model` where gated off) is not handled
   locally: a skill of the same name runs, otherwise the text is sent. `/side`
-  is the exception: outside Codex native it always opens a side chat. A native
-  terminal side chat shows no menu and sends slash text to the vendor TUI.
+  is the exception: outside Codex native it always opens a side chat. Where it is
+  offered, a bare `/side` opens an empty side-chat tab at once on every harness,
+  and its first question creates the side chat; `/side <question>` creates it
+  before the tab opens. A native terminal side chat shows no menu and sends slash text to the vendor TUI.
   Claude Code and Codex native sessions offer `/clear` only when `/v1/info`
   lists `clear` in `session_event_types`; claude-sdk sessions only when it
   reports `session_claude_sdk_clear`. Otherwise a typed `/clear` goes to the
@@ -254,6 +256,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   attachment that could not be restored (a warning asks the user to attach it
   again, including missing files and failed server lookups; failed downloads
   name the affected files).
+- `slash-loop`: opt-in `/loop <interval> <prompt>` runs now and repeats; `/loop stop` cancels the session's shared job. Any editor can replace or stop it. Creation disabled: native input passes through, and a valid `/loop stop` still works. See [commands and tradeoffs](../docs/AUTOMATIONS.md).
 - `session-mcp-status`: selecting `/mcp` in a started session replaces the slash
   suggestions with the MCP servers enabled for that session and links to harness
   Settings with the session’s host preselected. Host-native entries are limited
@@ -442,10 +445,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`web/src/components/composer/useComposerAddPaletteCommands.test.tsx`).
 - `mobile-labels`: on narrow screens labels collapse to icons without
   overlapping the stop button.
-- `space-quotes`: selecting text inside a space offers **Reply**, **Ask in
-  side chat** and **Add comment**; the first two quote the selection, with where it
+- `space-quotes`: selecting text inside a space, with the mouse, the keyboard or
+  touch, offers **Reply**, **Ask in side chat** and **Add comment**; the first two
+  quote the selection, with where it
   is in the space, in the session's composer or a side chat, and the third saves a
-  comment on it in the space's Comments. New session opened from a full screen
+  comment on it in the space's Comments. Scrolling the space does not dismiss them;
+  Escape and a collapsing selection do. New session opened from a full screen
   space keeps the space full screen; its **Create session** menu holds the
   host, permission and harness pickers in one row and starts the session there.
   While a space fills the screen beside a session, **Reply** keeps it there:
@@ -453,16 +458,20 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   along the bottom on a phone) with the quote added, and each later Reply moves
   it to the new selection and adds a quote card. It is the session page's
   composer shown through a portal, so draft, sending, queueing and recovery are
-  the session's; its host, permission and harness controls stay in the Open
-  session menu. Escape, a click elsewhere or going back into the space closes
-  it, a `Draft · N quotes` badge on the Open session button (in the space's header on a phone) reopens it, its exit
-  button leaves full screen with the same draft, and sending closes it. A parked
-  attachment failure shows "Couldn't send a message · Leave full screen to
-  retry" in it, and a "Couldn't send" badge on the Open session button while it
-  is closed. Reply on a space's own page opens the space full screen beside its
-  space session with that composer open; beside New session (no space session
-  yet), Reply keeps full screen and adds the quote to the message the **Create
-  session** menu shows.
+  the session's. Its host, permission and harness controls show in the Open
+  session menu (in the sheet itself on a phone); `/model`, `/permissions` and
+  Ctrl+Shift+M open that menu with the picker. A tall draft's quotes and
+  attachments scroll within the room the popover has, so Send stays in view.
+  Escape, a click elsewhere or going back into the space closes it, a `Draft ·
+  N quotes` badge on the Open session button (in the space's header on a
+  phone) reopens it, its exit button leaves full screen with the same draft,
+  and sending closes it. A parked attachment failure shows "Couldn't send a
+  message · Leave full screen to retry" in it, and a "Couldn't send" badge while
+  it is closed. Reply on a space's own page opens the space full screen beside
+  its space session with that composer open, once the space is linked there;
+  beside New session (no space session yet), Reply keeps full screen and adds
+  the quote to the message the **Create session** menu shows, after any text
+  the viewer already has there.
 
 ## How to get to it (user POV)
 
@@ -541,6 +550,16 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   page in the same project. Selecting **/new** in Commands also opens it.
 - In a claude-sdk session, type `/cl` and click **/clear**, or type the whole
   `/clear` and press Enter; either opens a new, empty chat on the same machine.
+- In a Claude Code native, claude-sdk, Codex native or codex session on a
+  server with saved timers (`OMNIGENT_FEATURES=automations_v2,session_timers,session_loops`),
+  type `/lo` and click **/loop**, complete `/loop 2m Say tick`, and press
+  Enter: "Loop armed: every 2m" shows under the composer and `Say tick` is sent
+  as a user bubble with a "Loop" label beside it; two minutes later the same
+  labelled bubble appears again and the agent replies to it. Type `/loop stop`
+  and press Enter to end it.
+- Share the session with another editor. In that editor's composer, run
+  `/loop 5m Check CI` to replace the shared job. Run `/loop stop` from
+  either editor's composer to stop it.
 - In a claude-sdk or Claude Code native session with a few prompts sent,
   type `/rew` and click **/rewind**, or type `/rewind` and press Enter, then
   pick a prompt (search, or **Load older prompts** in a long session). The new
@@ -1272,7 +1291,10 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   server agent keeps the dialog open with the server's reason.
 - **`mobile-labels`, new-session composer:**
   `tests/e2e_ui/mobile/test_composer_model_label_stop_overlap.py::test_new_session_composer_collapses_labels_to_icons_on_mobile`
-- **`space-quotes`:** no browser test drives it.
+- **`space-quotes`:** `tests/e2e_ui/spaces/test_space_selection_actions.py` drives
+  keyboard selection to the actions, and touch only as a tap-focused, programmatic
+  selection; native long-press and selection-handle behavior is not verified. No
+  browser test drives the quote reaching the composer.
   `web/src/lib/spaceComposerQuotes.test.tsx` covers quotes reaching the session's
   composer once it can take them, `web/src/pages/ChatPage.composer.test.tsx` the
   composer accepting a queued quote, `web/src/components/chat/SelectionPopup.test.tsx`

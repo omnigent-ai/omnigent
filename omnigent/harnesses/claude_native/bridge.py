@@ -3173,7 +3173,8 @@ def augment_claude_args(
         ``setting_sources``. Defaults to ``"all"``.
     :param append_system_prompt: Optional startup instructions, placed before
         a caller-supplied inline prompt. With a caller prompt file, delivered
-        through SessionStart context so Claude reads the file in its sandbox.
+        through SessionStart context so Claude reads the file in its sandbox;
+        a launch that resumes a conversation uses SessionStart context too.
     :param allowed_tools: Optional narrowly scoped Claude tool names to merge
         into ``--allowedTools`` without replacing the user's allowlist.
     :param subagent_router_dir: Directory advertising the runner's
@@ -3416,6 +3417,10 @@ def _merge_allowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str]:
     return args
 
 
+# Claude Code options that reopen a saved conversation instead of starting one.
+_CLAUDE_RESUME_FLAGS = frozenset({"--resume", "-r", "--continue", "-c", "--from-pr", "--teleport"})
+
+
 def _merge_append_system_prompt(
     args: list[str], extra: str | None, *, bridge_dir: Path
 ) -> list[str]:
@@ -3425,11 +3430,14 @@ def _merge_append_system_prompt(
     value in place, or a new flag carries it. The scan stops at a bare ``--``.
     Caller prompt files stay in Claude's sandbox. With a file flag, deliver only
     ``extra`` through SessionStart so older CLIs do not receive a second flag.
+    A resumed conversation can replay the system prompt recorded when it began
+    and ignore the flag, so resuming launches also use SessionStart.
 
     :param args: Claude CLI argument list to mutate-and-return.
     :param extra: Instructions Omnigent appends, e.g. the agent's instructions.
     :param bridge_dir: Owner-only directory for generated startup context.
-    :returns: ``args`` with inline instructions merged, or caller file flags intact.
+    :returns: ``args`` with inline instructions merged, or the caller's
+        prompt flags intact when SessionStart carries ``extra``.
     """
     startup_context = bridge_dir / CLAUDE_STARTUP_CONTEXT_FILE
     if not extra:
@@ -3439,6 +3447,7 @@ def _merge_append_system_prompt(
     file_flag = f"{flag}-file"
     location: tuple[int, int] | None = None
     has_prompt_file = False
+    resumes_conversation = False
     idx = 0
     while idx < len(args) and args[idx] != "--":
         if args[idx] == file_flag:
@@ -3451,8 +3460,10 @@ def _merge_append_system_prompt(
         elif args[idx] == flag and idx + 1 < len(args):
             location = (idx + 1, 0)
             idx += 1
+        elif args[idx].partition("=")[0] in _CLAUDE_RESUME_FLAGS:
+            resumes_conversation = True
         idx += 1
-    if has_prompt_file:
+    if has_prompt_file or resumes_conversation:
         _write_private_file(startup_context, extra)
         return args
     startup_context.unlink(missing_ok=True)
@@ -8271,6 +8282,7 @@ def _wait_for_claude_prompt_ready(
                 in (
                     _DETAILED_TRANSCRIPT_SURFACE,
                     _SHELL_MODE_SURFACE,
+                    _SCROLLED_DRAFT_SURFACE,
                     "the prompt-history search",
                 )
                 or (
@@ -8281,7 +8293,7 @@ def _wait_for_claude_prompt_ready(
             and _terminal_dialog_headline(pane) is None
             and not _escape_quits_claude(pane)
         ):
-            # A panel or input mode can appear after preflight or a torn capture.
+            # A surface or restored draft can appear after preflight or a torn capture.
             surface = _restore_occupied_input(
                 socket_path,
                 tmux_target,
@@ -11999,6 +12011,10 @@ MANAGED_SANDBOX_SIGN_IN_REMEDY = (
 _LOGIN_GUIDANCE_MANAGED_SANDBOX = (
     "`/login` is not available from the Omnigent web chat. " + MANAGED_SANDBOX_SIGN_IN_REMEDY
 )
+_MODEL_ENDPOINT_DISABLED_GUIDANCE = (
+    "This model endpoint is disabled because its configured rate limit is 0. "
+    "Ask the endpoint administrator to enable it."
+)
 
 
 def _login_guidance() -> str:
@@ -12070,8 +12086,8 @@ def _assistant_message_item(
     :param text: Assistant text block.
     :param is_api_error: Whether Claude Code flagged the record as its
         own API error (see :func:`_is_api_error_entry`). Gates the
-        output-limit rewrite and the ``/login`` guidance append, which
-        are safe only on CLI-authored text.
+        output-limit rewrite and appended guidance, which are safe only
+        on CLI-authored text.
     :param failure_context: Original error fields before display-text rewriting.
     :returns: Parsed transcript item.
     """
@@ -12096,8 +12112,7 @@ def _display_text(text: str, *, is_api_error: bool) -> str:
 
     :param text: Assistant or CLI error text, e.g. ``"Prompt is too long"``.
     :param is_api_error: Whether Claude Code authored the text as its own
-        error; gates the output-limit rewrite and the ``/login`` guidance
-        append.
+        error; gates the output-limit rewrite and appended guidance.
     :returns: The text to show, e.g. the context-overflow guidance.
     """
     stripped = text.strip()
@@ -12105,6 +12120,11 @@ def _display_text(text: str, *, is_api_error: bool) -> str:
         return _CONTEXT_OVERFLOW_REPLACEMENT
     if is_api_error and _OUTPUT_TOKEN_LIMIT_RE.match(stripped):
         return _OUTPUT_TOKEN_LIMIT_REPLACEMENT
+    if is_api_error:
+        from omnigent.runner.launch_failure import is_model_endpoint_disabled_error
+
+        if is_model_endpoint_disabled_error(stripped):
+            return f"{text.rstrip()}\n\n{_MODEL_ENDPOINT_DISABLED_GUIDANCE}"
     if is_api_error and _LOGIN_COMMAND_RE.search(stripped):
         return f"{text.rstrip()}\n\n{_login_guidance()}"
     return text
@@ -12118,17 +12138,24 @@ def program_status_turn_error(text: str) -> tuple[str, str]:
     the model: it ends the turn with "Prompt is too long" in its terminal
     status and fires no ``StopFailure`` hook, so that status is the only
     record of the cause. The text gets the same rewrite as a ``StopFailure``
-    message, and an overflow gets its own code so the failure card describes
-    it instead of a generic turn error.
+    message, and recognized endpoint denials and overflows get specific codes
+    for the failure card.
 
     :param text: Claude's error text, e.g. ``"Prompt is too long"``.
     :returns: ``(code, message)``, e.g. ``("context_length_exceeded",
-        "Context limit reached — ...")``; other errors keep
+        "Context limit reached — ...")``; unrecognized errors keep
         ``"native_turn_error"``.
     """
     if _CONTEXT_OVERFLOW_RE.match(text.strip()):
         return "context_length_exceeded", _CONTEXT_OVERFLOW_REPLACEMENT
-    return "native_turn_error", _display_text(text, is_api_error=True)
+    from omnigent.runner.launch_failure import is_model_endpoint_disabled_error
+
+    code = (
+        "model_endpoint_disabled"
+        if is_model_endpoint_disabled_error(text)
+        else "native_turn_error"
+    )
+    return code, _display_text(text, is_api_error=True)
 
 
 def _stripped_image_placeholder(source: _JsonObject) -> str:

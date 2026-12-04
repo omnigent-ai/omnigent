@@ -1,8 +1,10 @@
-// Renders manager prompts for Jira, Slack, GitHub, Linear, and PagerDuty trigger automations.
+// Renders manager prompts for Jira, Slack, GitHub, Linear, PagerDuty, and Google Calendar
+// trigger automations.
 
 import type { ComponentType } from "react";
 import {
   GitHubIcon,
+  GoogleCalendarIcon,
   JiraIcon,
   LinearIcon,
   PagerDutyIcon,
@@ -14,7 +16,8 @@ import {
   savedWorkflowRunOpening,
 } from "@/lib/savedWorkflowRun";
 
-export type TriggerSource = "jira" | "slack" | "github" | "linear" | "pagerduty";
+export type TriggerSource =
+  "jira" | "slack" | "github" | "linear" | "pagerduty" | "google_calendar";
 
 /** Where the manager starts each worker: next to itself, or in a new sandbox. */
 export type WorkerPlacement = "same_host" | "managed";
@@ -64,7 +67,8 @@ export interface TriggerFields {
   event: string;
   /**
    * Jira: project keys. Slack: channels, or people for DMs. GitHub: `owner/repo`.
-   * Linear: team keys. PagerDuty: service names or IDs. Comma-separated.
+   * Linear: team keys. PagerDuty: service names or IDs. Google Calendar: calendar names
+   * or IDs. Comma-separated.
    */
   scope: string;
   /** Omitted by older callers, which infer membership from the number of values. */
@@ -188,6 +192,13 @@ export interface TriggerTemplate {
   /** Scope field, e.g. "project", compared by the selected operator. */
   scopeLabel: string;
   scopePlaceholder: string;
+  /** The scope a new trigger starts with, e.g. Google Calendar's "primary"; empty when omitted. */
+  defaultScope?: string;
+  /**
+   * The word before the scope label, e.g. "on" for a calendar; "where" when omitted. With
+   * another word the scope reads as part of the event, so the first condition row opens "where".
+   */
+  scopeWord?: string;
   /** The scope operators offered, in order; equals and in when omitted. */
   scopeOperators?: TriggerScopeOperator[];
   fields: TriggerConditionField[];
@@ -470,21 +481,82 @@ export const TRIGGER_TEMPLATES: Record<TriggerSource, TriggerTemplate> = {
     itemPlural: "incidents",
     toolsExample: "a PagerDuty MCP server",
   },
+  google_calendar: {
+    source: "google_calendar",
+    icon: GoogleCalendarIcon,
+    iconClassName: "text-sky-600 dark:text-sky-400",
+    title: "Google Calendar events",
+    description: "Watch a calendar for new invites or ended meetings and start a session for each.",
+    name: "Google Calendar events",
+    // The owner's event description is shared with every guest, so link-back starts off.
+    events: [
+      {
+        id: "invited",
+        label: "Invite received",
+        authorAction: "invite you to an event on this calendar",
+        itemPlural: "invites",
+        linkBackDefault: false,
+      },
+      {
+        id: "ended",
+        label: "Meeting ended",
+        authorAction: "add an event to this calendar",
+        description:
+          "Runs your automation each time a matching meeting on the calendar ends, once for each occurrence of a recurring one. All-day events, events you declined and meetings that ended before this automation existed are skipped.",
+        linkBackDefault: false,
+      },
+    ],
+    scopeLabel: "calendar",
+    scopePlaceholder: "primary, Team events",
+    defaultScope: "primary",
+    // The calendar is part of the event, not a filter on it; one or several read the same.
+    scopeWord: "on",
+    scopeOperators: ["in"],
+    fields: [
+      { id: "title", label: "Title", operators: ["contains", "not_contains"], placeholder: "QBR" },
+      {
+        id: "organizer",
+        label: "Organizer",
+        operators: ["is", "is_not"],
+        placeholder: "me or email",
+      },
+      {
+        id: "attendee",
+        label: "Attendees",
+        operators: ["contains", "not_contains"],
+        operatorLabels: { contains: "include", not_contains: "don't include" },
+        placeholder: "ana@example.com or example.com",
+      },
+      {
+        id: "external",
+        label: "External attendees",
+        operators: ["not_empty", "empty"],
+        operatorLabels: { not_empty: "are invited", empty: "aren't invited" },
+        placeholder: "",
+      },
+      { id: "topic", label: "Event", operators: ["about"], placeholder: "a customer meeting" },
+    ],
+    instructionsPlaceholder: "Research the attendees and draft notes to prepare for the meeting.",
+    linkBackLabel: "Add the session link to the event description",
+    itemPlural: "events",
+    toolsExample: "a Google Calendar MCP server",
+  },
 };
 
 /** The fields a new trigger starts with: the default event, nothing else filled. */
 export function emptyTriggerFields(source: TriggerSource): TriggerFields {
+  const template = TRIGGER_TEMPLATES[source];
   return {
-    event: TRIGGER_TEMPLATES[source].events[0].id,
-    scope: "",
-    scopeOperator: "is",
+    event: template.events[0].id,
+    scope: template.defaultScope ?? "",
+    scopeOperator: triggerScopeOperators(source)[0],
     conditions: [],
     instructions: "",
-    linkBack: true,
+    linkBack: template.events[0].linkBackDefault ?? true,
   };
 }
 
-export const TRIGGER_SOURCES: TriggerSource[] = ["jira", "slack", "github", "linear", "pagerduty"];
+export const TRIGGER_SOURCES = Object.keys(TRIGGER_TEMPLATES) as TriggerSource[];
 
 /** The scope operators a template offers, e.g. PagerDuty's service name `contains`. */
 export function triggerScopeOperators(source: TriggerSource): TriggerScopeOperator[] {
@@ -502,6 +574,7 @@ export function triggerScope(source: TriggerSource, eventId: string) {
   const template = TRIGGER_TEMPLATES[source];
   const event = triggerEvent(source, eventId);
   return {
+    word: template.scopeWord ?? "where",
     label: event.scopeLabel ?? template.scopeLabel,
     placeholder: event.scopePlaceholder ?? template.scopePlaceholder,
     prefix: event.scopePrefix ?? "",
@@ -911,6 +984,7 @@ const SERVICE_NAMES: Record<TriggerSource, string> = {
   github: "GitHub",
   linear: "Linear",
   pagerduty: "PagerDuty",
+  google_calendar: "Google Calendar",
 };
 
 /** The service a template watches, e.g. "Jira". */
@@ -1542,6 +1616,32 @@ export function describePagerDutyFilter(fields: TriggerFields): string {
   return phrases.length === 0 ? "" : `that ${joinAnd(phrases)}`;
 }
 
+/** The Google Calendar condition rows as a clause, e.g. `that have "QBR" in the title`; "" with none. */
+function describeGoogleCalendarFilter(fields: TriggerFields): string {
+  const phrases = fields.conditions.map((c) => {
+    const value = `"${c.value.trim()}"`;
+    const not = ["is_not", "not_contains", "empty"].includes(c.operator);
+    // "me" is the owner, whose Google Calendar tools the manager runs with.
+    const who = c.value.trim().toLowerCase() === "me" ? "you" : value;
+    if (c.field === "organizer") return `${not ? "aren't" : "are"} organized by ${who}`;
+    if (c.field === "attendee")
+      return `have ${not ? "no" : "an"} attendee whose name or email contains ${value}`;
+    if (c.field === "external")
+      return `have ${not ? "no" : "an"} attendee outside your email domain`;
+    if (c.field === "topic") return `are about ${c.value.trim()}`;
+    return `${not ? "don't have" : "have"} ${value} in the title`;
+  });
+  return phrases.length === 0 ? "" : `that ${joinAnd(phrases)}`;
+}
+
+/** Calendar entries that aren't meetings, whichever event the trigger fires on. */
+const GOOGLE_CALENDAR_NOT_MEETINGS =
+  "cancelled events and working location, focus time, out of office and birthday entries";
+
+/** Keeps a poll from reading every field of every event on a busy calendar. */
+const GOOGLE_CALENDAR_FIELDS =
+  "A calendar can hold hundreds of events: when the tool lets you choose fields, ask only for the ones you need to tell which events count, and fetch the full event only for those.";
+
 /** How a run reads search results when the service returns them oldest first. */
 const READ_OLDEST_FIRST =
   "Read every page of results in that order. If you can't read them all, stop at the last result you read.";
@@ -1819,6 +1919,68 @@ function sourceText(source: TriggerSource, fields: TriggerFields, shared: boolea
       title: '"PagerDuty #<incident number>"',
       details: "the incident's number, link, title, service, urgency, priority and description",
       linkBack: (link) => `Add a note "${link}" to each incident ${handled}.`,
+    };
+  }
+  if (source === "google_calendar") {
+    const calendars = scopeList(fields.scope);
+    const named = calendars.filter((calendar) => calendar.toLowerCase() !== "primary");
+    const where = joinAnd(
+      calendars.map((c) => (named.includes(c) ? `calendar "${c}"` : "your primary calendar")),
+    );
+    // The owner names calendars as Google Calendar shows them, so a run looks up their IDs.
+    const findCalendars =
+      named.length === 0
+        ? "Use your Google Calendar tools to list"
+        : `Use your Google Calendar tools to find ${named.length === 1 ? "that calendar" : "each of those calendars"} by name or ID among the calendars on your list (for example calendarList.list)${named.length < calendars.length ? '; your primary calendar\'s ID is "primary"' : ""}. A name that matches no calendar or more than one counts as no match: say so in your reply and leave that calendar out. Then ` +
+          "list";
+    const list = `${findCalendars} the events on ${where}`;
+    const calendarId =
+      named.length === 0
+        ? '"primary"'
+        : calendars.length === 1
+          ? "that calendar's ID"
+          : "each calendar's ID in turn";
+    const filter = describeGoogleCalendarFilter(fields);
+    const watched = filter !== "" ? ` ${filter}` : "";
+    const ended = fields.event === "ended";
+    const item = ended ? "meeting" : "invite";
+    const only =
+      filter !== ""
+        ? ` Only ${item}s ${filter} count. Check the conditions against each event yourself.`
+        : ` Every other ${item} counts.`;
+    const event = {
+      item,
+      fence: "google-calendar-event",
+      details:
+        "the event's ID, link, title, start and end times, organizer, attendees with their responses, location, conferencing link and description",
+      // Guests can't open the session, so the link is added without mailing them.
+      linkBack: (link: string) =>
+        `For each ${item} ${handled}, add a line "${link}" to the end of its event's description, keeping the rest of the description and sending no update to guests (sendUpdates "none").`,
+      // Results come ordered by start or update, so a partial read can't checkpoint by its last one.
+      readOrder: `Read every page of results, following nextPageToken, then work through the ${item}s ${ended ? "that count in order of their end time, earliest first" : "oldest first by their created time"}. If you can't read every page, ${startNone} in this run and keep the previous check time.`,
+    };
+    if (ended) {
+      return {
+        ...event,
+        watch: () => `Watch: Google Calendar meetings on ${where}${watched}, once each one ends`,
+        search: () =>
+          `${list} between that time and the time you noted, for example events.list with calendarId set to ${calendarId}, timeMin set to that time and timeMax to the time you noted, both in RFC 3339, singleEvents true, so each occurrence of a recurring event is its own result, and orderBy "startTime". ${GOOGLE_CALENDAR_FIELDS} That returns every event overlapping those times, so a meeting counts only if its end is after that time and at or before the time you noted, compared as instants rather than local clock times. All-day events, events you declined, ${GOOGLE_CALENDAR_NOT_MEETINGS} don't count; you are the account your Google Calendar tools use.${only}`,
+        leaveOut:
+          "Leave out meetings that end after the time you noted; a later run picks them up once they end.",
+        createdAt: "ended",
+        title: '"Google Calendar <event ID> ended"',
+        opening: "finished meeting",
+        partialCheckpoint: "the previous check time",
+        watermark: true,
+      };
+    }
+    return {
+      ...event,
+      watch: () => `Watch: new Google Calendar invites on ${where}${watched}`,
+      search: () =>
+        `${list} that changed since that time, for example events.list with calendarId set to ${calendarId}, updatedMin set to that time in RFC 3339, singleEvents false, so a recurring event counts once, and showDeleted false. If that tool can't filter by update time, use another of your Google tools that can pass updatedMin to that API method; only when none can, list the events that start between that time and 90 days from now instead. ${GOOGLE_CALENDAR_FIELDS} The service can't filter by creation time, so keep only the events whose created time is since that time: an older event that was only edited doesn't count. An invite is such an event organized by someone other than you, the account your Google Calendar tools use; ${GOOGLE_CALENDAR_NOT_MEETINGS} don't count.${only}`,
+      createdAt: "created",
+      title: '"Google Calendar <event ID>"',
     };
   }
   const query = compileGithubQuery(fields);
