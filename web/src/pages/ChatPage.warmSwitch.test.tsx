@@ -39,6 +39,7 @@ import * as capabilities from "@/lib/capabilities";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { switchSessionBeforeNavigate, isWarmSwitchPending } from "@/lib/warmSessionSwitch";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import { useSessionNumberHotkeys } from "@/hooks/useSessionNumberHotkeys";
 import { skillsQueryKey } from "@/hooks/useSkills";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
 import { conversationRegistry } from "@/store/conversationRegistry";
@@ -153,6 +154,12 @@ function SessionLink({
   );
 }
 
+/** The sidebar's ⌘1…⌘9 keys, over the sessions the test seeds, as a Mac reports them. */
+function SessionNumberKeys() {
+  useSessionNumberHotkeys(["conv_a", "conv_b", "conv_c"], true);
+  return null;
+}
+
 function SubagentRevealProbe() {
   const open = useContext(SubagentPanelOpenerContext);
   return (
@@ -190,6 +197,7 @@ function renderPage(
     sidebar?: boolean;
     shell?: boolean;
     revealProbe?: boolean;
+    numberKeys?: boolean;
     onCommit?: () => void;
   } = {},
 ) {
@@ -227,6 +235,7 @@ function renderPage(
                       <>
                         <RouteCommitLog />
                         {options.revealProbe && <SubagentRevealProbe />}
+                        {options.numberKeys && <SessionNumberKeys />}
                         {options.sidebar && (
                           <TooltipProvider>
                             <Sidebar open onClose={() => {}} />
@@ -946,6 +955,29 @@ describe("ChatPage warm switch", () => {
       expect.objectContaining({ urlConvId: "conv_b", activeConversationId: "conv_a" }),
     );
     expect(transcriptNode()).not.toBe(alphaSurface);
+  });
+
+  it("a session's number key keeps the surface mounted for a live target, as a click does", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    initChatStore(qc);
+    seedLiveEntry("conv_a", "alpha transcript");
+    seedLiveEntry("conv_b", "beta transcript");
+    renderPage(qc, { numberKeys: true });
+    await waitFor(() => expect(document.body.textContent).toContain("alpha transcript"));
+    const surfaceBefore = transcriptNode();
+    commitLog.length = 0;
+
+    // A browser's chord for the second session: ⌘⌥2, matched by its key code.
+    act(() => {
+      fireEvent.keyDown(window, { key: "2", code: "Digit2", metaKey: true, altKey: true });
+    });
+
+    expect(window.location.pathname).toBe("/c/conv_b");
+    expect(useChatStore.getState().conversationId).toBe("conv_b");
+    expect(screen.queryByText("Loading conversation…")).toBeNull();
+    expect(transcriptNode()).toBe(surfaceBefore);
+    await waitFor(() => expect(document.body.textContent).toContain("beta transcript"));
+    expect(commitLog.every((commit) => commit.activeConversationId === "conv_b")).toBe(true);
   });
 
   it("cold target still shows the placeholder", async () => {
