@@ -24,7 +24,9 @@ import shlex
 import shutil
 import sys
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -114,8 +116,30 @@ async def shutdown_terminals(reg: TerminalRegistry) -> AsyncIterator[None]:
     await reg.shutdown()
 
 
+@pytest.mark.parametrize(
+    "long_home,sandbox",
+    [
+        (False, "none"),
+        pytest.param(
+            True, "none", marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux sockets")
+        ),
+        pytest.param(
+            False,
+            "linux_bwrap",
+            marks=pytest.mark.skipif(
+                sys.platform != "linux" or shutil.which("bwrap") is None,
+                reason="Linux Bubblewrap sockets",
+            ),
+        ),
+    ],
+)
 async def test_shell_state_persists_across_separate_sends(
-    reg: TerminalRegistry, shutdown_terminals: None, tmp_path: Path
+    reg: TerminalRegistry,
+    shutdown_terminals: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    long_home: bool,
+    sandbox: str,
 ) -> None:
     """A variable set in one ``send`` is still set in a later ``send``.
 
@@ -123,7 +147,31 @@ async def test_shell_state_persists_across_separate_sends(
     one long-lived shell across calls. A "fresh shell per send" regression
     passes every lifecycle test yet fails here.
     """
-    instance = await reg.launch("conv_a", "bash", "s1", _bash_spec(tmp_path))
+    if long_home:
+        home = tmp_path / ("account-" + "a" * 80)
+        home.mkdir(mode=0o700)
+        monkeypatch.setattr("pwd.getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(home)))
+    if sandbox == "linux_bwrap":
+        # Force the alias while the exec'd launcher sees the same real account home.
+        monkeypatch.setattr("omnigent.inner.terminal._LINUX_SOCKET_PATH_BYTES", 1)
+    spec = _bash_spec(tmp_path)
+    assert spec.os_env is not None and not isinstance(spec.os_env, str)
+    spec = replace(
+        spec,
+        args=["--noprofile", "--norc"],
+        env={"PS1": "SHELL_READY> "},
+        os_env=replace(spec.os_env, sandbox=OSEnvSandboxSpec(type=sandbox)),
+    )
+    instance = await reg.launch("conv_a", "bash", "s1", spec)
+    if long_home or sandbox == "linux_bwrap":
+        from omnigent.sandbox.docker_paths import docker_control_root
+
+        if long_home:
+            assert len(str(instance.socket_path.resolve()).encode()) > 107
+        assert len(str(instance.socket_path).encode()) <= 107
+        assert instance.socket_path.resolve().parent == docker_control_root()
+        assert instance.socket_path.is_socket()
+    assert "SHELL_READY>" in await _read_until(instance, "SHELL_READY>"), instance.last_exit_text
 
     await instance.send(text="MARKER_VAR=persisted_value", keys="Enter")
     await instance.send(text="echo VAR_IS_$MARKER_VAR", keys="Enter")
@@ -133,6 +181,16 @@ async def test_shell_state_persists_across_separate_sends(
         "variable from the first send was not visible in the second — each "
         f"send is spawning a fresh shell. Last pane:\n{screen!r}"
     )
+    if sandbox == "linux_bwrap":
+        # A short procfs alias must not expose the host control socket to the pane.
+        for index, socket_path in enumerate(
+            (instance.socket_path, instance.socket_path.resolve())
+        ):
+            marker = f"CONTROL_SOCKET_HIDDEN_{index}"
+            await instance.send(
+                text=f"test ! -S {shlex.quote(str(socket_path))} && " + _echo_only_on_run(marker)
+            )
+            assert marker in await _read_until(instance, marker)
 
 
 async def test_working_directory_change_persists_across_sends(

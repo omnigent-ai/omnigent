@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import shutil
+import socket
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -91,23 +92,27 @@ def test_control_ancestors_cannot_move_a_reserved_mask(
     from types import SimpleNamespace
 
     from omnigent.inner.bwrap_sandbox import BwrapSandboxBackend
+    from omnigent.inner.terminal import _terminal_socket_path
     from omnigent.sandbox.docker_paths import docker_control_root
     from tests.inner.sandbox.test_docker_policy import workload_policy
 
-    home = tmp_path / "account"
+    home = tmp_path / ("account-" + "a" * 80)
     home.mkdir(mode=0o700)
     monkeypatch.setattr("pwd.getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(home)))
     control = docker_control_root()
+    address = _terminal_socket_path(tmp_path / "omnigent-terminal-control", reserve=True)
+    assert len(os.fsencode(address.resolve())) > 107
     policy = replace(
         workload_policy(tmp_path),
         docker=False,
         bind_host_proc=False,
         cwd_allow_hidden=[".omnigent-docker"],
+        deny_unix_socket_paths=[address.resolve()],
     )
     # The account parent is writable beneath this grant.
     command = """
-import errno, json, os, pathlib, sys
-home, control = map(pathlib.Path, json.loads(sys.argv[1]))
+import errno, json, os, pathlib, socket, sys
+home, control, address = map(pathlib.Path, json.loads(sys.argv[1]))
 for parent in (home,):
     try:
         parent.rename(parent.with_name(parent.name + '-moved'))
@@ -116,7 +121,15 @@ for parent in (home,):
     else:
         raise AssertionError('A reserved control ancestor was movable')
 (home / 'ordinary.txt').write_text('writable')
-assert list(control.iterdir()) == []
+for path in (address, control / address.name):
+    assert not path.is_socket(), path
+    with socket.socket(socket.AF_UNIX) as connection:
+        try:
+            connection.connect(str(path))
+        except OSError:
+            pass
+        else:
+            raise AssertionError('Host control socket was reachable')
 print('CONTROL_ANCESTORS_PINNED')
 """
     arguments = BwrapSandboxBackend().wrap_launcher_argv(
@@ -124,12 +137,18 @@ print('CONTROL_ANCESTORS_PINNED')
             "/usr/bin/python3",
             "-c",
             command,
-            json.dumps([str(home), str(control)]),
+            json.dumps([str(home), str(control), str(address)]),
         ],
         policy,
         tmp_path,
     )
-    result = subprocess.run(arguments, capture_output=True, text=True, timeout=10)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(address))
+        listener.listen()
+        try:
+            result = subprocess.run(arguments, capture_output=True, text=True, timeout=10)
+        finally:
+            address.unlink()
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert "CONTROL_ANCESTORS_PINNED" in result.stdout
     assert (home / "ordinary.txt").read_text() == "writable"

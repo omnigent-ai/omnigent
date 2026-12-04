@@ -680,8 +680,6 @@ class BwrapSandboxBackend(SandboxBackend):
         # mask only exists inside the helper's mount namespace. Emitted
         # AFTER the write-root binds so it is the last mount and wins
         # (same deny-wins ordering as the dotfile mask above).
-        bwrap_args.extend(_socket_mask_args(policy))
-
         # Controls remain hidden even when a session grants their ancestors.
         bwrap_args += ["--tmpfs", str(control_root)]
         if policy.docker_client_dir is not None:
@@ -700,6 +698,7 @@ class BwrapSandboxBackend(SandboxBackend):
                 str(client / "config"),
                 str(client / "config"),
             ]
+        bwrap_args.extend(_socket_mask_args(policy))
         bwrap_args += ["--remount-ro", str(control_root)]
 
         # Set $TMPDIR (and friends) to the first write_root that lives

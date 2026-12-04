@@ -7,6 +7,7 @@ with optional filesystem isolation (fork) and sandboxing (bwrap/seccomp).
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import errno
 import functools
@@ -97,6 +98,7 @@ _TMUX_START_ON_ATTACH_CHANNEL = "omnigent-start-on-attach"
 # can reap tmux servers whose owner died without graceful shutdown
 # (``reap_orphaned_terminals``).
 _TERMINAL_DIR_PREFIX = "omnigent-terminal-"
+_LINUX_SOCKET_PATH_BYTES = 107
 # Bound for each ``tmux kill-server`` in the orphan sweep; a wedged
 # tmux must not stall runner startup.
 _REAP_KILL_TIMEOUT_S = 10.0
@@ -1019,12 +1021,27 @@ def _terminals_tmp_root() -> Path:
     return Path(tempfile.gettempdir())
 
 
+@functools.cache
+def _terminal_socket_directory_fd(root: Path) -> int:
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    atexit.register(os.close, descriptor)
+    return descriptor
+
+
+def _short_terminal_socket_path(path: Path) -> Path:
+    if len(os.fsencode(path)) <= _LINUX_SOCKET_PATH_BYTES or not path.parent.is_dir():
+        return path
+    # Keep the socket in the hidden root while shortening its host-side address.
+    descriptor = _terminal_socket_directory_fd(path.parent)
+    return Path(f"/proc/{os.getpid()}/fd/{descriptor}") / path.name
+
+
 def _terminal_socket_path(private_dir: Path, *, reserve: bool = False) -> Path:
     if IS_LINUX:
         from omnigent.sandbox.docker_paths import docker_control_root, ensure_docker_control_root
 
         root = ensure_docker_control_root() if reserve else docker_control_root()
-        return root / f"{private_dir.name}.sock"
+        return _short_terminal_socket_path(root / f"{private_dir.name}.sock")
     return private_dir / "tmux.sock"
 
 

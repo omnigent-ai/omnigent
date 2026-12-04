@@ -22,6 +22,7 @@ from omnigent.terminals import TerminalRegistry
 @pytest.fixture
 def primary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(terminal, "IS_LINUX", True)
+    monkeypatch.setattr(terminal, "_short_terminal_socket_path", lambda path: path)
     monkeypatch.setattr(docker_paths, "docker_control_root", lambda: tmp_path / "controls")
     monkeypatch.setattr(
         "omnigent.sandbox.docker_policy.docker_control_root", lambda: tmp_path / "controls"
