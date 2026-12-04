@@ -1,0 +1,248 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, expect, it, vi } from "vitest";
+import { factoryKeys, type FactoryMergedPrPage } from "@/lib/factoryApi";
+import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
+import { FactoryProjectPrMetrics } from "./FactoryProjectPrMetrics";
+
+const PROJECT = "project";
+const BASE = `/v1/projects/${PROJECT}/factory/beta`;
+const PR = `${BASE}/merged-prs`;
+const STATS = `${BASE}/line-stats`;
+const FIRST = "https://github.com/example/repo/pull/7";
+const SECOND = "https://github.com/example/repo/pull/8";
+const SHA = "a".repeat(40);
+type Reply = [number, unknown];
+
+function page(
+  urls: string[] = [],
+  generation = "A",
+  next: string | null = null,
+): FactoryMergedPrPage {
+  return {
+    items: urls.map((url) => ({
+      v: 1,
+      url,
+      merged_at: null,
+      session_id: null,
+      ticket_ids: [],
+      ticket_count: 25,
+    })),
+    next_cursor: next,
+    unreadable: 0,
+    refresh: { complete: true, generation, count: 999, refreshed_at: 1_700_000_000 },
+  };
+}
+
+function setup(
+  respond: (url: URL, method: string) => Reply | Promise<Reply>,
+  permissionLevel = LEVEL_READ,
+  cached = false,
+) {
+  const requested: { path: string; method: string }[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "https://example.test");
+      const method = init?.method ?? "GET";
+      requested.push({ path: `${url.pathname}${url.search}`, method });
+      const [status, body] = await respond(url, method);
+      return new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+    }),
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  if (cached) {
+    client.setQueryData(factoryKeys.mergedPrs(PROJECT), {
+      pages: [page([FIRST])],
+      pageParams: [null],
+    });
+    client.setQueryData(factoryKeys.lineStats(PROJECT), {
+      pages: [{ items: [], next_cursor: null, unreadable: 0 }],
+      pageParams: [null],
+    });
+  }
+  render(
+    <QueryClientProvider client={client}>
+      <FactoryProjectPrMetrics projectId={PROJECT} permissionLevel={permissionLevel} />
+    </QueryClientProvider>,
+  );
+  return { client, requested };
+}
+
+const emptyStats: Reply = [200, { items: [], next_cursor: null, unreadable: 0 }];
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+it("loads lazily for a Viewer, keeps an empty page's cursor, and separates commit counts", async () => {
+  const { requested } = setup((url) =>
+    url.pathname === PR
+      ? [200, url.searchParams.has("after") ? page([FIRST]) : page([], "A", "next+page")]
+      : [
+          200,
+          {
+            items: [
+              { v: 1, sha: SHA, added: 3, removed: 2, raw_added: 13, raw_removed: 12, files: 4 },
+            ],
+            next_cursor: null,
+            unreadable: 1,
+          },
+        ],
+  );
+  expect(requested).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  const dialog = await screen.findByRole("dialog", { name: "Recorded PR metrics · Beta" });
+  fireEvent.click(await within(dialog).findByRole("button", { name: "Load more PRs" }));
+  expect(await within(dialog).findByRole("link", { name: /example\/repo #7/ })).toHaveAttribute(
+    "href",
+    FIRST,
+  );
+  expect(dialog).toHaveTextContent("1 visible PR loaded");
+  expect(dialog).not.toHaveTextContent("999");
+  expect(dialog).toHaveTextContent("Recorded merge: Date unavailable · 25 linked tickets");
+  expect(dialog).not.toHaveTextContent("1970");
+  expect(within(dialog).queryByRole("button", { name: "Rebuild PR list" })).toBeNull();
+  const table = within(dialog).getByRole("table", { name: "Commit line counts" });
+  expect(table).toHaveTextContent("Raw added");
+  expect(within(table).getByRole("row", { name: /aaaaaaaaaaaa 3 2 13 12 4/ })).toBeInTheDocument();
+  expect(dialog).toHaveTextContent("independent of individual PRs");
+  expect(dialog).toHaveTextContent("Some commit reports could not be read");
+  expect(requested.filter(({ path }) => path.startsWith(PR))).toEqual([
+    { path: `${PR}?limit=50`, method: "GET" },
+    { path: `${PR}?after=next%2Bpage&limit=50`, method: "GET" },
+  ]);
+  expect(requested.filter(({ path }) => path.startsWith(STATS))).toHaveLength(1);
+});
+
+it("discards both generations and the old cursor, then explicitly restarts at page one", async () => {
+  let restarted = false;
+  const { requested } = setup((url) => {
+    if (url.pathname !== PR) return emptyStats;
+    if (restarted) return [200, page([SECOND], "B")];
+    return [
+      200,
+      url.searchParams.has("after")
+        ? page([SECOND], "B", "unsafe-next")
+        : page([FIRST], "A", "old-cursor"),
+    ];
+  });
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  expect(await screen.findByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Load more PRs" }));
+  expect(await screen.findByText(/The recorded PR list changed while loading/)).toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: /example\/repo/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Load more PRs" })).toBeNull();
+  const reads = requested.length;
+  await act(async () => {});
+  expect(requested).toHaveLength(reads);
+  restarted = true;
+  fireEvent.click(screen.getByRole("button", { name: "Reload PR list" }));
+  expect(await screen.findByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: /example\/repo #7/ })).toBeNull();
+  expect(requested.at(-1)?.path).toBe(`${PR}?limit=50`);
+  expect(requested.some(({ path }) => path.includes("unsafe-next"))).toBe(false);
+});
+
+it.each([null, { complete: false, generation: "A" }, { complete: true }])(
+  "withholds an unproven snapshot without polling or exposing its next cursor: %j",
+  async (refresh) => {
+    const { requested } = setup((url) =>
+      url.pathname === PR ? [200, { ...page([FIRST], "A", "hidden"), refresh }] : emptyStats,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+    expect(
+      await screen.findByText(/The recorded PR list is incomplete or unavailable/),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Load more PRs" })).toBeNull();
+    await act(async () => {});
+    expect(requested).toHaveLength(2);
+  },
+);
+
+it.each([401, 403, 404])(
+  "hides cached content and the trigger after a %i read refusal",
+  async (status) => {
+    const { client } = setup(
+      (url) =>
+        url.pathname === PR
+          ? [status, { error: { code: "forbidden", message: "Unavailable" } }]
+          : emptyStats,
+      LEVEL_READ,
+      true,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+    expect(await screen.findByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.mergedPrs(PROJECT), exact: true });
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.queryByRole("button", { name: "PR metrics · Beta" })).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+  },
+);
+
+it("retains a successful list on a transient failure and reloads explicitly", async () => {
+  let failed = true;
+  const { client } = setup(
+    (url) =>
+      url.pathname === PR
+        ? failed
+          ? [503, { error: { message: "Retry later" } }]
+          : [200, page([SECOND])]
+        : emptyStats,
+    LEVEL_READ,
+    true,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: factoryKeys.mergedPrs(PROJECT), exact: true });
+  });
+  expect(await screen.findByText(/Could not update the PR list/)).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
+  failed = false;
+  fireEvent.click(screen.getByRole("button", { name: "Retry PR list" }));
+  expect(await screen.findByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: /example\/repo #7/ })).toBeNull();
+});
+
+it("rechecks the marker after a refused rebuild, then lets an Editor retry", async () => {
+  let attempts = 0;
+  const { requested } = setup((url, method) => {
+    if (method === "POST") {
+      attempts += 1;
+      return attempts === 1
+        ? [503, { error: { message: "Interrupted" } }]
+        : [200, page([], "B").refresh];
+    }
+    if (url.pathname !== PR) return emptyStats;
+    return [
+      200,
+      attempts === 0
+        ? page([FIRST])
+        : attempts === 1
+          ? { ...page([FIRST]), refresh: { complete: false, generation: "B" } }
+          : page([SECOND], "B"),
+    ];
+  }, LEVEL_EDIT);
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await screen.findByRole("link", { name: /example\/repo #7/ });
+  fireEvent.click(screen.getByRole("button", { name: "Rebuild PR list" }));
+  expect(await screen.findByText(/Could not rebuild the PR list/)).toBeInTheDocument();
+  expect(
+    await screen.findByText(/The recorded PR list is incomplete or unavailable/),
+  ).toBeInTheDocument();
+  expect(screen.queryByRole("link")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Rebuild PR list" }));
+  expect(await screen.findByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: /example\/repo #7/ })).toBeNull();
+  expect(requested.filter(({ method }) => method === "POST")).toEqual([
+    { path: `${PR}/refresh`, method: "POST" },
+    { path: `${PR}/refresh`, method: "POST" },
+  ]);
+});

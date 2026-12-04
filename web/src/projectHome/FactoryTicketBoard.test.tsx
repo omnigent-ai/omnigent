@@ -717,6 +717,7 @@ describe("Factory project spend", () => {
       expect(screen.queryByText(/spend/i)).toBeNull();
       expect(recorded.some(({ path }) => path.includes("/telemetry"))).toBe(false);
       expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "PR metrics · Beta" })).toBeNull();
     },
   );
 

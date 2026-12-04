@@ -9,6 +9,9 @@ import {
   listCellTickets,
   listTicketEvents,
   listTicketLanes,
+  listFactoryMergedPrs,
+  listFactoryLineStats,
+  rebuildFactoryMergedPrs,
   searchTickets,
   ticketGroupings,
   type FactorySettings,
@@ -18,6 +21,19 @@ import { authenticatedFetch } from "./identity";
 vi.mock("./identity", () => ({ authenticatedFetch: vi.fn() }));
 
 afterEach(() => vi.resetAllMocks());
+
+it("encodes metric cursors, forwards cancellation and rebuilds only through the POST route", async () => {
+  vi.mocked(authenticatedFetch).mockImplementation(() => Promise.resolve(new Response("{}")));
+  const { signal } = new AbortController();
+  await listFactoryMergedPrs("project/name", "next+page", signal);
+  await listFactoryLineStats("project/name", "next+page", signal);
+  await rebuildFactoryMergedPrs("project/name");
+  expect(vi.mocked(authenticatedFetch).mock.calls).toEqual([
+    ["/v1/projects/project%2Fname/factory/beta/merged-prs?after=next%2Bpage&limit=50", { signal }],
+    ["/v1/projects/project%2Fname/factory/beta/line-stats?after=next%2Bpage&limit=50", { signal }],
+    ["/v1/projects/project%2Fname/factory/beta/merged-prs/refresh", { method: "POST" }],
+  ]);
+});
 
 it("requests project telemetry with its bounded UTC window", async () => {
   const telemetry = { object: "project.telemetry", counts: {} };
