@@ -5695,9 +5695,13 @@ def register_core_routes(
                 )
             if not (continue_source and origin.source.id == source.id):
                 refuse_capped_source(origin.source, "start other sessions")
-        # A runner's own request counts as its capped session's, if it hosts one, so
-        # it may only continue a session it hosts.
-        if not (continue_source and hosted_by_requesting_runner(request, source)):
+        # A continuation may bypass runner attribution only when its destination
+        # keeps a stored cap. An uncapped destination could run with more authority.
+        if not (
+            continue_source
+            and has_level_cap(source.labels)
+            and hosted_by_requesting_runner(request, source)
+        ):
             await refuse_capped_runner(
                 request, conversation_store, "start other sessions", owner_id=user_id
             )

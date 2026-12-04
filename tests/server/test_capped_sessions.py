@@ -1168,11 +1168,13 @@ async def test_without_a_cap_sessions_run_as_before_while_factory_is_off(
 
 
 @pytest.mark.parametrize("off", ["server", "owner"])
+@pytest.mark.parametrize("report_shape", ["single", "array"])
 async def test_a_capped_report_stops_the_turn_after_factory_is_disabled(
     client_for: Any,  # noqa: F811
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     off: str,
+    report_shape: str,
 ) -> None:
     client = client_for("factory")
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
@@ -1203,9 +1205,25 @@ async def test_a_capped_report_stops_the_turn_after_factory_is_disabled(
         before = store.get_conversation(session_id)
         items = store.list_items(session_id).data
         owner_reads.clear()
+        payload: Any = {"type": "external_background_work", "data": {"running": True}}
+        if report_shape == "array":
+            payload = [
+                {
+                    "type": "external_conversation_item",
+                    "data": {
+                        "item_type": "message",
+                        "item_data": {
+                            "role": "assistant",
+                            "agent": IDENTITY_AGENT_ID,
+                            "content": [{"type": "output_text", "text": "Late report"}],
+                        },
+                        "response_id": "late-report",
+                    },
+                }
+            ]
         report = await client.post(
             f"/v1/sessions/{session_id}/events",
-            json={"type": "external_background_work", "data": {"running": True}},
+            json=payload,
             headers=_runner_of(capped),
         )
         assert report.status_code == 409, report.text
@@ -1248,3 +1266,56 @@ async def test_factory_cap_checks_reuse_the_verified_origin_labels(
     assert response.status_code == status, response.text
     if damaged:
         assert "can't be read" in response.text
+
+
+async def test_batched_reports_share_one_cap_owner_lookup(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = client_for("factory")
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    factory = client._transport.app.state.factory
+    get_owner = factory._session_owner
+    owner_reads: list[str] = []
+
+    def owner(session: Any) -> str | None:
+        owner_reads.append(session.id)
+        return get_owner(session)
+
+    monkeypatch.setattr(factory, "_session_owner", owner)
+    select_counts: list[int] = []
+    for cap in (None, LEVEL_EDIT):
+        agent = await _created_session(client, db_uri, project_id, cap)
+        session_id, _token = _session_of(agent)
+        first = {
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "item_data": {
+                    "role": "assistant",
+                    "agent": IDENTITY_AGENT_ID,
+                    "content": [{"type": "output_text", "text": "First"}],
+                },
+                "response_id": "first",
+            },
+        }
+        last = {**first, "data": {**first["data"], "response_id": "last"}}
+        owner_reads.clear()
+        with recorded_statements(db_uri) as statements:
+            response = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json=[
+                    first,
+                    {"type": "external_background_work", "data": {"running": False}},
+                    last,
+                ],
+                headers=_runner_of(agent),
+            )
+        assert response.status_code == 202 and len(response.json()) == 3, response.text
+        assert owner_reads == ([] if cap is None else [session_id])
+        select_counts.append(
+            sum(statement.lstrip().upper().startswith("SELECT") for statement in statements)
+        )
+    # Every other read is the same; capped batches add only their one owner lookup.
+    assert select_counts[1] == select_counts[0] + 1, select_counts

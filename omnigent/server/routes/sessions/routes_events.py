@@ -1268,6 +1268,24 @@ def register_events_routes(
         )
         return {"admitted": admitted}
 
+    async def _refuse_unrunnable_capped_session(
+        request: Request | _RunnerEventContext | StartupInputContext,
+        conv: Conversation,
+        checked_caps: set[str] | None = None,
+    ) -> None:
+        if not has_level_cap(conv.labels) or (
+            checked_caps is not None and conv.id in checked_caps
+        ):
+            return
+        try:
+            await refuse_running_capped_session(getattr(request.app.state, "factory", None), conv)
+        except OmnigentError:
+            # Stop the live turn before refusing its report or input.
+            await _stop_session_via_runner(conv.id, runner_router)
+            raise
+        if checked_caps is not None:
+            checked_caps.add(conv.id)
+
     @event_router.post(
         "/sessions/{session_id}/events",
         # Internal event ingestion — hidden from the public API reference.
@@ -1314,6 +1332,7 @@ def register_events_routes(
                 # per-append overhead outlasts that. Each run of batchable entries is
                 # authorized once and appended in one store call; every other entry
                 # keeps the per-entry path, in order.
+                checked_caps: set[str] = set()
                 acks: list[dict[str, bool | str]] = []
                 for batchable, run in itertools.groupby(body, key=_is_batchable_external_item):
                     if not batchable:
@@ -1327,10 +1346,14 @@ def register_events_routes(
                                     if event.type in _IN_FLIGHT_EVENT_TYPES
                                     else None,
                                     scope_checked=True,
+                                    checked_caps=checked_caps,
                                 )
                             )
                         continue
-                    await _authorized_conversation(request, session_id, external_transcript=True)
+                    _, conv = await _authorized_conversation(
+                        request, session_id, external_transcript=True
+                    )
+                    await _refuse_unrunnable_capped_session(request, conv, checked_caps)
                     add_audit_attrs(event_type=_EXTERNAL_CONVERSATION_ITEM_TYPE)
                     item_ids = await _persist_external_conversation_items(
                         session_id, list(run), conversation_store
@@ -1359,6 +1382,7 @@ def register_events_routes(
         if len(batch.events) > 32 or len(encode_frame(batch).encode("utf-8")) > 256 * 1024:
             return EventAckFrame(batch.id, 0, "event batch exceeds count or size limit")
         request = _RunnerEventContext(app, headers, owner, runner_id)
+        checked_caps: set[str] = set()
         for index, payload in enumerate(batch.events):
             event_type = payload.get("type")
             if event_type not in _RUNNER_EVENT_TYPES:
@@ -1369,7 +1393,7 @@ def register_events_routes(
                     return EventAckFrame(batch.id, index, "source_id required for tunnel replay")
             try:
                 body = SessionEventInput.model_validate(payload)
-                await _post_event_impl(request, batch.session_id, body)
+                await _post_event_impl(request, batch.session_id, body, checked_caps=checked_caps)
             except _RunnerNotBoundError:
                 # The session moved to another runner, which mirrors its own
                 # transcript. Acknowledge this runner's late events as handled:
@@ -1524,6 +1548,7 @@ def register_events_routes(
         in_flight: contextlib.ExitStack | None = None,
         *,
         scope_checked: bool = False,
+        checked_caps: set[str] | None = None,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -1631,16 +1656,8 @@ def register_events_routes(
         )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
-        if body.type not in _STOPPING_EVENT_TYPES and has_level_cap(conv.labels):
-            try:
-                await refuse_running_capped_session(
-                    getattr(request.app.state, "factory", None), conv
-                )
-            except OmnigentError:
-                # Stop the live turn before refusing this report or input. The
-                # runner stop path surfaces a failure to stop rather than hiding it.
-                await _stop_session_via_runner(session_id, runner_router)
-                raise
+        if body.type not in _STOPPING_EVENT_TYPES:
+            await _refuse_unrunnable_capped_session(request, conv, checked_caps)
         if body.type in _CHILD_REGISTRATION_EVENT_TYPES:
             refuse_capped_source(conv, "start other sessions")
         starts_turn = (
@@ -1755,7 +1772,14 @@ def register_events_routes(
                 code=ErrorCode.FORBIDDEN,
             )
         elif isinstance(request, Request) and (
-            starts_turn
+            (
+                starts_turn
+                and not (
+                    body.type == _CLEAR_TYPE
+                    and has_level_cap(conv.labels)
+                    and hosted_by_requesting_runner(request, conv)
+                )
+            )
             or body.type in _CHILD_REGISTRATION_EVENT_TYPES
             or not hosted_by_requesting_runner(request, conv)
         ):

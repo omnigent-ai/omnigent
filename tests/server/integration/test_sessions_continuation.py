@@ -39,7 +39,7 @@ from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
-from omnigent.server.routes.sessions import routes_events
+from omnigent.server.routes.sessions import routes_core, routes_events
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.sharing_settings import DefaultPublicSessions
 from omnigent.server.startup_inputs import ManagedStartupInputs
@@ -53,6 +53,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.tools.browser_agent_tools import BROWSER_AGENT_TOOLS_LABEL
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.helpers import register_test_runner
 from tests.server.integration._session_continuation import (
@@ -1067,8 +1068,8 @@ async def test_a_capped_sessions_runner_continues_it_with_its_cap_and_tools_and_
     register_test_runner(app, runner_id, capabilities=[CAP_MCP_REGISTRY])
     try:
         source_id = await create_placed_session(client, store, runner_id=runner_id)
-        # Another session, on the shared live runner.
-        other_id = await create_placed_session(client, store)
+        other_id = await create_placed_session(client, store, runner_id=runner_id)
+        foreign_id = await create_placed_session(client, store)
         store.update_conversation(source_id, harness_override="claude-sdk")
         tool_labels = {
             FACTORY_MCP_SELECTION: "1",
@@ -1085,6 +1086,8 @@ async def test_a_capped_sessions_runner_continues_it_with_its_cap_and_tools_and_
         for refused in (
             await client.post(f"/v1/sessions/{other_id}/fork", json={}, headers=runner),
             await continue_session(client, store, other_id, command, headers=runner),
+            await client.post(f"/v1/sessions/{foreign_id}/fork", json={}, headers=runner),
+            await continue_session(client, store, foreign_id, command, headers=runner),
         ):
             assert refused.status_code == 403, refused.text
             assert "A session with a level cap can't" in refused.text
@@ -1097,7 +1100,7 @@ async def test_a_capped_sessions_runner_continues_it_with_its_cap_and_tools_and_
         new = store.get_conversation(continued.json()["session_id"])
         assert new is not None
         assert live_runner.superseded == [(source_id, new.id, command)]
-        assert new.labels.get(_TURN_LEVEL_CAP_LABEL) == str(LEVEL_EDIT)
+        assert new.labels.get(_TURN_LEVEL_CAP_LABEL) == source.labels[_TURN_LEVEL_CAP_LABEL]
         assert {key: new.labels.get(key) for key in tool_labels} == tool_labels
         assert (
             new.agent_id,
@@ -1118,6 +1121,95 @@ async def test_a_capped_sessions_runner_continues_it_with_its_cap_and_tools_and_
 
 
 @pytest.mark.parametrize("command", COMMANDS)
+async def test_an_uncapped_runner_continues_its_uncapped_session(
+    factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    app, client, live_runner = factory_app
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    store = SqlAlchemyConversationStore(db_uri)
+    token = f"runner-{uuid.uuid4().hex}"
+    runner_id = token_bound_runner_id(token)
+    register_test_runner(app, runner_id)
+    try:
+        source_id = await create_placed_session(client, store, runner_id=runner_id)
+        continued = await continue_session(
+            client, store, source_id, command, headers={RUNNER_TUNNEL_TOKEN_HEADER: token}
+        )
+        assert continued.status_code == (202 if command == "clear" else 200), continued.text
+        new = store.get_conversation(continued.json()["session_id"])
+        assert new is not None and _TURN_LEVEL_CAP_LABEL not in new.labels
+        assert live_runner.superseded == [(source_id, new.id, command)]
+    finally:
+        app.state.tunnel_registry.deregister(runner_id)
+
+
+@pytest.mark.parametrize("off", [None, "server", "owner"])
+async def test_rewind_checks_runner_overflow_only_while_factory_is_on(
+    factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    off: str | None,
+) -> None:
+    from omnigent.server import session_level_cap
+
+    app, client, live_runner = factory_app
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    store = SqlAlchemyConversationStore(db_uri)
+    token = f"runner-{uuid.uuid4().hex}"
+    runner_id = token_bound_runner_id(token)
+    register_test_runner(app, runner_id)
+    for _ in range(50):
+        store.create_conversation(conversation_id=uuid.uuid4().hex, runner_id=runner_id)
+    source_id = await create_placed_session(client, store, runner_id=runner_id)
+    before = _all_session_ids(db_uri)
+    if off == "server":
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    elif off == "owner":
+        monkeypatch.setattr(app.state.factory, "enabled_for", lambda _owner: False)
+    if off is not None:
+
+        def unexpected_lookup(*args: Any, **kwargs: Any) -> bool:
+            raise AssertionError("Factory-off rewind must not read runner bindings")
+
+        monkeypatch.setattr(session_level_cap, "_runner_hosts_capped_session", unexpected_lookup)
+    try:
+        with recorded_statements(db_uri) as statements:
+            response = await continue_session(
+                client, store, source_id, "rewind", headers={RUNNER_TUNNEL_TOKEN_HEADER: token}
+            )
+        if off is None:
+            assert response.status_code == 403, response.text
+            assert "A session with a level cap can't start other sessions" in response.text
+            assert _all_session_ids(db_uri) == before
+            assert live_runner.superseded == []
+            assert not orchestration._session_is_moving(source_id)
+        else:
+            assert response.status_code == 200, response.text
+            runner_reads = sum(sql.lstrip().upper().startswith("SELECT") for sql in statements)
+            control_id = await create_placed_session(client, store, runner_id=runner_id)
+            # The old bound-runner exemption skipped this helper entirely.
+            with monkeypatch.context() as patch:
+                patch.setattr(routes_core, "refuse_capped_runner", AsyncMock())
+                with recorded_statements(db_uri) as control_statements:
+                    control = await continue_session(
+                        client,
+                        store,
+                        control_id,
+                        "rewind",
+                        headers={RUNNER_TUNNEL_TOKEN_HEADER: token},
+                    )
+            assert control.status_code == 200, control.text
+            assert runner_reads == sum(
+                sql.lstrip().upper().startswith("SELECT") for sql in control_statements
+            )
+    finally:
+        app.state.tunnel_registry.deregister(runner_id)
+
+
+@pytest.mark.parametrize("command", COMMANDS)
 async def test_a_capped_session_doesnt_continue_while_factory_is_off(
     factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
     db_uri: str,
@@ -1125,7 +1217,7 @@ async def test_a_capped_session_doesnt_continue_while_factory_is_off(
     command: str,
 ) -> None:
     """Factory applies a session's cap, so while it's off a capped session doesn't
-    continue in a new one, and its runner isn't told anything. With Factory on again it
+    continue in a new one. A clear request stops its turn. With Factory on again it
     continues, with its cap."""
     from omnigent.server.session_level_cap import FACTORY_OFF_REFUSAL
 
@@ -1137,6 +1229,8 @@ async def test_a_capped_session_doesnt_continue_while_factory_is_off(
     store.set_labels(source_id, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
     before = _all_session_ids(db_uri)
     posts_before = len(live_runner.posts)
+    items_before = store.list_items(source_id).data
+    labels_before = store.get_conversation(source_id).labels
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
 
     refused = await continue_session(client, store, source_id, command)
@@ -1145,7 +1239,13 @@ async def test_a_capped_session_doesnt_continue_while_factory_is_off(
     assert FACTORY_OFF_REFUSAL in refused.text
     assert _all_session_ids(db_uri) == before
     assert live_runner.superseded == []
-    assert live_runner.posts[posts_before:] == []
+    assert live_runner.posts[posts_before:] == (
+        [(f"/v1/sessions/{source_id}/events", {"type": "stop_session"})]
+        if command == "clear"
+        else []
+    )
+    assert store.list_items(source_id).data == items_before
+    assert store.get_conversation(source_id).labels == labels_before
     assert not orchestration._session_is_moving(source_id)
 
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})

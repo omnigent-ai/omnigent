@@ -524,6 +524,15 @@ async def test_a_capped_session_and_its_runner_change_no_automation(
             assert saturated.status_code == 403 and refusal in saturated.text, saturated.text
             assert timezone_store.get_default_timezone("alice@example.com") == "America/Chicago"
         for headers in (agent, runner):
+            cancel_timer_id = timer_id
+            if not capped:
+                loop = await client.post(
+                    timer_url,
+                    json={"seconds": 7200, "repeat": True, "note": "Check CI", "origin": "loop"},
+                    headers=_headers(),
+                )
+                assert loop.status_code == 201, loop.text
+                loop_id = loop.json()["timer_id"]
             for method, url, body in (
                 ("POST", "/v1/scheduled-tasks", own_runs),
                 ("PATCH", task_url, {"state": "paused"}),
@@ -533,12 +542,40 @@ async def test_a_capped_session_and_its_runner_change_no_automation(
                 ("DELETE", f"{timer_url}/{timer_id}", None),
                 ("DELETE", f"{timer_url}?origin=loop", None),
             ):
+                if not capped and method == "DELETE" and "?" not in url:
+                    url = f"{timer_url}/{cancel_timer_id}"
                 response = await client.request(method, url, json=body, headers=headers)
                 if capped:
                     assert response.status_code == 403, (method, url, response.text)
                     assert refusal in response.text, response.text
+                    continue
+                expected_status = (
+                    202
+                    if url.endswith("/run")
+                    else (201 if method == "POST" and url == timer_url else 200)
+                )
+                assert response.status_code == expected_status, (method, url, response.text)
+                result = response.json()
+                if method == "POST" and url == "/v1/scheduled-tasks":
+                    assert timezone_store.get(result["id"]).session_id == source_id
+                elif method == "PATCH":
+                    assert timezone_store.get(made.json()["id"]).state == "paused"
+                elif url.endswith("/run"):
+                    assert result["triggered"] is True
+                    assert timezone_store.get_run(result["run_id"]) is not None
+                elif method == "PUT":
+                    assert timezone_store.get_default_timezone("alice@example.com") == "UTC"
+                elif method == "POST":
+                    cancel_timer_id = result["timer_id"]
+                    assert timezone_store.get(cancel_timer_id).state == "active"
                 else:
-                    assert refusal not in response.text, response.text
+                    cancelled_id = loop_id if "?" in url else cancel_timer_id
+                    assert result == {"timer_id": cancelled_id, "status": "cancelled"}
+                    assert timezone_store.get(cancelled_id) is None
+                    if "?" in url:
+                        assert not conversations.get_labels(
+                            source_id, ("omnigent.loop_timer.current",)
+                        )
         # sys_reminder_set, which only continues the session itself.
         async with httpx.AsyncClient(
             transport=transport, base_url="http://test", headers=runner
