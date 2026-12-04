@@ -2,6 +2,7 @@
 // when, its options as buttons, a way into the comment box, and the ask's evidence.
 // Answering posts an ordinary comment, which the server routes as the answer.
 
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { PlayIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -208,6 +209,70 @@ function Evidence({
   );
 }
 
+/** Markdown that opens with "Waiting on …:" on the question's first line, or above a list. */
+function askWithTitle(title: string, question: string): string {
+  const name = title.replace(/[\\`*_[\]<>#|~]/g, "\\$&");
+  const opensBlock = /^\s*(?:[-*+]\s|\d+[.)]\s|#{1,6}\s|>|```|~~~|\|)/.test(question);
+  return `${name}:${opensBlock ? "\n\n" : " "}${question}`;
+}
+
+/**
+ * Someone else's ask, in grey: three lines, then "Show more" opens the whole question in
+ * place, links and paragraphs included. A short ask shows no button.
+ */
+function WaitingOnAsk({ title, question }: { title: string; question: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const [clamped, setClamped] = useState(false);
+  const textRef = useRef<HTMLParagraphElement>(null);
+  const contentId = useId();
+  const summary = plain(question);
+  // Whether three lines cut the ask off, measured again as the panel resizes.
+  useLayoutEffect(() => {
+    const text = textRef.current;
+    if (!text || expanded) return;
+    const measure = () => setClamped(text.scrollHeight > text.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(text);
+    return () => observer.disconnect();
+  }, [summary, expanded]);
+  return (
+    <div
+      role="region"
+      aria-label="Decision needed"
+      data-testid="ticket-decision-waiting"
+      className="rounded-md bg-muted/60 px-3 py-2 text-sm text-muted-foreground"
+    >
+      <div id={contentId}>
+        {expanded ? (
+          <TicketMarkdown className="text-sm leading-relaxed text-muted-foreground">
+            {askWithTitle(title, question)}
+          </TicketMarkdown>
+        ) : (
+          // The clamp sits inside the padding, so no clipped line shows below it.
+          <p ref={textRef} className="line-clamp-3 leading-relaxed wrap-anywhere">
+            {title}: {summary}
+          </p>
+        )}
+      </div>
+      {(clamped || expanded) && (
+        <Button
+          type="button"
+          variant="link"
+          size="sm"
+          className="h-auto px-0 py-0.5 text-xs font-medium text-foreground/80 hover:text-foreground"
+          aria-controls={contentId}
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? "Show less" : "Show more"}
+        </Button>
+      )}
+    </div>
+  );
+}
+
 // A stable default, so the prop keeps its identity across renders.
 const NO_PENDING_SIGN_OFFS: TicketPendingSignOff[] = [];
 
@@ -265,16 +330,9 @@ export function TicketDecisionBox({
 
   if (whom?.kind !== "you") {
     if (!question || !whom) return null;
-    return (
-      <p
-        role="region"
-        aria-label="Decision needed"
-        data-testid="ticket-decision-waiting"
-        className="line-clamp-2 rounded-md bg-muted/60 px-3 py-2 text-sm text-muted-foreground"
-      >
-        {whom.title}: {plain(question)}
-      </p>
-    );
+    // The server's question stops at 500 characters; the ask's own comment has all of it.
+    const fullAsk = askText.replace(/!\[[^\]]*\]\([^)]*\)/g, "").trim();
+    return <WaitingOnAsk title={whom.title} question={fullAsk || question} />;
   }
 
   const isQuestion = waitingOn.ask_kind === "question";

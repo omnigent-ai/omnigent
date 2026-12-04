@@ -1,9 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as TicketsApi from "@/lib/projectTicketsApi";
-import type { TicketWaitingOn } from "@/lib/projectTicketsApi";
+import { listTicketEvents, type TicketWaitingOn } from "@/lib/projectTicketsApi";
 import {
   askEvidence,
   askRecommendation,
@@ -279,6 +279,92 @@ describe("TicketDecisionBox", () => {
       /^Waiting on .+: Should human reviewers get a note/,
     );
     expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("folds a long ask behind Show more, which opens the whole question in place", () => {
+    // jsdom has no layout: the three-line paragraph reports more text than it shows.
+    const clampedHeight = (element: HTMLElement, full: number) =>
+      element.classList.contains("line-clamp-3") ? full : 0;
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return clampedHeight(this, 120);
+    });
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return clampedHeight(this, 66);
+    });
+    const question = [
+      "Could you try one write with the new service principal?",
+      "",
+      "The [setup notes](https://example.com/logs-setup) list both grants. The gaps close on their own.",
+    ].join("\n");
+    renderBox("member@example.com", waiting({ question, ask_position: null }));
+    const box = screen.getByTestId("ticket-decision-waiting");
+    expect(box.querySelector(".line-clamp-3")).toHaveTextContent(
+      /^Waiting on .+: Could you try one write/,
+    );
+    expect(within(box).queryByRole("link")).toBeNull();
+    const more = within(box).getByRole("button", { name: "Show more" });
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(more);
+    expect(within(box).getByRole("link", { name: "setup notes" })).toHaveAttribute(
+      "href",
+      "https://example.com/logs-setup",
+    );
+    expect(box).toHaveTextContent(/^Waiting on .+: Could you try one write/);
+    expect(box).toHaveTextContent("The gaps close on their own.");
+    const less = within(box).getByRole("button", { name: "Show less" });
+    expect(less).toHaveAttribute("aria-expanded", "true");
+    expect(less).toHaveAttribute("aria-controls", box.firstElementChild!.id);
+    fireEvent.click(less);
+    expect(within(box).getByRole("button", { name: "Show more" })).toBeInTheDocument();
+    expect(within(box).queryByRole("link")).toBeNull();
+    vi.restoreAllMocks();
+  });
+
+  it("keeps a list-first ask's list when opened", () => {
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(120);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(66);
+    renderBox(
+      "member@example.com",
+      waiting({ question: "1. Ship it today\n2. Wait for the release", ask_position: null }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+    const box = screen.getByTestId("ticket-decision-waiting");
+    expect(box).toHaveTextContent(/^Waiting on [^:]+:/);
+    expect(
+      within(box)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Ship it today", "Wait for the release"]);
+    vi.restoreAllMocks();
+  });
+
+  it("reads the whole ask from its comment, past the server's 500 characters", async () => {
+    const long = `${"The overnight gaps matter. ".repeat(24)}The last line says what to do.`;
+    vi.mocked(listTicketEvents).mockResolvedValueOnce({
+      data: [
+        {
+          id: "e1",
+          ticket_id: "t1",
+          position: 4,
+          kind: "comment",
+          user_id: "owner@example.com",
+          session_id: null,
+          agent_id: null,
+          created_at: 1,
+          payload: { text: `${long}\n\n![Chart](/v1/projects/p/ticket-attachments/a/content)` },
+        },
+      ],
+      has_more: false,
+      last_position: 4,
+    });
+    renderBox("member@example.com", waiting({ question: long.slice(0, 500) }));
+    const box = screen.getByTestId("ticket-decision-waiting");
+    await waitFor(() => expect(box).toHaveTextContent("The last line says what to do."));
+    expect(within(box).queryByRole("img")).toBeNull();
   });
 
   it("stays hidden on an older server that sends no question", () => {
