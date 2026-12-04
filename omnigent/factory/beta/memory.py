@@ -65,7 +65,7 @@ class MemoryWrite(BaseModel):
         description=(
             "Replacement text, at most 16,384 UTF-8 bytes. The stored payload must also fit "
             "16,383 bytes, including encryption overhead. A write that exceeds either limit "
-            "is refused and keeps the previous entry (HTTP 409). Never save secrets."
+            "is refused and keeps the previous entry. Never save secrets."
         )
     )
 
