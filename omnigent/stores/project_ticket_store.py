@@ -649,19 +649,31 @@ def _copy_page(page: dict[str, Any]) -> dict[str, Any]:
     return {**page, "data": [dict(row) for row in page["data"]]}
 
 
-def _kept_lane(key: tuple[Any, ...], version: int) -> dict[str, Any] | None:
+def _kept_lane(
+    key: tuple[Any, ...],
+    version: int,
+    copy: Callable[[dict[str, Any]], dict[str, Any]] = _copy_page,
+) -> dict[str, Any] | None:
     with _lane_lock:
         kept = _lane_builds.get(key)
         if kept is None or kept[0] != version or kept[1] <= time.monotonic():
             return None
         _lane_builds.move_to_end(key)
         page = kept[2]
-    return _copy_page(page)
+    return copy(page)
 
 
-def _keep_lane(key: tuple[Any, ...], version: int, page: dict[str, Any]) -> None:
-    """Keep *page* for other members unless a ticket write landed while it was built."""
-    kept = _copy_page(page)
+def _keep_lane(
+    key: tuple[Any, ...],
+    version: int,
+    page: dict[str, Any],
+    copy: Callable[[dict[str, Any]], dict[str, Any]] = _copy_page,
+) -> None:
+    """Keep *page* for other members unless a ticket write landed while it was built.
+
+    *key* starts with the workspace and project ids; *copy* gives callers their own copy.
+    """
+    kept = copy(page)
     with _lane_lock:
         if _ticket_versions.get((key[0], key[1]), 0) != version:
             return
@@ -2528,42 +2540,62 @@ class ProjectTicketStore:
         :param include_responses: False skips the label scan behind ``needs_response_count``,
             leaving only the indexed creation fields.
         """
+        workspace_id = current_workspace_id()
+        # Read before the transaction starts, as for lanes: a write committed after this
+        # either shows in the scan or changes the version, and the scan isn't kept.
+        version = _ticket_version(workspace_id, _identifier(project_id))
         with self._session("ticket_response_summary") as session:
+            # The caller's own access is checked on every read, kept scan or not.
             project = self._project(session, project_id, user_id)
             in_project = (
                 SqlProjectTicket.workspace_id == project.workspace_id,
                 SqlProjectTicket.project_id == project.id,
             )
-            newest_first = (SqlProjectTicket.created_at.desc(), SqlProjectTicket.id.desc())
-            summary: dict[str, Any] = {}
-            if include_responses:
+
+            def scan() -> dict[str, Any]:
                 # Labels are encrypted; bound the read to the newest tickets and report
-                # partial counts.
+                # partial counts. Without responses, only the indexed creation times.
+                columns = (SqlProjectTicket.created_at,) + (
+                    (SqlProjectTicket.labels,) if include_responses else ()
+                )
                 rows = session.execute(
-                    select(SqlProjectTicket.labels, SqlProjectTicket.created_at)
+                    select(*columns)
                     .where(*in_project)
-                    .order_by(*newest_first)
+                    .order_by(SqlProjectTicket.created_at.desc(), SqlProjectTicket.id.desc())
                     .limit(TICKET_SUMMARY_SCAN_MAX + 1)
                 ).all()
-                summary["needs_response_count"] = sum(
-                    any(label.get("key") == "needs-human" for label in row.labels)
-                    for row in rows[:TICKET_SUMMARY_SCAN_MAX]
-                )
-                summary["is_complete"] = len(rows) <= TICKET_SUMMARY_SCAN_MAX
-                summary["latest_created_at"] = rows[0].created_at if rows else None
-            else:
-                summary["latest_created_at"] = session.scalar(
-                    select(SqlProjectTicket.created_at)
-                    .where(*in_project)
-                    .order_by(*newest_first)
-                    .limit(1)
-                )
+                scanned: dict[str, Any] = {"created_ats": tuple(row.created_at for row in rows)}
+                if include_responses:
+                    scanned["needs_response_count"] = sum(
+                        any(label.get("key") == "needs-human" for label in row.labels)
+                        for row in rows[:TICKET_SUMMARY_SCAN_MAX]
+                    )
+                return scanned
+
+            # The scan is the same for every member, so one serves them all until a write.
+            key = (workspace_id, project.id, "summary", include_responses)
+            scanned = _kept_lane(key, version, dict)
+            if scanned is None:
+                scanned = _lane_flights.run((key, version), scan)
+                _keep_lane(key, version, scanned, dict)
+            created_ats: tuple[int, ...] = scanned["created_ats"]
+            complete = len(created_ats) <= TICKET_SUMMARY_SCAN_MAX
+            summary: dict[str, Any] = {}
+            if include_responses:
+                summary["needs_response_count"] = scanned["needs_response_count"]
+                summary["is_complete"] = complete
+            summary["latest_created_at"] = created_ats[0] if created_ats else None
             if created_after is not None:
-                summary["created_after_count"] = session.scalar(
-                    select(func.count())
-                    .select_from(SqlProjectTicket)
-                    .where(*in_project, SqlProjectTicket.created_at > created_after)
-                )
+                if complete or created_after >= created_ats[-1]:
+                    # Tickets past the scan were created at or before its oldest.
+                    count = sum(1 for created_at in created_ats if created_at > created_after)
+                else:
+                    count = session.scalar(
+                        select(func.count())
+                        .select_from(SqlProjectTicket)
+                        .where(*in_project, SqlProjectTicket.created_at > created_after)
+                    )
+                summary["created_after_count"] = count
             return summary
 
     def session_tickets(

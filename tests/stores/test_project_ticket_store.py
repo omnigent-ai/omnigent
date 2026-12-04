@@ -620,6 +620,74 @@ def test_summary_reports_ticket_creation_for_new_ticket_badges(board, monkeypatc
     }
 
 
+def test_members_share_one_summary_scan_until_a_ticket_write(board, monkeypatch):
+    """One scan serves every member; access and each person's 'since' count stay their own."""
+    tickets, projects, project = board
+    projects.add_share(project.id, "carol", user_id="alice")
+    alice = TicketActor("alice")
+    flagged = None
+    for created_at in (100, 200, 300):
+        monkeypatch.setattr(project_ticket_store, "now_epoch", lambda value=created_at: value)
+        labels = [{"key": "needs-human"}] if created_at == 200 else []
+        made = tickets.create(
+            project.id, CreateTicket(title=str(created_at), labels=labels), alice
+        )
+        flagged = made if labels else flagged
+    builds: list[object] = []
+    real_run = project_ticket_store._lane_flights.run
+    monkeypatch.setattr(
+        project_ticket_store._lane_flights,
+        "run",
+        lambda key, build: builds.append(key) or real_run(key, build),
+    )
+
+    owner = tickets.summary(project.id, user_id="alice", created_after=150)
+    member = tickets.summary(project.id, user_id="carol", created_after=250)
+    assert owner == {
+        "needs_response_count": 1,
+        "is_complete": True,
+        "latest_created_at": 300,
+        "created_after_count": 2,
+    }
+    assert member == {**owner, "created_after_count": 1}
+    assert len(builds) == 1
+    # Without responses it's a scan of its own, also shared.
+    for user_id in ("alice", "carol"):
+        assert tickets.summary(
+            project.id, user_id=user_id, created_after=0, include_responses=False
+        ) == {"latest_created_at": 300, "created_after_count": 3}
+    assert len(builds) == 2
+
+    # A label change is a ticket write: the next read is scanned again and shows it.
+    assert flagged is not None
+    tickets.update(project.id, flagged["id"], UpdateTicket(labels=[]), alice)
+    assert tickets.summary(project.id, user_id="carol")["needs_response_count"] == 0
+    assert len(builds) == 3
+    # A removed member is refused at once, though the scan is kept.
+    projects.remove_share(project.id, "carol", user_id="alice")
+    with pytest.raises(OmnigentError):
+        tickets.summary(project.id, user_id="carol")
+    assert tickets.summary(project.id, user_id="alice")["needs_response_count"] == 0
+    assert len(builds) == 3
+
+
+def test_a_since_count_past_the_scanned_tickets_still_counts_them_all(board, monkeypatch):
+    """When the scan stops short, an older 'since' is counted by the database instead."""
+    tickets, _, project = board
+    for created_at in (100, 200, 300):
+        monkeypatch.setattr(project_ticket_store, "now_epoch", lambda value=created_at: value)
+        tickets.create(project.id, CreateTicket(title=str(created_at)), TicketActor("alice"))
+    monkeypatch.setattr(project_ticket_store, "TICKET_SUMMARY_SCAN_MAX", 2)
+    for responses in (True, False):
+        counts = {
+            since: tickets.summary(
+                project.id, user_id="alice", created_after=since, include_responses=responses
+            )["created_after_count"]
+            for since in (0, 100, 150, 200, 250, 300)
+        }
+        assert counts == {0: 3, 100: 2, 150: 2, 200: 1, 250: 1, 300: 0}
+
+
 def test_activity_sessions_are_scoped_bounded_indexed_reads(board, db_uri, monkeypatch):
     tickets, projects, project = board
     actor = TicketActor("alice")
