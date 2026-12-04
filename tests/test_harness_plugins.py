@@ -278,6 +278,23 @@ def test_community_native_harness_rejects_duplicate_identity_values_within_contr
     assert "foo-native" not in hp.valid_harnesses()
 
 
+@pytest.mark.parametrize("registry_field", ("valid_harnesses", "native_harnesses"))
+def test_community_native_harness_rejects_undeclared_agent_harness(
+    monkeypatch: pytest.MonkeyPatch,
+    registry_field: str,
+) -> None:
+    def _contribution() -> hp.HarnessContribution:
+        contribution = _foo_native_contribution(provider=_foo_native_provider())
+        return dataclasses.replace(contribution, **{registry_field: frozenset()})
+
+    _install_entry_points(monkeypatch, _EntryPoint("foo", _contribution))
+
+    state = hp.plugin_state()
+    assert "foo" in state.load_errors
+    assert f"is missing from: ['{registry_field}']" in state.load_errors["foo"]
+    assert hp.native_provider_for_key("foo") is None
+
+
 @pytest.mark.parametrize(
     "hook",
     (
