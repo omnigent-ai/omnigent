@@ -1,3 +1,4 @@
+import { UploadIcon } from "lucide-react";
 import { useRef } from "react";
 import {
   useMutation,
@@ -83,10 +84,12 @@ export function ProjectFileUpload({
   projectId,
   ticketId,
   folder = "",
+  label = "Upload file",
 }: {
   projectId: string;
   ticketId?: string;
   folder?: string;
+  label?: string;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const client = useQueryClient();
@@ -107,7 +110,8 @@ export function ProjectFileUpload({
         disabled={upload.isPending}
         onClick={() => input.current?.click()}
       >
-        {upload.isPending ? "Uploading…" : "Upload file"}
+        <UploadIcon className="size-4" />
+        {upload.isPending ? "Uploading…" : label}
       </Button>
       <input
         ref={input}

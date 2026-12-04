@@ -24,6 +24,8 @@ import {
   useProjectComposerStore,
 } from "./ProjectHomeHeader";
 
+import { FactoryProjectFiles } from "./FactoryProjectFiles";
+
 const viewport = vi.hoisted(() => ({ phone: false }));
 vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => ({
   ...(await importOriginal<typeof MobileViewportModule>()),
@@ -276,6 +278,7 @@ function renderHome(
     client?: QueryClient;
     factoryAvailable?: boolean;
     push?: boolean;
+    onFilesCoverChange?: (covered: boolean) => void;
   } = {},
 ) {
   const client =
@@ -299,6 +302,10 @@ function renderHome(
                   <>
                     <ProjectHomeHeaderActions projectName="Payments" />
                     <ProjectHomePage />
+                    <FactoryProjectFiles
+                      projectName="Payments"
+                      onPhoneCoverChange={options.onFilesCoverChange}
+                    />
                   </>
                 }
               />
@@ -610,7 +617,7 @@ describe("Factory project home gate", () => {
       expect(factoryRequests(recorded)).toEqual([]);
       expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
       expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
-      expect(screen.queryByRole("navigation", { name: "Project views" })).toBeNull();
+      expect(screen.queryByRole("navigation", { name: "Project tools" })).toBeNull();
       expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
       expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
     },
@@ -648,14 +655,16 @@ describe("Factory project home gate", () => {
       expect(within(panel).getByRole("button", { name: "Edit" })).toBeInTheDocument();
       fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
       fireEvent.click(
-        within(screen.getByRole("navigation", { name: "Project views" })).getByRole("button", {
+        within(screen.getByRole("navigation", { name: "Project tools" })).getByRole("button", {
           name: "Files",
         }),
       );
       expect(
         await screen.findByText("Files are not available on this server."),
       ).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "Upload file" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Upload" })).toBeNull();
+      expect(screen.queryByLabelText("Upload project file")).toBeNull();
+      expect(screen.queryByRole("button", { name: "New folder" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Retry files" })).toBeNull();
     },
   );
@@ -1933,13 +1942,122 @@ describe("Factory board cursor and draft handling", () => {
     expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
   });
 
+  it("resets Files drafts when the selected project identity changes with cached settings", async () => {
+    const replacement = "ccccccccccccccccdddddddddddddddd";
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        path.startsWith(`/v1/projects/${replacement}/`)
+          ? [200, path.endsWith("/summary") ? { stages: [] } : { data: [], next_cursor: null }]
+          : undefined,
+    });
+    const client = renderHome(true, "/projects/Payments?view=files");
+    fireEvent.click(await screen.findByRole("button", { name: "New folder" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "New folder name" }), {
+      target: { value: "Previous project draft" },
+    });
+    act(() => {
+      client.setQueryData(factoryKeys.settings(replacement), {
+        ...client.getQueryData<FactorySettings>(factoryKeys.settings(PROJECT_ID)),
+        project_id: replacement,
+      });
+      client.setQueryData(["projects"], [{ id: replacement, name: "Payments" }]);
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("textbox", { name: "New folder name" })).toBeNull(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "New folder" }));
+    expect(screen.getByRole("textbox", { name: "New folder name" })).toHaveValue("");
+  });
+
+  it.each([false, true])(
+    "keeps the board mounted when the Files tool opens and closes (phone=%s)",
+    async (phone) => {
+      viewport.phone = phone;
+      vi.mocked(useProjectFolderMenu).mockReturnValue({
+        actions: {
+          openRename: () => undefined,
+          openSettings: () => undefined,
+          openDelete: () => undefined,
+          onMenuOpen: () => undefined,
+          onMenuClose: () => undefined,
+          onCloseAutoFocus: () => undefined,
+        },
+        dialogs: null,
+      } as unknown as ReturnType<typeof useProjectFolderMenu>);
+      try {
+        let refuseSettings = false;
+        serve({
+          owned: true,
+          level: LEVEL_EDIT,
+          override: (_method, path) =>
+            refuseSettings && path === `/v1/projects/${PROJECT_ID}/factory`
+              ? [500, { error: { message: "Temporary settings failure" } }]
+              : undefined,
+        });
+        const cover = vi.fn();
+        const client = renderHome(true, undefined, { onFilesCoverChange: cover });
+        const board = await screen.findByTestId("factory-ticket-board");
+        board.scrollLeft = 96;
+        const tool = within(screen.getByRole("navigation", { name: "Project tools" })).getByRole(
+          "button",
+          { name: "Files" },
+        );
+        expect(screen.queryByRole("navigation", { name: "Project views" })).toBeNull();
+        expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
+        fireEvent.click(tool);
+        const panel = await screen.findByRole("complementary", { name: "Files" });
+        expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+        expect(board.closest("[hidden]") !== null).toBe(phone);
+        expect(tool).toHaveAttribute("aria-expanded", "true");
+        expect(cover).toHaveBeenLastCalledWith(phone);
+        expect(within(panel).getByRole("button", { name: "Upload" })).toBeInTheDocument();
+        expect(within(panel).getByRole("button", { name: "New folder" })).toBeInTheDocument();
+        await waitFor(() =>
+          expect(within(panel).getByRole("heading", { name: /Files/ })).toHaveFocus(),
+        );
+        fireEvent.click(within(panel).getByRole("button", { name: "New folder" }));
+        const draft = within(panel).getByRole("textbox", { name: "New folder name" });
+        fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
+        refuseSettings = true;
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+        });
+        expect(screen.getByRole("complementary", { name: "Files" })).toBe(panel);
+        expect(draft).toHaveValue("Keep during transient failure");
+        expect(draft).toBeInTheDocument();
+        refuseSettings = false;
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+        });
+        fireEvent.click(within(panel).getByRole("button", { name: "Close files" }));
+        expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+        expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+        expect(board.closest("[hidden]")).toBeNull();
+        expect(board.scrollLeft).toBe(96);
+        expect(tool).toHaveFocus();
+        expect(tool).toHaveAttribute("aria-expanded", "false");
+        expect(cover).toHaveBeenLastCalledWith(false);
+        expect(screen.getByTestId("location")).not.toHaveTextContent("view=files");
+        fireEvent.click(tool);
+        await screen.findByRole("complementary", { name: "Files" });
+        fireEvent.keyDown(document.body, { key: "Escape" });
+        expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+        expect(tool).toHaveFocus();
+      } finally {
+        viewport.phone = false;
+      }
+    },
+  );
+
   it("switches to Files while the session composer is open", async () => {
     serve({ owned: true, level: LEVEL_EDIT });
     useProjectComposerStore.getState().setOpen(true);
     renderHome(true);
     expect(await screen.findByTestId("project-floating-composer")).toBeInTheDocument();
     fireEvent.click(
-      within(await screen.findByRole("navigation", { name: "Project views" })).getByRole("button", {
+      within(await screen.findByRole("navigation", { name: "Project tools" })).getByRole("button", {
         name: "Files",
       }),
     );

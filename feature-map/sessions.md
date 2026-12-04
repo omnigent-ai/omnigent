@@ -223,7 +223,10 @@ the header menu), and each place is a separate entry point.
   Managers, the owner included, also get **Share** to list, grant and revoke
   Viewer, Editor and Manager access; the server refuses levels its sharing mode
   disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
-  **Files** (`?view=files`) lists project documents and folders; ticket detail
+  The right-side **Files** folder tool (`?view=files`) opens a closable panel
+  beside the board, with a loaded-file count, Upload, New folder and folder
+  navigation. Narrow screens cover the board while keeping it mounted; closing
+  Files restores the same board context. Ticket detail
   lists its attachment history, including unavailable deleted files. Viewers
   preview raster images, PDFs, Markdown and text or download files; Editors
   upload, move, delete and review them. HTML and SVG offer download only.

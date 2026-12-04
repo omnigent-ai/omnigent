@@ -154,10 +154,12 @@ describe("Factory files", () => {
       />,
     );
     expect(await screen.findByRole("button", { name: /Design notes/ })).toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("button", { name: /📁 design/ }));
-    expect(await screen.findByRole("button", { name: /📁 research/ })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Upload file" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Create folder" })).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: /Open folder design/ }));
+    expect(await screen.findByRole("button", { name: /Open folder research/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Upload" })).toBeNull();
+    expect(screen.queryByLabelText("Upload project file")).toBeNull();
+    expect(screen.queryByRole("button", { name: "New folder" })).toBeNull();
+
     expect(
       vi
         .mocked(authenticatedFetch)
@@ -181,7 +183,7 @@ describe("Factory files", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Load more files" }));
     expect(await screen.findByRole("button", { name: /Design notes/ })).toBeInTheDocument();
     fireEvent.click(await screen.findByRole("button", { name: "Load more folders" }));
-    expect(await screen.findByRole("button", { name: /📁 empty/ })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /Open folder empty/ })).toBeInTheDocument();
   });
 
   it("retries the failed continuation cursor without replacing loaded files", async () => {
@@ -242,7 +244,7 @@ describe("Factory files", () => {
       path === `${base}/files` && init?.method === "POST" ? pending : undefined,
     );
     show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
-    fireEvent.click(await screen.findByRole("button", { name: /📁 design/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Open folder design/ }));
     const upload = new File(["notes"], "notes.txt", { type: "text/plain" });
     fireEvent.change(screen.getByLabelText("Upload project file"), { target: { files: [upload] } });
     expect(await screen.findByRole("button", { name: "Uploading…" })).toBeDisabled();
@@ -273,7 +275,9 @@ describe("Factory files", () => {
     );
     await client.invalidateQueries({ queryKey: factoryKeys.files("project") });
     await waitFor(() => expect(screen.queryByRole("button", { name: /Design notes/ })).toBeNull());
-    expect(screen.queryByRole("button", { name: "Upload file" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Upload" })).toBeNull();
+    expect(screen.queryByLabelText("Upload project file")).toBeNull();
+    expect(screen.queryByRole("button", { name: "New folder" })).toBeNull();
   });
 
   it("hides an already loaded preview, comments and writes after permission is revoked", async () => {
@@ -366,13 +370,14 @@ describe("Factory files", () => {
       show(
         <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
       );
-      fireEvent.click(await screen.findByRole("button", { name: /📁 design/ }));
+      fireEvent.click(await screen.findByRole("button", { name: /Open folder design/ }));
       expect(
         screen.queryByText("Removing a folder placeholder keeps its files and subfolders."),
       ).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "New folder" }));
       fireEvent.change(screen.getByLabelText("New folder name"), { target: { value: "notes" } });
       fireEvent.click(screen.getByRole("button", { name: "Create folder" }));
-      fireEvent.click(await screen.findByRole("button", { name: /📁 notes/ }));
+      fireEvent.click(await screen.findByRole("button", { name: /Open folder notes/ }));
       fireEvent.click(screen.getByRole("button", { name: "Remove folder placeholder" }));
       await waitFor(() =>
         expect(
@@ -381,8 +386,8 @@ describe("Factory files", () => {
       );
       if (navigateAway) {
         fireEvent.click(screen.getByRole("button", { name: "Example" }));
-        fireEvent.click(screen.getByRole("button", { name: /📁 other/ }));
-        fireEvent.click(screen.getByRole("button", { name: /📁 nested/ }));
+        fireEvent.click(screen.getByRole("button", { name: /Open folder other/ }));
+        fireEvent.click(screen.getByRole("button", { name: /Open folder nested/ }));
       }
       finish();
       if (navigateAway) {
@@ -401,7 +406,9 @@ describe("Factory files", () => {
       }
       await waitFor(() => expect(screen.queryByRole("button", { name: /\/ notes/ })).toBeNull());
       expect(screen.getByRole("button", { name: /\/ design/ })).toBeInTheDocument();
-      expect(await screen.findByRole("button", { name: /📁 research/ })).toBeInTheDocument();
+      expect(
+        await screen.findByRole("button", { name: /Open folder research/ }),
+      ).toBeInTheDocument();
     },
   );
 

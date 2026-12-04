@@ -27,6 +27,7 @@ import {
   type ComponentProps,
   type CSSProperties,
   Suspense,
+  lazy,
   useCallback,
   useContext,
   useEffect,
@@ -278,6 +279,12 @@ import { useAdoptStartedSpaceSession } from "@/spaces/ui/useAdoptStartedSpaceSes
  * open as closable soft tabs in the rail's tab strip. The Agents tab only
  * appears once there's more than one agent (the root has at least one child).
  */
+
+const FactoryProjectFiles = lazy(() =>
+  import("@/projectHome/FactoryProjectFiles").then((module) => ({
+    default: module.FactoryProjectFiles,
+  })),
+);
 
 // `null` in panel state means Chat view, but an absent sessionStorage entry
 // means "use the configured default." Keep an explicit marker so choosing Chat
@@ -1142,6 +1149,8 @@ function AppShellImpl() {
   const projectKanban = useProjectKanbanEnabled();
   const projectHomeName =
     extensionId === undefined && projectKanban ? projectNameFromHomePath(location.pathname) : null;
+  const [projectFilesCover, setProjectFilesCover] = useState(false);
+  const projectPageCovered = projectHomeName !== null && projectFilesCover;
   // Beside a docked tablet sidebar the header is empty on plain pages, so they skip its clearance.
   const headerClearanceHidden =
     sideBySideSidebar && sidebarOpen && !conversationId && projectHomeName === null && !canvasMode;
@@ -3701,12 +3710,14 @@ function AppShellImpl() {
             renders inline in main (via MainTerminalView) and the
             workspace card stays visible alongside. */}
               <div
+                hidden={projectPageCovered}
                 data-workspace-panel-resizing={inlinePanelResizing || undefined}
                 data-workspace-panel-animate={rightPanelVisibilityAnimating || undefined}
                 // A session's chat floats as one pane; the panes view floats its own cards.
                 data-main-view={mainColumnView}
                 className={cn(
-                  "relative flex min-h-0 min-w-0 flex-1",
+                  "relative min-h-0 min-w-0 flex-1",
+                  projectPageCovered ? "hidden" : "flex",
                   panelOpen && !terminalFirst && "md:hidden",
                 )}
                 style={
@@ -4053,6 +4064,15 @@ function AppShellImpl() {
                   onSidebarOpenChange={setSidebarOpen}
                 />
               </div>
+
+              {projectHomeName !== null && (
+                <Suspense fallback={null}>
+                  <FactoryProjectFiles
+                    projectName={projectHomeName}
+                    onPhoneCoverChange={setProjectFilesCover}
+                  />
+                </Suspense>
+              )}
 
               {conversationId && workspacePanelMounted && tabsSidebar && mobileViewport && (
                 // The narrow layout's Workspace drawer, where the one tabs host moves; kept

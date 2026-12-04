@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { ChevronRightIcon, FolderIcon, FolderPlusIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -38,17 +39,25 @@ export function ProjectFilesView({
   projectName,
   canEdit,
   level,
+  onClose,
 }: {
   projectId: string;
   projectName: string;
   canEdit: boolean;
   level: number;
+  onClose?: () => void;
 }) {
   const [search] = useSearchParams();
   const replaceSearch = useReplaceSearchParams();
   const folder = search.get("folder") ?? "";
   const [fileId, setFileId] = useState<string | null>(null);
   const [newFolder, setNewFolder] = useState("");
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const panel = onClose !== undefined;
+  useEffect(() => {
+    if (panel) heading.current?.focus();
+  }, [panel]);
   const client = useQueryClient();
   const files = useInfiniteQuery({
     queryKey: factoryKeys.fileList(projectId),
@@ -96,96 +105,141 @@ export function ProjectFilesView({
       void refresh();
     },
   });
-  if (factoryFilesUnsupported(files.error) || factoryFilesUnsupported(folders.error)) {
-    return (
-      <section aria-label="Project files" className="p-4">
-        <p role="status" className="text-sm text-muted-foreground">
-          Files are not available on this server.
-        </p>
-      </section>
-    );
-  }
+  const unsupported =
+    factoryFilesUnsupported(files.error) || factoryFilesUnsupported(folders.error);
+  const writable = canEdit && !accessLost && !unsupported;
   return (
-    <section
-      aria-label="Project files"
-      className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-auto p-4"
-    >
-      <div className="flex flex-wrap items-center gap-2">
-        <Button variant="ghost" size="sm" onClick={() => changeFolder("")}>
-          {projectName}
-        </Button>
-        {folder
-          .split("/")
-          .filter(Boolean)
-          .map((part, index, parts) => (
-            <Button
-              key={parts.slice(0, index + 1).join("/")}
-              variant="ghost"
-              size="sm"
-              onClick={() => changeFolder(parts.slice(0, index + 1).join("/"))}
-            >
-              / {part}
-            </Button>
-          ))}
-        {canEdit && !accessLost && <ProjectFileUpload projectId={projectId} folder={folder} />}
-      </div>
-      {canEdit && !accessLost && (
-        <form
-          className="flex flex-wrap items-start gap-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (newFolder.trim()) create.mutate();
-          }}
-        >
-          <Input
-            aria-label="New folder name"
-            placeholder="New folder name"
-            value={newFolder}
-            onChange={(event) => setNewFolder(event.target.value)}
-            className="max-w-xs"
-          />
+    <section aria-label="Project files" className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <header className="flex min-h-[76px] shrink-0 flex-wrap items-center gap-2 border-b px-4 py-3 md:min-h-26 md:pt-8 md:pb-0">
+        <h2 ref={heading} tabIndex={-1} className="mr-auto text-base font-medium outline-none">
+          Files{" "}
+          {!accessLost && !unsupported && files.data && (
+            <>
+              <span aria-hidden="true" className="text-sm font-normal text-muted-foreground">
+                ({entries.length}
+                {files.hasNextPage ? "+" : ""})
+              </span>
+              <span className="sr-only">
+                {" "}
+                {entries.length}
+                {files.hasNextPage ? " or more" : ""} files loaded
+              </span>
+            </>
+          )}
+        </h2>
+        {writable && <ProjectFileUpload projectId={projectId} folder={folder} label="Upload" />}
+        {writable && (
           <Button
-            type="submit"
             size="sm"
             variant="outline"
-            disabled={!newFolder.trim() || create.isPending}
+            aria-label="New folder"
+            aria-expanded={creatingFolder}
+            onClick={() => setCreatingFolder(!creatingFolder)}
           >
-            Create folder
+            <FolderPlusIcon className="size-4" /> New
           </Button>
-          {folder && registered.includes(folder) && (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={remove.isPending}
-              onClick={() => remove.mutate(folder)}
-            >
-              Remove folder placeholder
-            </Button>
-          )}
-        </form>
-      )}
-      {canEdit && !accessLost && folder && registered.includes(folder) && (
-        <p className="text-xs text-muted-foreground">
-          Removing a folder placeholder keeps its files and subfolders.
+        )}
+        {onClose && (
+          <Button size="icon-sm" variant="ghost" aria-label="Close files" onClick={onClose}>
+            <XIcon className="size-4" />
+          </Button>
+        )}
+      </header>
+      {unsupported ? (
+        <p role="status" className="p-4 text-sm text-muted-foreground">
+          Files are not available on this server.
         </p>
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto p-4">
+          <nav aria-label="Folder path" className="flex flex-wrap items-center gap-1 text-sm">
+            <FolderIcon className="mr-1 size-4 text-muted-foreground" />
+            <Button variant="ghost" size="sm" onClick={() => changeFolder("")}>
+              {projectName}
+            </Button>
+            {folder
+              .split("/")
+              .filter(Boolean)
+              .map((part, index, parts) => (
+                <Button
+                  key={parts.slice(0, index + 1).join("/")}
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => changeFolder(parts.slice(0, index + 1).join("/"))}
+                >
+                  / {part}
+                </Button>
+              ))}
+          </nav>
+          {writable && creatingFolder && (
+            <form
+              className="flex flex-wrap items-start gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (newFolder.trim()) create.mutate();
+              }}
+            >
+              <Input
+                autoFocus
+                aria-label="New folder name"
+                placeholder="New folder name"
+                value={newFolder}
+                onChange={(event) => setNewFolder(event.target.value)}
+                className="max-w-xs"
+              />
+              <Button
+                type="submit"
+                size="sm"
+                variant="outline"
+                disabled={!newFolder.trim() || create.isPending}
+              >
+                Create folder
+              </Button>
+            </form>
+          )}
+          {writable && folder && registered.includes(folder) && (
+            <div className="flex flex-col items-start gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={remove.isPending}
+                onClick={() => remove.mutate(folder)}
+              >
+                Remove folder placeholder
+              </Button>
+              <p className="text-xs text-muted-foreground">
+                Removing a folder placeholder keeps its files and subfolders.
+              </p>
+            </div>
+          )}
+          {create.isError && <FileError error={create.error} />}
+          {remove.isError && <FileError error={remove.error} />}
+          <nav aria-label="Folders" className="divide-y rounded-lg border empty:hidden">
+            {children.map((path) => (
+              <button
+                key={path}
+                type="button"
+                aria-label={`Open folder ${path.slice(path.lastIndexOf("/") + 1)}`}
+                className="flex w-full items-center gap-3 p-3 text-left text-sm hover:bg-muted/50"
+                onClick={() => changeFolder(path)}
+              >
+                <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
+                <span className="min-w-0 flex-1 break-words">
+                  {path.slice(path.lastIndexOf("/") + 1)}
+                </span>
+                <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
+              </button>
+            ))}
+          </nav>
+          <FilePages query={folders} label="folders" />
+          {visible.length > 0 && <ProjectFileList files={visible} onOpen={setFileId} />}
+          {!files.isPending && !files.isError && visible.length === 0 && (
+            <p className="text-sm text-muted-foreground">No files loaded in this folder.</p>
+          )}
+          <FilePages query={files} label="files" />
+        </div>
       )}
-      {create.isError && <FileError error={create.error} />}
-      {remove.isError && <FileError error={remove.error} />}
-      <nav aria-label="Folders" className="flex flex-wrap gap-2">
-        {children.map((path) => (
-          <Button key={path} variant="outline" size="sm" onClick={() => changeFolder(path)}>
-            📁 {path.slice(path.lastIndexOf("/") + 1)}
-          </Button>
-        ))}
-      </nav>
-      <FilePages query={folders} label="folders" />
-      {visible.length > 0 && <ProjectFileList files={visible} onOpen={setFileId} />}
-      {!files.isPending && !files.isError && visible.length === 0 && (
-        <p className="text-sm text-muted-foreground">No files loaded in this folder.</p>
-      )}
-      <FilePages query={files} label="files" />
-      {fileId && !accessLost && (
+      {fileId && !accessLost && !unsupported && (
         <ProjectFileViewer
           key={fileId}
           projectId={projectId}
