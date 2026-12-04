@@ -34,6 +34,7 @@ from omnigent.factory.beta.store import (
     BetaStoreError,
     BetaValueTooLargeError,
     Doc,
+    Page,
     WorkerLease,
 )
 from omnigent.factory.project_settings import factory_settings
@@ -123,6 +124,19 @@ class MergedPrPage(BaseModel):
     next_cursor: str | None
     refresh: RefreshStatus | None
     unreadable: int
+
+
+class _MergedPrCursor(BaseModel):
+    """Resume from a visible key without exposing any filtered physical keys."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    v: Literal[1]
+    project: str = Field(pattern=r"^[0-9a-f]{32}$")
+    endpoint: Literal["merged-prs"]
+    generation: str = Field(pattern=r"^[0-9a-f]{32}$")
+    key: str | None = Field(pattern=r"^[0-9a-f]{32}$")
+    skip: int = Field(ge=0, le=DOC_KINDS["merged_prs"].cap)
 
 
 def canonical_pr_url(url: str) -> str:
@@ -398,6 +412,8 @@ def _writer(
     """Serialize reports and rebuilds across servers, with time left before lease expiry."""
     name, holder = f"pr-metrics:{project_id}", uuid.uuid4().hex
     store = runtime.beta
+    if not runtime.beta_open(project_id):
+        raise BetaStoreError("Factory is off for this project")
     with workspace_scope(DEFAULT_WORKSPACE_ID):
         if store.acquire_lease(name, holder, 300) is None:
             raise BetaRateLimitError(
@@ -622,18 +638,75 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         ``refresh.generation`` across all gathered pages. If it changes, or any page
         has missing or incomplete refresh metadata or no generation, discard all
         gathered pages and the cursor, then restart from page 1. Never present mixed
-        pages as one complete list. The server returns the document cursor and the
-        refresh marker for each request; it does not reject a stale cursor.
+        pages as one complete list. Continuations are bound to the project, endpoint
+        and refresh generation. A generation mismatch, malformed cursor or legacy raw
+        cursor is refused with HTTP 400 and error code ``invalid_input``; restart from
+        page 1. The cursor holds only the last visible key and a physical skip count,
+        bounded by the 2,000-document cap. A page may be empty with ``next_cursor``
+        set: keep paging. Each request scans at most that skip plus one bounded page.
+        With a missing or damaged refresh marker and more than one page of rows,
+        page 1 is refused with HTTP 400 and ``invalid_input``. Viewers must wait for
+        an Editor to refresh before paging.
         """
 
         def read() -> dict[str, Any]:
             store = request.app.state.factory.beta
             marker = store.get_doc(caller.project.id, "merged_prs_refresh", "refresh")
-            page = store.list_docs(
-                caller.project.id, "merged_prs", after=after, limit=limit, require_enabled=True
+            status = _refresh_status(marker)
+            generation = status.get("generation") if status is not None else None
+            position = None
+            if after is not None:
+                try:
+                    if len(after) > 512:
+                        raise ValueError("cursor is too long")
+                    position = _MergedPrCursor.model_validate_json(after)
+                except (ValueError, ValidationError) as exc:
+                    raise BetaStoreError("Malformed merged PR cursor") from exc
+                if (
+                    position.project != caller.project.id
+                    or position.generation != generation
+                    or status is None
+                    or status["complete"] is not True
+                ):
+                    raise BetaStoreError("Restart merged PR pagination from page 1")
+            anchor = position.key if position is not None else None
+            skipped = position.skip if position is not None else 0
+            physical_after = anchor.encode().hex() if anchor is not None else None
+            remaining = skipped
+            exhausted = False
+            while remaining:
+                prefix = store.list_docs(
+                    caller.project.id,
+                    "merged_prs",
+                    after=physical_after,
+                    limit=min(remaining, PAGE_MAX),
+                    require_enabled=True,
+                )
+                remaining -= len(prefix.raw_keys)
+                if prefix.next_cursor is None:
+                    # A forged offset may run past the end, but reveals no keys.
+                    exhausted = True
+                    break
+                physical_after = prefix.next_cursor
+            page = (
+                Page([])
+                if exhausted
+                else store.list_docs(
+                    caller.project.id,
+                    "merged_prs",
+                    after=physical_after,
+                    limit=limit,
+                    require_enabled=True,
+                )
             )
             latest = store.get_doc(caller.project.id, "merged_prs_refresh", "refresh")
-            status, latest_status = _refresh_status(marker), _refresh_status(latest)
+            latest_status = _refresh_status(latest)
+            if position is not None and (
+                latest_status is None
+                or latest_status.get("generation") != generation
+                or latest_status["complete"] is not True
+            ):
+                raise BetaStoreError("Restart merged PR pagination from page 1")
             if status is not None and status.get("complete") is True:
                 generation = status.get("generation")
                 # A marker without a generation cannot prove the page is unchanged.
@@ -657,9 +730,27 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     visible.append(item)
                 elif item["ticket_count"]:
                     visible.append({**item, "session_id": None})
+            visible_keys = {pr_key(item["url"]).encode() for item in visible}
+            for raw_key in page.raw_keys:
+                if raw_key in visible_keys:
+                    anchor, skipped = raw_key.decode(), 0
+                else:
+                    skipped += 1
+            next_cursor = None
+            if page.next_cursor is not None:
+                if generation is None:
+                    raise BetaStoreError("Refresh merged PRs before paging")
+                next_cursor = _MergedPrCursor(
+                    v=1,
+                    project=caller.project.id,
+                    endpoint="merged-prs",
+                    generation=generation,
+                    key=anchor,
+                    skip=skipped,
+                ).model_dump_json()
             return {
                 "items": visible,
-                "next_cursor": page.next_cursor,
+                "next_cursor": next_cursor,
                 "refresh": status,
                 "unreadable": unreadable,
             }

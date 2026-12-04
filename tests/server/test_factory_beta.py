@@ -1118,7 +1118,7 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
 ) -> None:
     from omnigent.factory import tickets
     from omnigent.factory.access import FactoryCaller
-    from omnigent.factory.beta.pr_metrics import _readable_sessions
+    from omnigent.factory.beta.pr_metrics import _readable_sessions, pr_key
     from omnigent.factory.ticket_store import EventActor
     from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC, SharingMode
     from tests.factory._beta_helpers import URL, _session
@@ -1221,20 +1221,110 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
         assert "conversation_labels.workspace_id =" in statement
         assert "conversation_labels.conversation_id IN (" in statement
         assert "conversation_labels.key IN (" in statement.replace('"', "").replace("`", "")
-    # A withheld row leaves a short page, with the physical document's cursor.
+    hidden_urls = list(
+        itertools.islice(
+            (
+                URL + str(number)
+                for number in range(20, 2_020)
+                if pr_key(URL + str(number)) < pr_key(ticket_url)
+            ),
+            2,
+        )
+    )
+    hidden_urls.append(
+        next(
+            URL + str(number)
+            for number in range(20, 2_020)
+            if pr_key(URL + str(number)) > pr_key(ticket_url)
+        )
+    )
+    assert len(hidden_urls) == 3
+    for url in hidden_urls:
+        _session(runtime, project, url, workspace="/home/alice", parent_conversation_id=root.id)
+    assert (await client.post(base + "/refresh")).json()["count"] == 5
+    stored = runtime.beta.list_docs(project, "merged_prs")
+    expected = (await client.get(base, headers=bob)).json()["items"]
+    hidden_keys = (
+        {pr_key(url) for url in [URL, *hidden_urls]} if mode == "restricted_read_only" else set()
+    )
+    # Empty pages keep advancing without disclosing any hidden physical key.
     pages = []
     cursor = None
+    tokens = []
+    empty_pages = 0
+    last_visible = None
+    skipped = 0
+    skipped_after_visible = False
     while True:
         params = {"limit": "1"}
         if cursor is not None:
             params["after"] = cursor
-        page = (await client.get(base, headers=bob, params=params)).json()
+        response = await client.get(base, headers=bob, params=params)
+        assert response.status_code == 200, response.json()
+        page = response.json()
         assert page["unreadable"] == 0
+        assert page["refresh"]["count"] == 5
         pages.extend(page["items"])
         cursor = page["next_cursor"]
+        if page["items"]:
+            last_visible, skipped = pr_key(page["items"][-1]["url"]), 0
+        else:
+            skipped += 1
+            empty_pages += 1
         if cursor is None:
             break
+        token = json.loads(cursor)
+        assert token == {
+            "v": 1,
+            "project": project,
+            "endpoint": "merged-prs",
+            "generation": page["refresh"]["generation"],
+            "key": last_visible,
+            "skip": skipped,
+        }
+        assert all(key not in cursor and key.encode().hex() not in cursor for key in hidden_keys)
+        tokens.append(token)
+        skipped_after_visible |= last_visible is not None and skipped > 0
+        assert len(tokens) < 5
     assert pages == expected
+    assert len(tokens) == 4
+    assert empty_pages == (4 if mode == "restricted_read_only" else 0)
+    assert skipped_after_visible is (mode == "restricted_read_only")
+    invalid_tokens = [
+        "not-a-cursor",
+        pr_key(ticket_url).encode().hex(),
+        json.dumps({**tokens[0], "project": "0" * 32}),
+        json.dumps({**tokens[0], "endpoint": "line-stats"}),
+        json.dumps({**tokens[0], "generation": "0" * 32}),
+        json.dumps({**tokens[0], "skip": 2_001}),
+        json.dumps({**tokens[0], "skip": -1}),
+        json.dumps({**tokens[0], "skip": True}),
+        json.dumps({**tokens[0], "key": "bad"}),
+        json.dumps({**tokens[0], "v": 2}),
+        json.dumps({**tokens[0], "unexpected": 1}),
+        json.dumps({key: value for key, value in tokens[0].items() if key != "generation"}),
+        "x" * 513,
+    ]
+    for invalid in invalid_tokens:
+        refused = await client.get(base, headers=bob, params={"after": invalid})
+        assert refused.status_code == 400
+        assert refused.json()["error"]["code"] == "invalid_input"
+    forged = await client.get(
+        base,
+        headers=bob,
+        params={
+            "after": json.dumps({**tokens[0], "skip": 2_000}),
+        },
+    )
+    assert forged.status_code == 200
+    assert forged.json()["items"] == [] and forged.json()["next_cursor"] is None
+    assert forged.json()["refresh"]["count"] == 5
+    # A real rebuild invalidates continuations even when the visible set is unchanged.
+    assert (await client.post(base + "/refresh")).json()["count"] == 5
+    refused = await client.get(base, headers=bob, params={"after": json.dumps(tokens[0])})
+    assert refused.status_code == 400
+    assert refused.json()["error"]["code"] == "invalid_input"
+    stored = runtime.beta.list_docs(project, "merged_prs")
     # A direct grant on the root permits reading its home-directory child.
     permissions.grant(BOB, root.id, LEVEL_READ)
     granted = (await client.get(base, headers=bob)).json()
@@ -1261,13 +1351,13 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
     other_url = URL + "9"
     other_session = _session(runtime, project, other_url, workspace="/home/bob")
     permissions.grant(BOB, other_session, LEVEL_OWNER)
-    assert (await client.post(base + "/refresh")).json()["count"] == 3
+    assert (await client.post(base + "/refresh")).json()["count"] == 6
     owner_read = (await client.get(base)).json()
-    expected_urls = {URL, ticket_url}
+    expected_urls = {URL, ticket_url, *hidden_urls}
     if mode == "on":
         expected_urls.add(other_url)
     assert {row["url"] for row in owner_read["items"]} == expected_urls
-    assert owner_read["unreadable"] == 0 and owner_read["refresh"]["count"] == 3
+    assert owner_read["unreadable"] == 0 and owner_read["refresh"]["count"] == 6
     assert permissions.list_for_sessions([other_session], user_id=ALICE)[other_session] == []
     assert (
         permissions.list_for_sessions([other_session], user_id=RESERVED_USER_PUBLIC)[other_session]
@@ -1380,14 +1470,42 @@ async def test_merged_pr_get_does_not_mark_a_partial_rebuild_complete(
         assert len(first_page["items"]) == 1 and first_page["next_cursor"]
         assert first_page["refresh"]["complete"] is True
         generation_a = first_page["refresh"]["generation"]
+        interrupted_scans: list[bool] = []
+
+        def pause_rebuild(*_args: Any, **_kwargs: Any) -> Any:
+            raise BetaRateLimitError(
+                "Rebuild paused after its pending marker", retry_after_seconds=1
+            )
+
+        def rebuild_during_continuation(*args: Any, **kwargs: Any) -> Any:
+            page = original_list(*args, **kwargs)
+            assert args[1] == "merged_prs"
+            interrupted_scans.append(True)
+            with monkeypatch.context() as patch:
+                patch.setattr(pr_metrics, "derive", pause_rebuild)
+                with pytest.raises(BetaRateLimitError, match="Rebuild paused"):
+                    pr_metrics.refresh(runtime, entity)
+            pending = original_get(project, "merged_prs_refresh", "refresh")
+            assert pending.payload["complete"] is False
+            assert pending.payload["generation"] != generation_a
+            return page
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "list_docs", rebuild_during_continuation)
+            interrupted_response = await client.get(
+                url, params={"after": first_page["next_cursor"]}
+            )
+        assert interrupted_scans == [True]
+        assert interrupted_response.status_code == 400
+        assert interrupted_response.json()["error"]["code"] == "invalid_input"
         _session(runtime, project, URL + "9")
         completed = await asyncio.to_thread(pr_metrics.refresh, runtime, entity)
         assert completed["complete"] is True and completed["generation"] != generation_a
         second_response = await client.get(url, params={"after": first_page["next_cursor"]})
-        assert second_response.status_code == 200
-        second_page = second_response.json()
-        assert second_page["items"]
-        assert first_page["items"][0]["url"] not in {item["url"] for item in second_page["items"]}
+        assert second_response.status_code == 400
+        assert second_response.json()["error"]["code"] == "invalid_input"
+        second_page = (await client.get(url)).json()
+        assert len(second_page["items"]) == 3
         assert second_page["refresh"]["complete"] is True
         assert second_page["refresh"]["generation"] == completed["generation"]
         assert second_page["refresh"]["generation"] != first_page["refresh"]["generation"]
