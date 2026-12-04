@@ -1002,9 +1002,29 @@ async def test_relay_executor_routes_through_omnigent_in_omnigent_mode(
                 assert stopped.status_code == 204, stopped.text
             finish_policy.set()
             assert await asyncio.wait_for(old_call, timeout=2) == {"origin_valid": False}
-            # A leftover generic interrupt marker cannot poison a new native request.
+            # Policy replies from the stopped turn stay invalid after new input binds.
             app.state.interrupted_sessions.add(session_id)
-            assert await executor("sys_session_compact", {}) == {"origin_valid": True}
+            assert await executor("sys_session_compact", {}) == {"origin_valid": False}
+            entered.clear()
+            finish_policy.clear()
+            stopping_call = asyncio.create_task(executor("sys_session_compact", {}))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
+                    followed = await c.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "message",
+                            "content": [{"type": "input_text", "text": "next turn"}],
+                        },
+                    )
+                    assert followed.status_code == 202, followed.text
+                finish_policy.set()
+                assert await asyncio.wait_for(stopping_call, timeout=2) == {"origin_valid": False}
+                assert await executor("sys_session_compact", {}) == {"origin_valid": True}
+            finally:
+                finish_policy.set()
+                await asyncio.gather(stopping_call, return_exceptions=True)
         finally:
             finish_policy.set()
             await asyncio.gather(old_call, return_exceptions=True)

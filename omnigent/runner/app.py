@@ -1702,7 +1702,7 @@ def create_runner_app(
     # point reached on every exit path (clean end, setup error, cancel).
     _sdk_compact_inprogress: set[str] = set()
     app.state.sdk_compact_inprogress = _sdk_compact_inprogress
-    # A stopped SDK turn can still have a policy-gated tool call in flight.
+    # A stopping turn can still issue tools while interrupt forwarding drains.
     _compaction_stopped_turns: set[str] = set()
     _compaction_cancel_epochs: dict[str, int] = {}
     _native_pane_status: dict[str, str] = {}
@@ -5157,8 +5157,7 @@ def create_runner_app(
             # later messages) — sweep it, tokens included.
             _sweep_dead_turn_slot(conv_id, target)
             return
-        if _session_harness_name(conv_id) == "claude-sdk":
-            _compaction_stopped_turns.add(conv_id)
+        _compaction_stopped_turns.add(conv_id)
         _interrupted_sessions.add(conv_id)
         _invalidate_compaction_origin(conv_id)
         await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
@@ -8593,8 +8592,7 @@ def create_runner_app(
                     _cond.notify_all()
 
         if body_type == "interrupt":
-            if _session_harness_name(conversation_id) == "claude-sdk":
-                _compaction_stopped_turns.add(conversation_id)
+            _compaction_stopped_turns.add(conversation_id)
             await _cancel_session_compaction(conversation_id)
             # Stop fences even recovery initialization that has not arrived yet.
             _recovery_blocked_sessions.add(conversation_id)
@@ -8778,8 +8776,7 @@ def create_runner_app(
             return Response(status_code=204)
 
         if body_type == "stop_session":
-            if _session_harness_name(conversation_id) == "claude-sdk":
-                _compaction_stopped_turns.add(conversation_id)
+            _compaction_stopped_turns.add(conversation_id)
             await _cancel_session_compaction(conversation_id)
             _recovery_blocked_sessions.add(conversation_id)
             resource_registry.note_terminal_control_request(conversation_id, "stop_session")
@@ -9516,23 +9513,19 @@ def create_runner_app(
     def _compaction_origin_guard(
         session_id: str, owns_turn: Callable[[], bool] | None = None
     ) -> Callable[[], bool]:
+        if session_id in _compaction_stopped_turns:
+            return lambda: False
         epoch = _compaction_cancel_epochs.get(session_id, 0)
         return lambda: (
             _compaction_cancel_epochs.get(session_id, 0) == epoch
             and (owns_turn is None or owns_turn())
-            and not (
-                _session_harness_name(session_id) == "claude-sdk"
-                and session_id in _compaction_stopped_turns
-            )
+            and session_id not in _compaction_stopped_turns
         )
 
     def _request_session_compaction(session_id: str) -> _JsonObject:
         if _shutting_down.is_set():
             return {"session_id": session_id, "error": "Runner is shutting down."}
-        if (
-            _session_harness_name(session_id) == "claude-sdk"
-            and session_id in _compaction_stopped_turns
-        ):
+        if session_id in _compaction_stopped_turns:
             return {"session_id": session_id, "error": "The current turn is being interrupted."}
         result = _session_compaction.request(session_id)
         if "error" not in result and is_native_harness(_session_harness_name(session_id)):

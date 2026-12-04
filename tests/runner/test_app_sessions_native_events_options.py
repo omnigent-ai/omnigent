@@ -4632,7 +4632,9 @@ async def test_events_compact_on_claude_sdk_buffered_compact_failed_fallback() -
         ("claude-native", 503, None),
         ("claude-native", 200, "delete"),
         ("claude-native", 200, "interrupt"),
+        ("codex-native", 200, "interrupt"),
         ("claude-native", 200, "clear"),
+        ("claude-native", 200, "stop_session"),
         ("codex-native", 200, "stop_session"),
     ],
 )
@@ -4652,6 +4654,8 @@ async def test_session_compact_tool_waits_for_native_turn_and_cleans_up(
 
     compacted: list[str] = []
     controls: list[str] = []
+    forwarding, finish_forwarding = asyncio.Event(), asyncio.Event()
+    control_task = None
     build_controls = runner_app.build_native_controls
 
     async def compact(session_id: str) -> Response:
@@ -4666,11 +4670,15 @@ async def test_session_compact_tool_waits_for_native_turn_and_cleans_up(
     async def interrupt(_self: Any, _harness: str | None, _session_id: str) -> Response:
         assert not app.state.session_compaction.has_pending
         controls.append("interrupt")
+        forwarding.set()
+        await finish_forwarding.wait()
         return Response(status_code=204)
 
     async def stop(_self: Any, _harness: str | None, _session_id: str) -> Response:
         assert not app.state.session_compaction.has_pending
         controls.append("stop_session")
+        forwarding.set()
+        await finish_forwarding.wait()
         return Response(status_code=204)
 
     def controls_with_compact(**kwargs: Any) -> native_controls.NativeControls:
@@ -4710,14 +4718,15 @@ async def test_session_compact_tool_waits_for_native_turn_and_cleans_up(
         registry.note_external_session_status(session_id, "idle")
         app.state.native_pane_status[session_id] = "idle"
         busy_observed.clear()
+        tool_call = {
+            "method": "tools/call",
+            "params": {"name": "sys_session_compact", "arguments": {}},
+        }
         try:
             responses = [
                 await client.post(
                     f"/v1/sessions/{session_id}/mcp/execute",
-                    json={
-                        "method": "tools/call",
-                        "params": {"name": "sys_session_compact", "arguments": {}},
-                    },
+                    json=tool_call,
                 )
                 for _ in range(2)
             ]
@@ -4738,6 +4747,22 @@ async def test_session_compact_tool_waits_for_native_turn_and_cleans_up(
             if cancel_control is not None:
                 if cancel_control == "delete":
                     cancelled = await client.delete(f"/v1/sessions/{session_id}")
+                elif cancel_control in {"interrupt", "stop_session"}:
+                    control_task = asyncio.create_task(
+                        client.post(
+                            f"/v1/sessions/{session_id}/events", json={"type": cancel_control}
+                        )
+                    )
+                    await asyncio.wait_for(forwarding.wait(), timeout=2)
+                    late = await client.post(
+                        f"/v1/sessions/{session_id}/mcp/execute", json=tool_call
+                    )
+                    assert json.loads(late.json()["result"]["output"])["error"] == (
+                        "The current turn is being interrupted."
+                    )
+                    assert not app.state.session_compaction.has_pending
+                    finish_forwarding.set()
+                    cancelled = await asyncio.wait_for(control_task, timeout=3)
                 else:
                     cancelled = await client.post(
                         f"/v1/sessions/{session_id}/events", json={"type": cancel_control}
@@ -4747,6 +4772,40 @@ async def test_session_compact_tool_waits_for_native_turn_and_cleans_up(
                 assert cancelled.status_code == expected_status, cancelled.text
                 assert not app.state.session_compaction.has_pending
                 assert compacted == []
+                if cancel_control in {"interrupt", "stop_session"}:
+                    await client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "external_session_status", "data": {"status": "idle"}},
+                    )
+                    after_stop = await client.post(
+                        f"/v1/sessions/{session_id}/mcp/execute", json=tool_call
+                    )
+                    assert "error" in json.loads(after_stop.json()["result"]["output"])
+                    assert not app.state.session_compaction.has_pending
+                    assert compacted == []
+                    followed = await client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "message",
+                            "content": [{"type": "input_text", "text": "next turn"}],
+                        },
+                    )
+                    assert followed.status_code == 202, followed.text
+                    await poll_until_async(
+                        lambda: session_id not in app.state.active_turns, timeout_s=3
+                    )
+                    accepted = await client.post(
+                        f"/v1/sessions/{session_id}/mcp/execute", json=tool_call
+                    )
+                    assert json.loads(accepted.json()["result"]["output"])["status"] == "queued"
+                    await client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "external_session_status", "data": {"status": "idle"}},
+                    )
+                    await poll_until_async(
+                        lambda: not app.state.session_compaction.has_pending, timeout_s=3
+                    )
+                    assert compacted == [session_id]
                 return
 
             idle = await client.post(
@@ -4764,6 +4823,9 @@ async def test_session_compact_tool_waits_for_native_turn_and_cleans_up(
                 )
                 assert any(event["type"] == "response.compaction.failed" for event in events)
         finally:
+            finish_forwarding.set()
+            if control_task is not None:
+                await asyncio.gather(control_task, return_exceptions=True)
             await app.state.session_compaction.cancel_all()
 
 
