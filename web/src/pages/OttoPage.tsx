@@ -56,7 +56,7 @@ function useNewestOttoAnnouncement(
 export function OttoPage() {
   const status = useOttoStatus();
   const sessionId = status.data?.sessionId ?? null;
-  const items = useOttoItems(sessionId);
+  const items = useOttoItems(status.data);
   const send = useSendToOtto(sessionId);
   const isMobile = useIsMobileViewport();
   const [draft, setDraft] = useState("");

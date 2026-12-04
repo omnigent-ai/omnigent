@@ -1,10 +1,12 @@
 // React Query hooks over Otto's client (`ottoApi`), kept in their own module so tests
 // can stub the client's functions.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect } from "react";
 
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import {
+  type OttoStatus,
   type SnoozeChoice,
   getOttoStatus,
   listNeedsYou,
@@ -26,13 +28,21 @@ export function useOttoEnabled(): boolean {
   return isFeatureEnabled(useServerInfo(), "assistant");
 }
 
+/** How often Otto is checked while it's busy, so its reply shows up soon after it's posted. */
+export const OTTO_BUSY_POLL_MS = 3_000;
+const OTTO_IDLE_POLL_MS = 30_000;
+
+function isBusy(status: OttoStatus | undefined): boolean {
+  return status?.state === "working" || status?.state === "starting";
+}
+
 export function useOttoStatus() {
   const enabled = useOttoEnabled();
   return useQuery({
     queryKey: OTTO_QUERY_KEYS.status,
     queryFn: getOttoStatus,
     enabled,
-    refetchInterval: 30_000,
+    refetchInterval: (query) => (isBusy(query.state.data) ? OTTO_BUSY_POLL_MS : OTTO_IDLE_POLL_MS),
   });
 }
 
@@ -46,18 +56,32 @@ export function useNeedsYou() {
   });
 }
 
-export function useOttoItems(sessionId: string | null) {
-  return useQuery({
+/** Otto's chat. It's read again while Otto is busy and as soon as Otto has something new. */
+export function useOttoItems(status: OttoStatus | undefined) {
+  const sessionId = status?.sessionId ?? null;
+  const query = useQuery({
     queryKey: OTTO_QUERY_KEYS.items(sessionId ?? ""),
     queryFn: () => listOttoItems(sessionId ?? ""),
     enabled: sessionId !== null,
+    refetchInterval: isBusy(status) ? OTTO_BUSY_POLL_MS : OTTO_IDLE_POLL_MS,
   });
+  const unreadItemId = status?.unreadItemId ?? null;
+  const { data, refetch } = query;
+  const unreadMissing =
+    unreadItemId !== null && data !== undefined && !data.some((item) => item.id === unreadItemId);
+  useEffect(() => {
+    if (unreadMissing) void refetch();
+  }, [unreadMissing, unreadItemId, refetch]);
+  return query;
 }
 
 export function useSendToOtto(sessionId: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: sendToOtto,
+    mutationFn: (text: string) => {
+      if (sessionId === null) throw new Error("Otto isn't ready yet.");
+      return sendToOtto(sessionId, text);
+    },
     onSuccess: async () => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: OTTO_QUERY_KEYS.items(sessionId ?? "") }),

@@ -1,21 +1,22 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { authenticatedFetch } from "@/lib/identity";
+import { ApiError } from "@/lib/sessionsApi";
 import {
-  OTTO_STUB_SESSION_ID,
+  OTTO_CHAT_WINDOW,
   getOttoStatus,
   listNeedsYou,
   listOttoItems,
   needsYouFromWire,
   needsYouListFromWire,
+  markOttoSeen,
   ottoStatusFromWire,
-  resetOttoStub,
   sendToOtto,
   snoozeNeedsYou,
   snoozeUntil,
 } from "./ottoApi";
-import { toOttoChatEntries } from "./ottoChat";
 
-beforeEach(() => resetOttoStub());
+vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
 
 describe("Otto wire shapes", () => {
   it("reads the status, treating an unknown state as ready", () => {
@@ -121,31 +122,87 @@ describe("snooze times", () => {
   });
 });
 
-describe("the preview stub", () => {
-  it("shows a conversation whose background turn reaches the chat only through tell_person", async () => {
-    const status = await getOttoStatus();
-    expect(status).toMatchObject({ sessionId: OTTO_STUB_SESSION_ID, firstRun: false });
-    const entries = toOttoChatEntries(await listOttoItems(OTTO_STUB_SESSION_ID));
-    const texts = entries.flatMap((entry) => (entry.kind === "otto" ? [entry.text] : []));
-    expect(texts).toEqual([
-      "Done. I've asked the web-app Lead.",
-      "The Lead replied: T-12's build is queued and starts as soon as you approve the design.",
-    ]);
+describe("the live client", () => {
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+
+  afterEach(() => vi.mocked(authenticatedFetch).mockReset());
+
+  it("reads Otto's status", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      json({
+        session_id: "s1",
+        state: "working",
+        offline_reason: null,
+        needs_you_count: 2,
+        unread: true,
+        unread_item_id: "m3",
+        unread_preview: "The Lead replied.",
+        first_run: false,
+      }),
+    );
+    expect(await getOttoStatus()).toMatchObject({ sessionId: "s1", state: "working" });
+    expect(authenticatedFetch).toHaveBeenCalledWith("/v1/assistant");
   });
 
-  it("keeps a sent message with an honest preview reply", async () => {
-    await sendToOtto("What needs me?");
-    const entries = toOttoChatEntries(await listOttoItems(OTTO_STUB_SESSION_ID));
-    expect(entries.slice(-2)).toMatchObject([
-      { kind: "person", text: "What needs me?" },
-      { kind: "otto", text: expect.stringContaining("not connected yet") },
-    ]);
+  it("reads Needs you", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      json({
+        items: [{ id: "a", kind: "decision", title: "Choose", waiting_since: 1 }],
+        has_more: false,
+      }),
+    );
+    expect((await listNeedsYou()).items.map((item) => item.id)).toEqual(["a"]);
+    expect(authenticatedFetch).toHaveBeenCalledWith("/v1/assistant/needs-you");
   });
 
-  it("drops a snoozed item from Needs you and its count", async () => {
-    const before = (await listNeedsYou()).items;
-    await snoozeNeedsYou(before[0].id, new Date(), "hour");
-    expect((await listNeedsYou()).items.map((item) => item.id)).not.toContain(before[0].id);
-    expect((await getOttoStatus()).needsYouCount).toBe(before.length - 1);
+  it("reads Otto's newest chat items, oldest first", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      json({
+        object: "list",
+        data: [{ id: "m2" }, { id: "m1" }],
+        first_id: "m2",
+        last_id: "m1",
+        has_more: false,
+      }),
+    );
+    expect((await listOttoItems("s1")).map((item) => item.id)).toEqual(["m1", "m2"]);
+    const [url] = vi.mocked(authenticatedFetch).mock.calls[0];
+    expect(url).toBe(`/v1/sessions/s1/items?limit=${OTTO_CHAT_WINDOW}&order=desc`);
+  });
+
+  it("sends the person's message to Otto's session", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(json({ status: "accepted" }));
+    await sendToOtto("s1", "What needs me?");
+    const [url, init] = vi.mocked(authenticatedFetch).mock.calls[0];
+    expect(url).toBe("/v1/sessions/s1/events");
+    expect(JSON.parse(String(init?.body))).toEqual({
+      type: "message",
+      data: { role: "user", content: [{ type: "input_text", text: "What needs me?" }] },
+    });
+  });
+
+  it("marks the chat seen up to an item, and reports a refusal", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(new Response(null, { status: 204 }));
+    await markOttoSeen("m3");
+    const [url, init] = vi.mocked(authenticatedFetch).mock.calls[0];
+    expect(url).toBe("/v1/assistant/seen");
+    expect(init).toMatchObject({ method: "POST", body: JSON.stringify({ item_id: "m3" }) });
+
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      json({ error: { message: "That item isn't in Otto's session" } }, 404),
+    );
+    await expect(markOttoSeen("x")).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it("snoozes an item until a time, in epoch seconds, with the choice made", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(new Response(null, { status: 204 }));
+    await snoozeNeedsYou("T-14", new Date(1_800_000_000_500), "tomorrow");
+    const [url, init] = vi.mocked(authenticatedFetch).mock.calls[0];
+    expect(url).toBe("/v1/assistant/needs-you/T-14/snooze");
+    expect(JSON.parse(String(init?.body))).toEqual({ until: 1_800_000_000, choice: "tomorrow" });
   });
 });

@@ -111,9 +111,7 @@ describe("Otto's first run", () => {
     expect(screen.getByLabelText("Message Otto")).toHaveValue("Start a project for ");
 
     fireEvent.click(within(greeting).getByRole("button", { name: "What needs me?" }));
-    await waitFor(() =>
-      expect(sendToOtto).toHaveBeenCalledWith("What needs me?", expect.anything()),
-    );
+    await waitFor(() => expect(sendToOtto).toHaveBeenCalledWith("otto-1", "What needs me?"));
   });
 
   it("says it's getting ready while its session starts", async () => {
@@ -176,6 +174,24 @@ describe("Otto's chat", () => {
     );
   });
 
+  it("reads the chat again when Otto has a message it doesn't show yet", async () => {
+    vi.mocked(getOttoStatus).mockResolvedValue(
+      status({ unread: true, unreadItemId: "assistant-The Lead replied." }),
+    );
+    vi.mocked(listOttoItems)
+      .mockResolvedValueOnce([text("user", "Hi"), text("assistant", "Hello.")])
+      .mockResolvedValue([
+        text("user", "Hi"),
+        text("assistant", "Hello."),
+        text("assistant", "The Lead replied."),
+      ]);
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    await waitFor(() =>
+      expect(screen.getByTestId("otto-announcer")).toHaveTextContent("The Lead replied."),
+    );
+    expect(listOttoItems).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps a chip's text in the box when sending fails", async () => {
     vi.mocked(getOttoStatus).mockResolvedValue(status({ firstRun: true }));
     vi.mocked(sendToOtto).mockRejectedValue(new Error("offline"));
@@ -190,9 +206,7 @@ describe("Otto's chat", () => {
     const box = await screen.findByLabelText("Message Otto");
     fireEvent.change(box, { target: { value: "Remind me Friday" } });
     fireEvent.keyDown(box, { key: "Enter" });
-    await waitFor(() =>
-      expect(sendToOtto).toHaveBeenCalledWith("Remind me Friday", expect.anything()),
-    );
+    await waitFor(() => expect(sendToOtto).toHaveBeenCalledWith("otto-1", "Remind me Friday"));
     await waitFor(() => expect(box).toHaveValue(""));
   });
 });
