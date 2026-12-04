@@ -3,27 +3,24 @@
 A person's assistant (Otto) has one chat, between it and the person. What other
 sessions send it is mail: :func:`divert_to_mailbox` stores a session message aimed at
 the assistant's session, or a session it replaced, in the owner's mailbox instead of
-posting it as a chat turn. :func:`refuse_raw_input` refuses an agent's plain user
-message aimed there, and :func:`refuse_outside_timer` refuses a timer no one but the
-assistant itself set, since a timer's firing is a hidden wake that skips the event
-checks.
+posting it as a chat turn. :func:`refuse_foreign_writer` refuses every other write an
+agent aims there, unless it is the assistant's own runner, and
+:func:`refuse_outside_timer` refuses a timer no one but the assistant itself set, since
+a timer's firing is a hidden wake that skips the event checks.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import suppress
 from typing import Any
 
 from starlette.requests import Request
 
 from omnigent.entities.conversation import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.runner.identity import (
-    ORCHESTRATION_SOURCE_HEADER,
-    RUNNER_TUNNEL_TOKEN_HEADER,
-    token_bound_runner_id,
-)
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.server.assistant_sessions import assistant_owner_id, assistant_sessions
 from omnigent.server.auth import AuthProvider
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
@@ -104,24 +101,41 @@ async def divert_to_mailbox(
     }
 
 
-async def refuse_raw_input(request: Request, conv: Conversation) -> None:
-    """Refuse a plain user message another session's agent aims at an assistant.
+async def refuse_foreign_writer(
+    app: Any,
+    conv: Conversation,
+    *,
+    runner_id: str | None,
+    named_source: str | None,
+    peer_message: bool,
+) -> None:
+    """Refuse a write to an assistant's session from any agent but the assistant itself.
 
-    Such a message would land in the assistant's chat as if the person wrote it. Other
-    sessions message it with ``sys_session_message``, which reaches its mailbox.
+    Only the person and the assistant's own runner write there: a message, a command or
+    a transcript event from any other agent would show in its chat, even one sent with
+    the person's credentials. Other sessions use ``sys_session_message``, whose message
+    passes here and goes to the mailbox.
+
+    :param runner_id: The runner the request's token is bound to, or ``None`` for a person.
+    :param named_source: The session the request names as its source, if any.
+    :param peer_message: Whether the event is a session message.
     """
-    named = (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
-    if not named:
+    if peer_message:
         return
-    try:
-        source_id = normalize_uuid(named)
-    except ValueError:
-        source_id = named
-    if source_id == conv.id or await assistant_owner(request.app, conv.id) is None:
+    source_id = (named_source or "").strip()
+    if source_id:
+        with suppress(ValueError):
+            source_id = normalize_uuid(source_id)
+    names_another = bool(source_id) and source_id != conv.id
+    if not names_another and (
+        runner_id is None or (conv.runner_id is not None and runner_id == conv.runner_id)
+    ):
+        return
+    if await assistant_owner(app, conv.id) is None:
         return
     raise OmnigentError(
-        "That session is a person's assistant. Message it with sys_session_message; "
-        "other sessions' messages go to its mailbox",
+        "That session is a person's assistant; only it and the person write there. "
+        "Message it with sys_session_message, which goes to its mailbox",
         code=ErrorCode.FORBIDDEN,
     )
 

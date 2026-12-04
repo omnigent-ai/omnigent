@@ -4013,6 +4013,21 @@ async def test_a_new_session_joins_the_tasks_sandbox_in_an_earlier_sessions_work
 
 
 @pytest.mark.asyncio
+async def test_continue_never_wakes_a_persons_assistant() -> None:
+    from omnigent.stores.conversation_store import ASSISTANT_LABEL_KEY
+
+    otto = _continued_session(labels={ASSISTANT_LABEL_KEY: "alice@example.com"})
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+
+    launched = await _fire_once(_deps(store, conversation_store=_ExistingConversationStore(otto)))
+
+    assert launched == []
+    assert [(run["status"], run["error_code"]) for run in store.runs] == [
+        ("failed", "continued_session_incompatible")
+    ]
+
+
+@pytest.mark.asyncio
 async def test_continue_fails_when_the_owner_no_longer_owns_the_session() -> None:
     conv_store = _ExistingConversationStore(_continued_session())
     perm = FakePermissionStore()

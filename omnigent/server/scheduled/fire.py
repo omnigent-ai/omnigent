@@ -190,6 +190,7 @@ from omnigent.server.session_mcp_selection import (
 )
 from omnigent.server.workflows import workflows_enabled
 from omnigent.stores.conversation_store import (
+    ASSISTANT_LABEL_KEY,
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
@@ -1676,6 +1677,10 @@ async def continued_session_problem(
         permission_store.check_access, task.user_id or RESERVED_USER_LOCAL, conv.id, LEVEL_OWNER
     ):
         return "the automation's owner does not own the session", "continued_session_forbidden"
+    # Every run would be a hidden turn in the person's assistant chat; its doorbell is
+    # the only thing that wakes it.
+    if conv.labels.get(ASSISTANT_LABEL_KEY):
+        return "the session is a person's assistant", "continued_session_incompatible"
     if conv.archived:
         return "the session is archived", "continued_session_archived"
     if conv.parent_conversation_id is not None:

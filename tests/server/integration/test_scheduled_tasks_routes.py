@@ -960,6 +960,35 @@ async def test_the_reminder_tools_request_continues_its_session(
     assert (task.execution_target, task.host_id) == ("connected_host", _HOST_ID)
 
 
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+async def test_no_automation_can_continue_a_persons_assistant_session(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.stores.conversation_store import ASSISTANT_LABEL_KEY
+
+    session_id = _owned_session(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        session_id, {ASSISTANT_LABEL_KEY: "alice@example.com"}, server_owned=True
+    )
+    rule, fire_at = _one_time_rule_in(hours=2)
+    resp = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json={
+            "name": "Wake Otto",
+            "prompt": "Check your mail",
+            "rrule": rule,
+            "timezone": "UTC",
+            "agent_id": builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
+            "session_mode": "continue",
+            "session_id": session_id,
+            "first_run_at": fire_at,
+        },
+        headers=_headers(),
+    )
+    assert resp.status_code == 400, resp.text
+    assert "person's assistant" in resp.text
+
+
 _SANDBOX_HOST = "5f0c4a3e2d1b4c6a8e9f0a1b2c3d4e5f"
 
 

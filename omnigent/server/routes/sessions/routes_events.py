@@ -1182,8 +1182,13 @@ def register_events_routes(
         session_id: str,
         *,
         external_transcript: bool = False,
+        peer_message: bool = False,
     ) -> tuple[str | None, Any]:
-        """Authorize event writes, reserving transcripts for owners and bound runners."""
+        """Authorize event writes, reserving transcripts for owners and bound runners.
+
+        A person's assistant takes writes only from the person and its own runner; other
+        agents reach it with a session message (*peer_message*), which goes to its mailbox.
+        """
         user_id = (
             request.user_id
             if isinstance(request, (_RunnerEventContext, StartupInputContext))
@@ -1216,6 +1221,15 @@ def register_events_routes(
             raise _RunnerNotBoundError(
                 "session is not bound to this runner", code=ErrorCode.FORBIDDEN
             )
+        from omnigent.server.assistant_guards import refuse_foreign_writer
+
+        await refuse_foreign_writer(
+            request.app,
+            conv,
+            runner_id=_reporting_runner_id(request),
+            named_source=request.headers.get(ORCHESTRATION_SOURCE_HEADER),
+            peer_message=peer_message,
+        )
         return user_id, conv
 
     @event_router.post("/sessions/{session_id}/recovery/admit", include_in_schema=False)
@@ -1612,6 +1626,7 @@ def register_events_routes(
                 _EXTERNAL_CONVERSATION_ITEM_TYPE,
                 _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
             ),
+            peer_message=body.type == "session_message",
         )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
@@ -1725,15 +1740,6 @@ def register_events_routes(
             if human_input and not conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
             else None
         )
-        if (
-            not peer_message
-            and isinstance(request, Request)
-            and body.type == "message"
-            and body.data.get("role", "user") == "user"
-        ):
-            from omnigent.server.assistant_guards import refuse_raw_input
-
-            await refuse_raw_input(request, conv)
         if peer_message:
             if not isinstance(request, Request):
                 raise OmnigentError(
