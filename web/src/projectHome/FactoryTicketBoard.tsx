@@ -52,7 +52,7 @@ import {
   type Ticket,
   type TicketGroup,
 } from "@/lib/factoryApi";
-import { endStages, stageOutcome } from "@/lib/factoryStages";
+import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
@@ -76,6 +76,7 @@ import {
   projectTicketPanelSearch,
 } from "./projectHomeNavigation";
 import { AmbiguousFactoryProjectError, useFactoryProject } from "./useFactoryProject";
+import { useFinishedFold } from "./useFinishedFold";
 
 const SEARCH_DEBOUNCE_MS = 250;
 const NEEDS_HUMAN_LABEL = "needs-human";
@@ -428,11 +429,11 @@ function FactoryTicketBoard({
   const counts = new Map((summary.data?.stages ?? []).map((stage) => [stage.id, stage]));
   // Several end stages fold into one Finished strip; one end stage is an ordinary lane.
   const ends = endStages(stages);
-  const [finishedOpen, setFinishedOpen] = useState(false);
   const phone = useIsMobileViewport();
   const [dragged, setDragged] = useState<Ticket | null>(null);
   // A drag shows the end lanes, so a card can be dropped on the one it should finish as.
-  const folded = searchTerm === "" && ends.length > 1 && !finishedOpen && dragged === null;
+  const fold = useFinishedFold({ ends, searching: searchTerm !== "", holdOpen: dragged !== null });
+  const { folded } = fold;
   const shown = folded ? stages.filter((stage) => !ends.includes(stage)) : stages;
   const dragEndedAt = useRef(Number.NEGATIVE_INFINITY);
   const sensors = useSensors(
@@ -465,7 +466,7 @@ function FactoryTicketBoard({
           boardWidth > 0 ? boardWidth : null,
           folded ? 1 : 0,
           // End lanes someone opened stay open, so active lanes make room.
-          new Set(finishedOpen && ends.length > 1 ? ends.map((stage) => stage.id) : []),
+          new Set(fold.expanded && ends.length > 1 ? ends.map((stage) => stage.id) : []),
         )
       : new Set<string>();
   // A drag keeps the lanes as they were when it started; the end lanes it unfolds show
@@ -490,20 +491,6 @@ function FactoryTicketBoard({
     projectId,
     stages.map((stage) => stage.id),
   );
-  // The control a person used unmounts, so focus follows to the one that replaces it.
-  const refocus = useRef(false);
-  useEffect(() => {
-    if (!refocus.current) return;
-    refocus.current = false;
-    const control = finishedOpen ? "[data-fold-finished]" : "[data-open-finished]";
-    laneRow.current?.querySelector<HTMLElement>(control)?.focus();
-  }, [finishedOpen]);
-  const toggleFinished = (open: boolean) => {
-    refocus.current = true;
-    setFinishedOpen(open);
-  };
-  const foldFinished =
-    searchTerm === "" && ends.length > 1 ? () => toggleFinished(false) : undefined;
   const toolbar = (
     <div className="flex shrink-0 flex-wrap items-center gap-3 px-4 pb-3">
       {searchTerm !== "" && (
@@ -538,13 +525,16 @@ function FactoryTicketBoard({
   );
   if (searchTerm === "" && group !== null) {
     return (
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div ref={fold.scope} className="flex min-h-0 min-w-0 flex-1 flex-col">
         {toolbar}
         <FactoryTicketGroups
           key={group}
           projectId={projectId}
           projectName={projectName}
-          stages={stages}
+          // Folded end stages get no column, so their cells aren't mounted and read nothing.
+          stages={shown}
+          finished={folded ? { stages: ends, onOpen: fold.open } : undefined}
+          foldControlFor={fold.foldControlFor}
           group={group}
           stageCounts={counts}
           renderCards={(tickets, emptyLabel, stage) => (
@@ -563,7 +553,7 @@ function FactoryTicketBoard({
     );
   }
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+    <div ref={fold.scope} className="flex min-h-0 min-w-0 flex-1 flex-col">
       {toolbar}
       <DndContext
         sensors={sensors}
@@ -642,7 +632,7 @@ function FactoryTicketBoard({
                   stage={stage}
                   countLabel={count && formatTicketCount(count)}
                   cancelled={cancelled}
-                  onFold={stage === ends[0] ? foldFinished : undefined}
+                  onFold={fold.foldControlFor(stage)}
                   collapsed={collapsed.has(stage.id)}
                   onCollapsedChange={(collapse) => toggleLane(stage.id, collapse)}
                   draggable={dragEnabled}
@@ -680,7 +670,7 @@ function FactoryTicketBoard({
             })
           )}
           {folded && !(phone && searchTerm === "") && (
-            <FinishedStrip stages={ends} counts={counts} onOpen={() => toggleFinished(true)} />
+            <FinishedStrip stages={ends} counts={counts} onOpen={fold.open} />
           )}
         </div>
         <DragOverlay dropAnimation={null}>
@@ -720,18 +710,7 @@ function FinishedStrip({
   counts: ReadonlyMap<string, StageCount>;
   onOpen: () => void;
 }) {
-  const known = stages.map((stage) => counts.get(stage.id));
-  const loaded = known.every((count) => count !== undefined);
-  const total = loaded
-    ? formatTicketCount({
-        count: known.reduce((sum, count) => sum + (count?.count ?? 0), 0),
-        more: known.some((count) => count?.more),
-      })
-    : undefined;
-  const parts = stages.map((stage, index) => {
-    const count = known[index];
-    return count ? `${formatTicketCount(count)} ${stage.name}` : stage.name;
-  });
+  const { total, label } = finishedSummary(stages, counts);
   return (
     <section
       aria-label="Finished"
@@ -741,8 +720,8 @@ function FinishedStrip({
       <Button
         variant="ghost"
         data-open-finished=""
-        aria-label={`Finished: ${parts.join(", ")}`}
-        title={parts.join(", ")}
+        aria-label={`Finished: ${label}`}
+        title={label}
         className="h-auto flex-col gap-2 px-1 py-2 text-sm font-medium text-muted-foreground"
         onClick={onOpen}
       >

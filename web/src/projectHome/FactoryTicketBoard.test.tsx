@@ -2313,6 +2313,75 @@ describe("Factory board groups", () => {
     expect(card).toHaveAttribute("data-cancelled");
   });
 
+  it("folds end stages into Finished in every lane, reading none of their cells until opened", async () => {
+    const recorded = serveGroups({
+      lanePages: [[{ value: "pat@example.com" }, { value: "sam@example.com" }]],
+      cells: {
+        "pat@example.com|cancelled": [[ticket({ title: "Dropped ticket", stage_id: "cancelled" })]],
+      },
+      capped: ["pat@example.com|merged"],
+      stages: [
+        { id: "open", name: "Open", is_complete: false, outcome: null },
+        { id: "merged", name: "Merged", is_complete: true, outcome: "done" },
+        { id: "cancelled", name: "Cancelled", is_complete: true, outcome: "cancelled" },
+      ],
+      override: (_method, path) =>
+        path === `${PROJECT}/tickets/summary`
+          ? [
+              200,
+              {
+                stages: [
+                  { id: "open", count: 0, more: false },
+                  { id: "merged", count: 100, more: true },
+                  { id: "cancelled", count: 1, more: false },
+                ],
+              },
+            ]
+          : undefined,
+    });
+    const endCellReads = () =>
+      recorded.filter(
+        (request) =>
+          request.path.includes("owner=") && /stage_id=(merged|cancelled)/.test(request.path),
+      ).length;
+    renderHome(true);
+    await chooseGroup("Group tickets into lanes", "Owner");
+    const open = await screen.findByRole("button", { name: "Finished: 100+ Merged, 1 Cancelled" });
+    expect(open).toHaveTextContent("101+");
+    const pat = await screen.findByRole("region", { name: "pat@example.com lane" });
+    expect(
+      await within(pat).findByRole("group", { name: "Finished: 100+ Merged, 1 Cancelled" }),
+    ).toHaveTextContent("101+");
+    // Each lane sums its own counts, not the board's.
+    const sam = screen.getByRole("region", { name: "sam@example.com lane" });
+    expect(
+      await within(sam).findByRole("group", { name: "Finished: 0 Merged, 0 Cancelled" }),
+    ).toHaveTextContent("0");
+    expect(within(pat).queryByRole("group", { name: "Merged" })).toBeNull();
+    expect(endCellReads()).toBe(0);
+    // Opening Finished mounts the end cells, and focus moves to the one control that folds it.
+    fireEvent.click(open);
+    const cancelled = await laneCell("pat@example.com", "Cancelled");
+    expect(await within(cancelled).findByRole("link", { name: /Dropped ticket/ })).toBeVisible();
+    const fold = screen.getAllByRole("button", { name: "Fold finished stages" });
+    expect(fold).toHaveLength(1);
+    await waitFor(() => expect(fold[0]).toHaveFocus());
+    const readsOpen = endCellReads();
+    expect(readsOpen).toBeGreaterThan(0);
+    // Folding again unmounts them, reads nothing more, and gives focus back to Finished.
+    fireEvent.click(fold[0]);
+    const reopen = await screen.findByRole("button", { name: /^Finished: / });
+    await waitFor(() => expect(reopen).toHaveFocus());
+    expect(within(pat).queryByRole("group", { name: "Cancelled" })).toBeNull();
+    expect(endCellReads()).toBe(readsOpen);
+    // The stage columns keep the same choice: Finished opened here stays open there.
+    fireEvent.click(reopen);
+    await chooseGroup("Group: Owner", "None");
+    expect(await screen.findByRole("region", { name: "Merged" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Cancelled" })).toBeInTheDocument();
+    expect(screen.queryByTestId("factory-lane-finished")).toBeNull();
+  });
+
   it("pages each cell on its own and starts every cell again when the grouping changes", async () => {
     let nextPageDown = true;
     const patNext = cellCursor("owner", "pat@example.com|open", 1);
