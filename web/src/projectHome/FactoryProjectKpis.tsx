@@ -199,7 +199,9 @@ function KpiEditor({
   });
   const refused = save.error instanceof ApiError && save.error.status === 409;
   const unreadable =
-    save.error instanceof ApiError && save.error.code === "kpi_definitions_unreadable";
+    save.error instanceof ApiError &&
+    save.error.status === 409 &&
+    save.error.code === "kpi_definitions_unreadable";
   const busy = save.isPending || reload.isPending;
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -265,7 +267,16 @@ function KpiEditor({
         <Button type="button" variant="outline" disabled={busy} onClick={() => reload.mutate()}>
           Discard draft and reload
         </Button>
-        <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>
+        <Button
+          type="button"
+          variant="ghost"
+          disabled={busy}
+          onClick={() => {
+            if (unreadable)
+              void client.resetQueries({ queryKey: factoryKeys.kpis(projectId), exact: true });
+            onClose();
+          }}
+        >
           Cancel
         </Button>
         <Button type="submit" disabled={busy} loading={save.isPending}>
