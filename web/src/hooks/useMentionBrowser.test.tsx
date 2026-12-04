@@ -774,6 +774,24 @@ describe("mention copy", () => {
     expect(target.result.current.mentionTokens).toEqual([]);
   });
 
+  it.each(["Plan  review", "  Plan review  ", 'Plan "review"'])(
+    "restores a session using the canonical token for %s",
+    (title) => {
+      const copied = "@Plan review";
+      const copiedMarker = '[Session: "Plan review" id=s_plan subagent=no]';
+      rememberMentionCopy({
+        copiedText: copied,
+        text: copied,
+        chips: [{ start: 0, end: copied.length, marker: copiedMarker }],
+      });
+      const row = { id: "s_plan", title, isSubagent: false };
+      const target = renderOnInput("", { findSession: () => row });
+      expect(paste(target, clipboard(copied))).toBe(true);
+      expect(target.input.value).toBe(copied);
+      expect(target.result.current.mentionedSessions).toEqual([{ ...row, token: copied }]);
+    },
+  );
+
   it("leaves a copied session label plain when the destination title changed", () => {
     const copied = "@Fix CI";
     rememberMentionCopy({
@@ -876,6 +894,9 @@ describe("mention copy", () => {
     ["../secret.md", false],
     ["notes/../../secret.md", false],
     ["notes\\..\\secret.md", false],
+    ["\\outside.md", false],
+    ["C:outside.md", false],
+    ["C:3-5", false],
     ["~/notes.md", false],
     ["notes/a..b", true],
   ])("applies file eligibility to %s", (path, eligible) => {

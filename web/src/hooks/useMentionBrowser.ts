@@ -95,9 +95,17 @@ function recalledTag(marker: string): { file?: MentionItem; session?: SessionMen
   const session = recallSessionMentions(withSessionMentionHint(marker, true)).sessions[0];
   if (session && sessionMentionMarker(session) === marker) return { session };
   const file = recallFileMentions(marker).files[0];
-  if (!file || file.path.startsWith("~") || /(^|[\\/])\.\.([\\/]|$)/.test(file.path)) return {};
+  if (!file) return {};
+  const path = mentionItemPath(file);
+  if (
+    path.startsWith("~") ||
+    path.startsWith("\\") ||
+    /^[A-Za-z]:/.test(path) ||
+    /(^|[\\/])\.\.([\\/]|$)/.test(file.path)
+  )
+    return {};
   // The readers scan text, so require the entire marker to name this file.
-  return mentionMarkerFor(null, mentionItemPath(file)) === marker ? { file } : {};
+  return mentionMarkerFor(null, path) === marker ? { file } : {};
 }
 
 /**
@@ -637,9 +645,9 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
         file: fileMentionsEnabled && file && label === fileMentionToken(file) ? file : undefined,
         session:
           session &&
-          label === `@${session.title}` &&
+          label === sessionMentionToken(session, []) &&
           (!existing || sessionTagToken(existing) === label)
-            ? (existing ?? session)
+            ? (existing ?? { ...session, token: label })
             : undefined,
       };
     });
