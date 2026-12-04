@@ -91,10 +91,9 @@ export function ProjectFilesView({
     replaceSearch(next);
   };
   const create = useMutation({
-    mutationFn: () =>
-      createProjectFolder(projectId, folder ? `${folder}/${newFolder.trim()}` : newFolder.trim()),
-    onSuccess: () => {
-      setNewFolder("");
+    mutationFn: ({ path }: { name: string; path: string }) => createProjectFolder(projectId, path),
+    onSuccess: (_result, { name }) => {
+      setNewFolder((current) => (current === name ? "" : current));
       void refresh();
     },
   });
@@ -175,7 +174,11 @@ export function ProjectFilesView({
               className="flex flex-wrap items-start gap-2"
               onSubmit={(event) => {
                 event.preventDefault();
-                if (newFolder.trim()) create.mutate();
+                if (newFolder.trim())
+                  create.mutate({
+                    name: newFolder,
+                    path: folder ? `${folder}/${newFolder.trim()}` : newFolder.trim(),
+                  });
               }}
             >
               <Input

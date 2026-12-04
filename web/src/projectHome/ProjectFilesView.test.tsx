@@ -352,11 +352,16 @@ describe("Factory files", () => {
       const pending = new Promise<void>((resolve) => {
         finish = resolve;
       });
+      let finishCreate!: () => void;
+      const pendingCreate = new Promise<void>((resolve) => {
+        finishCreate = resolve;
+      });
       let paths = ["design/research", "other/nested"];
       serve(async (path, init, url) => {
         if (path !== `${base}/files/folders`) return undefined;
         if (init?.method === "POST") {
           const created = JSON.parse(init.body as string).path as string;
+          await pendingCreate;
           paths.push(created);
           return json({ path: created });
         }
@@ -375,8 +380,34 @@ describe("Factory files", () => {
         screen.queryByText("Removing a folder placeholder keeps its files and subfolders."),
       ).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "New folder" }));
-      fireEvent.change(screen.getByLabelText("New folder name"), { target: { value: "notes" } });
+      fireEvent.change(screen.getByLabelText("New folder name"), { target: { value: " notes " } });
       fireEvent.click(screen.getByRole("button", { name: "Create folder" }));
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Create folder" })).toBeDisabled(),
+      );
+      fireEvent.change(screen.getByLabelText("New folder name"), {
+        target: { value: "Newer folder draft" },
+      });
+      if (navigateAway) {
+        fireEvent.click(screen.getByRole("button", { name: "Example" }));
+        fireEvent.click(screen.getByRole("button", { name: /Open folder other/ }));
+      }
+      finishCreate();
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Create folder" })).toBeEnabled(),
+      );
+      expect(screen.getByLabelText("New folder name")).toHaveValue("Newer folder draft");
+      expect(paths).toContain("design/notes");
+      expect(paths).not.toContain("other/notes");
+      fireEvent.click(screen.getByRole("button", { name: "Create folder" }));
+      await waitFor(() => expect(screen.getByLabelText("New folder name")).toHaveValue(""));
+      expect(
+        await screen.findByRole("button", { name: /Open folder Newer folder draft/ }),
+      ).toBeInTheDocument();
+      if (navigateAway) {
+        fireEvent.click(screen.getByRole("button", { name: "Example" }));
+        fireEvent.click(await screen.findByRole("button", { name: /Open folder design/ }));
+      }
       fireEvent.click(await screen.findByRole("button", { name: /Open folder notes/ }));
       fireEvent.click(screen.getByRole("button", { name: "Remove folder placeholder" }));
       await waitFor(() =>
