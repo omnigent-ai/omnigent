@@ -477,3 +477,17 @@ async def test_the_needs_you_list_reads_unreachable_from_the_mailbox(
         "/otto",
     )
     assert read_unreachable(inputs(None)).items == []
+
+
+async def test_mark_told_records_rows_the_assistant_told_the_person_about(
+    mailbox: AssistantMailbox, store: AssistantMailStore
+) -> None:
+    told = await mailbox.deliver_inbound(_OWNER, _LEAD, "Shipped")
+    untold = await mailbox.deliver_inbound(_OWNER, _LEAD, "FYI")
+    send = store.record_send(_OWNER, target_session_id=_LEAD, text="x", person_spoke_at=None)
+
+    assert await mailbox.mark_told(_OWNER, [told.seq, send.seq, 999]) == 1
+    assert store.get(_OWNER, told.seq).told == "told"  # type: ignore[union-attr]
+    assert store.get(_OWNER, untold.seq).told is None  # type: ignore[union-attr]
+    # Another owner's rows are never marked.
+    assert await mailbox.mark_told("bob@example.com", [untold.seq]) == 0

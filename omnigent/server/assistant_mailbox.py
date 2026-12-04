@@ -250,6 +250,16 @@ class AssistantMailbox:
             text=undelivered_notice_text(target_session_id, pending_id),
         )
 
+    async def mark_told(self, owner: str, seqs: Sequence[int]) -> int:
+        """Record that the assistant told the person about these mail rows.
+
+        Called when ``tell_person`` names rows in its refs. Rows that aren't the owner's
+        inbound mail are ignored.
+
+        :returns: How many rows were marked.
+        """
+        return await asyncio.to_thread(self.store.note_told, owner, seqs, status="told")
+
     async def needs_you(self, owner: str) -> list[dict[str, Any]]:
         """The mailbox's Needs-you items for *owner*; see :func:`needs_you_items`."""
         return await asyncio.to_thread(needs_you_items, self.store, owner)
