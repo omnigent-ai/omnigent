@@ -4132,6 +4132,23 @@ def test_session_space_choices_pages_shown_then_hidden_spaces(spaces: Fixture) -
         owner.session_space_choices(session, limit=0)
 
 
+def test_a_choices_page_with_an_unreadable_space_still_continues(spaces: Fixture) -> None:
+    owner = spaces.service()
+    gone, kept = owner.create("Gone")["id"], owner.create("Kept")["id"]
+    session = "Session_U1"
+    owner.link_session(gone, session, {"linked": True})
+    owner.link_session(kept, session, {"linked": True})
+    owner.delete(gone)
+
+    # The first entry no longer resolves: its page is empty, but the next page is still there.
+    first = owner.session_space_choices(session, limit=1)
+    assert first["items"] == []
+    assert first["next_cursor"] is not None
+    second = owner.session_space_choices(session, limit=1, cursor=first["next_cursor"])
+    assert [item["id"] for item in second["items"]] == [kept]
+    assert second["next_cursor"] is None
+
+
 def test_a_shelf_written_before_hidden_spaces_were_kept_still_reads(spaces: Fixture) -> None:
     owner = spaces.service()
     space = owner.create("Legacy")

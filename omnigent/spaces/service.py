@@ -1832,9 +1832,9 @@ class SpaceService:
                 :MAX_HIDDEN_SESSION_SPACES
             ]
         value = {"session_id": session_id, "spaces": shown, "hidden": hidden}
-        # The document stays after its last space is hidden: deleting it made showing the same
-        # space again repeat the operation that first created it, which the store answers
-        # without writing anything. Nothing is stored for a session that never showed a space.
+        # Kept after its last shown space is hidden: a hide and show cycle must not replay the
+        # create that first wrote the document, which the store answers without writing.
+        # Nothing is stored for a session that never showed a space.
         if current is None and not shown and not hidden:
             return self.session_spaces(session_id)
         self._save_shelf("sessions", key, current, value)

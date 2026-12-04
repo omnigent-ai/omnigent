@@ -306,6 +306,48 @@ describe("space tabs in a session's side panel", () => {
     expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Board");
   });
 
+  it("keeps the tab the viewer chose while a space the URL named is shown", async () => {
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    let answer: (spaces: Space[]) => void = () => undefined;
+    vi.mocked(linkSpaceToSession).mockReturnValue(
+      new Promise<Space[]>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1?space=2" });
+    await waitFor(() => expect(linkSpaceToSession).toHaveBeenCalled());
+
+    // The viewer picks Board before the show answers.
+    fireEvent.click(screen.getByRole("tab", { name: "Board" }));
+    await act(async () => answer([BOARD, REPORT]));
+
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Report" })).toBeInTheDocument());
+    expect(screen.getByRole("tab", { name: "Board" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByLabelText("full screen")).toHaveTextContent("no");
+    expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Board");
+  });
+
+  it("drops only its own request when a hidden space can't be shown", async () => {
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    vi.mocked(getSessionSpaceChoices).mockResolvedValue([
+      { ...BOARD, shown: true },
+      { ...REPORT, shown: false },
+    ]);
+    vi.mocked(linkSpaceToSession).mockRejectedValue(new ApiError("Not found", 404, null));
+    renderWithSpaces(<Rail conversationId="conv_1" />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Board" }));
+
+    fireEvent.click(
+      within(screen.getByRole("list", { name: "new items" })).getByRole("button", {
+        name: "Report",
+      }),
+    );
+    await waitFor(() => expect(linkSpaceToSession).toHaveBeenCalled());
+    await waitFor(() => expect(useSpaceRailRequest.getState().requested).toBeNull());
+    expect(screen.queryByRole("tab", { name: "Report" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "Board" })).toHaveAttribute("aria-selected", "true");
+  });
+
   it("does not show a space the URL named once the viewer has navigated away", async () => {
     vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
     let answer: (spaces: Space[]) => void = () => undefined;

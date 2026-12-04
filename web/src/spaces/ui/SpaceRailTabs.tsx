@@ -23,6 +23,7 @@ import {
   setSpaceNewSessionTabMaximized,
   useSpaceRailRequest,
   noteSpaceHandoffCover,
+  type SpaceRailRequest,
 } from "@/lib/spaceRailTabs";
 import { cn } from "@/lib/utils";
 import { MobilePanelDrawer, useMobilePanelHeaderTarget } from "@/shell/MobilePanelDrawer";
@@ -559,12 +560,22 @@ export function useSpaceRailTabState(
       urlSpaceUnavailable && urlSpace !== null ? { conversationId, spaceId: urlSpace } : null,
     );
   }, [routed, urlSpaceUnavailable, urlSpace, conversationId]);
-  // The session this panel is for, and the URL's space, read when a link's show request comes back:
-  // the viewer may have navigated on meanwhile.
+  // The session this panel is for, and the URL's space, as the show is asked for.
   const conversationRef = useRef(conversationId);
   conversationRef.current = conversationId;
   const navigationRef = useRef<string | null>(null);
   navigationRef.current = urlSpace === null ? null : `${location.key}\n${urlSpace}`;
+  // The tab request a URL's show asked for, while the show is on its way.
+  const urlRequestRef = useRef<SpaceRailRequest | null>(null);
+  useEffect(
+    () => () => {
+      const pending = urlRequestRef.current;
+      urlRequestRef.current = null;
+      if (pending !== null && useSpaceRailRequest.getState().requested === pending)
+        clearSpaceRailRequest();
+    },
+    [location.key, conversationId],
+  );
   useEffect(() => {
     if (urlSpace === null) {
       handledUrlRef.current = null;
@@ -581,7 +592,11 @@ export function useSpaceRailTabState(
       // A space this session doesn't show (hidden from it, or not listed yet): the link shows
       // it again, as a link to a hidden space should, without taking its actions from the
       // session they belong to. A space the viewer can't read is refused, and the session shows.
-      const shownAt = conversationId;
+      // Asked for before the show, so a tab the viewer chooses meanwhile takes it back, and
+      // leaving this URL does too (see the effect below).
+      requestSpaceRailTab(conversationId, key, { maximize: true, keepSidebar });
+      const request = useSpaceRailRequest.getState().requested;
+      urlRequestRef.current = request;
       showInSession
         .mutateAsync({
           spaceId: urlSpace,
@@ -589,11 +604,8 @@ export function useSpaceRailTabState(
           shown: true,
           handlesActions: false,
         })
-        .then(() => {
-          if (conversationRef.current === shownAt && navigationRef.current === marker)
-            requestSpaceRailTab(shownAt, key, { maximize: true, keepSidebar });
-        })
         .catch(() => {
+          if (useSpaceRailRequest.getState().requested === request) clearSpaceRailRequest();
           if (navigationRef.current === marker)
             toast.error("This space can't be shown in this session");
         });

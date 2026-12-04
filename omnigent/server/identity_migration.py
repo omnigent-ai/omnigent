@@ -166,10 +166,10 @@ def _holds_space_data(user: SqlUser, space_store: SpaceStore | None) -> bool:
     """Whether *user* has space data a remap would strand.
 
     Their own spaces and shelf are in *space_store*, owned under their username's
-    registration. The shelf counts only while it pins or shows a space that still exists:
-    unpinning, hiding and deleting a space leave its documents and IDs behind, and those
-    strand nothing. Each check reads at most
-    a few pages; more empty session documents than that count as holding data.
+    registration. The shelf counts only while it pins, shows or keeps hidden a space that still
+    exists: unpinning, hiding and deleting a space leave its documents and IDs behind, and those
+    strand nothing. Each check reads at most a few pages; more session documents than that count
+    as holding data.
     """
     if space_store is None:
         return False
@@ -210,18 +210,19 @@ def _holds_space_data(user: SqlUser, space_store: SpaceStore | None) -> bool:
             [item.get("id") for item in items if isinstance(item, dict)]
         ):
             return True
-        # Emptying a session's list removes its document, so a live one with spaces is
-        # data; empty ones left by older builds are passed over, a bounded number of pages.
+        # A session's document keeps the spaces hidden from it, so a live shown or hidden space
+        # is data; documents left empty by older builds are passed over, a bounded number of pages.
         cursor = None
         for _ in range(_SHELF_PAGES_CHECKED):
             page = shelf.list("sessions", limit=_SHELF_SESSIONS_PER_PAGE, cursor=cursor)
-            shown = [
+            listed = [
                 space_id
                 for document in page.items
-                if isinstance(document.value.get("spaces"), list)
-                for space_id in document.value["spaces"]
+                for key in ("spaces", "hidden")
+                if isinstance(document.value.get(key), list)
+                for space_id in document.value[key]
             ]
-            if any_live(shown):
+            if any_live(listed):
                 return True
             cursor = page.next_cursor
             if cursor is None:

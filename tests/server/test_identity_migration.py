@@ -152,6 +152,34 @@ def test_remap_refuses_a_user_with_spaces_and_leaves_them_reachable(db_uri: str,
     ]
 
 
+def test_remap_refuses_a_user_whose_only_shelf_entry_is_a_hidden_space(
+    db_uri: str, tmp_path
+) -> None:
+    """A space someone shares, shown beside a session and then hidden, is still the user's
+    shelf history: the user is refused, not stranded."""
+    from omnigent.stores.space_store.local import LocalSpaceStore
+
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
+    accounts = SqlAlchemyAccountStore(db_uri)
+    permissions = SpaceGrantStore(db_uri)
+    accounts.create_user_with_password("alice", hash_password("password123"))
+    accounts.create_user_with_password("bob", hash_password("password123"))
+    board = _space_service(db_uri, store, "bob").create("Synthetic board")
+    permissions.grant_for_space("alice", board["id"], 1)
+    alice = _space_service(db_uri, store, "alice")
+    alice.link_session(board["id"], "a" * 32, {"linked": True})
+    alice.link_session(board["id"], "a" * 32, {"linked": False})
+
+    report = remap_identities(
+        get_or_create_engine(db_uri),
+        {"alice": "alice@example.com"},
+        dry_run=False,
+        space_store=store,
+    )
+
+    assert report.refused_spaces == ["alice -> alice@example.com"]
+
+
 @pytest.mark.parametrize("left", ["pinned", "shown_beside_a_session"])
 def test_remap_goes_ahead_once_a_user_deleted_a_space_still_on_their_shelf(
     db_uri: str, tmp_path, left: str
