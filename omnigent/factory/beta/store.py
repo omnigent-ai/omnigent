@@ -830,11 +830,22 @@ class SqlAlchemyBetaFactoryStore:
 
     # ── Documents ───────────────────────────────────────────────────────────
 
-    def put_doc(self, project_id: str, kind: str, key: str, payload: dict[str, Any]) -> bool:
+    def put_doc(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        insert_only: bool = False,
+    ) -> bool:
         """Write a document, replacing one with the same key; ``False`` when gated off.
 
         A new key counts toward its kind's cap and :data:`PROJECT_DOC_CAP`. A claim, or
         a kind that holds one, is refused; :meth:`put_with_claim` writes those.
+
+        With ``insert_only``, an existing key is left untouched and returns False.
+        A concurrent insert replays the transaction and checks the key again.
 
         :raises BetaRateLimitError: When this pod's rate for (project, kind) is spent.
         :raises BetaCapError: When a new key would pass a cap. Don't retry it in a loop.
@@ -851,15 +862,27 @@ class SqlAlchemyBetaFactoryStore:
         self._take_write(workspace, project, kind, spec)
         now = int(self._clock())
 
-        def write(session: Session) -> None:
-            self._upsert(session, workspace, project, spec, raw_key, now, payload)
+        def write(session: Session) -> bool:
+            if (
+                insert_only
+                and session.execute(
+                    select(SqlBetaFactoryDoc.updated_at)
+                    .where(*_doc_pk(workspace, project, spec.code, raw_key))
+                    .with_for_update()
+                ).first()
+                is not None
+            ):
+                return False
+            self._upsert(
+                session, workspace, project, spec, raw_key, now, payload, insert_only=insert_only
+            )
+            return True
 
         try:
-            self._write("put_doc", write)
+            return self._write("put_doc", write)
         except BetaCapError as exc:
             _logger.warning("Refused a beta document over its cap: %s", exc)
             raise
-        return True
 
     def append_kpi_revision(
         self,

@@ -162,10 +162,17 @@ def rebuild_stage_moves(
             "previous_stage": event.payload.get("previous_stage"),
         }
         doc = runtime.beta.get_doc(project, "stage_moves", key)
-        if doc is None or doc.payload != payload:
-            if not runtime.beta.put_doc(project, "stage_moves", key, payload):
-                raise BetaStoreError("Factory is off for this project")
-            written += 1
+        if doc is None:
+            written += runtime.beta.put_doc(project, "stage_moves", key, payload, insert_only=True)
+        elif doc.payload.get("v") == 1 and doc.payload != payload:
+            written += runtime.beta.update_doc(
+                project,
+                "stage_moves",
+                key,
+                lambda current, expected=payload: (
+                    expected if current.get("v") == 1 and current != expected else None
+                ),
+            )
     return {"written": written, "next_cursor": page.next_cursor}
 
 

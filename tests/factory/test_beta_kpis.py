@@ -510,10 +510,70 @@ def test_rebuild_pages_stage_events_and_replays_without_writes(
         runtime.beta.get_doc(project, "stage_moves", f"{ticket.id}:1").payload["previous_stage"]
         == stage
     )
+    key = f"{ticket.id}:0"
+    future = {"v": 2, "future_stage": "preserve this entry"}
+    runtime.beta.put_doc(project, "stage_moves", key, future)
+    with recorded_statements(engines=[runtime.beta._engine]) as statements:
+        assert kpis.rebuild_stage_moves(runtime, project, ticket.id)["written"] == 0
+    assert not any(
+        sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql in statements
+    )
+    assert runtime.beta.get_doc(project, "stage_moves", key).payload == future
+
+    # Supported but outdated entries can still be rebuilt, without adding a key.
+    runtime.beta.put_doc(project, "stage_moves", key, {"v": 1, "stage": {}})
+    assert kpis.rebuild_stage_moves(runtime, project, ticket.id)["written"] == 1
+    assert runtime.beta.get_doc(project, "stage_moves", key).payload == cached[0].payload
     kpis.save(runtime, project, _body())
     assert cleanup.delete_project(runtime.beta, project, max_batches=5)
     for kind in ("stage_moves", "kpi_rev", "kpi_head"):
         assert runtime.beta.list_docs(project, kind).items == []
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_rebuild_preserves_an_unsupported_entry_written_after_its_read(
+    runtime: FactoryRuntime,
+    project: str,
+    db_uri: str,
+    existing: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage = {"id": "open", "name": "Open", "is_complete": False}
+    ticket = runtime.tickets.create_ticket(
+        project,
+        title="Ship a feature",
+        description="",
+        stage_id="open",
+        actor=EventActor(user_id=OWNER),
+        payload={"stage": stage},
+    )
+    key = f"{ticket.id}:0"
+    if existing:
+        runtime.beta.put_doc(project, "stage_moves", key, {"v": 1, "stage": {}})
+    future = {"v": 2, "future_stage": "preserve this entry"}
+    original = runtime.beta.get_doc
+    intervened = False
+    other = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _: True)
+    try:
+
+        def read_then_replace(project_id: str, kind: str, doc_key: str) -> Any:
+            nonlocal intervened
+            doc = original(project_id, kind, doc_key)
+            if kind == "stage_moves" and doc_key == key and not intervened:
+                intervened = True
+                assert other.put_doc(project, kind, key, future)
+            return doc
+
+        monkeypatch.setattr(runtime.beta, "get_doc", read_then_replace)
+        assert kpis.rebuild_stage_moves(runtime, project, ticket.id)["written"] == 0
+        assert intervened
+        assert original(project, "stage_moves", key).payload == future
+        assert {
+            counter: value[0]["n"]
+            for counter, value in _docs(db_uri, project, kinds.COUNTER_KIND_CODE).items()
+        } == {kinds.DOC_KINDS["stage_moves"].code.to_bytes(2, "big"): 1, b"total": 1}
+    finally:
+        other.close()
 
 
 def test_closed_gate_runs_no_beta_statements_or_rebuild_event_reads(

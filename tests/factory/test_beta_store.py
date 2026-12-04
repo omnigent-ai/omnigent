@@ -130,6 +130,33 @@ def test_documents_replace_by_key_and_list_in_key_order(
         store.put_doc(project, "unknown", "d", {"v": 1})
 
 
+def test_insert_only_documents_preserve_existing_rows_and_caps(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    db_uri: str,
+    closed: set[str],
+) -> None:
+    for index in range(5):
+        assert store.put_doc(project, "note", f"k{index}", {"v": 2}, insert_only=True)
+    before = _docs(db_uri, project, kinds.DOC_KINDS["note"].code)
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert not store.put_doc(project, "note", "k0", {"v": 1}, insert_only=True)
+    assert not any(
+        sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql in statements
+    )
+    assert _docs(db_uri, project, kinds.DOC_KINDS["note"].code) == before
+    with pytest.raises(BetaCapError):
+        store.put_doc(project, "note", "k5", {"v": 1}, insert_only=True)
+    assert {
+        key: value[0]["n"]
+        for key, value in _docs(db_uri, project, kinds.COUNTER_KIND_CODE).items()
+    } == {kinds.DOC_KINDS["note"].code.to_bytes(2, "big"): 5, b"total": 5}
+    closed.add(project)
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert not store.put_doc(project, "note", "new", {"v": 1}, insert_only=True)
+    assert statements == []
+
+
 def test_document_caps_count_new_keys_exactly(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
