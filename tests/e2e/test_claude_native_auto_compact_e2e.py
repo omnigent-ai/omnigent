@@ -424,6 +424,14 @@ def test_self_compaction_waits_for_turn_and_preserves_followup(
             requests = get_mock_requests(mock_url)
             recalled = [r for r in requests if recall_marker in json.dumps(r)]
             assert recalled, "the follow-up never reached the real harness"
+            assert (
+                sum(
+                    json.dumps(message.get("content", "")).count(recall_marker)
+                    for message in recalled[-1]["messages"]
+                    if message.get("role") == "user"
+                )
+                == 1
+            )
             assert summary_marker in json.dumps(recalled[-1])
             assert fact in json.dumps(recalled[-1])
             assert "w0x996" not in json.dumps(recalled[-1]), (

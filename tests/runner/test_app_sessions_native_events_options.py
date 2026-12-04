@@ -4826,6 +4826,84 @@ async def test_session_compact_tool_on_sdk_runs_after_requesting_turn_ends() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["interrupt", "stop_session"])
+async def test_late_sdk_compaction_is_refused_while_interrupt_forwarding(
+    monkeypatch: pytest.MonkeyPatch, control: str
+) -> None:
+    """A tool held in policy evaluation cannot requeue compaction after Stop."""
+    from tests._helpers.polling import poll_until_async
+
+    frames = [_sse({"type": "response.completed", "response": {"id": "resp_next"}})]
+    app, _, harness = _build_claude_sdk_compact_app(frames, executor_model="claude-test")
+    forwarding, finish_forwarding = asyncio.Event(), asyncio.Event()
+    post = harness.post
+
+    async def held_interrupt(url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+        if json.get("type") == "interrupt":
+            forwarding.set()
+            await finish_forwarding.wait()
+        return await post(url, json=json, timeout=timeout)
+
+    monkeypatch.setattr(harness, "post", held_interrupt)
+    sid = uuid.uuid4().hex
+    stop = None
+    old_turn = None
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": sid, "agent_id": uuid.uuid4().hex}
+        )
+        assert created.status_code == 201, created.text
+        tool_call = {
+            "method": "tools/call",
+            "params": {"name": "sys_session_compact", "arguments": {}},
+        }
+        try:
+            old_turn = asyncio.create_task(asyncio.Event().wait())
+            app.state.active_turns[sid] = old_turn
+            stop = asyncio.create_task(
+                client.post(f"/v1/sessions/{sid}/events", json={"type": control})
+            )
+            await asyncio.wait_for(forwarding.wait(), timeout=2)
+            assert not app.state.session_compaction.has_pending
+            late = await client.post(f"/v1/sessions/{sid}/mcp/execute", json=tool_call)
+            assert json.loads(late.json()["result"]["output"])["error"] == (
+                "The current turn is being interrupted."
+            )
+            assert not app.state.session_compaction.has_pending
+            finish_forwarding.set()
+            stopped = await asyncio.wait_for(stop, timeout=3)
+            assert stopped.status_code == 204, stopped.text
+            assert not any(_body_carries_text(body, "/compact") for body in harness.posted_bodies)
+            after_stop = await client.post(f"/v1/sessions/{sid}/mcp/execute", json=tool_call)
+            assert json.loads(after_stop.json()["result"]["output"])["error"] == (
+                "The current turn is being interrupted."
+            )
+            followed = await client.post(
+                f"/v1/sessions/{sid}/events",
+                json={"type": "message", "content": [{"type": "input_text", "text": "next turn"}]},
+            )
+            assert followed.status_code == 202, followed.text
+            await poll_until_async(lambda: sid not in app.state.active_turns, timeout_s=3)
+            accepted = await client.post(f"/v1/sessions/{sid}/mcp/execute", json=tool_call)
+            assert json.loads(accepted.json()["result"]["output"])["status"] == "queued"
+            await poll_until_async(
+                lambda: any(
+                    _body_carries_text(body, "/compact") for body in harness.posted_bodies
+                ),
+                timeout_s=3,
+            )
+        finally:
+            finish_forwarding.set()
+            for task in (stop, old_turn):
+                if task is not None:
+                    task.cancel()
+            await asyncio.gather(
+                *(task for task in (stop, old_turn) if task is not None), return_exceptions=True
+            )
+            await app.state.session_compaction.cancel_all()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["admission", "history"])
 @pytest.mark.parametrize("control", ["interrupt", "stop_session", "clear"])
 async def test_cancelling_dispatched_sdk_compaction_keeps_ingest_gate(

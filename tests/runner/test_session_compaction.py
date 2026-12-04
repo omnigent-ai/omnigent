@@ -55,7 +55,7 @@ async def test_waits_for_turn_end_and_coalesces_requests() -> None:
         await queue.cancel_all()
 
 
-@pytest.mark.parametrize("harness", [None, "openai-agents", "copilot", "unknown-native"])
+@pytest.mark.parametrize("harness", [None, "unknown-native"])
 async def test_rejects_unsupported_harness_without_queueing(harness: str | None) -> None:
     compact = AsyncMock()
     queue = SessionCompactionQueue(

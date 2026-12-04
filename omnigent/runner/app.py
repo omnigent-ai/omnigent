@@ -1702,6 +1702,8 @@ def create_runner_app(
     # point reached on every exit path (clean end, setup error, cancel).
     _sdk_compact_inprogress: set[str] = set()
     app.state.sdk_compact_inprogress = _sdk_compact_inprogress
+    # A stopped SDK turn can still have a policy-gated tool call in flight.
+    _compaction_stopped_turns: set[str] = set()
     _native_pane_status: dict[str, str] = {}
     app.state.native_pane_status = _native_pane_status
     # Detached watchers answering a /model confirm dialog that pops after
@@ -4294,6 +4296,7 @@ def create_runner_app(
         await mcp_execution_registry.cancel_session(session_id)
         # A tool finishing during teardown may have queued another request.
         await _session_compaction.cancel(session_id)
+        _compaction_stopped_turns.discard(session_id)
         await cancel_session_questions(session_id)
         _session_message_buffers.pop(session_id, None)
         _live_response_id.pop(session_id, None)
@@ -4803,6 +4806,7 @@ def create_runner_app(
         :param inputs: Original inputs when the existing queue drain coalesces a batch.
         """
         _active_turns[conv_id] = None
+        _compaction_stopped_turns.discard(conv_id)
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
@@ -8579,6 +8583,8 @@ def create_runner_app(
                     _cond.notify_all()
 
         if body_type == "interrupt":
+            if _session_harness_name(conversation_id) == "claude-sdk":
+                _compaction_stopped_turns.add(conversation_id)
             await _session_compaction.cancel(conversation_id)
             # Stop fences even recovery initialization that has not arrived yet.
             _recovery_blocked_sessions.add(conversation_id)
@@ -8762,6 +8768,8 @@ def create_runner_app(
             return Response(status_code=204)
 
         if body_type == "stop_session":
+            if _session_harness_name(conversation_id) == "claude-sdk":
+                _compaction_stopped_turns.add(conversation_id)
             await _session_compaction.cancel(conversation_id)
             _recovery_blocked_sessions.add(conversation_id)
             resource_registry.note_terminal_control_request(conversation_id, "stop_session")
@@ -9490,6 +9498,8 @@ def create_runner_app(
     def _request_session_compaction(session_id: str) -> _JsonObject:
         if _shutting_down.is_set():
             return {"session_id": session_id, "error": "Runner is shutting down."}
+        if session_id in _interrupted_sessions or session_id in _compaction_stopped_turns:
+            return {"session_id": session_id, "error": "The current turn is being interrupted."}
         result = _session_compaction.request(session_id)
         if "error" not in result and is_native_harness(_session_harness_name(session_id)):
             # A calling tool proves the turn is active even if its start edge is delayed.
