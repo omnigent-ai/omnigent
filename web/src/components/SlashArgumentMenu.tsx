@@ -206,15 +206,20 @@ export function SlashArgumentMenu({
             <span>{retryLabel(errorText)}</span>
           </div>
         )}
-        {showPlaceholderRow && (
-          <div role="presentation" className={cn(ROW_CLASS, "text-muted-foreground")}>
-            {status === "loading" && (
-              <LoaderCircleIcon aria-hidden="true" className="size-3.5 shrink-0 animate-spin" />
-            )}
-            <span>{emptyLine(stage, pending, errorText, typedHint)}</span>
-          </div>
-        )}
       </div>
+      {/* Outside the listbox, which holds only options; the status line announces it. */}
+      {showPlaceholderRow && (
+        <div
+          aria-hidden="true"
+          data-testid="slash-argument-placeholder"
+          className={cn(ROW_CLASS, "text-muted-foreground")}
+        >
+          {status === "loading" && (
+            <LoaderCircleIcon aria-hidden="true" className="size-3.5 shrink-0 animate-spin" />
+          )}
+          <span>{emptyLine(stage, pending, errorText, typedHint)}</span>
+        </div>
+      )}
       <div
         data-testid="slash-argument-footer"
         className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border px-2 pt-1.5 text-xs text-muted-foreground"

@@ -11533,7 +11533,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       { name: "a noncurrent id", id: "two" },
       { name: "the current id", id: "one" },
     ])("opens while typing and applies $name directly", async ({ id }) => {
-      const { editor } = await modelComposer();
+      const { editor, props } = await modelComposer();
       type(editor, `/model ${id}`);
       expect(editor).toHaveAttribute("role", "combobox");
       const controlsId = editor.getAttribute("aria-controls");
@@ -11555,6 +11555,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       fireEvent.keyDown(editor, { key: "Enter" });
       submitComposerForm(editor);
       expect(useChatStore.getState().setModel).toHaveBeenCalledOnce();
+      expect(props.onSend).not.toHaveBeenCalled();
     });
     it("applies nothing when Enter confirms the already-checked Fusion row", async () => {
       const setEffort = vi.fn().mockResolvedValue(undefined);
@@ -12212,9 +12213,11 @@ describe("Composer with the CodeMirror release flag on", () => {
       type(editor, "/model ");
       const menu = screen.getByTestId("slash-argument-menu");
       expect(within(menu).getByRole("status")).toHaveTextContent("Unavailable");
-      expect(
-        within(menu).getByText("Unavailable", { selector: "[role=presentation] > span" }),
-      ).toBeVisible();
+      expect(within(menu).getByTestId("slash-argument-placeholder")).toHaveTextContent(
+        "Unavailable",
+      );
+      // The listbox holds only options; the status line announces the state.
+      expect(within(menu).getByRole("listbox")).not.toHaveTextContent("Unavailable");
       expect(screen.queryByTestId("slash-argument-retry")).toBeNull();
       // The session's error disables the rows, so a click applies nothing.
       const row = within(menu).getByTestId("slash-argument-option-one");
@@ -12232,11 +12235,9 @@ describe("Composer with the CodeMirror release flag on", () => {
       type(editor, "/model ");
       const loadingMenu = screen.getByTestId("slash-argument-menu");
       expect(within(loadingMenu).getByRole("status")).toHaveTextContent("Loading choices…");
-      expect(
-        within(loadingMenu).getByText("Loading choices…", {
-          selector: "[role=presentation] > span",
-        }),
-      ).toBeVisible();
+      expect(within(loadingMenu).getByTestId("slash-argument-placeholder")).toHaveTextContent(
+        "Loading choices…",
+      );
       props.modelCatalogStatus = "error";
       props.onRetryModelCatalog = retry;
       props.inferenceError = "Catalog refused";

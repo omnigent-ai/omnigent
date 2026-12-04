@@ -44,9 +44,7 @@ export async function changeSessionModel(
 ): Promise<void> {
   const sourceSessionId = sessionId ?? useChatStore.getState().conversationId;
   const store = useChatStore.getState();
-  // The follow-ups pin the source session, so they run even if the user moves
-  // on mid-flight; only an unpinned null source must not hit a moved-to
-  // conversation, so that one keeps the active-conversation guard.
+  // Follow-ups pin the source session, so they still run after a switch.
   const target: [] | [string] = sourceSessionId === null ? [] : [sourceSessionId];
   await store.setModel(modelId, {
     expectConfirmation:

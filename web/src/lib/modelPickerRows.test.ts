@@ -68,13 +68,18 @@ describe("model picker row projection", () => {
       selected: null,
       summary: null,
     });
-    expect(dupes.map((row) => row.key)).toEqual([
-      JSON.stringify(["default", "", 1]),
-      JSON.stringify(["catalog", "one", 1]),
-      JSON.stringify(["catalog", "one", 2]),
-      JSON.stringify(["catalog", "one#2", 1]),
-    ]);
-    expect(new Set(dupes.map((row) => row.key)).size).toBe(dupes.length);
+    const keys = dupes.map((row) => row.key);
+    expect(new Set(keys).size).toBe(dupes.length);
+    expect(keys.some((key) => ["one", "one#2", "default"].includes(key))).toBe(false);
+    // A model keeps its key when the catalog reorders and grows.
+    const grown = makeRows({
+      options: [{ id: "gemini" }, { id: "one#2" }, { id: "one" }, { id: "one" }],
+      selected: null,
+      summary: null,
+    });
+    const keyOf = (picked: typeof dupes, id: string) => picked.find((row) => row.id === id)?.key;
+    expect(keyOf(grown, "one#2")).toBe(keyOf(dupes, "one#2"));
+    expect(keyOf(grown, "one")).toBe(keyOf(dupes, "one"));
     const duplicates = makeRows({ options: [{ id: "same" }, { id: "same", isDefault: true }] });
     expect(new Set(duplicates.map((row) => row.key)).size).toBe(duplicates.length);
     expect(duplicates.map((row) => row.value)).toEqual([null, null]);

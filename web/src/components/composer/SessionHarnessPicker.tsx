@@ -227,9 +227,7 @@ export function SessionHarnessPicker({
     try {
       await change();
     } catch (error) {
-      // The store rolls back a refused change, so the pill shows what applied;
-      // a refused follow-up left the model applied with a stale setting, which
-      // the user should hear about.
+      // Refused changes roll back in the store; only a refused follow-up needs a toast.
       if (error instanceof ModelFollowUpError) toast.error(error.message);
     } finally {
       endFlight?.();
