@@ -254,7 +254,7 @@ HTTP/2. See [Remote UI](dev/omnidev/README.md#remote-ui).
 ### Trying a flag-gated UI feature
 
 Flags listed in the UI flag picker can be turned on or off for one browser and
-server without changing the server's `OMNIGENT_FEATURES`: press ⌘K (Ctrl+K),
+UI address without changing the server's `OMNIGENT_FEATURES`: press ⌘K (Ctrl+K),
 run **Override UI feature flag…**, and choose On, Off or Automatic. The page
 reloads, and an amber flag in the chat header shows while an override is in
 effect. If the command is missing, search ⌘K for **Enable feature preview: new
