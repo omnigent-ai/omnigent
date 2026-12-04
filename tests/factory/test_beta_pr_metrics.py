@@ -107,6 +107,11 @@ def _ticket(
         ("https://github.com:443/Team/Repo/pull/7", "https://github.com/team/repo/pull/7"),
         ("https://github.com/Team/Repo/pull/7", "https://github.com/team/repo/pull/7"),
         ("https://github.com:443/O/R/pull/7/files", "https://github.com/o/r/pull/7"),
+        pytest.param(
+            "https://forge.example.test/Team/Repo/pull/7/files?view=diff",
+            "https://forge.example.test/team/repo/pull/7",
+            id="configured-provider",
+        ),
         (
             "https://gitlab.com/Team/Repo/-/merge_requests/7",
             "https://gitlab.com/team/repo/-/merge_requests/7",
@@ -165,7 +170,10 @@ def _ticket(
         ),
     ],
 )
-def test_urls_are_canonicalized_without_changing_repository_case(url: str, expected: str) -> None:
+def test_urls_are_canonicalized_without_changing_repository_case(
+    url: str, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", "forge.example.test")
     assert canonical_pr_url(url) == expected
 
 
@@ -204,13 +212,6 @@ def test_pr_keys_preserve_canonical_identity_and_distinct_namespaces() -> None:
     assert len(pr_key(URL)) == 32
     assert pr_key(URL + "/files") == pr_key(URL)
     assert pr_key("https://example.com/Team/Repo/pull/7") != pr_key(URL)
-    assert pr_key("https://github.com:443/O/R/pull/7") == pr_key("https://github.com/o/r/pull/7")
-    assert pr_key("https://gitlab.com/Team/Repo/-/merge_requests/7") == pr_key(
-        "https://gitlab.com/team/repo/-/merge_requests/7"
-    )
-    assert pr_key("https://dev.azure.com/Team/Project/_git/Repo/pullrequest/7") == pr_key(
-        "https://dev.azure.com/team/project/_git/repo/pullrequest/7"
-    )
     assert pr_key("https://gitlab.com/Team/Space/pull/42/Repo/-/merge_requests/7") != pr_key(
         "https://gitlab.com/Team/Space/pull/42/Other/-/merge_requests/9"
     )
