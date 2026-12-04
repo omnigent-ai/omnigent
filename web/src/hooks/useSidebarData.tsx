@@ -343,6 +343,41 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   );
   const mineView = { ...mine, data: mineData };
   const sharedView = { ...shared, data: sharedData };
+  // Only the session list shows the saved own list. Every other reader of the
+  // lists above (agents, directories, inbox, notifications) waits for fetched rows.
+  const savedMineData = useMemo(
+    () => overlayPageRows(mine.savedData, applyLocalResolutions),
+    [mine.savedData, applyLocalResolutions],
+  );
+  const savedAllData = useMemo(() => {
+    if (!savedMineData) return undefined;
+    const savedMerged = mergeScopeRows(
+      savedMineData.pages.flatMap((page) => page.data),
+      sharedRows,
+      false,
+      sharedActive && shared.hasNextPage,
+      undefined,
+      sharedCursor,
+      sortBy,
+      undefined,
+      sharedBoundary,
+    );
+    const rows = splitShared ? savedMerged.loaded : savedMerged.rows;
+    return { pages: [sessionRowsPage(rows, hasNextPage)], pageParams: [undefined] };
+  }, [
+    savedMineData,
+    sharedRows,
+    sharedActive,
+    shared.hasNextPage,
+    sharedCursor,
+    sortBy,
+    sharedBoundary,
+    splitShared,
+    hasNextPage,
+  ]);
+  const sessionList = savedMineData
+    ? { mine: { ...mineView, data: savedMineData }, all: { ...all, data: savedAllData } }
+    : { mine: mineView, all };
   return {
     config,
     view,
@@ -360,6 +395,8 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     mine: mineView,
     shared: sharedView,
     all,
+    /** The Mine and All lists the sidebar shows, with the saved list standing in. */
+    sessionList,
     splitShared,
     inbox: config.inboxIncludesShared ? mixed : mineView,
     pinned: { ...pinned, data: pinnedData },

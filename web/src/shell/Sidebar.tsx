@@ -1031,10 +1031,10 @@ function SidebarImpl({
     availableTab === "archived"
       ? archivedQuery
       : availableTab === "mine"
-        ? sidebarData.mine
+        ? sidebarData.sessionList.mine
         : availableTab === "shared"
           ? sidebarData.shared
-          : sidebarData.all;
+          : sidebarData.sessionList.all;
   const { conversationId: activeConversationId } = useParams<{ conversationId: string }>();
   // Unread sessions as the Inbox lists them; like its row dot, the open session
   // counts only when marked unread.
