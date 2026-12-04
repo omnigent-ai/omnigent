@@ -113,11 +113,15 @@ class _RecordingStore(SqlAlchemyConversationStore):
 
 
 @pytest.mark.parametrize(
-    ("fork_host", "told"),
-    [pytest.param("other", True, id="new-host"), pytest.param("source", False, id="same-host")],
+    ("fork_host", "fork_workspace", "told"),
+    [
+        pytest.param("other", "/work/repo", True, id="new-host"),
+        pytest.param("source", "/work/repo-worktree", True, id="same-host-new-directory"),
+        pytest.param("source", "/work/repo", False, id="same-host-same-directory"),
+    ],
 )
 def test_a_side_chat_source_uses_its_host_session_s_environment(
-    db_uri: str, fork_host: str, told: bool
+    db_uri: str, fork_host: str, fork_workspace: str, told: bool
 ) -> None:
     """A side-chat source has no host or workspace of its own; it inherits its host session's."""
     store = _RecordingStore(db_uri)
@@ -135,7 +139,7 @@ def test_a_side_chat_source_uses_its_host_session_s_environment(
         updated_at=1,
         root_conversation_id=fork_id,
         host_id=hosts[fork_host],
-        workspace="/work/repo",
+        workspace=fork_workspace,
         labels={FORK_SOURCE_LABEL_KEY: side_chat.id},
     )
     provider = ForkEnvironmentInstructionsProvider(store)

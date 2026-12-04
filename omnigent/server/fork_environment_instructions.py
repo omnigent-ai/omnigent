@@ -1,11 +1,7 @@
-"""Tell a fork in a new environment that its source's local files stayed behind.
+"""Startup guidance for a fork that runs outside its source's host or workspace.
 
-A fork copies its source's conversation, not its files. When the fork runs on
-another host or in another workspace directory, anything the source left
-uncommitted or local-only is absent, and agents otherwise read that as a fault to
-debug. :class:`ForkEnvironmentInstructionsProvider` is a session-instructions
-provider (see :mod:`omnigent.server.session_instructions`), so the guidance
-reaches the fork's native launches through the session-init message.
+A fork copies the conversation, not the files, so the source's uncommitted and
+local-only files are missing there.
 """
 
 from __future__ import annotations
