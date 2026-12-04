@@ -1527,7 +1527,11 @@ class SessionStartupInput(SessionEventInput):
 
     @model_validator(mode="after")
     def _validate_startup_input(self) -> Self:
-        from omnigent.entities.conversation import MessageData
+        from omnigent.entities.conversation import (
+            MessageData,
+            client_set_server_only_flags,
+            server_only_flags_error,
+        )
 
         if self.type not in ("message", "slash_command"):
             raise ValueError("initial_input must be a message or skill invocation")
@@ -1537,6 +1541,8 @@ class SessionStartupInput(SessionEventInput):
             message = MessageData.model_validate(self.data)
             if message.role != "user":
                 raise ValueError("initial_input must be a user message")
+            if flags := client_set_server_only_flags(self.data):
+                raise ValueError(server_only_flags_error(flags))
         elif (
             self.data.get("kind") != "skill"
             or not isinstance(self.data.get("name"), str)

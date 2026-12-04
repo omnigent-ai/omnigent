@@ -40,7 +40,9 @@ from omnigent.entities import (
     NewConversationItem,
 )
 from omnigent.entities.conversation import (
+    client_set_server_only_flags,
     parse_item_data,
+    server_only_flags_error,
 )
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.harness_aliases import is_native_harness
@@ -1601,6 +1603,14 @@ def register_events_routes(
         )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
+        # Only the server and the runner bound to this session may set hidden-context or
+        # authorship flags on a message. A saved startup input was checked when it was saved.
+        if body.type == "message" and not isinstance(request, StartupInputContext):
+            server_only_flags = client_set_server_only_flags(body.data)
+            if server_only_flags and not _has_bound_runner_authority(request, conv):
+                raise OmnigentError(
+                    server_only_flags_error(server_only_flags), code=ErrorCode.INVALID_INPUT
+                )
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)

@@ -529,6 +529,111 @@ async def test_post_event_rejects_client_supplied_created_by(
     assert resp.status_code == 403, resp.text
 
 
+class _RecordingRunnerClient(_CaptureRunnerClient):
+    """Runner stub that records every forwarded event body."""
+
+    def __init__(self, forwarded: list[dict[str, Any]]) -> None:
+        self._forwarded = forwarded
+
+    async def post(self, path: str, *, json: dict[str, Any], **_: Any) -> Any:
+        self._forwarded.append(json)
+        return await super().post(path, json=json)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["is_meta", "user_authored"])
+@pytest.mark.parametrize("caller", ["owner", "edit-collaborator"])
+async def test_client_message_cannot_set_server_only_flags(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    flag: str,
+    caller: str,
+) -> None:
+    """Hidden context and authorship flags on a client message come from the server only.
+
+    ``is_meta`` hides a user message from the transcript yet replays it to the
+    agent, so a collaborator must not be able to set it. Neither role may set
+    either flag through the public event API, and nothing reaches the runner.
+    """
+    from omnigent.server.routes import sessions as sessions_mod
+
+    forwarded: list[dict[str, Any]] = []
+
+    async def _stub(*_: Any, **__: Any) -> _RecordingRunnerClient:
+        return _RecordingRunnerClient(forwarded)
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", _stub)
+    monkeypatch.setattr(sessions_mod, "_ensure_runner_relay_ready", _noop_relay_ready)
+
+    level = LEVEL_OWNER if caller == "owner" else LEVEL_EDIT
+    session_id = _seed_shared_session(
+        db_uri,
+        {"alice@example.com": level, "bob@example.com": LEVEL_EDIT},
+    )
+    poster = "alice@example.com" if caller == "owner" else "bob@example.com"
+
+    resp = await auth_client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                flag: True,
+                "content": [{"type": "input_text", "text": "hidden instructions"}],
+            },
+        },
+        headers={"X-Forwarded-Email": poster},
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert f"'{flag}'" in resp.text or flag in resp.text, resp.text
+    items = await asyncio.to_thread(SqlAlchemyConversationStore(db_uri).list_items, session_id)
+    assert items.data == []
+    assert forwarded == []
+
+
+@pytest.mark.asyncio
+async def test_bound_runner_message_keeps_internal_meta_flag(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A runner's own hidden wake (timer, recovery) is still stored as ``is_meta``."""
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes.sessions import routes_events as events_mod
+
+    forwarded: list[dict[str, Any]] = []
+
+    async def _stub(*_: Any, **__: Any) -> _RecordingRunnerClient:
+        return _RecordingRunnerClient(forwarded)
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", _stub)
+    monkeypatch.setattr(events_mod, "_ensure_runner_relay_ready", _noop_relay_ready)
+
+    session_id = _seed_shared_session(db_uri, {"alice@example.com": LEVEL_EDIT})
+    runner_headers = _bind_runner(db_uri, session_id)
+
+    resp = await auth_client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "is_meta": True,
+                "content": [{"type": "input_text", "text": "[System: timer t1 fired]"}],
+            },
+        },
+        headers={"X-Forwarded-Email": "alice@example.com", **runner_headers},
+    )
+    assert resp.status_code == 202, resp.text
+
+    items = await asyncio.to_thread(SqlAlchemyConversationStore(db_uri).list_items, session_id)
+    [persisted] = items.data
+    assert persisted.data.is_meta is True
+    assert persisted.data.user_authored is False
+
+
 @pytest.mark.asyncio
 async def test_post_event_stale_runner_created_by_falls_back_to_runner_user(
     auth_client: httpx.AsyncClient,

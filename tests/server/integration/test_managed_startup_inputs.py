@@ -736,6 +736,8 @@ async def test_multipart_input_keeps_attachment_in_session_namespace(
         {"initial_input": {"type": "interrupt", "data": {}}},
         {"initial_input": {**_INPUT, "created_by": "someone-else"}},
         {"initial_input": {"type": "message", "data": {"role": "assistant", "content": []}}},
+        {"initial_input": {**_INPUT, "data": {**_INPUT["data"], "is_meta": True}}},
+        {"initial_input": {**_INPUT, "data": {**_INPUT["data"], "user_authored": True}}},
         {"initial_input": {"type": "slash_command", "data": {"kind": "shell", "name": "x"}}},
     ],
 )

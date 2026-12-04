@@ -384,8 +384,9 @@ class MessageData(BaseModel):
         absent for user). Serialized as ``"model"`` in JSON.
     :param is_meta: ``True`` for durable context that must be
         replayed to agents but hidden from user-facing transcripts,
-        e.g. injected skill instructions. Defaults to ``False``
-        and is omitted from serialized payloads in that case.
+        e.g. injected skill instructions. Set by the server or a bound
+        runner; clients cannot send it on a message event. Defaults to
+        ``False`` and is omitted from serialized payloads in that case.
     :param interrupted: ``True`` when an assistant message is a
         durable partial response from an interrupted external-native
         turn, e.g. Codex ``turn/completed`` with status
@@ -395,9 +396,9 @@ class MessageData(BaseModel):
         this assistant message. Persisted so reconnect snapshots can
         suppress delayed preview chunks after the authoritative item.
     :param user_authored: Originated from an explicit user action; may be
-        server-expanded, e.g. skill instructions. Independent of ``is_meta``;
-        client-settable by convention, not a trust signal. Also exempts the
-        message from legacy markup cleanup on import.
+        server-expanded, e.g. skill instructions. Independent of ``is_meta``.
+        Set by the server; clients cannot send it on a message event. Also exempts
+        the message from legacy markup cleanup on import.
     :param origin: What sent a user message no human typed, e.g. ``"loop"`` for
         a recurring prompt. Client-settable presentation and acknowledgement
         metadata, never an authorization signal; ``None`` for ordinary input.
@@ -450,6 +451,38 @@ class MessageData(BaseModel):
         if self.role == "user" and self.phase is not None:
             raise ValueError("user messages cannot carry 'phase'")
         return self
+
+
+#: Message fields that only the server and the runner bound to a session may set on a
+#: message event. ``is_meta`` hides a user message from transcripts while still replaying it
+#: to the agent, and ``user_authored`` marks it as the user's own words.
+SERVER_ONLY_MESSAGE_FLAGS: tuple[str, ...] = ("is_meta", "user_authored")
+
+
+def client_set_server_only_flags(data: Any) -> list[str]:
+    """
+    Return the server-only message flags that a client payload sets.
+
+    A flag counts as set unless it is absent, ``None``, or false, so an explicit
+    ``false`` stays a valid no-op for clients that always send the field.
+
+    :param data: Client-supplied message payload, e.g. ``{"role": "user", "is_meta": True}``.
+    :returns: The flag names set to a non-false value, in
+        :data:`SERVER_ONLY_MESSAGE_FLAGS` order. Empty for non-mapping payloads.
+    """
+    if not isinstance(data, dict):
+        return []
+    return [name for name in SERVER_ONLY_MESSAGE_FLAGS if data.get(name) not in (None, False)]
+
+
+def server_only_flags_error(flags: list[str]) -> str:
+    """
+    Describe why a client message carrying server-only flags was refused.
+
+    :param flags: Names returned by :func:`client_set_server_only_flags`.
+    :returns: A one-line message naming the refused fields.
+    """
+    return "message fields set by the server cannot be sent by clients: " + ", ".join(flags)
 
 
 def synthesize_conversation_title(

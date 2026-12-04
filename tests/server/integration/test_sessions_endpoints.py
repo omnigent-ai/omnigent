@@ -421,28 +421,24 @@ async def test_create_titled_session_keeps_title_after_first_message(
     assert not message.get("is_meta")
 
 
-@pytest.mark.parametrize("event_type", ["message", "external_conversation_item"])
-async def test_client_meta_and_external_messages_do_not_infer_user_authorship(
+async def test_external_messages_do_not_infer_user_authorship(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-    event_type: str,
 ) -> None:
+    """External transcript items keep their own ``is_meta``; neither flag is inferred."""
     agent = await create_test_agent(client)
     session = await _create_session(client, agent["id"])
-    content_text = "Client meta input" if event_type == "message" else "External input"
+    event_type = "external_conversation_item"
     item_data: dict[str, Any] = {
         "role": "user",
-        "content": [{"type": "input_text", "text": content_text}],
+        "content": [{"type": "input_text", "text": "External input"}],
+        "is_meta": True,
     }
-    if event_type == "message":
-        item_data["is_meta"] = True
-        event_data = item_data
-    else:
-        event_data = {
-            "item_type": "message",
-            "item_data": item_data,
-            "response_id": "external_turn",
-        }
+    event_data = {
+        "item_type": "message",
+        "item_data": item_data,
+        "response_id": "external_turn",
+    }
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: httpx.Response(202, json={"queued": True})),
         base_url="http://runner",
@@ -458,7 +454,7 @@ async def test_client_meta_and_external_messages_do_not_infer_user_authorship(
     assert items_response.status_code == 200, items_response.text
     [message] = [item for item in items_response.json()["data"] if item["type"] == "message"]
     assert message["content"] == item_data["content"]
-    assert message.get("is_meta", False) is (event_type == "message")
+    assert message["is_meta"] is True
     assert "user_authored" not in message
     assert "origin" not in message
 
