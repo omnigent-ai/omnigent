@@ -4469,6 +4469,11 @@ async def test_managed_runner_wait_follows_a_relaunch_at_once() -> None:
     bound = SimpleNamespace(host_id="host_launch", runner_id="runner_launched")
     waiting = asyncio.Event()
     awaited: list[str] = []
+    reads: list[str] = []
+
+    def _read_binding(session_id: str) -> SimpleNamespace:
+        reads.append(session_id)
+        return bound
 
     class _TunnelRegistry:
         async def wait_for_runner(self, runner_id: str, *, timeout_s: float) -> object | None:
@@ -4488,17 +4493,18 @@ async def test_managed_runner_wait_follows_a_relaunch_at_once() -> None:
             _TunnelRegistry(),  # type: ignore[arg-type]
             ManagedLaunchTracker(),
             settle_failure=False,
-            conversation_store=SimpleNamespace(get_profile_host_binding=lambda _sid: bound),  # type: ignore[arg-type]
+            conversation_store=SimpleNamespace(get_profile_host_binding=_read_binding),  # type: ignore[arg-type]
             host_id="host_launch",
         )
     )
     await asyncio.wait_for(waiting.wait(), timeout=5)
-    # A relaunch for another session leaves this wait alone.
-    helpers_module._notify_runner_rebound("session_2")
-    await asyncio.sleep(0)
-    assert not wait.done()
-
     bound.runner_id = "runner_relaunched"
+    # A relaunch for another session leaves this wait alone: it never re-reads the binding.
+    helpers_module._notify_runner_rebound("session_2")
+    await asyncio.sleep(0.05)
+    assert not wait.done()
+    assert reads == []
+
     helpers_module._notify_runner_rebound("session_1")
 
     assert await asyncio.wait_for(wait, timeout=5) is True
