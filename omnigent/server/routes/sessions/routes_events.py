@@ -331,7 +331,10 @@ from omnigent.server.session_live_state import (
     last_liveness_stamp,
 )
 from omnigent.server.session_metadata_logging import log_session_metadata
-from omnigent.server.session_orchestration import require_orchestration_source
+from omnigent.server.session_orchestration import (
+    peer_message_context,
+    require_orchestration_source,
+)
 from omnigent.server.startup_inputs import StartupDispatch, StartupInputContext, session_inputs
 from omnigent.server.subagent_activity import (
     native_subagent_terminal_status,
@@ -1240,6 +1243,24 @@ def register_events_routes(
         entries. Messages count as in flight for the whole request, including
         runner launch.
         """
+        from omnigent.tools.builtins.session_message import (
+            INVALID_SESSION_MESSAGE_TARGET,
+            SESSION_MESSAGE_ROUTER_ALIASES,
+        )
+
+        manager_alias = session_id in SESSION_MESSAGE_ROUTER_ALIASES
+        if manager_alias:
+            if isinstance(body, list) or body.type != "session_message":
+                raise OmnigentError(INVALID_SESSION_MESSAGE_TARGET, code=ErrorCode.INVALID_INPUT)
+            from omnigent.server.session_orchestration import resolve_manager_router_alias
+
+            session_id = await asyncio.to_thread(
+                resolve_manager_router_alias,
+                request,
+                _get_user_id(request, auth_provider),
+                conversation_store,
+                permission_store,
+            )
         if isinstance(body, list):
             if not body:
                 raise OmnigentError(
@@ -1290,6 +1311,7 @@ def register_events_routes(
                 body,
                 in_flight=in_flight if body.type in _IN_FLIGHT_EVENT_TYPES else None,
                 scope_checked=True,
+                manager_alias=manager_alias,
             )
 
     router.include_router(event_router)
@@ -1471,6 +1493,7 @@ def register_events_routes(
         in_flight: contextlib.ExitStack | None = None,
         *,
         scope_checked: bool = False,
+        manager_alias: bool = False,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -1618,6 +1641,27 @@ def register_events_routes(
             )
         start_fire_stage("input_validation", session_id=session_id)
         peer_message = body.type == "session_message"
+        forwarding_source_id: str | None = None
+        if isinstance(request, StartupInputContext) and request.factory_forwarding_source_id:
+            from omnigent.server.session_orchestration import (
+                require_owned_session,
+            )
+
+            if not user_id or permission_store is None:
+                raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
+            saved_source = await asyncio.to_thread(
+                require_owned_session,
+                request.factory_forwarding_source_id,
+                user_id,
+                conversation_store,
+                permission_store,
+                private=True,
+            )
+            context = await asyncio.to_thread(
+                peer_message_context, request.app.state, saved_source, session_id
+            )
+            if context is None:
+                raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
         # A person writing to the session, not an agent, workflow or runner.
         human_input = (
             isinstance(request, Request)
@@ -1647,10 +1691,26 @@ def register_events_routes(
                 conversation_store,
                 permission_store,
                 target_id=session_id,
+                manager_alias=manager_alias,
             )
-            from omnigent.server.session_orchestration import orchestration_message
+            from omnigent.factory.beta.slack_forwarding import forwarded_message
+            from omnigent.server.session_orchestration import (
+                orchestration_message,
+            )
 
+            # Validate the input before adding the trusted server envelope.
             body = orchestration_message(source.id, body.data.get("message"))
+            context = await asyncio.to_thread(
+                peer_message_context, request.app.state, source, session_id
+            )
+            if context is not None:
+                forwarding_source_id = source.id
+                body.data["content"] = [
+                    {
+                        "type": "input_text",
+                        "text": forwarded_message(context, body.data["content"][0]["text"]),
+                    }
+                ]
         native_shell_authorized = False
         if (
             body.type == "message"
@@ -1947,18 +2007,27 @@ def register_events_routes(
             if not await startup.accepts(current, request.app):
                 return None
             if peer_message:
-                await asyncio.to_thread(
+                current_source = await asyncio.to_thread(
                     require_orchestration_source,
                     request,
                     user_id,
                     conversation_store,
                     permission_store,
                     target_id=session_id,
+                    manager_alias=manager_alias,
+                )
+                await asyncio.to_thread(
+                    peer_message_context, request.app.state, current_source, session_id
                 )
             # Identity is needed for deferred authorization; a saved task stays
             # accepted after later sharing.
             saved = await startup.enqueue(
-                session_id, body, user_id=user_id, headers=request.headers, first=False
+                session_id,
+                body,
+                user_id=user_id,
+                headers=request.headers,
+                first=False,
+                factory_forwarding_source_id=forwarding_source_id,
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -4196,13 +4265,17 @@ def register_events_routes(
                     exc_info=True,
                 )
         if peer_message:
-            await asyncio.to_thread(
+            current_source = await asyncio.to_thread(
                 require_orchestration_source,
                 cast(Request, request),
                 user_id,
                 conversation_store,
                 permission_store,
                 target_id=session_id,
+                manager_alias=manager_alias,
+            )
+            await asyncio.to_thread(
+                peer_message_context, request.app.state, current_source, session_id
             )
         start_fire_stage("prompt_prepare", session_id=session_id)
         pending_background_title = prepare_background_session_title(

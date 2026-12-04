@@ -30,8 +30,10 @@ from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import (
+    CLAIM_HOLDER_KEY,
     DAY_RANGE_MAX,
     PAGE_MAX,
+    WORKSPACE_SCOPE,
     BetaClaimTakenError,
     BetaStoreError,
     Event,
@@ -65,6 +67,36 @@ class SlackLinkBody(BaseModel):
     channel_name: str | None = Field(default=None, max_length=80)
 
 
+class SlackManagerBody(BaseModel):
+    """An existing owner-private continuing automation to associate."""
+
+    model_config = ConfigDict(extra="forbid")
+    task_id: str = Field(min_length=32, max_length=32)
+
+
+def claimed_binding(
+    store: SqlAlchemyBetaFactoryStore, project_id: str, binding_id: str, task_id: str
+) -> dict[str, Any] | None:
+    """After core gates, read at most two primary keys to validate the association."""
+    binding = store.get_doc_after_gate(project_id, BINDING_KIND, binding_id)
+    if binding is None or binding.payload.get("v") != 1:
+        return None
+    payload = binding.payload
+    channel = payload.get("channel_id")
+    if payload.get("manager_task_id") != task_id or not isinstance(channel, str):
+        return None
+    if not CHANNEL_ID.fullmatch(channel):
+        return None
+    claim = store.get_doc_after_gate(WORKSPACE_SCOPE, CLAIM_KIND, channel)
+    if claim is None or claim.payload != {
+        "v": 1,
+        "project_id": project_id,
+        CLAIM_HOLDER_KEY: binding_id,
+    }:
+        return None
+    return payload
+
+
 def _invalid(message: str) -> OmnigentError:
     return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
 
@@ -92,6 +124,11 @@ def _link_json(binding_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         "channel_name": payload.get("channel_name"),
         "linked_by": payload.get("linked_by"),
         "linked_at": payload.get("linked_at"),
+        **(
+            {"manager_task_id": payload["manager_task_id"]}
+            if payload.get("manager_task_id")
+            else {}
+        ),
     }
 
 
@@ -215,6 +252,10 @@ def _audit_json(event: Event) -> dict[str, Any]:
         "binding_id": payload.get("binding_id"),
         "channel_id": payload.get("channel_id"),
         "took_over": payload.get("took_over") is True,
+        **({"code": payload["code"]} if "code" in payload else {}),
+        **(
+            {"manager_task_id": payload["manager_task_id"]} if "manager_task_id" in payload else {}
+        ),
         "created_at": event.created_at,
     }
 
@@ -268,6 +309,91 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         ):
             raise OmnigentError("This project has no such Slack link", code=ErrorCode.NOT_FOUND)
         return {"object": "project.slack_link", "id": key, "deleted": True}
+
+    @router.put(base + "/links/{binding_id}/manager")
+    async def associate_slack_manager(
+        request: Request, binding_id: str, body: SlackManagerBody, caller: BetaCaller = owner
+    ) -> dict[str, Any]:
+        """Associate a private manager. Losing this field stops forwarding until re-associated."""
+        from omnigent.factory.beta.slack_forwarding import (
+            MANAGER_TARGET_LABEL,
+            factory_target,
+            project_router,
+        )
+        from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
+        from omnigent.server.session_orchestration import require_owned_session
+        from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
+
+        key = parse_id(binding_id)
+        task_id = parse_id(body.task_id)
+        if key is None or task_id is None:
+            raise _invalid("Give a binding id and task id")
+
+        def associate() -> dict[str, Any]:
+            state = request.app.state
+            tasks = getattr(state, "scheduled_task_store", None)
+            task = tasks.get(task_id) if tasks is not None else None
+            permissions = state.permission_store
+            if (
+                task is None
+                or task.user_id != caller.project.user_id
+                or task.session_mode != "continue"
+                or task.kind != "automation"
+                or task.state == "deleted"
+                or task.project_id is not None
+                or factory_target(task.prompt) != (caller.project.id, key)
+                or has_scheduled_task_grants(permissions, task.id)
+                or not task.session_id
+                or not caller.user_id
+            ):
+                raise _invalid("Choose an owner-private continuing task with this Factory target")
+            source = require_owned_session(
+                task.session_id,
+                caller.user_id,
+                state.factory.conversation_store,
+                permissions,
+                private=True,
+            )
+            if (
+                source.project_id is not None
+                or source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) != task.id
+            ):
+                raise _invalid("Choose the task's owner-private manager session")
+            destination = project_router(state.factory, caller.project)
+            if destination is None or destination.active_session_id is None:
+                raise _invalid("Start the Lead before associating this Slack manager")
+            # Restrict the source before enabling delivery on the binding. A failed
+            # association stays closed, and retrying the owner step is safe.
+            state.factory.conversation_store.set_labels(
+                source.id, {MANAGER_TARGET_LABEL: f"{caller.project.id}:{key}"}
+            )
+            store = beta(request)
+            if not store.update_claim_metadata(
+                caller.project.id,
+                BINDING_KIND,
+                key,
+                {"manager_task_id": task.id},
+                claim_kind=CLAIM_KIND,
+            ):
+                raise OmnigentError(
+                    "This project has no such Slack link", code=ErrorCode.NOT_FOUND
+                )
+            record(
+                store,
+                caller.project.id,
+                "manager_associated",
+                actor=caller.user_id,
+                binding_id=key,
+                manager_task_id=task.id,
+            )
+            found = store.get_doc(caller.project.id, BINDING_KIND, key)
+            if found is None:
+                raise OmnigentError(
+                    "This project has no such Slack link", code=ErrorCode.NOT_FOUND
+                )
+            return _link_json(key, found.payload)
+
+        return await asyncio.to_thread(associate)
 
     @router.get(base + "/audit")
     async def get_slack_link_audit(
