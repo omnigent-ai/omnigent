@@ -327,8 +327,8 @@ function ProjectHomeContent({
     next.delete("tickets");
     replaceSearchParams(next);
   };
-  const view: ProjectHomeView =
-    tickets && !orchestrator ? projectHomeView(searchParams, { hasHome }) : "board";
+  // The Lead's and team members' side chats open beside whichever view is showing.
+  const view: ProjectHomeView = tickets ? projectHomeView(searchParams, { hasHome }) : "board";
   // Summary and Rules replace the board, so they drop its ticket and panel selection.
   const showTab = (nextView: ProjectHomeView) => {
     const next = nextView === "board" ? new URLSearchParams(searchParams) : new URLSearchParams();
@@ -364,6 +364,62 @@ function ProjectHomeContent({
       />
     ) : null;
 
+  // The Lead's chat, a team member's chat or a ticket, beside the view; a phone shows it alone.
+  const sidePanel = hasPanel ? (
+    <aside
+      aria-label={
+        orchestratorOpen
+          ? "Lead side chat"
+          : personaSessionId
+            ? `${personaName} side chat`
+            : "Ticket details"
+      }
+      // It closes on Escape, so page-wide Escape shortcuts leave keys inside it alone.
+      data-escape-owner=""
+      className={cn(
+        "relative flex min-h-0 min-w-0 shrink-0 flex-col pt-1 pr-4 pb-4",
+        ticketFillsPage && "pl-4",
+      )}
+      style={{ width: isMobile || ticketFillsPage ? "100%" : panelWidth }}
+    >
+      {!isMobile && !ticketFillsPage && (
+        <div
+          {...handleProps}
+          aria-label="Resize session panel"
+          className="group/resize absolute inset-y-0 -left-2 z-10 flex w-2 cursor-col-resize items-center justify-center outline-none"
+        >
+          <span className="h-9 w-0.5 rounded-full bg-muted-foreground/30 opacity-0 group-hover/resize:opacity-100 group-focus-visible/resize:opacity-100" />
+        </div>
+      )}
+      {orchestratorOpen ? (
+        <ProjectOrchestrator key={projectName} projectName={projectName} onClose={closePanel} />
+      ) : personaSessionId ? (
+        <ProjectPersonaChat
+          key={personaSessionId}
+          sessionId={personaSessionId}
+          name={personaName}
+          charter={teamMemberCharter(persona?.instructions)}
+          onClose={closePanel}
+        />
+      ) : (
+        panelTicketId !== null && (
+          <ProjectTicketPanel
+            key={`${projectName}:${panelTicketId}`}
+            projectName={projectName}
+            ticketId={panelTicketId}
+            onClose={closePanel}
+            onCreated={(id) =>
+              replaceSearchParams(new URLSearchParams(ticketPanelSearch(id, searchParams)))
+            }
+            expanded={ticketFillsPage}
+            onExpandedChange={isMobile ? undefined : setTicketExpanded}
+            phonePage={isMobile}
+          />
+        )
+      )}
+    </aside>
+  ) : null;
+
   if (panelSessionId) return <ProjectSessionPanel sessionId={panelSessionId} />;
   if (tickets && !orchestrator && !panelTicketId && isLegacyOrchestratorLink(searchParams))
     return (
@@ -392,12 +448,20 @@ function ProjectHomeContent({
             showHome
           />
           {transferBanner}
-          <ProjectHomePageView
-            projectId={projectId}
-            file={homeFile.file}
-            canChoose={homeSetting.canChoose}
-            onStopUsing={() => homeSetting.setHomePage(null)}
-          />
+          <div className="flex min-h-0 flex-1">
+            <div
+              hidden={hideBoard}
+              className={hideBoard ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col"}
+            >
+              <ProjectHomePageView
+                projectId={projectId}
+                file={homeFile.file}
+                canChoose={homeSetting.canChoose}
+                onStopUsing={() => homeSetting.setHomePage(null)}
+              />
+            </div>
+            {sidePanel}
+          </div>
         </PageScroll>
       </div>
     );
@@ -413,7 +477,8 @@ function ProjectHomeContent({
           contentClassName="flex h-full flex-col"
           extraTop={isMobile ? "0.25rem" : "0.5rem"}
           extraBottom="0px"
-          insetBottom={false}
+          // The view pads its own bottom; a side chat needs the page's.
+          insetBottom={hasPanel}
         >
           {phoneActions}
           <ProjectHomeTabs
@@ -424,22 +489,26 @@ function ProjectHomeContent({
             showHome={hasHome}
           />
           {transferBanner}
-          <div
-            className="min-h-0 flex-1 overflow-y-auto"
-            style={{ paddingBottom: "calc(2rem + var(--omnigent-inset-bottom))" }}
-            data-testid="project-view-scroll"
-          >
-            {view === "summary" ? (
-              <ProjectSummary key={projectName} projectName={projectName} />
-            ) : view === "files" ? (
-              <ProjectFilesView
-                key={projectName}
-                projectId={projectId ?? null}
-                projectName={projectName}
-              />
-            ) : (
-              <ProjectRules key={projectName} projectName={projectName} />
-            )}
+          <div className="flex min-h-0 flex-1">
+            <div
+              hidden={hideBoard}
+              className={hideBoard ? "hidden" : "min-h-0 min-w-0 flex-1 overflow-y-auto"}
+              style={{ paddingBottom: "calc(2rem + var(--omnigent-inset-bottom))" }}
+              data-testid="project-view-scroll"
+            >
+              {view === "summary" ? (
+                <ProjectSummary key={projectName} projectName={projectName} />
+              ) : view === "files" ? (
+                <ProjectFilesView
+                  key={projectName}
+                  projectId={projectId ?? null}
+                  projectName={projectName}
+                />
+              ) : (
+                <ProjectRules key={projectName} projectName={projectName} />
+              )}
+            </div>
+            {sidePanel}
           </div>
         </PageScroll>
       </div>
@@ -544,64 +613,7 @@ function ProjectHomeContent({
               overlayClearance={composerOpen ? "10rem" : undefined}
             />
           )}
-          {hasPanel && (
-            <aside
-              aria-label={
-                orchestratorOpen
-                  ? "Lead side chat"
-                  : personaSessionId
-                    ? `${personaName} side chat`
-                    : "Ticket details"
-              }
-              // It closes on Escape, so page-wide Escape shortcuts leave keys inside it alone.
-              data-escape-owner=""
-              className={cn(
-                "relative flex min-h-0 min-w-0 shrink-0 flex-col pt-1 pr-4 pb-4",
-                ticketFillsPage && "pl-4",
-              )}
-              style={{ width: isMobile || ticketFillsPage ? "100%" : panelWidth }}
-            >
-              {!isMobile && !ticketFillsPage && (
-                <div
-                  {...handleProps}
-                  aria-label="Resize session panel"
-                  className="group/resize absolute inset-y-0 -left-2 z-10 flex w-2 cursor-col-resize items-center justify-center outline-none"
-                >
-                  <span className="h-9 w-0.5 rounded-full bg-muted-foreground/30 opacity-0 group-hover/resize:opacity-100 group-focus-visible/resize:opacity-100" />
-                </div>
-              )}
-              {orchestratorOpen ? (
-                <ProjectOrchestrator
-                  key={projectName}
-                  projectName={projectName}
-                  onClose={closePanel}
-                />
-              ) : personaSessionId ? (
-                <ProjectPersonaChat
-                  key={personaSessionId}
-                  sessionId={personaSessionId}
-                  name={personaName}
-                  charter={teamMemberCharter(persona?.instructions)}
-                  onClose={closePanel}
-                />
-              ) : (
-                panelTicketId !== null && (
-                  <ProjectTicketPanel
-                    key={`${projectName}:${panelTicketId}`}
-                    projectName={projectName}
-                    ticketId={panelTicketId}
-                    onClose={closePanel}
-                    onCreated={(id) =>
-                      replaceSearchParams(new URLSearchParams(ticketPanelSearch(id, searchParams)))
-                    }
-                    expanded={ticketFillsPage}
-                    onExpandedChange={isMobile ? undefined : setTicketExpanded}
-                    phonePage={isMobile}
-                  />
-                )
-              )}
-            </aside>
-          )}
+          {sidePanel}
         </div>
       </PageScroll>
       {composerOpen && (

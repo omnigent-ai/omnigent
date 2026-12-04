@@ -62,7 +62,9 @@ export function projectHomeView(
   if (tab === PROJECT_FILES_TAB) return "files";
   if (tab === PROJECT_RULES_TAB) return "rules";
   if (tab !== null || !hasHome) return "board";
-  return [...search.keys()].every((key) => VIEWER_PARAMS.has(key)) ? "home" : "board";
+  return [...search.keys()].every((key) => VIEWER_PARAMS.has(key) || PANEL_KEEPS_VIEW.has(key))
+    ? "home"
+    : "board";
 }
 
 /** The project's "How this project works" page. */
@@ -75,6 +77,9 @@ export const PROJECT_PANEL_SESSION_PARAM = "session";
 
 /** The project home's query parameter naming a persona's session open in the side chat. */
 export const PROJECT_PANEL_PERSONA_PARAM = "persona";
+
+// A team member's side chat opens beside any view, so it keeps the one it was opened from.
+const PANEL_KEEPS_VIEW = new Set([PROJECT_PANEL_PERSONA_PARAM]);
 
 /** The board with a persona's session open in the side chat, like the Lead's. */
 export function personaPanelPath(

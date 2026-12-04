@@ -8,7 +8,7 @@ import {
   useLocation,
   type InitialEntry,
 } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ProjectHomePage } from "./ProjectHomePage";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { writePanelSizePreference } from "@/lib/panelSizePreferences";
@@ -21,7 +21,12 @@ import type { ProjectSummary } from "@/hooks/useConversations";
 import type * as ProjectSummaryModule from "@/projectHome/ProjectSummary";
 import { usePhoneHeaderBackAction } from "@/shell/phoneHeaderBack";
 
-const mocks = vi.hoisted(() => ({ isMobile: false, ticketsEnabled: false, hasHome: false }));
+const mocks = vi.hoisted(() => ({
+  isMobile: false,
+  ticketsEnabled: false,
+  hasHome: false,
+  projectId: null as string | null,
+}));
 const originalInnerWidth = window.innerWidth;
 
 vi.mock(import("@/hooks/useIsMobileViewport"), async (importOriginal) => ({
@@ -44,10 +49,19 @@ vi.mock("@/shell/NewChatDialog", () => ({
 }));
 vi.mock("@/projectHome/useProjectTickets", () => ({
   useProjectTicketsEnabled: () => mocks.ticketsEnabled,
-  // No project row, so the board's seen marker and file viewer stay idle.
-  useTicketProject: () => ({ projectId: null, projects: { isLoading: false, isError: false } }),
+  // No project row by default, so the board's seen marker and file viewer stay idle.
+  useTicketProject: () => ({
+    projectId: mocks.projectId,
+    projects: { isLoading: false, isError: false },
+  }),
 }));
 vi.mock("@/projectHome/ProjectOrchestrator", () => ({
+  teamMemberCharter: () => undefined,
+  ProjectPersonaChat: ({ onClose }: { onClose: () => void }) => (
+    <button type="button" onClick={onClose}>
+      Close team member chat
+    </button>
+  ),
   ProjectOrchestrator: ({ onClose }: { onClose?: () => void }) => (
     <>
       <output data-testid="project-orchestrator">Open saved session</output>
@@ -199,6 +213,7 @@ beforeEach(() => {
   mocks.isMobile = false;
   mocks.ticketsEnabled = false;
   mocks.hasHome = false;
+  mocks.projectId = null;
   writePanelSizePreference("projectSessionPanelWidthPx", null);
   resetSharedWidthStoreForTesting();
   useProjectComposerStore.setState({ open: false });
@@ -231,6 +246,63 @@ describe("ProjectHomePage views", () => {
       expect(scroller).not.toContainElement(screen.getByRole("tablist", { name: "Project views" }));
     },
   );
+});
+
+describe("ProjectHomePage agent side chats", () => {
+  const selectedTab = () =>
+    within(screen.getByRole("tablist", { name: "Project views" }))
+      .getAllByRole("tab")
+      .find((tab) => tab.getAttribute("aria-selected") === "true")?.textContent;
+
+  it.each([
+    ["/orchestrator?tab=summary", "Lead side chat", "Close orchestrator", "Summary"],
+    ["/orchestrator?tab=rules", "Lead side chat", "Close orchestrator", "Rules"],
+    ["?tab=summary&persona=s1", "Team member side chat", "Close team member chat", "Summary"],
+    ["?tab=files&persona=s1", "Team member side chat", "Close team member chat", "Files"],
+  ])("opens %s beside the tab it was opened from", (target, panel, close, tab) => {
+    mocks.ticketsEnabled = true;
+    renderPage(`/projects/Payments${target}`);
+    expect(screen.getByRole("complementary", { name: panel })).toBeVisible();
+    expect(screen.getByText(`${tab} body`)).toBeVisible();
+    expect(screen.queryByTestId("ticket-board")).toBeNull();
+    expect(selectedTab()).toBe(tab);
+    fireEvent.click(screen.getByRole("button", { name: close }));
+    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      new RegExp(`^/projects/Payments\\?tab=${tab.toLowerCase()}$`),
+    );
+    expect(screen.getByText(`${tab} body`)).toBeVisible();
+  });
+
+  it.each(["/orchestrator", "?persona=s1"])(
+    "keeps the Home page open with %s beside it",
+    (target) => {
+      mocks.ticketsEnabled = true;
+      mocks.hasHome = true;
+      mocks.projectId = "p".repeat(32);
+      // The page's other reads stay pending; this checks only the layout.
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(() => new Promise(() => {}));
+      onTestFinished(() => fetchSpy.mockRestore());
+      renderPage(`/projects/Payments${target}`);
+      expect(screen.getByRole("complementary", { name: /side chat$/ })).toBeVisible();
+      expect(screen.getByText("Home body")).toBeVisible();
+      expect(screen.queryByTestId("ticket-board")).toBeNull();
+      expect(selectedTab()).toBe("Home");
+    },
+  );
+
+  it("gives the side chat the whole screen on a phone, keeping the tab", () => {
+    mocks.ticketsEnabled = true;
+    mocks.isMobile = true;
+    renderPage("/projects/Payments/orchestrator?tab=summary");
+    expect(screen.getByRole("complementary", { name: "Lead side chat" })).toHaveStyle({
+      width: "100%",
+    });
+    expect(screen.getByText("Summary body")).not.toBeVisible();
+    expect(selectedTab()).toBe("Summary");
+  });
 });
 
 describe("ProjectHomePage tickets", () => {

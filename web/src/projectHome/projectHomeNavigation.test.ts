@@ -122,6 +122,12 @@ describe("projectHomeView", () => {
     expect(view("tab=files", true)).toBe("files");
   });
 
+  it("keeps the Home page while a team member's side chat is open", () => {
+    expect(view("persona=s1", true)).toBe("home");
+    expect(view("tab=summary&persona=s1", true)).toBe("summary");
+    expect(view("persona=s1", false)).toBe("board");
+  });
+
   it("keeps the board as the front page without one", () => {
     expect(view("", false)).toBe("board");
     expect(view("tab=board", false)).toBe("board");
