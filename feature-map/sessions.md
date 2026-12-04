@@ -176,6 +176,9 @@ the header menu), and each place is a separate entry point.
   The board’s **Team** button opens the mandate, roles and role-session controls.
   The owner’s **Factory** switch in Project settings enables or disables the board
   (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
+  Managers, the owner included, also get **Share** to list, grant and revoke
+  Viewer, Editor and Manager access; the server refuses levels its sharing mode
+  disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
 - `archive`: archived sessions leave the main list and appear in the archived
   view (Settings › Archived), which can be searched by title or message text,
   filtered by project, and paged. A search with no match names the query;
@@ -465,7 +468,7 @@ the header menu), and each place is a separate entry point.
   tests and fix PRs through review. **Find queues** suggests queries from recent
   sessions; suggestion **Dismiss** removes one from the open suggestions, while
   **Use this queue** selects one and **Evaluate** checks feasibility and proposes
-  a plan. **Revise plan** sends feedback before starting; **Go: start the
+  a plan. When an evaluation stops before a verdict, its failure stays on the page after a reload, with **Evaluate again** (**Check again** in KPI keeper and Bug burndown) once it has finished and the target still shows it evaluating. While it runs, or its status has not loaded, these wait. **Pick a different target** (KPI, or queue) is not offered while a target is evaluating. Another editor's evaluation of the same target is not visible to this page, so **Evaluate again** or **Check again** can start a second evaluation while the first runs; Discard stays off while the target is evaluating. **Revise plan** sends feedback before starting; **Go: start the
   burndown** approves the plan and starts the loop. **See an example** opens
   read-only sample data and **Leave example** returns to
   the picker. The person answers blocked bugs, approves behavior changes and
@@ -509,11 +512,13 @@ the header menu), and each place is a separate entry point.
   session's own question or approval card in a popover beside it (a sheet along the bottom
   on a phone); answering there updates the session, the Inbox and the space at once, and an
   answer given elsewhere closes the popover. Where was I shows **Awaiting response** and
-  **Answer** on its session cards while live status is on.
+  **Answer** on its session cards, and on sessions in task rows and among the other sessions, while live status is on.
   The Spaces page lists the viewer's spaces and, with sharing, a **Shared with you** section
   (where the server can't list shares, the shared spaces the viewer has opened); each
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
-  **Delete space**, as the viewer's access allows. Closing a space's tab takes it out
+  **Delete space**, as the viewer's access allows; the confirmation says it can't be
+  undone. A space nothing has built yet is a **Draft** row (**Resume build** reopens its
+  build, **Discard draft** asks first and is also final). Closing a space's tab takes it out
   of that session's side panel for the viewer who closed it only; it stays linked for
   others who show it there.
 
@@ -537,6 +542,8 @@ the header menu), and each place is a separate entry point.
   into one **Finished** strip that opens them together, cards in a cancelled
   stage are muted, and Editors change stages, end stages and their Done or
   Cancelled outcomes from the project menu's **Edit stages**.
+  Managers, the owner included, choose **Share** beside **Team** in the board
+  header to see who has access and grant, change or remove it.
   On desktop personal project boards, dismiss the
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the
@@ -1823,7 +1830,9 @@ its discoverability.
   `OMNIGENT_FEATURES=spaces`, follow the Where was I path above with a session waiting on a
   question or an approval, answer it from **Answer**, and check the session and the Inbox;
   then answer another from the session and check **Answer** goes from the space.
-- **`spaces`:** no browser test drives it. `web/src/shell/AppShell.test.tsx`
+- **Stopped evaluations in the space templates:** `hillClimberTemplate.test.ts`, `bugBurndownTemplate.test.ts` and `kpiKeeperTemplate.test.ts` (recovery shown only after a finished evaluation) and `templateKit.test.ts` (`latest action`). By hand: with `OMNIGENT_FEATURES=spaces`, make a Hill climber and name a target; reload while its evaluation runs, and **Evaluate again** and **Pick a different target** stay unavailable. Then end the evaluation before its verdict and reload: its failure text and **Evaluate again** appear.
+- **`spaces`:** `tests/e2e_ui/spaces/` drives Where was I, pending input, and unbuilt
+  drafts (Build, leave, reload, Discard). `web/src/shell/AppShell.test.tsx`
   ("space full screen contract") renders the real shell: an in-app open keeps the
   sidebar as it was, a fresh link collapses it. `web/src/spaces/host/spaceSession.test.ts`
   (same name) covers actions staying full screen and the Create session menu;

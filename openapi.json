@@ -8787,6 +8787,11 @@
             "title": "Space Copy",
             "type": "boolean"
           },
+          "space_drafts": {
+            "default": false,
+            "title": "Space Drafts",
+            "type": "boolean"
+          },
           "space_shared_list": {
             "default": false,
             "title": "Space Shared List",
@@ -29944,13 +29949,16 @@
         ]
       },
       "post": {
-        "description": "Create a private space from `{\"name\"}`; answers the space with 201.",
+        "description": "Create a private space from `{\"name\", \"description\"?}`; answers the space with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space).",
         "operationId": "create_space_v1_spaces_post",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
                 "properties": {
+                  "description": {
+                    "type": "string"
+                  },
                   "name": {
                     "type": "string"
                   }

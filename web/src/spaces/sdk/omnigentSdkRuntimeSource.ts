@@ -10,6 +10,7 @@
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
   SPACE_HELLO_MESSAGE_TYPE,
+  SPACE_LEAVING_MESSAGE_TYPE,
   SPACE_LIMITS,
   SPACE_METHOD_CAPABILITY,
   SPACE_MUTATING_METHODS,
@@ -33,6 +34,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var MUTATING = config.mutatingMethods;
   var KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/;
   var RETRYABLE_CODES = ['UNAVAILABLE', 'DEADLINE_EXCEEDED', 'RESOURCE_EXHAUSTED'];
+  var MAY_HAVE_APPLIED = ' The change may still have been applied; retry with the same idempotency key.';
   var TERMINAL_WATCH_CODES = ['PERMISSION_DENIED', 'UNSUPPORTED', 'REVISION_CHANGED', 'INVALID_ARGUMENT', 'UNAUTHENTICATED'];
   var trustedSources = [window.parent];
   if (window.parent && window.parent.parent && window.parent.parent !== window.parent) {
@@ -59,6 +61,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var disposed = false;
   var pending = new Map();
   var watches = new Set();
+  // Viewer-wide action watches; a request queued from this page wakes each one.
+  var actionWakers = new Set();
+  // When this page last queued an action; a viewer watch created soon after starts on the requested cadence.
+  var lastActionSubmittedAt = null;
+  function wakeActionWatches() {
+    Array.from(actionWakers).forEach(function (wake) {
+      wake();
+    });
+  }
   var requestCounter = 0;
   // Pages an earlier frame read, each used by at most one watch and dropped by any write.
   var seeds = [];
@@ -160,6 +171,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       var error = data.error && typeof data.error === 'object' ? data.error : {};
       var code = typeof error.code === 'string' ? error.code : 'INTERNAL';
       var message = typeof error.message === 'string' ? error.message : 'Request failed';
+      if (entry.mutating && error.mayHaveApplied === true) message += MAY_HAVE_APPLIED;
       var retryable = !entry.mutating && RETRYABLE_CODES.indexOf(code) !== -1;
       var failure = new OmnigentError(code, message, retryable, entry.operationId);
       if (typeof error.requestId === 'string') {
@@ -367,7 +379,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             // Cancellation is best-effort; a failed notice must not prevent local settlement.
           }
         }
-        var outcome = mutating ? ' The change may still have been applied; retry with the same idempotency key.' : '';
+        var outcome = mutating ? MAY_HAVE_APPLIED : '';
         reject(new OmnigentError(code, text + outcome, !mutating && code === 'DEADLINE_EXCEEDED', operationId));
       }
       timer = setTimeout(function () {
@@ -676,6 +688,30 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return { listener: listener, options: { actionIds: ids, intervalMs: options.intervalMs } };
   }
 
+  // Action progress is polled at the requested interval only while an action is open. Otherwise it
+  // is checked this often, and a request queued from this page brings the fast cadence back at once.
+  var IDLE_ACTION_POLL_MS = 30000;
+  // After a request from this page, the requested cadence holds this long even if the first answer shows no action.
+  var ACTION_WAKE_WINDOW_MS = 60000;
+  // Any other status an item reports, including not_found, counts as finished.
+  var OPEN_ACTION_STATUSES = ['pending', 'queued', 'running', 'needs_input'];
+  function actionIsSettled(items, actionIds) {
+    function settled(item) {
+      return item !== undefined && item !== null && OPEN_ACTION_STATUSES.indexOf(item.status) === -1;
+    }
+    if (actionIds.length === 0) {
+      return items.every(settled);
+    }
+    // An action the answer does not name yet counts as open, so a new one is never left on the idle cadence.
+    return actionIds.every(function (id) {
+      return settled(
+        items.find(function (item) {
+          return item && item.id === id;
+        }),
+      );
+    });
+  }
+
   // Polls action progress, which Omnigent derives from the sessions doing the work.
   function watchActions(listener, options) {
     var intervalMs = clamp(options.intervalMs, 3000, LIMITS.minWatchIntervalMs, LIMITS.maxWatchIntervalMs);
@@ -684,7 +720,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     var failures = 0;
     var timer = null;
     var controller = null;
+    // Starts fast: the first answer says whether an action is open.
+    var openAction = true;
+    var wakeUntil = actionIds.length === 0 && lastActionSubmittedAt !== null ? lastActionSubmittedAt + ACTION_WAKE_WINDOW_MS : 0;
     var snapshot = { status: 'loading', items: [], updatedAt: null, error: null };
+    function cadence() {
+      return openAction || Date.now() < wakeUntil ? intervalMs : Math.max(intervalMs, IDLE_ACTION_POLL_MS);
+    }
     function watchedAction(items) {
       if (actionIds.length !== 1) {
         return null;
@@ -729,10 +771,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             return;
           }
           failures = 0;
+          openAction = !actionIsSettled(result.items, actionIds);
           snapshot = { status: 'live', items: result.items, updatedAt: new Date().toISOString(), error: null };
           emit();
           if (mine === generation) {
-            schedule(intervalMs);
+            schedule(cadence());
           }
         },
         function (error) {
@@ -749,7 +792,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           };
           emit();
           if (!terminal && mine === generation) {
-            schedule(Math.min(intervalMs * Math.pow(2, failures), LIMITS.maxWatchBackoffMs));
+            schedule(Math.min(cadence() * Math.pow(2, failures), LIMITS.maxWatchBackoffMs));
           }
         }
       );
@@ -776,8 +819,22 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           controller.abort();
         }
         watches.delete(handle);
+        actionWakers.delete(wake);
       },
     };
+    // A request queued from this page: the viewer's own actions may now be open, so poll at the
+    // requested cadence and check now.
+    function wake() {
+      if (!active) {
+        return;
+      }
+      wakeUntil = Date.now() + ACTION_WAKE_WINDOW_MS;
+      openAction = true;
+      handle.refresh();
+    }
+    if (actionIds.length === 0) {
+      actionWakers.add(wake);
+    }
     watches.add(handle);
     emit();
     poll();
@@ -1131,7 +1188,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           // A retry passes the failed call's key (error.operationId, or its own
           // idempotencyKey) and gets the first request's receipt, never a second action.
           var operationId = operationIdFrom(options);
-          return call('agent.v1.request', { action: action, params: params || {}, operationId: operationId }, options, operationId).then(function (receipt) {
+          var submitted = call('agent.v1.request', { action: action, params: params || {}, operationId: operationId }, options, operationId);
+          // Wake at submission: the host can hold the response until delivery, and the server may record the action even if the response fails.
+          lastActionSubmittedAt = Date.now();
+          wakeActionWatches();
+          return submitted.then(function (receipt) {
             if (!receipt || typeof receipt.actionId !== 'string') {
               return receipt;
             }
@@ -1224,6 +1285,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     enumerable: true,
   });
   window.addEventListener('message', onWindowMessage);
+  // Best effort: reports a leave attempt before the document goes, so the host can stop the frame
+  // early. The host also stops the frame when a second document loads, so this is not required.
+  window.addEventListener('beforeunload', function () {
+    window.parent.postMessage({ type: config.leavingType, frameId: config.frameId, nonce: config.nonce }, '*');
+  }, true);
   window.parent.postMessage({ type: config.helloType, frameId: config.frameId, nonce: config.nonce }, '*');
 })`;
 
@@ -1255,6 +1321,7 @@ export function buildOmnigentSdkBootstrapScript({
     nonce,
     protocol: SPACE_PROTOCOL_VERSION,
     helloType: SPACE_HELLO_MESSAGE_TYPE,
+    leavingType: SPACE_LEAVING_MESSAGE_TYPE,
     connectType: SPACE_CONNECT_MESSAGE_TYPE,
     limits: SPACE_LIMITS,
     methodCapability: SPACE_METHOD_CAPABILITY,
