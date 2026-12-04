@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, StrictStr
 from omnigent.entities.conversation import Conversation, ConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.assistant_provisioning import AssistantStart, ensure_assistant_session
-from omnigent.server.assistant_sessions import assistant_owner_id
+from omnigent.server.assistant_sessions import ASSISTANT_TELL_ORIGIN, assistant_owner_id
 from omnigent.server.auth import AuthProvider
 from omnigent.server.needs_you import NEEDS_YOU_LIMIT_DEFAULT, read_needs_you
 from omnigent.server.routes._auth_helpers import require_user
@@ -90,10 +90,17 @@ def _state_for(
     return "ready", None
 
 
-def _newest_assistant_item(
+def _newest_chat_reply(
     conversations: ConversationStore, session_id: str
 ) -> ConversationItem | None:
+    """The newest assistant message the chat shows, walking back past hidden background text.
+
+    A background turn, started by a doorbell rather than a person, shows only what Otto
+    passes to ``tell_person``. Walking newest-first, a tell is the answer. Other assistant
+    text is a candidate, which a person's turn confirms and a background turn discards.
+    """
     cursor: str | None = None
+    candidate: ConversationItem | None = None
     for _ in range(_UNREAD_SCAN_PAGES):
         page = conversations.list_items(
             session_id,
@@ -103,8 +110,20 @@ def _newest_assistant_item(
             type="message",
         )
         for item in page.data:
-            if getattr(item.data, "role", None) == "assistant":
-                return item
+            role = getattr(item.data, "role", None)
+            origin = getattr(item.data, "origin", None)
+            if role == "assistant":
+                if origin == ASSISTANT_TELL_ORIGIN:
+                    return item
+                if candidate is None:
+                    candidate = item
+            elif role == "user":
+                if getattr(item.data, "is_meta", False) or origin is not None:
+                    # A doorbell or other hidden turn: its own text is not shown.
+                    candidate = None
+                elif candidate is not None:
+                    # A person's turn: its reply is shown.
+                    return candidate
         if not page.has_more or not page.data:
             return None
         cursor = page.data[-1].id
@@ -126,8 +145,8 @@ def _first_line(item: ConversationItem) -> str:
 def _unread_item(
     conversations: ConversationStore, session_id: str, last_seen: int
 ) -> ConversationItem | None:
-    """Otto's newest assistant message, when it sits at or after *last_seen*."""
-    item = _newest_assistant_item(conversations, session_id)
+    """The chat message Otto's unread dot points at, when it sits at or after *last_seen*."""
+    item = _newest_chat_reply(conversations, session_id)
     if item is None:
         return None
     # The store's boundary is the position after the item, so "at or after" is "above".

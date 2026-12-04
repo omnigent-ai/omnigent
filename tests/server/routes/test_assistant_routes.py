@@ -13,7 +13,7 @@ from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server import assistant_provisioning
 from omnigent.server.assistant_provisioning import OFFLINE_NO_RUNTIME
-from omnigent.server.assistant_sessions import ASSISTANT_AGENT_ID
+from omnigent.server.assistant_sessions import ASSISTANT_AGENT_ID, ASSISTANT_TELL_ORIGIN
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.routes.assistant import _state_for
 from omnigent.server.routes.sessions import SessionLiveness
@@ -311,3 +311,107 @@ def test_the_state_follows_the_host_runner_and_turn() -> None:
     assert _state_for(conversation("h", "running"), liveness(True, True)) == ("working", None)
     assert _state_for(conversation("h", "waiting"), liveness(True, True)) == ("working", None)
     assert _state_for(conversation("h", "running"), liveness(True, None))[0] == "working"
+
+
+def _entry(
+    role: str, text: str, *, meta: bool = False, origin: str | None = None
+) -> NewConversationItem:
+    """A chat message: a person's or a doorbell's turn, or Otto's reply, optionally a tell."""
+    if role == "assistant":
+        content: list[dict[str, Any]] = [{"type": "output_text", "text": text}]
+        data = MessageData(role="assistant", agent="assistant", content=content, origin=origin)
+    else:
+        data = MessageData(
+            role="user",
+            content=[{"type": "input_text", "text": text}],
+            is_meta=meta,
+            origin=origin,
+        )
+    return NewConversationItem(type="message", response_id="resp_turn", data=data)
+
+
+async def test_a_background_turn_without_a_tell_leaves_the_unread_pointer_alone(
+    db_uri: str, tmp_path: Path
+) -> None:
+    app = build_app(db_uri, tmp_path)
+    fake_session_create(app, created=[])
+    session_id = (await _open(app))["session_id"]
+    conversations = _conversations(app)
+    conversations.append(session_id, [_entry("user", "What needs me?")])
+    (reply,) = conversations.append(session_id, [_entry("assistant", "Choose a branch base.")])
+    async with person(app, _ALICE) as client:
+        before = (await client.get("/v1/assistant")).json()
+        conversations.append(
+            session_id,
+            [
+                _entry("user", "Doorbell", meta=True),
+                _entry("assistant", "Nothing else to pass on."),
+            ],
+        )
+        after = (await client.get("/v1/assistant")).json()
+
+    assert before["unread_item_id"] == reply.id
+    assert after["unread"] is True
+    assert after["unread_item_id"] == before["unread_item_id"]
+    assert after["unread_preview"] == "Choose a branch base."
+
+
+async def test_a_background_tell_points_at_the_tell_not_at_the_text_after_it(
+    db_uri: str, tmp_path: Path
+) -> None:
+    app = build_app(db_uri, tmp_path)
+    fake_session_create(app, created=[])
+    session_id = (await _open(app))["session_id"]
+    conversations = _conversations(app)
+    conversations.append(session_id, [_entry("user", "Doorbell", meta=True)])
+    (tell,) = conversations.append(
+        session_id,
+        [_entry("assistant", "Here is the update.", origin=ASSISTANT_TELL_ORIGIN)],
+    )
+    conversations.append(session_id, [_entry("assistant", "Nothing else to pass on.")])
+
+    status = await _open_status(app)
+
+    assert status["unread_item_id"] == tell.id
+    assert status["unread_preview"] == "Here is the update."
+
+
+async def test_a_person_turn_reply_still_counts_as_unread(db_uri: str, tmp_path: Path) -> None:
+    app = build_app(db_uri, tmp_path)
+    fake_session_create(app, created=[])
+    session_id = (await _open(app))["session_id"]
+    conversations = _conversations(app)
+    conversations.append(session_id, [_entry("user", "What needs me?")])
+    (reply,) = conversations.append(session_id, [_entry("assistant", "Choose a branch base.")])
+
+    status = await _open_status(app)
+
+    assert status["unread_item_id"] == reply.id
+    assert status["unread_preview"] == "Choose a branch base."
+
+
+async def test_a_doorbell_turn_after_an_unseen_person_reply_points_at_that_reply(
+    db_uri: str, tmp_path: Path
+) -> None:
+    app = build_app(db_uri, tmp_path)
+    fake_session_create(app, created=[])
+    session_id = (await _open(app))["session_id"]
+    conversations = _conversations(app)
+    conversations.append(session_id, [_entry("user", "What needs me?")])
+    (reply,) = conversations.append(session_id, [_entry("assistant", "Choose a branch base.")])
+    conversations.append(
+        session_id,
+        [_entry("user", "Doorbell", meta=True), _entry("assistant", "Working on it.")],
+    )
+
+    status = await _open_status(app)
+
+    assert status["unread_item_id"] == reply.id
+    assert status["unread_preview"] == "Choose a branch base."
+
+
+async def _open_status(app: FastAPI) -> dict[str, Any]:
+    async with person(app, _ALICE) as client:
+        response = await client.get("/v1/assistant")
+    assert response.status_code == 200, response.text
+    return response.json()

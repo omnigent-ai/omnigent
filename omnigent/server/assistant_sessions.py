@@ -23,6 +23,9 @@ from omnigent.stores.permission_store import PermissionStore
 ASSISTANT_AGENT_NAME = "assistant"
 ASSISTANT_AGENT_ID = builtin_agent_id(ASSISTANT_AGENT_NAME)
 ASSISTANT_AGENT_IDS: frozenset[str] = frozenset({ASSISTANT_AGENT_ID})
+# The origin of the assistant messages Otto's ``tell_person`` posts to the chat. A
+# background turn shows only these, so the unread pointer may name only these.
+ASSISTANT_TELL_ORIGIN = "tell_person"
 
 
 def assistant_owner_id(auth_provider: AuthProvider | None, user_id: str | None) -> str:
