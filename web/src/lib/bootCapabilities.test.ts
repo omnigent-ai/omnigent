@@ -60,8 +60,7 @@ describe("isBootFallbackInfo", () => {
   });
 });
 
-// Shared by the /v1/info and /v1/me boot gates in main.tsx: both must be
-// awaited before first render, and neither may deadlock first paint.
+// Shared probe deadlines do not block the immediate shell render.
 describe("withBootTimeout", () => {
   it("resolves with the probe when it beats the timeout", async () => {
     await expect(withBootTimeout(Promise.resolve("alice"), null, 1500)).resolves.toBe("alice");
@@ -88,5 +87,85 @@ describe("withBootTimeout", () => {
     // A live timer here would keep the fallback armed (and hold the event
     // loop open) long after boot resolved.
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("boot probe deadline observations", () => {
+  it.each([true, false])(
+    "records one outcome at the deadline (probe scheduled first: %s)",
+    async (probeFirst) => {
+      vi.useFakeTimers();
+      const outcome = vi.fn();
+      const probe = deferred<string | null>();
+      if (probeFirst) setTimeout(() => probe.resolve("viewer"), 1500);
+      const value = withBootTimeout(probe.promise, null, 1500, outcome);
+      if (!probeFirst) setTimeout(() => probe.resolve("viewer"), 1500);
+      await vi.advanceTimersByTimeAsync(1500);
+      await expect(value).resolves.toBe(probeFirst ? "viewer" : null);
+      expect(outcome).toHaveBeenCalledExactlyOnceWith(probeFirst ? "resolved" : "timeout");
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("reports resolved once and disarms the deadline", async () => {
+    vi.useFakeTimers();
+    const outcome = vi.fn();
+    const value = withBootTimeout(Promise.resolve(null), null, 1500, outcome);
+    expect(outcome).not.toHaveBeenCalled();
+    await expect(value).resolves.toBeNull();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(outcome).toHaveBeenCalledExactlyOnceWith("resolved");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("reports a rejection without consuming or serializing the error", async () => {
+    vi.useFakeTimers();
+    const outcome = vi.fn();
+    const error = new Error("probe failed");
+    await expect(withBootTimeout(Promise.reject(error), null, 1500, outcome)).rejects.toBe(error);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(outcome).toHaveBeenCalledExactlyOnceWith("rejected");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps a timed out identity probe timed out after a late resolution", async () => {
+    vi.useFakeTimers();
+    const outcome = vi.fn();
+    const probe = deferred<string | null>();
+    const value = withBootTimeout(probe.promise, null, 1500, outcome);
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(outcome).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(value).resolves.toBeNull();
+    probe.resolve("viewer");
+    await probe.promise;
+    expect(outcome).toHaveBeenCalledExactlyOnceWith("timeout");
+  });
+
+  it("retains the server-info deadline outcome while exposing its late result", async () => {
+    vi.useFakeTimers();
+    const outcome = vi.fn();
+    const probe = deferred<ServerInfo>();
+    const boot = createBootServerInfo(probe.promise, 1500, outcome);
+    await vi.advanceTimersByTimeAsync(1500);
+    await expect(boot.initial).resolves.toBe(SERVER_INFO_OFFLINE_FALLBACK);
+    probe.resolve(FALLBACK_SERVER_INFO);
+    await expect(boot.settled).resolves.toBe(FALLBACK_SERVER_INFO);
+    expect(outcome).toHaveBeenCalledExactlyOnceWith("timeout");
+  });
+
+  it("does not report a late rejection after the timeout", async () => {
+    vi.useFakeTimers();
+    const outcome = vi.fn();
+    let reject!: (error: Error) => void;
+    const probe = new Promise<null>((_resolve, fail) => {
+      reject = fail;
+    });
+    const value = withBootTimeout(probe, null, 1500, outcome);
+    await vi.advanceTimersByTimeAsync(1500);
+    await expect(value).resolves.toBeNull();
+    reject(new Error("late failure"));
+    await Promise.resolve();
+    expect(outcome).toHaveBeenCalledExactlyOnceWith("timeout");
   });
 });

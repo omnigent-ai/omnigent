@@ -2,7 +2,7 @@ import { appConfig } from "./appConfig";
 import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { APP_QUERY_DEFAULTS } from "./lib/queryRetry";
-import { StrictMode, useEffect, useState } from "react";
+import { StrictMode, useEffect, useLayoutEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import App from "./App.tsx";
@@ -25,7 +25,11 @@ import { applyDesktopAppAttribute } from "./lib/desktopAppLayout";
 import { applyMacElectronShellAttribute } from "./lib/nativeBridge";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { initNativeInsets } from "./lib/nativeInsets";
-import { initBrowserTelemetry } from "./lib/telemetry";
+import {
+  initBrowserTelemetry,
+  startBrowserFirstCommit,
+  startBrowserBootProbe,
+} from "./lib/telemetry";
 import {
   applyStoredUiFontSize,
   applyUiFontFamily,
@@ -44,6 +48,7 @@ import "./index.css";
 // and a trace begins in the browser. No-op unless a collector endpoint is
 // configured (VITE_OTEL_EXPORTER_OTLP_ENDPOINT).
 initBrowserTelemetry();
+const recordFirstCommit = startBrowserFirstCommit();
 
 // Single client at module scope — shared across the whole app.
 //
@@ -73,14 +78,9 @@ setSessionHostResolver((sessionId, options) =>
 // all subsequent fetch calls include X-Forwarded-Email so session
 // routes know who's making the request.
 //
-// Started here but AWAITED at the render gate below, alongside the
-// /v1/info probe. The app's shell mounts ~8 queries (hosts, agents,
-// conversations, projects, harnesses) with no auth gating of their own,
-// so rendering before this settles fans them all out at once — logged
-// out, every one 401s in parallel and the login redirect races the
-// burst. Kicked off at module scope so it runs CONCURRENTLY with
-// `resolveServerInfo()`; the gate waits on the slower of the two rather
-// than chaining a second round-trip onto first paint.
+// Runs concurrently with /v1/info. The shell mounts immediately; the
+// deadline below bounds how long we wait before checking for a login redirect.
+const recordIdentityProbe = startBrowserBootProbe("identity");
 const bootIdentity = resolveIdentity();
 
 // Mirror the iOS shell's native bar footprints into the inset CSS variables.
@@ -122,20 +122,21 @@ applyThemePalette(readThemePalette());
 // The floating panel is a second window on this origin; it follows a palette changed in another.
 followThemePaletteChanges();
 
-// Probe /v1/info BEFORE the first render so the route table knows
-// whether to mount accounts routes. The probe is unauthed and the
-// failure path resolves to "accounts off" — so even a stalled or
-// missing server doesn't deadlock first paint. We add a small
-// safety timeout (1.5s) so users on a flaky network still get
-// something on screen.
-const bootServerInfo = createBootServerInfo(resolveServerInfo());
+// Resolve capabilities independently of the immediate shell render. Observe
+// the probe's deadline separately from the eventual capabilities update.
+const recordServerInfoProbe = startBrowserBootProbe("server_info");
+const bootServerInfo = createBootServerInfo(resolveServerInfo(), undefined, recordServerInfoProbe);
 
-// Same 1.5s safety net for the identity probe: a hung /v1/me must not
-// deadlock first paint. On timeout we render anyway and the app degrades
-// exactly as it did before this gate existed.
-const bootIdentityGate = withBootTimeout<string | null>(bootIdentity, null);
+// Keep the existing 1.5s deadline for the login-redirect check.
+const bootIdentityGate = withBootTimeout<string | null>(
+  bootIdentity,
+  null,
+  undefined,
+  recordIdentityProbe,
+);
 
 function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
+  useLayoutEffect(recordFirstCommit, []);
   const [info, setInfo] = useState<ServerInfo | "loading">(initialInfo);
   useEffect(() => {
     let alive = true;
