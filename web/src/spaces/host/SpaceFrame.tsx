@@ -86,17 +86,16 @@ import type {
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
   SPACE_HELLO_MESSAGE_TYPE,
+  SPACE_LEAVING_MESSAGE_TYPE,
   SPACE_PROTOCOL_VERSION,
 } from "../sdk/spaceProtocol";
 import { buildOmnigentSdkBootstrapScript } from "../sdk/omnigentSdkRuntimeSource";
 
 /**
  * Policy for the uploaded document. Inline script and style only (the space is one
- * self-contained HTML file); no network requests, nested frames, forms, plugins, or workers.
- * No `webrtc` directive: browsers that don't know it log a warning on every load, and the
- * ones that do still leave peer connections open in places (designs/SPACES.md).
- * It can't stop the document navigating itself, so space code can still send out what it
- * reads (designs/SPACES.md, "What space code can send out").
+ * self-contained HTML file); no network requests, forms, plugins, or workers. Its own
+ * navigation is limited by the host document `buildSpaceHostDocument` builds around it.
+ * See designs/SPACES.md, "What space code can send out".
  */
 export const SPACE_CONTENT_SECURITY_POLICY = [
   "default-src 'none'",
@@ -132,6 +131,67 @@ export function buildSpaceFrameDocument(html: string, bootstrapScript: string): 
   return `${doctype}<meta http-equiv="Content-Security-Policy" content="${policy}"><meta http-equiv="x-dns-prefetch-control" content="off"><script>${bootstrapScript}</script>\n${body}`;
 }
 
+/**
+ * The space frame's accessible name. It stays fixed: the host document is memoized on the
+ * space's content, and a changed title in it would reload the frame.
+ */
+const SPACE_CONTENT_TITLE = "Space content";
+
+/** Sizes the host document so the space frame fills it, with no gap around it. */
+const SPACE_HOST_DOCUMENT_STYLE =
+  "html,body{margin:0;height:100%;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0}";
+
+/** Relays messages between the app and the space frame, and reports a second load of the frame. */
+const SPACE_RELAY_SCRIPT = `(function () {
+  var space = document.getElementById('space');
+  var frameId = document.body.getAttribute('data-frame-id');
+  var nonce = document.body.getAttribute('data-nonce');
+  var loads = 0;
+  window.addEventListener('message', function (event) {
+    if (event.source === window.parent) {
+      space.contentWindow.postMessage(event.data, '*', event.ports);
+    } else if (event.source === space.contentWindow) {
+      window.parent.postMessage(event.data, '*');
+    }
+  });
+  space.addEventListener('load', function () {
+    loads += 1;
+    if (loads > 1) {
+      window.parent.postMessage({ type: '${SPACE_LEAVING_MESSAGE_TYPE}', frameId: frameId, nonce: nonce }, '*');
+    }
+  });
+})();`;
+
+function escapeAttribute(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/**
+ * The document the app embeds for a space. The space frame is its child, so its
+ * `frame-src 'none'` policy limits the space's own navigation. Only this document is affected:
+ * the app's other frames keep their own policy. Messages between the app and the space frame go
+ * through its relay.
+ */
+export function buildSpaceHostDocument(
+  spaceDocument: string,
+  mount: { frameId: string; nonce: string },
+): string {
+  return (
+    `<!DOCTYPE html><html><head><meta charset="utf-8">` +
+    `<meta http-equiv="Content-Security-Policy" content="frame-src 'none'">` +
+    `<style>${SPACE_HOST_DOCUMENT_STYLE}</style></head>` +
+    `<body data-frame-id="${escapeAttribute(mount.frameId)}" data-nonce="${escapeAttribute(mount.nonce)}">` +
+    `<iframe id="space" title="${SPACE_CONTENT_TITLE}" sandbox="${SPACE_FRAME_SANDBOX}" allow="" referrerpolicy="no-referrer" ` +
+    `srcdoc="${escapeAttribute(spaceDocument)}"></iframe>` +
+    `<script>${SPACE_RELAY_SCRIPT}</script></body></html>`
+  );
+}
+
 const KNOWN_CAPABILITIES: ReadonlySet<string> = new Set<SpaceCapability>([
   "data.read",
   "data.write",
@@ -148,6 +208,19 @@ function randomNonce(): string {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function isLeavingFor(data: unknown, frameId: string, nonce: string): boolean {
+  return (
+    typeof data === "object" &&
+    data !== null &&
+    "type" in data &&
+    data.type === SPACE_LEAVING_MESSAGE_TYPE &&
+    "frameId" in data &&
+    data.frameId === frameId &&
+    "nonce" in data &&
+    data.nonce === nonce
+  );
 }
 
 function isHelloFor(data: unknown, frameId: string, nonce: string): boolean {
@@ -336,6 +409,10 @@ export function SpaceFrame({
     () => buildSpaceFrameDocument(content.html, buildOmnigentSdkBootstrapScript(mount)),
     [content.html, mount],
   );
+  const hostDocument = useMemo(
+    () => buildSpaceHostDocument(htmlContent, mount),
+    [htmlContent, mount],
+  );
 
   // Actions and navigation need a gesture inside the space (see `spaceGestureGate`).
   const frameHostRef = useRef<HTMLDivElement>(null);
@@ -491,6 +568,10 @@ export function SpaceFrame({
     }
     return selectionPopupPosition(area, selection.rect);
   }, [selection]);
+  const selectionAnnouncement =
+    selection === null
+      ? ""
+      : `Text selected. Actions: Reply, Ask in side chat${onAddComment ? ", Add comment" : ""}.`;
 
   const actionProgress = useCallback(async (actionIds: string[], signal: AbortSignal) => {
     const items = await getSpaceActionProgress(latestRef.current.app.id, actionIds, signal);
@@ -799,8 +880,23 @@ export function SpaceFrame({
     ],
   );
 
+  // The frame is leaving its page: stop its bridge and show why, before its document goes.
+  const stopLeavingFrame = useCallback(() => {
+    bridgeRef.current?.dispose();
+    bridgeRef.current = null;
+    // A reloaded space asks again before it reads the viewer's sessions.
+    sessionsAccessRef.current = null;
+    setSessionsAccess(null);
+    closePendingInput();
+    setClosedReason("navigated");
+  }, [closePendingInput]);
+
   const handleFrameMessage = useCallback(
     (data: unknown) => {
+      if (isLeavingFor(data, mount.frameId, mount.nonce)) {
+        stopLeavingFrame();
+        return;
+      }
       if (handshakeDoneRef.current || !isHelloFor(data, mount.frameId, mount.nonce)) {
         return;
       }
@@ -812,7 +908,7 @@ export function SpaceFrame({
       pendingHelloRef.current = undefined;
       connect(frameWindow);
     },
-    [connect, mount],
+    [connect, mount, stopLeavingFrame],
   );
 
   const handleFrameLoad = useCallback(
@@ -820,23 +916,16 @@ export function SpaceFrame({
       frameWindowRef.current = frameWindow;
       loadsRef.current += 1;
       if (loadsRef.current > 1) {
-        // The document reloaded or navigated away. Its request has already left, so stop the
-        // frame and say so rather than reload it quietly: a space that does this again on
-        // every load would otherwise keep sending what it can read.
-        bridgeRef.current?.dispose();
-        bridgeRef.current = null;
-        // The reloaded space asks again before it reads the viewer's sessions.
-        sessionsAccessRef.current = null;
-        setSessionsAccess(null);
-        closePendingInput();
-        setClosedReason("navigated");
+        // The document reloaded or navigated away without sending its leave notice first.
+        // Stop the frame and say so rather than reload it quietly.
+        stopLeavingFrame();
         return;
       }
       if (pendingHelloRef.current !== undefined) {
         handleFrameMessage(pendingHelloRef.current);
       }
     },
-    [closePendingInput, handleFrameMessage],
+    [handleFrameMessage, stopLeavingFrame],
   );
 
   // The frame shows its actions as waiting while the viewer's space session is being created.
@@ -908,6 +997,10 @@ export function SpaceFrame({
           onClose={closePendingInput}
         />
       )}
+      {/* The selection actions render in a portal; this announces them for screen readers. */}
+      <div role="status" className="sr-only">
+        {selectionAnnouncement}
+      </div>
       {popupPosition && (
         <SelectionPopupActions
           position={popupPosition}
@@ -968,7 +1061,7 @@ export function SpaceFrame({
               sandbox={SPACE_FRAME_SANDBOX}
               allow=""
               referrerPolicy="no-referrer"
-              srcDoc={htmlContent}
+              srcDoc={hostDocument}
               onLoad={(event) => {
                 const frameWindow = event.currentTarget.contentWindow;
                 if (frameWindow) {
@@ -998,7 +1091,8 @@ export function SpaceFrame({
               they are working) of your Omnigent sessions while this page is open, and which
               sessions your Inbox lists as waiting for your answer, including any shared with you
               there. Its code could save them where other people with access to this space can see
-              them, or send them out of Omnigent.
+              them, or send them out of Omnigent. Whether you allow this or not, space code can also
+              send out records and other data it reads.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

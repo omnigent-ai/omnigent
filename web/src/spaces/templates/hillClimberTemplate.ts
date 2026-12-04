@@ -613,7 +613,7 @@ const PAGE_SCRIPT = `
     }, { intervalMs: POLL_INTERVAL_MS[name], limit: 100, walkEveryMs: WALK_EVERY_MS, walkDelayMs: index * WALK_STAGGER_MS });
   });
 
-  const { act, openAction, lastTracked, reconcileUnresolved } = createActionTools({
+  const { act, openAction, lastTracked, latestAction, reconcileUnresolved } = createActionTools({
     client, actions, tracked, recent, busy, unresolved, unresolvedTargets, unresolvedRequests, errs, scheduleRender,
     isDisabled: () => ui.demo || ui.preview, hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "reset", openStatuses: OPEN,
     retryBlockedReason: preStartRetryBlock,
@@ -646,7 +646,8 @@ const PAGE_SCRIPT = `
     const original = binding || (errs.get(key) && errs.get(key).binding);
     if (original && !samePreStartBinding(key, original, c)) return "This request belongs to a different target or plan.";
     if (c && unresolvedTargets.has(key) && unresolvedTargets.get(key) !== c.id) return "This request belongs to a different target.";
-    const allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
+    const allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
+    if (key === "eval" && c && c.value.stage === "evaluating" && !evaluationStopped(c)) return "The evaluation is still running, or its status is not known yet.";
     const evaluationRecovery = key === "eval" && unresolved.has(key) && c && c.value.stage === "planned";
     if (!c || (!allowed.includes(c.value.stage) && !evaluationRecovery)) return "The climb has moved past this step.";
     const names = { eval: "evaluate_climb", rev: "revise_plan", go: "start_climb" };
@@ -1123,12 +1124,43 @@ const PAGE_SCRIPT = `
       }
     });
   }
+  // An action's target: the one climb record, or none recorded in its request.
+  const forClimb = (c) => (a) => !a.params || !a.params.climb_id || a.params.climb_id === c.id;
+  // Stopped only when this page's newest evaluation has finished AND a read of the target started after
+  // that finish still shows it evaluating. A verdict saved meanwhile is loaded and shown instead.
+  const stopChecks = new Map();
+  function evaluationStopped(c) {
+    const last = latestAction(["evaluate_climb"], forClimb(c));
+    if (!last || OPEN.includes(last.status)) return false;
+    const key = c.id + ":" + last.id;
+    if (!stopChecks.has(key)) {
+      stopChecks.set(key, "pending");
+      cols.climbs.get(c.id).then((fresh) => {
+        if (fresh && fresh.value.stage === "evaluating") stopChecks.set(key, "stopped");
+        else { stopChecks.set(key, "moved"); if (fresh) setLocal("climbs", fresh); }
+        scheduleRender();
+      }, () => { stopChecks.delete(key); setTimeout(scheduleRender, 1000); });
+    }
+    return stopChecks.get(key) === "stopped";
+  }
+  // A completed evaluation without a verdict can be requested again.
+  function evaluationStalledCard(c) {
+    const ctxId = "ctx-eval";
+    const again = () => act("eval", "evaluate_climb", (drafts[ctxId] || "").trim() ? { climb_id: c.id, context: drafts[ctxId].trim() } : { climb_id: c.id }, undefined, undefined, false, preStartBinding("eval", c));
+    return h("div", { class: "card stack attn-soft" },
+      h("h3", {}, "The evaluation did not finish"),
+      h("p", { class: "sub small-text" }, "No check is running, and this target has no verdict yet. Evaluate again, with anything the agent missed."),
+      field(ctxId, { multiline: true, rows: 2, placeholder: "Anything it should know? Dashboards, commands, constraints (optional)", "data-omnigent-requires": "action" }),
+      h("div", { class: "row" },
+        h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: again }, busy.has("eval") ? "Requesting…" : "Evaluate again")),
+      errLine("reset"));
+  }
   function renderPre(c) {
     const v = c.value, out = [];
     const working = workingAction();
-    const last = lastTracked("evaluate_climb", "revise_plan", "start_climb");
+    // The newest outcome, from the ledger too, so a failure stays visible after a reload.
+    const last = latestAction(["evaluate_climb", "revise_plan", "start_climb"], forClimb(c));
     if (working) out.push(h("div", { class: "card" }, actionStatus(working[0], { open: working[1] })));
-    else if (v.stage === "evaluating") out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is evaluating this target…"));
     else if (last && last.status !== "done") out.push(h("div", { class: "card" }, actionStatus(last)));
     out.push(errLine("eval"), errLine("rev"), errLine("go"));
     const needs = waitingTasks(c);
@@ -1145,6 +1177,11 @@ const PAGE_SCRIPT = `
           h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: go }, busy.has("eval") ? "Requesting…" : "Evaluate feasibility"),
           changeTargetControl(c)),
         errLine("reset")));
+    }
+    // A receipt that is still unresolved may mean the agent is evaluating, so only a settled stop is stalled.
+    if (v.stage === "evaluating" && !working) {
+      if (!unresolved.size && !busy.has("eval") && evaluationStopped(c)) out.push(evaluationStalledCard(c));
+      else out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is evaluating this target…"));
     }
     out.push(evidenceCard(v));
 
@@ -1212,8 +1249,10 @@ const PAGE_SCRIPT = `
       ? confirm("Stop the climb and wrap up?", "Stop", () => control("stop"), ctlBusy)
       : h("button", { type: "button", class: "danger", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => { ui.confirm = "stop"; scheduleRender(); } }, "Stop"));
     if (v.stage === "done") buttons.push(h("button", { type: "button", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => control("resume") }, "Climb further"));
+    // A failed pause, resume, start or hypothesis request stays visible until a later one succeeds.
+    const outcome = ctl || start ? null : latestAction(["control_climb", "start_climb", "suggest_hypotheses"], forClimb(c));
     out.push(h("div", { class: "row", style: "margin-bottom:12px" }, buttons,
-      ctl || start ? actionStatus(ctl || start, { open: ctl ? "Updating the climb…" : "Setting up the climb…" }) : null,
+      ctl || start ? actionStatus(ctl || start, { open: ctl ? "Updating the climb…" : "Setting up the climb…" }) : outcome && outcome.status !== "done" ? actionStatus(outcome) : null,
       v.status_note ? h("span", { class: "sub small-text" }, v.status_note) : null));
     out.push(errLine("ctl"), errLine("fb"), errLine("eval"), errLine("rev"), errLine("go"));
     if (copied) out.push(h("div", { class: "notice" }, "Copied from another space. Resume continues the climb here."));
@@ -1462,7 +1501,7 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "Before Go, while stage is `new`, `evaluating`, `planned` or `not_feasible` and no owner is recorded, the receiving space session handles the climb's actions without an owner or loop. `start_climb` conditionally sets `climbing`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session can control the climb. Check `sys_session_get_info` and ownership; if missing or different, or the loop belongs to another session, refuse without starting a loop, doing its work or cancelling timers. Only the owner may replace its own ended loop.",
   "",
-  "If `owner_space_id` is set and differs from this space's ID, this climb was copied. Before handling an action, adopt it: never message the source's loop; clear `stall_timer_id` without calling sys_timer_cancel (it belongs to the source). First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note. A `ship` task waiting on a pull request or rollout becomes `blocked`, with `ask` saying this space's session asks whether to drive it from this space or leave it to the original climb (skip here). Ask every waiting task's question again in this space's session and point its `session_id` there. Then set `owner_session_id` to this session and `owner_space_id` to this space using `if_version`, clear the timer ID, and if it was `climbing`, set `paused` with agent `feedback` and `status_note` that it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Missing `owner_space_id` alone is not proof of a copy. Re-read the task after adoption. Resume starts this space's loop and timer; Pause or Stop need no source loop. A `done` copy can be resumed too.",
+  "If `owner_space_id` is set and differs from this space's ID, this climb was copied. Before handling an action, adopt it: never message the source's loop; omit `stall_timer_id` from the record without calling sys_timer_cancel (it belongs to the source). First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note. A `ship` task waiting on a pull request or rollout becomes `blocked`, with `ask` saying this space's session asks whether to drive it from this space or leave it to the original climb (skip here). Ask every waiting task's question again in this space's session and point its `session_id` there. Then set `owner_session_id` to this session and `owner_space_id` to this space using `if_version`, omit the timer ID from the record, and if it was `climbing`, set `paused` with agent `feedback` and `status_note` that it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Missing `owner_space_id` alone is not proof of a copy. Re-read the task after adoption. Resume starts this space's loop and timer; Pause or Stop need no source loop. A `done` copy can be resumed too.",
   "",
   "## Flow",
   "",
@@ -1472,6 +1511,14 @@ export const HILL_CLIMBER_GUIDE = [
   "4. `climbing`, `paused` and `done`, changed through `control_climb`.",
   "",
   'Before go, the person can discard the target ("Pick a different target"). The page deletes the `climbs` record, which deletes its hypotheses, tasks and series, and sets the picked suggestion back to `saved` (or `not_feasible` if the evaluation said so). Any action still about the old target is moot: report it done with a plain summary.',
+  "",
+  "## When an action fails",
+  "",
+  "If an action cannot finish, report `failed` with the reason and leave the climb in a state the page can act on. A stopped evaluation then offers Evaluate again.",
+  "",
+  "- `evaluate_climb`: restore the stage it had before (`new`, or `not_feasible` for a re-evaluation) and set `status_note` to the reason.",
+  "- `revise_plan`: leave the plan and its revision unchanged; the feedback stays in the conversation.",
+  "- `start_climb`: if the loop was not started, leave stage `planned` and omit the owner fields you wrote. If it runs, keep `climbing` and set `status_note` to what failed.",
   "",
   "## Evaluating the target",
   "",
@@ -1755,8 +1802,8 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
         "the old one ended); for a `done` climb this means climbing further with the remaining or new " +
         "hypotheses. `stop`: stop the local loop if any, mark open tasks `skipped`, set stage `done`, and write " +
         "`status_note` with the final result (the best result against the baseline, the winning " +
-        "changes, and any pull request or rollout still in flight). Pause and stop cancel the stall check's timer (sys_timer_cancel) and clear " +
-        '`stall_timer_id`; resume sets it again, as the guide\'s "Checking for stalls" section says. ' +
+        "changes, and any pull request or rollout still in flight). Pause and stop cancel the stall check's timer (sys_timer_cancel) and omit " +
+        '`stall_timer_id` from the record; resume sets it again, as the guide\'s "Checking for stalls" section says. ' +
         "Summary: the new state.",
       params: {
         type: "object",

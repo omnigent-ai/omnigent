@@ -34,6 +34,7 @@ from omnigent.factory.beta.memory import (
     validate_path,
 )
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
+from omnigent.factory.beta.usage import TelemetryOptions, telemetry
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
 from omnigent.factory.notifications import tool_turn, turn_level
@@ -96,6 +97,23 @@ TOOLS: dict[str, BetaTool] = {
         min_level=LEVEL_EDIT,
     ),
 }
+
+
+def _telemetry(call: BetaToolCall) -> str:
+    try:
+        options = TelemetryOptions.model_validate(call.arguments)
+    except ValidationError as exc:
+        raise BetaStoreError("Invalid telemetry tool arguments") from exc
+    return json.dumps(telemetry(call.runtime.beta, call.project.id, options.days))
+
+
+TOOLS["project_telemetry"] = BetaTool(
+    "Read this project's approximate usage counts over 1 to 30 UTC days, including today. "
+    "Collection can drop events, and a scan limit can leave counts incomplete. "
+    "Needs Viewer access.",
+    TelemetryOptions.model_json_schema(),
+    _telemetry,
+)
 
 
 def _result(text: str, *, error: bool = False) -> dict[str, Any]:

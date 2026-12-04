@@ -721,6 +721,13 @@ def create_ticket(
             events=_ask_events(settled),
         )
     factory.ticket_events_written(ticket)
+    factory.queue_usage(
+        "ticket.filed",
+        project_id=caller.project.id,
+        user_id=None if caller.source_session_id else caller.user_id,
+        session_id=caller.source_session_id,
+        subject_id=ticket.id,
+    )
     return _with_ask(factory, caller, ticket)
 
 

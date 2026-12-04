@@ -33,6 +33,16 @@ function openFromList(): Extract<PullRequestTabsMode, { kind: "overview" }>["onO
   return mode.onOpenPullRequest;
 }
 
+/** The latest pull request panel's way back to all of them. */
+function showAllPullRequests(): () => void {
+  const mode = panels.tabsModes.findLast(
+    (each): each is Extract<PullRequestTabsMode, { kind: "pull" }> =>
+      (each as PullRequestTabsMode | undefined)?.kind === "pull",
+  );
+  if (!mode?.onShowAllPullRequests) throw new Error("No pull request with All pull requests");
+  return mode.onShowAllPullRequests;
+}
+
 function view(place: PullRequestPlace, onNavigate = vi.fn()) {
   const props = { conversationId: "conv_1", active: true, onNavigate, onOpen: vi.fn() };
   const rendered = render(<PullRequestPlaceView {...props} place={place} />);
@@ -68,5 +78,17 @@ describe("a pull request chosen from the tab's list alone", () => {
       { kind: "pull", url: OTHER, view: "summary" },
       { classic: "stay", background: true },
     );
+  });
+});
+
+describe("All pull requests from a pull request's tab", () => {
+  it.each([
+    ["opened on its own, from a link or ⌘-click", { kind: "pull", url: PR, view: "changes" }],
+    ["showing the list beside it", { kind: "pull", url: PR, view: "changes", list: true }],
+  ] as const)("steps the same tab to the list when %s, so Back returns", (_case, place) => {
+    const { onNavigate } = view(place);
+    act(() => showAllPullRequests()());
+    expect(onNavigate).toHaveBeenLastCalledWith({ kind: "pulls" }, { replace: false });
+    expect(showPullRequests).not.toHaveBeenCalled();
   });
 });
