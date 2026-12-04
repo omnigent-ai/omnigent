@@ -9,7 +9,6 @@ import os
 import re
 import tarfile
 import time
-import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -136,6 +135,7 @@ from omnigent.server.performance_metrics import (
 )
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
+from omnigent.server.request_ids import new_request_id
 from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.comments import create_comments_router
@@ -3263,7 +3263,7 @@ def create_app(
             the matched route and returns its response.
         :returns: The downstream route response.
         """
-        request_id = uuid.uuid4().hex
+        request_id = new_request_id()
         request.state.audit_request_id = request_id
         set_request_id_for_access_log(request_id)
         set_current_request_id(request_id)

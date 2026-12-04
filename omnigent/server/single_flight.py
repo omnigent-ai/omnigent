@@ -30,13 +30,14 @@ import logging
 import os
 import re
 import time
-import uuid
 from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from omnigent.server.request_ids import new_request_id
 
 _logger = logging.getLogger(__name__)
 
@@ -262,7 +263,7 @@ def _with_fresh_request_id(message: Message) -> Message:
     if message["type"] != "http.response.start":
         return message
     headers = [
-        (name, uuid.uuid4().hex.encode() if name.lower() == b"x-request-id" else value)
+        (name, new_request_id().encode() if name.lower() == b"x-request-id" else value)
         for name, value in message.get("headers", [])
     ]
     return {**message, "headers": headers}
