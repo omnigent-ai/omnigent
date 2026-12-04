@@ -403,6 +403,11 @@ import {
   isComposerReadOnly,
   useSessionHarnessPickerProps,
 } from "@/components/composer/useSessionHarnessPickerProps";
+import {
+  setLoopCommandFeedback,
+  useLoopCommandFeedback,
+  type LoopCommandFeedback,
+} from "@/components/composer/composerCommandFeedback";
 import { nextTranscriptBottomPin, type TranscriptBottomPin } from "./transcriptBottomPin";
 import { Transcript } from "@/components/chat/Transcript";
 import { canStopResponse, useStopResponsePaletteCommand } from "@/components/chat/stopResponse";
@@ -2547,12 +2552,6 @@ export { isComposerReadOnly };
 
 // Requests outlive a Composer when the user switches to the terminal view.
 const pendingLoopCommands = new Map<string, symbol>();
-interface LoopCommandFeedback {
-  /** Absent when the failure was already reported somewhere the user saw. */
-  hint?: string;
-  restoreDraft?: string;
-}
-const useLoopCommandFeedback = create<ReadonlyMap<string, LoopCommandFeedback>>(() => new Map());
 
 /** Whether a session draft holds nothing the recovery may overwrite. */
 function isSavedDraftEmpty(saved: SessionDraft | undefined): boolean {
@@ -2560,23 +2559,6 @@ function isSavedDraftEmpty(saved: SessionDraft | undefined): boolean {
     saved === undefined ||
     (saved.text === "" && saved.files.length === 0 && (saved.reviewComments?.length ?? 0) === 0)
   );
-}
-
-/** @internal Seeds a pending recovery for tests. */
-export function setLoopCommandFeedbackForTests(
-  sessionId: string,
-  feedback: LoopCommandFeedback,
-): void {
-  setLoopCommandFeedback(sessionId, feedback);
-}
-
-function setLoopCommandFeedback(sessionId: string, feedback?: LoopCommandFeedback): void {
-  useLoopCommandFeedback.setState((previous) => {
-    const next = new Map(previous);
-    if (feedback) next.set(sessionId, feedback);
-    else next.delete(sessionId);
-    return next;
-  }, true);
 }
 
 // Config changes (model picks, permission modes) are counted per session in
@@ -5606,6 +5588,7 @@ function ComposerImpl(
                     busyRef={configBusyRef}
                     beginBusy={() => beginConfigChange(useChatStore.getState().conversationId)}
                     openNonce={pickerOpenNonce}
+                    cycleSuspended={argumentStage.open}
                     modelPickerShortcutEnabled={modelPickerHotkeyEnabled}
                     renderIcon={(icon) => (
                       <SessionControlPortal

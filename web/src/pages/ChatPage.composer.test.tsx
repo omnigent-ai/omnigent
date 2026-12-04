@@ -1,5 +1,6 @@
 import type { Comment } from "@/hooks/useComments";
 import { LEVEL_OWNER } from "@/lib/permissionsApi";
+import { setLoopCommandFeedback } from "@/components/composer/composerCommandFeedback";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import { formatLocalReviewComments } from "@/lib/localReviewComments";
 import {
@@ -323,12 +324,7 @@ vi.mock("@/lib/goalApi", async (importOriginal) => ({
 import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
 import { getGoal } from "@/lib/goalApi";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import {
-  Composer,
-  computeIsWorking,
-  setLoopCommandFeedbackForTests,
-  takeSpaceComposerQuote,
-} from "./ChatPage";
+import { Composer, computeIsWorking, takeSpaceComposerQuote } from "./ChatPage";
 import {
   queueSpaceComposerQuote,
   resetSpaceComposerQuotes,
@@ -12069,7 +12065,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       // The composer is replaced while the pick is in flight; a /loop failure
       // lands first, then the model refusal — the feedback must join both.
       first.unmount();
-      setLoopCommandFeedbackForTests("model-session", {
+      setLoopCommandFeedback("model-session", {
         hint: "This session is archived, so it can't take timers",
       });
       await act(async () => rejectModel(new Error("Failed to set model")));
@@ -12156,6 +12152,41 @@ describe("Composer with the CodeMirror release flag on", () => {
       setSessionDraft("model-session", { text: "/model ", files: [] });
       await modelComposer(gate);
       expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+    });
+    it("suspends the config cycle while the inline list owns the model choice", async () => {
+      const setModel = vi.fn().mockResolvedValue(undefined);
+      setComposerState({ setModel });
+      const { editor } = await modelComposer({
+        codexModelOptions: [
+          { id: "one", displayName: "One" },
+          { id: "two", displayName: "Two" },
+          { id: "three", displayName: "Three" },
+        ],
+      });
+      const cycleKey = (code: string) =>
+        fireEvent.keyDown(editor, { code, ctrlKey: true, altKey: true });
+      cycleKey("KeyM");
+      expect(
+        within(screen.getByTestId("composer-agent-menu")).getByRole("status"),
+      ).toHaveTextContent("Models: Two");
+      // The list owns the choice: the preview is dismissed and the hotkey
+      // cannot stage again while it is open.
+      type(editor, "/model three");
+      expect(screen.queryByText(/Applies after 2 seconds/)).toBeNull();
+      cycleKey("KeyM");
+      expect(screen.queryByText(/Applies after 2 seconds/)).toBeNull();
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() =>
+        expect(setModel).toHaveBeenCalledWith("three", { expectConfirmation: true }),
+      );
+      // Past the staged cycle's own 2s apply timer, no second write lands.
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 2_100);
+        });
+      });
+      expect(setModel).toHaveBeenCalledExactlyOnceWith("three", { expectConfirmation: true });
+      expect(targetOf(editor).value).toBe("");
     });
     it("does not offer model choices while an elicitation is pending", async () => {
       useChatStore.setState({ blocks: [elicitationBlock()] });

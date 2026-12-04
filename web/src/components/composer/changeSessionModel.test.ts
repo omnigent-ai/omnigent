@@ -97,35 +97,26 @@ it("scopes a targeted pick to its session", async () => {
   expect(setEffort).not.toHaveBeenCalled();
 });
 
-it.each(["claude", "codex"] as const)(
-  "asks the %s runner to confirm the pick",
-  async (modelPickerKind) => {
+it.each([
+  { family: "claude", launchPreview: false, confirmation: true },
+  { family: "codex", launchPreview: false, confirmation: true },
+  { family: "claude", launchPreview: true, confirmation: false },
+] as const)(
+  "asks the $family runner to confirm the pick (launch preview: $launchPreview)",
+  async ({ family, launchPreview, confirmation }) => {
     const setModel = vi.fn().mockResolvedValue(undefined);
     useChatStore.setState({ conversationId: "one", setModel });
     await changeSessionModel("m", {
-      modelPickerKind,
+      modelPickerKind: family,
       selectedEffort: null,
       codexModelOptions: [],
       costRoutingEligible: false,
       routingOn: false,
+      ...(launchPreview ? { modelsFromLaunchPreview: true } : {}),
     });
-    expect(setModel).toHaveBeenCalledWith("m", { expectConfirmation: true });
+    expect(setModel).toHaveBeenCalledWith("m", { expectConfirmation: confirmation });
   },
 );
-
-it("skips the runner confirmation for a launch preview's pick", async () => {
-  const setModel = vi.fn().mockResolvedValue(undefined);
-  useChatStore.setState({ conversationId: "one", setModel });
-  await changeSessionModel("m", {
-    modelPickerKind: "claude",
-    selectedEffort: null,
-    codexModelOptions: [],
-    costRoutingEligible: false,
-    routingOn: false,
-    modelsFromLaunchPreview: true,
-  });
-  expect(setModel).toHaveBeenCalledWith("m", { expectConfirmation: false });
-});
 
 it("propagates a refused model write and runs no follow-ups", async () => {
   const setModel = vi.fn().mockRejectedValue(new Error("Model refused"));

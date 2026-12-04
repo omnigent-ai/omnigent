@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -204,6 +204,47 @@ it("toasts a refused follow-up after the model applied", async () => {
   await waitFor(() =>
     expect(toastError).toHaveBeenCalledWith("The model applied, but turning routing off failed."),
   );
+});
+
+it("reports the staged effort the cycle dropped when routing off refuses", async () => {
+  // With routing on no model row reads checked, so the first cycle stages the
+  // catalog's first id: applied "sonnet", staged "opus" is a real model change.
+  useChatStore.setState({
+    conversationId: "active",
+    llmModel: "sonnet",
+    sessionReasoningEffort: "low",
+    costControlModeOverride: "on",
+  });
+  const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
+  const store = useChatStore.getState();
+  const setModel = vi.spyOn(store, "setModel").mockResolvedValue();
+  const setEffort = vi.spyOn(store, "setEffort").mockResolvedValue();
+  vi.spyOn(store, "setCostControlMode").mockRejectedValue(new Error("Routing refused"));
+  renderOpenSessionPicker("composer:active");
+
+  const cycleKey = (code: string) =>
+    fireEvent.keyDown(document.body, { code, ctrlKey: true, altKey: true });
+  cycleKey("KeyM");
+  // Staging a model lifts routing's hold on the effort ladder, so the second
+  // keypress must really stage an effort — the preview switches sections.
+  expect(within(screen.getByTestId("composer-agent-menu")).getByRole("status")).toHaveTextContent(
+    "Models: Opus",
+  );
+  cycleKey("KeyE");
+  expect(within(screen.getByTestId("composer-agent-menu")).getByRole("status")).toHaveTextContent(
+    "Effort: High",
+  );
+
+  // Turning routing off refuses, so the toast names the skipped effort and none is written.
+  await waitFor(
+    () =>
+      expect(toastError).toHaveBeenCalledWith(
+        "The model applied, but turning routing off failed. The selected effort wasn't applied.",
+      ),
+    { timeout: 5000 },
+  );
+  expect(setEffort).not.toHaveBeenCalled();
+  expect(setModel).toHaveBeenCalledWith("opus", { expectConfirmation: true });
 });
 
 it("shows and changes the given session, not the active conversation", async () => {

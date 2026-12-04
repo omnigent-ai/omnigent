@@ -60,6 +60,7 @@ function hasSessionConfig({
 
 export function SessionHarnessPicker({
   sessionId,
+  cycleSuspended,
   appearance = "composer",
   busy,
   busyRef,
@@ -118,6 +119,8 @@ export function SessionHarnessPicker({
   modelPickerShortcutEnabled?: boolean;
   /** Read and change this session instead of the active conversation. */
   sessionId?: string;
+  /** Another composer surface owns the model choice while this is set. */
+  cycleSuspended?: boolean;
   /** Renders the session's harness glyph a second time, e.g. on another surface. */
   renderIcon?: (icon: ReactNode) => ReactNode;
   /** Offer Model and Reasoning Effort in ⌘K under this; unset while quick_pick_palette is off. */
@@ -302,7 +305,6 @@ export function SessionHarnessPicker({
         return {
           key: row.key,
           label: row.label,
-          // ⌘K search matches the real id, never this row's selection key.
           keywords: [row.id],
           checked: row.checked,
           disabled: row.disabled,
@@ -464,7 +466,19 @@ export function SessionHarnessPicker({
     }
     cancelCycle();
     void apply(async () => {
-      if (modelChanged) await changeModel(draft.model!.id, effort);
+      if (modelChanged) {
+        try {
+          await changeModel(draft.model!.id, effort);
+        } catch (error) {
+          // A refused follow-up skips the staged effort below; say so in the toast.
+          if (error instanceof ModelFollowUpError && effortChanged)
+            throw new ModelFollowUpError(
+              `${error.message} The selected effort wasn't applied.`,
+              error.cause,
+            );
+          throw error;
+        }
+      }
       if (draft.sessionId !== currentConversationId()) return;
       if (effortChanged) await useChatStore.getState().setEffort(effort, ...target);
     }, modelChanged && modelPickWakesSession);
@@ -473,11 +487,11 @@ export function SessionHarnessPicker({
     cycleModelSection?.choices,
     cycleEffortSection?.choices.filter(({ key }) => key !== "__fast__"),
     // The window-wide hotkeys belong to the main composer's picker.
-    sessionId === undefined && !disabled && !busy && pendingModelChange === null,
+    sessionId === undefined && !disabled && !busy && pendingModelChange === null && !cycleSuspended,
     busy || pendingModelChange !== null,
     staged ? { apply: applyCycle, cancel: cancelCycle } : undefined,
   );
-  useEffect(() => dismissPreview(), [conversationId, disabled, dismissPreview]);
+  useEffect(() => dismissPreview(), [conversationId, disabled, cycleSuspended, dismissPreview]);
   const configContent = (
     <>
       {startingSession && (

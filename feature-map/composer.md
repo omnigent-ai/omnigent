@@ -193,9 +193,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   current choice just clears the command draft and closes the list, while a
   nonempty exact match applies the highlighted row's resolved picker value (a
   reset-capable catalog default resolves to a reset, Fusion to its default
-  combo) — and Tab fills a catalog ID without applying, except the
-  `default`/`off`/`reset` ids the built-in handler reads as resets. Escape
-  closes the list until the draft changes.
+  combo) — and Tab completes only an enabled, single-token catalog ID that
+  Enter would apply unchanged (not disabled rows, ids with spaces, the
+  `default`/`off`/`reset` keywords, or rows like Fusion whose applied value
+  differs from their ID). Escape closes the list until the draft changes.
   A failed catalog load offers Retry. Without the flag (or on the textarea
   that mobile widths use), the existing bare `/model` settings modal stays.
 - `command-and-shell-tint`: in the main chat, side chats, Canvas grid cells
@@ -516,7 +517,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - With `chat_composer_codemirror` on in a session whose picker has a model
   section, type `/model ` to filter the picker's rows in place; Enter applies
   the highlighted choice — Enter with nothing typed on the current choice just
-  clears the command draft — and Tab fills its catalog ID. Submitting bare
+  clears the command draft — and Tab completes only an enabled, single-token
+  catalog ID that Enter would apply unchanged. Submitting bare
   `/model` opens the same list in the editor. While a change is still
   applying, submitting `/model <name>` (from either engine) shows "A session
   change is still applying. Try again in a moment." and keeps the draft.
@@ -877,8 +879,9 @@ composer with its prompt`).
   rows filter in place, or submit bare `/model` and see the list open in the
   editor; Enter applies a highlighted choice (Enter with nothing typed on the
   current choice just clears the command draft; a nonempty exact match applies
-  the row's resolved picker value) and Tab fills a catalog ID without
-  applying. Submitting `/model <name>`
+  the row's resolved picker value) and Tab completes only an enabled,
+  single-token catalog ID that Enter would apply unchanged. Submitting
+  `/model <name>`
   while a change is still applying — from either engine — shows "A session
   change is still applying. Try again in a moment." and keeps the draft.
 - **`model-picker`, row hover (both composers):** no browser-level coverage;
