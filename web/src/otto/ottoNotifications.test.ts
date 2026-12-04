@@ -2,14 +2,18 @@ import { describe, expect, it } from "vitest";
 
 import type { NeedsYouItem } from "./ottoApi";
 import {
+  BURST_LIMIT,
   DEFAULT_OTTO_NOTIFICATION_PREFS,
-  INITIAL_NOTIFIER_STATE,
-  type OttoNotifierState,
+  NOTIFIED_TTL_MS,
+  type OttoSeenRecord,
   type OttoSnapshot,
+  applyNotificationPrefsPatch,
   isQuietTime,
   notificationChannels,
   notificationPrefsFromWire,
+  notificationPrefsPatchToWire,
   planOttoNotifications,
+  unreadKeyOf,
 } from "./ottoNotifications";
 
 function item(id: string, overrides: Partial<NeedsYouItem> = {}): NeedsYouItem {
@@ -21,31 +25,44 @@ function item(id: string, overrides: Partial<NeedsYouItem> = {}): NeedsYouItem {
     waitingSinceMs: 0,
     why: null,
     href: `/tickets/${id}`,
+    refs: { ticketId: id, sessionId: null, elicitationId: null },
     ...overrides,
   };
 }
 
-const snapshot = (items: NeedsYouItem[], unread = false, unreadPreview: string | null = null) =>
-  ({ items, unread, unreadPreview }) satisfies OttoSnapshot;
+const snapshot = (
+  items: NeedsYouItem[] | null,
+  unreadKey: string | null = null,
+  unreadPreview: string | null = null,
+) => ({ items, unreadKey, unreadPreview }) satisfies OttoSnapshot;
 
-const AWAKE = { quiet: false, viewingOtto: false };
-const QUIET = { quiet: true, viewingOtto: false };
-
-/** Feeds snapshots in order and returns every notification's key, per step. */
-function run(
-  steps: { snap: OttoSnapshot; context?: { quiet: boolean; viewingOtto: boolean } }[],
-): string[][] {
-  let state: OttoNotifierState = INITIAL_NOTIFIER_STATE;
-  return steps.map(({ snap, context = AWAKE }) => {
-    const planned = planOttoNotifications(state, snap, context);
-    state = planned.state;
-    return planned.notifications.map((notification) => notification.key);
-  });
+interface Step {
+  snap: OttoSnapshot;
+  quiet?: boolean;
+  viewingOtto?: boolean;
+  /** Minutes after the start. */
+  at?: number;
 }
 
+/** Feeds snapshots in order, as one tab would, and returns each step's notification kinds and titles. */
+function run(steps: Step[], start: OttoSeenRecord | null = null) {
+  let record = start;
+  const out = steps.map(({ snap, quiet = false, viewingOtto = false, at = 0 }) => {
+    const planned = planOttoNotifications(record, snap, { quiet, viewingOtto, nowMs: at * 60_000 });
+    record = planned.record;
+    return planned.notifications.map((notification) => notification.title);
+  });
+  return { out, record };
+}
+
+/** The record a first visit leaves, with `items` already there. */
+const firstVisit = (items: NeedsYouItem[]): OttoSeenRecord =>
+  planOttoNotifications(null, snapshot(items), { quiet: false, viewingOtto: false, nowMs: 0 })
+    .record;
+
 describe("Otto's notifications", () => {
-  it("notifies nothing already there when the app loads", () => {
-    expect(run([{ snap: snapshot([item("T-1")], true) }])).toEqual([[]]);
+  it("notifies nothing already there on a first visit", () => {
+    expect(run([{ snap: snapshot([item("T-1")], "item:m1") }]).out).toEqual([[]]);
   });
 
   it("notifies each new item once, however often the list refreshes", () => {
@@ -55,88 +72,144 @@ describe("Otto's notifications", () => {
         { snap: snapshot([item("T-1")]) },
         { snap: snapshot([item("T-1")]) },
         { snap: snapshot([item("T-1"), item("T-2")]) },
-      ]),
-    ).toEqual([[], ["needs-you:T-1"], [], ["needs-you:T-2"]]);
+      ]).out,
+    ).toEqual([[], ["Otto · Choose T-1"], [], ["Otto · Choose T-2"]]);
   });
 
-  it("notifies again when an item comes back from a snooze or asks something new", () => {
+  it("notifies what arrived while the app was closed, and nothing twice, after a reload", () => {
+    const before = run([{ snap: snapshot([item("T-1")]) }]).record;
+    // A reload starts from the stored record, not from nothing.
+    expect(run([{ snap: snapshot([item("T-1"), item("T-2")]) }], before).out).toEqual([
+      ["Otto · Choose T-2"],
+    ]);
+  });
+
+  it("doesn't notify again when a capped list drops an item and lists it later", () => {
     expect(
       run([
+        { snap: snapshot([]) },
         { snap: snapshot([item("T-1")]) },
+        { snap: snapshot([]) },
+        { snap: snapshot([item("T-1")]), at: 60 },
+      ]).out,
+    ).toEqual([[], ["Otto · Choose T-1"], [], []]);
+  });
+
+  it("forgets an item a week after it was last listed", () => {
+    const { out } = run([
+      { snap: snapshot([]) },
+      { snap: snapshot([item("T-1")]) },
+      { snap: snapshot([]), at: NOTIFIED_TTL_MS / 60_000 + 1 },
+      { snap: snapshot([item("T-1")]), at: NOTIFIED_TTL_MS / 60_000 + 2 },
+    ]);
+    expect(out.at(-1)).toEqual(["Otto · Choose T-1"]);
+  });
+
+  it("notifies again when the ask changes", () => {
+    expect(
+      run([
         { snap: snapshot([]) },
         { snap: snapshot([item("T-1")]) },
         { snap: snapshot([item("T-1", { title: "Answer the follow-up" })]) },
-      ]),
-    ).toEqual([[], [], ["needs-you:T-1"], ["needs-you:T-1"]]);
+      ]).out,
+    ).toEqual([[], ["Otto · Choose T-1"], ["Otto · Answer the follow-up"]]);
+  });
+
+  it("notifies a snoozed item when it comes back, even in quiet hours", () => {
+    const seeded = firstVisit([item("T-1")]);
+    const snoozed = { ...seeded, snoozed: { "T-1": 30 * 60_000 } };
+    expect(
+      run(
+        [
+          { snap: snapshot([]), at: 10 },
+          { snap: snapshot([item("T-1")]), quiet: true, at: 31 },
+          { snap: snapshot([item("T-1")]), at: 32 },
+        ],
+        snoozed,
+      ).out,
+    ).toEqual([[], ["Otto · Choose T-1"], []]);
   });
 
   it("holds new items in quiet hours and sends them when the hours end, but not reminders", () => {
+    const reminder = item("R-1", { kind: "reminder", title: "Review the design" });
     expect(
       run([
         { snap: snapshot([]) },
-        { snap: snapshot([item("T-1"), item("R-1", { kind: "reminder" })]), context: QUIET },
-        { snap: snapshot([item("T-1"), item("R-1", { kind: "reminder" })]), context: QUIET },
-        { snap: snapshot([item("T-1"), item("R-1", { kind: "reminder" })]) },
-      ]),
-    ).toEqual([[], ["needs-you:R-1"], [], ["needs-you:T-1"]]);
+        { snap: snapshot([item("T-1"), reminder]), quiet: true },
+        { snap: snapshot([item("T-1"), reminder]), quiet: true },
+        { snap: snapshot([item("T-1"), reminder]) },
+      ]).out,
+    ).toEqual([[], ["Otto · Review the design"], [], ["Otto · Choose T-1"]]);
   });
 
-  it("tells the person when Otto has something new for them, once", () => {
-    let state = planOttoNotifications(INITIAL_NOTIFIER_STATE, snapshot([]), AWAKE).state;
-    const arrived = planOttoNotifications(state, snapshot([], true, "The Lead replied."), AWAKE);
-    expect(arrived.notifications).toEqual([
-      {
-        kind: "from_otto",
-        key: "from-otto",
-        title: "Otto",
-        body: "The Lead replied.",
-        href: "/otto",
-      },
+  it("sums up a burst instead of sending each one", () => {
+    const many = Array.from({ length: BURST_LIMIT + 2 }, (_, index) => item(`T-${index}`));
+    const { out } = run([{ snap: snapshot([]) }, { snap: snapshot(many) }]);
+    expect(out[1]).toEqual([`Otto · ${many.length} things need you`]);
+  });
+
+  it("leaves a session's approval prompt to the session's own notification", () => {
+    const approval = item("A-1", {
+      kind: "approval",
+      title: "Approve: run the build",
+      refs: { ticketId: null, sessionId: "s1", elicitationId: "e1" },
+    });
+    expect(run([{ snap: snapshot([]) }, { snap: snapshot([approval]) }]).out).toEqual([[], []]);
+  });
+
+  it("tells the person about each new message from Otto, even while an earlier one is unread", () => {
+    const { out } = run([
+      { snap: snapshot([]) },
+      { snap: snapshot([], "item:m1", "The Lead replied.") },
+      { snap: snapshot([], "item:m1", "The Lead replied.") },
+      { snap: snapshot([], "item:m2", "The build is done.") },
     ]);
-    state = arrived.state;
-    expect(planOttoNotifications(state, snapshot([], true), AWAKE).notifications).toEqual([]);
+    expect(out).toEqual([[], ["Otto"], [], ["Otto"]]);
   });
 
-  it("holds Otto's message through quiet hours and drops it once read", () => {
-    expect(
-      run([
-        { snap: snapshot([]) },
-        { snap: snapshot([], true), context: QUIET },
-        { snap: snapshot([], true), context: QUIET },
-        { snap: snapshot([], true) },
-      ]),
-    ).toEqual([[], [], [], ["from-otto"]]);
-    expect(
-      run([
-        { snap: snapshot([]) },
-        { snap: snapshot([], true), context: QUIET },
-        { snap: snapshot([], false), context: QUIET },
-        { snap: snapshot([], false) },
-      ]),
-    ).toEqual([[], [], [], []]);
+  it("holds Otto's message through quiet hours, and across a reload", () => {
+    const quiet = run([{ snap: snapshot([]) }, { snap: snapshot([], "item:m1"), quiet: true }]);
+    expect(quiet.out).toEqual([[], []]);
+    expect(run([{ snap: snapshot([], "item:m1") }], quiet.record).out).toEqual([["Otto"]]);
+  });
+
+  it("still tells the person about Otto's messages when the Needs-you list can't load", () => {
+    const seeded = run([{ snap: snapshot([item("T-1")]) }]).record;
+    const { out, record } = run([{ snap: snapshot(null, "item:m1") }], seeded);
+    expect(out).toEqual([["Otto"]]);
+    // Nothing about the list is forgotten while it can't load.
+    expect(Object.keys(record?.notified ?? {})).toHaveLength(1);
   });
 
   it("stays silent while the person is looking at Otto, and doesn't catch up afterwards", () => {
-    const viewing = { quiet: false, viewingOtto: true };
     expect(
       run([
         { snap: snapshot([]) },
-        { snap: snapshot([item("T-1")], true), context: viewing },
-        { snap: snapshot([item("T-1")], true) },
-      ]),
+        { snap: snapshot([item("T-1")], "item:m1"), viewingOtto: true },
+        { snap: snapshot([item("T-1")], "item:m1") },
+      ]).out,
     ).toEqual([[], [], []]);
   });
 
   it("uses the item's title and place, and opens the item", () => {
-    const state = planOttoNotifications(INITIAL_NOTIFIER_STATE, snapshot([]), AWAKE).state;
-    const { notifications } = planOttoNotifications(state, snapshot([item("T-1")]), AWAKE);
-    expect(notifications[0]).toEqual({
+    const seeded = run([{ snap: snapshot([]) }]).record;
+    const { notifications } = planOttoNotifications(seeded, snapshot([item("T-1")]), {
+      quiet: false,
+      viewingOtto: false,
+      nowMs: 0,
+    });
+    expect(notifications[0]).toMatchObject({
       kind: "needs_you",
-      key: "needs-you:T-1",
       title: "Otto · Choose T-1",
       body: "web-app · T-14",
       href: "/tickets/T-1",
     });
+  });
+
+  it("names Otto's newest unread message by id, or by its text when there's no id", () => {
+    expect(unreadKeyOf({ unread: false, unreadItemId: "m1", unreadPreview: "x" })).toBeNull();
+    expect(unreadKeyOf({ unread: true, unreadItemId: "m1", unreadPreview: "x" })).toBe("item:m1");
+    expect(unreadKeyOf({ unread: true, unreadItemId: null, unreadPreview: "x" })).toBe("preview:x");
   });
 });
 
@@ -158,6 +231,9 @@ describe("quiet hours", () => {
     expect(isQuietTime(night, at(2, 23))).toBe(false);
     expect(isQuietTime(night, at(2, 3))).toBe(false);
     expect(isQuietTime(night, at(2, 12))).toBe(true);
+    // Monday 03:00 is the tail of Sunday's shift, which is the weekend; Saturday 03:00 is Friday's.
+    expect(isQuietTime(night, at(7, 3))).toBe(true);
+    expect(isQuietTime(night, at(5, 3))).toBe(false);
     expect(isQuietTime({ ...hours, enabled: false }, at(5, 3))).toBe(false);
   });
 
@@ -174,6 +250,19 @@ describe("quiet hours", () => {
 });
 
 describe("preferences", () => {
+  it("send only the fields being changed", () => {
+    expect(
+      notificationPrefsPatchToWire({ sound: true, quietHours: { timezone: "Europe/London" } }),
+    ).toEqual({
+      sound: true,
+      quiet_hours: { timezone: "Europe/London" },
+    });
+    expect(
+      applyNotificationPrefsPatch(DEFAULT_OTTO_NOTIFICATION_PREFS, { quietHours: { startHour: 8 } })
+        .quietHours,
+    ).toEqual({ ...DEFAULT_OTTO_NOTIFICATION_PREFS.quietHours, startHour: 8 });
+  });
+
   it("fall back to the defaults field by field", () => {
     expect(notificationPrefsFromWire(null)).toEqual(DEFAULT_OTTO_NOTIFICATION_PREFS);
     expect(

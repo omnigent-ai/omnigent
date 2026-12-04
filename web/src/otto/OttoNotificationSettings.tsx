@@ -26,7 +26,7 @@ import { settingsOverlayProps } from "@/pages/settings/search/settingsOwnership"
 import {
   DEFAULT_OTTO_NOTIFICATION_PREFS,
   type DesktopAlerts,
-  type OttoNotificationPrefs,
+  type OttoNotificationPrefsPatch,
   deviceTimeZone,
 } from "./ottoNotifications";
 import {
@@ -77,13 +77,12 @@ export function OttoNotificationsGroup() {
   const save = useSaveOttoNotificationPrefs();
   if (!enabled) return null;
   const prefs = prefsQuery.data ?? DEFAULT_OTTO_NOTIFICATION_PREFS;
-  // A change made here is made on this device, so its hours follow this device's zone.
-  const update = (change: Partial<OttoNotificationPrefs>) => {
-    const next = { ...prefs, ...change };
-    save.mutate({ ...next, quietHours: { ...next.quietHours, timezone: deviceTimeZone() } });
-  };
-  const updateQuiet = (change: Partial<OttoNotificationPrefs["quietHours"]>) =>
-    update({ quietHours: { ...prefs.quietHours, ...change } });
+  // Send only what changed, so a stale tab can't undo another change. A change made here is
+  // made on this device, so the hours follow this device's zone.
+  const update = (change: OttoNotificationPrefsPatch) =>
+    save.mutate({ ...change, quietHours: { ...change.quietHours, timezone: deviceTimeZone() } });
+  const updateQuiet = (change: NonNullable<OttoNotificationPrefsPatch["quietHours"]>) =>
+    update({ quietHours: change });
 
   return (
     <SettingsGroup title="Otto" testId="settings-group-otto">

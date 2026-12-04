@@ -4,7 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getNotificationPermission } from "@/lib/browserNotifications";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { getOttoNotificationPrefs, saveOttoNotificationPrefs } from "./ottoApi";
-import { DEFAULT_OTTO_NOTIFICATION_PREFS, deviceTimeZone } from "./ottoNotifications";
+import {
+  DEFAULT_OTTO_NOTIFICATION_PREFS,
+  applyNotificationPrefsPatch,
+  deviceTimeZone,
+} from "./ottoNotifications";
 import { OTTO_ALERTS_BLOCKED, OttoNotificationsGroup } from "./OttoNotificationSettings";
 import { renderWithOtto } from "./testUtils";
 import type * as BrowserNotificationsModule from "@/lib/browserNotifications";
@@ -22,7 +26,9 @@ vi.mock("@/lib/browserNotifications", async (importOriginal) => ({
 
 beforeEach(() => {
   vi.mocked(getOttoNotificationPrefs).mockResolvedValue(DEFAULT_OTTO_NOTIFICATION_PREFS);
-  vi.mocked(saveOttoNotificationPrefs).mockImplementation(async (prefs) => prefs);
+  vi.mocked(saveOttoNotificationPrefs).mockImplementation(async (patch) =>
+    applyNotificationPrefsPatch(DEFAULT_OTTO_NOTIFICATION_PREFS, patch),
+  );
 });
 
 afterEach(() => vi.clearAllMocks());
@@ -37,11 +43,7 @@ describe("Otto's notification settings", () => {
     fireEvent.click(sound);
     await waitFor(() =>
       expect(saveOttoNotificationPrefs).toHaveBeenCalledWith(
-        {
-          ...DEFAULT_OTTO_NOTIFICATION_PREFS,
-          sound: true,
-          quietHours: { ...DEFAULT_OTTO_NOTIFICATION_PREFS.quietHours, timezone: deviceTimeZone() },
-        },
+        { sound: true, quietHours: { timezone: deviceTimeZone() } },
         expect.anything(),
       ),
     );

@@ -19,6 +19,7 @@ import {
   snoozeNeedsYou,
   snoozeUntil,
 } from "./ottoApi";
+import { recordSnooze } from "./ottoSeenStore";
 
 export const OTTO_QUERY_KEYS = {
   status: ["otto", "status"] as const,
@@ -110,8 +111,11 @@ export function useMarkOttoSeen() {
 export function useSnoozeNeedsYou() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ itemId, choice }: { itemId: string; choice: SnoozeChoice }) =>
-      snoozeNeedsYou(itemId, snoozeUntil(choice), choice),
+    mutationFn: async ({ itemId, choice }: { itemId: string; choice: SnoozeChoice }) => {
+      const until = snoozeUntil(choice);
+      await snoozeNeedsYou(itemId, until, choice);
+      recordSnooze(itemId, until.getTime());
+    },
     onSuccess: async () => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: OTTO_QUERY_KEYS.needsYou }),

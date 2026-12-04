@@ -100,6 +100,48 @@ export function notificationPrefsToWire(prefs: OttoNotificationPrefs): OttoNotif
   };
 }
 
+/** A change to some preferences; the server applies only what's sent. */
+export interface OttoNotificationPrefsPatch {
+  toasts?: boolean;
+  sound?: boolean;
+  desktop?: DesktopAlerts;
+  quietHours?: Partial<QuietHours>;
+}
+
+export function applyNotificationPrefsPatch(
+  prefs: OttoNotificationPrefs,
+  patch: OttoNotificationPrefsPatch,
+): OttoNotificationPrefs {
+  return {
+    toasts: patch.toasts ?? prefs.toasts,
+    sound: patch.sound ?? prefs.sound,
+    desktop: patch.desktop ?? prefs.desktop,
+    quietHours: { ...prefs.quietHours, ...patch.quietHours },
+  };
+}
+
+/** `PATCH /v1/assistant/notifications` body: only the fields being changed. */
+export function notificationPrefsPatchToWire(patch: OttoNotificationPrefsPatch): Partial<
+  Omit<OttoNotificationPrefsWire, "quiet_hours">
+> & {
+  quiet_hours?: Partial<OttoNotificationPrefsWire["quiet_hours"]>;
+} {
+  const quiet = patch.quietHours;
+  return {
+    ...(patch.toasts !== undefined && { toasts: patch.toasts }),
+    ...(patch.sound !== undefined && { sound: patch.sound }),
+    ...(patch.desktop !== undefined && { desktop: patch.desktop }),
+    ...(quiet && {
+      quiet_hours: {
+        ...(quiet.enabled !== undefined && { enabled: quiet.enabled }),
+        ...(quiet.startHour !== undefined && { start_hour: quiet.startHour }),
+        ...(quiet.endHour !== undefined && { end_hour: quiet.endHour }),
+        ...(quiet.timezone !== undefined && { timezone: quiet.timezone }),
+      },
+    }),
+  };
+}
+
 const WEEKDAY_INDEX: Record<string, number> = {
   Sun: 0,
   Mon: 1,
@@ -134,8 +176,11 @@ function dayAndHourIn(timezone: string, now: Date): { day: number; hour: number 
 export function isQuietTime(quietHours: QuietHours, now: Date): boolean {
   if (!quietHours.enabled) return false;
   const { day, hour } = dayAndHourIn(quietHours.timezone, now);
-  if (day === 0 || day === 6) return true;
   const { startHour, endHour } = quietHours;
+  // An overnight window's early hours belong to the day it started, so Monday 03:00 in a
+  // 22:00–06:00 window is still Sunday's, which is the weekend.
+  const shiftDay = startHour > endHour && hour < endHour ? (day + 6) % 7 : day;
+  if (shiftDay === 0 || shiftDay === 6) return true;
   if (startHour === endHour) return false;
   const working =
     startHour < endHour ? hour >= startHour && hour < endHour : hour >= startHour || hour < endHour;
@@ -146,103 +191,158 @@ export type OttoNotification =
   | { kind: "needs_you"; key: string; title: string; body: string; href: string }
   | { kind: "from_otto"; key: string; title: string; body: string; href: string };
 
-export interface OttoNotifierState {
-  seeded: boolean;
-  /** Needs-you items already notified (or already on screen), by `itemKey`. */
-  notified: ReadonlySet<string>;
-  wasUnread: boolean;
-  /** Otto's unread message arrived in quiet hours and hasn't notified yet. */
-  heldFromOtto: boolean;
+/**
+ * What this person has already been told, kept in the browser so every tab and window and every
+ * reload shares it. It stays small: entries expire and are capped.
+ */
+export interface OttoSeenRecord {
+  /** Needs-you items already notified or seen, by `itemKey`, with when each was last listed. */
+  notified: Readonly<Record<string, number>>;
+  /** `unreadKey` of Otto's newest message already told or seen, if any. */
+  fromOtto: string | null;
+  /** Items snoozed from this device, by id, with when the snooze ends (epoch ms). */
+  snoozed: Readonly<Record<string, number>>;
 }
 
-export const INITIAL_NOTIFIER_STATE: OttoNotifierState = {
-  seeded: false,
-  notified: new Set(),
-  wasUnread: false,
-  heldFromOtto: false,
-};
+export const EMPTY_SEEN_RECORD: OttoSeenRecord = { notified: {}, fromOtto: null, snoozed: {} };
 
 export interface OttoSnapshot {
-  items: readonly NeedsYouItem[];
-  unread: boolean;
+  /** Null when the Needs-you list couldn't be read; Otto's own messages still notify. */
+  items: readonly NeedsYouItem[] | null;
+  /** Identifies Otto's newest unread message, or null when nothing is unread. */
+  unreadKey: string | null;
   /** First line of Otto's newest unread message, when the server sends one. */
   unreadPreview: string | null;
 }
 
+/** An item listed again within this long counts as already notified. */
+export const NOTIFIED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Most items remembered; the oldest are forgotten first. */
+export const NOTIFIED_CAP = 500;
+/** More new items than this at once become one summary instead of a burst. */
+export const BURST_LIMIT = 3;
+
+/** A short, stable hash, so a changed ask gets its own notification tag. */
+function shortHash(text: string): string {
+  let hash = 5381;
+  for (let index = 0; index < text.length; index += 1) {
+    hash = (hash * 33 + text.charCodeAt(index)) >>> 0;
+  }
+  return hash.toString(36);
+}
+
 /** A changed title means a changed ask, so it notifies again. */
 function itemKey(item: NeedsYouItem): string {
-  return `${item.id}\u0000${item.title}`;
+  return `${item.id}:${shortHash(item.title)}`;
+}
+
+/** A session's approval prompt already alerts through the session's own notifications. */
+function notifiedElsewhere(item: NeedsYouItem): boolean {
+  return item.kind === "approval" && item.refs.sessionId !== null;
 }
 
 export const OTTO_PAGE_PATH = "/otto";
 const FROM_OTTO_FALLBACK = "Otto has something for you.";
 
+/** Identifies Otto's newest unread message: by id when the server sends one, else by its text. */
+export function unreadKeyOf(status: {
+  unread: boolean;
+  unreadItemId: string | null;
+  unreadPreview: string | null;
+}): string | null {
+  if (!status.unread) return null;
+  return status.unreadItemId !== null
+    ? `item:${status.unreadItemId}`
+    : `preview:${status.unreadPreview ?? ""}`;
+}
+
+function pruneNotified(notified: Record<string, number>, nowMs: number): Record<string, number> {
+  const kept = Object.entries(notified)
+    .filter(([, seenMs]) => nowMs - seenMs < NOTIFIED_TTL_MS)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, NOTIFIED_CAP);
+  return Object.fromEntries(kept);
+}
+
 /**
- * What to notify for one new snapshot, and the state to keep for the next.
+ * What to notify for one new snapshot, and the record to keep.
  *
- * `viewingOtto` is true while the window is focused on Otto's page, where the person already
- * sees everything: new items count as notified and nothing fires.
+ * With no record yet (a first visit), everything already there counts as seen. `viewingOtto`
+ * means the person is looking at Otto's page: new things count as seen and nothing fires.
  */
 export function planOttoNotifications(
-  state: OttoNotifierState,
+  record: OttoSeenRecord | null,
   snapshot: OttoSnapshot,
-  { quiet, viewingOtto }: { quiet: boolean; viewingOtto: boolean },
-): { state: OttoNotifierState; notifications: OttoNotification[] } {
-  const keys = new Map(snapshot.items.map((item) => [itemKey(item), item]));
-  if (!state.seeded) {
-    return {
-      state: {
-        seeded: true,
-        notified: new Set(keys.keys()),
-        wasUnread: snapshot.unread,
-        heldFromOtto: false,
-      },
-      notifications: [],
-    };
+  { quiet, viewingOtto, nowMs }: { quiet: boolean; viewingOtto: boolean; nowMs: number },
+): { record: OttoSeenRecord; notifications: OttoNotification[] } {
+  if (record === null) {
+    const notified = Object.fromEntries(
+      (snapshot.items ?? []).map((item) => [itemKey(item), nowMs]),
+    );
+    return { record: { notified, fromOtto: snapshot.unreadKey, snoozed: {} }, notifications: [] };
   }
 
-  const notifications: OttoNotification[] = [];
-  // Forget items that left the list, so one coming back from a snooze notifies again.
-  const notified = new Set([...state.notified].filter((key) => keys.has(key)));
-  for (const [key, item] of keys) {
-    if (notified.has(key)) continue;
-    if (viewingOtto) {
-      notified.add(key);
+  const notified: Record<string, number> = { ...record.notified };
+  const snoozed = new Map(Object.entries(record.snoozed));
+  const ready: NeedsYouItem[] = [];
+  for (const item of snapshot.items ?? []) {
+    const key = itemKey(item);
+    const snoozeEndsMs = snoozed.get(item.id);
+    const snoozeEnded = snoozeEndsMs !== undefined && snoozeEndsMs <= nowMs;
+    const isNew = notified[key] === undefined || snoozeEnded;
+    if (!isNew || notifiedElsewhere(item) || viewingOtto) {
+      notified[key] = nowMs;
+      if (snoozeEnded) snoozed.delete(item.id);
       continue;
     }
-    // A reminder is for the time the person chose, quiet or not.
-    if (quiet && item.kind !== "reminder") continue;
-    notified.add(key);
-    notifications.push({
-      kind: "needs_you",
-      key: `needs-you:${item.id}`,
-      title: `Otto · ${item.title}`,
-      body: item.where ?? "Needs you",
-      href: item.href ?? OTTO_PAGE_PATH,
-    });
+    // A reminder, or a snooze ending, is a time the person chose, so quiet hours don't hold it.
+    if (quiet && item.kind !== "reminder" && !snoozeEnded) continue;
+    notified[key] = nowMs;
+    if (snoozeEnded) snoozed.delete(item.id);
+    ready.push(item);
   }
 
-  let heldFromOtto = snapshot.unread && state.heldFromOtto;
-  const arrived = snapshot.unread && !state.wasUnread;
-  if ((arrived || heldFromOtto) && !viewingOtto) {
-    if (quiet) {
-      heldFromOtto = true;
-    } else {
-      heldFromOtto = false;
+  const notifications: OttoNotification[] =
+    ready.length > BURST_LIMIT
+      ? [
+          {
+            kind: "needs_you",
+            key: `needs-you-summary:${nowMs}`,
+            title: `Otto · ${ready.length} things need you`,
+            body: `${ready[0].title}; ${ready[1].title} and more`,
+            href: OTTO_PAGE_PATH,
+          },
+        ]
+      : ready.map((item) => ({
+          kind: "needs_you",
+          key: `needs-you:${itemKey(item)}`,
+          title: `Otto · ${item.title}`,
+          body: item.where ?? "Needs you",
+          href: item.href ?? OTTO_PAGE_PATH,
+        }));
+
+  // A new unread message from Otto waits through quiet hours, since it stays unseen until then.
+  let fromOtto = record.fromOtto;
+  if (snapshot.unreadKey !== null && snapshot.unreadKey !== record.fromOtto) {
+    if (viewingOtto) {
+      fromOtto = snapshot.unreadKey;
+    } else if (!quiet) {
+      fromOtto = snapshot.unreadKey;
       notifications.push({
         kind: "from_otto",
-        key: "from-otto",
+        key: `from-otto:${shortHash(snapshot.unreadKey)}`,
         title: "Otto",
         body: snapshot.unreadPreview ?? FROM_OTTO_FALLBACK,
         href: OTTO_PAGE_PATH,
       });
     }
-  } else if (viewingOtto) {
-    heldFromOtto = false;
   }
 
+  const liveSnoozes = Object.fromEntries(
+    [...snoozed].filter(([, untilMs]) => nowMs - untilMs < NOTIFIED_TTL_MS),
+  );
   return {
-    state: { seeded: true, notified, wasUnread: snapshot.unread, heldFromOtto },
+    record: { notified: pruneNotified(notified, nowMs), fromOtto, snoozed: liveSnoozes },
     notifications,
   };
 }

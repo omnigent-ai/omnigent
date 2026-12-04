@@ -8,7 +8,9 @@ import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
 import {
   type OttoNotificationPrefs,
+  type OttoNotificationPrefsPatch,
   type OttoNotificationPrefsWire,
+  applyNotificationPrefsPatch,
   notificationPrefsFromWire,
   notificationPrefsToWire,
 } from "./ottoNotifications";
@@ -214,12 +216,13 @@ export async function getOttoNotificationPrefs(): Promise<OttoNotificationPrefs>
   return notificationPrefsFromWire(readStoredPrefs());
 }
 
-/** `PATCH /v1/assistant/notifications`; returns what was saved. */
+/** `PATCH /v1/assistant/notifications` with only the changed fields; returns the full result. */
 export async function saveOttoNotificationPrefs(
-  prefs: OttoNotificationPrefs,
+  patch: OttoNotificationPrefsPatch,
 ): Promise<OttoNotificationPrefs> {
-  window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(notificationPrefsToWire(prefs)));
-  return prefs;
+  const saved = applyNotificationPrefsPatch(notificationPrefsFromWire(readStoredPrefs()), patch);
+  window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(notificationPrefsToWire(saved)));
+  return saved;
 }
 
 /** `POST /v1/assistant/seen {item_id}`: the person has seen the chat up to this item. The
