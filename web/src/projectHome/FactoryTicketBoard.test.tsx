@@ -877,10 +877,15 @@ describe("Factory project insights", () => {
     },
   );
 
-  it.each([403, 404, 503])(
-    "hides cached insights after %s and permits retry of service errors",
-    async (status) => {
-      let failed = false;
+  it.each([
+    { status: 403, initial: false },
+    { status: 404, initial: false },
+    { status: 404, initial: true },
+  ])(
+    "hides refused insights (status $status, initial $initial) and stays closed",
+    async ({ status, initial }) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      let failed = initial;
       const recorded = serve({
         owned: true,
         level: LEVEL_MANAGE,
@@ -888,46 +893,42 @@ describe("Factory project insights", () => {
         override: (_method, path) =>
           path === telemetryPath
             ? failed
-              ? [status, { error: { code: "unavailable", message: "Unavailable" } }]
+              ? [status, { detail: "Not found" }]
               : [200, telemetry]
             : undefined,
       });
       const client = renderHome(true);
       fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
-      await screen.findByRole("region", { name: "Work started" });
-      failed = true;
-      await act(async () => {
-        await client.invalidateQueries({ queryKey: factoryKeys.telemetry(PROJECT_ID, 7) });
-      });
-      await waitFor(() =>
-        expect(screen.queryByRole("region", { name: "Work started" })).toBeNull(),
-      );
-      if (status !== 503) {
-        expect(
-          screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
-        ).toBeNull();
-        expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull();
-        const reads = recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
-        failed = false;
-        await act(async () => {
-          await client.invalidateQueries({ queryKey: ["factory", PROJECT_ID] });
-        });
-        expect(recorded.filter(({ path }) => path.startsWith(telemetryPath))).toHaveLength(reads);
-        await act(async () => {
-          client.setQueryData(factoryKeys.telemetry(PROJECT_ID, 7), telemetry);
-        });
-        const button = await screen.findByRole("button", { name: "Insights · Beta" });
-        expect(
-          screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
-        ).toBeNull();
-        fireEvent.click(button);
+      if (!initial) {
         await screen.findByRole("region", { name: "Work started" });
-      } else {
-        expect(screen.getByText("Insights unavailable")).toBeInTheDocument();
-        failed = false;
-        fireEvent.click(screen.getByRole("button", { name: "Retry insights" }));
-        await screen.findByRole("region", { name: "Work started" });
+        failed = true;
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: factoryKeys.telemetry(PROJECT_ID, 7) });
+        });
       }
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull(),
+      );
+      expect(screen.queryByRole("region", { name: "Work started" })).toBeNull();
+      expect(
+        screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
+      ).toBeNull();
+      const reads = recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
+      failed = false;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(120_000);
+        await client.invalidateQueries({ queryKey: ["factory", PROJECT_ID] });
+      });
+      expect(recorded.filter(({ path }) => path.startsWith(telemetryPath))).toHaveLength(reads);
+      await act(async () => {
+        client.setQueryData(factoryKeys.telemetry(PROJECT_ID, 7), telemetry);
+      });
+      const button = await screen.findByRole("button", { name: "Insights · Beta" });
+      expect(
+        screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
+      ).toBeNull();
+      fireEvent.click(button);
+      await screen.findByRole("region", { name: "Work started" });
     },
   );
 
@@ -962,6 +963,7 @@ describe("Factory project insights", () => {
       await vi.advanceTimersByTimeAsync(60_000);
     });
     await screen.findByText("Insights unavailable");
+    expect(screen.queryByRole("region", { name: "Work started" })).toBeNull();
     expect(reads()).toBe(3);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(120_000);
@@ -971,6 +973,10 @@ describe("Factory project insights", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry insights" }));
     await screen.findByRole("region", { name: "Work started" });
     expect(reads()).toBe(4);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(reads()).toBe(5);
     const dialog = screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
     await waitFor(() =>
@@ -981,7 +987,7 @@ describe("Factory project insights", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(120_000);
     });
-    expect(reads()).toBe(4);
+    expect(reads()).toBe(5);
   });
 });
 
