@@ -1,4 +1,13 @@
+import { absoluteTime } from "@/lib/relativeTime";
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
+
+/** "Waiting until Nov 27, 10:00 AM" from a `waiting` label's "<ISO time> <note>". */
+export function untilLabel(value: string): { label: string; detail: string } {
+  const [when = "", ...note] = value.trim().split(/\s+/);
+  const at = Date.parse(when);
+  const label = Number.isFinite(at) ? `Waiting until ${absoluteTime(at)}` : "Waiting";
+  return { label, detail: note.join(" ") || "A planned wait; the work picks up then." };
+}
 
 /** `?stalled=1` narrows the board's lanes to their stalled cards. */
 export const STALLED_PARAM = "stalled";

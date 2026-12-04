@@ -54,19 +54,19 @@ describe("the needs-human tag", () => {
     const { unmount } = render(
       <TicketLabels labels={labels} compact waitingOn={ask(["kasey@example.com"])} />,
     );
-    expect(screen.getByTestId("needs-you")).toHaveTextContent("Needs your input");
+    expect(screen.getByTestId("needs-you")).toHaveAccessibleName("Needs your input");
     expect(screen.getByTestId("needs-you")).toHaveClass("needs-you-tag");
     unmount();
     render(<TicketLabels labels={labels} compact waitingOn={ask(["corey@example.com"])} />);
-    expect(screen.getByTestId("needs-other")).toHaveTextContent("Needs Corey");
+    expect(screen.getByTestId("needs-other")).toHaveAccessibleName(/^Waiting on Corey/);
     expect(screen.getByTestId("needs-other")).toHaveClass("text-muted-foreground");
   });
 
   it("disappears once the ask is answered, and stays generic when routing is unknown", () => {
     const { unmount } = render(<TicketLabels labels={labels} compact waitingOn={null} />);
-    expect(screen.queryByText(/Needs/)).toBeNull();
+    expect(screen.queryByLabelText(/Needs/)).toBeNull();
     unmount();
     render(<TicketLabels labels={labels} compact />);
-    expect(screen.getByText("Needs response")).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "Needs response" })).toBeInTheDocument();
   });
 });

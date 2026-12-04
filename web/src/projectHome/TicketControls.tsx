@@ -1,22 +1,33 @@
-import { useId } from "react";
+import type { ReactNode, SyntheticEvent } from "react";
 import {
   BadgeCheckIcon,
+  CalendarClockIcon,
   CircleAlertIcon,
   CircleCheckIcon,
+  HandIcon,
+  LayersIcon,
+  type LucideIcon,
+  MessageCircleQuestionMarkIcon,
   RadioIcon,
   RefreshCwIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  TagIcon,
+  Undo2Icon,
+  UserRoundCheckIcon,
   UserRoundIcon,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { NeedsResponseBadge } from "@/components/NeedsResponseBadge";
 import { getCurrentUserId } from "@/lib/identity";
 import { isServerRestartError } from "@/lib/serverRestart";
 import type { TicketLabel, TicketShipStatus, TicketWaitingOn } from "@/lib/projectTicketsApi";
 import { cn } from "@/lib/utils";
 
+import { untilLabel } from "./ticketStall";
 import { needsWhom, type NeedsWhom } from "./ticketWaitingOn";
 
 export { TicketStageIcon } from "./TicketStageAppearance";
@@ -44,42 +55,15 @@ export function TicketLabels({
   const labels = allLabels.filter(
     (label) =>
       !(whom === null && label.key === "needs-human") &&
-      // A card leaves out the ticket's classification; the panel still lists it.
-      !(compact && label.key === KIND_LABEL_KEY),
-  );
-  const leading = (key: string) => key === "needs-human" || key === ASSIGNEE_LABEL_KEY;
-  const hasVerified = labels.some(
-    (label) => label.key === VERIFIED_LABEL_KEY && isGateLabel(label),
-  );
-  const ordered = keepGatesTogether(
-    compact
-      ? [
-          ...labels.filter((label) => label.key === "needs-human"),
-          ...labels.filter((label) => label.key === ASSIGNEE_LABEL_KEY),
-          // A card's one gate chip: verified (green, or amber when stale) stands for both.
-          ...labels.filter(
-            (label) => !leading(label.key) && !(hasVerified && label.key === APPROVED_LABEL_KEY),
-          ),
-        ]
-      : labels,
+      // A card leaves out the ticket's classification and assignee; the panel still lists them.
+      !(compact && (label.key === KIND_LABEL_KEY || label.key === ASSIGNEE_LABEL_KEY)),
   );
   const approvedSha = labels.find((label) => label.key === APPROVED_LABEL_KEY)?.value ?? null;
-  const visible = compact ? ordered.slice(0, 2) : ordered;
-  const hiddenCount = ordered.length - visible.length;
-  // Nothing left to show (a card whose only label is its kind): no empty row to leave a gap.
-  if (visible.length === 0) return null;
+  if (compact) return <CardLabelIcons labels={labels} whom={whom} approvedSha={approvedSha} />;
+  if (labels.length === 0) return null;
   return (
-    <div
-      className={cn(
-        "flex min-w-0 gap-1.5",
-        // Cards keep one row: chips shrink and truncate so the row never leaves the card.
-        compact
-          ? "items-center [&>[data-slot=badge]]:min-w-11 [&>[data-slot=badge]]:shrink [&>[data-slot=badge]~[data-slot=badge]]:shrink-[2]"
-          : "flex-wrap",
-        className,
-      )}
-    >
-      {visible.map((label) =>
+    <div className={cn("flex min-w-0 flex-wrap gap-1.5", className)}>
+      {keepGatesTogether(labels).map((label) =>
         label.key === "needs-human" ? (
           <NeedsWhomBadge key={label.key} whom={whom} question={label.value || undefined} />
         ) : label.key === ASSIGNEE_LABEL_KEY && label.value ? (
@@ -89,22 +73,246 @@ export function TicketLabels({
             key={label.key}
             label={label}
             approvedSha={approvedSha}
-            compact={compact}
             commitBase={commitBase}
           />
         ) : (
-          <TicketLabelBadge key={label.key} label={label} compact={compact} />
+          <TicketLabelBadge key={label.key} label={label} />
         ),
       )}
-      {hiddenCount > 0 && (
-        <span
-          className="shrink-0 text-xs text-muted-foreground tabular-nums"
-          aria-label={`${hiddenCount} more ${hiddenCount === 1 ? "label" : "labels"}`}
-        >
-          +{hiddenCount}
-        </span>
-      )}
     </div>
+  );
+}
+
+/** A card shows at most this many label chips; past it, the last one is a "+N". */
+const CARD_LABEL_CHIPS = 4;
+
+interface CardLabel {
+  key: string;
+  Icon: LucideIcon;
+  tone: "muted" | "success" | "warning" | "you";
+  /** The tooltip, and the icon's accessible name. */
+  description: string;
+  testId?: string;
+}
+
+const CARD_LABEL_TONES: Record<CardLabel["tone"], string> = {
+  muted: "bg-muted/60 text-muted-foreground",
+  success: "border border-success/40 bg-success/10 text-success",
+  warning: "border border-warning/50 bg-warning/10 text-warning",
+  you: "needs-you-tag",
+};
+
+const CARD_SIGN_OFFS: Record<string, string> = {
+  "product-ok": "Product approval",
+  "owner-ok": "Owner approval",
+  "push-ok": "Push approval",
+};
+
+function withDetail(name: string, detail: string | null | undefined): string {
+  const text = detail?.trim();
+  return text ? `${name}: ${text}` : name;
+}
+
+/** What one label looks like as a card icon, and what its tooltip says. */
+function cardLabel(label: TicketLabel, whom: NeedsWhom, approvedSha: string | null): CardLabel {
+  const { key, value } = label;
+  if (key === "needs-human") {
+    if (whom?.kind === "you")
+      return {
+        key,
+        Icon: HandIcon,
+        tone: "you",
+        description: withDetail("Needs your input", value),
+        testId: "needs-you",
+      };
+    return {
+      key,
+      Icon: MessageCircleQuestionMarkIcon,
+      tone: "muted",
+      description: withDetail(whom?.kind === "other" ? whom.title : "Needs response", value),
+      testId: whom?.kind === "other" ? "needs-other" : "needs-response",
+    };
+  }
+  if (isGateLabel(label)) {
+    const short = label.value.slice(0, 7);
+    const testId = `ticket-gate-${key}`;
+    if (key === APPROVED_LABEL_KEY)
+      return {
+        key,
+        Icon: CircleCheckIcon,
+        tone: "muted",
+        description: `Reviewed and approved at commit ${short}`,
+        testId,
+      };
+    // Verification is for one commit; a newer approval means it no longer covers the head.
+    return approvedSha !== null && approvedSha !== label.value
+      ? {
+          key,
+          Icon: BadgeCheckIcon,
+          tone: "warning",
+          description: `Verified at commit ${short}, not the approved ${approvedSha.slice(0, 7)}`,
+          testId,
+        }
+      : {
+          key,
+          Icon: BadgeCheckIcon,
+          tone: "success",
+          description: `Verified at commit ${short}`,
+          testId,
+        };
+  }
+  if (key === "risk")
+    return { key, Icon: ShieldAlertIcon, tone: "muted", description: withDetail("Risk", value) };
+  if (key === "risk-ok")
+    return {
+      key,
+      Icon: ShieldCheckIcon,
+      tone: "muted",
+      description: withDetail("Risk approval", value),
+    };
+  if (key in CARD_SIGN_OFFS)
+    return {
+      key,
+      Icon: UserRoundCheckIcon,
+      tone: "muted",
+      description: withDetail(CARD_SIGN_OFFS[key], value),
+    };
+  if (key === "epic")
+    return { key, Icon: LayersIcon, tone: "muted", description: withDetail("Epic", value) };
+  if (key === "waiting") {
+    const wait = untilLabel(value ?? "");
+    return {
+      key,
+      Icon: CalendarClockIcon,
+      tone: "muted",
+      description: `${wait.label}: ${wait.detail}`,
+    };
+  }
+  if (key === "reverted-by")
+    return {
+      key,
+      Icon: Undo2Icon,
+      tone: "muted",
+      description: value?.trim()
+        ? `Reverted by ${FULL_SHA.test(value) ? value.slice(0, 7) : value.trim()}`
+        : "Reverted",
+    };
+  return { key, Icon: TagIcon, tone: "muted", description: withDetail(key, value) };
+}
+
+/** The card's labels as icons, most urgent first, each naming itself in a tooltip at once. */
+function CardLabelIcons({
+  labels,
+  whom,
+  approvedSha,
+}: {
+  labels: TicketLabel[];
+  whom: NeedsWhom;
+  approvedSha: string | null;
+}) {
+  const hasVerified = labels.some(
+    (label) => label.key === VERIFIED_LABEL_KEY && isGateLabel(label),
+  );
+  const rank = (label: TicketLabel) =>
+    label.key === "needs-human" ? 0 : isGateLabel(label) ? 1 : 2;
+  const items = labels
+    // One sign-off icon: verified (green, or amber when stale) stands for both.
+    .filter((label) => !(hasVerified && label.key === APPROVED_LABEL_KEY))
+    .map((label, index) => ({ label, index }))
+    .sort((a, b) => rank(a.label) - rank(b.label) || a.index - b.index)
+    .map(({ label }) => cardLabel(label, whom, approvedSha));
+  // Nothing left to show (only a kind or assignee): no empty row to leave a gap.
+  if (items.length === 0) return null;
+  const shown = items.length > CARD_LABEL_CHIPS ? CARD_LABEL_CHIPS - 1 : items.length;
+  const hidden = items.slice(shown);
+  const more = `${hidden.length} more ${hidden.length === 1 ? "label" : "labels"}`;
+  return (
+    <TooltipProvider delayDuration={0} skipDelayDuration={0}>
+      <div role="group" aria-label="Ticket labels" className="flex min-w-0 items-center gap-1.5">
+        {items.slice(0, shown).map(({ key, Icon, tone, description, testId }) => (
+          <CardLabelTooltip key={key} content={description}>
+            <span
+              role="img"
+              tabIndex={0}
+              aria-label={description}
+              data-testid={testId}
+              className={cn(
+                CARD_LABEL_CHIP_CLASS,
+                "size-5.5 justify-center",
+                CARD_LABEL_TONES[tone],
+              )}
+            >
+              <Icon aria-hidden className="size-3.5" />
+            </span>
+          </CardLabelTooltip>
+        ))}
+        {hidden.length > 0 && (
+          <CardLabelTooltip
+            content={
+              <>
+                <span className="font-medium">{more}</span>
+                <ul className="text-muted-foreground">
+                  {hidden.map(({ key, description }) => (
+                    <li key={key}>{description}</li>
+                  ))}
+                </ul>
+              </>
+            }
+            className="flex-col items-start gap-0.5"
+          >
+            <span
+              role="img"
+              tabIndex={0}
+              aria-label={`${more}: ${hidden.map(({ description }) => description).join("; ")}`}
+              data-testid="ticket-more-labels"
+              className={cn(
+                CARD_LABEL_CHIP_CLASS,
+                "px-1.5 text-xs tabular-nums",
+                CARD_LABEL_TONES.muted,
+              )}
+            >
+              +{hidden.length}
+            </span>
+          </CardLabelTooltip>
+        )}
+      </div>
+    </TooltipProvider>
+  );
+}
+
+const CARD_LABEL_CHIP_CLASS =
+  "inline-flex h-5.5 shrink-0 items-center rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring";
+
+/** The tooltip is portaled, but React still hands its events to the card's link and drag handle. */
+function stopAtTooltip(event: SyntheticEvent) {
+  event.stopPropagation();
+}
+
+function CardLabelTooltip({
+  content,
+  className,
+  children,
+}: {
+  content: ReactNode;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{children}</TooltipTrigger>
+      <TooltipContent
+        side="top"
+        collisionPadding={8}
+        className={cn(
+          "max-w-[min(18rem,var(--radix-tooltip-content-available-width))] wrap-anywhere",
+          className,
+        )}
+        onClick={stopAtTooltip}
+        onPointerDown={stopAtTooltip}
+      >
+        {content}
+      </TooltipContent>
+    </Tooltip>
   );
 }
 
@@ -146,13 +354,10 @@ function keepGatesTogether(labels: TicketLabel[]): TicketLabel[] {
 function GateShaBadge({
   label,
   approvedSha,
-  compact,
   commitBase,
 }: {
   label: TicketLabel & { value: string };
   approvedSha: string | null;
-  /** On a card the icon names the gate; the key and the mismatch note move to the tooltip. */
-  compact: boolean;
   /** The commit URL prefix once the commit is upstream, else null for a plain SHA. */
   commitBase: string | null;
 }) {
@@ -162,9 +367,7 @@ function GateShaBadge({
   const Icon = verified ? BadgeCheckIcon : CircleCheckIcon;
   const description = stale
     ? `verified ${label.value}, not the approved ${approvedSha}`
-    : compact
-      ? `${verified ? "Verified" : "Reviewed and approved"} at commit ${label.value.slice(0, 7)}`
-      : `${label.key} ${label.value}`;
+    : `${label.key} ${label.value}`;
   return (
     <Badge
       variant="outline"
@@ -179,36 +382,23 @@ function GateShaBadge({
       )}
     >
       <Icon aria-hidden className="size-3 shrink-0" />
-      {compact ? (
-        // On a card the sign-off reads in words; the commit is in the tooltip.
-        verified ? (
-          "Verified"
-        ) : (
-          "Reviewed"
-        )
+      {label.key}
+      {/* Before it's merged the commit isn't upstream yet, so a link there would 404. */}
+      {commitBase && !stale ? (
+        <a
+          href={`${commitBase}${label.value}`}
+          target="_blank"
+          rel="noreferrer"
+          title="Open this commit on GitHub"
+          aria-label={`Open commit ${label.value.slice(0, 7)} on GitHub`}
+          className="rounded-sm font-mono text-[0.6875rem] tracking-tight underline decoration-current/40 underline-offset-2 hover:decoration-current focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          {label.value.slice(0, 7)}
+        </a>
       ) : (
-        <>
-          {label.key}
-          {/* Before it's merged the commit isn't upstream yet, so a link there would 404. */}
-          {commitBase && !stale ? (
-            <a
-              href={`${commitBase}${label.value}`}
-              target="_blank"
-              rel="noreferrer"
-              title="Open this commit on GitHub"
-              aria-label={`Open commit ${label.value.slice(0, 7)} on GitHub`}
-              className="rounded-sm font-mono text-[0.6875rem] tracking-tight underline decoration-current/40 underline-offset-2 hover:decoration-current focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-            >
-              {label.value.slice(0, 7)}
-            </a>
-          ) : (
-            <span className="font-mono text-[0.6875rem] tracking-tight">
-              {label.value.slice(0, 7)}
-            </span>
-          )}
-          {stale && <span className="font-normal">≠ approved</span>}
-        </>
+        <span className="font-mono text-[0.6875rem] tracking-tight">{label.value.slice(0, 7)}</span>
       )}
+      {stale && <span className="font-normal">≠ approved</span>}
     </Badge>
   );
 }
@@ -259,42 +449,15 @@ function AssigneeBadge({ name }: { name: string }) {
   );
 }
 
-function TicketLabelBadge({ label, compact }: { label: TicketLabel; compact: boolean }) {
-  const descriptionId = useId();
-  const labelText = `${label.key}${label.value ? `: ${label.value}` : ""}`;
-  const badge = (
+function TicketLabelBadge({ label }: { label: TicketLabel }) {
+  return (
     <Badge
       variant="secondary"
-      title={compact ? undefined : label.value || undefined}
-      tabIndex={compact ? 0 : undefined}
-      aria-describedby={compact ? descriptionId : undefined}
-      className={
-        compact
-          ? "h-5 min-w-0 max-w-36 shrink cursor-help rounded-md bg-muted/60 px-1.5 py-0 text-xs font-normal text-muted-foreground outline-none focus-visible:ring-1"
-          : "h-auto min-h-5 max-w-full whitespace-normal text-left wrap-anywhere"
-      }
+      title={label.value || undefined}
+      className="h-auto min-h-5 max-w-full whitespace-normal text-left wrap-anywhere"
     >
-      <span className={compact ? "truncate" : undefined}>{labelText}</span>
+      {`${label.key}${label.value ? `: ${label.value}` : ""}`}
     </Badge>
-  );
-  if (!compact) return badge;
-  return (
-    <HoverCard openDelay={150} closeDelay={100}>
-      <HoverCardTrigger asChild>{badge}</HoverCardTrigger>
-      <HoverCardContent
-        id={descriptionId}
-        side="bottom"
-        align="start"
-        sideOffset={8}
-        collisionPadding={8}
-        className="max-h-(--radix-hover-card-content-available-height) w-fit max-w-[min(18rem,var(--radix-hover-card-content-available-width))] overflow-y-auto whitespace-pre-wrap wrap-anywhere text-sm"
-        onClick={(event) => event.stopPropagation()}
-        onMouseDown={(event) => event.stopPropagation()}
-        onTouchStart={(event) => event.stopPropagation()}
-      >
-        {labelText}
-      </HoverCardContent>
-    </HoverCard>
   );
 }
 

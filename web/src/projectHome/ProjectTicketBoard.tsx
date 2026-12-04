@@ -1299,9 +1299,12 @@ function TicketCardContent({
   const showDone = playful && delivered && isRecentlyFinishedForViewer(ticket, now.getTime());
   const isNew = useContext(NewTicketContext)(ticket);
   const needsYourInput = needsWhom(ticket.waiting_on, getCurrentUserId())?.kind === "you";
-  const cardLabels = needsYourInput
-    ? ticket.labels.filter((label) => label.key !== "needs-human")
-    : ticket.labels;
+  // The hand by the number says "Needs you", and the footer's hourglass a planned wait.
+  const plannedWait = ticket.wait?.kind === "until";
+  const cardLabels = ticket.labels.filter(
+    (label) =>
+      !(needsYourInput && label.key === "needs-human") && !(plannedWait && label.key === "waiting"),
+  );
   return (
     <>
       <div className="flex items-start gap-2">

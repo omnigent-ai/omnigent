@@ -3,12 +3,18 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { getCurrentUserId } from "@/lib/identity";
-import { absoluteTime, relativeTime } from "@/lib/relativeTime";
+import { relativeTime } from "@/lib/relativeTime";
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
 import { cn } from "@/lib/utils";
 import { useProjectRecord } from "./useProjectAgentSession";
 import { useTicketActions } from "./useProjectTickets";
-import { routerLabel, ticketStalled, waitTooLong, wakeRouterComment } from "./ticketStall";
+import {
+  routerLabel,
+  ticketStalled,
+  untilLabel,
+  waitTooLong,
+  wakeRouterComment,
+} from "./ticketStall";
 import { needsWhom } from "./ticketWaitingOn";
 
 /**
@@ -24,14 +30,6 @@ export type CardStatus =
       waitingOn?: string;
     }
   | { kind: "waiting"; label: string; detail: string };
-
-/** "Waiting until Nov 27, 10:00 AM" from a `waiting` label's "<ISO time> <note>". */
-function untilLabel(value: string): { label: string; detail: string } {
-  const [when = "", ...note] = value.trim().split(/\s+/);
-  const at = Date.parse(when);
-  const label = Number.isFinite(at) ? `Waiting until ${absoluteTime(at)}` : "Waiting";
-  return { label, detail: note.join(" ") || "A planned wait; the work picks up then." };
-}
 
 /** What the wait is for, as the card names it, and why it usually takes a while. */
 function waitText(

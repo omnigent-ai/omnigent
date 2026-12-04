@@ -539,22 +539,28 @@ describe("Project ticket board", () => {
     expect(
       await screen.findByRole("link", { name: "Open ticket: Ship the board" }),
     ).toHaveAttribute("href", "/?ticket=ticket");
-    expect(screen.getByText("Needs response")).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "Needs response: approval" })).toBeInTheDocument();
     expect(screen.queryByText("Created the ticket")).toBeNull();
     expect(screen.queryByRole("searchbox")).toBeNull();
     expect(screen.queryByRole("combobox")).toBeNull();
   });
 
   it.each([false, true])(
-    "reveals compact card labels on hover and focus and keeps detail labels complete (needs response=%s)",
+    "shows card labels as icons named at once on hover and focus, and keeps detail labels complete (needs response=%s)",
     async (needsResponse) => {
       ticket.labels = [
         { key: "source", value: "ISSUE-123" },
         { key: "status", value: "Waiting for the investigation to finish" },
-        // A plain label: an `assignee` label renders as a person chip instead.
+        { key: "assignee", value: "PM" },
         { key: "area", value: "Board" },
-        ...(needsResponse ? [{ key: "needs-human", value: "approval" }] : []),
+        ...(needsResponse
+          ? [
+              { key: "needs-human", value: "approval" },
+              { key: "epic", value: "Polish" },
+            ]
+          : []),
       ];
+      const user = userEvent.setup();
       const { rerender } = renderBoard(
         <>
           <ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />
@@ -562,46 +568,52 @@ describe("Project ticket board", () => {
         </>,
       );
       const card = await screen.findByRole("link", { name: "Open ticket: Ship the board" });
-      const source = within(card).getByText("source: ISSUE-123");
-      const badge = source.closest('[data-slot="hover-card-trigger"]')!;
-      expect(source).toHaveClass("truncate");
-      expect(badge).toHaveClass("text-xs", "rounded-md", "shrink");
-      expect(badge.parentElement).not.toHaveClass("flex-wrap");
-      expect(
-        within(card).getByLabelText(needsResponse ? "2 more labels" : "1 more label"),
-      ).toHaveTextContent(needsResponse ? "+2" : "+1");
-      expect(within(card).queryByText("area: Board")).toBeNull();
-      if (needsResponse) {
-        expect(within(card).getByText("Needs response")).toHaveClass("bg-tag-pink");
-        expect(badge.parentElement?.firstElementChild).toHaveTextContent("Needs response");
-        expect(within(card).queryByText(/status:/)).toBeNull();
-      } else {
-        expect(within(card).getByText(/status:/)).toHaveClass("truncate");
+      const strip = within(card).getByRole("group", { name: "Ticket labels" });
+      const icons = within(strip).getAllByRole("img");
+      // The assignee stays in the details; the ask leads, and past four chips a "+N" lists the rest.
+      expect(icons.map((icon) => icon.getAttribute("aria-label"))).toEqual(
+        needsResponse
+          ? [
+              "Needs response: approval",
+              "source: ISSUE-123",
+              "status: Waiting for the investigation to finish",
+              "2 more labels: area: Board; Epic: Polish",
+            ]
+          : ["source: ISSUE-123", "status: Waiting for the investigation to finish", "area: Board"],
+      );
+      expect(within(card).queryByText(/PM/)).toBeNull();
+      for (const icon of icons) {
+        expect(icon).toHaveAttribute("tabindex", "0");
+        expect(icon).not.toHaveAttribute("title");
+        expect(icon.closest("a")).toBe(card);
       }
 
-      const triggers = card.querySelectorAll('[data-slot="hover-card-trigger"]');
-      expect(triggers).toHaveLength(needsResponse ? 1 : 2);
-      const trigger = triggers[needsResponse ? 0 : 1];
-      const label = trigger.textContent!;
-      const contentSelector = { selector: '[data-slot="hover-card-content"]' };
-      expect(trigger).toHaveAttribute("tabindex", "0");
-      expect(trigger).not.toHaveAttribute("title");
-      expect(trigger.closest("a")).toBe(card);
-      expect(screen.queryByText(label, contentSelector)).toBeNull();
-      fireEvent.pointerEnter(trigger, { pointerType: "mouse" });
-      const content = await screen.findByText(label, contentSelector);
-      expect(content).toHaveClass("bg-popover", "shadow-menu", "wrap-anywhere");
-      expect(content).toHaveAttribute("id", trigger.getAttribute("aria-describedby"));
-      expect(card).not.toContainElement(content);
+      const status = icons[needsResponse ? 2 : 1];
+      await user.hover(status);
+      const tooltip = await screen.findByRole("tooltip");
+      expect(tooltip).toHaveTextContent("status: Waiting for the investigation to finish");
+      expect(card).not.toContainElement(tooltip);
+      const content = document.querySelector('[data-slot="tooltip-content"]')!;
       fireEvent.click(content);
       expect(screen.getByLabelText("Current location")).toBeEmptyDOMElement();
-      fireEvent.pointerLeave(trigger, { pointerType: "mouse" });
-      await waitFor(() => expect(screen.queryByText(label, contentSelector)).toBeNull());
-      fireEvent.focus(trigger);
-      expect(await screen.findByText(label, contentSelector)).toBeInTheDocument();
-      fireEvent.blur(trigger);
-      await waitFor(() => expect(screen.queryByText(label, contentSelector)).toBeNull());
-      fireEvent.click(source);
+      // The tooltip stays while the pointer moves onto it; Escape dismisses it.
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+      await user.unhover(status);
+      fireEvent.focus(icons[0]);
+      expect(await screen.findByRole("tooltip")).toHaveTextContent(
+        needsResponse ? "Needs response: approval" : "source: ISSUE-123",
+      );
+      fireEvent.blur(icons[0]);
+      await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+      if (needsResponse) {
+        fireEvent.focus(icons[3]);
+        expect(await screen.findByRole("tooltip")).toHaveTextContent(
+          "2 more labelsarea: BoardEpic: Polish",
+        );
+        fireEvent.blur(icons[3]);
+      }
+      fireEvent.click(status);
       expect(screen.getByLabelText("Current location")).toHaveTextContent("?ticket=ticket");
 
       rerender(
@@ -613,6 +625,7 @@ describe("Project ticket board", () => {
         />,
       );
       expect(await screen.findByText("area: Board")).toBeInTheDocument();
+      expect(screen.getByTestId("ticket-assignee")).toHaveTextContent("PM");
       expect(screen.getByText("source: ISSUE-123")).not.toHaveClass("truncate");
       expect(screen.getByText("status: Waiting for the investigation to finish")).not.toHaveClass(
         "truncate",
@@ -621,6 +634,23 @@ describe("Project ticket board", () => {
       expect(api.updateTicket).not.toHaveBeenCalled();
     },
   );
+
+  it("leaves a planned wait to the card's hourglass instead of repeating it as a label", async () => {
+    ticket.labels = [
+      { key: "waiting", value: "2026-12-06T10:00:00Z release is out" },
+      { key: "risk", value: "perf" },
+    ];
+    ticket.wait = { kind: "until", on: ["2026-12-06T10:00:00Z release is out"] };
+    renderBoard(<ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />);
+    const card = await screen.findByRole("link", { name: "Open ticket: Ship the board" });
+    const strip = within(card).getByRole("group", { name: "Ticket labels" });
+    expect(
+      within(strip)
+        .getAllByRole("img")
+        .map((icon) => icon.getAttribute("aria-label")),
+    ).toEqual(["Risk: perf"]);
+    expect(screen.getByTestId("ticket-waiting")).toBeInTheDocument();
+  });
 
   it.each(["Moved to Review", "Updated the ticket", "Related to Other work", "Created the ticket"])(
     "leaves the board's own event line off the card: %s",
@@ -999,7 +1029,9 @@ describe("Project ticket board", () => {
     expect(
       await within(investigating).findByRole("link", { name: "Open ticket: Ship the board" }),
     ).toBeInTheDocument();
-    expect(within(investigating).getByText("Needs response")).toBeInTheDocument();
+    expect(
+      within(investigating).getByRole("img", { name: "Needs response: approval" }),
+    ).toBeInTheDocument();
     expect(api.listTickets).toHaveBeenCalledWith("project", {
       stage_id: "investigating",
       after: undefined,
@@ -1030,7 +1062,7 @@ describe("Project ticket board", () => {
       const card = await screen.findByRole("link", { name: "Open ticket: Ship the board" });
       expect(within(card).getByRole("img", { name: "Running" })).toBeInTheDocument();
       expect(within(card).getByTestId("running-dot")).toBeInTheDocument();
-      expect(within(card).getByText("Needs response")).toBeInTheDocument();
+      expect(within(card).getByRole("img", { name: /^Needs response/ })).toBeInTheDocument();
       expect(card).toHaveAttribute("href", "/?ticket=ticket");
       expect(
         within(screen.getByRole("link", { name: "Open ticket: Other work" })).queryByRole("img", {
@@ -1042,7 +1074,7 @@ describe("Project ticket board", () => {
         client.refetchQueries({ queryKey: ["project-tickets", "project", "board"] }),
       );
       await waitFor(() => expect(within(card).queryByRole("img", { name: "Running" })).toBeNull());
-      expect(within(card).getByText("Needs response")).toBeInTheDocument();
+      expect(within(card).getByRole("img", { name: /^Needs response/ })).toBeInTheDocument();
       ticket = { ...ticket, has_running_agents: true };
       await act(async () =>
         client.refetchQueries({ queryKey: ["project-tickets", "project", "board"] }),

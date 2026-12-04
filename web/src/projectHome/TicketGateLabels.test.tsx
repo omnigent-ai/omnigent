@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { githubCommitBase, TicketLabels } from "./TicketControls";
 import { blockedCount, blockingLabel } from "./TicketShipBlocker";
@@ -144,22 +144,42 @@ describe("gate labels on a card", () => {
       />,
     );
     expect(screen.queryByTestId("ticket-gate-approved")).toBeNull();
-    // A card says it in words; the commit moves to the tooltip.
+    // A card shows the icon; its name and tooltip carry the commit.
     const verified = screen.getByTestId("ticket-gate-verified");
-    expect(verified).toHaveTextContent(/^Verified$/);
-    expect(verified).toHaveAttribute("title", "Verified at commit 6f3cdf4");
+    expect(verified).toHaveAccessibleName("Verified at commit 6f3cdf4");
+    expect(verified).toHaveClass("text-success");
     // The ticket's classification is left off cards.
-    expect(screen.queryByText(/kind/)).toBeNull();
+    expect(screen.queryByLabelText(/kind/)).toBeNull();
     expect(screen.queryByLabelText(/more label/)).toBeNull();
+  });
+
+  it("turns amber when the verification is for an older commit", () => {
+    render(
+      <TicketLabels
+        compact
+        labels={[
+          { key: "approved", value: APPROVED },
+          { key: "verified", value: OLDER },
+        ]}
+      />,
+    );
+    const verified = screen.getByTestId("ticket-gate-verified");
+    expect(verified).toHaveAccessibleName(
+      `Verified at commit ${OLDER.slice(0, 7)}, not the approved 6f3cdf4`,
+    );
+    expect(verified).toHaveClass("text-warning");
   });
 });
 
 describe("an approval on a card", () => {
-  it("reads Reviewed, with the commit in the tooltip", () => {
+  it("names the approval and its commit in a tooltip shown on focus", async () => {
     render(<TicketLabels compact labels={[{ key: "approved", value: APPROVED }]} />);
     const approved = screen.getByTestId("ticket-gate-approved");
-    expect(approved).toHaveTextContent(/^Reviewed$/);
-    expect(approved).toHaveAttribute("title", "Reviewed and approved at commit 6f3cdf4");
+    expect(approved).toHaveAccessibleName("Reviewed and approved at commit 6f3cdf4");
+    fireEvent.focus(approved);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Reviewed and approved at commit 6f3cdf4",
+    );
   });
 
   it("renders no empty row on a card whose only label is its kind", () => {
@@ -215,5 +235,62 @@ describe("ship blocker panel copy", () => {
     const unverified = { ...prefix, tickets: [{ ticket_id: "t1", verified: false }] };
     expect(blockingNextStep(unverified, "t1")).toBe(BLOCKING_NEXT_STEP);
     expect(blockingNextStep({ ...prefix, tickets: undefined }, "t1")).toBe(BLOCKING_NEXT_STEP);
+  });
+});
+
+describe("label icons on a card", () => {
+  it("names each kind of label in words, and lists what +N hides", async () => {
+    render(
+      <TicketLabels
+        compact
+        labels={[
+          { key: "risk", value: "data: rewrites rows" },
+          { key: "epic", value: "Spaces" },
+          { key: "product-ok", value: "Ann" },
+          { key: "waiting", value: "2026-12-06T10:00:00Z release is out" },
+          { key: "reverted-by", value: OLDER },
+          { key: "area", value: null },
+        ]}
+      />,
+    );
+    const names = screen.getAllByRole("img").map((icon) => icon.getAttribute("aria-label"));
+    expect(names.slice(0, 3)).toEqual([
+      "Risk: data: rewrites rows",
+      "Epic: Spaces",
+      "Product approval: Ann",
+    ]);
+    expect(names[3]).toMatch(
+      new RegExp(
+        `^3 more labels: Waiting until .+: release is out; Reverted by ${OLDER.slice(0, 7)}; area$`,
+      ),
+    );
+    const more = screen.getByTestId("ticket-more-labels");
+    expect(more).toHaveTextContent(/^\+3$/);
+    fireEvent.focus(more);
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip).toHaveTextContent("3 more labels");
+    expect(tooltip).toHaveTextContent(`Reverted by ${OLDER.slice(0, 7)}`);
+  });
+
+  it("shows all four when four fit, with no +N", () => {
+    render(
+      <TicketLabels
+        compact
+        labels={[
+          { key: "assignee", value: "PM" },
+          { key: "a", value: "1" },
+          { key: "b", value: "2" },
+          { key: "c", value: "3" },
+          { key: "d", value: "4" },
+        ]}
+      />,
+    );
+    expect(screen.getAllByRole("img").map((icon) => icon.getAttribute("aria-label"))).toEqual([
+      "a: 1",
+      "b: 2",
+      "c: 3",
+      "d: 4",
+    ]);
+    expect(screen.queryByTestId("ticket-more-labels")).toBeNull();
   });
 });
