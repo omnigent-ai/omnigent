@@ -117,7 +117,7 @@ class ProfileAssistantSessions:
 
 def set_assistant_label(conversations: ConversationStore, session_id: str, owner: str) -> None:
     """Write Otto's server-owned label on *session_id*. Every label write goes through here."""
-    conversations.set_labels(session_id, {ASSISTANT_LABEL_KEY: owner})
+    conversations.set_labels(session_id, {ASSISTANT_LABEL_KEY: owner}, server_owned=True)
 
 
 def assistant_sessions(app: Any) -> AssistantSessions:

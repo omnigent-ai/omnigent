@@ -16,7 +16,7 @@ from omnigent.server.app import _tar_gz_dir
 from omnigent.server.assistant_sessions import ASSISTANT_AGENT_NAME
 from omnigent.server.bundles import bundle_without_tool_groups
 from omnigent.spec import load
-from omnigent.spec.types import Phase, ToolGroupsConfig
+from omnigent.spec.types import FunctionPolicySpec, Phase, ToolGroupsConfig
 from omnigent.tools.builtins.spaces import SPACE_TOOL_NAMES
 
 _BUNDLE = Path(__file__).parents[2] / "omnigent" / "resources" / "assistant" / "bundle"
@@ -89,14 +89,16 @@ async def test_bundle_denies_the_file_and_space_tools(tool: str) -> None:
 def test_every_guardrail_policy_fires_only_on_the_tool_phase() -> None:
     # A request-phase ASK would refuse every hidden wake, since no one is there to answer it.
     spec = load(_BUNDLE)
-    assert spec.guardrails.policies
+    assert spec.guardrails is not None and spec.guardrails.policies
 
     for policy in spec.guardrails.policies:
         if policy.on is not None:
             phases = {selector.phase for selector in policy.on}
         else:
             # A function policy names its phases in its arguments; without them it fires on all.
-            phases = {Phase(name) for name in policy.function.arguments.get("on_phases") or []}
+            assert isinstance(policy, FunctionPolicySpec) and policy.function is not None
+            arguments = policy.function.arguments or {}
+            phases = {Phase(name) for name in arguments.get("on_phases") or []}
         assert phases == {Phase.TOOL_CALL}, policy.name
 
 

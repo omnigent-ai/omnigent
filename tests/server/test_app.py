@@ -28,6 +28,7 @@ from omnigent.native.native_coding_agents import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import app as server_app
 from omnigent.server.app import DEFAULT_HOST_INSTALL_SPEC
+from omnigent.server.assistant_sessions import ASSISTANT_AGENT_NAME
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME
 from omnigent.server.seeded_agents import SEEDED_AGENTS_ENV
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -2543,9 +2544,9 @@ def test_ensure_default_agents_allowlist_recognizes_every_packaged_name(
     assert "maestro" not in packaged
 
     def seeded() -> set[str]:
-        # The proactive agent is seeded outside the allowlist and never listed.
+        # The proactive and assistant agents are seeded outside the allowlist and never listed.
         rows = seed_stores.agent_store.list(limit=200).data
-        return {a.name for a in rows} - {PROACTIVE_AGENT_NAME}
+        return {a.name for a in rows} - {PROACTIVE_AGENT_NAME, ASSISTANT_AGENT_NAME}
 
     assert seeded() <= packaged
     assert seed_stores.agent_store.get_by_name("maestro") is None

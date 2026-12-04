@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel, ConfigDict, StrictStr
@@ -17,11 +17,14 @@ from omnigent.entities.conversation import Conversation, ConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.assistant_provisioning import AssistantStart, ensure_assistant_session
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.needs_you import NEEDS_YOU_LIMIT_DEFAULT, read_needs_you
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.routes.sessions import SessionLiveness
+from omnigent.stores import ProjectStore
 from omnigent.stores.assistant_profile_store import AssistantProfileStore
 from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.project_ticket_store import ProjectTicketStore
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 # The chat's newest assistant message is found within this many pages of messages.
@@ -44,8 +47,10 @@ class AssistantStatus(BaseModel):
     :param offline_reason: A short reason when ``state`` is ``offline``.
     :param needs_you_count: Items that need the person. ``0`` until the needs-you read is served.
     :param unread: Whether Otto has posted output after the person's last-seen position.
-    :param unread_preview: The first line of Otto's newest unread assistant message, as
-        plain text capped at 140 characters; ``None`` when ``unread`` is false.
+    :param unread_item_id: The id of Otto's newest unread assistant message, in the id
+        space ``POST /v1/assistant/seen`` takes; ``None`` when ``unread`` is false.
+    :param unread_preview: The first line of that message, as plain text capped at 140
+        characters; ``None`` when ``unread`` is false.
     :param first_run: Whether Otto's session has no messages yet.
     """
 
@@ -54,6 +59,7 @@ class AssistantStatus(BaseModel):
     offline_reason: str | None
     needs_you_count: int
     unread: bool
+    unread_item_id: str | None
     unread_preview: str | None
     first_run: bool
 
@@ -116,10 +122,10 @@ def _first_line(item: ConversationItem) -> str:
     return (lines[0] if lines else "")[:_PREVIEW_MAX_CHARS]
 
 
-def _unread_preview(
+def _unread_item(
     conversations: ConversationStore, session_id: str, last_seen: int
-) -> str | None:
-    """The preview of Otto's newest assistant message, when it sits at or after *last_seen*."""
+) -> ConversationItem | None:
+    """Otto's newest assistant message, when it sits at or after *last_seen*."""
     item = _newest_assistant_item(conversations, session_id)
     if item is None:
         return None
@@ -127,13 +133,15 @@ def _unread_preview(
     boundary = conversations.transcript_boundary_after_item(session_id, item.id)
     if boundary is None or boundary <= last_seen:
         return None
-    return _first_line(item)
+    return item
 
 
 def create_assistant_router(
     *,
     conversations: ConversationStore,
     profiles: AssistantProfileStore,
+    project_store: ProjectStore | None,
+    ticket_store: ProjectTicketStore | None,
     auth_provider: AuthProvider | None,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]],
 ) -> APIRouter:
@@ -141,6 +149,8 @@ def create_assistant_router(
 
     :param conversations: Reads Otto's session, its messages and its label.
     :param profiles: The per-person bindings and the seen position.
+    :param project_store: Projects the needs-you read covers; ``None`` counts nothing.
+    :param ticket_store: Tickets the needs-you read covers; ``None`` counts nothing.
     :param auth_provider: Auth provider; ``None`` when auth is off.
     :param liveness_lookup: Resolves runner and host reachability for sessions.
     """
@@ -154,32 +164,47 @@ def create_assistant_router(
             )
         return require_user(request, auth_provider)
 
-    def _no_session(state: OttoState, reason: str | None) -> AssistantStatus:
+    def _no_session(state: OttoState, reason: str | None, needs_you_count: int) -> AssistantStatus:
         return AssistantStatus(
             session_id=None,
             state=state,
             offline_reason=reason,
-            needs_you_count=0,
+            needs_you_count=needs_you_count,
             unread=False,
+            unread_item_id=None,
             unread_preview=None,
             first_run=True,
         )
 
-    def _status(session_id: str, owner: str) -> AssistantStatus:
+    def _needs_you_count(user_id: str | None, factory: Any) -> int:
+        if project_store is None or ticket_store is None:
+            return 0
+        page = read_needs_you(
+            user_id,
+            project_store=project_store,
+            ticket_store=ticket_store,
+            conversation_store=conversations,
+            factory=factory,
+            limit=NEEDS_YOU_LIMIT_DEFAULT,
+        )
+        return len(page.items)
+
+    def _status(session_id: str, owner: str, needs_you_count: int) -> AssistantStatus:
         conversation = conversations.get_conversation(session_id)
         if conversation is None:
-            return _no_session("offline", _SESSION_MISSING_REASON)
+            return _no_session("offline", _SESSION_MISSING_REASON, needs_you_count)
         state, reason = _state_for(conversation, liveness_lookup([session_id])[session_id])
         profile = profiles.get(owner)
         last_seen = profile.last_seen_position if profile is not None else 0
-        preview = _unread_preview(conversations, session_id, last_seen)
+        unread_item = _unread_item(conversations, session_id, last_seen)
         return AssistantStatus(
             session_id=session_id,
             state=state,
             offline_reason=reason,
-            needs_you_count=0,
-            unread=preview is not None,
-            unread_preview=preview,
+            needs_you_count=needs_you_count,
+            unread=unread_item is not None,
+            unread_item_id=unread_item.id if unread_item is not None else None,
+            unread_preview=_first_line(unread_item) if unread_item is not None else None,
             first_run=not conversations.list_items(session_id, limit=1, type="message").data,
         )
 
@@ -201,10 +226,13 @@ def create_assistant_router(
         start: AssistantStart = await ensure_assistant_session(
             request, owner, user_id=user_id, profiles=profiles, conversations=conversations
         )
+        needs_you_count = await asyncio.to_thread(
+            _needs_you_count, user_id, getattr(request.app.state, "factory", None)
+        )
         if start.session_id is None:
             state: OttoState = "offline" if start.offline_reason is not None else "starting"
-            return _no_session(state, start.offline_reason)
-        return await asyncio.to_thread(_status, start.session_id, owner)
+            return _no_session(state, start.offline_reason, needs_you_count)
+        return await asyncio.to_thread(_status, start.session_id, owner, needs_you_count)
 
     @router.post("/assistant/seen", status_code=204)
     async def mark_assistant_seen(request: Request, body: AssistantSeen) -> Response:

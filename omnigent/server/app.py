@@ -5240,6 +5240,8 @@ def create_app(
             create_assistant_router(
                 conversations=conversation_store,
                 profiles=assistant_profile_store,
+                project_store=project_store,
+                ticket_store=ticket_store,
                 auth_provider=auth_provider,
                 liveness_lookup=_bulk_session_liveness,
             ),

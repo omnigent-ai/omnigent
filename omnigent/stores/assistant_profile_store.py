@@ -40,6 +40,7 @@ class AssistantProfile:
     :param session_id: The current Otto session, or ``None`` while it is provisioned.
     :param enabled: Whether Otto is on for the person.
     :param last_seen_position: Exclusive transcript position the person has seen up to.
+    :param created_at: Unix epoch seconds of the first open; never changes afterwards.
     :param updated_at: Unix epoch seconds of the last change.
     """
 
@@ -47,6 +48,7 @@ class AssistantProfile:
     session_id: str | None
     enabled: bool
     last_seen_position: int
+    created_at: int
     updated_at: int
 
 
@@ -68,6 +70,7 @@ def _to_profile(row: SqlAssistantProfile) -> AssistantProfile:
         session_id=row.session_id,
         enabled=row.enabled,
         last_seen_position=row.last_seen_position,
+        created_at=row.created_at,
         updated_at=row.updated_at,
     )
 

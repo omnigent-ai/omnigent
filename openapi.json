@@ -796,6 +796,114 @@
         "title": "AnsweringRoleBody",
         "type": "object"
       },
+      "AssistantSeen": {
+        "additionalProperties": false,
+        "description": "Body of `POST /v1/assistant/seen`.",
+        "properties": {
+          "item_id": {
+            "description": "The newest item the chat has shown.",
+            "title": "Item Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id"
+        ],
+        "title": "AssistantSeen",
+        "type": "object"
+      },
+      "AssistantStatus": {
+        "description": "What the Otto page shows for the person.",
+        "properties": {
+          "first_run": {
+            "description": "Whether Otto's session has no messages yet.",
+            "title": "First Run",
+            "type": "boolean"
+          },
+          "needs_you_count": {
+            "description": "Items that need the person. `0` until the needs-you read is served.",
+            "format": "int64",
+            "title": "Needs You Count",
+            "type": "integer"
+          },
+          "offline_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A short reason when `state` is `offline`.",
+            "title": "Offline Reason"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Otto's session, or `None` until it can start.",
+            "title": "Session Id"
+          },
+          "state": {
+            "description": "`ready`, `starting` (provisioning or launching), `working` (a turn is running) or `offline` (the host isn't reachable).",
+            "enum": [
+              "ready",
+              "starting",
+              "working",
+              "offline"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "unread": {
+            "description": "Whether Otto has posted output after the person's last-seen position.",
+            "title": "Unread",
+            "type": "boolean"
+          },
+          "unread_item_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The id of Otto's newest unread assistant message, in the id space `POST /v1/assistant/seen` takes; `None` when `unread` is false.",
+            "title": "Unread Item Id"
+          },
+          "unread_preview": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The first line of that message, as plain text capped at 140 characters; `None` when `unread` is false.",
+            "title": "Unread Preview"
+          }
+        },
+        "required": [
+          "session_id",
+          "state",
+          "offline_reason",
+          "needs_you_count",
+          "unread",
+          "unread_item_id",
+          "unread_preview",
+          "first_run"
+        ],
+        "title": "AssistantStatus",
+        "type": "object"
+      },
       "AudienceBody": {
         "additionalProperties": false,
         "description": "Whether only project members are in the linked Slack channel.",
@@ -24077,6 +24185,27 @@
         ]
       }
     },
+    "/v1/assistant": {
+      "get": {
+        "operationId": "read_assistant_v1_assistant_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssistantStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read Assistant",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
     "/v1/assistant/needs-you": {
       "get": {
         "operationId": "get_needs_you_v1_assistant_needs_you_get",
@@ -24119,6 +24248,40 @@
           }
         },
         "summary": "Get Needs You",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
+    "/v1/assistant/seen": {
+      "post": {
+        "operationId": "mark_assistant_seen_v1_assistant_seen_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssistantSeen"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mark Assistant Seen",
         "tags": [
           "assistant"
         ]
