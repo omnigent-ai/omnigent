@@ -931,6 +931,38 @@
         "title": "AssistantSendBody",
         "type": "object"
       },
+      "AssistantSessionsArchive": {
+        "additionalProperties": false,
+        "description": "The arguments of `assistant_sessions_archive`: up to 20 sessions the owner owns.",
+        "properties": {
+          "requested_by": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By"
+          },
+          "session_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "title": "Session Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "session_ids"
+        ],
+        "title": "AssistantSessionsArchive",
+        "type": "object"
+      },
       "AssistantStatus": {
         "description": "What the Otto page shows for the person.",
         "properties": {
@@ -25087,6 +25119,49 @@
           }
         },
         "summary": "Agent Role Session Open",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
+    "/v1/assistant/agent/sessions/archive": {
+      "post": {
+        "operationId": "agent_sessions_archive_v1_assistant_agent_sessions_archive_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssistantSessionsArchive"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Agent Sessions Archive V1 Assistant Agent Sessions Archive Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Agent Sessions Archive",
         "tags": [
           "assistant"
         ]

@@ -34,6 +34,7 @@ from omnigent.server.assistant_write_limits import (
     LABEL_KEY_MAX_CHARS,
     LABEL_VALUE_MAX_CHARS,
     PROJECT_NAME_MAX_CHARS,
+    SESSIONS_ARCHIVE_MAX,
     TICKET_DESCRIPTION_MAX_CHARS,
     TICKET_LABELS_MAX,
     TICKET_TITLE_MAX_CHARS,
@@ -420,6 +421,32 @@ class AssistantRoleSessionOpenTool(_AssistantWorkspaceTool):
     )
 
 
+class AssistantSessionsArchiveTool(_AssistantWorkspaceTool):
+    """Archive up to 20 sessions the person owns. Asks first."""
+
+    tool_name = "assistant_sessions_archive"
+    tool_description = (
+        "Archive up to 20 sessions the person owns. Your own session is never archived. "
+        "The person "
+        "sees every session on a card and approves the list first. If any listed session isn't "
+        "theirs, nothing is archived. Pass requested_by when someone asked for it; it records "
+        "nothing."
+    )
+    parameters = _object(
+        {
+            "session_ids": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": SESSIONS_ARCHIVE_MAX,
+                "items": _ID,
+                "description": "The sessions' IDs.",
+            },
+            "requested_by": {"type": "string", "maxLength": REQUESTED_BY_MAX_CHARS},
+        },
+        required=("session_ids",),
+    )
+
+
 ASSISTANT_WORKSPACE_TOOLS: tuple[type[Tool], ...] = (
     AssistantOverviewTool,
     AssistantProjectReadTool,
@@ -433,6 +460,7 @@ ASSISTANT_WORKSPACE_TOOLS: tuple[type[Tool], ...] = (
     AssistantTicketCreateTool,
     AssistantTicketUpdateTool,
     AssistantRoleSessionOpenTool,
+    AssistantSessionsArchiveTool,
 )
 ASSISTANT_WORKSPACE_TOOL_NAMES: frozenset[str] = frozenset(
     tool.name() for tool in ASSISTANT_WORKSPACE_TOOLS

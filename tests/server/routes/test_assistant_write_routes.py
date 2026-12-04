@@ -631,3 +631,102 @@ async def test_otto_opens_a_role_of_a_factory_project_through_factory(
     assert response.json()["board"] == "factory"
     assert response.json()["identity_id"] == role
     assert response.json()["session_id"]
+
+
+# Session archive
+
+AGENT_ARCHIVE_PATH = "/v1/assistant/agent/sessions/archive"
+
+
+def _owned_session(writes: Writes, owner: str, title: str) -> str:
+    session = writes.app.state.test_conversations.create_conversation(title=title)
+    SqlAlchemyPermissionStore(writes.db_uri).grant(owner, session.id, LEVEL_OWNER)
+    return session.id
+
+
+def _archived(writes: Writes, session_id: str) -> bool:
+    return bool(writes.app.state.test_conversations.get_conversation(session_id).archived)
+
+
+async def test_otto_archives_every_listed_session_the_owner_owns(writes: Writes) -> None:
+    first = _owned_session(writes, ALICE, "Refund spike")
+    second = _owned_session(writes, ALICE, "Export work")
+
+    response = await writes.client.post(
+        AGENT_ARCHIVE_PATH,
+        json={"session_ids": [first, second]},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["archived"] == [first, second]
+    assert _archived(writes, first) and _archived(writes, second)
+
+
+async def test_archive_refuses_otto_s_own_session_and_archives_nothing(writes: Writes) -> None:
+    owned = _owned_session(writes, ALICE, "Refund spike")
+
+    response = await writes.client.post(
+        AGENT_ARCHIVE_PATH,
+        json={"session_ids": [owned, writes.otto]},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 403, response.text
+    assert "own session" in response.text
+    assert not _archived(writes, owned)
+    assert not _archived(writes, writes.otto)
+
+
+async def test_archive_refuses_a_session_the_owner_does_not_own_and_archives_nothing(
+    writes: Writes,
+) -> None:
+    owned = _owned_session(writes, ALICE, "Refund spike")
+    bobs = _owned_session(writes, BOB, "Bob's task")
+
+    response = await writes.client.post(
+        AGENT_ARCHIVE_PATH,
+        json={"session_ids": [owned, bobs]},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 404, response.text
+    assert not _archived(writes, owned)
+    assert not _archived(writes, bobs)
+
+
+async def test_archive_refuses_an_unknown_session(writes: Writes) -> None:
+    response = await writes.client.post(
+        AGENT_ARCHIVE_PATH,
+        json={"session_ids": ["0" * 32]},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    "session_ids",
+    [[], ["a" * 32] * 2, [f"{index:032x}" for index in range(21)]],
+)
+async def test_a_bad_archive_list_is_refused(writes: Writes, session_ids: list[str]) -> None:
+    response = await writes.client.post(
+        AGENT_ARCHIVE_PATH, json={"session_ids": session_ids}, headers=_as(ALICE, writes.otto)
+    )
+
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.parametrize("source", [None, "other"])
+async def test_a_person_or_another_session_cannot_archive_through_otto(
+    writes: Writes, source: str | None
+) -> None:
+    owned = _owned_session(writes, ALICE, "Refund spike")
+    source_id = writes.other if source == "other" else None
+
+    response = await writes.client.post(
+        AGENT_ARCHIVE_PATH, json={"session_ids": [owned]}, headers=_as(ALICE, source_id)
+    )
+
+    assert response.status_code == 403
+    assert not _archived(writes, owned)

@@ -29,16 +29,30 @@ from omnigent.server.assistant_write_limits import (
     LABEL_KEY_MAX_CHARS,
     LABEL_VALUE_MAX_CHARS,
     PROJECT_NAME_MAX_CHARS,
+    SESSIONS_ARCHIVE_MAX,
     TICKET_DESCRIPTION_MAX_CHARS,
     TICKET_LABELS_MAX,
     TICKET_TITLE_MAX_CHARS,
 )
-from omnigent.server.auth import LEVEL_MANAGE, AuthProvider
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, AuthProvider
 from omnigent.server.needs_you import factory_running_ids
+from omnigent.server.permissions import check_session_access
 from omnigent.server.project_main_session import create_initial_main_session
-from omnigent.server.routes._sessions.helpers import announce_projects_changed
-from omnigent.server.session_orchestration import require_named_source_private
+from omnigent.server.routes._sessions.helpers import (
+    _prune_session_read_state,
+    announce_projects_changed,
+)
+from omnigent.server.routes._sessions.orchestration import _spawn_archive_stop
+from omnigent.server.routes.sessions.routes_core import (
+    _require_archive_spares_source_runner,
+    _require_archive_teardown_replica,
+)
+from omnigent.server.session_orchestration import (
+    require_archive_outside_source_lineage,
+    require_named_source_private,
+)
 from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
+from omnigent.stores.conversation_store import pinned_label_key
 from omnigent.stores.project_ticket_store import ProjectTicketStore
 from omnigent.util.uuid import normalize_uuid
 
@@ -458,3 +472,100 @@ async def open_owned_role_session(
         "created": created,
         "board": "tickets",
     }
+
+
+class AssistantSessionsArchive(BaseModel):
+    """The arguments of ``assistant_sessions_archive``: up to 20 sessions the owner owns."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_ids: list[str] = Field(min_length=1, max_length=SESSIONS_ARCHIVE_MAX)
+    requested_by: str | None = Field(default=None, max_length=REQUESTED_BY_MAX_CHARS)
+
+    @field_validator("session_ids")
+    @classmethod
+    def unique_session_ids(cls, session_ids: list[str]) -> list[str]:
+        """Refuse an empty, over-long or repeated session id."""
+        if any(
+            not session_id.strip() or len(session_id) > ID_MAX_CHARS for session_id in session_ids
+        ):
+            raise ValueError("each session id must be a non-empty id")
+        normalized = [normalize_uuid(session_id.strip()) for session_id in session_ids]
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("session_ids must be unique")
+        return session_ids
+
+
+async def archive_owned_sessions(
+    request: Request,
+    user_id: str | None,
+    source_session_id: str,
+    body: AssistantSessionsArchive,
+    *,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> dict[str, Any]:
+    """Archive the listed sessions, all or none, as the person's archive does for each one.
+
+    Every session is checked first: Otto's own session, and any session the owner doesn't own, is
+    refused as not found, and then nothing is archived. Each archive then runs the same lineage,
+    runner and replica guards, prunes the session's read state, schedules its runner stop after
+    the undo grace, and clears the owner's pin.
+
+    :raises OmnigentError: ``FORBIDDEN`` for Otto's own session, ``NOT_FOUND`` for a session the
+        owner doesn't own or that doesn't exist.
+    """
+    targets = [session_id.strip() for session_id in body.session_ids]
+    if normalize_uuid(source_session_id) in {normalize_uuid(item) for item in targets}:
+        raise OmnigentError("Otto can't archive its own session", code=ErrorCode.FORBIDDEN)
+    await asyncio.to_thread(
+        _refuse_unowned_sessions,
+        targets,
+        user_id=user_id,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+    )
+    for session_id in targets:
+        await asyncio.to_thread(
+            require_archive_outside_source_lineage, request, session_id, conversation_store
+        )
+        await _require_archive_spares_source_runner(request, session_id, conversation_store)
+        await _require_archive_teardown_replica(request, session_id, conversation_store)
+    state = request.app.state
+    for session_id in targets:
+        await asyncio.to_thread(conversation_store.update_conversation, session_id, archived=True)
+        _prune_session_read_state(session_id)
+        _spawn_archive_stop(
+            normalize_uuid(session_id),
+            conversation_store,
+            getattr(state, "runner_router", None),
+            getattr(state, "host_registry", None),
+            delete_worktree=False,
+            host_store=getattr(state, "host_store", None),
+            sandbox_config=getattr(state, "sandbox_config", None),
+            host_session_recoverer=getattr(state, "host_session_recoverer", None),
+        )
+        await asyncio.to_thread(
+            conversation_store.delete_label, session_id, pinned_label_key(user_id)
+        )
+    return {
+        "object": "assistant.sessions_archive",
+        "archived": [normalize_uuid(session_id) for session_id in targets],
+    }
+
+
+def _refuse_unowned_sessions(
+    session_ids: list[str],
+    *,
+    user_id: str | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> None:
+    """Refuse the whole archive when any listed session is missing or not owned by *user_id*."""
+    for session_id in session_ids:
+        conversation = conversation_store.get_conversation(session_id)
+        owned = permission_store is not None and check_session_access(
+            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+        )
+        if conversation is None or not owned:
+            raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)

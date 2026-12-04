@@ -13,8 +13,10 @@ from fastapi import APIRouter, Depends, Request
 from omnigent.server.assistant_writes import (
     AssistantProjectCreate,
     AssistantRoleSessionOpen,
+    AssistantSessionsArchive,
     AssistantTicketCreate,
     AssistantTicketUpdate,
+    archive_owned_sessions,
     create_owned_project,
     create_owned_ticket,
     open_owned_role_session,
@@ -127,6 +129,26 @@ def create_assistant_writes_router(
             project_store=project_store,
             auth_provider=auth_provider,
             open_feature_session=opener,
+        )
+
+    @router.post("/assistant/agent/sessions/archive")
+    async def agent_sessions_archive(
+        request: Request, body: AssistantSessionsArchive
+    ) -> dict[str, Any]:
+        user_id, _, source = await agent_assistant(
+            request,
+            "Archiving sessions",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            permissions=permissions,
+        )
+        return await archive_owned_sessions(
+            request,
+            user_id,
+            source,
+            body,
+            conversation_store=conversations,
+            permission_store=permissions,
         )
 
     return router
