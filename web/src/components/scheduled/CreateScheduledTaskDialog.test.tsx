@@ -2235,6 +2235,14 @@ describe("CreateScheduledTaskDialog submit", () => {
     const hostTrigger = screen.getByTestId("task-host-trigger");
     expect(hostTrigger).toHaveTextContent("Unavailable host");
     expect(hostTrigger).not.toHaveTextContent("Most recently active host");
+
+    hosts.mockReturnValue({
+      data: [{ host_id: "host_1", name: "laptop", owner: "me", status: "online" }],
+      isPending: false,
+      isError: true,
+    } as unknown as ReturnType<typeof hostsHook.useHosts>);
+    view.rerender(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={task} />);
+    expect(screen.getByTestId("task-host-trigger")).toHaveTextContent("Unavailable host");
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
 
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));

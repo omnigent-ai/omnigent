@@ -1480,9 +1480,11 @@ export function CreateScheduledTaskDialog({
         }
       />
     ) : null;
+  // A failed refetch keeps the last loaded list, which still shows whether the pin is listed.
+  const hostListFailed = hostsFailed && hosts === undefined;
   const runTargetLabel = sandboxMode
     ? sandboxLabel
-    : (selectedHost?.name ?? unlistedHostLabel(hostId, hostsPending, hostsFailed, isEdit));
+    : (selectedHost?.name ?? unlistedHostLabel(hostId, hostsPending, hostListFailed, isEdit));
   const scheduleSummary = scheduleInvalid
     ? "Needs attention"
     : describeSchedule(buildRRule(schedule));
