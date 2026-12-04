@@ -1,11 +1,7 @@
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
-import {
-  ProjectHeaderHost,
-  ProjectHeaderPortal,
-  ProjectViewTabsHost,
-  ProjectViewTabsPortal,
-} from "./ProjectHeaderPortal";
+import { ProjectHeaderHost, ProjectHeaderPortal } from "./ProjectHeaderPortal";
+import { ProjectHomeTabs } from "./ProjectSummary";
 
 afterEach(cleanup);
 
@@ -34,24 +30,34 @@ it.each([true, false])(
   },
 );
 
-it("places the main view switch beside the project name", () => {
-  render(
-    <>
-      <header>
-        <h1>Example project</h1>
-        <ProjectViewTabsHost />
-      </header>
-      <main>
-        <ProjectViewTabsPortal>
-          <div role="tablist" aria-label="Project views">
-            Board / Summary
-          </div>
-        </ProjectViewTabsPortal>
-      </main>
-    </>,
-  );
-  expect(screen.getByRole("banner")).toContainElement(
-    screen.getByRole("tablist", { name: "Project views" }),
-  );
-  expect(screen.getByRole("main")).not.toContainElement(screen.getByRole("tablist"));
-});
+it.each(["home", "board", "summary", "rules"] as const)(
+  "keeps the %s view switch in the toolbar below the project title",
+  (view) => {
+    render(
+      <>
+        <ProjectHeaderPortal enabled>
+          <header>
+            <h1>Example project</h1>
+          </header>
+        </ProjectHeaderPortal>
+        <main>
+          <ProjectHeaderHost />
+          <ProjectHomeTabs
+            view={view}
+            onChange={() => {}}
+            showHome
+            end={<button type="button">View options</button>}
+          />
+        </main>
+      </>,
+    );
+    const tabs = screen.getByRole("tablist", { name: "Project views" });
+    const toolbar = tabs.parentElement!;
+    const header = screen.getByRole("banner");
+    expect(screen.getByRole("main")).toContainElement(toolbar);
+    expect(header).not.toContainElement(tabs);
+    expect(header.compareDocumentPosition(toolbar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(toolbar).getByRole("button", { name: "View options" })).toBeVisible();
+    expect(within(tabs).getByRole("tab", { selected: true }).textContent?.toLowerCase()).toBe(view);
+  },
+);

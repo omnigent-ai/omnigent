@@ -1,4 +1,3 @@
-import { ProjectViewTabsPortal } from "./ProjectHeaderPortal";
 import { useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -848,59 +847,57 @@ export function ProjectHomeTabs({
         // Named like the top bar so tools moved here collapse at the same widths.
         // Labels give way to icons as the row narrows (see the tools' `@max-*/topbar` widths);
         // anything still too wide wraps to a second line instead of scrolling out of reach.
-        "@container/topbar mx-4 mb-3 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2.5 border-b border-border/70 pt-0.5 pb-2.5",
+        "@container/topbar mx-4 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2.5 border-y border-border/70 py-2.5",
         className,
       )}
     >
-      <ProjectViewTabsPortal>
-        <div
-          role="tablist"
-          aria-label="Project views"
-          className="flex shrink-0 rounded-[9px] bg-muted p-0.5"
-        >
-          {(
-            [
-              ...(showHome ? [{ id: "home", label: "Home", Icon: HouseIcon } as const] : []),
-              { id: "board", label: "Board", Icon: SquareKanbanIcon },
-              { id: "summary", label: "Summary", Icon: AlignLeftIcon },
-              { id: "rules", label: "Rules", Icon: ScrollTextIcon },
-            ] as const
-          ).map(({ id, label, Icon }) => {
-            const selected = view === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                aria-label={
-                  id === "rules" && rulesBadge > 0
-                    ? `Rules, ${rulesBadge} proposed mandate changes`
-                    : undefined
-                }
-                className={cn(
-                  "inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 text-[13px] font-medium whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                  selected
-                    ? "bg-background text-foreground shadow-xs dark:bg-white/12"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-                onClick={() => onChange(id)}
-              >
-                {/* Narrow rows and phones drop the icons so the tools keep their room. */}
-                <Icon aria-hidden className="size-3.5 @max-[62rem]/topbar:hidden max-sm:hidden" />
-                <span className="text-optical">{label}</span>
-                {id === "rules" && rulesBadge > 0 && (
-                  <span
-                    aria-hidden
-                    data-testid="project-rules-tab-badge"
-                    className="size-2 rounded-full bg-brand-accent"
-                  />
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </ProjectViewTabsPortal>
+      <div
+        role="tablist"
+        aria-label="Project views"
+        className="flex shrink-0 rounded-[9px] bg-muted p-0.5"
+      >
+        {(
+          [
+            ...(showHome ? [{ id: "home", label: "Home", Icon: HouseIcon } as const] : []),
+            { id: "board", label: "Board", Icon: SquareKanbanIcon },
+            { id: "summary", label: "Summary", Icon: AlignLeftIcon },
+            { id: "rules", label: "Rules", Icon: ScrollTextIcon },
+          ] as const
+        ).map(({ id, label, Icon }) => {
+          const selected = view === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              aria-label={
+                id === "rules" && rulesBadge > 0
+                  ? `Rules, ${rulesBadge} proposed mandate changes`
+                  : undefined
+              }
+              className={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 text-[13px] font-medium whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                selected
+                  ? "bg-background text-foreground shadow-xs dark:bg-white/12"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+              onClick={() => onChange(id)}
+            >
+              {/* Narrow rows and phones drop the icons so the tools keep their room. */}
+              <Icon aria-hidden className="size-3.5 @max-[62rem]/topbar:hidden max-sm:hidden" />
+              <span className="text-optical">{label}</span>
+              {id === "rules" && rulesBadge > 0 && (
+                <span
+                  aria-hidden
+                  data-testid="project-rules-tab-badge"
+                  className="size-2 rounded-full bg-brand-accent"
+                />
+              )}
+            </button>
+          );
+        })}
+      </div>
       {trailing && (
         <div className="flex shrink-0 items-center max-sm:order-last max-sm:basis-full">
           {trailing}

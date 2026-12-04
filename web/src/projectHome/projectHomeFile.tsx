@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useState, type ReactNode } from "react";
 import { MoreHorizontalIcon, RefreshCwIcon } from "lucide-react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyboardShortcutTooltip } from "@/components/KeyboardShortcut";
@@ -85,11 +85,19 @@ export function ProjectHomePageView({
   file,
   canChoose,
   onStopUsing,
+  renderToolbar,
+  beside,
+  pageHidden = false,
 }: {
   projectId: string;
   file: ProjectFile | null;
   canChoose: boolean;
   onStopUsing: () => void;
+  renderToolbar: (controls: ReactNode) => ReactNode;
+  /** A side panel, such as an agent's chat, beside the page and below the toolbar. */
+  beside?: ReactNode;
+  /** Hides the page itself, as on a phone while a side panel fills the screen. */
+  pageHidden?: boolean;
 }) {
   const viewer = useProjectContentViewer();
   const queryClient = useQueryClient();
@@ -122,75 +130,86 @@ export function ProjectHomePageView({
   const busy = refreshing || content.isFetching;
   const name = file ? file.title || file.filename : "";
   return (
-    <div className="mx-4 mb-4 flex min-h-0 flex-1 flex-col" data-testid="project-home">
-      <div className="flex shrink-0 items-center gap-2 pb-2">
-        <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-          {file ? (
-            <>
-              <span className="font-medium text-foreground">{name}</span>
-              {name !== file.filename && <span> · {file.filename}</span>}
-              <span>
-                {" · Updated "}
-                <FileUploadTime createdAt={file.updated_at ?? file.created_at} />
-              </span>
-            </>
-          ) : null}
-        </p>
-        {file && (
-          <KeyboardShortcutTooltip label="Refresh">
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="project-home">
+      {renderToolbar(
+        <div className="flex min-w-0 items-center gap-2">
+          <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+            {file ? (
+              <>
+                <span className="font-medium text-foreground">{name}</span>
+                {name !== file.filename && <span> · {file.filename}</span>}
+                <span>
+                  {" · Updated "}
+                  <FileUploadTime createdAt={file.updated_at ?? file.created_at} />
+                </span>
+              </>
+            ) : null}
+          </p>
+          {file && (
+            <KeyboardShortcutTooltip label="Refresh">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Refresh Home page"
+                aria-busy={busy || undefined}
+                disabled={busy}
+                onClick={() => void refresh()}
+              >
+                <RefreshCwIcon className={cn("size-4", busy && "animate-spin")} />
+              </Button>
+            </KeyboardShortcutTooltip>
+          )}
+          {file && (
             <Button
               type="button"
-              variant="ghost"
-              size="icon-sm"
-              aria-label="Refresh Home page"
-              aria-busy={busy || undefined}
-              disabled={busy}
-              onClick={() => void refresh()}
+              variant="outline"
+              size="sm"
+              onClick={() =>
+                viewer.open({
+                  kind: "file",
+                  projectId,
+                  fileId: file.id,
+                  contentPath: `${projectFileApiPath({ projectId, fileId: file.id })}/content`,
+                })
+              }
             >
-              <RefreshCwIcon className={cn("size-4", busy && "animate-spin")} />
+              Open
             </Button>
-          </KeyboardShortcutTooltip>
-        )}
-        {file && (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() =>
-              viewer.open({
-                kind: "file",
-                projectId,
-                fileId: file.id,
-                contentPath: `${projectFileApiPath({ projectId, fileId: file.id })}/content`,
-              })
-            }
-          >
-            Open
-          </Button>
-        )}
-        {canChoose && (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button type="button" variant="ghost" size="icon-sm" aria-label="Home page options">
-                <MoreHorizontalIcon className="size-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem onSelect={onStopUsing}>Stop using as Home page</DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
-      </div>
-      <div className="relative min-h-0 flex-1 overflow-hidden rounded-xl border border-border bg-background">
-        {content.data !== undefined ? (
-          <HomeFrame html={content.data} title={name} />
-        ) : content.isError ? (
-          <p className="p-6 text-sm text-muted-foreground">Couldn&apos;t load the Home page.</p>
-        ) : (
-          <div className="flex h-full items-center justify-center">
-            <Spinner aria-label="Loading the Home page" />
-          </div>
-        )}
+          )}
+          {canChoose && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button type="button" variant="ghost" size="icon-sm" aria-label="Home page options">
+                  <MoreHorizontalIcon className="size-4" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onSelect={onStopUsing}>Stop using as Home page</DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+        </div>,
+      )}
+      <div className="flex min-h-0 flex-1">
+        <div
+          hidden={pageHidden}
+          className={cn(
+            "relative mx-4 mt-3 mb-4 min-h-0 min-w-0 flex-1 overflow-hidden rounded-xl border border-border bg-background",
+            pageHidden && "hidden",
+          )}
+        >
+          {content.data !== undefined ? (
+            <HomeFrame html={content.data} title={name} />
+          ) : content.isError ? (
+            <p className="p-6 text-sm text-muted-foreground">Couldn&apos;t load the Home page.</p>
+          ) : (
+            <div className="flex h-full items-center justify-center">
+              <Spinner aria-label="Loading the Home page" />
+            </div>
+          )}
+        </div>
+        {beside}
       </div>
       {viewer.dialog}
     </div>

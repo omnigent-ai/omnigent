@@ -1,4 +1,3 @@
-import { ProjectViewTabsHost } from "./ProjectHeaderPortal";
 import {
   MessageCirclePlusIcon,
   ScrollTextIcon,
@@ -93,9 +92,8 @@ function useProjectHomeConfig(projectName: string) {
 }
 
 /**
- * The project home's header title: its editable icon tile and name, with the
- * view switch beside it. Phones show the name on one line; tablets keep it for
- * screen readers only.
+ * The project home's header title: its editable icon tile and name. Phones show
+ * the name on one line; tablets keep it for screen readers only.
  */
 export function ProjectHomeTitle({ projectName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
@@ -121,7 +119,6 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
       />
       {/* The name keeps a readable minimum; the actions to its right collapse first. */}
       <h1 className="min-w-24 truncate text-lg font-medium text-foreground">{projectName}</h1>
-      <ProjectViewTabsHost />
     </div>
   );
 }

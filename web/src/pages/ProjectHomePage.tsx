@@ -15,6 +15,7 @@ import {
   useSearchParams,
 } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
+import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { useProjects, type ProjectSummary as ProjectListEntry } from "@/hooks/useConversations";
 import { useViewerId } from "@/hooks/useViewerId";
@@ -478,28 +479,26 @@ function ProjectHomeMain({
           extraBottom="0px"
         >
           {phoneActions}
-          <ProjectHomeTabs
-            rulesBadge={rulesBadge}
-            view="home"
-            className="border-t border-t-border/70 border-b-0 py-0"
-            onChange={showTab}
-            showHome
+          <ProjectHomePageView
+            projectId={projectId}
+            file={homeFile.file}
+            canChoose={homeSetting.canChoose}
+            onStopUsing={() => homeSetting.setHomePage(null)}
+            renderToolbar={(controls) => (
+              <>
+                <ProjectHomeTabs
+                  rulesBadge={rulesBadge}
+                  view="home"
+                  onChange={showTab}
+                  showHome
+                  end={controls}
+                />
+                {transferBanner}
+              </>
+            )}
+            beside={sidePanel}
+            pageHidden={hideBoard}
           />
-          {transferBanner}
-          <div className="flex min-h-0 flex-1">
-            <div
-              hidden={hideBoard}
-              className={hideBoard ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col"}
-            >
-              <ProjectHomePageView
-                projectId={projectId}
-                file={homeFile.file}
-                canChoose={homeSetting.canChoose}
-                onStopUsing={() => homeSetting.setHomePage(null)}
-              />
-            </div>
-            {sidePanel}
-          </div>
         </PageScroll>
       </div>
     );
@@ -523,7 +522,6 @@ function ProjectHomeMain({
           <ProjectHomeTabs
             rulesBadge={rulesBadge}
             view={view}
-            className="border-t border-t-border/70 border-b-0 py-0"
             onChange={showTab}
             showHome={hasHome}
           />
@@ -564,7 +562,6 @@ function ProjectHomeMain({
         {tickets && !ticketFillsPage && (
           <ProjectHomeTabs
             view="board"
-            className="mb-0 border-t border-t-border/70 py-2.5"
             onChange={showTab}
             rulesBadge={rulesBadge}
             end={
@@ -578,7 +575,15 @@ function ProjectHomeMain({
             showHome={hasHome}
             trailing={
               <div className="flex items-center gap-2 max-sm:w-full max-sm:flex-col max-sm:items-stretch">
-                {ticketSearch && <TicketSearchBox value={searchQuery} onChange={setSearchQuery} />}
+                {ticketSearch && (
+                  <>
+                    <Separator
+                      orientation="vertical"
+                      className="mx-1 h-5 bg-border-weak max-sm:hidden"
+                    />
+                    <TicketSearchBox value={searchQuery} onChange={setSearchQuery} />
+                  </>
+                )}
                 {/* The chips don't narrow search results, so they hide while it shows. */}
                 {!searching && (
                   <TicketBoardRequesterFilter

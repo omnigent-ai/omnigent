@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -7,6 +7,7 @@ import type * as Identity from "@/lib/identity";
 import { authenticatedFetch } from "@/lib/identity";
 import type { ProjectFile } from "@/lib/projectTicketsApi";
 import { isHtmlProjectFile, ProjectHomePageView } from "./projectHomeFile";
+import { ProjectHomeTabs } from "./ProjectSummary";
 
 const PAGE_HTML = "<html><head></head><body><h1>Factory status</h1></body></html>";
 
@@ -38,6 +39,9 @@ function renderHome(canChoose: boolean, onStopUsing = vi.fn()) {
           file={PAGE}
           canChoose={canChoose}
           onStopUsing={onStopUsing}
+          renderToolbar={(controls) => (
+            <ProjectHomeTabs view="home" onChange={() => {}} showHome end={controls} />
+          )}
         />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -64,7 +68,12 @@ describe("project Home page", () => {
     expect(frame.getAttribute("srcdoc")).toContain("<h1>Factory status</h1>");
     // A member sees the page but can't change it.
     expect(screen.queryByRole("button", { name: "Home page options" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Open" })).toBeInTheDocument();
+    const toolbar = screen.getByRole("tablist", { name: "Project views" }).parentElement!;
+    expect(within(toolbar).getByText("Factory status")).toBeVisible();
+    expect(within(toolbar).getByText(/status\.html/)).toBeVisible();
+    expect(toolbar.querySelector("time")).not.toBeNull();
+    expect(within(toolbar).getByRole("button", { name: "Refresh Home page" })).toBeVisible();
+    expect(within(toolbar).getByRole("button", { name: "Open" })).toBeVisible();
   });
 
   it("refreshes in place to the file's latest version, still sandboxed", async () => {
