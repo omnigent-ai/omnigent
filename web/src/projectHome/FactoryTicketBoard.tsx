@@ -56,6 +56,7 @@ import { endStages, stageOutcome } from "@/lib/factoryStages";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
+import { FactoryProjectInsights } from "./FactoryProjectInsights";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
@@ -294,9 +295,12 @@ function FactoryProjectHome({
           groupingsReported={settings.data.ticket_filter_groups !== undefined}
           searchQuery={searchQuery}
           selectedTicketId={ticketId}
-          spend={
+          betaViews={
             settings.data.beta_available === true ? (
-              <FactoryProjectSpend projectId={projectId} />
+              <>
+                <FactoryProjectSpend projectId={projectId} />
+                <FactoryProjectInsights projectId={projectId} />
+              </>
             ) : null
           }
           teamButton={
@@ -370,7 +374,7 @@ const DRAG_CLICK_SUPPRESS_MS = 250;
 function FactoryTicketBoard({
   teamButton,
   shareButton,
-  spend,
+  betaViews,
   projectId,
   projectName,
   stages,
@@ -392,7 +396,7 @@ function FactoryTicketBoard({
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
   groupingsReported: boolean;
-  spend: ReactNode;
+  betaViews: ReactNode;
   searchQuery: string;
   selectedTicketId: string | null;
   overlayClearance?: string;
@@ -524,7 +528,7 @@ function FactoryTicketBoard({
       )}
       {teamButton}
       {shareButton}
-      {spend}
+      {betaViews}
       {move.isError && (
         <p role="alert" className="text-sm text-destructive">
           Couldn’t move {move.variables?.ticket.title}: {writeErrorMessage(move.error)}

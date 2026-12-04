@@ -192,6 +192,10 @@ the header menu), and each place is a separate entry point.
   read it. Disabled beta and older servers without beta availability show no
   spend control.
   The board’s **Team** button opens the mandate, roles and role-session controls.
+  A beta-enabled project also offers **Insights · Beta**: a read-only view of
+  recorded ticket, session, message, role and board activity over seven UTC days.
+  It identifies incomplete collections and read limits. Opening it loads the
+  counts; closing it stops automatic refreshes. Shared Viewers can read it.
   The owner’s **Factory** switch in Project settings enables or disables the board
   (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
   Managers, the owner included, also get **Share** to list, grant and revoke
@@ -554,6 +558,9 @@ the header menu), and each place is a separate entry point.
   `?ticket=<ticket-id>`, search tickets from the header, or choose **New ticket**.
   When available, select the spend control marked **Beta** to open its seven-day
   UTC breakdown and collection notices; Escape or clicking outside closes it.
+  Choose **Insights · Beta** when available to view recorded activity and its UTC
+  date range. Escape or **Close** returns to the board. Service errors offer
+  **Retry insights**; revoked access hides the view and its entry point.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked

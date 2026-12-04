@@ -57,7 +57,7 @@ const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
 const NEW_TICKET_ID = "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb";
 // Every Factory route a project home could call; none may be called while it's off.
-const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b/;
+const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/telemetry\b/;
 
 interface Recorded {
   method: string;
@@ -618,6 +618,8 @@ describe("Factory project spend", () => {
       await screen.findByTestId("factory-ticket-board");
       expect(recorded.some(({ path }) => path.includes("/factory/beta/"))).toBe(false);
       expect(screen.queryByText(/spend/i)).toBeNull();
+      expect(recorded.some(({ path }) => path.includes("/telemetry"))).toBe(false);
+      expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull();
     },
   );
 
@@ -772,6 +774,227 @@ describe("Factory project spend", () => {
     expect(reads()).toBe(5);
     fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
     await screen.findByText("Elsewhere");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(reads()).toBe(5);
+  });
+});
+
+describe("Factory project insights", () => {
+  const telemetryPath = `/v1/projects/${PROJECT_ID}/telemetry`;
+  const telemetry = {
+    object: "project.telemetry",
+    project_id: PROJECT_ID,
+    first_day: 20000,
+    last_day: 20006,
+    counts: {
+      "ticket.filed": 12,
+      "session.started": 5,
+      "message.sent": 120,
+      "turn.ended": 80,
+      "role.created": 3,
+      "role.updated": 7,
+      "role.deleted": 2,
+      "board.read": 1000,
+    },
+    by_day: [],
+    approximate: true,
+    reasons: ["lossy_collection", "unreadable_events", "scan_limit"],
+  };
+
+  it("loads recorded counts only when a shared Viewer opens Insights and states the collection limits", async () => {
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      betaAvailable: true,
+      override: (_method, path) => (path === telemetryPath ? [200, telemetry] : undefined),
+    });
+    renderHome(false, undefined, { factoryAvailable: true });
+    const button = await screen.findByRole("button", { name: "Insights · Beta" });
+    expect(recorded.some(({ path }) => path.startsWith(telemetryPath))).toBe(false);
+    fireEvent.click(button);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Project insights · last 7 days · Beta",
+    });
+    const work = await within(dialog).findByRole("region", { name: "Work started" });
+    expect(work).toHaveTextContent("Tickets filed12");
+    expect(work).toHaveTextContent("Sessions started5");
+    const conversations = within(dialog).getByRole("region", { name: "Conversations" });
+    expect(conversations).toHaveTextContent("Messages sent120");
+    expect(conversations).toHaveTextContent("Turns ended80");
+    const team = within(dialog).getByRole("region", { name: "Team" });
+    expect(team).toHaveTextContent("Roles created3");
+    expect(team).toHaveTextContent("Role edits7");
+    expect(team).toHaveTextContent("Roles deleted2");
+    expect(within(dialog).getByRole("region", { name: "Board activity" })).toHaveTextContent(
+      "Board reads1,000",
+    );
+    expect(dialog).toHaveTextContent("2024-10-04 to 2024-10-10 UTC");
+    expect(dialog).toHaveTextContent("Approximate counts of collected events");
+    expect(dialog).toHaveTextContent("Some recorded activity could not be read and is excluded.");
+    expect(dialog).toHaveTextContent("The read limit was reached; some activity is not included.");
+    expect(
+      recorded.filter(({ path }) => path.startsWith(telemetryPath)).map(({ path }) => path),
+    ).toEqual([`${telemetryPath}?days=7`]);
+    expect(within(dialog).queryByRole("textbox")).toBeNull();
+  });
+
+  it.each([undefined, "unreadable_events", "scan_limit"])(
+    "shows an empty collection only when no partial-collection reason exists (%s)",
+    async (partial) => {
+      serve({
+        owned: true,
+        level: LEVEL_READ,
+        betaAvailable: true,
+        override: (_method, path) =>
+          path === telemetryPath
+            ? [
+                200,
+                {
+                  ...telemetry,
+                  counts: { "future.event": 1 },
+                  reasons: partial ? ["lossy_collection", partial] : ["lossy_collection"],
+                },
+              ]
+            : undefined,
+      });
+      renderHome(true);
+      fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
+      await screen.findByRole("region", { name: "Work started" });
+      expect(screen.queryByText("No activity recorded for these metrics.") !== null).toBe(
+        partial === undefined,
+      );
+      const dialog = screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" });
+      expect(
+        within(dialog)
+          .getAllByRole("definition")
+          .every((value) => value.textContent === "0"),
+      ).toBe(true);
+      expect(dialog.textContent?.includes("could not be read")).toBe(
+        partial === "unreadable_events",
+      );
+      expect(dialog.textContent?.includes("read limit was reached")).toBe(partial === "scan_limit");
+    },
+  );
+
+  it.each([
+    { status: 401, initial: false },
+    { status: 403, initial: false },
+    { status: 404, initial: false },
+    { status: 404, initial: true },
+  ])(
+    "hides refused insights (status $status, initial $initial) and stays closed",
+    async ({ status, initial }) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      let failed = initial;
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        override: (_method, path) =>
+          path === telemetryPath
+            ? failed
+              ? [status, { detail: "Not found" }]
+              : [200, telemetry]
+            : undefined,
+      });
+      const client = renderHome(true);
+      fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
+      if (!initial) {
+        await screen.findByRole("region", { name: "Work started" });
+        failed = true;
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: factoryKeys.telemetry(PROJECT_ID, 7) });
+        });
+      }
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull(),
+      );
+      expect(screen.queryByRole("region", { name: "Work started" })).toBeNull();
+      expect(
+        screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
+      ).toBeNull();
+      const reads = recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
+      failed = false;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(120_000);
+        await client.invalidateQueries({ queryKey: ["factory", PROJECT_ID] });
+      });
+      expect(recorded.filter(({ path }) => path.startsWith(telemetryPath))).toHaveLength(reads);
+      await act(async () => {
+        client.setQueryData(factoryKeys.telemetry(PROJECT_ID, 7), telemetry);
+      });
+      const button = await screen.findByRole("button", { name: "Insights · Beta" });
+      expect(
+        screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
+      ).toBeNull();
+      fireEvent.click(button);
+      await screen.findByRole("region", { name: "Work started" });
+    },
+  );
+
+  it("polls while open, stops after errors, retries manually and stops when closed", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let failed = false;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_READ,
+      betaAvailable: true,
+      override: (_method, path) =>
+        path === telemetryPath
+          ? failed
+            ? [503, { error: { code: "unavailable", message: "Unavailable" } }]
+            : [200, telemetry]
+          : undefined,
+    });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
+    await screen.findByRole("region", { name: "Work started" });
+    const reads = () => recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
+    fireEvent.click(
+      within(
+        screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
+      ).getByRole("button", { name: "Close" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Work started" })).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Insights · Beta" }));
+    await screen.findByRole("region", { name: "Work started" });
+    expect(reads()).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(59_000);
+    });
+    expect(reads()).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(reads()).toBe(2);
+    failed = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    await screen.findByText("Insights unavailable");
+    expect(screen.queryByRole("region", { name: "Work started" })).toBeNull();
+    expect(reads()).toBe(3);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(reads()).toBe(3);
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry insights" }));
+    await screen.findByRole("region", { name: "Work started" });
+    expect(reads()).toBe(4);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(reads()).toBe(5);
+    const dialog = screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
+      ).toBeNull(),
+    );
     await act(async () => {
       await vi.advanceTimersByTimeAsync(120_000);
     });

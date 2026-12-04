@@ -90,6 +90,18 @@ export function formatUtcDay(day: number): string {
   return new Date(day * 86_400_000).toISOString().slice(0, 10);
 }
 
+/** Counts of surviving usage events, rather than unique people or completed work. */
+export interface FactoryTelemetry {
+  object: "project.telemetry";
+  project_id: string;
+  first_day: number;
+  last_day: number;
+  counts: Record<string, number>;
+  by_day: { day: number; counts: Record<string, number> }[];
+  approximate: boolean;
+  reasons: string[];
+}
+
 export interface TicketLabel {
   key: string;
   value: string;
@@ -220,6 +232,8 @@ export const factoryKeys = {
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
+  telemetry: (projectId: string, days: number) =>
+    ["factory", projectId, "telemetry", days] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
@@ -284,6 +298,10 @@ export function getFactorySettings(projectId: string): Promise<FactorySettings> 
 
 export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
   return request(projectPath(projectId, `/factory/beta/spend${query({ days })}`));
+}
+
+export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
+  return request(projectPath(projectId, `/telemetry${query({ days })}`));
 }
 
 export function getTicketSummary(projectId: string): Promise<{ stages: StageCount[] }> {
