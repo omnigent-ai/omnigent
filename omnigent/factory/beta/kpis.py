@@ -204,16 +204,19 @@ def set_tool(call: "BetaToolCall") -> str:
         body = SetProjectKpis.model_validate(arguments)
     except ValidationError as exc:
         raise BetaStoreError("Invalid KPI definitions") from exc
-    return json.dumps(
-        save(
-            runtime,
-            project.id,
-            body,
-            identity_id=identity_id,
-            user_id=user_id,
-            session_id=call.conversation.id,
+    try:
+        return json.dumps(
+            save(
+                runtime,
+                project.id,
+                body,
+                identity_id=identity_id,
+                user_id=user_id,
+                session_id=call.conversation.id,
+            )
         )
-    )
+    except KpiSizeError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
 
 
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
@@ -249,7 +252,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 user_id=caller.user_id,
             )
         except KpiSizeError as exc:
-            raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
 
     @router.get(path + "/revisions")
     async def history(

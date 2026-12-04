@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from omnigent.db.account_authority import current_account_user
+from omnigent.errors import OmnigentError
 from omnigent.factory.beta.kpi_models import SetProjectKpis
 from omnigent.factory.beta.kpis import get_tool, set_tool
 from omnigent.factory.beta.mandates import propose_tool
@@ -189,6 +190,8 @@ class BetaToolProvider:
             return _result("You need more access to the project for this tool", error=True)
         try:
             output = tool.run(BetaToolCall(runtime, conversation, project, arguments, actor))
+        except OmnigentError as exc:
+            return _result(f"Refused: {exc.message}", error=True)
         except MemorySizeError as exc:
             return _result(f"Refused: {exc}", error=True)
         except BetaCapError as exc:

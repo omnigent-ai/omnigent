@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import get_or_create_engine
-from omnigent.factory.beta import cleanup, kinds, kpis
+from omnigent.factory.beta import kinds, kpis
 from omnigent.factory.beta.kpi_models import SetProjectKpis
 from omnigent.factory.beta.store import (
     BetaCapError,
@@ -32,7 +32,7 @@ from omnigent.factory.ticket_store import EventActor
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
-from tests.factory._beta_helpers import _docs
+from tests.factory._beta_helpers import FakeClock, _docs
 
 OWNER = "owner@example.com"
 DEFINITION = {
@@ -146,9 +146,15 @@ def test_revisions_are_numeric_and_heads_and_roles_are_independent(
     assert kpis.current(runtime, project)["revision"] == 12
 
 
+@pytest.mark.parametrize("seed", [0, 1], ids=["first-save-default-isolation", "existing-head"])
 def test_concurrent_saves_preserve_every_revision_and_reject_stale_bases(
-    runtime: FactoryRuntime, project: str
+    runtime: FactoryRuntime, project: str, seed: int
 ) -> None:
+    if runtime.beta._engine.dialect.name == "mysql":
+        with runtime.beta._engine.connect() as connection:
+            assert connection.get_isolation_level() == "REPEATABLE READ"
+    if seed:
+        assert kpis.save(runtime, project, _body(0))["revision"] == seed
     barrier = threading.Barrier(2, timeout=30)
 
     def save(base: int | None) -> int | str:
@@ -160,11 +166,13 @@ def test_concurrent_saves_preserve_every_revision_and_reject_stale_bases(
                 return "conflict"
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert sorted(pool.map(save, (None, None))) == [1, 2]
-        results = list(pool.map(save, (2, 2)))
-    assert set(results) == {3, "conflict"}
-    assert kpis.current(runtime, project)["revision"] == 3
-    assert [row["revision"] for row in kpis.revisions(runtime, project)["items"]] == [3, 2, 1]
+        assert sorted(pool.map(save, (None, None))) == [seed + 1, seed + 2]
+        results = list(pool.map(save, (seed + 2, seed + 2)))
+    assert set(results) == {seed + 3, "conflict"}
+    assert kpis.current(runtime, project)["revision"] == seed + 3
+    assert [row["revision"] for row in kpis.revisions(runtime, project)["items"]] == list(
+        range(seed + 3, 0, -1)
+    )
 
 
 @pytest.mark.parametrize("role", [False, True])
@@ -178,6 +186,7 @@ def test_concurrent_first_saves_cannot_replace_the_winning_revision(
     base: int | None,
     pause_at: str,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     if runtime.beta._engine.dialect.name == "sqlite" and pause_at == "revision":
         pytest.skip(
@@ -194,6 +203,11 @@ def test_concurrent_first_saves_cannot_replace_the_winning_revision(
     engine = runtime.beta._engine
     controlled = engine.dialect.name in {"postgresql", "mysql"}
     if engine.dialect.name == "mysql":
+        with engine.connect() as connection:
+            original_isolation = connection.get_isolation_level()
+        request.addfinalizer(
+            lambda: engine.update_execution_options(isolation_level=original_isolation)
+        )
         # Use READ COMMITTED so the deliberate pause doesn't keep a missing-head gap lock.
         engine.update_execution_options(isolation_level="READ COMMITTED")
     first_thread: int | None = None
@@ -469,7 +483,11 @@ def test_readers_skip_unsupported_or_unreadable_current_payloads(
 
 
 def test_rebuild_pages_stage_events_and_replays_without_writes(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+    runtime: FactoryRuntime,
+    project: str,
+    db_uri: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setitem(
         kinds.DOC_KINDS, "stage_moves", replace(kinds.DOC_KINDS["stage_moves"], burst=200)
@@ -490,7 +508,17 @@ def test_rebuild_pages_stage_events_and_replays_without_writes(
         payload={"stage": stage},
         events=events,
     )
-    cursor, written, pages = None, 0, 0
+    cursor, pages = None, 0
+    with monkeypatch.context() as patch:
+        patch.setitem(
+            kinds.DOC_KINDS, "stage_moves", replace(kinds.DOC_KINDS["stage_moves"], burst=3)
+        )
+        with pytest.raises(BetaRateLimitError):
+            kpis.rebuild_stage_moves(runtime, project, ticket.id, after=cursor)
+    partial = runtime.beta.list_docs(project, "stage_moves").items
+    assert len(partial) == 3
+    written = len(partial)
+    clock.now += 100
     while True:
         page = kpis.rebuild_stage_moves(runtime, project, ticket.id, after=cursor)
         written += page["written"]
@@ -502,6 +530,12 @@ def test_rebuild_pages_stage_events_and_replays_without_writes(
     assert pages == 4 and written == 34
     cached = runtime.beta.list_docs(project, "stage_moves", limit=100).items
     assert len(cached) == written
+    by_key = {row.key: row for row in cached}
+    assert all(by_key[row.key] == row for row in partial)
+    assert {
+        key: value[0]["n"]
+        for key, value in _docs(db_uri, project, kinds.COUNTER_KIND_CODE).items()
+    } == {kinds.DOC_KINDS["stage_moves"].code.to_bytes(2, "big"): written, b"total": written}
     assert {row.key for row in cached} == {
         f"{ticket.id}:0",
         *(f"{ticket.id}:{i + 1}" for i in range(0, 65, 2)),
@@ -524,10 +558,6 @@ def test_rebuild_pages_stage_events_and_replays_without_writes(
     runtime.beta.put_doc(project, "stage_moves", key, {"v": 1, "stage": {}})
     assert kpis.rebuild_stage_moves(runtime, project, ticket.id)["written"] == 1
     assert runtime.beta.get_doc(project, "stage_moves", key).payload == cached[0].payload
-    kpis.save(runtime, project, _body())
-    assert cleanup.delete_project(runtime.beta, project, max_batches=5)
-    for kind in ("stage_moves", "kpi_rev", "kpi_head"):
-        assert runtime.beta.list_docs(project, kind).items == []
 
 
 @pytest.mark.parametrize("existing", [False, True])

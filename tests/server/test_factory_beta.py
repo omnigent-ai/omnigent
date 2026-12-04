@@ -28,7 +28,8 @@ import omnigent
 from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
-from omnigent.factory.beta import hooks, kinds, routes, tools, workers
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta import hooks, kinds, kpis, routes, tools, workers
 from omnigent.factory.beta.cost import total_key
 from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.memory import (
@@ -1143,17 +1144,25 @@ async def test_kpi_size_refusal_is_clear_and_keeps_the_current_revision(
 
     monkeypatch.setattr(app.state.factory.beta, "append_kpi_revision", refuse)
     response = await client.put(path, json={"kpis": [], "base_revision": 1})
-    assert response.status_code == 409
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == ErrorCode.INVALID_INPUT
     assert "KPI stored payload" in response.json()["error"]["message"]
     assert (await client.get(path)).json() == saved
     session = SqlAlchemyConversationStore(db_uri).create_conversation(project_id=project)
     conversations = SqlAlchemyConversationStore(db_uri)
     conversations.set_labels(session.id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
     app.state.factory.identities.set_active_session(project, LEAD_IDENTITY_UUID, session.id)
+    entity = app.state.factory.project(project)
+    assert entity is not None
+    with pytest.raises(OmnigentError) as error:
+        kpis.set_tool(BetaToolCall(app.state.factory, session, entity, {"kpis": []}, None))
+    assert error.value.code == ErrorCode.INVALID_INPUT
+    assert error.value.http_status == 400
     result = await BetaToolProvider(app.state.factory).call(
         session, "kpis_set", {"kpis": []}, None
     )
     assert result["isError"] and "KPI stored payload" in result["result"]["output"]
+    assert (await client.get(path)).json() == saved
 
 
 @pytest.mark.asyncio
