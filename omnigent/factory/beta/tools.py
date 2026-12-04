@@ -114,7 +114,9 @@ TOOLS: dict[str, BetaTool] = {
         read_tool,
     ),
     "spend_attribution_get": BetaTool(
-        "Read approximate spend by role and ticket, including unattributed amounts. "
+        "Read one page of approximate spend; dimension=role|ticket is required. "
+        "Use limit (default 50, maximum 100) and pass next_cursor as after. "
+        "Every page includes complete totals and unattributed amounts. "
         "Uses daily activity and links; no per-turn costs are recorded. Needs Viewer access.",
         AttributionOptions.model_json_schema(),
         attribution_tool,

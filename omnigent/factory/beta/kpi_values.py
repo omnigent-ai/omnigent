@@ -608,6 +608,8 @@ def attribution(
 
     Each page recomputes the bounded sources. Amounts can change between requests;
     for a stable set of keys, ascending keyset paging neither repeats nor skips keys.
+    If UTC midnight changes the window, a continuation returns 400. Discard the
+    cursor and restart at page 1 without after.
     """
     skipped: Counter[str] = Counter()
     first, last = _days(days, now)
