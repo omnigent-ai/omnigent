@@ -7,7 +7,7 @@ import contextlib
 import json
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch as mock_patch
@@ -585,7 +585,8 @@ async def test_retention_asks_the_gate_before_each_run(
         loop.call_soon_threadsafe(gate_checked.set)
         return gate["on"]
 
-    def sweep(store: Any, holder: str) -> int:
+    def sweep(store: Any, holder: str, *, before_delete: Callable[[str], None]) -> int:
+        assert callable(before_delete)
         runs.append("sweep")
         loop.call_soon_threadsafe(swept.set)
         return 0
