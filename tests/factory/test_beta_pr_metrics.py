@@ -907,18 +907,24 @@ def test_line_stats_bound_the_input_batch(stats: list[dict[str, Any]]) -> None:
 
 
 @pytest.mark.parametrize(
-    "change",
+    ("change", "key"),
     [
-        {"v": 2},
-        {"ticket_ids": ["bad"]},
-        pytest.param({"ticket_ids": ["b" * 32], "ticket_count": 0}, id="sample-exceeds-count"),
+        ({"v": 2}, pr_key(URL)),
+        ({"ticket_ids": ["bad"]}, pr_key(URL)),
+        pytest.param(
+            {"ticket_ids": ["b" * 32], "ticket_count": 0},
+            pr_key(URL),
+            id="sample-exceeds-count",
+        ),
+        pytest.param({}, "0" * 32, id="canonical-url-wrong-key"),
+        pytest.param({"url": URL + "/files"}, pr_key(URL), id="noncanonical-url-canonical-key"),
     ],
 )
-def test_merged_pr_reader_rejects_invalid_payloads(change: dict[str, Any]) -> None:
+def test_merged_pr_reader_rejects_invalid_payloads(change: dict[str, Any], key: str) -> None:
     doc = Doc(
         project_id="a" * 32,
         kind="merged_prs",
-        key=pr_key(URL),
+        key=key,
         payload={
             "v": 1,
             "url": URL,
@@ -932,6 +938,18 @@ def test_merged_pr_reader_rejects_invalid_payloads(change: dict[str, Any]) -> No
         expires_day=None,
     )
     assert pr_metrics._merged_pr(doc) is None
+
+
+def test_line_stats_reader_rejects_a_payload_sha() -> None:
+    doc = Doc(
+        project_id="a" * 32,
+        kind="line_stats",
+        key=SHA,
+        payload={"v": 1, **COUNTS},
+        updated_at=1,
+        expires_day=None,
+    )
+    assert pr_metrics._line_stats(doc) is None
 
 
 @pytest.mark.parametrize(
@@ -1026,26 +1044,47 @@ def test_expired_writers_are_fenced_at_each_mutation(
     entity = _project(runtime, project)
     if takeover == "record":
         original_get = runtime.beta.get_docs
+        original_release = runtime.beta.release_lease
         interrupted = False
+        successor_running = False
+        successor: list[tuple[str, str]] = []
         winner = {**COUNTS, "added": 4}
 
+        def release_lease(name: str, holder: str, *, completed: bool = False) -> None:
+            if successor_running:
+                # Pause the successor's cleanup while the stale writer resumes.
+                successor.append((name, holder))
+                return
+            original_release(name, holder, completed=completed)
+
         def get_docs(*args: Any, **kwargs: Any) -> Any:
-            nonlocal interrupted
+            nonlocal interrupted, successor_running
             found = original_get(*args, **kwargs)
             if args[1:] == ("line_stats", [SHA]) and not interrupted:
                 interrupted = True
                 clock.now += 301
+                successor_running = True
                 assert record(runtime, project, {"stats": [winner]}) == 1
+                successor_running = False
+                assert len(successor) == 1
+                assert runtime.beta.acquire_lease(successor[0][0], "contender", 300) is None
             return found
 
         monkeypatch.setattr(runtime.beta, "get_docs", get_docs)
+        monkeypatch.setattr(runtime.beta, "release_lease", release_lease)
         try:
-            result = record(runtime, project, {"stats": [COUNTS]})
-        except BetaRateLimitError as exc:
-            assert "lease" in str(exc).lower()
-        else:
-            assert result == 0
-        assert runtime.beta.get_doc(project, "line_stats", SHA).payload["added"] == winner["added"]
+            with pytest.raises(BetaRateLimitError, match="lease"):
+                record(runtime, project, {"stats": [COUNTS]})
+            name, holder = successor[0]
+            assert runtime.beta.acquire_lease(name, "contender", 300) is None
+            assert runtime.beta.acquire_lease(name, holder, 300) == {}
+            assert (
+                runtime.beta.get_doc(project, "line_stats", SHA).payload["added"]
+                == winner["added"]
+            )
+        finally:
+            for name, holder in successor:
+                original_release(name, holder, completed=True)
         return
 
     def payload(url: str) -> dict[str, Any]:
