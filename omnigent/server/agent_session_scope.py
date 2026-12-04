@@ -5,7 +5,8 @@ an agent call (it names its calling session) that reaches a session filed in a
 different project, to read, copy or change it, gets the same 404 as a session the
 person can't see. Sessions the agent started, wherever they're filed, sessions
 outside any project, agents outside any project, and session messages (which keep
-their own same-owner rule) are unaffected.
+their own same-owner rule) are unaffected. A calling-session header that isn't a
+session ID is refused with 403, as ticket tools refuse it.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from omnigent.runner.identity import (
 )
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
-from omnigent.util.uuid import normalize_uuid
+from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
 
 _MAX_LINEAGE = 32
 
@@ -91,9 +92,25 @@ def is_agent_connection(connection: HTTPConnection) -> bool:
     )
 
 
+def _named_source(connection: HTTPConnection) -> str | None:
+    """The calling session the source header names, as bare hex; ``None`` when it names none.
+
+    :raises OmnigentError: ``FORBIDDEN`` when the header isn't a session ID. It isn't read
+        as missing, so a call can't drop to its runner token's sessions by garbling it.
+    """
+    raw = connection.headers.get(ORCHESTRATION_SOURCE_HEADER)
+    if not raw:
+        return None
+    try:
+        return uuid_to_bytes(raw).hex()
+    except InvalidUuidError as exc:
+        raise OmnigentError("Invalid calling session", code=ErrorCode.FORBIDDEN) from exc
+
+
 def _calling_sessions(connection: HTTPConnection, conversations: ConversationStore) -> list[Any]:
     """The agent session a call names, else the sessions bound to its runner token."""
-    named = _conversation(conversations, connection.headers.get(ORCHESTRATION_SOURCE_HEADER))
+    source_id = _named_source(connection)
+    named = conversations.get_conversation(source_id) if source_id else None
     if named is not None:
         return [named]
     token = connection.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
@@ -109,6 +126,8 @@ def agent_source(
 
     A call without a source header that carries a runner token counts as every session
     bound to that runner, so leaving the header off reaches no further.
+
+    :raises OmnigentError: ``FORBIDDEN`` for a source header that isn't a session ID.
     """
     sessions = _calling_sessions(connection, conversations)
     projects = {project for project in _projects_of(conversations, sessions) if project}

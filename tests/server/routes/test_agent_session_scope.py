@@ -3,7 +3,6 @@
 import uuid
 
 import pytest
-from sqlalchemy.exc import StatementError
 from starlette.requests import Request
 
 from omnigent.db.utils import tally_statements
@@ -125,6 +124,34 @@ async def test_a_runner_token_call_without_a_source_header_is_scoped_too(
     assert (await client.get(path, headers=as_child)).status_code == 404
 
 
+async def test_a_malformed_calling_session_header_is_refused_with_a_clear_403(
+    multi_user_client, db_uri
+):
+    """A source header that isn't a session ID gets the ticket tools' refusal, not a
+    misleading not-found, on session reads and the session list, token or no token."""
+    client = multi_user_client
+    own = await _project(client, ALICE, "Own factory")
+    agent = _agent_headers(db_uri, own["id"], ALICE)
+    lead = f"/v1/sessions/{own['main_session_id']}"
+    token_only = {key: value for key, value in agent.items() if key != ORCHESTRATION_SOURCE_HEADER}
+    callers = {
+        "token": {**token_only, ORCHESTRATION_SOURCE_HEADER: "not-a-session"},
+        "no token": {**_as_user(ALICE), ORCHESTRATION_SOURCE_HEADER: "not-a-session"},
+    }
+    for name, headers in callers.items():
+        for path in (lead, f"{lead}/labels", "/v1/sessions?kind=any&limit=10"):
+            refused = await client.get(path, headers=headers)
+            assert refused.status_code == 403, (name, path, refused.text)
+            assert refused.json()["error"]["message"] == "Invalid calling session", (name, path)
+    # The well-formed header, its dashed form, the token alone and the person are unchanged.
+    dashed = {
+        **agent,
+        ORCHESTRATION_SOURCE_HEADER: str(uuid.UUID(agent[ORCHESTRATION_SOURCE_HEADER])),
+    }
+    for headers in (agent, dashed, token_only, _as_user(ALICE)):
+        assert (await client.get(f"{lead}/labels", headers=headers)).status_code == 200
+
+
 def test_every_route_naming_a_session_carries_the_scope(multi_user_app):
     """Session routes on any router, websockets included, refuse other projects' sessions."""
     from fastapi.routing import APIWebSocketRoute
@@ -243,9 +270,15 @@ async def test_scope_decisions_across_lineages_runners_and_headers(db_uri):
         assert await _is_refused(scope, other_lead.id, unknown), header
         assert not await _is_refused(scope, own_lead.id, unknown), header
         assert not await _is_refused(scope, other_lead.id, {ORCHESTRATION_SOURCE_HEADER: header})
-    # A malformed one fails the call rather than widening it.
-    with pytest.raises(StatementError):
-        await _is_refused(scope, own_lead.id, {**deep_runner, ORCHESTRATION_SOURCE_HEADER: "x"})
+    # A malformed one is refused outright, with or without a token, and never read as missing.
+    for malformed in (
+        {**deep_runner, ORCHESTRATION_SOURCE_HEADER: "x"},
+        {ORCHESTRATION_SOURCE_HEADER: "x"},
+    ):
+        with pytest.raises(OmnigentError) as refusal:
+            await scope(_session_call(own_lead.id, malformed))
+        assert refusal.value.code == ErrorCode.FORBIDDEN
+        assert str(refusal.value) == "Invalid calling session"
     # A header naming another project's session scopes the call to that project instead.
     as_other = {**deep_runner, ORCHESTRATION_SOURCE_HEADER: other_child.id}
     assert not await _is_refused(scope, other_lead.id, as_other)
