@@ -999,3 +999,49 @@ def test_a_retired_roles_snapshot_survives_a_concurrent_config_save(
     assert store.drop_retired_role(project.id, role_id, user_id=owner)
     assert store.get(project.id, user_id=owner).retired_roles == {}
     assert not store.drop_retired_role(project.id, role_id, user_id=owner)
+
+
+def test_role_and_lead_changes_clear_the_kept_role_names(store: SqlAlchemyProjectStore) -> None:
+    """Ticket cards keep a project's role names until a role or the Lead changes.
+
+    Each such write clears them once it commits; a share change leaves them kept.
+    """
+    from omnigent.server.project_status_cache import project_status_cache
+
+    project = store.create(_uid("role-names"), "Role names", "alice@example.com")
+    owner = project.user_id
+
+    def kept_then_cleared(write) -> bool:
+        project_status_cache.invalidate(project.id, ("roles",))
+        project_status_cache.get_or_compute(project.id, "roles", None, lambda: "kept")
+        write()
+        return (
+            project_status_cache.get_or_compute(project.id, "roles", None, lambda: "read again")
+            != "kept"
+        )
+
+    role_id = uuid.uuid4().hex
+    assert kept_then_cleared(
+        lambda: store.create_identity(project.id, role_id, user_id=owner, name="Builder")
+    )
+    assert kept_then_cleared(
+        lambda: store.update_identity(project.id, role_id, user_id=owner, name="Shipper")
+    )
+    assert kept_then_cleared(
+        lambda: store.set_main_session(project.id, _uid("lead-1"), user_id=owner)
+    )
+    assert kept_then_cleared(
+        lambda: store.set_main_session(
+            project.id, _uid("lead-2"), user_id=owner, expected_main_session_id=_uid("lead-1")
+        )
+    )
+    assert kept_then_cleared(lambda: store.delete_identity(project.id, role_id, user_id=owner))
+    # A dashed id still names the same project.
+    dashed = str(uuid.UUID(project.id))
+    assert kept_then_cleared(
+        lambda: store.create_identity(dashed, uuid.uuid4().hex, user_id=owner, name="Reviewer")
+    )
+    assert not kept_then_cleared(
+        lambda: store.add_share(project.id, "bob@example.com", user_id=owner)
+    )
+    project_status_cache.invalidate(project.id, ("roles",))

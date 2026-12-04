@@ -394,6 +394,29 @@ class SessionConnectivity:
 
 
 @dataclass(frozen=True)
+class SessionAgent:
+    """
+    What a ticket card needs to name a session's agent, without the full session row.
+
+    Returned by :meth:`ConversationStore.get_session_agents`. The fields match the
+    :class:`Conversation` fields of the same names.
+
+    :param project_id: The project the session is filed in, or ``None``.
+    :param agent_id: The bound agent, or ``None``.
+    :param sub_agent_name: For a sub-agent session, the sub-agent it runs.
+    :param harness_override: The session's own harness choice, which wins over the agent's.
+    :param identity_id: The project identity the session runs as
+        (its ``PROJECT_IDENTITY_LABEL_KEY`` label), or ``None``.
+    """
+
+    project_id: str | None
+    agent_id: str | None
+    sub_agent_name: str | None
+    harness_override: str | None
+    identity_id: str | None
+
+
+@dataclass(frozen=True)
 class SpawnTreeUsage:
     """
     One spawn-tree member's place in the tree and its own recorded usage.
@@ -871,6 +894,27 @@ class ConversationStore(ABC):
             smaller than the input.
         """
         ...
+
+    def get_session_agents(self, conversation_ids: list[str]) -> dict[str, SessionAgent]:
+        """
+        The agent fields of a batch of sessions, for naming their agents on ticket cards.
+
+        This default reads the full sessions; stores override it with a narrower read.
+
+        :param conversation_ids: Session ids, e.g. ``["conv_abc123"]``. Duplicates are
+            tolerated; ids without a row are omitted.
+        :returns: Mapping ``{conversation_id: SessionAgent}``.
+        """
+        return {
+            conversation_id: SessionAgent(
+                project_id=conversation.project_id,
+                agent_id=conversation.agent_id,
+                sub_agent_name=conversation.sub_agent_name,
+                harness_override=conversation.harness_override,
+                identity_id=(conversation.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY),
+            )
+            for conversation_id, conversation in self.get_conversations(conversation_ids).items()
+        }
 
     @abstractmethod
     def list_child_conversation_ids_by_parent(

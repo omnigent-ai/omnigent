@@ -17,7 +17,6 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.exc import StatementError
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
-from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.entities.project_routing import LEAD_NAME
 from omnigent.entities.project_ticket import (
     TICKET_EVENT_POSITION_MAX,
@@ -1022,22 +1021,28 @@ def create_project_tickets_router(
         sessions = await asyncio.to_thread(conversations.get_session_activity, session_ids)
 
         def identities() -> dict[str, tuple[str, str | None, str | None]]:
-            rows = conversations.get_conversations(session_ids)
+            rows = conversations.get_session_agents(session_ids)
             project = uuid_to_bytes(project_id).hex()
             known_agents = (
                 agents.get_many(list({row.agent_id for row in rows.values() if row.agent_id}))
                 if agents is not None
                 else {}
             )
-            personas = _persona_names(project) if rows else {}
+            # The same for every member until a role or the Lead changes, which clears it.
+            personas = (
+                project_status_cache.get_or_compute(
+                    project, "roles", None, lambda: _persona_names(project)
+                )
+                if rows
+                else {}
+            )
             return {
-                row.id: (
+                session_id: (
                     row.sub_agent_name or known_agents[row.agent_id].name,
                     _resolve_harness(row, agent_cache=agent_cache, agents_by_id=known_agents),
-                    personas.get(row.id)
-                    or personas.get((row.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY, "")),
+                    personas.get(session_id) or personas.get(row.identity_id or ""),
                 )
-                for row in rows.values()
+                for session_id, row in rows.items()
                 if row.project_id == project
                 and row.agent_id is not None
                 and row.agent_id in known_agents

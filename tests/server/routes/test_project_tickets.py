@@ -31,12 +31,14 @@ from omnigent.runtime.project_ticket_instructions import PROJECT_TICKET_WORK_INS
 from omnigent.server import project_ticket_notifications as notifications_module
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.server.managed_hosts import parse_sandbox_config
+from omnigent.server.project_status_cache import project_status_cache
 from omnigent.server.project_ticket_notifications import ProjectTicketNotifications
 from omnigent.server.routes import project_tickets as ticket_routes
 from omnigent.server.routes.sessions import routes_core
 from omnigent.server.sharing_settings import DefaultPublicSessions
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     SessionActivity,
@@ -1332,6 +1334,67 @@ async def test_ticket_running_projection_batches_links_and_respects_access(
     detail = (await client.get(f"{base}/{active['id']}", headers=headers)).json()
     assert detail["agents"] == [identity] and detail["agents_has_more"] is False
     assert (await client.get(base, headers=_as_user(BOB))).status_code == 404
+
+
+async def test_ticket_cards_show_a_renamed_role_and_a_new_session_on_the_next_read(
+    multi_user_client, db_uri, monkeypatch
+):
+    """Role names are kept per project until a role changes, then read again."""
+    client = multi_user_client
+    headers = _as_user(ALICE)
+    project = (await client.post("/v1/projects", json={"name": "Roles"}, headers=headers)).json()
+    base = f"/v1/projects/{project['id']}/tickets"
+    ticket = (await client.post(base, json={"title": "Build it"}, headers=headers)).json()
+    role = (
+        await client.post(
+            f"/v1/projects/{project['id']}/identities",
+            json={"name": "Builder", "instructions": "Build what the ticket asks for."},
+            headers=headers,
+        )
+    ).json()
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+
+    async def link_session(**fields):
+        session = conversations.create_conversation(
+            project_id=project["id"], agent_id=PROJECT_AGENT_ID, harness_override="codex", **fields
+        )
+        permissions.grant(ALICE, session.id, LEVEL_OWNER)
+        linked = await client.post(
+            f"{base}/{ticket['id']}/sessions", json={"session_id": session.id}, headers=headers
+        )
+        assert linked.status_code == 200
+
+    async def card_agents():
+        page = (await client.get(base, headers=headers)).json()["data"]
+        return next(row for row in page if row["id"] == ticket["id"])["agents"]
+
+    def kept_role_names():
+        # What the cards' role names come from; failing here means they weren't kept.
+        return project_status_cache.get_or_compute(
+            project["id"], "roles", None, lambda: pytest.fail("role names weren't kept")
+        )
+
+    await link_session(labels={PROJECT_IDENTITY_LABEL_KEY: role["id"]})
+    builder = {"agent_name": "project-agent", "harness": "codex", "persona": "Builder"}
+    assert await card_agents() == [builder]
+    assert kept_role_names()[role["id"]] == "Builder"
+    assert await card_agents() == [builder]
+
+    renamed = await client.patch(
+        f"/v1/projects/{project['id']}/identities/{role['id']}",
+        json={"name": "Shipper"},
+        headers=headers,
+    )
+    assert renamed.status_code == 200, renamed.text
+    shipper = {**builder, "persona": "Shipper"}
+    assert await card_agents() == [shipper]
+    assert kept_role_names()[role["id"]] == "Shipper"
+
+    # A session linked since the last read shows on the next one.
+    await link_session()
+    unnamed = {**builder, "persona": None}
+    assert sorted(await card_agents(), key=str) == sorted([shipper, unnamed], key=str)
 
 
 async def test_board_cards_carry_a_stall_clock_and_who_is_working(

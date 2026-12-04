@@ -78,7 +78,7 @@ from omnigent.entities.project_routing import LEAD_IDENTITY_ID, choose_router
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.product_approval import APPROVERS_CONFIG_KEY
-from omnigent.server.project_status_cache import invalidate_after_commit
+from omnigent.server.project_status_cache import ROLE_INPUTS, invalidate_after_commit
 from omnigent.stores.project_store import (
     RETIRED_ROLES_CONFIG_KEY,
     ProjectOrderPreference,
@@ -743,6 +743,8 @@ class SqlAlchemyProjectStore(ProjectStore):
                         code=ErrorCode.CONFLICT,
                     )
                 row.main_session_id = main_session_id
+                # Ticket cards name the Lead's current and former sessions.
+                invalidate_after_commit(session, project_id, ("roles",))
                 if current_main is not None:
                     # Keep the old orchestrator's address routable to its successor.
                     retired = [r for r in _retired_ids(row.config) if r != main_session_id]
@@ -1112,7 +1114,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 else:
                     target.instructions = row.instructions
                     target.updated_at = now_epoch()
-                invalidate_after_commit(session, project_id)
+                invalidate_after_commit(session, project_id, ROLE_INPUTS)
             proposal = _identity_proposal_entity(row)
             session.delete(row)
             session.flush()
@@ -1802,7 +1804,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 "cleared_private_agent_ids": sorted(private_agent_ids),
             }
             session.flush()
-            invalidate_after_commit(session, project_id)
+            invalidate_after_commit(session, project_id, ROLE_INPUTS)
             return (
                 _to_entity(project),
                 self._transfer_entity(row),
@@ -1959,7 +1961,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 created_by_session_id=created_by_session_id,
             )
             row.scope = stored_scope
-            invalidate_after_commit(session, project_id)
+            invalidate_after_commit(session, project_id, ROLE_INPUTS)
             return _identity_entity(row)
 
         return run_write_transaction(self._session_immediate, "insert_project_identity", write)
@@ -2009,6 +2011,8 @@ class SqlAlchemyProjectStore(ProjectStore):
                     self._identity_rows(session, project_id), stored_name, identity_id
                 )
                 row.name = stored_name
+                # Ticket cards show the role by name.
+                invalidate_after_commit(session, project_id, ("roles",))
             if stored_instructions is not None:
                 row.instructions = stored_instructions
             if "scope" in clear or scope is not None:
@@ -2047,7 +2051,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 )
             )
             self._drop_identity_proposals(session, project_id, identity_id)
-            invalidate_after_commit(session, project_id)
+            invalidate_after_commit(session, project_id, ROLE_INPUTS)
             return True
 
         return run_write_transaction(self._session_immediate, "delete_project_identity", write)
@@ -2085,7 +2089,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 )
             )
             self._drop_identity_proposals(session, project_id, identity_id)
-            invalidate_after_commit(session, project_id)
+            invalidate_after_commit(session, project_id, ROLE_INPUTS)
             return True
 
         return run_write_transaction(self._session_immediate, "retire_project_identity", write)
@@ -2104,7 +2108,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 return False
             config[RETIRED_ROLES_CONFIG_KEY] = retired
             project.config = _encode_config(config)
-            invalidate_after_commit(session, project_id)
+            invalidate_after_commit(session, project_id, ROLE_INPUTS)
             return True
 
         return run_write_transaction(self._session_immediate, "drop_retired_project_role", write)

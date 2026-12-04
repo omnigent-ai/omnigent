@@ -124,6 +124,7 @@ from omnigent.stores.conversation_store import (
     MAX_SESSION_FAMILY_MEMBERS,
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -139,6 +140,7 @@ from omnigent.stores.conversation_store import (
     DailyCostState,
     ProfileHostBinding,
     SessionActivity,
+    SessionAgent,
     SessionConnectivity,
     SessionTodosUpdate,
     SpawnTreeUsage,
@@ -1793,6 +1795,62 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             for row in rows
         }
+
+    def get_session_agents(self, conversation_ids: list[str]) -> dict[str, SessionAgent]:
+        """One read per database of only the columns a ticket card names an agent from."""
+        if not conversation_ids:
+            return {}
+        unique_ids = list(set(conversation_ids))
+        with self._conv_session("get_session_agents") as session:
+            rows = session.execute(
+                select(
+                    SqlConversation.id,
+                    SqlConversation.agent_id,
+                    SqlConversation.session_overrides,
+                    SqlConversationLabel.value,
+                )
+                .outerjoin(
+                    SqlConversationLabel,
+                    and_(
+                        SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
+                        SqlConversationLabel.conversation_id == SqlConversation.id,
+                        SqlConversationLabel.key == PROJECT_IDENTITY_LABEL_KEY,
+                    ),
+                )
+                .where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id.in_(unique_ids),
+                )
+            ).all()
+        if not rows:
+            return {}
+        with self._session("get_session_agents") as meta_session:
+            meta = {
+                row.id: row
+                for row in meta_session.execute(
+                    select(
+                        SqlConversationMetadata.id,
+                        SqlConversationMetadata.project_id,
+                        SqlConversationMetadata.sub_agent_name,
+                    ).where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id.in_([row.id for row in rows]),
+                    )
+                )
+            }
+        result: dict[str, SessionAgent] = {}
+        for row in rows:
+            session_meta = meta.get(row.id)
+            result[row.id] = SessionAgent(
+                project_id=session_meta.project_id if session_meta else None,
+                agent_id=row.agent_id,
+                sub_agent_name=session_meta.sub_agent_name if session_meta else None,
+                harness_override=_decode_session_overrides(row.session_overrides)[
+                    "harness_override"
+                ],
+                identity_id=row.value,
+            )
+        return result
 
     def list_child_conversation_ids_by_parent(
         self,

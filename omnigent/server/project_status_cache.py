@@ -1,7 +1,8 @@
 """A short-lived cache of a project's Summary, KPI and drill-down inputs.
 
 The Summary page, its KPI tiles and their drill-downs read the same expensive
-inputs: spend, merged PRs and ticket stage history. Each is cached per
+inputs: spend, merged PRs and ticket stage history. Ticket cards also read the
+project's role names through it, as the "roles" input. Each is cached per
 (workspace, project, input, arguments) so one page load, a window switch or a
 reopen computes it once. Permission checks stay per request, outside the cache.
 
@@ -28,14 +29,18 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.server.project_status import ROLLING_WINDOW_SECONDS
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
 #: What an entry was computed from, so a write clears only what it changes.
-StatusInput = Literal["spend", "prs", "tickets"]
+StatusInput = Literal["spend", "prs", "tickets", "roles"]
+#: The Summary inputs, which most writes clear.
 STATUS_INPUTS: tuple[StatusInput, ...] = ("spend", "prs", "tickets")
+#: What a write to the project's roles or its Lead sessions clears: the Summary too.
+ROLE_INPUTS: tuple[StatusInput, ...] = (*STATUS_INPUTS, "roles")
 
 _TTL_S = 60.0
 _MAX_ENTRIES = 512
@@ -48,6 +53,14 @@ _Key = tuple[int, str, StatusInput, Hashable]
 InvalidationListener = Callable[[str, tuple[StatusInput, ...]], None]
 _listeners: list[InvalidationListener] = []
 _listeners_lock = threading.Lock()
+
+
+def _project_key(project_id: str) -> str:
+    """The project's canonical id, so a write naming it in another form still clears it."""
+    try:
+        return uuid_to_bytes(project_id).hex()
+    except InvalidUuidError:
+        return str(project_id)
 
 
 def add_invalidation_listener(callback: InvalidationListener) -> None:
@@ -84,6 +97,7 @@ class ProjectStatusCache:
         A failed computation isn't cached; waiters then compute for themselves.
         """
         workspace_id = current_workspace_id()
+        project_id = _project_key(project_id)
         key: _Key = (workspace_id, project_id, status_input, args)
         generation_key = (workspace_id, project_id, status_input)
         while True:
@@ -124,6 +138,7 @@ class ProjectStatusCache:
     def invalidate(self, project_id: str, inputs: tuple[StatusInput, ...] = STATUS_INPUTS) -> None:
         """Drop the project's cached *inputs* and stop in-flight ones from being stored."""
         workspace_id = current_workspace_id()
+        project_id = _project_key(project_id)
         with self._lock:
             for status_input in inputs:
                 generation_key = (workspace_id, project_id, status_input)

@@ -655,6 +655,58 @@ def test_get_conversations_bulk(
     assert result[b.id].labels == {}
 
 
+def test_get_session_agents_matches_the_full_session_read(
+    conversation_store: SqlAlchemyConversationStore,
+    agent_store: SqlAlchemyAgentStore,
+) -> None:
+    """The narrow agent read gives what the full sessions give, field for field.
+
+    Covers a filed session with a harness override and a role label, a sub-agent,
+    an unfiled session without an agent, and an unknown id, which is omitted.
+    """
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        ConversationStore,
+        SessionAgent,
+    )
+
+    agent = agent_store.create(
+        agent_id="f1e73205d3a559f97d5e9021d95832d2",
+        name="alpha",
+        bundle_location="f1e73205d3a559f97d5e9021d95832d2/h",
+    )
+    project_id = "b" * 32
+    filed = conversation_store.create_conversation(
+        agent_id=agent.id,
+        project_id=project_id,
+        harness_override="codex",
+        labels={PROJECT_IDENTITY_LABEL_KEY: "builder", "omnigent.ui": "terminal"},
+    )
+    child = conversation_store.create_conversation(
+        agent_id=agent.id,
+        kind="sub_agent",
+        title="researcher:sub_001",
+        parent_conversation_id=filed.id,
+        sub_agent_name="researcher",
+    )
+    plain = conversation_store.create_conversation(title="no agent")
+    ids = [filed.id, child.id, plain.id, "5eca720dc2bc6cdc3a99028d7bd0f917"]
+
+    narrow = conversation_store.get_session_agents(ids)
+
+    assert narrow == ConversationStore.get_session_agents(conversation_store, ids)
+    assert narrow[filed.id] == SessionAgent(
+        project_id=project_id,
+        agent_id=agent.id,
+        sub_agent_name=None,
+        harness_override="codex",
+        identity_id="builder",
+    )
+    assert narrow[child.id].sub_agent_name == "researcher"
+    assert narrow[plain.id] == SessionAgent(None, None, None, None, None)
+    assert conversation_store.get_session_agents([]) == {}
+
+
 def test_get_conversations_empty_input_skips_query(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
