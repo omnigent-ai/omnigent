@@ -205,11 +205,16 @@ function cacheReadState(
   state: TicketReadState,
   projectId = "project",
   laneId = "open",
+  updatedAt?: number,
 ) {
-  client.setQueryData([...factoryKeys.board(projectId), "lane", laneId], {
-    pages: [{ tickets: [], readState: [state], unread: [], next_cursor: null }],
-    pageParams: [null],
-  });
+  client.setQueryData(
+    [...factoryKeys.board(projectId), "lane", laneId],
+    {
+      pages: [{ tickets: [], readState: [state], unread: [], next_cursor: null }],
+      pageParams: [null],
+    },
+    updatedAt === undefined ? undefined : { updatedAt },
+  );
 }
 
 function expectDividerBefore(position: number) {
@@ -899,6 +904,38 @@ describe("Factory activity paging", () => {
     open({ queryClient: client });
     await screen.findByText("Comment 5");
     expectDividerBefore(5);
+  });
+
+  it("does not resurrect an evicted marker from an older lane", async () => {
+    fetchEvents.mockResolvedValueOnce({
+      data: [entry(5), entry(4), entry(3), entry(2)],
+      next_cursor: null,
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    cacheReadState(client, { ...readState(null, 5), unread: false }, "project", "current", 1_000);
+    cacheReadState(client, readState(1, 5), "project", "inactive", 2_000);
+
+    open({ queryClient: client });
+    await screen.findByText("Comment 5");
+    expect(screen.queryByText("Unread")).not.toBeInTheDocument();
+  });
+
+  it("uses a marker at newer activity despite an older null marker", async () => {
+    fetchEvents.mockResolvedValueOnce({
+      data: [entry(5), entry(4), entry(3), entry(2)],
+      next_cursor: null,
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    cacheReadState(client, readState(1, 5), "project", "current", 1_000);
+    cacheReadState(client, { ...readState(null, 3), unread: false }, "project", "inactive", 2_000);
+
+    open({ queryClient: client });
+    await screen.findByText("Comment 5");
+    expectDividerBefore(2);
   });
 
   it("updates the cached marker so reopening does not restore the divider", async () => {

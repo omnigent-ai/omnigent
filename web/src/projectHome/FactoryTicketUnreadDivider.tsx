@@ -10,30 +10,28 @@ function cachedTicketReadState(
   ticketId: string,
 ): TicketReadState | undefined {
   const laneKey = [...factoryKeys.board(projectId), "lane"];
-  let seenPosition: number | null = null;
-  let lastPosition = -1;
-  let found = false;
+  const rows: TicketReadState[] = [];
   for (const lane of client.getQueryCache().findAll({ queryKey: laneKey })) {
     const data = lane.state.data as InfiniteData<LanePage> | undefined;
-    for (const page of data?.pages ?? []) {
-      for (const readState of page.readState ?? []) {
-        if (readState.ticket_id !== ticketId) continue;
-        found = true;
-        lastPosition = Math.max(lastPosition, readState.last_position);
-        if (readState.seen_position !== null) {
-          seenPosition = Math.max(seenPosition ?? -1, readState.seen_position);
-        }
-      }
-    }
+    const matching = (data?.pages ?? []).flatMap((page) =>
+      (page.readState ?? []).filter((readState) => readState.ticket_id === ticketId),
+    );
+    rows.push(...matching);
   }
-  return found
-    ? {
-        ticket_id: ticketId,
-        seen_position: seenPosition,
-        last_position: lastPosition,
-        unread: seenPosition === null || lastPosition > seenPosition,
-      }
-    : undefined;
+  if (rows.length === 0) return undefined;
+
+  // Activity positions advance monotonically. At the latest position, a missing
+  // marker cannot be reconstructed from another lane's older retained marker.
+  const lastPosition = Math.max(...rows.map((readState) => readState.last_position));
+  const currentRows = rows.filter((readState) => readState.last_position === lastPosition);
+  const markers = currentRows.map((readState) => readState.seen_position);
+  const seenPosition = markers.includes(null) ? null : Math.max(...(markers as number[]));
+  return {
+    ticket_id: ticketId,
+    seen_position: seenPosition,
+    last_position: lastPosition,
+    unread: currentRows.every((readState) => readState.unread),
+  };
 }
 
 /** The exact next event after a usable pre-open marker, or no displayable boundary. */
