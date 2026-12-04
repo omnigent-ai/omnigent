@@ -379,6 +379,32 @@ async def test_a_filed_agent_cannot_file_its_worker_in_another_project(
     assert {session.id for session in store.list_conversations().data} == before
 
 
+async def test_a_worker_started_unfiled_by_a_filed_agent_cannot_reach_another_project(
+    auth_client, auth_app, db_uri, monkeypatch, orchestration_environment
+):
+    """An unfiled worker takes its filed starter's project, so it can't create in another."""
+    auth_client.headers["X-Forwarded-Email"] = "alice"
+    source = await _create_session_as(auth_client, "", "alice")
+    await _file(auth_client, db_uri, source["id"], await _project(auth_client, "Triage"))
+    other = await _project(auth_client, "Elsewhere")
+    worker_id = await _start_worker(
+        auth_client, auth_app, db_uri, monkeypatch, source, body={"project_id": None}
+    )
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(worker_id).project_id is None
+
+    response = await auth_client.post(
+        "/v1/sessions/orchestrated",
+        headers={
+            **_bind_runner(db_uri, worker_id),
+            ORCHESTRATION_SOURCE_HEADER: worker_id,
+        },
+        json={"agent_id": source["agent_id"], "host_type": "managed", "project_id": other},
+    )
+
+    assert response.status_code == 403, response.text
+    assert "filed in" in response.json()["error"]["message"]
+
+
 @pytest.mark.parametrize("by_id", [False, True])
 async def test_the_tool_files_a_worker_in_a_named_project_without_its_defaults(
     auth_client, auth_app, db_uri, monkeypatch, by_id

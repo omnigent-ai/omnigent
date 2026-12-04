@@ -17,9 +17,10 @@ A project route (``/projects/{project_id}/…``) refuses an agent whose session 
 another project, on either board. The routes agents use across projects on purpose
 (intake, Lead messages and board reads) keep their own rules.
 
-With Factory off, a filed agent (one whose session is in a project) can't create a session in
-another project or under a session there, nor move or nest a session into another project, nor
-move one that lives in another project. An unfiled agent is unchanged.
+With Factory off, a filed agent (one whose session, or the session that started it, is in a
+project) can't create a session in another project or under a session there, nor move or nest
+a session into another project, nor move one that lives in another project. An unfiled agent is
+unchanged.
 """
 
 from __future__ import annotations
@@ -107,8 +108,24 @@ def _project_of(lineage: list[Any]) -> str | None:
 
 
 def _filed_project(conversations: ConversationStore, session: Any) -> str | None:
-    """The project a session is filed in: its own, else its nearest ancestor's."""
-    return _project_of(_lineage(conversations, session))
+    """A session's project: its own, else its nearest ancestor's, else its creator's, in turn.
+
+    A session an agent started takes that agent's project, so a worker with no filing of its
+    own stays inside the project of the agent that started it.
+    """
+    seen: set[str] = set()
+    current = session
+    for _ in range(_MAX_LINEAGE):
+        project = _project_of(_lineage(conversations, current))
+        if project:
+            return project
+        seen.add(current.id)
+        creator_id = (current.labels or {}).get(CREATED_BY_SESSION_LABEL_KEY)
+        creator = _conversation(conversations, creator_id) if creator_id else None
+        if creator is None or creator.id in seen:
+            return None
+        current = creator
+    return None
 
 
 def _calling_sessions(connection: HTTPConnection, conversations: ConversationStore) -> list[Any]:
@@ -132,9 +149,7 @@ def agent_source(
     """
     sessions = _calling_sessions(connection, conversations)
     projects = {
-        project
-        for session in sessions
-        if (project := _project_of(_lineage(conversations, session)))
+        project for session in sessions if (project := _filed_project(conversations, session))
     }
     if not projects:
         return None
@@ -151,7 +166,7 @@ def hidden_from_agent(
     if target.project_id in source_projects:
         return False
     lineage = _lineage(conversations, target)
-    project = target.project_id or _project_of(lineage)
+    project = _filed_project(conversations, target)
     if not project or project in source_projects:
         return False
     started_by_source = any(

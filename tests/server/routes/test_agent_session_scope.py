@@ -1097,6 +1097,79 @@ async def test_with_factory_off_a_project_move_takes_its_family_only_within_the_
     assert allowed.status_code == 200, allowed.text
 
 
+@pytest.mark.parametrize("depth", [1, 2], ids=["worker", "worker_of_worker"])
+async def test_an_unfiled_session_a_filed_agent_started_keeps_that_agents_project_with_factory_off(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    depth: int,
+) -> None:
+    """A worker of a filed agent has no project of its own, but it still can't reach another one.
+
+    An unrelated unfiled agent is unchanged.
+    """
+    _set_factory(multi_user_app, False)
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    creator = _agent_headers(db_uri, own, ALICE)[ORCHESTRATION_SOURCE_HEADER]
+    for _ in range(depth):
+        creator = _session(db_uri, agent_id, labels={CREATED_BY_SESSION_LABEL_KEY: creator})
+    worker = {
+        **_as_user(ALICE),
+        **_bind_runner(db_uri, creator),
+        ORCHESTRATION_SOURCE_HEADER: creator,
+    }
+
+    unfiled = _session(db_uri, agent_id)
+    refused = await client.patch(
+        f"/v1/sessions/{unfiled}", json={"project_id": other}, headers=worker
+    )
+    assert refused.status_code == 403, refused.text
+    assert _filed_in(db_uri, unfiled) is None
+    refused = await client.post(
+        "/v1/sessions", json={"agent_id": agent_id, "project_id": other}, headers=worker
+    )
+    assert refused.status_code == 403, refused.text
+
+    unrelated = _unfiled_agent_headers(db_uri, ALICE)
+    moved = await client.patch(
+        f"/v1/sessions/{unfiled}", json={"project_id": other}, headers=unrelated
+    )
+    assert moved.status_code == 200, moved.text
+    assert _filed_in(db_uri, unfiled) == other
+    _clears_scope(
+        await client.post(
+            "/v1/sessions", json={"agent_id": agent_id, "project_id": other}, headers=unrelated
+        )
+    )
+
+
+async def test_a_filed_agent_cannot_pull_an_unfiled_session_of_another_project_into_its_own(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """An unfiled session inherits the other project of the session that started it."""
+    _set_factory(multi_user_app, False)
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    filed = _agent_headers(db_uri, own, ALICE)
+    started_elsewhere = _session(db_uri, agent_id, project_id=other)
+    unfiled = _session(db_uri, agent_id, labels={CREATED_BY_SESSION_LABEL_KEY: started_elsewhere})
+
+    # The session reads as another project's, so the agent sees it as missing.
+    assert (await client.get(f"/v1/sessions/{unfiled}", headers=filed)).status_code == 404
+    refused = await client.patch(
+        f"/v1/sessions/{unfiled}", json={"project_id": own}, headers=filed
+    )
+    assert refused.status_code == 404, refused.text
+    assert _filed_in(db_uri, unfiled) is None
+
+
 async def test_the_assistant_seam_admits_a_filed_agent_where_it_allows_the_project(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
