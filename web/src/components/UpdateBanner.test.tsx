@@ -85,6 +85,25 @@ describe("UpdateBanner", () => {
     expect(screen.getByText("Installs automatically on next quit.")).toBeInTheDocument();
   });
 
+  it("stays hidden during a background download and appears once it is ready", async () => {
+    const { bridge, emit } = installBridge({
+      state: "downloading",
+      progress: { percent: 10 },
+      background: true,
+    });
+    render(<UpdateBanner />);
+
+    await waitFor(() => expect(bridge.onStatus).toHaveBeenCalled());
+    emit({ state: "downloading", progress: { percent: 70 }, background: true });
+    expect(screen.queryByRole("region", { name: "Desktop update" })).toBeNull();
+
+    emit({ state: "downloaded", currentVersion: "0.3.0", info: { version: "0.4.0" } });
+    expect(
+      await screen.findByText("Omnigent Desktop 0.4.0 is ready to install"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restart to update" })).toBeInTheDocument();
+  });
+
   it("does not promise install-on-quit when auto install is off", async () => {
     installBridge(
       {

@@ -26,7 +26,6 @@ const OVERLAY_INSET = 12;
  * @param {import("electron").NativeTheme} deps.nativeTheme
  * @param {{ getConfig: Function, getStatus: Function, setConfig: Function,
  *   checkForUpdates: Function, downloadUpdate: Function, installUpdateNow: Function }} deps.updater
- * @param {(parent: Electron.BrowserWindow) => void} deps.openAbout
  * @param {string} deps.overlayPage Absolute path to the built overlay HTML.
  * @param {string} deps.preloadPath Absolute path to update_overlay_preload.js.
  * @param {NodeJS.Platform} [deps.platform] Runtime platform (injectable for tests).
@@ -36,7 +35,6 @@ function createUpdateOverlay({
   ipcMain,
   nativeTheme,
   updater,
-  openAbout,
   overlayPage,
   preloadPath,
   platform = process.platform,
@@ -46,7 +44,7 @@ function createUpdateOverlay({
   const overlays = new Map();
   /** @type {WeakMap<Electron.BrowserWindow, number>} overlay -> last reported height */
   const heights = new WeakMap();
-  /** Parents whose update flow has moved into the About modal. */
+  /** Parents whose update flow is shown in the About window instead. */
   const suppressedParents = new Set();
 
   function overlayForSender(event) {
@@ -279,20 +277,14 @@ function createUpdateOverlay({
       guard(event);
       await updater.checkForUpdates({ manual: true });
     });
+    // Downloads in place: the card itself shows progress and then "Restart to
+    // update", so a slow download never blocks the window behind a modal.
     ipcMain.handle("omnigent:overlay-update-download", async (event) => {
-      const overlay = guard(event);
-      const parent = parentOf(overlay);
+      const parent = parentOf(guard(event));
       if (!parent || parent.isDestroyed()) {
         throw new Error("The update prompt no longer has an active parent window");
       }
-      openAbout(parent);
-      suppress(parent);
-      try {
-        await updater.downloadUpdate();
-      } catch (err) {
-        suppressedParents.delete(parent);
-        throw err;
-      }
+      await updater.downloadUpdate();
     });
     ipcMain.handle("omnigent:overlay-update-install", (event) => {
       guard(event);

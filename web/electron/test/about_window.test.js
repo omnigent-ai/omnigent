@@ -256,14 +256,14 @@ describe("About window", () => {
     assert.match(preload, /close:\s*\(\)\s*=>\s*ipcRenderer\.send\("omnigent:about-close"\)/);
   });
 
-  it("opens a shell-owned modal and reuses it", () => {
+  it("opens a shell-owned, non-modal child window and reuses it", () => {
     const h = makeAbout();
     const parent = new FakeWindow();
     const first = h.controller.open(parent);
 
     assert.equal(h.windows.length, 1);
     assert.equal(first.options.parent, parent);
-    assert.equal(first.options.modal, true);
+    assert.equal(first.options.modal, false);
     assert.equal(first.options.width, ABOUT_WIDTH);
     assert.equal(first.options.height, ABOUT_HEIGHT);
     assert.equal(first.options.webPreferences.contextIsolation, true);
