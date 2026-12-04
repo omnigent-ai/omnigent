@@ -3479,7 +3479,14 @@ function NewChatLandingContent({
     if (!onboardingHostSettled.current) {
       if (onboardingHost.pending) return;
       onboardingHostSettled.current = true;
-      if (onboardingHost.hostId && !sandboxSelected && selectedHostId === null) {
+      const onboardingTarget = (hosts ?? []).find((h) => h.host_id === onboardingHost.hostId);
+      if (
+        onboardingHost.hostId &&
+        !sandboxSelected &&
+        selectedHostId === null &&
+        // The panel takes only a host it offers, like the remembered pick below.
+        (!floating || (onboardingTarget && panelAllowsHost(panelHostId, onboardingTarget)))
+      ) {
         writeLastHostChoice(onboardingHost.hostId);
         setSelectedHostId(onboardingHost.hostId);
         return;

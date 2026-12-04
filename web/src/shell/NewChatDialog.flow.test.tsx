@@ -114,6 +114,8 @@ const PROMPT_HISTORY_KEY = "omnigent:prompt-history:conv_new";
 // The seeded working directory (from the host's persisted recent) that the
 // create body must carry through.
 const SEEDED_WORKSPACE = "/Users/corey/universe/src/foo";
+// Another host's recent, so a create can't pass by keeping host_1's directory.
+const REMOTE_WORKSPACE = "/home/corey/src/foo";
 
 // The landing screen navigates via the embed-aware routing abstraction
 // (`@/lib/routing`), not react-router directly — mock that so the create
@@ -944,7 +946,7 @@ describe("NewChatLandingScreen in the floating panel", () => {
     ]);
     localStorage.setItem(
       RECENT_KEY,
-      JSON.stringify({ host_1: [SEEDED_WORKSPACE], host_2: [SEEDED_WORKSPACE] }),
+      JSON.stringify({ host_1: [SEEDED_WORKSPACE], host_2: [REMOTE_WORKSPACE] }),
     );
     writeLastHostChoice("host_2");
     vi.mocked(authenticatedFetch).mockResolvedValueOnce({
@@ -971,7 +973,7 @@ describe("NewChatLandingScreen in the floating panel", () => {
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(init.body as string)).toMatchObject({
       host_id: "host_2",
-      workspace: SEEDED_WORKSPACE,
+      workspace: REMOTE_WORKSPACE,
     });
   });
 
@@ -1017,7 +1019,7 @@ describe("NewChatLandingScreen in the floating panel", () => {
     setHosts([host(), host({ host_id: "host_2", name: "build-box" })]);
     localStorage.setItem(
       RECENT_KEY,
-      JSON.stringify({ host_1: [SEEDED_WORKSPACE], host_2: [SEEDED_WORKSPACE] }),
+      JSON.stringify({ host_1: [SEEDED_WORKSPACE], host_2: [REMOTE_WORKSPACE] }),
     );
     renderLanding();
     await waitForWorkspaceSeed();
@@ -1040,7 +1042,7 @@ describe("NewChatLandingScreen in the floating panel", () => {
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(init.body as string)).toMatchObject({
       host_id: "host_2",
-      workspace: SEEDED_WORKSPACE,
+      workspace: REMOTE_WORKSPACE,
     });
   });
 
