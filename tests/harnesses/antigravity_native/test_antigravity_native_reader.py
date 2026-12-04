@@ -5253,8 +5253,10 @@ async def test_mirror_posts_the_child_cascade_into_the_child_session(
     )
 
 
+@pytest.mark.parametrize("fails", [False, True], ids=["scheduled-wake", "planner-failure"])
 async def test_mirror_keeps_polling_while_the_child_is_still_working(
     monkeypatch: pytest.MonkeyPatch,
+    fails: bool,
 ) -> None:
     """A child can reply, yield with an active timer, and do more work on waking."""
     sink = _PostSink()
@@ -5268,10 +5270,10 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
         },
     }
     waiting = _done_planner("Waiting for the timer.", step_index=3)
+    sleeping = [prompt, timer, waiting]
+    fired = [prompt, {**timer, "status": "CORTEX_STEP_STATUS_DONE"}, waiting]
     waking = [
-        prompt,
-        {**timer, "status": "CORTEX_STEP_STATUS_DONE"},
-        waiting,
+        *fired,
         {
             "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
             "status": "CORTEX_STEP_STATUS_DONE",
@@ -5281,8 +5283,13 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
         tool,
     ]
     final = _done_planner("Task complete.", step_index=9)
-    sleeping = [prompt, timer, waiting]
-    script = _StepScript([sleeping] * 4 + [waking, [*waking, final]])
+    if fails:
+        error = {**final, "status": "CORTEX_STEP_STATUS_ERROR"}
+        snapshots = [sleeping] * 4 + [[*sleeping, error]]
+    else:
+        # The timer can finish before its notification appears in the next snapshot.
+        snapshots = [sleeping] * 4 + [fired, fired, waking, waking, [*waking, final]]
+    script = _StepScript(snapshots)
 
     def _steps(port: int, cascade_id: str) -> list[dict[str, object]]:
         if script.calls == 3:
@@ -5291,8 +5298,8 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
         return script(port, cascade_id)
 
     def _status(_port: int) -> dict[str, Any]:
-        # Native IDLE while sleeping, then RUNNING until one poll after the final text.
-        status = "RUNNING" if 4 < script.calls <= 6 else "IDLE"
+        # Native IDLE before the wake and just before the final reply becomes visible.
+        status = "RUNNING" if script.calls in (7, 9) else "IDLE"
         return {"trajectorySummaries": {"child-aaa": {"status": f"CASCADE_RUN_STATUS_{status}"}}}
 
     monkeypatch.setattr(reader, "get_trajectory_steps", _steps)
@@ -5314,7 +5321,18 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
             timeout=_MIRROR_HANG_GUARD_S,
         )
 
-    assert script.calls > 6
+    if fails:
+        assert script.calls == 5
+        assert sink.statuses() == ["running", "failed"]
+        return
+
+    assert script.calls > 9
+    messages = [
+        cast(dict[str, Any], data["item_data"])["content"][0]["text"]
+        for event, data in sink.posts
+        if event == "external_conversation_item" and data.get("item_type") == "message"
+    ]
+    assert messages[1:] == ["Waiting for the timer.", "Task complete."]
     assert "function_call" in sink.item_types()
     assert sink.statuses() == ["running", "idle"]
     assert sink.message_roles() == ["user", "assistant", "assistant"]

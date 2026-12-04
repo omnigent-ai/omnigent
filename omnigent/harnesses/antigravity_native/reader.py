@@ -1956,6 +1956,12 @@ async def _mirror_subagent_cascade(
                 await _sleep(_SUBAGENT_POLL_INTERVAL_S)
                 continue
             mirrored_before = len(child_state.seen)
+            last_step = steps[-1] if steps else None
+            new_reply = (
+                isinstance(last_step, dict)
+                and _step_key(last_step) not in child_state.seen
+                and _is_assistant_text_close_step(last_step)
+            )
             for step in steps:
                 if not isinstance(step, dict):
                     continue
@@ -1975,13 +1981,9 @@ async def _mirror_subagent_cascade(
             pending_schedule = _subagent_has_pending_schedule(steps)
             if len(child_state.seen) != mirrored_before:
                 quiet_polls = 0
-                # Replies trigger a prompt status check; other work uses the quiet backstop.
-                last_step = steps[-1]
-                ends_in_reply = isinstance(last_step, dict) and _is_assistant_text_close_step(
-                    last_step
-                )
-                quiescent_window = 1 if ends_in_reply else _SUBAGENT_QUIESCENT_POLLS
-                check_idle = ends_in_reply and child_state.turn_active and not pending_schedule
+                # A finished schedule can precede its wake. Only a new reply merits a quick check.
+                quiescent_window = 1 if new_reply else _SUBAGENT_QUIESCENT_POLLS
+                check_idle = new_reply and child_state.turn_active and not pending_schedule
                 continue
             if idle and not pending_schedule:
                 _logger.info(
