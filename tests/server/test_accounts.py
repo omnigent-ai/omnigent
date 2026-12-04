@@ -2174,3 +2174,25 @@ def test_cli_login_with_issue_refresh_issues_grant(accounts_app: TestClient) -> 
     assert "access_token" in refresh_body
     # Login grants don't rotate — same token is returned.
     assert refresh_body["refresh_token"] == refresh_token
+
+
+def test_deleting_an_account_drops_its_projects_kept_team_at_once(tmp_path: Path) -> None:
+    """Purging an owner's projects is a bulk delete, so it clears their kept copies itself.
+
+    Otherwise a member could still read a just-deleted project from the kept team.
+    """
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    db_url = f"sqlite:///{tmp_path}/test.db"
+    accounts = SqlAlchemyAccountStore(db_url)
+    accounts.create_user_with_password("admin", hash_password("admin-pw-1234"), is_admin=True)
+    accounts.create_user_with_password("owner", hash_password("owner-pw-1234"))
+    projects = SqlAlchemyProjectStore(db_url)
+    project = projects.create("c" * 32, "Owner's project", "owner")
+    projects.add_share(project.id, "member", user_id="owner")
+    assert projects.get_team(project.id, user_id="member") is not None
+
+    assert accounts.delete_user("owner") is True
+
+    assert projects.get(project.id, user_id="member") is None
+    assert projects.get_team(project.id, user_id="member") is None

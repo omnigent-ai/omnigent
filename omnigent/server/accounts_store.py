@@ -56,6 +56,7 @@ from omnigent.db.utils import (
 from omnigent.entities import Account, AccountToken
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
+from omnigent.server.project_status_cache import TEAM_INPUTS, invalidate_after_commit
 from omnigent.stores.permission_store.sqlalchemy_store import (
     delete_deleted_account_grants,
     delete_deleted_task_grants,
@@ -117,6 +118,9 @@ def _revoke_durable_authority(session: Session, user_id: str, *, now: int) -> No
         )
         .values(project_id=None)
     )
+    # A bulk delete isn't seen by the ORM's flush, so clear each project's kept copy by hand.
+    for project_id in session.scalars(project_ids).all():
+        invalidate_after_commit(session, project_id, TEAM_INPUTS)
     session.execute(
         delete(SqlProject).where(
             SqlProject.workspace_id == workspace_id,
