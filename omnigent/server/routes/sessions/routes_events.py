@@ -324,6 +324,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _wait_for_host_reconnect,
     ensure_runner_connected,
 )
+from omnigent.server.routes.scheduled_task_permissions import refuse_agent_approval
 from omnigent.server.scheduled.telemetry import start_fire_stage
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
@@ -2729,6 +2730,9 @@ def register_events_routes(
                 pass
             return {"queued": False}
         if body.type == _APPROVAL_TYPE:
+            # Only HTTP requests can carry this type; runner-tunnel batches reject it.
+            if isinstance(request, Request):
+                refuse_agent_approval(request)
             # Deliver the verdict through the shared resolver: it
             # sets any server-side harness Future (owner-checked),
             # clears the sidebar badge, and forwards

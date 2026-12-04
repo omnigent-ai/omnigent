@@ -45,6 +45,7 @@ from omnigent.server.routes._sessions.helpers import (
 from omnigent.server.routes._sessions.orchestration import (
     _resolve_elicitation,
 )
+from omnigent.server.routes.scheduled_task_permissions import refuse_agent_approval
 from omnigent.server.schemas import (
     ElicitationResult,
 )
@@ -106,7 +107,8 @@ def register_elicitations_routes(
         :data:`ELICITATION_RESOLVE_LEVEL` gate below (edit, not owner:
         any collaborator who can drive the agent may answer it) and
         the server-side ownership check inside
-        :func:`_resolve_elicitation`.
+        :func:`_resolve_elicitation`. Agent calls are refused first, so an
+        agent cannot answer its own prompt or another session's.
 
         :param request: The inbound request, used for identity
             extraction.
@@ -120,8 +122,10 @@ def register_elicitations_routes(
             optional form ``content``.
         :returns: ``{"queued": False}`` — resolution is synchronous
             and persists no conversation item.
-        :raises OmnigentError: 404 if no session exists.
+        :raises OmnigentError: 403 for an agent's call; 404 if no
+            session exists.
         """
+        refuse_agent_approval(request)
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
             user_id, session_id, ELICITATION_RESOLVE_LEVEL, permission_store, conversation_store

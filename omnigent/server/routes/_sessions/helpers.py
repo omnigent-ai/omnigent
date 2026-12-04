@@ -3828,10 +3828,33 @@ def _publish_elicitation_resolved(
     session_stream.publish(session_id, payload)
 
 
+def _session_owns_pending_elicitation(session_id: str, elicitation_id: str) -> bool:
+    """
+    Whether *session_id* is where the elicitation is pending.
+
+    An ancestor's mirror of a child's prompt names the child as its target,
+    so it does not count. Call before the resolved publish, which drops the
+    id from the pending index.
+
+    :param session_id: Session/conversation identifier, e.g.
+        ``"conv_abc123"``.
+    :param elicitation_id: Correlation id, e.g. ``"elicit_abc123"``.
+    :returns: ``True`` when the pending index lists the id under this session.
+    """
+    entry = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+    if entry is None:
+        return False
+    params = entry[1].get("params")
+    target = params.get("target_session_id") if isinstance(params, dict) else None
+    return target in (None, session_id)
+
+
 async def _forward_approval_to_runner(
     session_id: str,
     data: dict[str, Any],
     runner_router: RunnerRouter | None,
+    *,
+    elicitation_owned: bool,
 ) -> None:
     """
     Forward an approval verdict to the session's bound runner.
@@ -3845,6 +3868,10 @@ async def _forward_approval_to_runner(
     errors are logged, not raised — a dead runner must not fail the
     caller's resolution (the server-side Future was already set).
 
+    A runner can host several sessions and keys its parked approvals by
+    id alone, so a verdict for another session's prompt is dropped here,
+    as the in-process resolve drops it.
+
     :param session_id: Session/conversation identifier, e.g.
         ``"conv_abc123"``.
     :param data: The approval payload to forward verbatim as the
@@ -3852,7 +3879,12 @@ async def _forward_approval_to_runner(
         "action": "accept"}``.
     :param runner_router: Router used to resolve the bound runner, or
         ``None`` in in-process setups (forward skipped).
+    :param elicitation_owned: Whether *session_id* holds the elicitation,
+        from :func:`_session_owns_pending_elicitation`. ``False`` skips the
+        forward.
     """
+    if not elicitation_owned:
+        return
     if data.get("action") in ("decline", "cancel"):
         runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
     else:
@@ -13964,6 +13996,7 @@ __all__ = [
     "_scope_muted_label_seed",
     "_seed_missing_title",
     "_seed_missing_title_from_user_message",
+    "_session_owns_pending_elicitation",
     "_session_status_from_cache",
     "_session_status_with_child_rollup",
     "_set_background_tasks",

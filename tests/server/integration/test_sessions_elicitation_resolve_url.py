@@ -32,19 +32,29 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from types import SimpleNamespace
 from typing import Any
+from urllib import request as urllib_request
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
-from omnigent.runtime import get_caps, session_stream
+from omnigent.cli_auth import databricks_request_headers
+from omnigent.native import native_cost_popup
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runtime import get_caps, pending_elicitations, session_stream
 from omnigent.runtime.caps import RuntimeCaps
+from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.routes._sessions import helpers as session_helpers
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from tests.server.helpers import create_test_agent
 from tests.server.helpers import policy_tool_call_request as _tool_call_request
+from tests.server.integration.test_sessions_attribution import _bind_runner
 
 pytestmark = pytest.mark.asyncio
 
@@ -1352,6 +1362,356 @@ async def test_resolve_url_cross_user_forbidden(
     # Non-owner is denied (403 forbidden, or 404 to avoid leaking
     # existence — both are acceptable refusals).
     assert resp.status_code in (403, 404), resp.text
+
+
+# ── Agent refusal, person and cost-popup callers, runner forward ────
+
+
+def _set_factory(app: FastAPI, enabled: bool) -> None:
+    """
+    Turn Factory on or off for the app under test.
+
+    :param app: The app whose feature flags each request reads.
+    :param enabled: ``True`` to enable Factory, which turns on agent scope.
+    """
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory" if enabled else ""}
+    )
+
+
+_FACTORY_STATES = pytest.mark.parametrize(
+    "factory_enabled", [False, True], ids=["factory-off", "factory-on"]
+)
+
+_AGENT_TEST_PROJECT_ID = "c" * 32
+
+
+def _agent_sessions_on_runner(db_uri: str, *session_ids: str) -> dict[str, str]:
+    """
+    File sessions in one project and bind them to one runner, as agent sessions are.
+
+    With Factory on, agent scope lets a call through only when the agent's session
+    is verifiably its runner's and shares the target's project. Setting that up makes
+    the refusal under test the one that fires.
+
+    :param db_uri: Test database URI.
+    :param session_ids: Sessions an agent may call from, e.g. ``"conv_a"``.
+    :returns: The runner-tunnel headers an agent's call from these sessions carries.
+    """
+    conversations = SqlAlchemyConversationStore(db_uri)
+    runner_headers: dict[str, str] = {}
+    for session_id in session_ids:
+        conversations.set_conversation_project(session_id, _AGENT_TEST_PROJECT_ID)
+        runner_headers = _bind_runner(db_uri, session_id)
+    return runner_headers
+
+
+@_FACTORY_STATES
+@pytest.mark.parametrize("caller", ["own-session", "other-session", "runner-token"])
+async def test_resolve_url_refuses_agent_caller(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    factory_enabled: bool,
+    caller: str,
+) -> None:
+    """
+    An agent cannot resolve a parked prompt, its own or another session's.
+
+    A runner marks an agent's call with its source-session header or its tunnel
+    token. Both are refused with 403 with Factory on or off, and the prompt stays
+    parked until a person answers it.
+    """
+    _set_factory(app, factory_enabled)
+    agent = await create_test_agent(client, "test-resolve-url-agent-refused")
+    prompt_session = await _create_session(client, agent["id"])
+    other_session = await _create_session(client, agent["id"])
+    hook_task, elicitation_id = await _park_permission_hook(client, prompt_session)
+    runner_headers = _agent_sessions_on_runner(db_uri, prompt_session, other_session)
+    _record_runner_forwards(monkeypatch)
+    agent_headers = {
+        "own-session": {**runner_headers, ORCHESTRATION_SOURCE_HEADER: prompt_session},
+        "other-session": {**runner_headers, ORCHESTRATION_SOURCE_HEADER: other_session},
+        "runner-token": runner_headers,
+    }[caller]
+
+    refused = await client.post(
+        f"/v1/sessions/{prompt_session}/elicitations/{elicitation_id}/resolve",
+        json={"action": "accept"},
+        headers=agent_headers,
+    )
+    assert refused.status_code == 403, refused.text
+    assert "Agents cannot answer approval prompts" in refused.text
+    assert not hook_task.done(), "an agent's verdict resolved the parked prompt"
+    assert pending_elicitations.count_for(prompt_session) == 1
+
+    verdict = await client.post(
+        f"/v1/sessions/{prompt_session}/elicitations/{elicitation_id}/resolve",
+        json={"action": "accept"},
+    )
+    assert verdict.status_code == 202, verdict.text
+    resp = await hook_task
+    assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+
+
+@_FACTORY_STATES
+async def test_resolve_url_allows_person_caller(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    factory_enabled: bool,
+) -> None:
+    """
+    A person's resolve call, with no runner headers, resolves the prompt.
+
+    Covers the web card, the REPL and the SDK, which all post this way.
+    """
+    _set_factory(app, factory_enabled)
+    agent = await create_test_agent(client, "test-resolve-url-person-allowed")
+    session_id = await _create_session(client, agent["id"])
+    hook_task, elicitation_id = await _park_permission_hook(client, session_id)
+
+    verdict = await client.post(
+        f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+        json={"action": "accept"},
+    )
+    assert verdict.status_code == 202, verdict.text
+    resp = await hook_task
+    assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+
+
+@_FACTORY_STATES
+async def test_resolve_url_allows_native_cost_popup_verdict(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    factory_enabled: bool,
+) -> None:
+    """
+    The native cost popup's verdict POST is not agent-origin, so it resolves the prompt.
+
+    The popup sends the auth headers the runner writes to its config file, and no
+    runner marker. The test captures the request ``_post_verdict`` builds and
+    replays it at the server.
+    """
+    _set_factory(app, factory_enabled)
+    agent = await create_test_agent(client, "test-resolve-url-cost-popup")
+    session_id = await _create_session(client, agent["id"])
+    hook_task, elicitation_id = await _park_permission_hook(client, session_id)
+    server_url = "http://omnigent.test"
+    sent: list[urllib_request.Request] = []
+
+    def _capture_urlopen(req: urllib_request.Request, timeout: float) -> contextlib.nullcontext:
+        sent.append(req)
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(
+        native_cost_popup,
+        "request",
+        SimpleNamespace(Request=urllib_request.Request, urlopen=_capture_urlopen),
+    )
+    native_cost_popup._post_verdict(
+        ap_server_url=server_url,
+        auth_headers=databricks_request_headers(server_url, bearer_token="popup-token"),
+        session_id=session_id,
+        elicitation_id=elicitation_id,
+        action="accept",
+    )
+
+    (popup_request,) = sent
+    sent_names = {name.lower() for name, _ in popup_request.header_items()}
+    assert ORCHESTRATION_SOURCE_HEADER.lower() not in sent_names
+    assert RUNNER_TUNNEL_TOKEN_HEADER.lower() not in sent_names
+    verdict = await client.post(
+        urlsplit(popup_request.full_url).path,
+        content=popup_request.data,
+        headers=dict(popup_request.header_items()),
+    )
+    assert verdict.status_code == 202, verdict.text
+    resp = await hook_task
+    assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+
+
+async def test_approval_event_allows_person_caller(client: httpx.AsyncClient) -> None:
+    """
+    The in-band ``approval`` event resolves a parked prompt for a person.
+
+    Clients that still post the legacy event keep working; only agent calls are refused.
+    """
+    agent = await create_test_agent(client, "test-approval-event-person")
+    session_id = await _create_session(client, agent["id"])
+    hook_task, elicitation_id = await _park_permission_hook(client, session_id)
+
+    verdict = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "approval", "data": {"elicitation_id": elicitation_id, "action": "accept"}},
+    )
+    assert verdict.status_code == 202, verdict.text
+    resp = await hook_task
+    assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+
+
+@_FACTORY_STATES
+async def test_approval_event_refuses_agent_on_own_prompt(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    factory_enabled: bool,
+) -> None:
+    """
+    An agent cannot resolve its own prompt through the ``approval`` event either.
+
+    The event path reaches the same resolver as the URL endpoint, so it must refuse
+    agents too, or the URL refusal would be a bypass.
+    """
+    _set_factory(app, factory_enabled)
+    agent = await create_test_agent(client, "test-approval-event-agent-refused")
+    session_id = await _create_session(client, agent["id"])
+    hook_task, elicitation_id = await _park_permission_hook(client, session_id)
+    runner_headers = _agent_sessions_on_runner(db_uri, session_id)
+    _record_runner_forwards(monkeypatch)
+
+    refused = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "approval", "data": {"elicitation_id": elicitation_id, "action": "accept"}},
+        headers={**runner_headers, ORCHESTRATION_SOURCE_HEADER: session_id},
+    )
+    assert refused.status_code == 403, refused.text
+    assert "Agents cannot answer approval prompts" in refused.text
+    assert not hook_task.done(), "an agent's approval event resolved its own prompt"
+    assert pending_elicitations.count_for(session_id) == 1
+
+    verdict = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "approval", "data": {"elicitation_id": elicitation_id, "action": "accept"}},
+    )
+    assert verdict.status_code == 202, verdict.text
+    resp = await hook_task
+    assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+
+
+def _runner_side_request(
+    elicitation_id: str, *, target_session_id: str | None = None
+) -> dict[str, Any]:
+    """
+    A runner-side approval request as the session stream publishes it.
+
+    :param elicitation_id: Correlation id, e.g. ``"elicit_runner_side"``.
+    :param target_session_id: Child session a mirrored copy names, e.g.
+        ``"conv_child123"``; ``None`` for the session's own prompt.
+    :returns: The ``response.elicitation_request`` event.
+    """
+    params: dict[str, Any] = {
+        "message": "Run the shell command?",
+        "phase": "tool_call",
+        "policy_name": "example-policy",
+    }
+    if target_session_id is not None:
+        params["target_session_id"] = target_session_id
+    return {
+        "type": "response.elicitation_request",
+        "elicitation_id": elicitation_id,
+        "params": params,
+    }
+
+
+def _record_runner_forwards(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """
+    Record each approval the server forwards to a runner, in place of a live runner.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: The list that fills with ``{"path", "json"}`` for every forwarded post.
+    """
+    forwards: list[dict[str, Any]] = []
+
+    class _RunnerRecorder:
+        async def post(self, path: str, *, json: dict[str, Any], timeout: float) -> None:
+            forwards.append({"path": path, "json": json})
+
+    async def _client_for(
+        session_id: str, runner_router: Any, *, for_control: bool = False
+    ) -> _RunnerRecorder:
+        return _RunnerRecorder()
+
+    monkeypatch.setattr(session_helpers, "_get_runner_client", _client_for)
+    return forwards
+
+
+async def test_resolve_url_forwards_runner_verdict_only_to_owning_session(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A runner-side prompt is answered only through the session it is pending on.
+
+    A runner can host several sessions and keys its parked approvals by id alone,
+    so a verdict posted under another session must not reach the runner.
+    """
+    agent = await create_test_agent(client, "test-resolve-url-runner-owner")
+    owner = await _create_session(client, agent["id"])
+    other = await _create_session(client, agent["id"])
+    elicitation_id = "elicit_runner_side_owner"
+    pending_elicitations.record_publish(owner, _runner_side_request(elicitation_id))
+    forwards = _record_runner_forwards(monkeypatch)
+
+    cross = await client.post(
+        f"/v1/sessions/{other}/elicitations/{elicitation_id}/resolve",
+        json={"action": "accept"},
+    )
+    assert cross.status_code == 202, cross.text
+    assert forwards == []
+
+    owned = await client.post(
+        f"/v1/sessions/{owner}/elicitations/{elicitation_id}/resolve",
+        json={"action": "accept"},
+    )
+    assert owned.status_code == 202, owned.text
+    assert forwards == [
+        {
+            "path": f"/v1/sessions/{owner}/events",
+            "json": {
+                "type": "approval",
+                "data": {"elicitation_id": elicitation_id, "action": "accept"},
+            },
+        }
+    ]
+
+
+async def test_resolve_url_does_not_forward_mirrored_child_prompt(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    An ancestor's mirror of a child's runner-side prompt is not the parent's to answer.
+
+    The parent's stream lists the child's prompt with the child as its target. Only
+    the child's own URL forwards the verdict to the runner.
+    """
+    agent = await create_test_agent(client, "test-resolve-url-runner-mirror")
+    parent = await _create_session(client, agent["id"])
+    child = _create_child_session(db_uri, parent_id=parent, agent_id=agent["id"])
+    elicitation_id = "elicit_runner_side_mirror"
+    pending_elicitations.record_publish(child, _runner_side_request(elicitation_id))
+    pending_elicitations.record_publish(
+        parent, _runner_side_request(elicitation_id, target_session_id=child)
+    )
+    forwards = _record_runner_forwards(monkeypatch)
+
+    via_parent = await client.post(
+        f"/v1/sessions/{parent}/elicitations/{elicitation_id}/resolve",
+        json={"action": "accept"},
+    )
+    assert via_parent.status_code == 202, via_parent.text
+    assert forwards == []
+
+    via_child = await client.post(
+        f"/v1/sessions/{child}/elicitations/{elicitation_id}/resolve",
+        json={"action": "accept"},
+    )
+    assert via_child.status_code == 202, via_child.text
+    assert [forward["path"] for forward in forwards] == [f"/v1/sessions/{child}/events"]
 
 
 # ── GET /sessions/{id}/elicitations/{eid} (approval page) ────

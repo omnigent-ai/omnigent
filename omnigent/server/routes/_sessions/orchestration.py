@@ -396,6 +396,7 @@ from omnigent.server.routes._sessions.helpers import (
     _RunnerForwardResult,
     _scope_muted_label_seed,
     _seed_missing_title_from_user_message,
+    _session_owns_pending_elicitation,
     _session_status_from_cache,
     _session_status_with_child_rollup,
     _SessionEventDispatchResult,
@@ -3048,7 +3049,10 @@ async def _resolve_elicitation(
     3. **Runner forward.** Runner-side elicitations (policy
        approvals parked in the runner's ``_pending_approvals`` dict)
        resolve when the approval event reaches the runner's
-       ``/events``. Forwarded as a canonical ``approval`` event.
+       ``/events``. Forwarded as a canonical ``approval`` event, and
+       only when this session holds the elicitation: a runner can host
+       several sessions, so a verdict for another session's prompt is
+       dropped.
 
     :param session_id: Session/conversation identifier that owns
         the elicitation, e.g. ``"conv_abc123"``.
@@ -3070,6 +3074,10 @@ async def _resolve_elicitation(
     # matches, no resolved event published) rather than 500-ing the
     # client — the runner forward still fires so the runner can reject.
     elicitation_id = data.get("elicitation_id", "")
+    # Read before the resolved publish below drops the id from the pending index.
+    elicitation_owned = isinstance(elicitation_id, str) and _session_owns_pending_elicitation(
+        session_id, elicitation_id
+    )
     content = data.get("content")
     if (
         isinstance(elicitation_id, str)
@@ -3213,7 +3221,9 @@ async def _resolve_elicitation(
             )
     # Runner-side elicitations (policy approvals, scaffold dispatch)
     # resolve when the canonical approval event reaches the runner.
-    await _forward_approval_to_runner(session_id, data, runner_router)
+    await _forward_approval_to_runner(
+        session_id, data, runner_router, elicitation_owned=elicitation_owned
+    )
 
 
 def _spawn_native_approval_popup_forward(

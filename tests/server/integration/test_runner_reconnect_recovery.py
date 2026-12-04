@@ -556,11 +556,15 @@ async def test_unreadable_bundle_does_not_block_other_sessions_on_old_runner(
         await _forward_session_change_to_runner_impl(failed.id, router, {"type": "interrupt"})
         assert controls == ["interrupt", "stop_session", "interrupt"]
         for action in ("decline", "cancel"):
-            await _forward_approval_to_runner(failed.id, {"action": action}, router)
+            await _forward_approval_to_runner(
+                failed.id, {"action": action}, router, elicitation_owned=True
+            )
         assert controls[-2:] == ["approval", "approval"]
         for action in ("accept", [], {}):
             with pytest.raises(OmnigentError):
-                await _forward_approval_to_runner(failed.id, {"action": action}, router)
+                await _forward_approval_to_runner(
+                    failed.id, {"action": action}, router, elicitation_owned=True
+                )
         for event in (
             {"type": "effort_change", "effort": "high"},
             {"type": "model_change", "model": "example-model"},
