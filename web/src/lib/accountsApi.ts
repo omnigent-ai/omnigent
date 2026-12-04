@@ -18,7 +18,6 @@
 
 import { withBasePath } from "./basePath";
 import { withRoutingKey } from "./host";
-import { forgetSavedSessionLists } from "./savedSessionList";
 
 // Standalone accounts endpoints skip the embed transport, so they add the routing key here.
 function accountsFetch(path: string, init?: RequestInit): Promise<Response> {
@@ -129,7 +128,6 @@ export async function logout(): Promise<void> {
  * navigate with a full page load so client caches reset.
  */
 export async function signOutOfBrowserSession(accountsEnabled: boolean): Promise<void> {
-  forgetSavedSessionLists();
   if (accountsEnabled) {
     await logout();
     window.location.href = withBasePath("/login");

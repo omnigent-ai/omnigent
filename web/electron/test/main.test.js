@@ -646,9 +646,8 @@ function loadNavigationHarness({
         if (!oidc.signIn) throw new Error("unexpected browser sign-in");
         return oidc.signIn(...args);
       },
-      signOut: async (signedOutUrl) => {
+      signOut: async () => {
         calls.oidc.signOut++;
-        calls.oidcSignedOut = [...(calls.oidcSignedOut ?? []), signedOutUrl];
       },
       removeStoredGrant: () => false,
     },
@@ -1823,13 +1822,8 @@ describe("Databricks auth mode wiring", () => {
     assert.equal(item.label, "Sign Out of Server");
     await h.api.loadServerUrl(h.win, workspace, undefined, { interactive: true });
     assert.equal(item.enabled, true);
-    const setupPagesBefore = h.calls.loadFile.length;
-    const noticed = [];
-    h.webContents.executeJavaScript = async () => noticed.push(h.calls.loadFile.length);
     item.click();
     await tick();
-    // The page heard about the sign-out before its window left it.
-    assert.deepEqual(noticed, [setupPagesBefore]);
     assert.deepEqual(h.calls.forgottenTokens, [new URL(workspace).origin]);
     assert.equal(new URLSearchParams(h.calls.loadFile.at(-1)[1].search).get("error"), null);
     // Back on the setup page, there's nothing to sign out of.
@@ -1924,30 +1918,6 @@ describe("Databricks auth mode wiring", () => {
     // then sent its window to the connect screen.
     assert.deepEqual(order, ["session(interactive=true)", "session(interactive=false)", "forgot"]);
     assert.equal(h.api.windows.get(h.win).origin, null);
-  });
-
-  it("leaves a window switched to another server during sign-out on that server", async (t) => {
-    const plain = "https://plain.example";
-    const h = loadNavigationHarness({ serverUrl: workspace, databricksMode: "browser" });
-    t.after(h.cleanup);
-    await h.api.loadServerUrl(h.win, workspace, undefined, { interactive: true });
-    let finishNotice;
-    h.webContents.executeJavaScript = () =>
-      new Promise((resolve) => {
-        finishNotice = resolve;
-      });
-    const signingOut = h.api.signOutOfServer(h.win);
-    await tick();
-    await h.api.loadServerUrl(h.win, plain);
-    const setupPages = h.calls.loadFile.length;
-    finishNotice();
-    assert.equal(await signingOut, true);
-    await tick();
-    // The server it was on is signed out; the window stays on the one picked meanwhile.
-    assert.deepEqual(h.calls.forgottenTokens, [new URL(workspace).origin]);
-    assert.ok(h.calls.cookiesRemoved.every(([url]) => new URL(url).origin !== plain));
-    assert.equal(h.api.windows.get(h.win).origin, plain);
-    assert.equal(h.calls.loadFile.length, setupPages);
   });
 
   it("signs out a window that is reconnecting to the workspace too", async (t) => {
@@ -7209,87 +7179,6 @@ describe("OIDC system-browser sign-in wiring", () => {
     assert.equal(h.calls.oidc.signOut, 1);
     assert.equal(setupQuery(h).get("url"), server);
     assert.equal(setupQuery(h).get("error"), null);
-  });
-
-  it("tells the server's pages to forget the signed-in user before Sign Out leaves them", async (t) => {
-    const h = loadNavigationHarness({
-      serverUrl: server,
-      manifest: oidcManifest,
-      oidc: { refresh: minted("renewed") },
-      acceptedSessions: new Set(["renewed"]),
-    });
-    t.after(h.cleanup);
-    h.electron.BrowserWindow.getFocusedWindow = () => h.win;
-    h.api.buildMenu();
-    await h.api.loadServerUrl(h.win, server);
-    const scripts = [];
-    let finishNotice;
-    h.webContents.executeJavaScript = (script) => {
-      scripts.push(script);
-      return new Promise((resolve) => {
-        finishNotice = resolve;
-      });
-    };
-    h.calls.appMenu.getMenuItemById("sign_out_server").click();
-    await settle();
-    assert.deepEqual(scripts, ['window.dispatchEvent(new Event("omnigent:server-sign-out"))']);
-    assert.equal(h.calls.oidc.signOut ?? 0, 0, "signed out before the page forgot its data");
-    finishNotice();
-    await settle();
-    assert.equal(h.calls.oidc.signOut, 1);
-    assert.equal(setupQuery(h).get("url"), server);
-  });
-
-  it("signs out the server a window was on when it switches servers during the notice", async (t) => {
-    const other = "https://other.example";
-    const h = loadNavigationHarness({
-      serverUrl: server,
-      manifest: oidcManifest,
-      oidc: { refresh: minted("renewed") },
-      acceptedSessions: new Set(["renewed"]),
-    });
-    t.after(h.cleanup);
-    await h.api.loadServerUrl(h.win, server);
-    let finishNotice;
-    h.webContents.executeJavaScript = () =>
-      new Promise((resolve) => {
-        finishNotice = resolve;
-      });
-    const signingOut = h.api.signOutOfServer(h.win);
-    await settle();
-    await h.api.loadServerUrl(h.win, other);
-    assert.equal(h.api.windows.get(h.win).authKind, "oidc");
-    const setupPages = h.calls.loadFile.length;
-    finishNotice();
-    assert.equal(await signingOut, true);
-    await settle();
-    assert.deepEqual(h.calls.oidcSignedOut, [server]);
-    assert.deepEqual(
-      h.calls.cookiesRemoved.map(([url, name]) => [new URL(url).origin, name]),
-      [[server, "__Host-ap_session"]],
-    );
-    // The other server's connection is untouched: still attached, still loaded.
-    assert.equal(h.api.windows.get(h.win).origin, other);
-    assert.equal(h.calls.loadFile.length, setupPages);
-    h.electron.BrowserWindow.getFocusedWindow = () => h.win;
-    h.api.buildMenu();
-    assert.equal(h.calls.appMenu.getMenuItemById("sign_out_server").enabled, true);
-  });
-
-  it("signs out even when a page never answers the sign-out notice", async (t) => {
-    const h = loadNavigationHarness({
-      serverUrl: server,
-      manifest: oidcManifest,
-      oidc: { refresh: minted("renewed") },
-      acceptedSessions: new Set(["renewed"]),
-    });
-    t.after(h.cleanup);
-    await h.api.loadServerUrl(h.win, server);
-    h.webContents.executeJavaScript = () => new Promise(() => {});
-    assert.equal(await h.api.signOutOfServer(h.win), true);
-    await settle();
-    assert.equal(h.calls.oidc.signOut, 1);
-    assert.equal(setupQuery(h).get("url"), server);
   });
 
   it("still reports an incomplete sign-out when clearing the session cookie fails", async (t) => {

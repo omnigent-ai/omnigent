@@ -462,15 +462,12 @@ function createOidcAuth({
    * Sign the window's server out, as the web app's own sign-out does: every
    * window on it returns to the connect screen.
    *
-   * @param {Promise<unknown>} [ready] Waited for after the window's connection
-   *   is read, so a server switch meanwhile still signs out the server it was on.
    * @returns {Promise<boolean>} false when the window has no OIDC session
    *   here, or the saved sign-in couldn't be fully cleared.
    */
-  async function signOutWindow(win, ready) {
+  async function signOutWindow(win) {
     const ctx = connections.get(win);
     if (!ctx || !current(ctx)) return false;
-    if (ready) await ready;
     return signOut(ctx);
   }
 

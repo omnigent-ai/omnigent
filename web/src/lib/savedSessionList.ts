@@ -11,15 +11,6 @@ import { compareSessionRows } from "./sidebarData";
 
 const STORAGE_PREFIX = "omnigent:session-list:v1:";
 const SAVED_SESSION_LIST_VERSION = 1;
-// Changed by every sign-out on this origin. A page saves only while it still
-// holds the value it read when it loaded, so no open page can restore a list.
-const SIGN_OUT_GENERATION_KEY = "omnigent:session-list:sign-out";
-
-/**
- * Dispatched on `window` to forget saved lists. The desktop shell sends it to a
- * server's pages before it signs that server out (see `signOutOfServer` there).
- */
-export const SERVER_SIGN_OUT_EVENT = "omnigent:server-sign-out";
 
 /** A saved list older than this is too stale to stand in for the real one. */
 export const SAVED_SESSION_LIST_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -33,24 +24,6 @@ interface SavedSessionList {
   /** Epoch milliseconds. */
   savedAt: number;
   rows: Conversation[];
-}
-
-function readSignOutGeneration(): string | null {
-  try {
-    return window.localStorage.getItem(SIGN_OUT_GENERATION_KEY);
-  } catch {
-    return null;
-  }
-}
-
-let pageGeneration = typeof window === "undefined" ? null : readSignOutGeneration();
-let savingStopped = false;
-// Keys this page wrote, removed again if another page signs out.
-const writtenKeys = new Set<string>();
-
-function savingAllowed(): boolean {
-  if (!savingStopped && readSignOutGeneration() !== pageGeneration) savingStopped = true;
-  return !savingStopped;
 }
 
 /**
@@ -177,48 +150,14 @@ function writeSavedSessionList(
   };
   try {
     window.localStorage.setItem(key, JSON.stringify(entry));
-    writtenKeys.add(key);
   } catch {
     // Quota exceeded or storage disabled: keep the previous copy, if any.
   }
 }
 
 /** Remove every saved session list on this origin. */
-export function clearSavedSessionLists(): void {
+function clearSavedSessionLists(): void {
   for (const key of savedListKeys()) removeEntry(key);
-}
-
-/** On sign-out: remove every saved list, and stop every open page on this origin saving one. */
-export function forgetSavedSessionLists(): void {
-  savingStopped = true;
-  try {
-    window.localStorage.setItem(
-      SIGN_OUT_GENERATION_KEY,
-      `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-    );
-  } catch {
-    // Storage is unavailable, so other pages can't save either.
-  }
-  clearSavedSessionLists();
-}
-
-if (typeof window !== "undefined") {
-  window.addEventListener(SERVER_SIGN_OUT_EVENT, forgetSavedSessionLists);
-  window.addEventListener("storage", (event) => {
-    if (event.key !== null && event.key !== SIGN_OUT_GENERATION_KEY) return;
-    if (savingAllowed()) return;
-    // Another page signed out; a write from here may have landed after its clear.
-    for (const key of writtenKeys) removeEntry(key);
-    writtenKeys.clear();
-  });
-}
-
-/** Test-only: forget sign-outs, so this page may save again. */
-export function resetSavedSessionListsForTests(): void {
-  removeEntry(SIGN_OUT_GENERATION_KEY);
-  pageGeneration = null;
-  savingStopped = false;
-  writtenKeys.clear();
 }
 
 /**
@@ -244,7 +183,7 @@ export function saveSessionList(
     return () => {};
   }
   const key = savedSessionListKey(userId);
-  if (key === null || !savingAllowed()) return () => {};
+  if (key === null) return () => {};
   // Leave nothing of another account that used this browser on this server.
   const server = serverOfKey(key);
   for (const other of savedListKeys()) {
@@ -256,7 +195,6 @@ export function saveSessionList(
   const save = () => {
     if (timer !== null) clearTimeout(timer);
     timer = null;
-    if (!savingAllowed()) return;
     if (savedSessionListKey(userId) !== key) {
       if (!getOmnigentPersistSessionList()) clearSavedSessionLists();
       return;

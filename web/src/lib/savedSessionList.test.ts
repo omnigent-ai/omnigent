@@ -4,13 +4,10 @@ import type { Conversation } from "@/hooks/useConversations";
 import type * as HostModule from "./host";
 import { getOmnigentPersistSessionList, setOmnigentHostConfig } from "./host";
 import {
-  forgetSavedSessionLists,
   readSavedSessionList,
-  resetSavedSessionListsForTests,
   SAVED_SESSION_LIST_MAX_AGE_MS,
   SAVED_SESSION_LIST_MAX_ROWS,
   SAVED_SESSION_LIST_WRITE_DELAY_MS,
-  SERVER_SIGN_OUT_EVENT,
   saveSessionList,
   savedSessionListKey,
 } from "./savedSessionList";
@@ -63,7 +60,6 @@ beforeEach(() => {
   server.identity = "server-a";
   server.apiBase = "";
   client = new QueryClient();
-  resetSavedSessionListsForTests();
 });
 
 afterEach(() => {
@@ -316,74 +312,5 @@ describe("turning saving off", () => {
     setOmnigentHostConfig({ persistSessionList: false });
     vi.advanceTimersByTime(SAVED_SESSION_LIST_WRITE_DELAY_MS);
     expect(savedListKeys()).toEqual([]);
-  });
-});
-
-describe("signing out", () => {
-  it("removes every saved list on sign-out and saves nothing more from the page", () => {
-    startSaving();
-    client.setQueryData(LIST_KEY, listData([row("a")]));
-    pageHidden();
-    localStorage.setItem(savedSessionListKey("bob")!, "{}");
-    localStorage.setItem("unrelated", "kept");
-    forgetSavedSessionLists();
-    expect(savedListKeys()).toEqual([]);
-    client.setQueryData(LIST_KEY, listData([row("b")]));
-    pageHidden();
-    expect(readSavedSessionList("alice")).toBeNull();
-    expect(localStorage.getItem("unrelated")).toBe("kept");
-  });
-
-  it("forgets saved lists, including a pending write, when the desktop shell signs out", () => {
-    vi.useFakeTimers();
-    startSaving();
-    client.setQueryData(LIST_KEY, listData([row("a")]));
-    pageHidden();
-    client.setQueryData(LIST_KEY, listData([row("b"), row("a")]));
-    window.dispatchEvent(new Event(SERVER_SIGN_OUT_EVENT));
-    expect(savedListKeys()).toEqual([]);
-    vi.advanceTimersByTime(SAVED_SESSION_LIST_WRITE_DELAY_MS);
-    pageHidden();
-    expect(savedListKeys()).toEqual([]);
-  });
-
-  it("stops a pending write in another open page, and lets a page loaded later save", async () => {
-    vi.useFakeTimers();
-    startSaving();
-    client.setQueryData(LIST_KEY, listData([row("a")]));
-    // Another tab: a fresh copy of the module sharing this storage.
-    vi.resetModules();
-    const otherPage = await import("./savedSessionList");
-    otherPage.forgetSavedSessionLists();
-    vi.advanceTimersByTime(SAVED_SESSION_LIST_WRITE_DELAY_MS);
-    pageHidden();
-    stops.splice(0).forEach((stop) => stop());
-    expect(savedListKeys()).toEqual([]);
-
-    vi.resetModules();
-    const laterPage = await import("./savedSessionList");
-    const laterClient = new QueryClient();
-    stops.push(laterPage.saveSessionList(laterClient, LIST_KEY, "alice", "updated_at"));
-    laterClient.setQueryData(LIST_KEY, listData([row("b")]));
-    pageHidden();
-    expect(savedIds()).toEqual(["b"]);
-  });
-
-  it("removes this page's write that landed after another page signed out", async () => {
-    startSaving();
-    client.setQueryData(LIST_KEY, listData([row("a")]));
-    pageHidden();
-    const key = savedSessionListKey("alice")!;
-    const written = localStorage.getItem(key)!;
-    vi.resetModules();
-    (await import("./savedSessionList")).forgetSavedSessionLists();
-    localStorage.setItem(key, written);
-    window.dispatchEvent(
-      new StorageEvent("storage", {
-        key: "omnigent:session-list:sign-out",
-        storageArea: localStorage,
-      }),
-    );
-    expect(localStorage.getItem(key)).toBeNull();
   });
 });

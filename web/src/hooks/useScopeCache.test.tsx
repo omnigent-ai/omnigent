@@ -3,11 +3,7 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setOmnigentHostConfig } from "@/lib/host";
-import {
-  readSavedSessionList,
-  resetSavedSessionListsForTests,
-  saveSessionList,
-} from "@/lib/savedSessionList";
+import { readSavedSessionList, saveSessionList } from "@/lib/savedSessionList";
 import {
   clearRecentlyCreated,
   insertCreatedRowIntoCaches,
@@ -79,7 +75,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
   focusManager.setFocused(undefined);
   setOmnigentHostConfig({});
-  resetSavedSessionListsForTests();
   clearSessionTombstones();
   clearRecentlyCreated();
 });

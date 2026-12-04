@@ -2,7 +2,6 @@ import { memo, useEffect, useState } from "react";
 import { CheckIcon, LogOutIcon, PlusIcon, SettingsIcon } from "lucide-react";
 import { toast } from "sonner";
 import { signOutOfBrowserSession } from "@/lib/accountsApi";
-import { forgetSavedSessionLists } from "@/lib/savedSessionList";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { CompactShortcutKeys, settingsShortcutKeys } from "@/components/KeyboardShortcut";
@@ -183,8 +182,6 @@ export const SidebarServerPicker = memo(function SidebarServerPicker() {
 
   const handleSignOut = () => {
     if (nativeServerPicker) {
-      // Here too, for shells that don't tell the page; a successful sign-out leaves it.
-      forgetSavedSessionLists();
       void signOutOfServer().then((ok) => {
         if (!ok) toast.error(`Couldn't sign out of ${currentHost}`);
       });
