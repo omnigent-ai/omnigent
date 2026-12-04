@@ -3905,7 +3905,7 @@ async def _persist_external_conversation_item_unlocked(
             )
     if item.replaces_pending_id is not None and conv.host_id is not None:
         # A saved startup input's receipt frees the next one queued behind it.
-        wake_startup_worker(conv.host_id)
+        wake_startup_worker(conv.host_id, session_id)
     # Not a duplicate: publish side effects for each skipped pair. Items are
     # [user0, error0, user1, error1, ...]; 2 per skipped entry. The consumed
     # event names each skipped entry so clients settle those bubbles in order

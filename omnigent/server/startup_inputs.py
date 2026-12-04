@@ -279,12 +279,21 @@ StartupDispatch = Callable[
 _services: weakref.WeakSet[ManagedStartupInputs] = weakref.WeakSet()
 
 
-def wake_startup_worker(host_id: str) -> None:
-    """Prompt a running host worker to look for the next saved input now."""
+def wake_startup_worker(host_id: str, session_id: str | None = None) -> None:
+    """
+    Prompt a running host worker to look for the next saved input now.
+
+    :param host_id: The host whose worker to wake.
+    :param session_id: A session whose next input is ready, e.g. after an echo freed
+        it. The worker recovers it before going on with its walk of the host's
+        sessions, so it isn't kept waiting for that walk to come round to it.
+    """
     key = (current_workspace_id(), host_id)
     for service in _services:
         entry = service._workers.get(key)
         if entry is not None:
+            if session_id is not None:
+                service._ready.setdefault(key, {})[session_id] = None
             entry[2].set()
 
 
@@ -313,6 +322,8 @@ class ManagedStartupInputs:
         self._sent_at: dict[tuple[int, str, str], float] = {}
         # Submitted inputs whose hold has ended: they no longer hold back the rest.
         self._released: set[tuple[int, str, str]] = set()
+        # Sessions each host worker recovers before going on with its walk, in order.
+        self._ready: dict[tuple[int, str], dict[str, None]] = {}
 
     async def enqueue(
         self,
@@ -598,12 +609,14 @@ class ManagedStartupInputs:
             while self.hosts.get(host_id) is connection:
                 busy = False
                 try:
+                    busy |= await self._recover_ready(app, key, connection)
                     ids = await asyncio.to_thread(
                         self.conversations.list_host_conversation_ids, host_id, after=after
                     )
                     for session_id in ids:
                         if self.hosts.get(host_id) is not connection:
                             return
+                        busy |= await self._recover_ready(app, key, connection)
                         busy |= await self._recover_session(app, session_id, connection)
                     after = ids[-1] if len(ids) == 32 else None
                     delay = 0.25 if busy or after else min(delay * 2, 30.0)
@@ -620,6 +633,7 @@ class ManagedStartupInputs:
         def remove_worker(done: asyncio.Task[None]) -> None:
             if self._workers.get(key, (None, None, None))[1] is done:
                 self._workers.pop(key, None)
+                self._ready.pop(key, None)
 
         task.add_done_callback(remove_worker)
 
@@ -639,6 +653,7 @@ class ManagedStartupInputs:
             if connection is None:
                 return False
             self.host_changed(app, conv.host_id)
+            wake_startup_worker(conv.host_id, session_id)
             return True
         if conv.runner_id is None or app.state.tunnel_registry.get(conv.runner_id) is None:
             return False
@@ -687,6 +702,17 @@ class ManagedStartupInputs:
             wake,
         )
         return True
+
+    async def _recover_ready(
+        self, app: Any, key: tuple[int, str], connection: HostConnection
+    ) -> bool:
+        """Advance the sessions woken for this host worker; return whether work is in flight."""
+        busy = False
+        while ready := self._ready.get(key):
+            session_id = next(iter(ready))
+            del ready[session_id]
+            busy |= await self._recover_session(app, session_id, connection)
+        return busy
 
     async def _recover_session(
         self, app: Any, session_id: str, connection: HostConnection
@@ -992,13 +1018,16 @@ class ManagedStartupInputs:
     ) -> tuple[ConversationItem | None, ConversationItem | None]:
         """The saved input to deliver next, else the submitted one it waits on.
 
-        Failed inputs wait for an explicit retry and hold nothing back. A submitted
-        input awaiting its echo holds back the ones behind it for :data:`_RECEIPT_HOLD_S`;
-        after that they go out in order while its receipt watch carries on.
+        A person's message goes before another session's, and both before automatic
+        ones; each kind keeps its own order. Failed inputs wait for an explicit retry
+        and hold nothing back. A submitted input awaiting its echo holds back the ones
+        behind it for :data:`_RECEIPT_HOLD_S`; after that they go out in order while its
+        receipt watch carries on.
         """
         session_queue_stats.record_queue_depth(
             conv.id, sum(1 for item in items if item.status != "failed")
         )
+        first_peer = None
         first_automatic = None
         for item in items:
             if item.status == "failed":
@@ -1008,12 +1037,14 @@ class ManagedStartupInputs:
                     return None, item
                 self._watch_receipt(conv, item)
                 continue
-            # A person's or another session's message goes before automatic ones.
-            if automatic_kind(item, conv.id) is None:
+            # A person's message goes first, then another session's, then automatic ones.
+            if automatic_kind(item, conv.id) is not None:
+                first_automatic = first_automatic or item
+            elif peer_sender(item) is not None and item.id != initial_input_id(conv.id):
+                first_peer = first_peer or item
+            else:
                 return item, None
-            if first_automatic is None:
-                first_automatic = item
-        return first_automatic, None
+        return first_peer or first_automatic, None
 
     def _holds_back(self, conv: Conversation, item: ConversationItem) -> bool:
         """Whether a submitted input awaiting its echo is still within its hold."""
@@ -1077,7 +1108,7 @@ class ManagedStartupInputs:
             extra={"session_id": session_id},
         )
         if conv.host_id is not None:
-            wake_startup_worker(conv.host_id)
+            wake_startup_worker(conv.host_id, session_id)
         elif runner_worker := self._runner_workers.get((current_workspace_id(), session_id)):
             runner_worker[1].set()
 
@@ -1123,7 +1154,7 @@ class ManagedStartupInputs:
             ):
                 pending_inputs.resolve(session_id, pending_id)
                 if conv.host_id is not None:
-                    wake_startup_worker(conv.host_id)
+                    wake_startup_worker(conv.host_id, session_id)
             return
         # The echo replaces the row, so only an input still awaiting it changes here.
         if not await asyncio.to_thread(
@@ -1140,7 +1171,7 @@ class ManagedStartupInputs:
             session_id, f"unconfirmed_{item_id}", _UNCONFIRMED_INPUT_NOTE, publish_status=False
         )
         if conv.host_id is not None:
-            wake_startup_worker(conv.host_id)
+            wake_startup_worker(conv.host_id, session_id)
 
     async def _fail_or_expire(
         self, session_id: str, item: ConversationItem, *, expected: str

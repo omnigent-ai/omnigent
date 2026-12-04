@@ -1402,7 +1402,7 @@ async def test_an_automatic_input_waits_until_sent_or_its_unread_window_ends(
     env = startup_env
     session_id = await _create(env)
     startup = env.app.state.startup_inputs
-    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda _: None)
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda *_: None)
 
     async def enqueue(text: str, automatic: str | None = None) -> None:
         await startup.enqueue(
@@ -1556,15 +1556,16 @@ async def test_native_receipt_wakes_the_host_worker(
     startup.dispatch = dispatch
     await startup._deliver(env.app, session_id, entry)
     assert env.conv_store.list_pending_inputs(session_id)[0].status == "incomplete"
-    woken: list[str] = []
+    woken: list[tuple[str, ...]] = []
     monkeypatch.setattr(
-        "omnigent.server.routes._sessions.orchestration.wake_startup_worker", woken.append
+        "omnigent.server.routes._sessions.orchestration.wake_startup_worker",
+        lambda *wake: woken.append(wake),
     )
     pending_inputs.reset_for_tests()
     await _simulate_transcript_forwarder_echo(env.client, session_id, _TEXT)
     assert env.conv_store.list_pending_inputs(session_id) == []
     conv = env.conv_store.get_conversation(session_id)
-    assert conv is not None and woken == [conv.host_id]
+    assert conv is not None and woken == [(conv.host_id, session_id)]
 
 
 async def test_unconfirmed_native_submission_stops_holding_later_inputs(
@@ -1585,8 +1586,10 @@ async def test_unconfirmed_native_submission_stops_holding_later_inputs(
         return {"queued": True, "pending_id": pending_id}
 
     startup.dispatch = dispatch
-    woken: list[str] = []
-    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", woken.append)
+    woken: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        "omnigent.server.startup_inputs.wake_startup_worker", lambda *wake: woken.append(wake)
+    )
     inputs_failed: list[str] = []
     monkeypatch.setattr(
         "omnigent.server.routes.sessions._publish_inputs_failed", inputs_failed.append
@@ -1602,7 +1605,7 @@ async def test_unconfirmed_native_submission_stops_holding_later_inputs(
     [notice] = env.conv_store.list_items(session_id).data
     assert isinstance(notice.data, ErrorData) and notice.data.code == "startup_input_failed"
     conv = env.conv_store.get_conversation(session_id)
-    assert conv is not None and woken == [conv.host_id]
+    assert conv is not None and woken == [(conv.host_id, session_id)]
 
 
 @pytest.mark.parametrize(
@@ -1654,7 +1657,7 @@ async def test_unconfirmed_native_submission_times_out_after_a_server_restart(
     env.conv_store.set_labels(session_id, {SENT_AT_LABEL: f"{first.id}:{time.time() - elapsed}"})
     restarted = ManagedStartupInputs(env.conv_store, original.hosts)
     restarted.dispatch = dispatch
-    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda _: None)
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda *_: None)
 
     try:
         await restarted._recover_session(env.app, session_id, connection)
@@ -1734,7 +1737,7 @@ async def test_receipt_timeout_waits_out_a_busy_turn(
     monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
     monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_BUSY_RECHECK_S", 0.01)
     monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_IDLE_GRACE_S", 0.01)
-    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda _: None)
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda *_: None)
     session_id, _connection, startup, first, sent = await _native_queue_with_follow_up(env)
     status = {"value": "running"}
     monkeypatch.setattr(
@@ -1760,7 +1763,7 @@ async def test_late_echo_settles_an_input_failed_for_want_of_it(
     """An echo after the timeout marks the input delivered and leaves the next one queued."""
     env = startup_env
     monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
-    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda _: None)
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda *_: None)
     session_id, _connection, startup, first, _sent = await _native_queue_with_follow_up(env)
     await startup._deliver(env.app, session_id, first)
     await asyncio.gather(*startup._receipt_watches.values())
@@ -1789,7 +1792,7 @@ async def test_undelivered_input_can_be_sent_again_or_dismissed(
 ) -> None:
     env = startup_env
     monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
-    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda _: None)
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda *_: None)
     inputs_failed: list[str] = []
     monkeypatch.setattr(
         "omnigent.server.routes.sessions._publish_inputs_failed", inputs_failed.append
@@ -1932,7 +1935,7 @@ async def test_an_echo_settles_only_its_own_input_while_several_await_theirs(
     env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
     connection = _connect_host(env, host_id)
     startup = env.app.state.startup_inputs
-    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda _: None)
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda *_: None)
     for text in ("Second", "Third"):
         await startup.enqueue(
             session_id,
@@ -2027,7 +2030,7 @@ async def test_a_lone_input_is_still_settled_by_its_reformatted_echo(
         return {"queued": True, "pending_id": pending_id}
 
     startup.dispatch = dispatch
-    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda _: None)
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda *_: None)
     try:
         await startup._deliver(env.app, session_id, entry)
         await _forwarder_echo(env, session_id, "Run it (as the transcript wrote it)", uuid4().hex)
@@ -2053,13 +2056,15 @@ async def test_a_held_input_says_why_once_its_hold_ends(
         return {"queued": True, "pending_id": "pending"}
 
     startup.dispatch = dispatch
-    woken: list[str] = []
-    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", woken.append)
+    woken: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        "omnigent.server.startup_inputs.wake_startup_worker", lambda *wake: woken.append(wake)
+    )
     with caplog.at_level(logging.WARNING, logger="omnigent.server.startup_inputs"):
         await startup._deliver(env.app, session_id, entry)
         await poll_until_async(lambda: bool(woken), timeout_s=5)
     conv = env.conv_store.get_conversation(session_id)
-    assert conv is not None and woken == [conv.host_id]
+    assert conv is not None and woken == [(conv.host_id, session_id)]
     assert any(
         "has had no transcript echo" in record.getMessage() and entry.id in record.getMessage()
         for record in caplog.records
@@ -2093,6 +2098,43 @@ async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(
         for item in env.conv_store.list_items(session_id).data
         if isinstance(item.data, ErrorData)
     ]
+
+
+async def test_a_woken_session_is_recovered_before_the_rest_of_the_walk(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session whose next input was freed goes ahead of the host worker's walk."""
+    env = startup_env
+    host_id = uuid4().hex
+    _connect_host(env, host_id)
+    startup = env.app.state.startup_inputs
+    walk = ["walked-first", "walked-second", "woken"]
+    monkeypatch.setattr(
+        startup.conversations,
+        "list_host_conversation_ids",
+        lambda _host_id, *, after=None: walk if after is None else [],
+    )
+    recovered: list[str] = []
+    release = asyncio.Event()
+
+    async def recover(_app: Any, session_id: str, _connection: Any) -> bool:
+        recovered.append(session_id)
+        if session_id == "walked-first":
+            await release.wait()
+        return False
+
+    monkeypatch.setattr(startup, "_recover_session", recover)
+    startup.host_changed(env.app, host_id)
+    [(_, worker, _)] = startup._workers.values()
+    try:
+        await poll_until_async(lambda: recovered == ["walked-first"], timeout_s=5)
+        wake_startup_worker(host_id, "woken")
+        release.set()
+        await poll_until_async(lambda: len(recovered) >= 4, timeout_s=5)
+        assert recovered[:4] == ["walked-first", "woken", "walked-second", "woken"]
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
 
 
 async def test_waking_a_host_worker_sets_its_event(startup_env: _Env) -> None:
@@ -2256,18 +2298,19 @@ async def test_peer_messages_in_the_saved_queue_count_as_peer_not_as_the_owners(
     assert followup.status_code == 202, followup.text
 
 
-async def test_a_typed_message_goes_out_before_an_automatic_one_queued_earlier(
+async def test_a_typed_message_goes_out_before_peer_and_automatic_ones_queued_earlier(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """People's and other sessions' messages go first; automatic ones keep their order after."""
+    """A person's message goes first, then other sessions', then automatic ones in order."""
     env = startup_env
     session_id = await _create(env)
     startup = env.app.state.startup_inputs
-    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda _: None)
-    for text, automatic in (
-        ("Digest", "ticket_update"),
-        ("Typed", None),
-        ("Later digest", "ticket_update"),
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda *_: None)
+    for text, automatic, from_session in (
+        ("Digest", "ticket_update", None),
+        ("From a worker", None, uuid4().hex),
+        ("Typed", None, None),
+        ("Later digest", "ticket_update", None),
     ):
         await startup.enqueue(
             session_id,
@@ -2281,6 +2324,7 @@ async def test_a_typed_message_goes_out_before_an_automatic_one_queued_earlier(
             headers=Headers(),
             first=False,
             automatic=automatic,
+            from_session=from_session,
         )
     conv = env.conv_store.get_conversation(session_id)
     assert conv is not None
@@ -2291,10 +2335,14 @@ async def test_a_typed_message_goes_out_before_an_automatic_one_queued_earlier(
     ]
     assert [item.data.content[-1]["text"] for item in queued] == [
         "Digest",
+        "From a worker",
         "Typed",
         "Later digest",
     ]
-    deliver, waiting = startup._next_input(conv, queued)
-    assert (deliver.data.content[-1]["text"], waiting) == ("Typed", None)  # type: ignore[union-attr]
-    deliver, _ = startup._next_input(conv, [item for item in queued if item is not deliver])
-    assert deliver.data.content[-1]["text"] == "Digest"  # type: ignore[union-attr]
+    delivered: list[str] = []
+    while queued:
+        deliver, waiting = startup._next_input(conv, queued)
+        assert deliver is not None and waiting is None
+        delivered.append(deliver.data.content[-1]["text"])  # type: ignore[union-attr]
+        queued = [item for item in queued if item is not deliver]
+    assert delivered == ["Typed", "From a worker", "Digest", "Later digest"]
