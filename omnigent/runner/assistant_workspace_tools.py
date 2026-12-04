@@ -47,6 +47,11 @@ _ROUTES: dict[str, tuple[str, str, tuple[str, ...]]] = {
         "/v1/assistant/agent/tickets",
         ("project", "title", "description", "labels", "requested_by"),
     ),
+    "assistant_role_session_open": (
+        "POST",
+        "/v1/assistant/agent/role-sessions",
+        ("project", "identity_id", "requested_by"),
+    ),
     "assistant_ticket_update": (
         "POST",
         "/v1/assistant/agent/tickets/update",

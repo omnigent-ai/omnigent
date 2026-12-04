@@ -825,6 +825,42 @@
         "title": "AssistantProjectCreate",
         "type": "object"
       },
+      "AssistantRoleSessionOpen": {
+        "additionalProperties": false,
+        "description": "The arguments of `assistant_role_session_open`: a role in one owned project.",
+        "properties": {
+          "identity_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Identity Id",
+            "type": "string"
+          },
+          "project": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Project",
+            "type": "string"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By"
+          }
+        },
+        "required": [
+          "project",
+          "identity_id"
+        ],
+        "title": "AssistantRoleSessionOpen",
+        "type": "object"
+      },
       "AssistantSeen": {
         "additionalProperties": false,
         "description": "Body of `POST /v1/assistant/seen`.",
@@ -25008,6 +25044,49 @@
           }
         },
         "summary": "Propose",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
+    "/v1/assistant/agent/role-sessions": {
+      "post": {
+        "operationId": "agent_role_session_open_v1_assistant_agent_role_sessions_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssistantRoleSessionOpen"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Agent Role Session Open V1 Assistant Agent Role Sessions Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Agent Role Session Open",
         "tags": [
           "assistant"
         ]

@@ -12,10 +12,12 @@ from fastapi import APIRouter, Depends, Request
 
 from omnigent.server.assistant_writes import (
     AssistantProjectCreate,
+    AssistantRoleSessionOpen,
     AssistantTicketCreate,
     AssistantTicketUpdate,
     create_owned_project,
     create_owned_ticket,
+    open_owned_role_session,
     project_create_response,
     update_owned_ticket,
 )
@@ -102,6 +104,29 @@ def create_assistant_writes_router(
             project_store=project_store,
             ticket_store=ticket_store,
             auth_provider=auth_provider,
+        )
+
+    @router.post("/assistant/agent/role-sessions")
+    async def agent_role_session_open(
+        request: Request, body: AssistantRoleSessionOpen
+    ) -> dict[str, Any]:
+        user_id, owner, source = await agent_assistant(
+            request,
+            "Opening role sessions",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            permissions=permissions,
+        )
+        opener = getattr(request.app.state, "ensure_project_identity_session", None)
+        return await open_owned_role_session(
+            request,
+            user_id,
+            owner,
+            source,
+            body,
+            project_store=project_store,
+            auth_provider=auth_provider,
+            open_feature_session=opener,
         )
 
     return router

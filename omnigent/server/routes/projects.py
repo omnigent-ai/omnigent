@@ -582,6 +582,7 @@ def create_projects_router(
     artifact_store: ArtifactStore | None = None,
     inbox_item_store: InboxItemStore | None = None,
     ticket_store: ProjectTicketStore | None = None,
+    register_identity_session_opener: Callable[[Callable[..., Any]], None] | None = None,
 ) -> APIRouter:
     """Build the projects router (``/v1/projects``).
 
@@ -594,6 +595,8 @@ def create_projects_router(
     :param artifact_store: Holds the project agents' bundles.
     :param ticket_store: Lets a resolved persona proposal post the owner's note on
         the ticket that asked for it; ``None`` skips the note.
+    :param register_identity_session_opener: Receives the function that resumes or starts a
+        role's session, so Otto's role-session tool shares the person's start path.
     :returns: A configured :class:`APIRouter`.
     """
     router = APIRouter()
@@ -2395,4 +2398,6 @@ def create_projects_router(
             )
         )
 
+    if register_identity_session_opener is not None:
+        register_identity_session_opener(ensure_identity_session)
     return router

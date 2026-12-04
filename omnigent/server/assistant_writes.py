@@ -9,16 +9,19 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.requests import Request
 
 from omnigent.entities.project import Project
+from omnigent.entities.project_routing import LEAD_IDENTITY_ID
 from omnigent.entities.project_ticket import CreateTicket, TicketActor, TicketLabel, UpdateTicket
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import tickets as factory_tickets
 from omnigent.factory.access import FactoryCaller
+from omnigent.factory.identity_sessions import start_identity_session
 from omnigent.server.assistant_messages import REQUESTED_BY_MAX_CHARS
 from omnigent.server.assistant_source import owner_of_project
 from omnigent.server.assistant_write_limits import (
@@ -389,4 +392,69 @@ async def update_owned_ticket(
         "id": ticket["id"],
         "project_id": project.id,
         "board": board,
+    }
+
+
+class AssistantRoleSessionOpen(BaseModel):
+    """The arguments of ``assistant_role_session_open``: a role in one owned project."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project: str = Field(min_length=1, max_length=ID_MAX_CHARS)
+    identity_id: str = Field(min_length=1, max_length=ID_MAX_CHARS)
+    requested_by: str | None = Field(default=None, max_length=REQUESTED_BY_MAX_CHARS)
+
+
+async def open_owned_role_session(
+    request: Request,
+    user_id: str | None,
+    owner: str,
+    source_session_id: str,
+    body: AssistantRoleSessionOpen,
+    *,
+    project_store: ProjectStore,
+    auth_provider: AuthProvider | None,
+    open_feature_session: Callable[[Request, Project, str], Awaitable[tuple[Any, bool]]] | None,
+) -> dict[str, Any]:
+    """Resume or start one role's session in the owner's project, as the person's own start does.
+
+    The project's Lead is never started here; a person starts it from the project header.
+
+    :raises OmnigentError: ``FORBIDDEN`` for the Lead or a shared project, ``NOT_FOUND``, or the
+        board's own refusal.
+    """
+    project = await asyncio.to_thread(
+        owned_project,
+        project_store,
+        body.project,
+        user_id=user_id,
+        owner=owner,
+        auth_provider=auth_provider,
+    )
+    if body.identity_id == LEAD_IDENTITY_ID:
+        raise OmnigentError(
+            "Otto can't start the Lead; a person starts it from the project header",
+            code=ErrorCode.FORBIDDEN,
+        )
+    factory = getattr(request.app.state, "factory", None)
+    if factory is not None and runs_factory(project, factory):
+        caller = FactoryCaller(
+            user_id=user_id,
+            project=project,
+            level=LEVEL_MANAGE,
+            source_session_id=source_session_id,
+        )
+        started = await start_identity_session(request, factory, caller, body.identity_id)
+        return {**started, "object": "assistant.role_session", "board": "factory"}
+    if open_feature_session is None:
+        raise OmnigentError("Sessions are unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
+    identity, created = await open_feature_session(
+        request, project, normalize_uuid(body.identity_id)
+    )
+    return {
+        "object": "assistant.role_session",
+        "identity_id": identity.id,
+        "session_id": identity.active_session_id,
+        "created": created,
+        "board": "tickets",
     }

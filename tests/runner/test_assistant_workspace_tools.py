@@ -108,6 +108,7 @@ def test_the_tools_have_the_contract_names() -> None:
         "assistant_project_create",
         "assistant_ticket_create",
         "assistant_ticket_update",
+        "assistant_role_session_open",
     } == ASSISTANT_WORKSPACE_TOOL_NAMES
     assert ASSISTANT_WORKSPACE_ROUTE_NAMES == ASSISTANT_WORKSPACE_TOOL_NAMES
 
@@ -325,6 +326,10 @@ async def test_a_call_without_a_server_or_a_session_is_refused() -> None:
     ("name", "arguments"),
     [
         ("assistant_project_create", {"name": "Docs", "requested_by": "serena-test Lead"}),
+        (
+            "assistant_role_session_open",
+            {"project": "p1", "identity_id": "role1", "requested_by": "serena-test Lead"},
+        ),
         (
             "assistant_ticket_update",
             {

@@ -5494,6 +5494,9 @@ def create_app(
                 artifact_store=artifact_store,
                 inbox_item_store=inbox_item_store,
                 ticket_store=ticket_store,
+                register_identity_session_opener=lambda opener: setattr(
+                    app.state, "ensure_project_identity_session", opener
+                ),
             ),
             prefix="/v1",
             tags=["projects"],

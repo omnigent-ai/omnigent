@@ -499,3 +499,135 @@ async def test_an_unknown_ticket_is_not_found(writes: Writes) -> None:
     )
 
     assert response.status_code == 404
+
+
+# Role session open
+
+AGENT_ROLE_SESSIONS_PATH = "/v1/assistant/agent/role-sessions"
+
+
+async def _role(client: httpx.AsyncClient, user: str, project: str, name: str) -> str:
+    added = await client.post(
+        f"/v1/projects/{project}/identities", json={"name": name}, headers=_as(user)
+    )
+    assert added.status_code == 200, added.text
+    return added.json()["id"]
+
+
+async def test_otto_opens_a_role_session_and_resumes_the_same_one(writes: Writes) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+    role = await _role(writes.client, ALICE, project, "Product Designer")
+
+    first = await writes.client.post(
+        AGENT_ROLE_SESSIONS_PATH,
+        json={"project": project, "identity_id": role},
+        headers=_as(ALICE, writes.otto),
+    )
+    again = await writes.client.post(
+        AGENT_ROLE_SESSIONS_PATH,
+        json={"project": project, "identity_id": role},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    # Creating a role starts its session, so Otto's call resumes that one.
+    assert first.status_code == 200, first.text
+    assert first.json()["board"] == "tickets"
+    assert first.json()["created"] is False
+    assert again.status_code == 200, again.text
+    assert again.json()["created"] is False
+    assert again.json()["session_id"] == first.json()["session_id"]
+    assert first.json()["session_id"]
+
+
+async def test_otto_cannot_open_the_lead_on_either_board(writes: Writes) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+
+    response = await writes.client.post(
+        AGENT_ROLE_SESSIONS_PATH,
+        json={"project": project, "identity_id": "orchestrator"},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 403
+    assert "Otto can't start the Lead" in response.text
+    assert [payload for payload in writes.created if payload.get("identity_id")] == []
+
+
+async def test_otto_cannot_open_the_lead_of_a_factory_project(writes_factory: Writes) -> None:
+    project = await _factory_project(writes_factory.client, writes_factory.db_uri, "Factory board")
+
+    response = await writes_factory.client.post(
+        AGENT_ROLE_SESSIONS_PATH,
+        json={"project": project, "identity_id": "orchestrator"},
+        headers=_as(ALICE, writes_factory.otto),
+    )
+
+    assert response.status_code == 403
+    assert "Otto can't start the Lead" in response.text
+
+
+async def test_a_role_in_a_shared_project_is_not_opened(writes: Writes) -> None:
+    shared = await _feature_project(writes.client, BOB, "Bob's board")
+    role = await _role(writes.client, BOB, shared, "Product Designer")
+    shared_to_alice = await writes.client.post(
+        f"/v1/projects/{shared}/shares",
+        json={"user_id": ALICE, "role": "manager"},
+        headers=_as(BOB),
+    )
+    assert shared_to_alice.status_code == 200, shared_to_alice.text
+
+    response = await writes.client.post(
+        AGENT_ROLE_SESSIONS_PATH,
+        json={"project": shared, "identity_id": role},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 403
+    assert "An agent can only change a project its owner owns" in response.text
+
+
+async def test_an_unknown_role_is_not_found(writes: Writes) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+
+    response = await writes.client.post(
+        AGENT_ROLE_SESSIONS_PATH,
+        json={"project": project, "identity_id": "0" * 32},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize("source", [None, "other"])
+async def test_a_person_or_another_session_cannot_open_a_role_through_otto(
+    writes: Writes, source: str | None
+) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+    role = await _role(writes.client, ALICE, project, "Product Designer")
+    source_id = writes.other if source == "other" else None
+
+    response = await writes.client.post(
+        AGENT_ROLE_SESSIONS_PATH,
+        json={"project": project, "identity_id": role},
+        headers=_as(ALICE, source_id),
+    )
+
+    assert response.status_code == 403
+
+
+async def test_otto_opens_a_role_of_a_factory_project_through_factory(
+    writes_factory: Writes,
+) -> None:
+    project = await _factory_project(writes_factory.client, writes_factory.db_uri, "Factory board")
+    role = await _role(writes_factory.client, ALICE, project, "Product Designer")
+
+    response = await writes_factory.client.post(
+        AGENT_ROLE_SESSIONS_PATH,
+        json={"project": project, "identity_id": role},
+        headers=_as(ALICE, writes_factory.otto),
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["board"] == "factory"
+    assert response.json()["identity_id"] == role
+    assert response.json()["session_id"]

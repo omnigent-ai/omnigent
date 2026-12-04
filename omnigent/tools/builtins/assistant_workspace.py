@@ -400,6 +400,26 @@ class AssistantTicketUpdateTool(_AssistantWorkspaceTool):
     )
 
 
+class AssistantRoleSessionOpenTool(_AssistantWorkspaceTool):
+    """Resume or start one role's session in an owned project. Asks first."""
+
+    tool_name = "assistant_role_session_open"
+    tool_description = (
+        "Resume or start one role's session in a project the person owns. The person sees the "
+        "role on a card and approves it first. The Lead is never opened here: the person starts "
+        "it from the project header. Pass requested_by when someone asked for it; it records "
+        "nothing."
+    )
+    parameters = _object(
+        {
+            "project": {**_ID, "description": "The project's ID."},
+            "identity_id": {**_ID, "description": "The role's ID, from the project's team."},
+            "requested_by": {"type": "string", "maxLength": REQUESTED_BY_MAX_CHARS},
+        },
+        required=("project", "identity_id"),
+    )
+
+
 ASSISTANT_WORKSPACE_TOOLS: tuple[type[Tool], ...] = (
     AssistantOverviewTool,
     AssistantProjectReadTool,
@@ -412,6 +432,7 @@ ASSISTANT_WORKSPACE_TOOLS: tuple[type[Tool], ...] = (
     AssistantProjectCreateTool,
     AssistantTicketCreateTool,
     AssistantTicketUpdateTool,
+    AssistantRoleSessionOpenTool,
 )
 ASSISTANT_WORKSPACE_TOOL_NAMES: frozenset[str] = frozenset(
     tool.name() for tool in ASSISTANT_WORKSPACE_TOOLS
