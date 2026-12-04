@@ -1,4 +1,5 @@
 import { ProjectPanelLayout } from "./ProjectPanelLayout";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { CalendarClockIcon, FolderOpenIcon, UsersIcon } from "lucide-react";
 import { useId, useRef } from "react";
@@ -12,12 +13,15 @@ import { ProjectAutomations } from "./ProjectAutomations";
 import { ProjectFilesView } from "./ProjectFilesView";
 import { useTicketProject } from "./useProjectTickets";
 
-const PROJECT_PANELS = [
+export const PROJECT_PANELS = [
   { id: "files", label: "Files", Icon: FolderOpenIcon },
   { id: "automations", label: "Automations", Icon: CalendarClockIcon },
   { id: "team", label: "Agent team", Icon: UsersIcon },
 ] as const;
 type ProjectPanel = (typeof PROJECT_PANELS)[number]["id"];
+
+/** The project page's query parameter naming the open project tool. */
+export const PROJECT_TOOL_PARAM = "panel";
 
 /** Project tools stay beside the main view, with a rail visible when collapsed. */
 export function ProjectSidebar({ projectName }: { projectName: string }) {
@@ -36,6 +40,8 @@ export function ProjectSidebar({ projectName }: { projectName: string }) {
     "projectToolsPanelWidthPx",
   );
   const teamProject = useProjectRecord(active?.id === "team" ? projectId : null).data;
+  // A phone has no room for the rail: its menu opens a tool, which then fills the screen.
+  const phone = useIsMobileViewport();
   function selectPanel(panel: ProjectPanel | null) {
     if (panel === null)
       rail.current?.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus();
@@ -45,12 +51,16 @@ export function ProjectSidebar({ projectName }: { projectName: string }) {
     else next.delete("panel");
     replaceSearch(next);
   }
+  if (phone && !active) return null;
   return (
     <aside
       aria-label="Project sidebar"
-      className="flex min-h-0 shrink-0 border-l border-border bg-background"
+      className={cn(
+        "flex min-h-0 shrink-0 border-l border-border bg-background",
+        phone && "fixed inset-0 z-50 border-l-0",
+      )}
       style={{
-        width: active ? panelWidth : undefined,
+        width: active && !phone ? panelWidth : undefined,
         paddingTop: "var(--omnigent-inset-top, 0px)",
         paddingBottom: "var(--omnigent-inset-bottom, 0px)",
       }}
@@ -60,7 +70,10 @@ export function ProjectSidebar({ projectName }: { projectName: string }) {
           id={panelId}
           role="tabpanel"
           aria-label={active.label}
-          className="relative flex min-h-0 min-w-0 w-[min(26rem,calc(100vw-6rem))] flex-1 flex-col border-r border-border"
+          className={cn(
+            "relative flex min-h-0 min-w-0 flex-1 flex-col",
+            !phone && "w-[min(26rem,calc(100vw-6rem))] border-r border-border",
+          )}
           onKeyDown={(event) => {
             if (event.key === "Escape" && !event.defaultPrevented) {
               event.preventDefault();
@@ -69,7 +82,7 @@ export function ProjectSidebar({ projectName }: { projectName: string }) {
             }
           }}
         >
-          {isDesktop && (
+          {isDesktop && !phone && (
             <div
               {...handleProps}
               aria-label="Resize project sidebar"
@@ -111,6 +124,7 @@ export function ProjectSidebar({ projectName }: { projectName: string }) {
       )}
       <div
         ref={rail}
+        hidden={phone}
         role="tablist"
         aria-label="Project tools"
         aria-orientation="vertical"

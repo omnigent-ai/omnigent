@@ -27,7 +27,7 @@ import { useProjectIdForName } from "@/projectHome/projectRoute";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useIsPhoneViewport } from "@/hooks/useIsPhoneViewport";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { useNavigate } from "@/lib/routing";
+import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
 import { MOBILE_GLASS_SURFACE } from "@/shell/mobileGlass";
@@ -37,6 +37,7 @@ import { projectHomePath, projectRulesPath } from "./projectHomeNavigation";
 import { useProjectTicketsEnabled, useTicketStagesEnabled } from "./useProjectTickets";
 import { ProjectBoardActions, ProjectViewTools } from "./ProjectBoardActions";
 import { ProjectDescriptionDialog } from "./ProjectDescriptionDialog";
+import { PROJECT_PANELS, PROJECT_TOOL_PARAM } from "./ProjectSidebar";
 import { useViewerId } from "@/hooks/useViewerId";
 import {
   canEditMandate,
@@ -162,6 +163,8 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const isMobile = useIsMobileViewport();
   const navigate = useNavigate();
+  const [search] = useSearchParams();
+  const replaceSearch = useReplaceSearchParams();
   const { projectId, config } = useProjectHomeConfig(projectName);
   // The Rules tab needs the board and a real project; a label-only folder keeps the dialog,
   // whose save creates the project.
@@ -234,6 +237,23 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
               {settingsLabel}
             </DropdownMenuItem>
           )}
+          {/* A phone has no tools rail, so its tools open from here. */}
+          {isMobile &&
+            ticketsEnabled &&
+            PROJECT_PANELS.map(({ id, label, Icon }) => (
+              <DropdownMenuItem
+                key={id}
+                className={itemClass}
+                onSelect={() => {
+                  const next = new URLSearchParams(search);
+                  next.set(PROJECT_TOOL_PARAM, id);
+                  replaceSearch(next);
+                }}
+              >
+                <Icon className="size-3.5" />
+                {label}
+              </DropdownMenuItem>
+            ))}
           {isMobile && <DropdownMenuSeparator />}
           {mandateEnabled && (
             <DropdownMenuItem

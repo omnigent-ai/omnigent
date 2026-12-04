@@ -290,6 +290,24 @@ describe("ProjectHomePage views", () => {
     );
   });
 
+  it("gives a phone no tools rail, and opens a tool over the whole screen", () => {
+    mocks.ticketsEnabled = true;
+    mocks.isMobile = true;
+    renderPage("/projects/Payments");
+    expect(screen.queryByRole("complementary", { name: "Project sidebar" })).toBeNull();
+    cleanup();
+    renderPage("/projects/Payments?panel=files");
+    const sidebar = screen.getByRole("complementary", { name: "Project sidebar" });
+    expect(sidebar).toHaveClass("fixed", "inset-0");
+    expect(screen.getByRole("tabpanel", { name: "Files" })).toContainElement(
+      screen.getByText("Files body"),
+    );
+    expect(screen.queryByRole("tablist", { name: "Project tools" })).toBeNull();
+    expect(screen.queryByRole("separator", { name: "Resize project sidebar" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Close project sidebar" }));
+    expect(screen.queryByRole("complementary", { name: "Project sidebar" })).toBeNull();
+  });
+
   it("resizes the tools panel by dragging and keyboard, retaining the width between tabs", () => {
     mocks.ticketsEnabled = true;
     renderPage("/projects/Payments?panel=files");

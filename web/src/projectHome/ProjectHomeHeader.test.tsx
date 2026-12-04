@@ -240,6 +240,21 @@ describe("ProjectHomeTitle", () => {
     );
   }
 
+  it("opens the project tools from the phone menu, which has no tools rail", () => {
+    mocks.isMobile = true;
+    renderTitle();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
+      button: 0,
+    });
+    expect(
+      ["Files", "Automations", "Agent team"].map(
+        (name) => screen.getByRole("menuitem", { name }).textContent,
+      ),
+    ).toEqual(["Files", "Automations", "Agent team"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Agent team" }));
+    expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments\?panel=team$/);
+  });
+
   it("places board actions in the project header without a chat view", () => {
     renderNavigation("board", true, true);
     const header = screen.getByRole("banner");
