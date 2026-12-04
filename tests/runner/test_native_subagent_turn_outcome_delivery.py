@@ -927,6 +927,49 @@ def test_corrected_completion_redelivers_when_inbox_returns() -> None:
         subagent_work._session_inboxes_ref.pop(parent_id, None)
 
 
+def test_corrected_completion_keeps_parent_interrupt_wake_suppression() -> None:
+    """A child that outlives its parent's interrupt delivers its result without a wake.
+
+    Codex-owned threads are left to Codex, which never wakes the parent for them.
+    """
+    parent_id = uuid.uuid4().hex
+    child_id = uuid.uuid4().hex
+    codex_thread_id = uuid.uuid4().hex
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[parent_id] = inbox
+    subagent_work.register_subagent_work(
+        parent_session_id=parent_id,
+        child_session_id=child_id,
+        agent="researcher",
+        title="cite-check",
+    )
+    subagent_work.register_subagent_work(
+        parent_session_id=parent_id,
+        child_session_id=codex_thread_id,
+        agent="codex",
+        title="side",
+        wrapper_label="codex-native-ui-subagent",
+    )
+    try:
+        assert subagent_work.suppress_running_subagent_wakes(parent_id) == [child_id]
+        subagent_work.mark_subagent_work_terminal(child_id, status="cancelled", output="partial")
+        subagent_work.unregister_subagent_work(child_id, remember_drained_delivery=True)
+
+        ack = subagent_work.mark_subagent_work_terminal(
+            child_id, status="completed", output="the verdict", confirmed_completion=True
+        )
+
+        corrected = subagent_work.get_subagent_work(child_id)
+        assert ack.delivered_now
+        assert corrected is not None and corrected.corrected_status == "cancelled"
+        assert corrected.wake_suppressed
+    finally:
+        subagent_work.unregister_subagent_work_for_session(parent_id)
+        subagent_work._drained_delivered_subagent_children.discard(child_id)
+        subagent_work._provisional_cancelled_subagent_work.pop(child_id, None)
+        subagent_work._session_inboxes_ref.pop(parent_id, None)
+
+
 def test_cancelled_inbox_line_surfaces_output_before_cancellation() -> None:
     """The parent-readable line keeps a cancelled dispatch's real output."""
     from omnigent.runner.tool_dispatch import _format_async_task_item

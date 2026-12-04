@@ -1928,8 +1928,12 @@ async def _send_to_in_flight_child(
     """
     from omnigent.runner import subagent_work as _subagent_work
 
+    # A steered turn's result must wake the parent even if it completes during
+    # the post, so lift an interrupt's wake suppression first.
+    steered = _subagent_work.begin_subagent_steer(child_session_id)
     # Post first — before any register/stamp — so a failure leaves the live
     # turn's tracking untouched (nothing to roll back, never a teardown).
+    failure: str | None = None
     try:
         msg_resp = await _post_child_message_event(
             server_client,
@@ -1938,15 +1942,16 @@ async def _send_to_in_flight_child(
             created_by=created_by,
         )
     except httpx.HTTPError as exc:
-        return (
-            f"Error: failed to steer in-flight sub-agent {agent!r} title {title!r}: "
-            f"{type(exc).__name__}: {exc}"
-        )
-    if msg_resp.status_code >= 400:
-        return (
-            f"Error: failed to steer in-flight sub-agent {agent!r} title {title!r}: "
-            f"{msg_resp.status_code} {msg_resp.text[:200]}"
-        )
+        failure = f"{type(exc).__name__}: {exc}"
+    else:
+        if msg_resp.status_code >= 400:
+            failure = f"{msg_resp.status_code} {msg_resp.text[:200]}"
+    finally:
+        # A cancelled post may still have been delivered, so it counts as posted.
+        if steered is not None:
+            _subagent_work.finish_subagent_steer(steered, posted=failure is None)
+    if failure is not None:
+        return f"Error: failed to steer in-flight sub-agent {agent!r} title {title!r}: {failure}"
     async with _subagent_work.in_flight_send_lock(child_session_id):
         entry = _subagent_work.get_subagent_work(child_session_id)
         if entry is not None and entry.status in ("running", "waiting"):

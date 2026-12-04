@@ -15562,7 +15562,8 @@ async def test_send_by_session_id_reuses_running_child_without_restamp() -> None
     into its in-flight turn without a re-stamp or a new entry, rather than bounced
     with "already has a launching or running turn". Keeping the single existing
     entry is what keeps the turn's one completion deliverable and correctly
-    attributed (review issue #1).
+    attributed (review issue #1). A child the parent's interrupt silenced wakes
+    the parent again once steered.
     """
     from omnigent.runner.tool_dispatch import execute_tool
 
@@ -15601,6 +15602,7 @@ async def test_send_by_session_id_reuses_running_child_without_restamp() -> None
         title="merge-task",
     )
     entry.status = "running"
+    entry.wake_suppressed = True
     original_work_id = entry.work_id
 
     async with httpx.AsyncClient(
@@ -15630,9 +15632,133 @@ async def test_send_by_session_id_reuses_running_child_without_restamp() -> None
     assert stamped == [], "reusing a tracked in-flight turn must not re-stamp a new id"
     assert work is not None and work.work_id == original_work_id
     assert work.status == "running"
+    assert not work.wake_suppressed
     assert len(event_posts) == 1
     assert event_posts[0]["created_by"] == "alice@example.com"
     assert event_posts[0]["data"]["content"][0]["text"] == "please stop and report"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("post_status", [200, 503], ids=["steered", "steer-failed"])
+async def test_steering_a_silenced_child_lets_its_result_wake_the_parent(
+    post_status: int,
+) -> None:
+    """Steering lifts an interrupt's wake suppression before posting, restoring it on failure.
+
+    The steered turn can complete while the post is still in flight; its result must
+    wake the parent then too.
+    """
+    from omnigent.runner.tool_dispatch import _send_to_in_flight_child
+
+    suppressed_during_post: list[bool] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions/conv_silenced/events":
+            work = subagent_work.get_subagent_work("conv_silenced")
+            assert work is not None
+            suppressed_during_post.append(work.wake_suppressed)
+            return httpx.Response(post_status, json={"ok": post_status == 200})
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    entry = subagent_work.register_subagent_work(
+        parent_session_id="conv_parent_silenced",
+        child_session_id="conv_silenced",
+        agent="claude",
+        title="merge-task",
+    )
+    entry.status = "running"
+    entry.wake_suppressed = True
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        try:
+            output = await _send_to_in_flight_child(
+                "conv_silenced",
+                "please report back",
+                server_client=server_client,
+                conversation_id="conv_parent_silenced",
+                agent="claude",
+                title="merge-task",
+                child_display_title="claude:merge-task",
+                wrapper_label=None,
+            )
+        finally:
+            subagent_work.unregister_subagent_work("conv_silenced")
+
+    assert suppressed_during_post == [False]
+    assert output.startswith("Error: failed to steer") is (post_status != 200)
+    assert entry.wake_suppressed is (post_status != 200)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overlapping_status", [200, 503], ids=["other-steer-posted", "both-steers-failed"]
+)
+async def test_failed_steer_keeps_an_overlapping_steers_wake(overlapping_status: int) -> None:
+    """A failed steer re-silences its child only when no overlapping steer was posted."""
+    from omnigent.runner.tool_dispatch import _send_to_in_flight_child
+
+    held_post_started = asyncio.Event()
+    release_held_post = asyncio.Event()
+    parent_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method != "POST" or request.url.path != "/v1/sessions/conv_overlap/events":
+            return httpx.Response(404, json={"error": str(request.url)})
+        if json.loads(request.content)["data"]["content"][0]["text"] == "held":
+            held_post_started.set()
+            await release_held_post.wait()
+            return httpx.Response(503, json={"ok": False})
+        return httpx.Response(overlapping_status, json={"ok": overlapping_status == 200})
+
+    entry = subagent_work.register_subagent_work(
+        parent_session_id="conv_parent_overlap",
+        child_session_id="conv_overlap",
+        agent="claude",
+        title="merge-task",
+    )
+    entry.status = "running"
+    entry.wake_suppressed = True
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+
+        async def _steer(message: str) -> str:
+            return await _send_to_in_flight_child(
+                "conv_overlap",
+                message,
+                server_client=server_client,
+                conversation_id="conv_parent_overlap",
+                agent="claude",
+                title="merge-task",
+                child_display_title="claude:merge-task",
+                wrapper_label=None,
+            )
+
+        try:
+            held_steer = asyncio.create_task(_steer("held"))
+            await asyncio.wait_for(held_post_started.wait(), timeout=5)
+            overlapping_output = await _steer("overlapping")
+            release_held_post.set()
+            held_output = await asyncio.wait_for(held_steer, timeout=5)
+            subagent_work._session_inboxes_ref["conv_parent_overlap"] = parent_inbox
+            subagent_work.mark_subagent_work_terminal(
+                "conv_overlap", status="completed", output="MERGED"
+            )
+        finally:
+            subagent_work.unregister_subagent_work("conv_overlap")
+            subagent_work._session_inboxes_ref.pop("conv_parent_overlap", None)
+
+    assert held_output.startswith("Error: failed to steer")
+    assert overlapping_output.startswith("Error: failed to steer") is (overlapping_status != 200)
+    assert entry.steers_in_flight == 0
+    assert parent_inbox.get_nowait()["output"] == "MERGED"
+    expected_wake = entry if overlapping_status == 200 else None
+    assert subagent_work.latest_wake_eligible_subagent_work([entry]) is expected_wake
 
 
 _SSE_RESPONSE_FAILED_SIGN_IN = (

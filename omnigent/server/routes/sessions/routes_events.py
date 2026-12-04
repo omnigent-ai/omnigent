@@ -2384,6 +2384,8 @@ def register_events_routes(
                     codex_side_turn_id=response_id.removeprefix("codex_"),
                 )
             else:
+                # The runner also interrupts the session's running sub-agents.
+                interrupt_payload["interrupt_subagents"] = True
                 _publish_interrupted(session_id)
                 # Fence the cancelled turn (see _interrupt_fenced_sessions).
                 _interrupt_fenced_sessions.add(session_id)

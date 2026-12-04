@@ -1230,7 +1230,10 @@ also settles the web messages still queued at that moment: they leave
 drains it without persisting a `native_prompt_not_recorded` error (an
 exact mirror of it still drains it normally, since the agent did record
 it). A message sent after the Stop, or an interrupt the runner did not
-accept, leaves the queue as it was. The internal terminal-observed
+accept, leaves the queue as it was. An interrupt also interrupts the
+session's running sub-agents, and theirs in turn; a result one of them
+still reports reaches the parent's inbox without starting a parent turn.
+The internal terminal-observed
 envelopes also bypass the queue: `external_conversation_item`
 appends/broadcasts an already-observed item and returns its stored
 `item_id`, while `external_output_text_delta` publishes a transient

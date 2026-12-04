@@ -1478,6 +1478,233 @@ async def test_repeated_idle_status_wakes_parent_only_once() -> None:
     )
 
 
+class _InterruptRecordingServerClient(_WakeRecordingServerClient):
+    """Also records the interrupts the runner forwards to other sessions."""
+
+    def __init__(
+        self, parent_id: str, child_sessions: dict[str, list[dict[str, Any]]] | None = None
+    ) -> None:
+        """
+        :param parent_id: Parent session whose wake POSTs to capture, e.g.
+            ``"9facc6958b99412082046f74da6ae3a6"``.
+        :param child_sessions: Child summaries the server lists per parent, e.g.
+            ``{"conv_parent": [{"id": "conv_child", "busy": True}]}``.
+        """
+        super().__init__(parent_id)
+        self.interrupted_paths: list[str] = []
+        self._child_sessions = child_sessions or {}
+
+    async def get(self, url: str, **kwargs: Any) -> Any:
+        """Serve the configured child listings, else defer to the base.
+
+        :param url: Request URL, e.g. ``"/v1/sessions/conv_parent/child_sessions"``.
+        :param kwargs: Request kwargs (ignored).
+        :returns: A listing response, or the stub 200 from :class:`NullServerClient`.
+        """
+        for parent_id, children in self._child_sessions.items():
+            if url == f"/v1/sessions/{parent_id}/child_sessions":
+                return httpx.Response(200, json={"data": children, "has_more": False})
+        return await super().get(url, **kwargs)
+
+    async def post(self, url: str, **kwargs: Any) -> NullServerClient._Response:
+        """Record an interrupt POST, or defer any other POST to the base.
+
+        :param url: Request URL, e.g. ``"/v1/sessions/c943ce2c5ec44caca1f03d98b79e43fd/events"``.
+        :param kwargs: Request kwargs; the event is in ``json``.
+        :returns: Stub 200 response from :class:`NullServerClient`.
+        """
+        if kwargs.get("json") == {"type": "interrupt", "data": {}}:
+            self.interrupted_paths.append(url)
+            return NullServerClient._Response()
+        return await super().post(url, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "interrupt_subagents", [True, False], ids=["user-interrupt", "declined-approval"]
+)
+async def test_parent_interrupt_stops_running_subagents_from_waking_it(
+    interrupt_subagents: bool,
+) -> None:
+    """
+    A user's interrupt also interrupts running sub-agents, whose results then wake nobody.
+
+    The server sets ``interrupt_subagents`` only for a user's interrupt. A declined
+    approval stops just the parent's turn: its sub-agents keep running, the parent
+    waits for them, and their results still wake it.
+    """
+
+    parent_id = "9facc6958b99412082046f74da6ae3a6"
+    child_id = "c943ce2c5ec44caca1f03d98b79e43fd"
+    session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    server_client = _InterruptRecordingServerClient(parent_id)
+    stream_finished = asyncio.Event()
+    harness_client = _ScriptedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_after_interrupt"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp_after_interrupt"}}),
+        ],
+        stream_finished=stream_finished,
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness_client),  # type: ignore[arg-type]
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+    interrupt: dict[str, Any] = {"type": "interrupt"}
+    if interrupt_subagents:
+        interrupt["interrupt_subagents"] = True
+
+    subagent_work._session_inboxes_ref[parent_id] = session_inbox
+    subagent_work.register_subagent_work(
+        parent_session_id=parent_id,
+        child_session_id=child_id,
+        agent="researcher",
+        title="scan",
+    ).status = "running"
+    try:
+        async with _runner_client(app) as client:
+            resp = await client.post(f"/v1/sessions/{parent_id}/events", json=interrupt)
+            assert resp.status_code == 204, resp.text
+            if interrupt_subagents:
+                await poll_until_async(
+                    lambda: bool(server_client.interrupted_paths), timeout_s=5.0
+                )
+
+            # The parent's next turn ends while the child has not finished yet.
+            resp = await client.post(
+                f"/v1/sessions/{parent_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "agent_id": "ag_interrupt_parent",
+                    "model": "test-agent",
+                    "harness": "openai-agents",
+                    "content": [{"type": "input_text", "text": "anything else?"}],
+                },
+            )
+            assert resp.status_code == 202, resp.text
+            await asyncio.wait_for(stream_finished.wait(), timeout=5.0)
+            await poll_until_async(lambda: parent_id not in app.state.active_turns, timeout_s=5.0)
+            parent_statuses = [
+                event["status"]
+                for event in _drain_session_event_queue(
+                    runner_app._session_event_queues_ref.get(parent_id)
+                )
+                if event.get("type") == "session.status"
+            ]
+
+            resp = await client.post(
+                f"/v1/sessions/{child_id}/events",
+                json={
+                    "type": "external_session_status",
+                    "data": {"status": "idle", "output": "SCAN_DONE"},
+                },
+            )
+            assert resp.status_code == 204, resp.text
+            if interrupt_subagents:
+                # Give a (wrongly) scheduled wake a chance to land before asserting.
+                for _ in range(5):
+                    await asyncio.sleep(0)
+            else:
+                await asyncio.wait_for(server_client.wake_seen.wait(), timeout=5.0)
+    finally:
+        subagent_work.unregister_subagent_work(child_id)
+        subagent_work._session_inboxes_ref.pop(parent_id, None)
+
+    expected_interrupts = [f"/v1/sessions/{child_id}/events"] if interrupt_subagents else []
+    assert server_client.interrupted_paths == expected_interrupts
+    # Older servers receive ``waiting`` as ``running``; either way the parent is not idle.
+    assert (parent_statuses[-1] == "idle") is interrupt_subagents
+    assert session_inbox.get_nowait()["output"] == "SCAN_DONE"
+    assert len(server_client.wake_posts) == (0 if interrupt_subagents else 1)
+
+
+@pytest.mark.asyncio
+async def test_parent_interrupt_reaches_grandchildren_of_a_finished_child() -> None:
+    """
+    A parent's interrupt also stops a child whose turn ended while its own sub-agents run.
+
+    Such a child's dispatch is already complete, so only the server's ``busy`` flag
+    shows it still waiting. Codex-owned threads and idle children are left alone.
+    """
+
+    parent_id = "53e7d5a3c1b04f0d9a6a2e1b8c4f7d20"
+    child_id = "0b7c2f91d4e34a6b8f5e9d1c3a2b6e47"
+    grandchild_id = "e4a91c7d2b3f45e8a6d0c9b1f7e2a538"
+    codex_thread_id = "7d2e9b4a1c6f43d8b5a0e3c9f1d7b264"
+    idle_child_id = "a3f6d1e8c9b247059e4d2a7c1b8f6e30"
+    child_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    server_client = _InterruptRecordingServerClient(
+        child_id,
+        child_sessions={
+            parent_id: [
+                {"id": child_id, "busy": True, "labels": {}},
+                {
+                    "id": codex_thread_id,
+                    "busy": True,
+                    "labels": {"omnigent.wrapper": "codex-native-ui-subagent"},
+                },
+                {"id": idle_child_id, "busy": False, "labels": {}},
+            ],
+            child_id: [{"id": grandchild_id, "busy": True, "labels": {}}],
+        },
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+
+    subagent_work._session_inboxes_ref[child_id] = child_inbox
+    subagent_work.register_subagent_work(
+        parent_session_id=child_id,
+        child_session_id=grandchild_id,
+        agent="researcher",
+        title="deep-scan",
+    )
+    try:
+        async with _runner_client(app) as client:
+            resp = await client.post(
+                f"/v1/sessions/{parent_id}/events",
+                json={"type": "interrupt", "interrupt_subagents": True},
+            )
+            assert resp.status_code == 204, resp.text
+            await poll_until_async(lambda: bool(server_client.interrupted_paths), timeout_s=5.0)
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert server_client.interrupted_paths == [f"/v1/sessions/{child_id}/events"]
+
+            # The server forwards that interrupt to the child's runner.
+            resp = await client.post(
+                f"/v1/sessions/{child_id}/events",
+                json={"type": "interrupt", "interrupt_subagents": True},
+            )
+            assert resp.status_code == 204, resp.text
+            await poll_until_async(
+                lambda: len(server_client.interrupted_paths) == 2, timeout_s=5.0
+            )
+
+            resp = await client.post(
+                f"/v1/sessions/{grandchild_id}/events",
+                json={
+                    "type": "external_session_status",
+                    "data": {"status": "idle", "output": "DEEP_SCAN_DONE"},
+                },
+            )
+            assert resp.status_code == 204, resp.text
+            for _ in range(5):
+                await asyncio.sleep(0)
+    finally:
+        subagent_work.unregister_subagent_work(grandchild_id)
+        subagent_work._session_inboxes_ref.pop(child_id, None)
+
+    assert server_client.interrupted_paths == [
+        f"/v1/sessions/{child_id}/events",
+        f"/v1/sessions/{grandchild_id}/events",
+    ]
+    assert child_inbox.get_nowait()["output"] == "DEEP_SCAN_DONE"
+    assert server_client.wake_posts == []
+
+
 @pytest.mark.asyncio
 async def test_delete_session_clears_pending_subagent_wake() -> None:
     """
