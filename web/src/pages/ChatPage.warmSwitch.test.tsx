@@ -345,8 +345,13 @@ function headerSnapshot() {
     transcript: transcriptNode()?.textContent ?? "",
     railState: rail?.getAttribute("data-state") ?? null,
     railWidth: rail?.style.getPropertyValue("--omnigent-reserved-width") ?? null,
+    // The rail's resize separator sits inside it beside floating panes, otherwise
+    // in the resize gutter beside it.
     railResizeDisabled:
-      rail?.querySelector('[aria-label="Resize panel"]')?.getAttribute("aria-disabled") ?? null,
+      (
+        rail?.querySelector('[aria-label="Resize panel"]') ??
+        document.querySelector("[data-workspace-panel-resize-gutter]")
+      )?.getAttribute("aria-disabled") ?? null,
   };
 }
 
