@@ -1,20 +1,12 @@
 // A Factory project's home: its tickets in the project's stage lanes, with a
 // ticket's detail open in a side panel. Filing needs Editor; the server decides.
 
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type ComponentProps,
-  type ReactNode,
-} from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   DndContext,
   DragOverlay,
   MouseSensor,
   TouchSensor,
-  useDraggable,
   useDroppable,
   useSensor,
   useSensors,
@@ -26,14 +18,13 @@ import {
   ChevronsRightIcon,
   ChevronsRightLeftIcon,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
-import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
+import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import {
   canEditBoard,
@@ -53,13 +44,13 @@ import {
   type TicketGroup,
 } from "@/lib/factoryApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
-import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryProjectInsights } from "./FactoryProjectInsights";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
+import { TicketCard, TicketCards } from "./FactoryTicketCards";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { LaneTabs } from "./LaneTabs";
 import { useProjectComposerStore } from "./ProjectHomeHeader";
@@ -70,16 +61,11 @@ import {
   useLanePreferences,
   usePhoneLane,
 } from "./factoryBoardLanes";
-import {
-  PROJECT_PANEL_CHAT_PARAM,
-  PROJECT_PANEL_TICKET_PARAM,
-  projectTicketPanelSearch,
-} from "./projectHomeNavigation";
+import { PROJECT_PANEL_CHAT_PARAM, PROJECT_PANEL_TICKET_PARAM } from "./projectHomeNavigation";
 import { AmbiguousFactoryProjectError, useFactoryProject } from "./useFactoryProject";
 import { useFinishedFold } from "./useFinishedFold";
 
 const SEARCH_DEBOUNCE_MS = 250;
-const NEEDS_HUMAN_LABEL = "needs-human";
 
 /** One loaded page of a lane: its tickets and which of them the caller hasn't read. */
 export interface LanePage {
@@ -87,7 +73,6 @@ export interface LanePage {
   unread: string[];
   next_cursor: string | null;
 }
-
 function FactoryBoardPlaceholder({
   children,
   composer,
@@ -102,7 +87,6 @@ function FactoryBoardPlaceholder({
     </div>
   );
 }
-
 /** The ticket board for a Factory project; any other project keeps its sessions board. */
 export function FactoryProjectGate({
   projectName,
@@ -978,158 +962,5 @@ function LaneShell({
         {children}
       </div>
     </section>
-  );
-}
-
-function TicketCards({
-  tickets,
-  unread,
-  cancelled = false,
-  draggable = false,
-  dragHeld = false,
-  suppressClick,
-  selectedTicketId,
-  emptyLabel,
-}: {
-  tickets: Ticket[];
-  unread: string[];
-  /** The lane is a cancelled end stage. */
-  cancelled?: boolean;
-  /** Each card can be dragged to another lane. */
-  draggable?: boolean;
-  dragHeld?: boolean;
-  suppressClick?: () => boolean;
-  selectedTicketId: string | null;
-  emptyLabel: string;
-}) {
-  if (tickets.length === 0) {
-    return <p className="px-1.5 py-1 text-sm text-muted-foreground">{emptyLabel}</p>;
-  }
-  return (
-    <ul className="flex flex-col gap-3">
-      {tickets.map((ticket) => (
-        <li key={ticket.id}>
-          {draggable ? (
-            <DraggableTicketCard
-              ticket={ticket}
-              unread={unread.includes(ticket.id)}
-              cancelled={cancelled}
-              selected={ticket.id === selectedTicketId}
-              held={dragHeld}
-              suppressClick={suppressClick}
-            />
-          ) : (
-            <TicketCard
-              ticket={ticket}
-              unread={unread.includes(ticket.id)}
-              cancelled={cancelled}
-              selected={ticket.id === selectedTicketId}
-            />
-          )}
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-/** A card an Editor drags to another lane; it keeps its link, and a drop doesn't open it. */
-function DraggableTicketCard({
-  suppressClick,
-  held = false,
-  ...card
-}: {
-  ticket: Ticket;
-  unread: boolean;
-  cancelled: boolean;
-  selected: boolean;
-  /** Stays mounted but can't be picked up, so a move in flight keeps its focus. */
-  held?: boolean;
-  suppressClick?: () => boolean;
-}) {
-  const { setNodeRef, listeners, isDragging } = useDraggable({
-    id: card.ticket.id,
-    data: { ticket: card.ticket },
-    disabled: held,
-  });
-  return (
-    <TicketCard
-      {...card}
-      linkRef={setNodeRef}
-      // Listeners only: the card keeps its link semantics rather than dnd-kit's button role.
-      linkProps={{
-        ...listeners,
-        draggable: false,
-        onClick: (event) => {
-          if (suppressClick?.()) event.preventDefault();
-        },
-      }}
-      dragging={isDragging}
-    />
-  );
-}
-
-function TicketCard({
-  ticket,
-  unread,
-  cancelled,
-  selected,
-  linkRef,
-  linkProps,
-  dragging = false,
-}: {
-  ticket: Ticket;
-  unread: boolean;
-  cancelled: boolean;
-  selected: boolean;
-  linkRef?: (element: HTMLElement | null) => void;
-  linkProps?: Omit<ComponentProps<"a">, "ref" | "href">;
-  dragging?: boolean;
-}) {
-  const needsPerson = ticket.labels.some((label) => label.key === NEEDS_HUMAN_LABEL);
-  return (
-    <Link
-      {...linkProps}
-      ref={linkRef}
-      to={projectTicketPanelSearch(ticket.id)}
-      aria-current={selected ? "true" : undefined}
-      data-testid="factory-ticket-card"
-      data-cancelled={cancelled ? "" : undefined}
-      className={cn(
-        "flex flex-col gap-1.5 rounded-lg border bg-card p-3 text-left hover:border-muted-foreground/40",
-        cancelled && "bg-muted/40 text-muted-foreground",
-        selected && "ring-2 ring-primary",
-        dragging && "opacity-40",
-      )}
-    >
-      <span className="flex items-start gap-2">
-        <span
-          className={cn(
-            "min-w-0 flex-1 break-words",
-            unread && "font-semibold",
-            cancelled && "line-through decoration-muted-foreground/60",
-          )}
-        >
-          {ticket.title}
-        </span>
-        {cancelled && <span className="sr-only">Cancelled</span>}
-        {unread && (
-          <span className="mt-1.5 size-2 shrink-0 rounded-full bg-primary">
-            <span className="sr-only">Unread</span>
-          </span>
-        )}
-      </span>
-      {ticket.latest_update && (
-        <span className="line-clamp-2 text-sm text-muted-foreground">{ticket.latest_update}</span>
-      )}
-      <span className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        {needsPerson && <Badge variant="outline">Needs a person</Badge>}
-        {ticket.comment_count > 0 && (
-          <span>
-            {ticket.comment_count} {ticket.comment_count === 1 ? "comment" : "comments"}
-          </span>
-        )}
-        <SessionUpdatedLabel updatedAt={ticket.updated_at} />
-      </span>
-    </Link>
   );
 }
