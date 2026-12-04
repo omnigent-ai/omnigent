@@ -3045,6 +3045,8 @@ def create_app(
             agent_store=agent_store,
             agent_cache=agent_cache,
             artifact_store=artifact_store,
+            file_store=file_store,
+            comment_store=comment_store,
             beta_ready=lambda: deployment_gate_enabled(
                 app.state.factory_beta_ready, "factory_beta_ready"
             ),
