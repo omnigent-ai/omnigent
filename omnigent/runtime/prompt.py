@@ -16,6 +16,7 @@ from omnigent.entities import (
 )
 from omnigent.inner.native_attachments import expand_framework_notices
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
+from omnigent.runtime.queue_notice import FALLING_BEHIND_INSTRUCTION
 from omnigent.runtime.tool_result_replay import (
     image_omitted_placeholder,
     strip_unparseable_image_output,
@@ -66,6 +67,11 @@ WORKSPACE_IMAGE_INSTRUCTION = (
 )
 
 
+# Stable framework guidance for every agent, native startup included.
+STABLE_FRAMEWORK_INSTRUCTIONS = (FALLING_BEHIND_INSTRUCTION, WORKSPACE_IMAGE_INSTRUCTION)
+STABLE_FRAMEWORK_TEXT = "\n\n".join(STABLE_FRAMEWORK_INSTRUCTIONS)
+
+
 def _framework_instructions_for(spec: AgentSpec) -> list[str]:
     """
     Framework instructions that apply to every turn of ``spec``.
@@ -90,7 +96,7 @@ def _framework_instructions_for(spec: AgentSpec) -> list[str]:
         instructions.append(SUBAGENT_WAKE_NOTICE_INSTRUCTION)
     if spec.tool_groups.browser:
         instructions.append(EMBEDDED_BROWSER_PRIORITY_INSTRUCTION)
-    instructions.append(WORKSPACE_IMAGE_INSTRUCTION)
+    instructions.extend(STABLE_FRAMEWORK_INSTRUCTIONS)
     return instructions
 
 
@@ -229,18 +235,18 @@ def raw_author_instructions(spec: AgentSpec) -> str | None:
 
 
 def build_native_startup_instructions(spec: AgentSpec | None) -> str:
-    """Compose author text and stable image guidance for native session startup.
+    """Compose author text and stable framework guidance for native session startup.
 
     Startup channels persist across turns, so they must not carry per-turn
     framework metadata or guidance for tools the native harness does not expose.
 
     :param spec: Resolved agent spec, or ``None`` when unavailable.
-    :returns: Author instructions followed by workspace-image guidance.
+    :returns: Author instructions followed by the backlog and workspace-image guidance.
     """
     authored = raw_author_instructions(spec) if spec is not None else None
     return (
-        append_framework_instructions(authored, (WORKSPACE_IMAGE_INSTRUCTION,))
-        or WORKSPACE_IMAGE_INSTRUCTION
+        append_framework_instructions(authored, STABLE_FRAMEWORK_INSTRUCTIONS)
+        or STABLE_FRAMEWORK_TEXT
     )
 
 

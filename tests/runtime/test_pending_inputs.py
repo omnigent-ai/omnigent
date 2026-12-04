@@ -710,6 +710,46 @@ def test_resolve_matching_text_drops_only_generated_leading_markers() -> None:
     assert pending_inputs.snapshot_for("conv_a") == []
 
 
+def test_an_echo_carrying_its_hidden_note_still_matches_its_entry() -> None:
+    """Claude appends a waiting prompt's hidden context to its echo; the match cuts it."""
+    note = "Queue: 2 waiting. You've been busy 80% of the last 5 minutes."
+    plain = pending_inputs.record("conv_a", [_text_block("first")])
+    noted = pending_inputs.record("conv_a", [_text_block("go on")])
+    with_image = pending_inputs.record(
+        "conv_a", [{"type": "input_image", "url": "img://1"}, _text_block("look")]
+    )
+    pending_inputs.attach_framework_note("conv_a", noted, note)
+    pending_inputs.attach_framework_note("conv_a", with_image, note)
+
+    # Without the note, only an exact echo matches: "first" is not "first <note>".
+    assert pending_inputs.resolve_matching_text("conv_a", f"first\n{note}").matched is None
+    drained = pending_inputs.resolve_matching_text("conv_a", f"go on\n{note}\n\nmore context")
+    imaged = pending_inputs.resolve_matching_text(
+        "conv_a", f"[Attached: /tmp/x.png]\n\nlook\n{note}"
+    )
+
+    assert drained.matched is not None and drained.matched.pending_id == noted
+    assert drained.match_method == "framework_note_text"
+    assert drained.matched.framework_note == note
+    assert [entry.pending_id for entry in drained.skipped] == [plain]
+    assert imaged.matched is not None and imaged.matched.pending_id == with_image
+
+
+def test_a_stored_echo_drops_the_note_and_anything_after_it() -> None:
+    note = "You're falling behind: 3 waiting."
+    content = [{"type": "input_text", "text": f"go on\n{note}\n\nmore context"}]
+    assert pending_inputs.strip_framework_note(content, note) == [
+        {"type": "input_text", "text": "go on"}
+    ]
+    # Spacing that differs from what was sent still finds the note.
+    spaced = [{"type": "input_text", "text": "go on  You're falling\nbehind: 3 waiting."}]
+    assert pending_inputs.strip_framework_note(spaced, note) == [
+        {"type": "input_text", "text": "go on"}
+    ]
+    untouched = [{"type": "input_text", "text": "go on"}]
+    assert pending_inputs.strip_framework_note(untouched, note) is untouched
+
+
 def test_record_keeps_a_new_entry_when_every_other_entry_is_held() -> None:
     """A fresh record is never the eviction victim, even with the whole cap held."""
     cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION

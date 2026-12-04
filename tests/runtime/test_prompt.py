@@ -13,9 +13,9 @@ from omnigent.runner.subagent_work import (
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result
 from omnigent.runtime.prompt import (
     EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
+    STABLE_FRAMEWORK_TEXT,
     SUBAGENT_WAKE_NOTICE_INSTRUCTION,
     SUBAGENT_WAKE_NOTICE_SHAPE,
-    WORKSPACE_IMAGE_INSTRUCTION,
     append_framework_instructions,
     build_instructions,
     build_instructions_nullable,
@@ -23,11 +23,12 @@ from omnigent.runtime.prompt import (
     history_to_input_items,
     raw_author_instructions,
 )
+from omnigent.runtime.queue_notice import FALLING_BEHIND_HEADING, FALLING_BEHIND_INSTRUCTION
 from omnigent.spec import AgentSpec
 from tests._image_fixtures import _TINY_PNG_BASE64
 
 _DEFAULT_FRAMEWORK_INSTRUCTIONS = (
-    f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+    f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\n{STABLE_FRAMEWORK_TEXT}"
 )
 _SAMPLE_FRAMEWORK_INSTRUCTION = "Framework instruction for testing build_instructions_nullable."
 
@@ -71,8 +72,12 @@ def _output_item(output: str) -> ConversationItem:
 
 
 def test_framework_notice_is_system_context_not_user_text() -> None:
-    """Transient image metadata becomes a separate system message."""
-    from omnigent.inner.native_attachments import framework_notice_block, resize_notice
+    """Transient image metadata and text notes become separate system messages."""
+    from omnigent.inner.native_attachments import (
+        framework_notice_block,
+        framework_text_notice,
+        resize_notice,
+    )
 
     dimensions = {"width": 6000, "height": 4000}
     item = ConversationItem(
@@ -89,12 +94,14 @@ def test_framework_notice_is_system_context_not_user_text() -> None:
         ),
     )
     item.data.content.append(framework_notice_block(dimensions))
+    item.data.content.append(framework_text_notice("Queue: 2 waiting."))
 
     assert history_to_input_items([item]) == [
         {
             "role": "system",
             "content": [{"type": "input_text", "text": resize_notice(dimensions)}],
         },
+        {"role": "system", "content": [{"type": "input_text", "text": "Queue: 2 waiting."}]},
         {"role": "user", "content": [{"type": "input_text", "text": "inspect this"}]},
     ]
     assert history_to_input_items([item], preserve_framework_notices=True) == [
@@ -444,11 +451,10 @@ def test_browser_guidance_omitted_when_browser_group_disabled() -> None:
     """
     spec = _spec("You are a helpful assistant.", browser=False)
     assert build_instructions_nullable(spec, None, []) == (
-        f"You are a helpful assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+        f"You are a helpful assistant.\n\n{STABLE_FRAMEWORK_TEXT}"
     )
     assert (
-        build_instructions_nullable(_spec(None, browser=False), None, [])
-        == WORKSPACE_IMAGE_INSTRUCTION
+        build_instructions_nullable(_spec(None, browser=False), None, []) == STABLE_FRAMEWORK_TEXT
     )
 
 
@@ -457,15 +463,26 @@ def test_browser_group_disabled_keeps_wake_notice_for_spawning_agent() -> None:
     wake notice still rides its own dispatch gate."""
     spec = _spec(None, spawn=True, browser=False)
     result = build_instructions_nullable(spec, None, [])
-    assert result == f"{SUBAGENT_WAKE_NOTICE_INSTRUCTION}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+    assert result == f"{SUBAGENT_WAKE_NOTICE_INSTRUCTION}\n\n{STABLE_FRAMEWORK_TEXT}"
     assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in result
 
 
-def test_native_startup_instructions_keep_only_stable_image_guidance() -> None:
+def test_native_startup_instructions_keep_only_stable_guidance() -> None:
     """Native startup preserves author text without unrelated tool/turn guidance."""
     spec = _spec("  Follow the user's directions.  ", spawn=True)
     result = build_native_startup_instructions(spec)
-    assert result == f"{spec.instructions}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+    assert result == f"{spec.instructions}\n\n{STABLE_FRAMEWORK_TEXT}"
     assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in result
     assert SUBAGENT_WAKE_NOTICE_INSTRUCTION not in result
-    assert build_native_startup_instructions(None) == WORKSPACE_IMAGE_INSTRUCTION
+    assert build_native_startup_instructions(None) == STABLE_FRAMEWORK_TEXT
+
+
+def test_every_agent_is_told_what_to_do_when_it_falls_behind() -> None:
+    """The guidance the queue line points to is in both composed instruction paths."""
+    for composed in (
+        build_instructions(_spec("Be brief."), None, []),
+        build_native_startup_instructions(_spec("Be brief.")),
+        build_native_startup_instructions(None),
+    ):
+        assert FALLING_BEHIND_INSTRUCTION in composed
+    assert f"## {FALLING_BEHIND_HEADING}\n" in FALLING_BEHIND_INSTRUCTION

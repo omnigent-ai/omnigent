@@ -43,7 +43,7 @@ from omnigent.native import native_terminal
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.runtime import tool_result_replay as trc
 from omnigent.runtime import workflow
-from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
+from omnigent.runtime.prompt import STABLE_FRAMEWORK_TEXT, WORKSPACE_IMAGE_INSTRUCTION
 from omnigent.spec import load_omnigent_yaml
 from omnigent.telemetry.request_headers import client_user_agent
 from omnigent.terminals.ws_common import (
@@ -6899,9 +6899,7 @@ def test_wrapper_spec_startup_instructions_degrades_on_malformed_spec(tmp_path: 
     """A malformed wrapper spec must not block the terminal launch."""
     bad_spec = tmp_path / "bad.yaml"
     bad_spec.write_text("not: [valid, agent, spec")
-    assert (
-        claude_native._wrapper_spec_startup_instructions(bad_spec) == WORKSPACE_IMAGE_INSTRUCTION
-    )
+    assert claude_native._wrapper_spec_startup_instructions(bad_spec) == STABLE_FRAMEWORK_TEXT
 
 
 @pytest.mark.asyncio

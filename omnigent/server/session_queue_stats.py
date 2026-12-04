@@ -184,6 +184,13 @@ def record_queue_depth(
         stats.waiting_input.set(any(stats.depth.values()), at)
 
 
+def queue_depth(session_id: str) -> int:
+    """The depths the session's queues last reported, added: an upper bound on what waits."""
+    with _lock:
+        stats = _sessions.get(session_id)
+        return sum(stats.depth.values()) if stats is not None else 0
+
+
 def install() -> None:
     """Have the pending index report its depth and drops, as the saved queue does."""
     from omnigent.runtime import pending_inputs

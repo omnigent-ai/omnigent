@@ -252,6 +252,8 @@ class DrainedInput:
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
     uncertain: bool = False
+    # Hidden context sent with the message that Claude may append to its echo.
+    framework_note: str | None = None
 
 
 @dataclass
@@ -329,6 +331,7 @@ class _Entry:
     reason_code: str | None = None
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
+    framework_note: str | None = None
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -903,6 +906,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         reason_code=drained.reason_code,
         native_turn_id=drained.native_turn_id,
         lifecycle_response_id=drained.lifecycle_response_id,
+        framework_note=drained.framework_note,
     )
     with _lock:
         entries = _pending.get(conversation_id, {})
@@ -932,6 +936,58 @@ def release(conversation_id: str, drained: DrainedInput) -> None:
         entries.pop(drained.pending_id, None)
         if not entries:
             _pending.pop(conversation_id, None)
+
+
+def attach_framework_note(conversation_id: str, pending_id: str, note: str) -> None:
+    """Remember the hidden context sent with a queued message, for matching its echo."""
+    with _lock:
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        if entry is not None:
+            entry.framework_note = note
+
+
+def without_framework_note(text: str, note: str, *, attachments: int = 0) -> str | None:
+    """
+    A mirrored prompt's whitespace-collapsed text before the note appended to it.
+
+    Anything after the note, such as other hidden context, goes too.
+
+    :param text: Mirrored transcript text, e.g. ``"hi\nQueue: 2 waiting."``.
+    :param note: The hidden context sent with the message, e.g. ``"Queue: 2 waiting."``.
+    :param attachments: File blocks on the queued message, whose generated
+        marker lines lead the mirror.
+    :returns: The text before the note, e.g. ``"hi"``, or ``None`` when the
+        mirror doesn't carry the note after some text.
+    """
+    if attachments:
+        text = _strip_generated_markers(text, attachments)
+    collapsed, collapsed_note = _collapse_whitespace(text), _collapse_whitespace(note)
+    if not collapsed_note:
+        return None
+    cut = collapsed.rfind(f" {collapsed_note}")
+    return collapsed[:cut] if cut > 0 else None
+
+
+def strip_framework_note(content: list[dict[str, Any]], note: str) -> list[dict[str, Any]]:
+    """Mirrored content with the appended note, and anything after it, cut from its text."""
+    collapsed_note = _collapse_whitespace(note)
+    for index in range(len(content) - 1, -1, -1):
+        block = content[index]
+        text = block.get("text") if isinstance(block, dict) else None
+        if not isinstance(text, str):
+            continue
+        cut = text.rfind(note.strip())
+        if cut < 0:
+            # Whitespace differs from what was sent: compare collapsed.
+            collapsed = _collapse_whitespace(text)
+            cut_collapsed = collapsed.rfind(collapsed_note) if collapsed_note else -1
+            if cut_collapsed < 0:
+                return content
+            kept = collapsed[:cut_collapsed].rstrip()
+        else:
+            kept = text[:cut].rstrip()
+        return [*content[:index], {**block, "text": kept}, *content[index + 1 :]]
+    return content
 
 
 def mirror_matches_content(text: str, content: list[dict[str, Any]]) -> bool:
@@ -1036,6 +1092,21 @@ def resolve_matching_text(
                 ):
                     marker_matches.append(index)
             match_index = _prefer_live(marker_matches, interrupted)
+        if match_index is None and not shell_command:
+            # Claude appends a prompt's hidden context to it when the prompt waits
+            # behind a busy turn, so the echo can end with the note sent alongside.
+            match_method = "framework_note_text"
+            noted_matches = [
+                index
+                for index, (_pid, entry) in enumerate(ordered)
+                if entry.framework_note
+                and texts[index]
+                and without_framework_note(
+                    text, entry.framework_note, attachments=_attachment_count(entry.content)
+                )
+                == texts[index]
+            ]
+            match_index = _prefer_live(noted_matches, interrupted)
         if match_index is None:
             return MatchedDrain(matched=None, skipped=[])
         # Bound one drain's work: report at most a cap's worth of skipped
@@ -1193,6 +1264,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         reason_code=entry.reason_code,
         native_turn_id=entry.native_turn_id,
         lifecycle_response_id=entry.lifecycle_response_id,
+        framework_note=entry.framework_note,
     )
 
 

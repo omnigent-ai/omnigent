@@ -8,6 +8,7 @@ from omnigent.cli import _bundle
 from omnigent.inner.bundle_skills import claude_native_skill_args
 from omnigent.runner.tool_dispatch import _execute_skill_tool
 from omnigent.runtime.prompt import build_instructions
+from omnigent.runtime.queue_notice import FALLING_BEHIND_INSTRUCTION
 from omnigent.server.bundles import validate_agent_bundle
 from omnigent.spec import load, materialize_bundle
 from omnigent.tools.builtins.load_skill import LoadSkillTool, list_skill_resources
@@ -63,7 +64,7 @@ def test_resolve_startup_prompt_routes_to_procedures_without_inlining_them() -> 
     prompt = build_instructions(spec, None, [tool.get_schema()])
 
     # Include the shared framework guidance alongside the agent's procedure index.
-    assert len(prompt.split()) < 1600
+    assert len(prompt.split()) < 1600 + len(FALLING_BEHIND_INSTRUCTION.split())
     assert spec.skills
     for skill in spec.skills:
         assert skill.name in prompt

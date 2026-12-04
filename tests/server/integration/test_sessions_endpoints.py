@@ -908,6 +908,170 @@ async def test_native_message_repeat_with_same_stable_id_forwards_once(
                 pending_inputs.resolve(session_id, pending["pending_id"])
 
 
+async def test_a_busy_native_session_is_told_what_else_waits_without_changing_the_text(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A message handed to a busy session carries the queue line as hidden context.
+
+    The text the agent types, and so its transcript echo, is the person's own.
+    """
+    import time
+
+    from omnigent.inner.native_attachments import FRAMEWORK_NOTICE_BLOCK_TYPE
+    from omnigent.runtime import pending_inputs
+    from omnigent.server import session_queue_stats
+    from omnigent.server.routes import sessions as sessions_module
+
+    pending_inputs.reset_for_tests()
+    forwarded: list[dict[str, Any]] = []
+
+    def _runner(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events"):
+            forwarded.append(json.loads(request.content))
+        return httpx.Response(202, json={})
+
+    monkeypatch.setattr(
+        sessions_module,
+        "_ensure_native_terminal_ready",
+        AsyncMock(return_value=_NativeTerminalEnsureOutcome(error=None)),
+    )
+    monkeypatch.setattr(
+        sessions_module, "_ensure_runner_session_initialized", AsyncMock(return_value=True)
+    )
+
+    def send(text: str) -> dict[str, Any]:
+        return {
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+        }
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_runner), base_url="http://runner"
+    ) as runner:
+        monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=runner))
+        monkeypatch.setattr(
+            "omnigent.server.routes._sessions.orchestration._get_runner_client",
+            AsyncMock(return_value=runner),
+        )
+        agent = await create_test_agent(
+            client,
+            name="claude-native-ui",
+            executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+        )
+        created = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "labels": {
+                    "omnigent.ui": "terminal",
+                    "omnigent.wrapper": "claude-code-native-ui",
+                },
+            },
+        )
+        assert created.status_code == 201, created.text
+        session_id = created.json()["id"]
+        try:
+            # Calm: nothing is added.
+            assert (
+                await client.post(f"/v1/sessions/{session_id}/events", json=send("one"))
+            ).is_success
+            # In turns for 4 of the last 5 minutes, with input waiting only 10 s: busy.
+            session_queue_stats.record_status(session_id, "running", now=time.time() - 240)
+            session_queue_stats.record_queue_depth(
+                session_id, 1, source="saved", now=time.time() - 10
+            )
+            second = await client.post(f"/v1/sessions/{session_id}/events", json=send("two"))
+            assert second.is_success, second.text
+            assert (
+                await client.post(f"/v1/sessions/{session_id}/events", json=send("three"))
+            ).is_success
+            # Claude appends a waiting prompt's hidden context to its echo.
+            note = forwarded[1]["content"][1]["text"]
+            await _mirror_user_message(client, session_id, "one", "claude:one:0")
+            await _mirror_user_message(client, session_id, f"two\n{note}", "claude:two:0")
+            queued = [entry["pending_id"] for entry in pending_inputs.snapshot_for(session_id)]
+            assert second.json()["pending_id"] not in queued
+            assert len(queued) == 1  # "three" still waits for its own echo
+            stored = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+            assert [
+                block["text"]
+                for item in stored
+                if item["type"] == "message" and item["role"] == "user"
+                for block in item["content"]
+            ] == ["one", "two"]
+        finally:
+            session_queue_stats.forget(session_id)
+            for pending in pending_inputs.snapshot_for(session_id):
+                pending_inputs.resolve(session_id, pending["pending_id"])
+
+    assert forwarded[0]["content"] == [{"type": "input_text", "text": "one"}]
+    assert forwarded[1]["content"][0] == {"type": "input_text", "text": "two"}
+    [notice] = forwarded[1]["content"][1:]
+    assert notice["type"] == FRAMEWORK_NOTICE_BLOCK_TYPE
+    # "one" still waits for its echo; "two" is the message being handed over.
+    assert notice["text"].startswith("Queue: 1 waiting, the oldest for ")
+    assert notice["text"].endswith("You've been busy 80% of the last 5 minutes.")
+    assert forwarded[2]["content"][1]["text"].startswith("Queue: 2 waiting")
+
+
+async def test_a_busy_sdk_session_gets_the_queue_line_as_system_context(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A message the runner buffered counts as waiting for the next one handed over."""
+    import time
+
+    from omnigent.inner.native_attachments import framework_notices
+    from omnigent.server import session_queue_stats
+    from omnigent.server.routes import sessions as sessions_module
+
+    forwarded: list[dict[str, Any]] = []
+
+    def _runner(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events"):
+            forwarded.append(json.loads(request.content))
+            return httpx.Response(202, json={"status": "buffered"})
+        return httpx.Response(202, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_runner), base_url="http://runner"
+    ) as runner:
+        monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=runner))
+        agent = await create_test_agent(client)
+        session_id = (await _create_session(client, agent["id"]))["id"]
+        session_queue_stats.record_status(session_id, "running", now=time.time() - 240)
+        try:
+            for text in ("first", "second"):
+                response = await client.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={
+                        "type": "message",
+                        "data": {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": text}],
+                        },
+                    },
+                )
+                assert response.status_code == 202, response.text
+        finally:
+            session_queue_stats.forget(session_id)
+
+    assert framework_notices(forwarded[0]["content"]) == []
+    assert forwarded[1]["content"][0] == {"type": "input_text", "text": "second"}
+    assert framework_notices(forwarded[1]["content"]) == [
+        "Queue: 1 waiting. You've been busy 80% of the last 5 minutes."
+    ]
+    stored = (await client.get(f"/v1/sessions/{session_id}")).json()["items"]
+    assert all(
+        block.get("type") == "input_text"
+        for item in stored
+        if item["type"] == "message"
+        for block in item["data"]["content"]
+    )
+
+
 async def test_native_user_item_respects_background_title_header_opt_out(
     client: httpx.AsyncClient,
     app: Any,

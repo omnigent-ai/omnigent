@@ -781,12 +781,16 @@ async def test_run_turn_materializes_image_to_bridge_dir(
 
 
 @pytest.mark.asyncio
-async def test_resize_notice_uses_hidden_hook_context(
+async def test_framework_notices_use_hidden_hook_context(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Claude terminal input excludes the framework notice."""
-    from omnigent.inner.native_attachments import framework_notice_block, resize_notice
+    """Claude terminal input excludes framework notices, image and text alike."""
+    from omnigent.inner.native_attachments import (
+        framework_notice_block,
+        framework_text_notice,
+        resize_notice,
+    )
 
     dimensions = {"width": 6000, "height": 4000}
     sent: list[dict[str, Any]] = []
@@ -800,6 +804,7 @@ async def test_resize_notice_uses_hidden_hook_context(
                 "content": [
                     {"type": "input_text", "text": "inspect this"},
                     framework_notice_block(dimensions),
+                    framework_text_notice("Queue: 2 waiting."),
                 ],
             },
             {"role": "developer", "content": "unrelated context"},
@@ -810,7 +815,9 @@ async def test_resize_notice_uses_hidden_hook_context(
         pass
 
     assert sent[0]["content"] == "inspect this"
-    assert (tmp_path / "pending_framework_context.txt").read_text() == resize_notice(dimensions)
+    assert (tmp_path / "pending_framework_context.txt").read_text() == (
+        f"{resize_notice(dimensions)}\n\nQueue: 2 waiting."
+    )
 
 
 @pytest.mark.asyncio

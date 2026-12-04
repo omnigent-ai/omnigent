@@ -548,6 +548,15 @@ updates and worker reports promptly between checks.
   On Continue or new actionable work, restore monitoring; don't assume a
   session-local timer survived a restart. An empty new project needs no timer.
 
+### When you fall behind
+
+While other messages wait, each one you take in carries a short queue line.
+When it says you're falling behind, follow "When you fall behind" in your
+instructions now. As orchestrator, delegate first: hand ready tickets to roles
+or helper sessions rather than working them yourself. Stretch the board check
+past two minutes until nothing has waited more than a minute or two, and fold
+worker reports and ticket updates into one pass instead of answering each.
+
 ## Landing queue
 
 When the project's `landing` setting is on, workers land their own approved

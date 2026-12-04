@@ -75,6 +75,7 @@ from omnigent.host.frames import (
 from omnigent.host.frames import (
     workspace_missing_message as _workspace_missing_message,
 )
+from omnigent.inner.native_attachments import framework_notices, framework_text_notice
 from omnigent.llms.context_window import resolve_effective_context_window
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.models.model_metadata import concrete_reported_model
@@ -3766,6 +3767,23 @@ async def _persist_external_conversation_item_unlocked(
             )
         if drained is not None:
             cleared_pending_id = drained.pending_id
+            if (
+                match_method == "framework_note_text"
+                and drained.framework_note
+                and isinstance(item.data, MessageData)
+            ):
+                # The person's message reads as they sent it, without the hidden context.
+                item = item.model_copy(
+                    update={
+                        "data": item.data.model_copy(
+                            update={
+                                "content": pending_inputs.strip_framework_note(
+                                    item.data.content, drained.framework_note
+                                )
+                            }
+                        )
+                    }
+                )
             item = _merge_pending_file_blocks(item, drained.content)
             # A text match preserves the sender recorded at POST time. FIFO
             # settlement alone does not establish authorship of the mirror.
@@ -7666,6 +7684,24 @@ def _build_native_terminal_message_event(
     return event
 
 
+async def _queue_note(
+    conversation_store: ConversationStore, conv: Conversation, *, delivering: str | None
+) -> str | None:
+    """The queue line for a message handed to ``conv`` now; never fails the delivery."""
+    try:
+        return await session_queue_limits.delivery_note(
+            conversation_store, conv, delivering=delivering
+        )
+    except Exception:  # noqa: BLE001 - the line is advisory; the message still goes out
+        _logger.warning(
+            "Could not build the queue line for session=%s",
+            conv.id,
+            exc_info=True,
+            extra={"session_id": conv.id},
+        )
+        return None
+
+
 async def _forward_native_terminal_message(
     runner_client: httpx.AsyncClient,
     session_id: str,
@@ -7677,6 +7713,8 @@ async def _forward_native_terminal_message(
     input_delivery: Mapping[str, object] | None = None,
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
+    queue_note: str | None = None,
+    pending_id: str | None = None,
 ) -> None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -7703,6 +7741,9 @@ async def _forward_native_terminal_message(
     :param input_delivery: Queued input identifiers and original enqueue time.
     :param agent_revision: Effective spec revision used to invalidate runner caches.
     :param native_shell_authorized: Owner authorization for this shell delivery.
+    :param queue_note: What else waits for the agent, carried as hidden context.
+    :param pending_id: The message's queued entry, told the hidden context it carries
+        so an echo Claude appended it to still matches.
     :returns: None.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -7757,6 +7798,11 @@ async def _forward_native_terminal_message(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
+    if queue_note is not None and isinstance(event.get("content"), list):
+        event["content"] = [*event["content"], framework_text_notice(queue_note)]
+    hidden_context = "\n\n".join(framework_notices(event.get("content")))
+    if pending_id is not None and hidden_context:
+        pending_inputs.attach_framework_note(session_id, pending_id, hidden_context)
     forward_options: dict[str, Any] = {}
     if native_shell_authorized:
         from omnigent.harnesses.codex_native.shell_input import CODEX_SHELL_AUTHORIZED_HEADER
@@ -8442,6 +8488,21 @@ async def _forward_event_to_runner(
                     exc_info=True,
                     extra={"session_id": session_id},
                 )
+
+    if (
+        body.type == "message"
+        and forwarded_data.get("role", "user") == "user"
+        and isinstance(forwarded_data.get("content"), list)
+    ):
+        note = await _queue_note(
+            conversation_store,
+            conv,
+            delivering=pending_inputs.make_pending_id(session_id, startup_input_id)
+            if startup_input_id is not None
+            else None,
+        )
+        if note is not None:
+            forwarded_data["content"] = [*forwarded_data["content"], framework_text_notice(note)]
 
     from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
 
@@ -9624,6 +9685,11 @@ async def _dispatch_session_event_to_runner_impl(
             )
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
+            note = (
+                await _queue_note(conversation_store, conv, delivering=pending_id)
+                if pending_id is not None
+                else None
+            )
             await _forward_native_terminal_message(
                 runner_client,
                 session_id,
@@ -9639,6 +9705,8 @@ async def _dispatch_session_event_to_runner_impl(
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
                 native_shell_authorized=native_shell_authorized,
+                queue_note=note,
+                pending_id=pending_id,
             )
             forwarded = True
             if pending_id is not None:

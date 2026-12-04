@@ -18,6 +18,7 @@ from typing import Any, Literal
 from omnigent.entities.conversation import Conversation
 from omnigent.errors import QueueFullError
 from omnigent.runtime import pending_inputs
+from omnigent.runtime.queue_notice import queue_note
 from omnigent.server import session_queue_stats
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.schemas import PersonQueueStats, QueueClassStats, QueueStats
@@ -52,22 +53,29 @@ class Waiting:
             self.oldest_at[input_class] = created_at
 
 
-def count_waiting(conv: Conversation, saved: list[Any] | None) -> Waiting:
+def count_waiting(
+    conv: Conversation, saved: list[Any] | None, *, excluding: str | None = None
+) -> Waiting:
     """
     Count the messages waiting for ``conv`` from its saved inputs and pending index.
 
     :param conv: The session.
     :param saved: Its saved inputs (``list_pending_inputs``), or ``None`` when it
         keeps no saved queue.
+    :param excluding: Pending id of a message to leave out, e.g. the one being
+        handed to the agent now.
     """
     from omnigent.server.startup_inputs import automatic_kind, peer_sender
 
     waiting = Waiting()
-    seen: set[str] = set()
+    seen: set[str] = set() if excluding is None else {excluding}
     for item in saved or ():
         if item.status == "failed":
             continue
-        seen.add(pending_inputs.make_pending_id(conv.id, item.id))
+        pending_id = pending_inputs.make_pending_id(conv.id, item.id)
+        if pending_id == excluding:
+            continue
+        seen.add(pending_id)
         kind = automatic_kind(item, conv.id)
         if kind is not None:
             input_class = session_queue_stats.input_class(kind)
@@ -220,4 +228,49 @@ def queue_stats(conv: Conversation, saved: list[Any] | None) -> QueueStats:
         busy_5m_s=busy.get("busy_5m_s"),
         queued_while_busy_5m_s=busy.get("queued_while_busy_5m_s"),
         utilization_state=busy.get("utilization_state"),
+    )
+
+
+async def delivery_note(
+    conversations: Any, conv: Conversation, *, delivering: str | None
+) -> str | None:
+    """
+    The queue line for a message being handed to ``conv``'s agent, or ``None``.
+
+    Only a busy or overloaded session, or one whose queues could hold a people
+    cap, pays for the saved-queue read; others return at once.
+
+    :param conversations: The conversation store, to list saved inputs.
+    :param conv: The session.
+    :param delivering: Pending id of the message being handed over, which
+        doesn't count as waiting.
+    """
+    from omnigent.server.startup_inputs import STARTUP_LABEL
+
+    busy = session_queue_stats.utilization(conv.id) or {}
+    state = busy.get("utilization_state")
+    if state not in ("busy", "over") and (
+        session_queue_stats.queue_depth(conv.id) < PERSON_CAP_PER_PERSON
+    ):
+        return None
+    saved = None
+    if STARTUP_LABEL in conv.labels:
+        saved = await asyncio.to_thread(conversations.list_pending_inputs, conv.id)
+    waiting = count_waiting(conv, saved, excluding=delivering)
+    oldest = min(waiting.oldest_at.values(), default=None)
+    most_from_one = max(waiting.person_by_sender.values(), default=0)
+    people_limit: tuple[int, int] | None = None
+    if waiting.person >= PERSON_CAP_ALL:
+        people_limit = (waiting.person, PERSON_CAP_ALL)
+    elif most_from_one >= PERSON_CAP_PER_PERSON:
+        people_limit = (most_from_one, PERSON_CAP_PER_PERSON)
+    return queue_note(
+        state=state if state in ("busy", "over") else None,
+        waiting=waiting.person + waiting.peer + waiting.automatic + waiting.timer,
+        oldest_wait_s=None if oldest is None else time.time() - oldest,
+        busy_s=busy.get("busy_5m_s") or 0.0,
+        queued_while_busy_s=busy.get("queued_while_busy_5m_s") or 0.0,
+        window_s=session_queue_stats.UTILIZATION_WINDOW_S,
+        people_limit=people_limit,
+        one_person=people_limit is not None and waiting.person < PERSON_CAP_ALL,
     )

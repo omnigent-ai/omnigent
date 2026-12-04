@@ -1,7 +1,10 @@
 """Counting what waits for a session, by class, across its saved queue and pending index."""
 
+import time
 from types import SimpleNamespace
 from uuid import uuid4
+
+import pytest
 
 from omnigent.runtime import pending_inputs
 from omnigent.server import session_queue_limits
@@ -74,3 +77,107 @@ def test_messages_a_runner_buffered_count_toward_the_caps(monkeypatch) -> None:
         assert len(session_queue_stats.buffered(session_id)) == 2
     finally:
         session_queue_stats.forget(session_id)
+
+
+class _SavedQueue:
+    """A conversation store holding only a session's saved inputs."""
+
+    def __init__(self, saved: list[SimpleNamespace] | None = None) -> None:
+        self.saved = saved
+        self.reads = 0
+
+    def list_pending_inputs(self, _session_id: str) -> list[SimpleNamespace]:
+        self.reads += 1
+        assert self.saved is not None, "a calm session's queue must not be read"
+        return self.saved
+
+
+def _saved(sender: str, age_s: float) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=uuid4().hex,
+        status="incomplete",
+        created_by=sender,
+        created_at=time.time() - age_s,
+        data=None,
+    )
+
+
+@pytest.fixture
+def queued_session():
+    from omnigent.server import session_queue_stats
+    from omnigent.server.startup_inputs import STARTUP_LABEL
+
+    conv = SimpleNamespace(id=uuid4().hex, labels={STARTUP_LABEL: "ready"}, title="Lead")
+    yield conv
+    session_queue_stats.forget(conv.id)
+    pending_inputs.reset_for_tests()
+
+
+async def test_a_calm_session_gets_no_line_and_its_queue_is_not_read(queued_session) -> None:
+    from omnigent.server import session_queue_stats
+
+    session_queue_stats.record_status(queued_session.id, "running", now=time.time() - 20)
+    session_queue_stats.record_queue_depth(queued_session.id, 3)
+    store = _SavedQueue()
+    note = await session_queue_limits.delivery_note(store, queued_session, delivering=None)
+    assert note is None
+    assert store.reads == 0
+
+
+async def test_a_busy_session_hears_what_waits_besides_the_message_it_takes(
+    queued_session,
+) -> None:
+    from omnigent.server import session_queue_stats
+
+    session_queue_stats.record_status(queued_session.id, "running", now=time.time() - 240)
+    delivering, *others = [_saved("ann", 30), _saved("bo", 130), _saved("ann", 20)]
+    store = _SavedQueue([delivering, *others])
+    note = await session_queue_limits.delivery_note(
+        store,
+        queued_session,
+        delivering=pending_inputs.make_pending_id(queued_session.id, delivering.id),
+    )
+    assert note == (
+        "Queue: 2 waiting, the oldest for 2 min. You've been busy 80% of the last 5 minutes."
+    )
+
+
+async def test_an_overloaded_session_hears_it_is_behind_and_which_cap_it_hit(
+    queued_session,
+) -> None:
+    from omnigent.server import session_queue_stats
+
+    now = time.time()
+    session_queue_stats.record_status(queued_session.id, "running", now=now - 280)
+    session_queue_stats.record_queue_depth(queued_session.id, 11, now=now - 200)
+    saved = [_saved("ann", 250 - index) for index in range(11)]
+    note = await session_queue_limits.delivery_note(
+        _SavedQueue(saved),
+        queued_session,
+        delivering=pending_inputs.make_pending_id(queued_session.id, saved[0].id),
+    )
+    assert note == (
+        "You're falling behind: 10 waiting, the oldest for 4 min, and messages have waited "
+        'while you worked for 3 of the last 5 minutes. See "When you fall behind" in your '
+        "instructions. One person's messages are at the limit (10 of 10). "
+        "Their new ones are refused until you catch up."
+    )
+
+
+async def test_a_full_queue_is_named_even_before_the_session_counts_as_behind(
+    queued_session,
+) -> None:
+    from omnigent.server import session_queue_stats
+
+    session_queue_stats.record_status(queued_session.id, "running", now=time.time() - 5)
+    session_queue_stats.record_queue_depth(queued_session.id, 21)
+    saved = [_saved(f"person-{index % 4}", 4) for index in range(21)]
+    note = await session_queue_limits.delivery_note(
+        _SavedQueue(saved),
+        queued_session,
+        delivering=pending_inputs.make_pending_id(queued_session.id, saved[0].id),
+    )
+    assert note == (
+        "Messages from people are at the limit (20 of 20). "
+        "New ones are refused until you catch up."
+    )
