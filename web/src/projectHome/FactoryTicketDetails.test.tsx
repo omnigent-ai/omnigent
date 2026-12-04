@@ -8,7 +8,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as WorkspaceFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import type { FactoryStage } from "@/lib/factoryApi";
+import { factoryKeys, type FactoryStage } from "@/lib/factoryApi";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { clearFactoryDraftsForTests, useFactoryDraft } from "./factoryTicketDrafts";
 
@@ -143,6 +143,7 @@ function renderPanel(
   canEdit: boolean,
   client = newClient(),
   overrides: Partial<ComponentProps<typeof FactoryTicketPanel>> = {},
+  readyTitle = "Fix the login redirect",
 ) {
   render(
     <QueryClientProvider client={client}>
@@ -161,7 +162,7 @@ function renderPanel(
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
-  return screen.findByRole("region", { name: "Fix the login redirect" }).then(() => client);
+  return screen.findByRole("region", { name: readyTitle }).then(() => client);
 }
 
 function Panel({
@@ -184,6 +185,22 @@ function Panel({
       onClose={() => undefined}
       {...overrides}
     />
+  );
+}
+
+function NewerDraft({ title, description }: { title?: string; description?: string }) {
+  const [, setTitle] = useFactoryDraft(PROJECT_ID, TICKET_ID, "title");
+  const [, setDescription] = useFactoryDraft(PROJECT_ID, TICKET_ID, "description");
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        if (title !== undefined) setTitle(title);
+        if (description !== undefined) setDescription(description);
+      }}
+    >
+      Newer edit
+    </button>
   );
 }
 
@@ -265,13 +282,14 @@ describe("Factory ticket details", () => {
     fireEvent.change(title, { target: { value: " " } });
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
     fireEvent.submit(description.closest("form")!);
+    await act(async () => {});
     expect(writes(recorded, "PATCH", TICKET)).toHaveLength(0);
     expect(description).toHaveValue("New **details**");
     fireEvent.keyDown(description, { key: "Escape" });
     expect(screen.getByRole("button", { name: "Add description" })).toHaveFocus();
   });
 
-  it("retains fields and caret through expanded widths, and resumes a cleared description without stealing focus", async () => {
+  it("retains fields and caret through expanded widths, and resumes a draft without stealing focus", async () => {
     serve({});
     let width = 1000;
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => width);
@@ -288,13 +306,15 @@ describe("Factory ticket details", () => {
     fireEvent.click(screen.getByRole("button", { name: "Restore ticket panel" }));
     expect(screen.getByRole("textbox", { name: "Description" })).toBe(description);
     expect(description).toHaveValue("Unsent description");
-    fireEvent.change(description, { target: { value: "" } });
+    fireEvent.change(description, { target: { value: "Retained description" } });
     cleanup();
     render(<button type="button">Tools</button>);
     const tools = screen.getByRole("button", { name: "Tools" });
     tools.focus();
     await renderPanel(true, client);
-    expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue("");
+    expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(
+      "Retained description",
+    );
     expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Fix the login redirect");
     expect(tools).toHaveFocus();
     screen.getByTestId("factory-ticket-panel").setAttribute("hidden", "");
@@ -327,6 +347,7 @@ describe("Factory ticket details", () => {
     expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
     fireEvent.submit(resumed.closest("form")!);
+    await act(async () => {});
     expect(writes(recorded, "PATCH", TICKET)).toHaveLength(1);
     await act(async () => {
       finish([403, { error: { message: "Editor access required" } }]);
@@ -366,15 +387,7 @@ describe("Factory ticket details", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes(recorded, "PATCH", TICKET)).toHaveLength(1));
     cleanup();
-    function NewerDraft() {
-      const [, setTitle] = useFactoryDraft(PROJECT_ID, TICKET_ID, "title");
-      return (
-        <button type="button" onClick={() => setTitle("Newer title")}>
-          Newer edit
-        </button>
-      );
-    }
-    render(<NewerDraft />);
+    render(<NewerDraft title="Newer title" />);
     fireEvent.click(screen.getByRole("button", { name: "Newer edit" }));
     cleanup();
     mocks.viewer = "other@example.test";
@@ -388,6 +401,173 @@ describe("Factory ticket details", () => {
     mocks.viewer = "ann.lee@example.com";
     await renderPanel(true, client);
     expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Newer title");
+  });
+
+  it("does not revive a dirty local copy when another form discards the shared draft", async () => {
+    serve({});
+    await renderPanel(true);
+    fireEvent.click(screen.getByRole("button", { name: "Edit title" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Dirty local copy" },
+    });
+    render(<NewerDraft title="" description="" />);
+    fireEvent.click(screen.getByRole("button", { name: "Newer edit" }));
+    expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Edit title" }));
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Fix the login redirect");
+  });
+
+  it.each(["previously local", "from another form"] as const)(
+    "does not recreate a cleared %s sibling draft when typing in the other field",
+    async (source) => {
+      const shown = { description: "Original server description" };
+      const recorded = serve(shown);
+      const client = await renderPanel(true);
+      fireEvent.click(screen.getByRole("button", { name: "Edit title" }));
+      if (source === "previously local") {
+        fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+          target: { value: "First title edit" },
+        });
+        fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+          target: { value: "Local description" },
+        });
+      }
+      const external = render(
+        <NewerDraft
+          description={source === "previously local" ? "" : "Other form's description"}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Newer edit" }));
+      if (source === "previously local") {
+        shown.description = "First newer server description";
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) });
+        });
+      }
+      fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+        target: { value: "Latest title edit" },
+      });
+      if (source === "from another form") {
+        external.rerender(<NewerDraft description="" />);
+        fireEvent.click(screen.getByRole("button", { name: "Newer edit" }));
+      }
+      expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(shown.description);
+      shown.description = "Final server description";
+      cleanup();
+      await renderPanel(true, client);
+      await waitFor(() =>
+        expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(shown.description),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() =>
+        expect(writes(recorded, "PATCH", TICKET)).toEqual([{ title: "Latest title edit" }]),
+      );
+    },
+  );
+
+  it("does not persist an untouched server snapshot or submit it after a remote update", async () => {
+    const shown = { title: "Fix the login redirect", description: "Original description" };
+    const recorded = serve(shown);
+    const client = await renderPanel(true);
+    fireEvent.click(screen.getByRole("button", { name: "Edit title" }));
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.submit(screen.getByRole("textbox", { name: "Description" }).closest("form")!);
+    await act(async () => {});
+    expect(writes(recorded, "PATCH", TICKET)).toHaveLength(0);
+    shown.description = "Newer server description";
+    cleanup();
+    await renderPanel(true, client);
+    await waitFor(() =>
+      expect(screen.getByTestId("factory-ticket-description")).toHaveTextContent(
+        "Newer server description",
+      ),
+    );
+    expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+    const description = screen.getByRole("textbox", { name: "Description" });
+    expect(description).toHaveValue("Newer server description");
+    fireEvent.change(description, { target: { value: "Temporary edit" } });
+    fireEvent.change(description, { target: { value: "Newer server description" } });
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    cleanup();
+    await renderPanel(true, client);
+    expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
+  });
+
+  it("keeps a dismissed save refusal dismissed after cancel and remount", async () => {
+    serve({}, (method, path) =>
+      method === "PATCH" && path === TICKET
+        ? [409, { error: { message: "Save refused" } }]
+        : undefined,
+    );
+    const client = await renderPanel(true);
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "Keep the comment" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Edit title" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Changed title" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Save refused");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    cleanup();
+    await renderPanel(true, client);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("Keep the comment");
+    fireEvent.click(screen.getByRole("button", { name: "Edit title" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "New edit after cancel" },
+    });
+    cleanup();
+    await renderPanel(true, client);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("New edit after cancel");
+  });
+
+  it.each(["title", "description"] as const)(
+    "saves only a drafted %s after an untouched sibling changes on the server",
+    async (field) => {
+      const shown = { title: "Fix the login redirect", description: "Original description" };
+      const recorded = serve(shown);
+      const client = await renderPanel(true);
+      fireEvent.click(
+        screen.getByRole("button", { name: field === "title" ? "Edit title" : "Edit description" }),
+      );
+      fireEvent.change(
+        screen.getByRole("textbox", { name: field === "title" ? "Title" : "Description" }),
+        { target: { value: "My edited text" } },
+      );
+      cleanup();
+      if (field === "title") shown.description = "Newer server description";
+      else shown.title = "Server rename";
+      await renderPanel(true, client, {}, shown.title);
+      const sibling = screen.getByRole("textbox", {
+        name: field === "title" ? "Description" : "Title",
+      });
+      await waitFor(() =>
+        expect(sibling).toHaveValue(field === "title" ? shown.description : shown.title),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() =>
+        expect(writes(recorded, "PATCH", TICKET)).toEqual([{ [field]: "My edited text" }]),
+      );
+      await waitFor(() => expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull());
+    },
+  );
+
+  it("can clear a description in the open form without patching its untouched title", async () => {
+    const recorded = serve({});
+    await renderPanel(true);
+    fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+      target: { value: "" },
+    });
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded, "PATCH", TICKET)).toEqual([{ description: "" }]));
   });
 
   it("keeps different projects' inline edits apart", async () => {

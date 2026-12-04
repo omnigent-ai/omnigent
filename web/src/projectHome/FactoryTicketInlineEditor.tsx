@@ -91,6 +91,7 @@ export function FactoryTicketDescription({
   inputRef,
   sessionId,
   saving,
+  canSave = true,
   error,
   onChange,
   onSave,
@@ -108,6 +109,7 @@ export function FactoryTicketDescription({
   inputRef?: Ref<HTMLTextAreaElement>;
   sessionId?: string | null;
   saving: boolean;
+  canSave?: boolean;
   error?: string;
   onChange: (value: string) => void;
   onSave: (event: FormEvent) => void;
@@ -159,7 +161,7 @@ export function FactoryTicketDescription({
             <Button type="button" variant="outline" size="sm" disabled={busy} onClick={onCancel}>
               Cancel
             </Button>
-            <Button type="submit" size="sm" disabled={!title.trim() || busy}>
+            <Button type="submit" size="sm" disabled={!title.trim() || !canSave || busy}>
               {saving ? "Saving…" : "Save"}
             </Button>
           </div>

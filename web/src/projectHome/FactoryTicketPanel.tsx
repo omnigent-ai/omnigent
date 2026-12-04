@@ -15,12 +15,12 @@ import {
 import {
   useIsMutating,
   useMutation,
-  useMutationState,
   useQuery,
   useQueryClient,
   type MutationKey,
 } from "@tanstack/react-query";
 import { RotateCcwIcon } from "lucide-react";
+import { useChangeStatus } from "@/components/pendingChange/changeStatus";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -140,17 +140,8 @@ export function FactoryTicketPanel({
   // succeeds; a refusal or deletion unbinds them, a transient failure doesn't.
   const leadId = identities.data?.data.find((role) => role.is_lead)?.active_session_id ?? null;
   const leadSessionId = useSessionReadable(leadId) ? leadId : null;
-  const {
-    formId,
-    editing,
-    setEditing,
-    title,
-    setTitle,
-    description,
-    setDescription,
-    changeStage,
-    writePending,
-  } = editor;
+  const { formId, editing, setEditing, setTitle, setDescription, changeStage, writePending } =
+    editor;
   const removalRevision = useRef(0);
   const ticketKey = `${projectId}:${ticketId}`;
   const [removedKey, setRemovedKey] = useState<string | null>(null);
@@ -225,9 +216,10 @@ export function FactoryTicketPanel({
   const stage = stages.find((candidate) => candidate.id === ticket.stage_id);
   // Reopen moves a finished ticket to the first active stage, where tickets start.
   const reopenTo = activeStages(stages)[0];
+  const { title, description } = editor.fields(ticket);
   function save(event: FormEvent) {
     event.preventDefault();
-    if (canEdit) editor.save();
+    if (canEdit && ticket) editor.save(ticket);
   }
   const properties = (
     <div className="space-y-5">
@@ -361,7 +353,7 @@ export function FactoryTicketPanel({
           canEdit={canEdit}
           editing={editing}
           busy={writePending}
-          onChange={setTitle}
+          onChange={(value) => editor.change(ticket, "title", value)}
           onStart={(field) => editor.start(ticket, field)}
           onCancel={editor.cancel}
         />
@@ -385,8 +377,9 @@ export function FactoryTicketPanel({
             editing={editing}
             busy={writePending}
             saving={editor.saving}
+            canSave={editor.isDirty(ticket)}
             error={editor.error ? writeErrorMessage(editor.error) : undefined}
-            onChange={setDescription}
+            onChange={(value) => editor.change(ticket, "description", value)}
             onStart={(field) => editor.start(ticket, field)}
             onSave={save}
             onCancel={editor.cancel}
@@ -453,20 +446,74 @@ function WriteError({ error }: { error: unknown }) {
   );
 }
 
+interface TicketEditFields {
+  title: string;
+  description: string;
+}
+
 interface TicketEditSubmission {
-  sent: { title: string; description: string };
+  sent: Partial<TicketEditFields>;
   sender: FactoryDraftSender;
+  scope: string;
 }
 
 function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
   const formId = useId();
   const owner = useWorkspaceDraftOwner();
   const scope = JSON.stringify([owner, projectId, ticketId]);
-  const [editingScope, setEditingScope] = useState<string | null>(null);
-  const [title, setTitle] = useFactoryDraft(projectId, ticketId, "title");
-  const [description, setDescription] = useFactoryDraft(projectId, ticketId, "description");
-  const editing = editingScope === scope || title !== "" || description !== "";
-  const setEditing = useCallback((next: boolean) => setEditingScope(next ? scope : null), [scope]);
+  const [localEdit, setLocalEdit] = useState<
+    | (TicketEditFields & {
+        scope: string;
+        baseline: TicketEditFields;
+        draftBacked: Record<TicketEditField, boolean>;
+      })
+    | null
+  >(null);
+  const [draftTitle, setTitle] = useFactoryDraft(projectId, ticketId, "title");
+  const [draftDescription, setDescription] = useFactoryDraft(projectId, ticketId, "description");
+  const hasDraft = draftTitle !== "" || draftDescription !== "";
+  const local =
+    localEdit?.scope === scope &&
+    (hasDraft || (!localEdit.draftBacked.title && !localEdit.draftBacked.description))
+      ? localEdit
+      : null;
+  const editing = local !== null || hasDraft;
+  const setEditing = useCallback((next: boolean) => {
+    if (!next) setLocalEdit(null);
+  }, []);
+  function fields(ticket: Ticket): TicketEditFields {
+    return {
+      title:
+        draftTitle || (local?.draftBacked.title ? ticket.title : (local?.title ?? ticket.title)),
+      description:
+        draftDescription ||
+        (local?.draftBacked.description
+          ? ticket.description
+          : (local?.description ?? ticket.description)),
+    };
+  }
+  function differs(field: TicketEditField, value: string, baseline: TicketEditFields) {
+    return field === "title"
+      ? value.trim() !== baseline.title.trim()
+      : value !== baseline.description;
+  }
+  function changes(ticket: Ticket): Partial<TicketEditFields> {
+    const current = fields(ticket);
+    const baseline = local?.baseline ?? ticket;
+    const drafted = { title: draftTitle, description: draftDescription };
+    const sent: Partial<TicketEditFields> = {};
+    for (const field of ["title", "description"] as const) {
+      const localOnly =
+        local && !local.draftBacked[field] && differs(field, local[field], baseline);
+      if ((drafted[field] !== "" || localOnly) && differs(field, current[field], baseline)) {
+        sent[field] = field === "title" ? current[field].trim() : current[field];
+      }
+    }
+    return sent;
+  }
+  function isDirty(ticket: Ticket) {
+    return Object.keys(changes(ticket)).length > 0;
+  }
   const titleInputRef = useRef<HTMLInputElement>(null);
   const descriptionInputRef = useRef<HTMLTextAreaElement>(null);
   const titleTriggerRef = useRef<HTMLButtonElement>(null);
@@ -474,31 +521,23 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
   const focusRequest = useRef<TicketEditField | null>(null);
   const entryField = useRef<TicketEditField>("title");
   const wasEditing = useRef<string | null>(null);
-  const [dismissedError, setDismissedError] = useState<unknown>(null);
   const queryClient = useQueryClient();
   const mutationKey = [...factoryKeys.ticket(projectId, ticketId), "edit"];
   const saving = useIsMutating({ mutationKey, exact: true }) > 0;
-  const attempts = useMutationState({
-    filters: { mutationKey, exact: true },
-    select: (mutation) => ({
-      error: mutation.state.error,
-      sender: (mutation.state.variables as TicketEditSubmission | undefined)?.sender,
-    }),
-  });
-  const latest = attempts.at(-1);
-  const error =
-    latest && latest.sender?.owner === owner && latest.error !== dismissedError
-      ? latest.error
-      : null;
+  const status = useChangeStatus<TicketEditSubmission>(
+    mutationKey,
+    ({ sender }) => sender.owner === owner,
+  );
+  const error = editing && status.kind === "failed" ? status.error : null;
   const edit = useTicketWrite(
     projectId,
     ticketId,
     ({ sent }: TicketEditSubmission) => updateTicket(projectId, ticketId, sent),
     {
       mutationKey,
-      onDone: ({ sent, sender }) => {
+      onDone: ({ sent, sender, scope: submittedScope }) => {
         clearSentFactoryDrafts(projectId, ticketId, sent, sender);
-        setEditingScope((current) => (current === scope ? null : current));
+        setLocalEdit((current) => (current?.scope === submittedScope ? null : current));
       },
     },
   );
@@ -532,9 +571,8 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
     descriptionTriggerRef,
     editing,
     setEditing,
-    title,
+    fields,
     setTitle,
-    description,
     setDescription,
     changeStage,
     writePending,
@@ -543,30 +581,48 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
     start: (ticket: Ticket, field: TicketEditField) => {
       if (writePending) return;
       if (!editing) {
-        setTitle(ticket.title);
-        setDescription(ticket.description);
+        const baseline = { title: ticket.title, description: ticket.description };
+        setLocalEdit({
+          scope,
+          ...baseline,
+          baseline,
+          draftBacked: { title: false, description: false },
+        });
       }
       edit.reset();
-      setDismissedError(latest?.error);
+      if (status.kind === "failed") status.dismiss();
       entryField.current = field;
       focusRequest.current = field;
-      setEditing(true);
+    },
+    isDirty,
+    change: (ticket: Ticket, field: TicketEditField, value: string) => {
+      const baseline = local?.baseline ?? { title: ticket.title, description: ticket.description };
+      const next = { ...fields(ticket), [field]: value };
+      const changed = differs(field, value, baseline);
+      const draftBacked = {
+        title: (local?.draftBacked.title ?? false) || draftTitle !== "",
+        description: (local?.draftBacked.description ?? false) || draftDescription !== "",
+      };
+      draftBacked[field] = changed && value !== "";
+      setLocalEdit({ scope, ...next, baseline, draftBacked });
+      (field === "title" ? setTitle : setDescription)(changed ? value : "");
     },
     cancel: () => {
       if (writePending) return;
       setTitle("");
       setDescription("");
       setEditing(false);
-      setDismissedError(latest?.error);
+      if (status.kind === "failed") status.dismiss();
     },
-    save: () => {
+    save: (ticket: Ticket) => {
       if (
-        !title.trim() ||
+        !isDirty(ticket) ||
+        !fields(ticket).title.trim() ||
         changeStage.isPending ||
         queryClient.isMutating({ mutationKey, exact: true }) > 0
       )
         return;
-      edit.mutate({ sent: { title: title.trim(), description }, sender: factoryDraftSender() });
+      edit.mutate({ sent: changes(ticket), sender: factoryDraftSender(), scope });
     },
   };
 }

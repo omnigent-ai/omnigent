@@ -2072,7 +2072,7 @@ describe("Factory board cursor and draft handling", () => {
     expect(recorded).toContainEqual({
       method: "PATCH",
       path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
-      body: { title: "Keep my title draft", description: "It loops after sign-in." },
+      body: { title: "Keep my title draft" },
     });
     expect(
       await within(panel).findByRole("heading", { name: "Keep my title draft" }),
