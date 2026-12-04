@@ -520,3 +520,16 @@ describe("Slack manager states", () => {
     }
   });
 });
+
+it("keeps link and unlink without offering repair on an older server", async () => {
+  const requests = serve({ initial: [slackLink("link_old", "C0OLD", "old-server")] });
+  renderSettings();
+  await screen.findByText("#old-server");
+  expect(screen.queryByRole("button", { name: "Repair #old-server" })).not.toBeInTheDocument();
+  expect(screen.queryByText("Needs repair")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Link channel" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Unlink #old-server" }));
+  await screen.findByText("No Slack channels linked.");
+  expect(requests.filter((request) => request.method === "DELETE")).toHaveLength(1);
+  expect(requests.some((request) => request.path.endsWith("/repair"))).toBe(false);
+});

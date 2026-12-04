@@ -615,3 +615,71 @@ async def test_manager_reservation_cannot_overwrite_a_changed_association(make: 
         store.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload["manager_task_id"]
         == binding["manager_task_id"]
     )
+
+
+@pytest.mark.asyncio
+async def test_repair_refuses_while_unlink_has_stopped_the_manager(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import threading
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    tasks = app.state.scheduled_task_store
+    task_id = binding["manager_task_id"]
+    stopped, finish = threading.Event(), threading.Event()
+    delete = tasks.delete
+
+    def stop_then_wait(*args: Any, **kwargs: Any) -> Any:
+        result = delete(*args, **kwargs)
+        stopped.set()
+        assert finish.wait(30), "Unlink was not released"
+        return result
+
+    monkeypatch.setattr(tasks, "delete", stop_then_wait)
+    path = f"{_links(project)}/{binding['id']}"
+    unlinking = asyncio.create_task(client.delete(path))
+    try:
+        assert await asyncio.to_thread(stopped.wait, 30)
+        assert tasks.get(task_id) is None
+        repair = await client.post(f"{path}/repair")
+    finally:
+        finish.set()
+        removed = await unlinking
+    assert repair.status_code == 409, repair.text
+    assert removed.status_code == 200, removed.text
+    assert app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"]) is None
+    task = tasks.get(task_id)
+    assert task is None or task.state == "deleted"
+
+
+@pytest.mark.asyncio
+async def test_unlink_recovers_an_abandoned_manager_operation_after_ten_minutes(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    store, tasks = app.state.factory.beta, app.state.scheduled_task_store
+    started = int(store.now())
+    marker = {"token": uuid.uuid4().hex, "started_at": started}
+    assert store.update_claim_metadata(
+        project,
+        slack_link.BINDING_KIND,
+        binding["id"],
+        {"manager_operation": marker},
+        claim_kind=slack_link.CLAIM_KIND,
+    )
+    path = f"{_links(project)}/{binding['id']}"
+    assert (await client.delete(path)).status_code == 409
+    assert tasks.get(binding["manager_task_id"]).state == "active"
+    assert (
+        store.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload["manager_operation"]
+        == marker
+    )
+    monkeypatch.setattr(store, "_clock", lambda: started + 10 * 60 + 1)
+    removed = await client.delete(path)
+    assert removed.status_code == 200, removed.text
+    assert store.get_doc(project, slack_link.BINDING_KIND, binding["id"]) is None
+    task = tasks.get(binding["manager_task_id"])
+    assert task is None or task.state == "deleted"

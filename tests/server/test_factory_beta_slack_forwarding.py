@@ -652,3 +652,44 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(manager: Any
     assert env.tasks.get(original.id).state == "paused"
     created = env.tasks.get(result["manager_task_id"])
     assert created.session_id is None and created.session_mode == "continue"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_fails", [False, True])
+async def test_manual_association_stops_displaced_automatic_manager(
+    manager: Any, monkeypatch: pytest.MonkeyPatch, stop_fails: bool
+) -> None:
+    from omnigent.factory.beta.slack_manager import ensure_manager
+
+    env = manager
+    project = env.app.state.factory.project(env.project)
+    agent_id = env.tasks.get(env.task_id).agent_id
+    automatic = ensure_manager(env.app.state.factory, project, env.binding, agent_id)
+    automatic_id = automatic["manager_task_id"]
+    assert env.tasks.get(automatic_id).state == "active"
+    removed_timers: list[str] = []
+    env.app.state.scheduled_task_scheduler = SimpleNamespace(remove=removed_timers.append)
+    env.app.state.scheduled_task_dispatch_enabled = False
+    if stop_fails:
+
+        def refuse(*args: Any, **kwargs: Any) -> None:
+            raise OmnigentError("Stopping failed", code=ErrorCode.CONFLICT)
+
+        monkeypatch.setattr(env.tasks, "delete", refuse)
+    response = await env.client.put(env.route, json={"task_id": env.task_id})
+    if stop_fails:
+        assert response.status_code == 409, response.text
+        binding = env.app.state.factory.beta.get_doc(
+            env.project, slack_link.BINDING_KIND, env.binding
+        )
+        assert binding.payload["manager_task_id"] == automatic_id
+        assert env.tasks.get(automatic_id).state == "active"
+        assert removed_timers == []
+    else:
+        assert response.status_code == 200, response.text
+        assert removed_timers == [automatic_id]
+        response = await env.client.delete(env.route.removesuffix("/manager"))
+        assert response.status_code == 200, response.text
+        task = env.tasks.get(automatic_id)
+        assert task is None or task.state == "deleted"
+        assert env.tasks.get(env.task_id).state == "paused"

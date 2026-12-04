@@ -177,12 +177,11 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
                 )}
               </div>
               <div className="flex items-center gap-2">
-                <Badge variant="outline">
-                  {stateLabels[current.manager_state ?? "needs_repair"]}
-                </Badge>
+                {current.manager_state && (
+                  <Badge variant="outline">{stateLabels[current.manager_state]}</Badge>
+                )}
                 {(current.manager_state === "paused" ||
-                  current.manager_state === "needs_repair" ||
-                  !current.manager_state) && (
+                  current.manager_state === "needs_repair") && (
                   <Button
                     type="button"
                     size="sm"

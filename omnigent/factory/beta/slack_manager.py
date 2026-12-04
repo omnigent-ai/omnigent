@@ -9,7 +9,13 @@ from sqlalchemy.exc import IntegrityError
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.slack_forwarding import factory_target, project_router, trigger_config
-from omnigent.factory.beta.slack_link import BINDING_KIND, CLAIM_KIND, _link_json, record
+from omnigent.factory.beta.slack_link import (
+    BINDING_KIND,
+    CLAIM_KIND,
+    _link_json,
+    manager_operation,
+    record,
+)
 from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
 
 if TYPE_CHECKING:
@@ -168,7 +174,14 @@ def stop_manager(
 def ensure_manager(
     factory: FactoryRuntime, project: Project, binding_id: str, agent_id: str
 ) -> dict[str, Any]:
-    """Create one task for a binding, or repair its saved configuration in place."""
+    """Create or repair a manager while excluding unlink and manual association."""
+    with manager_operation(factory.beta, project.id, binding_id):
+        return _ensure_manager(factory, project, binding_id, agent_id)
+
+
+def _ensure_manager(
+    factory: FactoryRuntime, project: Project, binding_id: str, agent_id: str
+) -> dict[str, Any]:
     tasks = factory.slack_manager_tasks()
     if tasks is None:
         raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
