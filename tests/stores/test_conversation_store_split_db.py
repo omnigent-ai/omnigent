@@ -1340,31 +1340,57 @@ def test_interruption_notice_preserves_stop_fence(
 
 
 @pytest.mark.parametrize("split", [False, True], ids=["single-db", "split-db"])
-def test_runner_label_lookup_is_exact_across_many_bindings(tmp_path: Path, split: bool) -> None:
-    """Archived uncapped bindings never imply a cap, and a cap after them is found."""
-    from omnigent.db.db_models import workspace_scope
+@pytest.mark.parametrize("binding_count", [49, 50, 51])
+def test_runner_cap_lookup_has_one_bounded_page(
+    tmp_path: Path,
+    db_uri: str,
+    split: bool,
+    binding_count: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A complete page proves absence; an overflow refuses without walking history."""
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
+    from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
+    from omnigent.server.session_level_cap import _runner_hosts_capped_session
     from tests._helpers.statements import recorded_statements
 
     store = SqlAlchemyConversationStore(
-        f"sqlite:///{tmp_path / 'metadata.db'}",
+        f"sqlite:///{tmp_path / 'metadata.db'}" if split else db_uri,
         f"sqlite:///{tmp_path / 'labels.db'}" if split else None,
     )
     runner_id = "runner_with_many_sessions"
-    label = "session.cap"
-    for index in range(101):
+    for index in range(binding_count):
         session = store.create_conversation(conversation_id=f"{index:032x}", runner_id=runner_id)
         store.update_conversation(session.id, archived=True)
     unrelated = store.create_conversation(runner_id="another_runner")
-    store.set_labels(unrelated.id, {label: "2"})
+    store.set_labels(unrelated.id, {_TURN_LEVEL_CAP_LABEL: "2"})
+    calls: list[tuple[str, dict[str, Any]]] = []
+    original = store.list_conversations_by_runner_id
+
+    def read_page(runner: str, **options: Any) -> list:
+        calls.append((runner, options))
+        rows = original(runner, **options)
+        assert len(rows) <= MAX_RUNNER_SESSIONS + 1
+        return rows
+
+    monkeypatch.setattr(store, "list_conversations_by_runner_id", read_page)
     with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
-        assert not store.runner_has_conversation_label(runner_id, label)
+        refused = _runner_hosts_capped_session(store, runner_id)
+    assert refused is (binding_count > MAX_RUNNER_SESSIONS)
+    assert calls == [(runner_id, {"limit": 51, "label_keys": (_TURN_LEVEL_CAP_LABEL,)})]
     queries = [statement for statement in statements if statement.startswith("SELECT")]
-    if not split:
-        assert len(queries) == 1
-    assert queries and all("LIMIT" in query for query in queries)
-    # Presence counts even when a cap's value cannot be read.
-    store.set_labels(session.id, {label: ""})
-    assert store.runner_has_conversation_label(runner_id, label)
-    assert not store.runner_has_conversation_label(runner_id, "another.label")
+    assert len(queries) == 3  # One binding page, then bounded conversation and label reads.
+    if store._engine.dialect.name == "sqlite":
+        with store._engine.connect() as connection:
+            plan = connection.exec_driver_sql(
+                "EXPLAIN QUERY PLAN SELECT id FROM omnigent_conversation_metadata "
+                "WHERE workspace_id = ? AND runner_id = ? ORDER BY id LIMIT 51",
+                (current_workspace_id(), runner_id),
+            ).all()
+        assert any("ix_conversation_metadata_runner_id" in row[3] for row in plan)
+    # Even an unreadable cap on a complete page must refuse.
+    store.set_labels(session.id, {_TURN_LEVEL_CAP_LABEL: ""})
+    assert _runner_hosts_capped_session(store, runner_id)
     with workspace_scope(1):
-        assert not store.runner_has_conversation_label(runner_id, label)
+        assert not _runner_hosts_capped_session(store, runner_id)

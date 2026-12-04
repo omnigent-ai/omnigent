@@ -180,8 +180,15 @@ def hosted_by_requesting_runner(connection: HTTPConnection, session: Conversatio
 
 
 def _runner_hosts_capped_session(conversation_store: ConversationStore, runner_id: str) -> bool:
-    """Whether any session bound to *runner_id* has the cap label."""
-    return conversation_store.runner_has_conversation_label(runner_id, _TURN_LEVEL_CAP_LABEL)
+    """Whether a bound session is capped or the runner exceeds the attribution bound."""
+    from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
+
+    bound = conversation_store.list_conversations_by_runner_id(
+        runner_id, limit=MAX_RUNNER_SESSIONS + 1, label_keys=(_TURN_LEVEL_CAP_LABEL,)
+    )
+    return len(bound) > MAX_RUNNER_SESSIONS or any(
+        has_level_cap(session.labels) for session in bound
+    )
 
 
 async def refuse_capped_runner(
@@ -201,7 +208,8 @@ async def refuse_capped_runner(
 
     :param action: What the request would do, completing "A session with a level cap
         can't ...", e.g. ``"start other sessions"``.
-    :raises OmnigentError: ``FORBIDDEN`` when the runner hosts a capped session.
+    :raises OmnigentError: ``FORBIDDEN`` when the runner hosts a capped session
+        or its bound sessions exceed the attribution limit.
     """
     runner_id = requesting_runner(connection)
     if runner_id is None:

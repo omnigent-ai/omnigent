@@ -509,7 +509,7 @@ async def test_a_capped_session_and_its_runner_change_no_automation(
                 json={"timezone": "UTC"},
                 headers={**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: "saturated-runner-token"},
             )
-            assert uncapped_history.status_code == 200, uncapped_history.text
+            assert uncapped_history.status_code == 403, uncapped_history.text
             timezone_store.set_default_timezone("alice@example.com", "America/Chicago")
             conversations.create_conversation(
                 conversation_id="f" * 32,
@@ -2954,10 +2954,8 @@ async def test_default_timezone_with_factory_off_does_not_verify_source(
         auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     monkeypatch.setattr(scheduled_tasks_routes, "resolve_agent_origin", unexpected_lookup)
     monkeypatch.setattr(
-        SqlAlchemyConversationStore,
-        "runner_has_conversation_label",
+        "omnigent.server.session_level_cap._runner_hosts_capped_session",
         unexpected_lookup,
-        raising=False,
     )
     for source in (None, "", "f" * 32):
         headers = {**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: "timezone-runner-token"}

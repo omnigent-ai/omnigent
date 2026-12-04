@@ -465,7 +465,7 @@ async def test_a_capped_sessions_runner_starts_and_messages_no_other_session(
     assert "error" not in child and child["conversation_id"], child
     assert _cap_label(db_uri, child["conversation_id"]) is None
 
-    # Many uncapped bindings do not make a runner capped; a later cap still counts.
+    # An overflowing page cannot establish that the runner is uncapped.
     from omnigent.runner.identity import token_bound_runner_id
     from omnigent.server.session_level_cap import _runner_hosts_capped_session
 
@@ -474,7 +474,7 @@ async def test_a_capped_sessions_runner_starts_and_messages_no_other_session(
         store.create_conversation(
             conversation_id=f"{index:032x}", agent_id=IDENTITY_AGENT_ID, runner_id=shared_runner
         )
-    assert not _runner_hosts_capped_session(store, shared_runner)
+    assert _runner_hosts_capped_session(store, shared_runner)
     store.replace_runner_id(capped_id, shared_runner)
     assert _runner_hosts_capped_session(store, shared_runner)
 
@@ -1104,10 +1104,8 @@ async def test_without_a_cap_sessions_run_as_before_while_factory_is_off(
     ):
         monkeypatch.setattr(f"{module}.resolve_agent_origin", unexpected_origin_lookup)
     monkeypatch.setattr(
-        SqlAlchemyConversationStore,
-        "runner_has_conversation_label",
+        "omnigent.server.session_level_cap._runner_hosts_capped_session",
         unexpected_origin_lookup,
-        raising=False,
     )
     unverified = {**agent, ORCHESTRATION_SOURCE_HEADER: "f" * 32}
     create_body = {"agent_id": IDENTITY_AGENT_ID}
