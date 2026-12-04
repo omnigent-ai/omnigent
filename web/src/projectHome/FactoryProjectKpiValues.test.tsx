@@ -101,6 +101,7 @@ it("reads lazily and displays server target results, UTC daily values and collec
       trend: null,
     }),
   ]);
+  data.approximation_reasons = ["lossy_spend_collection", "additional_collection_limit"];
   const { requests } = setup(() => [200, data]);
   expect(requests).toEqual([]);
   fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
@@ -116,7 +117,9 @@ it("reads lazily and displays server target results, UTC daily values and collec
   expect(screen.getByRole("region", { name: "Spend" })).toHaveTextContent("Target: At most $20.00");
   expect(screen.getByRole("region", { name: "Latency" })).toHaveTextContent("1.5 hours");
   expect(screen.getByRole("region", { name: "Latency" })).toHaveTextContent("Sample size: 4");
-  expect(screen.getByText(/Approximate: spend may miss usage/)).toBeInTheDocument();
+  expect(screen.getByText("Spend may miss usage.")).toBeInTheDocument();
+  expect(screen.getByText("additional collection limit")).toBeInTheDocument();
+  expect(screen.queryByText("Merged PRs come from saved records.")).toBeNull();
   await act(async () => {});
   expect(requests).toEqual([`${PATH}?days=7`]);
 });
@@ -193,6 +196,32 @@ it.each([401, 403, 404])(
     expect(screen.queryByText("Shipped")).toBeNull();
   },
 );
+
+it("shows a lifetime-history refusal distinctly and hides cached metrics", async () => {
+  const { client } = setup(
+    () => [
+      409,
+      {
+        error: {
+          code: "kpi_history_limit",
+          message: "Project history exceeds the KPI lifetime event budget",
+        },
+      },
+    ],
+    values(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
+  await screen.findByRole("region", { name: "Shipped" });
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: factoryKeys.kpiValues(PROJECT, 7), exact: true });
+  });
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "history is too large to calculate KPI values yet",
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent("a shorter window will not resolve it");
+  expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
+  expect(screen.queryByText("No KPI values returned for this project.")).toBeNull();
+});
 
 it("preserves a successful read during a transient failure and permits an explicit retry", async () => {
   let failed = true;

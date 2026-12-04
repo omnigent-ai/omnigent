@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -26,6 +26,12 @@ const STATUS: Record<FactoryKpiValueStatus, string> = {
   unavailable: "Unavailable",
   not_measured: "Not measured",
 };
+
+const APPROXIMATION_REASONS = new Map([
+  ["lossy_spend_collection", "Spend may miss usage."],
+  ["cached_pr_snapshot", "Merged PRs come from saved records."],
+  ["undated_prs_excluded", "PRs without a recorded merge date are excluded."],
+]);
 
 function valueText(value: number | null, metric: string): string {
   if (value === null) return "No value";
@@ -110,8 +116,14 @@ export function FactoryProjectKpiValues({ projectId }: { projectId: string }) {
     refetchOnReconnect: false,
   });
   const denied = values.error instanceof ApiError && [401, 403, 404].includes(values.error.status);
-  if (open && denied) setOpen(false);
+  useEffect(() => {
+    if (denied) setOpen(false);
+  }, [denied]);
   if (denied) return null;
+  const historyTooLarge =
+    values.error instanceof ApiError &&
+    values.error.status === 409 &&
+    values.error.code === "kpi_history_limit";
   const data = values.data;
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -149,15 +161,22 @@ export function FactoryProjectKpiValues({ projectId }: { projectId: string }) {
             Refresh values
           </Button>
         </div>
-        {values.isError && (
+        {historyTooLarge ? (
           <p role="alert">
-            Could not update KPI values.
-            {data ? " Previously loaded values remain below." : " Try Refresh values again."}
+            This project's history is too large to calculate KPI values yet. The limit includes
+            earlier days, so a shorter window will not resolve it.
           </p>
+        ) : (
+          values.isError && (
+            <p role="alert">
+              Could not update KPI values.
+              {data ? " Previously loaded values remain below." : " Try Refresh values again."}
+            </p>
+          )
         )}
         {values.isPending ? (
           <p role="status">Loading KPI values…</p>
-        ) : data ? (
+        ) : data && !historyTooLarge ? (
           <>
             <p className="text-xs text-muted-foreground">
               {formatUtcDay(data.first_day)} to {formatUtcDay(data.last_day)} UTC
@@ -177,10 +196,16 @@ export function FactoryProjectKpiValues({ projectId }: { projectId: string }) {
               </div>
             )}
             {data.approximate && (
-              <p className="text-xs text-muted-foreground">
-                Approximate: spend may miss usage, merged PRs come from saved records, and PRs
-                without a recorded merge date are excluded.
-              </p>
+              <div className="text-xs text-muted-foreground">
+                <p>Values are approximate.</p>
+                <ul className="list-disc pl-4">
+                  {data.approximation_reasons.map((reason) => (
+                    <li key={reason}>
+                      {APPROXIMATION_REASONS.get(reason) ?? reason.replaceAll("_", " ")}
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
           </>
         ) : null}
