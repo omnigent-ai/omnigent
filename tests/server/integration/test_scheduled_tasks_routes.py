@@ -7051,6 +7051,48 @@ async def test_with_factory_off_a_filed_agents_delete_rechecks_a_task_retargeted
     assert store.get(task_id).session_id == replacement
 
 
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])
+async def test_a_filed_agent_sets_timers_only_on_sessions_in_its_project(
+    auth_app, auth_client, db_uri, factory
+):
+    """A timer continues its session, so a filed agent sets one only on its own project's sessions.
+
+    A session in another project is a 403 when the agent started it and a 404 when it can't
+    see it. A person's timer on the same session is unchanged.
+    """
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2" if factory else "automations_v2"}
+    )
+    project = await _make_project(auth_client, "Agent project")
+    other_project = await _make_project(auth_client, "Other project")
+    filed = _agent_headers(db_uri)
+    source = filed[ORCHESTRATION_SOURCE_HEADER]
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(source, project)
+    own_session = _owned_session(db_uri, project_id=project)
+    started_elsewhere = _owned_session(
+        db_uri, project_id=other_project, labels={CREATED_BY_SESSION_LABEL_KEY: source}
+    )
+    hidden = _owned_session(db_uri, project_id=other_project)
+
+    async def set_timer(session_id: str, headers: dict[str, str]) -> httpx.Response:
+        return await auth_client.post(
+            f"/v1/sessions/{session_id}/timers",
+            json={"seconds": 600, "repeat": False},
+            headers=headers,
+        )
+
+    own = await set_timer(own_session, filed)
+    assert own.status_code == 201, own.text
+    assert own.json()["durable"] is True
+    refused = await set_timer(started_elsewhere, filed)
+    assert refused.status_code == 403, refused.text
+    assert (await set_timer(hidden, filed)).status_code == 404
+    person = await set_timer(started_elsewhere, _headers())
+    assert person.status_code == 201, person.text
+    assert person.json()["durable"] is True
+
+
 @_SHARING
 @pytest.mark.parametrize(
     "field",

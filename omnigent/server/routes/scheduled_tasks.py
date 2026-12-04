@@ -3388,6 +3388,8 @@ def create_scheduled_tasks_router(
         agent_id = conv.agent_id
         interval = max(1, math.ceil(seconds))
         fire_at = math.ceil(time.time() + seconds)
+        # The timer continues this session, so it's held to the scope of a task that does.
+        await require_automation_scope(request, conv.id)
 
         async def save() -> ScheduledTask:
             async with _allocated_task_id(user_id, "Timer") as task_id:

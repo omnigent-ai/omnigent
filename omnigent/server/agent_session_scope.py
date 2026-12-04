@@ -839,27 +839,12 @@ class AgentSessionScope:
             if isinstance(body, dict) and {"project_id", "nest_source_id"}.intersection(body):
                 await asyncio.to_thread(self.refuse_factory_off_move, connection, session_id, body)
 
-        async def refuse_factory_off_fork(connection: HTTPConnection) -> None:
-            # A fork keeps its source's project, so it's a create under the source.
-            source_id = connection.path_params.get("source_id")
-            if (
-                not isinstance(source_id, str)
-                or connection.scope.get("method") != "POST"
-                or not connection.url.path.endswith("/fork")
-                or not is_agent_connection(connection)
-            ):
-                return
-            if self._auth_provider is not None and self._owner(connection) is None:
-                return  # Preserve the route's authentication response before scope lookup.
-            await asyncio.to_thread(self.refuse_factory_off_create, connection, source_id, None)
-
         async def refuse_other_project_session(connection: HTTPConnection) -> None:
             await refuse_assistant_shared_project_write(connection)
             await refuse_other_project_route(connection)
             if not agent_scope_enabled(connection):
                 await refuse_while_factory_off(connection)
                 await refuse_factory_off_move(connection)
-                await refuse_factory_off_fork(connection)
                 return
             if self._auth_provider is not None and self._owner(connection) is None:
                 return  # Preserve the route's authentication response before scope lookup.

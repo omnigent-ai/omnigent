@@ -6128,6 +6128,14 @@ def register_core_routes(
             place of ``body.title``, which a caller writes and is size-limited;
             ``""`` leaves the fork untitled.
         """
+        if is_agent_connection(request) and not agent_scope_enabled(request):
+            # Every fork (rewind, clear and branch included) keeps its source's project.
+            await asyncio.to_thread(
+                request.app.state.agent_session_scope.refuse_factory_off_create,
+                request,
+                source_id,
+                None,
+            )
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
             user_id, source_id, LEVEL_READ, permission_store, conversation_store

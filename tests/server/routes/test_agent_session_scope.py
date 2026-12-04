@@ -25,6 +25,11 @@ from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.server.helpers import create_test_agent
+from tests.server.integration._session_continuation import (
+    create_placed_session,
+    install_live_runner,
+    resolve_harness_as,
+)
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.routes.test_project_intake import _agent_headers, _project
 from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
@@ -1250,6 +1255,65 @@ async def test_a_fork_of_a_worker_counts_as_the_project_of_the_session_that_crea
 
     refused = await client.post(f"/v1/sessions/{worker}/fork", json={}, headers=filed)
     assert refused.status_code == 403, refused.text
+
+
+@pytest.mark.parametrize("command", ["rewind", "clear"])
+async def test_a_filed_agent_rewinds_and_clears_only_within_its_own_project(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    """A rewind or clear forks its source, so a filed agent runs one only in its own project.
+
+    Another project's session is a 404 when the agent can't see it and a 403 when it started
+    it, and a refused command leaves the runner untouched. The agent's own session and a
+    person's are unchanged.
+    """
+    _set_factory(multi_user_app, False)
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    client = multi_user_client
+    store = SqlAlchemyConversationStore(db_uri)
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    filed = _agent_headers(db_uri, own, ALICE)
+    source = filed[ORCHESTRATION_SOURCE_HEADER]
+
+    async def command_on(session_id: str, headers: dict[str, str]) -> httpx.Response:
+        if command == "clear":
+            body = {"type": "clear", "data": {}}
+            return await client.post(
+                f"/v1/sessions/{session_id}/events", json=body, headers=headers
+            )
+        # The third item is the second turn's prompt, which a rewind keeps the history before.
+        prompt = store.list_items(session_id).data[2].id
+        return await client.post(
+            f"/v1/sessions/{session_id}/rewind", json={"item_id": prompt}, headers=headers
+        )
+
+    async with install_live_runner(multi_user_app, monkeypatch) as runner:
+        own_session = await create_placed_session(client, store, user=ALICE, host=False)
+        store.set_conversation_project(own_session, own)
+        started = await create_placed_session(client, store, user=ALICE, host=False)
+        store.set_conversation_project(started, other)
+        store.set_labels(started, {CREATED_BY_SESSION_LABEL_KEY: source}, server_owned=True)
+        hidden = await create_placed_session(client, store, user=ALICE, host=False)
+        store.set_conversation_project(hidden, other)
+
+        before = list(runner.posts)
+        refused = await command_on(started, filed)
+        assert refused.status_code == 403, refused.text
+        assert "filed in" in refused.text
+        assert (await command_on(hidden, filed)).status_code == 404
+        assert runner.posts == before
+
+        # A clear answers 202 once queued; a rewind answers with the new session.
+        accepted = 202 if command == "clear" else 200
+        allowed = await command_on(own_session, filed)
+        assert allowed.status_code == accepted, allowed.text
+        person = await command_on(started, _as_user(ALICE))
+        assert person.status_code == accepted, person.text
 
 
 def test_only_the_routes_agents_use_across_projects_on_purpose_skip_the_project_scope(
