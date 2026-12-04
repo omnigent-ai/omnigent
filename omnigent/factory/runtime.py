@@ -1225,14 +1225,19 @@ class FactoryRuntime:
     def _delete_project_files(self, project_id: str) -> bool:
         """Delete the project's files in bounded batches; ``False`` while some remain."""
         # Imported here because the files module builds on this one.
-        from omnigent.factory.file_lifecycle import scope, supported
+        from omnigent.factory.file_lifecycle import FactoryFileLifecycle, scope, supported
         from omnigent.factory.files import delete_project_files
 
         if self.artifact_store is None or not supported(self.file_store, self._storage_location):
             from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 
             # A changed storage configuration must not strand older file rows.
-            stores: list[FileStore] = [SqlAlchemyFileStore(self._storage_location)]
+            original = SqlAlchemyFileStore(self._storage_location)
+            # Cached lifecycles or other servers may still write the original database.
+            FactoryFileLifecycle(original, self._storage_location).mark_project_deleting(
+                project_id
+            )
+            stores: list[FileStore] = [original]
             if self.file_store is not None:
                 stores.append(self.file_store)
             try:
@@ -1253,18 +1258,45 @@ class FactoryRuntime:
         )
 
     def _delete_project_file_review(self, project_id: str) -> bool:
-        """Delete the project's folders and file comments in bounded batches; ``False``
-        while some remain."""
+        """Drain the project database, then configured stores, in bounded batches;
+        ``False`` while folders or comments remain or cleanup fails."""
         from omnigent.factory.file_comments import delete_project_comments
         from omnigent.factory.file_folders import delete_project_folders
+        from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+        from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 
-        if self.file_store is not None and not delete_project_folders(
-            self.file_store, project_id, max_batches=PROJECT_DELETE_MAX_BATCHES
-        ):
+        try:
+            # Storage may have changed since these scopes were written. Drain the
+            # project database first, then any independently configured store.
+            original_files = SqlAlchemyFileStore(self._storage_location)
+            file_stores: list[FileStore] = [original_files]
+            if self.file_store is not None and (
+                not isinstance(self.file_store, SqlAlchemyFileStore)
+                or self.file_store._engine is not original_files._engine
+            ):
+                file_stores.append(self.file_store)
+            for file_store in file_stores:
+                if not delete_project_folders(
+                    file_store, project_id, max_batches=PROJECT_DELETE_MAX_BATCHES
+                ):
+                    return False
+
+            original_comments = SqlAlchemyCommentStore(self._storage_location)
+            comment_stores: list[CommentStore] = [original_comments]
+            if self.comment_store is not None and (
+                not isinstance(self.comment_store, SqlAlchemyCommentStore)
+                or self.comment_store._engine is not original_comments._engine
+            ):
+                comment_stores.append(self.comment_store)
+            for comment_store in comment_stores:
+                if not delete_project_comments(
+                    comment_store, project_id, max_batches=PROJECT_DELETE_MAX_BATCHES
+                ):
+                    return False
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning("Project file review cleanup deferred: %s", type(exc).__name__)
             return False
-        return self.comment_store is None or delete_project_comments(
-            self.comment_store, project_id, max_batches=PROJECT_DELETE_MAX_BATCHES
-        )
 
     def delete_ticket(self, project_id: str, ticket_id: str) -> bool:
         """Delete a ticket and its files; return whether it existed.

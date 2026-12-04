@@ -4,6 +4,7 @@ and only through Factory's routes, at each route's level."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -237,6 +238,8 @@ async def test_files_keep_a_folder_in_their_metadata_and_list_by_it(
         _created(await client.post(folders_url, json={"path": "plans/q1"}, headers=AS_ALICE))
         == made
     )
+    placeholders = SqlAlchemyFileStore(db_uri).list(file_folders.folders_scope(project_id)).data
+    assert sum(row.source_metadata["factory"]["folder"] == "plans/q1" for row in placeholders) == 1
     removed = _ok(await client.delete(folders_url, params={"path": "design/"}, headers=AS_ALICE))
     assert removed == {"path": "design", "object": "factory.folder.deleted", "deleted": True}
     gone = await client.delete(folders_url, params={"path": "design"}, headers=AS_ALICE)
@@ -414,10 +417,13 @@ async def test_file_comments_live_under_the_files_scope_at_each_level(
     assert store.get(alices["id"], files.files_scope(project_id)) is not None
 
 
+@pytest.mark.parametrize("comment_storage", ["original", "missing", "replacement"])
 async def test_project_delete_removes_folders_and_file_comments_in_batches(
     board: Any,  # noqa: F811
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    comment_storage: str,
 ) -> None:
     client, app, project_id = board
     store = _with_comments(app, db_uri)
@@ -451,6 +457,12 @@ async def test_project_delete_removes_folders_and_file_comments_in_batches(
     assert len(store.list_page(scope)[0]) == 2 and file_store.get(doc["id"]) is not None
     cleared = _ok(await client.post(f"{tickets_url}:delete-all", headers=AS_ALICE))
     assert cleared["remaining"] == 0
+    if comment_storage != "original":
+        app.state.factory.comment_store = (
+            None
+            if comment_storage == "missing"
+            else SqlAlchemyCommentStore(f"sqlite:///{tmp_path / 'replacement-comments.db'}")
+        )
     # With Factory turned off for the project, its deletion still cleans up.
     app.state.factory.settings.update(project_id, actor_user_id=ALICE, changes={"enabled": False})
     monkeypatch.setattr(file_folders, "FOLDER_DELETE_BATCH", 1)
@@ -467,6 +479,69 @@ async def test_project_delete_removes_folders_and_file_comments_in_batches(
     [kept_folder] = file_store.list(file_folders.folders_scope(kept_project)).data
     assert kept_folder.filename == "k"
     assert store.get(kept["id"], files.files_scope(kept_project)) is not None
+
+
+@pytest.mark.parametrize("failed_scope", ["folders", "comments"])
+async def test_project_delete_retries_review_cleanup_after_storage_failure(
+    board: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_scope: str,
+) -> None:
+    client, app, project_id = board
+    original_comments = _with_comments(app, db_uri)
+    url = f"/v1/projects/{project_id}/files"
+    doc = _created(await _upload(client, url, folder="old"))
+    _created(
+        await client.post(
+            f"{url}/{doc['id']}/comments",
+            json={"body": "review", "start_index": 0, "end_index": 1},
+            headers=AS_ALICE,
+        )
+    )
+    # Remove bytes before losing access to storage; the review rows still need cleanup.
+    _ok(await client.delete(f"{url}/{doc['id']}", headers=AS_ALICE))
+    original_files = app.state.factory.file_store
+    replacement_files = SqlAlchemyFileStore(f"sqlite:///{tmp_path / 'other-files.db'}")
+    replacement_comments = SqlAlchemyCommentStore(f"sqlite:///{tmp_path / 'other-comments.db'}")
+    folder_scope = file_folders.folders_scope(project_id)
+    comment_scope = files.files_scope(project_id)
+    replacement_files.create("other", 0, session_id=folder_scope)
+    replacement_comments.add(comment_scope, "other", "review", 0, 1)
+    app.state.factory.file_store = replacement_files
+    app.state.factory.comment_store = replacement_comments
+
+    def unavailable(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("storage unavailable")
+
+    store_type, method = (
+        (SqlAlchemyFileStore, "delete_session_files_batch")
+        if failed_scope == "folders"
+        else (SqlAlchemyCommentStore, "delete_conversation_batch")
+    )
+    with monkeypatch.context() as patched:
+        patched.setattr(store_type, method, unavailable)
+        refused = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
+    assert refused.status_code == 409, refused.text
+    assert (await client.get(f"/v1/projects/{project_id}", headers=AS_ALICE)).status_code == 200
+    assert original_comments.list_page(comment_scope)[0]
+    # A lifecycle cached before replacement still targets the original project database.
+    caller = FactoryCaller(ALICE, app.state.factory.project(project_id), LEVEL_EDIT, None)
+    with pytest.raises(OmnigentError) as fenced:
+        file_folders.create_folder(app.state.factory, caller, "late")
+    assert fenced.value.code == ErrorCode.CONFLICT
+    if failed_scope == "folders":
+        assert original_files.list(folder_scope).data
+    _ok(await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE))
+    assert (
+        original_files.list(folder_scope).data == replacement_files.list(folder_scope).data == []
+    )
+    assert (
+        original_comments.list_page(comment_scope)[0]
+        == replacement_comments.list_page(comment_scope)[0]
+        == []
+    )
 
 
 @pytest.mark.parametrize(
@@ -488,25 +563,6 @@ async def test_folder_paths_refuse_unusable_names(raw: str) -> None:
     with pytest.raises(OmnigentError) as refused:
         file_folders.folder_path(raw)
     assert refused.value.code == ErrorCode.INVALID_INPUT
-
-
-async def test_a_folder_registered_twice_is_kept_once(
-    board: Any,  # noqa: F811
-    db_uri: str,
-) -> None:
-    client, _app, project_id = board
-    _created(
-        await client.post(
-            f"/v1/projects/{project_id}/files/folders", json={"path": "a"}, headers=AS_ALICE
-        )
-    )
-    # Registration is idempotent under the project lock.
-    again = await client.post(
-        f"/v1/projects/{project_id}/files/folders", json={"path": "a"}, headers=AS_ALICE
-    )
-    assert _created(again)["path"] == "a"
-    [placeholder] = SqlAlchemyFileStore(db_uri).list(file_folders.folders_scope(project_id)).data
-    assert placeholder.filename == "a"
 
 
 async def test_a_folder_is_registered_only_after_its_file_is_saved_or_moved(

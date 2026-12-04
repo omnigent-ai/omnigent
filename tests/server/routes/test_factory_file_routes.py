@@ -14,8 +14,9 @@ import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.db.utils import now_epoch
-from omnigent.factory import file_lifecycle, files
+from omnigent.factory import file_folders, file_lifecycle, files
 from omnigent.factory import runtime as runtime_module
+from omnigent.factory import ticket_store as ticket_store_module
 from omnigent.factory.ticket_store import TicketStoreError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -165,6 +166,10 @@ async def test_project_files_upload_list_get_and_delete(board: Any, db_uri: str)
     uploads = _ok(await client.get(url, params={"kind": "upload", "limit": 2}, headers=AS_ALICE))
     assert [item["id"] for item in uploads["data"]] == [shot["id"]]
     assert uploads["next_cursor"] == first["next_cursor"]
+    cutoff = agent["created_at"]
+    filtered = _ok(await client.get(url, params={"since": cutoff, "limit": 2}, headers=AS_ALICE))
+    assert [item["id"] for item in filtered["data"]] == [agent["id"]]
+    assert filtered["next_cursor"] is None
     later = notes["created_at"] + 3600
     assert _ok(await client.get(url, params={"since": later}, headers=AS_ALICE)) == {
         "object": "list",
@@ -244,6 +249,8 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
     other = _ok(await client.post(tickets_url, json={"title": "Slow page"}, headers=AS_ALICE))
     changes: list[runtime_module.TicketActivityChange] = []
     app.state.factory.on_ticket_events(changes.append)
+    ticks = itertools.count(now_epoch())
+    monkeypatch.setattr(ticket_store_module, "now_epoch", lambda: next(ticks))
     attachments = f"{tickets_url}/{ticket['id']}/attachments"
     first = _created(await _upload(client, attachments, "trace.txt", b"trace", "text/plain"))
     second = _created(
@@ -288,6 +295,21 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
         second["id"],
         first["id"],
     ]
+    cutoff = outputs[1]["created_at"]
+    assert outputs[0]["created_at"] < cutoff
+    recent = _ok(
+        await client.get(attachments, params={"since": cutoff, "limit": 1}, headers=AS_ALICE)
+    )
+    assert [item["file"]["id"] for item in recent["data"]] == [second["id"]]
+    assert recent["next_cursor"] == paged["next_cursor"]
+    older = _ok(
+        await client.get(
+            attachments,
+            params={"since": cutoff, "limit": 1, "after": recent["next_cursor"]},
+            headers=AS_ALICE,
+        )
+    )
+    assert older["data"] == [] and older["next_cursor"] is None
     # The attachments are project files too, and a removed one stays in the activity.
     project_files = _ok(await client.get(f"/v1/projects/{project_id}/files", headers=AS_ALICE))
     assert {second["id"], first["id"]} <= {item["id"] for item in project_files["data"]}
@@ -519,15 +541,25 @@ async def test_failed_blob_cleanup_returns_conflict_and_delete_retries(
     assert not _blobs(app).exists(saved["id"])
 
 
-@pytest.mark.parametrize("older_store", [None, "configured", "project"])
+@pytest.mark.parametrize(
+    ("missing", "older_store"),
+    [(False, None), (False, "configured"), (False, "project"), (True, None), (True, "project")],
+)
 async def test_unsupported_file_storage_only_allows_empty_project_deletion(
-    board: Any, tmp_path: Path, older_store: str | None
+    board: Any, tmp_path: Path, older_store: str | None, missing: bool
 ) -> None:
     client, app, project_id = board
     separate = SqlAlchemyFileStore(f"sqlite:///{tmp_path / 'separate-files.db'}")
     original = app.state.factory.file_store
-    app.state.factory.file_store = separate
-    old_files = original if older_store == "project" else separate
+    _created(
+        await client.post(
+            f"/v1/projects/{project_id}/files/folders",
+            json={"path": "old"},
+            headers=AS_ALICE,
+        )
+    )
+    app.state.factory.file_store = None if missing else separate
+    old_files = original if missing or older_store == "project" else separate
     if older_store:
         old_files.create("old.txt", 1, session_id=files.files_scope(project_id))
     upload = await _upload(client, f"/v1/projects/{project_id}/files")
@@ -536,6 +568,12 @@ async def test_unsupported_file_storage_only_allows_empty_project_deletion(
     assert result.status_code == (409 if older_store else 200), result.text
     if older_store:
         assert old_files.list(session_id=files.files_scope(project_id), limit=1).data
+        assert original.list(file_folders.folders_scope(project_id)).data
+        assert (
+            await client.get(f"/v1/projects/{project_id}", headers=AS_ALICE)
+        ).status_code == 200
+    else:
+        assert original.list(file_folders.folders_scope(project_id)).data == []
 
 
 @pytest.mark.parametrize("missing", ["file_store", "artifact_store"])
@@ -554,6 +592,7 @@ async def test_missing_storage_retains_project_with_existing_files(
     assert "doesn't keep project files" in refused.text
     result = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
     assert result.status_code == 409, result.text
+    assert factory.project(project_id).config["factory"][file_lifecycle.FILES_DELETING] is True
     setattr(factory, missing, original)
     assert factory.file_store.get(saved["id"]) is not None
     _ok(await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE))
