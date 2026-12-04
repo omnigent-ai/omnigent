@@ -1,7 +1,7 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
 import { authenticatedFetch } from "./identity";
-import { LEVEL_EDIT } from "./permissionsApi";
+import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 
 /**
@@ -272,6 +272,61 @@ export function listSharedFactoryProjects(
   return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`);
 }
 
+/** The levels a Factory project is shared at, lowest first, as its share routes name them. */
+export const FACTORY_SHARE_LEVELS = ["viewer", "editor", "manager"] as const;
+export type FactoryShareLevel = (typeof FACTORY_SHARE_LEVELS)[number];
+
+/** A person the project is shared with; its owner always manages it and is never listed. */
+export interface FactoryShare {
+  user_id: string;
+  level: FactoryShareLevel;
+  /** Listed shares only: who granted the current level. */
+  granted_by?: string | null;
+  /** Whether their own Factory flag is on; off, they still use the project at their level. */
+  factory_enabled: boolean;
+}
+
+/** Only a Manager, the owner included, may list, grant or revoke a project's shares. */
+export function canManageShares(level: number): boolean {
+  return level >= LEVEL_MANAGE;
+}
+
+/** A project's shares, apart from `factoryKeys` so a share change refreshes only them. */
+export function factorySharesKey(projectId: string) {
+  return ["factory", projectId, "shares"] as const;
+}
+
+/** The share route's page cap. */
+const SHARE_PAGE = 100;
+
+function sharePath(projectId: string, userId?: string): string {
+  const base = projectPath(projectId, "/factory/shares");
+  return userId === undefined ? base : `${base}/${encodeURIComponent(userId)}`;
+}
+
+/** One page of the project's shares, by user id (Manager, in person). */
+export function listFactoryShares(
+  projectId: string,
+  after: string | null,
+): Promise<Page<FactoryShare>> {
+  return request(`${sharePath(projectId)}${query({ after, limit: SHARE_PAGE })}`);
+}
+
+/** Share the project with a person at *level*, replacing their earlier level (Manager). */
+export function shareFactoryProject(
+  projectId: string,
+  userId: string,
+  level: FactoryShareLevel,
+): Promise<FactoryShare> {
+  return send(sharePath(projectId, userId), "PUT", { level });
+}
+
+/** Take a person's share away; it answers 204 with no body (Manager). */
+export async function revokeFactoryShare(projectId: string, userId: string): Promise<void> {
+  const res = await authenticatedFetch(sharePath(projectId, userId), { method: "DELETE" });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+}
+
 /** A project identity: a named role whose sessions do the project's work. */
 export interface ProjectIdentity {
   /** `orchestrator` for the Lead. */
@@ -291,7 +346,10 @@ export interface ProjectIdentity {
   router: boolean;
   /** Whether it's the Reviewer the owner chose. */
   reviewer?: boolean;
-  /** Names of settings configured by the owner; values may be redacted for shared callers. */
+  /**
+   * The owner-only settings that are set, the agent reference included. Only the owner
+   * and the owner's agents see their values; everyone else gets these names only.
+   */
   owner_set?: string[];
   retired: { retired_at: number; reason: string } | null;
 }
@@ -320,7 +378,6 @@ export interface IdentitySessionStart {
 export const LEAD_IDENTITY_ID = "orchestrator";
 /** Most identities a project lists at once; the server caps a project well below it. */
 const IDENTITY_PAGE = 100;
-const IDENTITY_VIEW_QUERY = { redact_owner_settings: "true" };
 
 /** Change the project's mandate (Manager or owner, in person). */
 export function updateMandate(projectId: string, mandate: string): Promise<FactorySettings> {
@@ -339,7 +396,7 @@ function identityPath(projectId: string, identityId: string, rest = ""): string 
 /** The project's identities, oldest first; one page holds them all. */
 export async function listIdentities(projectId: string): Promise<IdentityPage> {
   const page = await request<IdentityPage>(
-    projectPath(projectId, `/identities${query({ limit: IDENTITY_PAGE, ...IDENTITY_VIEW_QUERY })}`),
+    projectPath(projectId, `/identities${query({ limit: IDENTITY_PAGE })}`),
   );
   return { ...page, data: page.data.map(normalizeIdentity) };
 }
@@ -366,11 +423,7 @@ export async function createIdentity(
   },
 ): Promise<ProjectIdentity> {
   return normalizeIdentity(
-    await send<ProjectIdentity>(
-      projectPath(projectId, `/identities${query(IDENTITY_VIEW_QUERY)}`),
-      "POST",
-      identity,
-    ),
+    await send<ProjectIdentity>(projectPath(projectId, "/identities"), "POST", identity),
   );
 }
 
@@ -381,11 +434,7 @@ export async function updateIdentity(
   edit: IdentityEdit,
 ): Promise<ProjectIdentity> {
   return normalizeIdentity(
-    await send<ProjectIdentity>(
-      identityPath(projectId, identityId) + query(IDENTITY_VIEW_QUERY),
-      "PATCH",
-      edit,
-    ),
+    await send<ProjectIdentity>(identityPath(projectId, identityId), "PATCH", edit),
   );
 }
 
@@ -396,11 +445,7 @@ export async function retireIdentity(
   reason: string,
 ): Promise<ProjectIdentity> {
   return normalizeIdentity(
-    await send<ProjectIdentity>(
-      identityPath(projectId, identityId, "/retire") + query(IDENTITY_VIEW_QUERY),
-      "POST",
-      { reason },
-    ),
+    await send<ProjectIdentity>(identityPath(projectId, identityId, "/retire"), "POST", { reason }),
   );
 }
 
@@ -410,12 +455,9 @@ export async function restoreIdentity(
   identityId: string,
 ): Promise<ProjectIdentity> {
   return normalizeIdentity(
-    await request<ProjectIdentity>(
-      identityPath(projectId, identityId, "/restore") + query(IDENTITY_VIEW_QUERY),
-      {
-        method: "POST",
-      },
-    ),
+    await request<ProjectIdentity>(identityPath(projectId, identityId, "/restore"), {
+      method: "POST",
+    }),
   );
 }
 

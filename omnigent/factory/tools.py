@@ -31,11 +31,7 @@ from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identities, tickets
 from omnigent.factory.access import FactoryCaller, not_found
-from omnigent.factory.identity_routes import (
-    REDACT_OWNER_SETTINGS_DESCRIPTION,
-    IdentityCreate,
-    IdentityEdit,
-)
+from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import start_identity_session
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
 from omnigent.factory.project_settings import factory_settings
@@ -129,22 +125,12 @@ class _SessionUnlink(_TicketRef):
     session_id: str = Id
 
 
-class _IdentityView(_Arguments):
-    redact_owner_settings: bool = Field(
-        default=False, description=REDACT_OWNER_SETTINGS_DESCRIPTION
-    )
-
-
-class _IdentityCreate(IdentityCreate, _IdentityView):
-    pass
-
-
-class _IdentityPage(_IdentityView):
+class _IdentityPage(_Arguments):
     after: str | None = Field(default=None, max_length=_CURSOR_MAX_CHARS)
     limit: int = Field(default=_PAGE, ge=1, le=IDENTITY_PAGE_MAX)
 
 
-class _IdentityUpdate(IdentityEdit, _IdentityView):
+class _IdentityUpdate(IdentityEdit):
     identity_id: str = Id
 
 
@@ -365,7 +351,9 @@ TOOLS: tuple[_Tool, ...] = (
         "identity_list",
         "List the project's identities, its Lead included, oldest first: each one's name, "
         "project-specific instructions, overrides and active session, and which receives "
-        "routed events. Read it before adding one, to reuse a suitable role." + _SCOPE,
+        "routed events. The overrides only the owner sets, and each identity's agent, are "
+        "shown only when the owner is the one asking; owner_set lists which are set. Read "
+        "it before adding one, to reuse a suitable role." + _SCOPE,
         _IdentityPage,
         _in_thread(identities.list_identities),
     ),
@@ -375,7 +363,7 @@ TOOLS: tuple[_Tool, ...] = (
         "instructions (Manager). Names are unique, and Lead and Orchestrator are "
         "reserved. Only the owner in person sets the agent reference and overrides that "
         "choose what runs as the owner." + _SCOPE,
-        _IdentityCreate,
+        IdentityCreate,
         _in_thread(identities.create_identity),
     ),
     _Tool(

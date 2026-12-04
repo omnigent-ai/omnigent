@@ -745,7 +745,6 @@ class ImmutableDocumentStore:
         clean = self._validate_value(value)
         _validate_operation_id(operation_id)
         _validate_actor(actor)
-        self._validate_version(if_version, ref)
         digest = _request_digest(
             method=_REPLACE,
             collection=collection,
@@ -765,7 +764,6 @@ class ImmutableDocumentStore:
         ref = self._ref(collection, id)
         _validate_operation_id(operation_id)
         _validate_actor(actor)
-        self._validate_version(if_version, ref)
         digest = _request_digest(
             method=_DELETE,
             collection=collection,
@@ -805,8 +803,6 @@ class ImmutableDocumentStore:
         clean = None if kind == _DELETE else self._validate_value(value)
         _validate_operation_id(operation_id)
         _validate_actor(actor)
-        if kind != _CREATE:
-            self._validate_version(if_version, ref)
         digest = _request_digest(
             method=kind,
             collection=collection,
@@ -817,6 +813,8 @@ class ImmutableDocumentStore:
             has_value=kind != _DELETE,
         )
         head = self._load_head(ref)
+        if kind != _CREATE:
+            self._check_version_token(if_version, ref, head)
         if kind == _CREATE:
             if head is None:
                 return None
@@ -895,9 +893,7 @@ class ImmutableDocumentStore:
         actor: str,
         digest: str,
     ) -> Document | DeleteResult:
-        head = self._load_head(ref)
-        if head is None:
-            raise NotFound("document does not exist")
+        head = self._check_version_token(if_version, ref, self._load_head(ref))
         # The whole replay window, even when the caller names the current version: an
         # operation ID used a few revisions ago for something else is reuse, refused, and
         # its first request keeps its replay.
@@ -1851,23 +1847,49 @@ class ImmutableDocumentStore:
         body = f"{scope}.{revision.generation}.{revision.revision}.{revision.digest[:32]}"
         return _VERSION_PREFIX + _b64encode(body)
 
+    def _check_version_token(self, token: Any, ref: _Ref, head: _Head | None) -> _Head:
+        """Check a write's token against the record's loaded *head*; return the head.
+
+        A token that is malformed or names another record is NOT_FOUND when the record is
+        missing or deleted. A valid token is left to the write, so a retry of an earlier
+        delete still gets its original answer.
+        """
+        gone = head is None or head.latest.kind in _GONE
+        try:
+            self._validate_version(token, ref)
+        except InvalidInput:
+            if gone:
+                raise NotFound(
+                    "document does not exist" if head is None else "document was deleted"
+                ) from None
+            raise
+        if head is None:
+            raise NotFound("document does not exist")
+        return head
+
     def _validate_version(self, token: Any, ref: _Ref) -> int:
         """Reject malformed tokens and tokens issued for another record or store."""
+        malformed = (
+            "if_version is not a valid version token: pass the version field the record was "
+            "read with"
+        )
         if (
             not isinstance(token, str)
             or len(token) > _MAX_TOKEN_LENGTH
             or not token.startswith(_VERSION_PREFIX)
         ):
-            raise InvalidInput("if_version is not a valid version token")
+            raise InvalidInput(malformed)
         try:
             body = _b64decode(token[len(_VERSION_PREFIX) :])
         except ValueError:
-            raise InvalidInput("if_version is not a valid version token") from None
+            raise InvalidInput(malformed) from None
         match = _VERSION_BODY_RE.fullmatch(body)
         if match is None or _VERSION_PREFIX + _b64encode(body) != token:
-            raise InvalidInput("if_version is not a valid version token")
+            raise InvalidInput(malformed)
         if match.group(1) != self._scope(ref.collection, ref.doc_id):
-            raise InvalidInput("if_version belongs to a different document")
+            raise InvalidInput(
+                "if_version is the version of another record: pass this record's own version field"
+            )
         return int(match.group(3))
 
     def _encode_cursor(self, collection: str, last: int) -> str:
