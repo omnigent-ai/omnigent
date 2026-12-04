@@ -41,6 +41,21 @@ def orchestration_environment(monkeypatch, request):
     return request.param
 
 
+@pytest.fixture(autouse=True)
+def no_lead_on_project_create(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Create these tests' projects without the Lead a Factory-off project starts.
+
+    The tests cover how workers and the project tools file sessions, and their session
+    lists would otherwise include that Lead. The Lead on creation has its own tests.
+    """
+    from omnigent.server.routes import projects as projects_routes
+
+    async def without_lead(_request: object, project: object, **_kwargs: object) -> object:
+        return project
+
+    monkeypatch.setattr(projects_routes, "create_initial_main_session", without_lead)
+
+
 @pytest.fixture
 def auth_app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastAPI:
     """An auth-enabled app with projects and managed sandboxes."""
