@@ -1,28 +1,37 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { TicketNumberLabel, TicketNumberLink } from "./TicketNumber";
+import { copyRichText } from "@/lib/clipboard";
+import type * as ClipboardModule from "@/lib/clipboard";
+import { TicketNumberCopy, TicketNumberLabel, ticketNumberClipboard } from "./TicketNumber";
 
-afterEach(cleanup);
+vi.mock("@/lib/clipboard", async (importOriginal) => ({
+  ...(await importOriginal<typeof ClipboardModule>()),
+  copyRichText: vi.fn(async () => {}),
+}));
+
+afterEach(() => {
+  cleanup();
+  vi.mocked(copyRichText).mockReset();
+  vi.mocked(copyRichText).mockResolvedValue(undefined);
+});
 
 function Location() {
   return <output data-testid="location">{useLocation().pathname}</output>;
 }
 
-function renderLink(props: { expanded: boolean; onOpenPage?: () => void }) {
+function renderCopy() {
   render(
     <TooltipProvider>
       <MemoryRouter initialEntries={["/projects/p"]}>
-        <Routes>
-          <Route path="*" element={<TicketNumberLink number={412} {...props} />} />
-        </Routes>
+        <TicketNumberCopy number={412} />
         <Location />
       </MemoryRouter>
     </TooltipProvider>,
   );
-  return screen.getByTestId("ticket-number-link");
+  return screen.getByRole("button", { name: "Copy T-412" });
 }
 
 describe("TicketNumber", () => {
@@ -35,32 +44,32 @@ describe("TicketNumber", () => {
     expect(empty.container).toBeEmptyDOMElement();
   });
 
-  it("opens the ticket on its own page in place, keeping the short link for new tabs", () => {
-    const onOpenPage = vi.fn();
-    const link = renderLink({ expanded: false, onOpenPage });
-    expect(link).toHaveAttribute("href", "/tickets/T-412");
-    expect(link).toHaveAccessibleName("Open T-412 on its own page");
-
-    fireEvent.click(link);
-    expect(onOpenPage).toHaveBeenCalledOnce();
-    expect(screen.getByTestId("location")).toHaveTextContent("/projects/p");
-
-    // A modified click is the browser's, such as opening a new tab.
-    fireEvent.click(link, { metaKey: true });
-    expect(onOpenPage).toHaveBeenCalledOnce();
-  });
-
-  it("does nothing more once the ticket fills its page", () => {
-    const onOpenPage = vi.fn();
-    const link = renderLink({ expanded: true, onOpenPage });
-    expect(link).toHaveAccessibleName("T-412");
-    fireEvent.click(link);
-    expect(onOpenPage).not.toHaveBeenCalled();
+  it("copies the open ticket's number as a link instead of navigating", async () => {
+    const button = renderCopy();
+    expect(button).toHaveTextContent(/^T-412$/);
+    await act(async () => fireEvent.click(button));
+    expect(copyRichText).toHaveBeenCalledOnce();
+    const payload = vi.mocked(copyRichText).mock.calls[0][0];
+    expect(payload.text).toBe("T-412");
+    expect(payload.html).toMatch(/^<a href="[^"]*\/tickets\/T-412">T-412<\/a>$/);
+    expect(screen.getByText("Copied")).toBeVisible();
+    // It no longer goes anywhere.
     expect(screen.getByTestId("location")).toHaveTextContent("/projects/p");
   });
 
-  it("follows the short link where the ticket can't expand in place", () => {
-    fireEvent.click(renderLink({ expanded: false }));
-    expect(screen.getByTestId("location")).toHaveTextContent("/tickets/T-412");
+  it("offers the link to copy by hand when the browser blocks the clipboard", async () => {
+    vi.mocked(copyRichText).mockRejectedValue(new Error("Clipboard API not available"));
+    const button = renderCopy();
+    await act(async () => fireEvent.click(button));
+    expect(screen.getByTestId("ticket-number-copy-fallback")).toHaveTextContent(
+      /\/tickets\/T-412$/,
+    );
+  });
+
+  it("escapes what it puts in the copied HTML", () => {
+    expect(ticketNumberClipboard(7, 'https://example.com/t?a=1&b="2"')).toEqual({
+      html: '<a href="https://example.com/t?a=1&amp;b=&quot;2&quot;">T-7</a>',
+      text: "T-7",
+    });
   });
 });

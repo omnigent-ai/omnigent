@@ -1,8 +1,9 @@
-import type { MouseEvent } from "react";
-
+import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { ticketNumberLabel, ticketNumberPath } from "@/lib/projectTicketsApi";
-import { Link } from "@/lib/routing";
+import { useCopyLink } from "@/hooks/useCopyLink";
+import { ticketNumberLabel } from "@/lib/projectTicketsApi";
+import { useRebasePath } from "@/lib/routing";
+import { getShareableTicketNumberLink } from "@/lib/shareLink";
 import { cn } from "@/lib/utils";
 
 /** A ticket's number as plain text above its title, on a card or a search result. */
@@ -27,51 +28,67 @@ export function TicketNumberLabel({
   );
 }
 
+/** `&`, `<`, `>` and `"` escaped, so a URL or label sits safely in copied HTML. */
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+/** "T-412" as a link to the ticket's short URL for rich-text targets, and just "T-412" for the rest. */
+export function ticketNumberClipboard(number: number, url: string) {
+  const label = ticketNumberLabel(number);
+  return { html: `<a href="${escapeHtml(url)}">${escapeHtml(label)}</a>`, text: label };
+}
+
 /**
- * The open ticket's number, linking to its short URL. A plain click opens the ticket on
- * its own page in place; a new tab, or a copied link, goes through `/tickets/T-412`.
+ * The open ticket's number. Clicking it copies the number, linked to the ticket for apps that
+ * keep formatting, instead of navigating; "Copied" shows for a moment. When the browser blocks
+ * the clipboard, a popover offers the link to copy by hand.
  */
-export function TicketNumberLink({
-  number,
-  expanded,
-  onOpenPage,
-}: {
-  number: number | null | undefined;
-  /** Already on its own page, so a click has nowhere else to go. */
-  expanded: boolean;
-  onOpenPage?: () => void;
-}) {
+export function TicketNumberCopy({ number }: { number: number | null | undefined }) {
+  const rebasePath = useRebasePath();
+  const { status, copy, reset } = useCopyLink();
   if (number == null) return null;
   const label = ticketNumberLabel(number);
-  const tooltip = expanded || !onOpenPage ? label : `Open ${label} on its own page`;
-  function openInPlace(event: MouseEvent<HTMLAnchorElement>) {
-    // Modified clicks keep the browser's own handling, such as opening a new tab.
-    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)
-      return;
-    if (!onOpenPage) return;
-    event.preventDefault();
-    if (!expanded) onOpenPage();
-  }
+  const url = getShareableTicketNumberLink(number, rebasePath);
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <Link
-          to={ticketNumberPath(number)}
-          onClick={openInPlace}
-          data-testid="ticket-number-link"
-          aria-label={tooltip}
-          className={cn(
-            "-ml-1 inline-flex min-h-6 items-center self-start rounded-sm px-1 text-sm font-medium text-muted-foreground tabular-nums",
-            // A faint dotted underline marks it as a link; hover makes it solid.
-            "underline decoration-muted-foreground/40 decoration-dotted underline-offset-4",
-            "hover:text-foreground hover:decoration-solid hover:decoration-foreground",
-            "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background focus-visible:outline-none",
+    <Popover open={status === "failed"} onOpenChange={(open) => !open && reset()}>
+      <PopoverAnchor asChild>
+        <span className="-ml-1 inline-flex items-center gap-1.5 self-start">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                onClick={() => void copy(ticketNumberClipboard(number, url))}
+                data-testid="ticket-number-copy"
+                aria-label={`Copy ${label}`}
+                className={cn(
+                  "inline-flex min-h-6 items-center rounded-sm px-1 text-sm font-medium text-muted-foreground tabular-nums",
+                  "hover:text-foreground",
+                  "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background focus-visible:outline-none",
+                )}
+              >
+                {label}
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="right">{`Copy ${label}`}</TooltipContent>
+          </Tooltip>
+          {status === "copied" && (
+            <span role="status" className="text-xs font-medium text-success">
+              Copied
+            </span>
           )}
-        >
-          {label}
-        </Link>
-      </TooltipTrigger>
-      <TooltipContent side="right">{tooltip}</TooltipContent>
-    </Tooltip>
+        </span>
+      </PopoverAnchor>
+      <PopoverContent align="start" className="w-80 space-y-1.5 text-sm" role="status">
+        <p className="text-muted-foreground">Couldn&apos;t copy automatically. Copy this link:</p>
+        <p className="select-all break-all" data-testid="ticket-number-copy-fallback">
+          {url}
+        </p>
+      </PopoverContent>
+    </Popover>
   );
 }

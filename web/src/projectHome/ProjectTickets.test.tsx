@@ -504,8 +504,8 @@ describe("Project ticket board", () => {
         onExpandedChange={onExpandedChange}
       />,
     );
-    const number = await screen.findByRole("link", { name: "Open T-412 on its own page" });
-    expect(number).toHaveAttribute("href", "/tickets/T-412");
+    // The number above the title copies rather than navigating.
+    const number = await screen.findByRole("button", { name: "Copy T-412" });
     // The bar names the ticket by number, stage and title; only the title gives way to truncation.
     const bar = screen.getByTestId("ticket-bar-heading");
     expect(bar).toHaveAttribute("title", expect.stringMatching(/^T-412 · .+ · Ship the board$/));
@@ -513,8 +513,7 @@ describe("Project ticket board", () => {
     expect(bar.firstElementChild).toHaveClass("shrink-0");
     expect(bar.lastElementChild).toHaveTextContent(/^Ship the board$/);
     expect(bar.lastElementChild).toHaveClass("truncate");
-    fireEvent.click(number);
-    expect(onExpandedChange).toHaveBeenCalledWith(true);
+    expect(number.closest("a")).toBeNull();
   });
 
   it("shows four phases and human-input labels, without filter controls", async () => {

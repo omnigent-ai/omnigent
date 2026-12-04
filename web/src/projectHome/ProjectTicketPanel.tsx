@@ -90,7 +90,7 @@ import {
 } from "./TicketAssigneePicker";
 import { TicketCopyLinkButton } from "./TicketCopyLinkButton";
 import { MobileHeaderControlPortal } from "@/shell/MobileHeaderControlsSlot";
-import { TicketNumberLink } from "./TicketNumber";
+import { TicketNumberCopy } from "./TicketNumber";
 import { TicketOwnerPicker } from "./TicketOwnerPicker";
 import { TicketCostBadge, TicketCostRow } from "./ProjectCost";
 import { PersonaAvatar } from "@/components/PersonaAvatar";
@@ -844,11 +844,7 @@ function TicketDetails({
           >
             <div className="space-y-4">
               <div className="flex flex-col gap-1">
-                <TicketNumberLink
-                  number={ticket.number}
-                  expanded={!!expanded}
-                  onOpenPage={onExpandedChange && (() => onExpandedChange(true))}
-                />
+                <TicketNumberCopy number={ticket.number} />
                 {editing === "title" ? (
                   <TicketEditor
                     ticket={ticket}
