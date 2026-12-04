@@ -86,6 +86,7 @@ from omnigent.inner.native_attachments import (
     FRAMEWORK_NOTICE_BLOCK_TYPE,
     attachment_reference_line,
     codex_resize_metadata_path,
+    framework_text_notices,
     materialize_attachment,
     parse_data_uri,
     unresolved_attachment_marker,
@@ -1624,6 +1625,9 @@ def _content_to_input_items(content: object, bridge_dir: Path) -> list[dict[str,
                 file_item = _file_block_to_input_item(block, bridge_dir, inline_text=False)
                 if file_item is not None:
                     items[index] = file_item
+        if notices := framework_text_notices(content):
+            # Codex takes no hidden per-turn context, so notes follow the person's input.
+            items.append({"type": "text", "text": "\n\n".join(notices)})
         return items
     if content is None:
         return []

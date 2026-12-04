@@ -587,6 +587,20 @@ def framework_text_notice(text: str) -> dict[str, object]:
     return {"type": FRAMEWORK_NOTICE_BLOCK_TYPE, "text": text}
 
 
+def framework_text_notices(content: object) -> list[str]:
+    """The notices carried as plain text, for a harness that can only put them in the prompt."""
+    if not isinstance(content, list):
+        return []
+    return [
+        block["text"]
+        for block in content
+        if isinstance(block, dict)
+        and block.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE
+        and isinstance(block.get("text"), str)
+        and block["text"]
+    ]
+
+
 def framework_notices(content: object) -> list[str]:
     """Extract transient framework notices from structured content."""
     if not isinstance(content, list):

@@ -75,7 +75,11 @@ from omnigent.host.frames import (
 from omnigent.host.frames import (
     workspace_missing_message as _workspace_missing_message,
 )
-from omnigent.inner.native_attachments import framework_notices, framework_text_notice
+from omnigent.inner.native_attachments import (
+    framework_notices,
+    framework_text_notice,
+    framework_text_notices,
+)
 from omnigent.llms.context_window import resolve_effective_context_window
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.models.model_metadata import concrete_reported_model
@@ -3769,7 +3773,7 @@ async def _persist_external_conversation_item_unlocked(
             cleared_pending_id = drained.pending_id
             if (
                 match_method == "framework_note_text"
-                and drained.framework_note
+                and drained.framework_notes
                 and isinstance(item.data, MessageData)
             ):
                 # The person's message reads as they sent it, without the hidden context.
@@ -3777,8 +3781,8 @@ async def _persist_external_conversation_item_unlocked(
                     update={
                         "data": item.data.model_copy(
                             update={
-                                "content": pending_inputs.strip_framework_note(
-                                    item.data.content, drained.framework_note
+                                "content": pending_inputs.strip_framework_notes(
+                                    item.data.content, drained.framework_notes
                                 )
                             }
                         )
@@ -7800,9 +7804,15 @@ async def _forward_native_terminal_message(
             )
     if queue_note is not None and isinstance(event.get("content"), list):
         event["content"] = [*event["content"], framework_text_notice(queue_note)]
-    hidden_context = "\n\n".join(framework_notices(event.get("content")))
-    if pending_id is not None and hidden_context:
-        pending_inputs.attach_framework_note(session_id, pending_id, hidden_context)
+    if pending_id is not None and framework_notices(event.get("content")):
+        # Claude appends every notice as hidden context; harnesses without that channel
+        # append only the text ones to the prompt.
+        pending_inputs.attach_framework_note(
+            session_id,
+            pending_id,
+            "\n\n".join(framework_notices(event.get("content"))),
+            "\n\n".join(framework_text_notices(event.get("content"))),
+        )
     forward_options: dict[str, Any] = {}
     if native_shell_authorized:
         from omnigent.harnesses.codex_native.shell_input import CODEX_SHELL_AUTHORIZED_HEADER

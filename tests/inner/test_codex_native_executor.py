@@ -2356,6 +2356,39 @@ def test_resize_paths_preserve_multiple_images_and_cached_originals(tmp_path: Pa
     assert _content_to_input_items(content, tmp_path) == items
 
 
+def test_text_notices_follow_the_persons_input_and_resize_notes_stay_on_the_image(
+    tmp_path: Path,
+) -> None:
+    """Codex has no hidden per-turn context, so a queue note rides after the person's text."""
+    from omnigent.inner.codex_native_executor import _content_to_input_items
+    from omnigent.inner.native_attachments import framework_notice_block, framework_text_notice
+
+    content = [
+        {
+            "type": "input_image",
+            "filename": "shot.png",
+            "image_url": "data:image/png;base64," + base64.b64encode(b"image").decode(),
+        },
+        framework_notice_block({"width": 6000, "height": 4000}),
+        {"type": "input_text", "text": "look at this"},
+        framework_text_notice("Queue: 2 waiting."),
+        framework_text_notice("Messages from people are at the limit (20 of 20)."),
+    ]
+    items = _content_to_input_items(content, tmp_path)
+    assert items[0]["type"] == "localImage"
+    assert "downscaled-from-6000x4000" in str(items[0]["path"])
+    assert items[1:] == [
+        {"type": "text", "text": "look at this"},
+        {
+            "type": "text",
+            "text": "Queue: 2 waiting.\n\nMessages from people are at the limit (20 of 20).",
+        },
+    ]
+    assert _content_to_input_items([{"type": "input_text", "text": "hi"}], tmp_path) == [
+        {"type": "text", "text": "hi"}
+    ]
+
+
 def test_input_file_text_is_inlined_as_a_text_item(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

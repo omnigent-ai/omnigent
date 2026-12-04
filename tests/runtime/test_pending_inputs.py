@@ -730,9 +730,32 @@ def test_an_echo_carrying_its_hidden_note_still_matches_its_entry() -> None:
 
     assert drained.matched is not None and drained.matched.pending_id == noted
     assert drained.match_method == "framework_note_text"
-    assert drained.matched.framework_note == note
+    assert drained.matched.framework_notes == (note,)
     assert [entry.pending_id for entry in drained.skipped] == [plain]
     assert imaged.matched is not None and imaged.matched.pending_id == with_image
+
+
+def test_an_echo_matches_whichever_form_of_its_notes_the_harness_appended() -> None:
+    """Claude appends every notice as hidden context; Codex only the text ones, as prompt text."""
+    resize, queue = "Note: the attached image was downscaled.", "Queue: 2 waiting."
+    claude = pending_inputs.record("conv_a", [_text_block("look")])
+    codex = pending_inputs.record("conv_a", [_text_block("look again")])
+    for pending_id in (claude, codex):
+        pending_inputs.attach_framework_note(
+            "conv_a", pending_id, f"{resize}\n\n{queue}", queue, ""
+        )
+    first = pending_inputs.resolve_matching_text("conv_a", f"look\n{resize}\n\n{queue}")
+    second = pending_inputs.resolve_matching_text("conv_a", f"look again\n\n{queue}")
+    assert first.matched is not None and first.matched.pending_id == claude
+    assert second.matched is not None and second.matched.pending_id == codex
+    assert second.matched.framework_notes == (f"{resize}\n\n{queue}", queue)
+    assert pending_inputs.strip_framework_notes(
+        [{"type": "input_text", "text": f"look again\n\n{queue}"}], second.matched.framework_notes
+    ) == [{"type": "input_text", "text": "look again"}]
+    assert pending_inputs.strip_framework_notes(
+        [{"type": "input_text", "text": f"look\n{resize}\n\n{queue}"}],
+        first.matched.framework_notes,
+    ) == [{"type": "input_text", "text": "look"}]
 
 
 def test_a_stored_echo_drops_the_note_and_anything_after_it() -> None:

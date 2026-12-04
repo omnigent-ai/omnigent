@@ -252,8 +252,8 @@ class DrainedInput:
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
     uncertain: bool = False
-    # Hidden context sent with the message that Claude may append to its echo.
-    framework_note: str | None = None
+    # Hidden context sent with the message, as each harness may append it to the echo.
+    framework_notes: tuple[str, ...] = ()
 
 
 @dataclass
@@ -331,7 +331,7 @@ class _Entry:
     reason_code: str | None = None
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
-    framework_note: str | None = None
+    framework_notes: tuple[str, ...] = ()
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -906,7 +906,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         reason_code=drained.reason_code,
         native_turn_id=drained.native_turn_id,
         lifecycle_response_id=drained.lifecycle_response_id,
-        framework_note=drained.framework_note,
+        framework_notes=drained.framework_notes,
     )
     with _lock:
         entries = _pending.get(conversation_id, {})
@@ -938,12 +938,12 @@ def release(conversation_id: str, drained: DrainedInput) -> None:
             _pending.pop(conversation_id, None)
 
 
-def attach_framework_note(conversation_id: str, pending_id: str, note: str) -> None:
-    """Remember the hidden context sent with a queued message, for matching its echo."""
+def attach_framework_note(conversation_id: str, pending_id: str, *notes: str) -> None:
+    """Remember a queued message's hidden context, in each form its echo may carry it."""
     with _lock:
         entry = _pending.get(conversation_id, {}).get(pending_id)
         if entry is not None:
-            entry.framework_note = note
+            entry.framework_notes = tuple(dict.fromkeys(note for note in notes if note))
 
 
 def without_framework_note(text: str, note: str, *, attachments: int = 0) -> str | None:
@@ -966,6 +966,17 @@ def without_framework_note(text: str, note: str, *, attachments: int = 0) -> str
         return None
     cut = collapsed.rfind(f" {collapsed_note}")
     return collapsed[:cut] if cut > 0 else None
+
+
+def strip_framework_notes(
+    content: list[dict[str, Any]], notes: tuple[str, ...]
+) -> list[dict[str, Any]]:
+    """Mirrored content with the first of *notes* it carries cut out, longest form first."""
+    for note in sorted(notes, key=len, reverse=True):
+        stripped = strip_framework_note(content, note)
+        if stripped is not content:
+            return stripped
+    return content
 
 
 def strip_framework_note(content: list[dict[str, Any]], note: str) -> list[dict[str, Any]]:
@@ -1099,12 +1110,14 @@ def resolve_matching_text(
             noted_matches = [
                 index
                 for index, (_pid, entry) in enumerate(ordered)
-                if entry.framework_note
-                and texts[index]
-                and without_framework_note(
-                    text, entry.framework_note, attachments=_attachment_count(entry.content)
+                if texts[index]
+                and any(
+                    without_framework_note(
+                        text, note, attachments=_attachment_count(entry.content)
+                    )
+                    == texts[index]
+                    for note in entry.framework_notes
                 )
-                == texts[index]
             ]
             match_index = _prefer_live(noted_matches, interrupted)
         if match_index is None:
@@ -1264,7 +1277,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         reason_code=entry.reason_code,
         native_turn_id=entry.native_turn_id,
         lifecycle_response_id=entry.lifecycle_response_id,
-        framework_note=entry.framework_note,
+        framework_notes=entry.framework_notes,
     )
 
 
