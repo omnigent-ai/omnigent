@@ -37,6 +37,7 @@ from omnigent.factory.board_reads import BoardRead, read_board
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import start_identity_session
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
+from omnigent.factory.intake import FileTicket, file_ticket
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import project_stages
 from omnigent.factory.ticket_routes import (
@@ -423,6 +424,15 @@ async def _file_comments(call: _Call, arguments: BaseModel) -> _ToolText:
 
 TOOLS: tuple[_Tool, ...] = (
     _Tool(
+        "project_ticket_file",
+        "As the active Lead, file a request on another Factory board for the turn's person. "
+        "Needs Editor on both projects. Only title and description may be set. "
+        "Returns a receipt, without opening that board or its sessions. "
+        "Up to 10 requests per source and target pair in a rolling hour.",
+        FileTicket,
+        None,
+    ),
+    _Tool(
         "project_board_read",
         "As the active Lead, read another Factory board's tickets, comments or stages "
         "by project ID. Your user needs Viewer access on both projects, and the target "
@@ -666,14 +676,27 @@ class FactoryTools:
             )
             return _error(f"Invalid arguments: {problems}")
         try:
-            if isinstance(parsed, BoardRead):
-                from omnigent.factory.beta.store import BetaRateLimitError
+            if isinstance(parsed, (BoardRead, FileTicket)):
+                from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError
 
                 try:
-                    payload = await asyncio.to_thread(
-                        read_board, self._factory, conversation, actor, parsed
-                    )
-                except BetaRateLimitError as exc:
+                    if isinstance(parsed, FileTicket):
+                        payload = await asyncio.to_thread(
+                            file_ticket,
+                            self._factory,
+                            conversation,
+                            actor,
+                            parsed,
+                        )
+                    else:
+                        payload = await asyncio.to_thread(
+                            read_board,
+                            self._factory,
+                            conversation,
+                            actor,
+                            parsed,
+                        )
+                except (BetaRateLimitError, BetaCapError) as exc:
                     return _error(str(exc))
                 return _result(payload)
             caller = await asyncio.to_thread(self._caller, conversation, actor)
@@ -683,6 +706,11 @@ class FactoryTools:
             return _error(exc.message)
         except Exception:
             _logger.exception("Factory tool %s failed", name)
+            if isinstance(parsed, FileTicket):
+                return _error(
+                    "Ticket filing outcome is unknown; the ticket may already exist. "
+                    "Check the target board before submitting another request."
+                )
             return _error(f"{name} failed; try again")
         return _result(payload)
 
