@@ -208,6 +208,13 @@ the header menu), and each place is a separate entry point.
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
+  When Factory and beta storage are available, the owner also gets **Slack
+  channels · Beta** in Project settings to page through current links and link
+  or unlink a channel immediately. The server remains authoritative for owner
+  access and channel uniqueness; conflicts and failures preserve the form and
+  current list. Disabled Factory or beta storage, non-owners and older servers
+  make no Slack-link requests
+  (`web/src/projectHome/FactorySlackLinksSettings.test.tsx`).
   Managers, the owner included, also get **Share** to list, grant and revoke
   Viewer, Editor and Manager access; the server refuses levels its sharing mode
   disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).

@@ -51,6 +51,10 @@ function serve({
   listNotFound = false,
   failRefresh = false,
   unlinkMissing = false,
+  unlinkFails = false,
+  settingsFails = false,
+  pages,
+  holdLink,
 }: {
   enabled?: boolean;
   betaAvailable?: boolean | null;
@@ -61,6 +65,10 @@ function serve({
   listNotFound?: boolean;
   failRefresh?: boolean;
   unlinkMissing?: boolean;
+  unlinkFails?: boolean;
+  settingsFails?: boolean;
+  pages?: Link[][];
+  holdLink?: Promise<void>;
 } = {}): Recorded[] {
   const recorded: Recorded[] = [];
   let links = [...initial];
@@ -73,6 +81,11 @@ function serve({
       const method = init?.method ?? "GET";
       const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
       recorded.push({ method, path: `${url.pathname}${url.search}`, body });
+      if (url.pathname === FACTORY && settingsFails)
+        return json(
+          { error: { code: "internal_error", message: "Factory settings unavailable" } },
+          500,
+        );
       if (url.pathname === FACTORY && factoryMissing)
         return json({ error: { code: "not_found", message: "Project not found" } }, 404);
       if (url.pathname === FACTORY && method === "PUT") {
@@ -102,6 +115,14 @@ function serve({
             { error: { code: "internal_error", message: "Slack links unavailable" } },
             500,
           );
+        if (pages) {
+          const page = url.searchParams.has("after") ? 1 : 0;
+          return json({
+            object: "list",
+            data: pages[page] ?? [],
+            next_cursor: page + 1 < pages.length ? `page-${page + 2}` : null,
+          });
+        }
         return json({ object: "list", data: links, next_cursor: null });
       }
       if (url.pathname === LINKS && method === "POST") {
@@ -115,6 +136,7 @@ function serve({
             },
             409,
           );
+        await holdLink;
         const submitted = body as { channel_id: string; team_id?: string; channel_name?: string };
         const created = slackLink("link_new", submitted.channel_id, submitted.channel_name ?? null);
         created.team_id = submitted.team_id ?? null;
@@ -123,6 +145,8 @@ function serve({
       }
       if (url.pathname.startsWith(`${LINKS}/`) && method === "DELETE") {
         const id = decodeURIComponent(url.pathname.slice(LINKS.length + 1));
+        if (unlinkFails)
+          return json({ error: { code: "internal_error", message: "Unlink unavailable" } }, 500);
         links = links.filter((link) => link.id !== id);
         if (unlinkMissing)
           return json({ error: { code: "not_found", message: "No such Slack link" } }, 404);
@@ -266,6 +290,9 @@ describe("Factory Slack link settings", () => {
     fireEvent.change(within(section).getByLabelText("Channel ID"), {
       target: { value: "C0CLAIMED" },
     });
+    fireEvent.change(within(section).getByLabelText("Workspace ID (optional)"), {
+      target: { value: "T0WORKSPACE" },
+    });
     fireEvent.change(within(section).getByLabelText("Channel name (optional)"), {
       target: { value: "updates" },
     });
@@ -274,6 +301,7 @@ describe("Factory Slack link settings", () => {
       "Not saved: That Slack channel is linked to another project.",
     );
     expect(within(section).getByLabelText("Channel ID")).toHaveValue("C0CLAIMED");
+    expect(within(section).getByLabelText("Workspace ID (optional)")).toHaveValue("T0WORKSPACE");
     expect(within(section).getByLabelText("Channel name (optional)")).toHaveValue("updates");
     const alert = within(section).getByRole("alert");
     for (const label of ["Channel ID", "Workspace ID (optional)", "Channel name (optional)"])
@@ -361,6 +389,74 @@ describe("Factory Slack link settings", () => {
     expect(
       recorded.filter((call) => call.method === "GET" && call.path.startsWith(LINKS)),
     ).toHaveLength(2);
+  });
+
+  it("loads another page with the bounded cursor request", async () => {
+    const recorded = serve({
+      pages: [
+        [slackLink("link_one", "C0FIRST", "project-updates")],
+        [slackLink("link_two", "C0SECOND", "releases")],
+      ],
+    });
+    renderSettings();
+    const section = await screen.findByRole("region", { name: /Slack channels/ });
+    expect(await within(section).findByText("#project-updates")).toBeInTheDocument();
+    fireEvent.click(within(section).getByRole("button", { name: "Show more" }));
+    expect(await within(section).findByText("#releases")).toBeInTheDocument();
+    expect(within(section).getByText("#project-updates")).toBeInTheDocument();
+    expect(recorded.filter((call) => call.method === "GET" && call.path.startsWith(LINKS))).toEqual(
+      [
+        expect.objectContaining({ path: `${LINKS}?limit=50` }),
+        expect.objectContaining({ path: `${LINKS}?after=page-2&limit=50` }),
+      ],
+    );
+    expect(within(section).queryByRole("button", { name: "Show more" })).toBeNull();
+  });
+
+  it("preserves edits made while a link request is pending", async () => {
+    let finishLink = () => {};
+    const holdLink = new Promise<void>((resolve) => {
+      finishLink = resolve;
+    });
+    const recorded = serve({ holdLink });
+    renderSettings();
+    const section = await screen.findByRole("region", { name: /Slack channels/ });
+    await within(section).findByText("No Slack channels linked.");
+    const channelId = within(section).getByLabelText("Channel ID");
+    const workspaceId = within(section).getByLabelText("Workspace ID (optional)");
+    const channelName = within(section).getByLabelText("Channel name (optional)");
+    fireEvent.change(channelId, { target: { value: "C0FIRST" } });
+    fireEvent.change(workspaceId, { target: { value: "T0FIRST" } });
+    fireEvent.change(channelName, { target: { value: "first" } });
+    fireEvent.click(within(section).getByRole("button", { name: "Link channel" }));
+    await waitFor(() => expect(recorded.some((call) => call.method === "POST")).toBe(true));
+    fireEvent.change(channelName, { target: { value: "next" } });
+    finishLink();
+    expect(await within(section).findByText("#first")).toBeInTheDocument();
+    expect(channelId).toHaveValue("C0FIRST");
+    expect(workspaceId).toHaveValue("T0FIRST");
+    expect(channelName).toHaveValue("next");
+  });
+
+  it("shows an unlink failure and keeps the linked channel", async () => {
+    serve({
+      initial: [slackLink("link_one", "C0FIRST", "project-updates")],
+      unlinkFails: true,
+    });
+    renderSettings();
+    const section = await screen.findByRole("region", { name: /Slack channels/ });
+    await within(section).findByText("#project-updates");
+    fireEvent.click(within(section).getByRole("button", { name: "Unlink #project-updates" }));
+    expect(await within(section).findByRole("alert")).toHaveTextContent("Unlink unavailable");
+    expect(within(section).getByText("#project-updates")).toBeInTheDocument();
+  });
+
+  it("shares a failed Factory settings read without requesting Slack links", async () => {
+    const recorded = serve({ settingsFails: true });
+    renderSettings(undefined, true);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Factory settings unavailable");
+    expect(recorded.filter((call) => call.path === FACTORY)).toHaveLength(1);
+    expect(recorded.some((call) => call.path.startsWith(LINKS))).toBe(false);
   });
 
   it("uses a distinct heading id for each rendered settings section", async () => {
