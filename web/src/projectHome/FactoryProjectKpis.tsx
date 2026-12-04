@@ -55,7 +55,7 @@ export function FactoryProjectKpis({
 }) {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<FactoryKpis | null>(null);
-  const busy = useIsMutating({ mutationKey: [...factoryKeys.kpis(projectId), "write"] }) > 0;
+  const busy = useIsMutating({ mutationKey: [...factoryKeys.kpis(projectId), "edit"] }) > 0;
   const kpis = useQuery({
     queryKey: factoryKeys.kpis(projectId),
     queryFn: () => getFactoryKpis(projectId),
@@ -166,7 +166,7 @@ function KpiEditor({
   );
   const client = useQueryClient();
   const save = useMutation({
-    mutationKey: [...factoryKeys.kpis(projectId), "write"],
+    mutationKey: [...factoryKeys.kpis(projectId), "edit"],
     mutationFn: (definitions: FactoryKpi[]) =>
       setFactoryKpis(projectId, definitions, current.revision),
     onSuccess: (next) => {
@@ -175,6 +175,7 @@ function KpiEditor({
     },
   });
   const reload = useMutation({
+    mutationKey: [...factoryKeys.kpis(projectId), "edit"],
     mutationFn: () => getFactoryKpis(projectId),
     onSuccess: (next) => {
       client.setQueryData(factoryKeys.kpis(projectId), next);

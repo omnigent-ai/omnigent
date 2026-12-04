@@ -367,12 +367,36 @@ export function getFactoryKpis(projectId: string): Promise<FactoryKpis> {
 }
 
 /** Append a revision only if nobody has changed the definitions since this edit began. */
-export function setFactoryKpis(
+export async function setFactoryKpis(
   projectId: string,
   kpis: FactoryKpi[],
   baseRevision: number,
 ): Promise<FactoryKpis> {
-  return send(projectPath(projectId, "/kpis"), "PUT", { kpis, base_revision: baseRevision });
+  const res = await authenticatedFetch(projectPath(projectId, "/kpis"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ kpis, base_revision: baseRevision }),
+  });
+  if (!res.ok) {
+    // KPI form validation uses FastAPI's structured detail rather than an error envelope.
+    if (res.status === 422) {
+      const body = (await res
+        .clone()
+        .json()
+        .catch(() => null)) as {
+        detail?: { msg?: unknown }[];
+      } | null;
+      if (Array.isArray(body?.detail)) {
+        const message = body.detail
+          .map((issue) => issue?.msg)
+          .filter((item) => typeof item === "string")
+          .join(" ");
+        if (message) throw new ApiError(message, res.status, null);
+      }
+    }
+    throw await apiErrorFromResponse(res);
+  }
+  return (await res.json()) as FactoryKpis;
 }
 
 /** The owner's opt-in state; an off or unavailable Factory project reads as absent. */
