@@ -12,6 +12,7 @@ tests land in Phase 3+.
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import event
 
 from omnigent.entities import (
     MessageData,
@@ -489,3 +490,31 @@ def test_fork_does_not_inherit_archived_at_label(
     forked = conversation_store.get_conversation(fork.id)
     assert forked is not None
     assert ARCHIVED_AT_LABEL_KEY not in forked.labels
+
+
+def test_label_reads_use_exact_projection(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    conv = conversation_store.create_conversation()
+    conversation_store.set_labels(
+        conv.id, {"slot.a": "a", "slot.b": "b", "slot.c": "c", "other": "x"}
+    )
+    assert conversation_store.get_conversation(conv.id, label_keys=("other",)).labels == {
+        "other": "x"
+    }
+    queries = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append((statement, parameters))
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        assert conversation_store.get_labels(conv.id, ("slot.a", "slot.c")) == {
+            "slot.a": "a",
+            "slot.c": "c",
+        }
+        assert conversation_store.get_labels(conv.id, ()) == {}
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+    assert len(queries) == 1

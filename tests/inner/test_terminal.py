@@ -7,8 +7,10 @@ import errno
 import json
 import logging
 import os
+import shlex
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
 import threading
@@ -1125,6 +1127,53 @@ class _ProcessWithStdout:
 
     async def communicate(self) -> tuple[bytes, bytes]:
         return self.stdout, self.stderr
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["_tmux", "_tmux_output"])
+async def test_cancelled_tmux_command_reaps_its_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """Cancelling terminal I/O must not leave a blocked tmux client behind."""
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+    )
+    spawned: asyncio.Future[asyncio.subprocess.Process] = (
+        asyncio.get_running_loop().create_future()
+    )
+    create_subprocess = asyncio.create_subprocess_exec
+
+    async def spawn(*args: str, **kwargs: object) -> asyncio.subprocess.Process:
+        process = await create_subprocess(
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)",
+            stdout=kwargs["stdout"],
+            stderr=kwargs["stderr"],
+        )
+        spawned.set_result(process)
+        return process
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(create_subprocess_exec=spawn, subprocess=asyncio.subprocess),
+    )
+    task = asyncio.create_task(getattr(instance, method)("wait-for", "blocked"))
+    process = await asyncio.wait_for(asyncio.shield(spawned), timeout=5)
+    try:
+        assert process.returncode is None
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+        assert process.returncode is not None
+    finally:
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
 
 
 @pytest.mark.parametrize(
@@ -2296,6 +2345,12 @@ async def test_is_alive_false_when_probe_communication_fails(
         "it's a test",
         "$(printf expanded); $HOME",
         "test",
+        pytest.param(os.fsdecode(b"caf\xe9"), id="undecodable-bytes"),
+        # Each would push the launch past tmux's 16KB client message cap.
+        pytest.param("x" * 20000, id="oversized"),
+        pytest.param('it\'s $(printf expanded) "$HOME";\n' * 600, id="oversized-shell-syntax"),
+        pytest.param("界" * 6000, id="oversized-multibyte"),
+        pytest.param(os.fsdecode(b"caf\xe9") * 5000, id="oversized-undecodable-bytes"),
     ],
 )
 async def test_launch_preserves_prompt_and_following_args_real_tmux(
@@ -2325,6 +2380,9 @@ async def test_launch_preserves_prompt_and_following_args_real_tmux(
     )
     try:
         await instance.launch(cwd=tmp_path)
+        launch_script_dir = instance._launch_command_tmpdir
+        oversized = len(os.fsencode(prompt)) > terminal_mod._TMUX_INLINE_COMMAND_BYTES
+        assert (launch_script_dir is not None) == oversized
         if start_on_attach:
             await instance._tmux("wait-for", "-S", terminal_mod._TMUX_START_ON_ATTACH_CHANNEL)
         async with asyncio.timeout(5):
@@ -2335,6 +2393,62 @@ async def test_launch_preserves_prompt_and_following_args_real_tmux(
         assert instance.last_exit_status() == 0
     finally:
         await instance.close()
+    assert launch_script_dir is None or not launch_script_dir.exists()
+
+
+@pytest.mark.parametrize("failure", ["exit", "spawn", "cancelled"])
+async def test_oversized_launch_script_is_private_and_removed_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """An oversized launch reaches tmux as a short command naming an owner-only script."""
+    private_dir = tmp_path / "private"
+    private_dir.mkdir()
+    instance = TerminalInstance(
+        name="bash",
+        session_key="s1",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=private_dir,
+        args=["x" * 20000, os.fsdecode(b"caf\xe9")],
+    )
+    scripts: list[Path] = []
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+        env: dict[str, str],
+    ) -> _ProcessWithStdout:
+        """Check the launch argv and its script, then fail the launch."""
+        del stdout, stderr, env
+        assert sum(len(os.fsencode(arg)) + 1 for arg in cmd) < 16384
+        shell, script = shlex.split(cmd[-1])
+        assert shell == "/bin/sh"
+        scripts.append(Path(script))
+        assert not scripts[0].is_relative_to(private_dir)
+        assert stat.S_IMODE(scripts[0].parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(scripts[0].stat().st_mode) == 0o600
+        command = shlex.join([instance.command, *instance.args])
+        assert scripts[0].read_bytes() == os.fsencode(f"exec {command}\n")
+        if failure == "spawn":
+            raise OSError(errno.ENOENT, "tmux not found")
+        if failure == "cancelled":
+            raise asyncio.CancelledError
+        return _ProcessWithStdout(returncode=1, stderr=b"command too long")
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(
+            **(vars(asyncio) | {"create_subprocess_exec": fake_create_subprocess_exec})
+        ),
+    )
+    expected_error = {"exit": RuntimeError, "spawn": OSError, "cancelled": asyncio.CancelledError}
+    with pytest.raises(expected_error[failure]):
+        await instance.launch(cwd=tmp_path)
+
+    assert len(scripts) == 1
+    assert not scripts[0].parent.exists()
+    assert instance.running is False
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
@@ -4233,6 +4347,7 @@ async def test_terminal_launcher_is_owned_until_close_or_spawn_failure(
         "main",
         private_dir / "tmux.sock",
         private_dir,
+        args=["x" * 20000],
         sandbox_policy=SandboxPolicy("linux_bwrap", True, [tmp_path], [tmp_path], [], False),
     )
 
@@ -4255,6 +4370,7 @@ async def test_terminal_launcher_is_owned_until_close_or_spawn_failure(
             "create_subprocess_exec",
             AsyncMock(return_value=_SuccessfulProcess()),
         )
+    relaunched_script_dir: Path | None = None
     try:
         if spawn_fails:
             with pytest.raises(FileNotFoundError, match="tmux"):
@@ -4263,9 +4379,18 @@ async def test_terminal_launcher_is_owned_until_close_or_spawn_failure(
         else:
             await instance.launch(cwd=tmp_path)
             assert launcher_path.exists()
+            first_script_dir = instance._launch_command_tmpdir
+            assert first_script_dir is not None and first_script_dir.exists()
+            instance.running = False  # The pane exited, so the next launch is a relaunch.
+            await instance.launch(cwd=tmp_path)
+            assert launcher_path.exists()
+            assert not first_script_dir.exists()
+            relaunched_script_dir = instance._launch_command_tmpdir
+            assert relaunched_script_dir is not None and relaunched_script_dir.exists()
     finally:
         await instance.close()
     assert not launcher_path.exists()
+    assert relaunched_script_dir is None or not relaunched_script_dir.exists()
 
 
 @pytest.mark.parametrize("broker_kind", ["git_ssh", "tcp_egress"])

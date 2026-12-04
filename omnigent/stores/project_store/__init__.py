@@ -14,10 +14,14 @@ from __future__ import annotations
 
 import builtins
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, Literal, TypedDict, TypeVar
 
 from omnigent.entities import Project
+
+#: ``projects.config`` key reserved for the Factory module's per-project settings.
+#: Generic config writes ignore a client-supplied value and keep the stored one.
+FACTORY_CONFIG_KEY = "factory"
 
 
 class ProjectOrderPreference(TypedDict):
@@ -159,6 +163,15 @@ class ProjectStore(ABC):
     ) -> ProjectOrderPreference:
         """Save owned IDs; unranked projects append. Null retains IDs in alphabetical mode."""
         raise NotImplementedError
+
+    def get_for_access(self, project_ids: Sequence[str]) -> dict[str, Project]:
+        """Projects by id, whoever owns them, for deciding a caller's access.
+
+        Never return one to a caller before checking their access to it. This
+        default finds none, so a store without it shares no project.
+        """
+        del project_ids
+        return {}
 
 
 _T = TypeVar("_T")

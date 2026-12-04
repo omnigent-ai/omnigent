@@ -503,12 +503,13 @@ async def test_cancellation_waits_for_host_binding_before_rollback(
     binding_fails: bool,
 ) -> None:
     """Cancellation cannot race rollback against the host-binding write."""
-    bind_started = threading.Event()
+    loop = asyncio.get_running_loop()
+    bind_started = asyncio.Event()
     release_bind = threading.Event()
     original_set_host_id = SqlAlchemyConversationStore.set_host_id
 
     def _delayed_set_host_id(*args: Any, **kwargs: Any) -> Any:
-        bind_started.set()
+        loop.call_soon_threadsafe(bind_started.set)
         assert release_bind.wait(timeout=budget(2.0))
         if binding_fails:
             raise RuntimeError("host binding persistence failed")
@@ -542,7 +543,7 @@ async def test_cancellation_waits_for_host_binding_before_rollback(
     launch_task = asyncio.create_task(
         _launch(client, session_id, git={"branch_name": "feature/cancel"})
     )
-    assert await asyncio.to_thread(bind_started.wait, budget(2.0))
+    assert await asyncio.wait_for(bind_started.wait(), timeout=budget(2.0))
     launch_task.cancel()
     release_bind.set()
     with pytest.raises(asyncio.CancelledError):

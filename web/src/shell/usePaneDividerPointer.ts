@@ -1,4 +1,4 @@
-// A pointer drag on a split's divider or corner: it holds the pointer from press to release,
+// A pointer drag on a split's divider or corner: it follows the pointer from press to release,
 // reports the pointer as percent of the panes' view, and marks the window's divider drag.
 
 import { type PointerEvent, type RefObject, useEffect, useLayoutEffect, useRef } from "react";
@@ -30,40 +30,19 @@ export function usePaneDividerPointer({
   /** The pointer was taken away mid-drag: its sizes are dropped. */
   onAbort: (reason: PointerDragEnd) => void;
 }) {
-  // The pointer this handle holds, and the call that ends the window's drag marker, once.
+  // The pointer this handle's drag follows, and the call that stops following it, once.
   const held = useRef<{ element: HTMLElement; pointerId: number } | null>(null);
-  const endDrag = useRef<(() => void) | null>(null);
-  // Removes the document's listeners that follow a pointer whose capture ended before its release.
-  const unfollow = useRef<(() => void) | null>(null);
-  // Removes the window's blur listener, which drops the drag from its press to its end.
-  const unwatchBlur = useRef<(() => void) | null>(null);
-  // The latest committed callbacks, for those listeners, which outlive the render that added them.
+  const stopFollowing = useRef<(() => void) | null>(null);
+  // The latest committed callbacks, for the document's listeners, which outlive the render that
+  // added them.
   const latest = useRef({ onMove, onCommit, onAbort });
   useLayoutEffect(() => {
     latest.current = { onMove, onCommit, onAbort };
   });
   const finishDrag = () => {
     held.current = null;
-    unfollow.current?.();
-    unfollow.current = null;
-    unwatchBlur.current?.();
-    unwatchBlur.current = null;
-    endDrag.current?.();
-    endDrag.current = null;
-  };
-  const lose = (reason: PointerDragEnd) => {
-    finishDrag();
-    latest.current.onAbort(reason);
-  };
-  // The window losing focus drops the drag whether or not the handle still holds the pointer.
-  const watchBlur = (element: HTMLElement, pointerId: number) => {
-    const view = element.ownerDocument.defaultView;
-    const onBlur = () => {
-      if (element.hasPointerCapture?.(pointerId)) element.releasePointerCapture?.(pointerId);
-      lose("window-blurred");
-    };
-    view?.addEventListener("blur", onBlur);
-    unwatchBlur.current = () => view?.removeEventListener("blur", onBlur);
+    stopFollowing.current?.();
+    stopFollowing.current = null;
   };
   const moveTo = (event: { clientX: number; clientY: number }) => {
     if (!containerRef.current) return;
@@ -74,32 +53,57 @@ export function usePaneDividerPointer({
       top: ((event.clientY - bounds.top) / bounds.height) * 100,
     });
   };
-  // The macOS app can drop the handle's capture just before the release, which then lands on
-  // whatever is under the pointer. The drag follows its pointer through the document instead,
-  // until its release, a cancel, or a move with the button already up.
+  // The drag listens on the document from press to release, so it doesn't depend on the handle's
+  // pointer capture, which the macOS app can drop before the release lands elsewhere.
   const follow = (element: HTMLElement, pointerId: number) => {
     const doc = element.ownerDocument;
+    const view = doc.defaultView;
     const ours = (event: globalThis.PointerEvent) => event.pointerId === pointerId;
-    const onMoveEvent = (event: globalThis.PointerEvent) => {
-      if (!ours(event)) return;
-      if ((event.buttons & 1) === 0) lose("pointer-lost");
-      else moveTo(event);
-    };
-    const onUpEvent = (event: globalThis.PointerEvent) => {
-      if (!ours(event)) return;
+    // Whether the handle's capture ended: the macOS app ends it on a quick release, with a
+    // button-up move, before the release lands elsewhere, sometimes without lostpointercapture.
+    let captureLost = false;
+    const captureEnded = () => captureLost || element.hasPointerCapture?.(pointerId) === false;
+    const release = () => {
       finishDrag();
       latest.current.onCommit();
+    };
+    const lose = (reason: PointerDragEnd) => {
+      finishDrag();
+      latest.current.onAbort(reason);
+    };
+    const onMoveEvent = (event: globalThis.PointerEvent) => {
+      if (!ours(event)) return;
+      if ((event.buttons & 1) !== 0) moveTo(event);
+      else if (captureEnded()) release();
+      else lose("button-up-move");
+    };
+    const onUpEvent = (event: globalThis.PointerEvent) => {
+      if (ours(event)) release();
+    };
+    const onLostCaptureEvent = (event: globalThis.PointerEvent) => {
+      if (ours(event)) captureLost = true;
     };
     const onCancelEvent = (event: globalThis.PointerEvent) => {
       if (ours(event)) lose("pointer-cancelled");
     };
+    // The window losing focus drops the drag whether or not the handle still holds the pointer.
+    const onBlur = () => {
+      if (element.hasPointerCapture?.(pointerId)) element.releasePointerCapture?.(pointerId);
+      lose("window-blur");
+    };
     doc.addEventListener("pointermove", onMoveEvent, true);
     doc.addEventListener("pointerup", onUpEvent, true);
     doc.addEventListener("pointercancel", onCancelEvent, true);
-    unfollow.current = () => {
+    doc.addEventListener("lostpointercapture", onLostCaptureEvent, true);
+    view?.addEventListener("blur", onBlur);
+    const endDrag = paneDividerDrag.begin();
+    stopFollowing.current = () => {
       doc.removeEventListener("pointermove", onMoveEvent, true);
       doc.removeEventListener("pointerup", onUpEvent, true);
       doc.removeEventListener("pointercancel", onCancelEvent, true);
+      doc.removeEventListener("lostpointercapture", onLostCaptureEvent, true);
+      view?.removeEventListener("blur", onBlur);
+      endDrag();
     };
   };
   useEffect(() => finishDrag, []);
@@ -112,38 +116,16 @@ export function usePaneDividerPointer({
       pointer.element.releasePointerCapture?.(pointer.pointerId);
     }
   }, [dragging]);
-  // Only the handle holding the pointer ends a drag: a release's later lostpointercapture, or
-  // another finger's events, find none held and do nothing.
-  const end =
-    (outcome: () => void) =>
-    (event: PointerEvent<HTMLElement>): void => {
-      const pointer = held.current;
-      if (pointer === null || pointer.pointerId !== event.pointerId) return;
-      finishDrag();
-      outcome();
-    };
   return {
     onPointerDown: (event: PointerEvent<HTMLElement>) => {
       // Only a primary press starts a drag, and a drag stays its own pointer's until that ends it.
       if (event.button !== 0 || held.current !== null) return;
       event.preventDefault();
-      event.currentTarget.setPointerCapture(event.pointerId);
-      finishDrag();
+      // Capture keeps the handle's cursor and hover through the drag; the drag doesn't need it.
+      event.currentTarget.setPointerCapture?.(event.pointerId);
       held.current = { element: event.currentTarget, pointerId: event.pointerId };
-      watchBlur(event.currentTarget, event.pointerId);
-      endDrag.current = paneDividerDrag.begin();
+      follow(event.currentTarget, event.pointerId);
       onStart();
-    },
-    onPointerMove: (event: PointerEvent<HTMLElement>) => {
-      if (event.currentTarget.hasPointerCapture(event.pointerId)) moveTo(event);
-    },
-    onPointerUp: end(onCommit),
-    // A cancel after the release finds no drag held and drops nothing.
-    onPointerCancel: end(() => onAbort("pointer-cancelled")),
-    onLostPointerCapture: (event: PointerEvent<HTMLElement>) => {
-      const pointer = held.current;
-      if (pointer === null || pointer.pointerId !== event.pointerId || unfollow.current) return;
-      follow(pointer.element, pointer.pointerId);
     },
   };
 }

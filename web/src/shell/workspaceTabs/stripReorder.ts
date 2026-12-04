@@ -26,3 +26,16 @@ export function reorderStripEntries<Id>(
   moved.splice(to, 0, entries[from]);
   return moved.flatMap((entry) => entry.tabIds);
 }
+
+/**
+ * The full tab order `all` with the strip's tabs in `shownOrder`: tabs the strip doesn't show,
+ * such as one shown as a pane, keep their places, and the shown tabs fill the others in turn.
+ * Null when `shownOrder` isn't a reordering of the shown tabs.
+ */
+export function withUnshownInPlace<Id>(all: readonly Id[], shownOrder: readonly Id[]): Id[] | null {
+  const shown = new Set(shownOrder);
+  if (shown.size !== shownOrder.length) return null;
+  if (all.filter((id) => shown.has(id)).length !== shown.size) return null;
+  let next = 0;
+  return all.map((id) => (shown.has(id) ? shownOrder[next++] : id));
+}
