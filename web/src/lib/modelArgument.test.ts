@@ -181,13 +181,14 @@ describe("rankModelArgumentRows", () => {
 });
 
 describe("exactMatchIndex", () => {
-  const rows = modelArgumentRows([option("opus"), option("sonnet", { displayName: "Sonnet" })], {
+  const rows = modelArgumentRows([option("opus"), option("sonnet-4", { displayName: "Sonnet" })], {
     current: null,
     offersDefault: false,
   });
 
   it("finds an exact id or label, else none", () => {
     expect(exactMatchIndex(rows, "opus")).toBe(0);
+    // The label differs from the id, so only label matching finds this row.
     expect(exactMatchIndex(rows, "sonnet")).toBe(1);
     expect(exactMatchIndex(rows, "so")).toBe(-1);
     expect(exactMatchIndex(rows, "opus-long")).toBe(-1);

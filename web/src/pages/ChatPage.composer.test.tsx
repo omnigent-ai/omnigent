@@ -11640,7 +11640,7 @@ describe("Composer /model list in the CodeMirror editor", () => {
   /** A CodeMirror composer on a claude-native session whose catalog is loaded. */
   async function renderModelComposer(
     overrides: Partial<Parameters<typeof Composer>[0]> = {},
-    store: Partial<ChatState> = {},
+    store: Parameters<typeof setComposerState>[0] = {},
   ) {
     const setModel = vi.fn().mockResolvedValue(undefined);
     // The conversation entry outlives each test; binding re-mirrors its state onto
@@ -11654,21 +11654,16 @@ describe("Composer /model list in the CodeMirror editor", () => {
       blocks: [],
     });
     setComposerState({ setModel, ...store });
-    render(
-      <CapabilitiesProvider info={codeMirrorInfo}>
-        <TooltipProvider>
-          <Composer
-            {...composerProps({
-              showModels: true,
-              showEffort: false,
-              modelPickerKind: "claude",
-              codexModelOptions: CLAUDE_MODEL_OPTIONS,
-              isNativeWrapper: true,
-              ...overrides,
-            })}
-          />
-        </TooltipProvider>
-      </CapabilitiesProvider>,
+    renderComposerWith(
+      composerProps({
+        showModels: true,
+        showEffort: false,
+        modelPickerKind: "claude",
+        codexModelOptions: CLAUDE_MODEL_OPTIONS,
+        isNativeWrapper: true,
+        ...overrides,
+      }),
+      codeMirrorInfo,
     );
     const editor = await editorReady();
     act(() => composerTargetOf(editor)?.focus());
@@ -11713,7 +11708,7 @@ describe("Composer /model list in the CodeMirror editor", () => {
     expect(screen.queryByTestId("composer-agent-config-menu")).toBeNull();
   });
 
-  it("Esc closes the list without declining a pending approval", async () => {
+  it("Esc closes the list until the draft changes, without declining a pending approval", async () => {
     const submitApproval = vi.fn().mockResolvedValue(undefined);
     renderHook(() => useApproveHotkey());
     const elicitation: ElicitationBlock = {
@@ -11750,6 +11745,10 @@ describe("Composer /model list in the CodeMirror editor", () => {
     await screen.findByTestId("slash-model-menu");
     fireEvent.keyDown(editor, { key: "Escape" });
     expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    expect(submitApproval).not.toHaveBeenCalled();
+    // An edit to the same draft reopens the list.
+    type(editor, "s");
+    expect(await screen.findByTestId("slash-model-menu")).toBeTruthy();
     expect(submitApproval).not.toHaveBeenCalled();
   });
 
@@ -11815,16 +11814,6 @@ describe("Composer /model list in the CodeMirror editor", () => {
     expect(screen.getByTestId("slash-model-menu")).toBeTruthy();
   });
 
-  it("Esc hides the list until the draft changes", async () => {
-    const { editor } = await renderModelComposer();
-    type(editor, "/model ");
-    await screen.findByTestId("slash-model-menu");
-    fireEvent.keyDown(editor, { key: "Escape" });
-    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
-    type(editor, "s");
-    expect(await screen.findByTestId("slash-model-menu")).toBeTruthy();
-  });
-
   it("bare /model and Enter open the list instead of the settings dialog", async () => {
     const onSend = vi.fn();
     const { editor } = await renderModelComposer({ onSend });
@@ -11871,10 +11860,42 @@ describe("Composer /model list in the CodeMirror editor", () => {
     expect(composerTargetOf(editor)?.value).toBe("/model sonnet");
   });
 
+  it("an offline-blocked choice keeps the chosen command in the draft for resending", async () => {
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => error.mockRestore());
+    const onSend = vi.fn();
+    const { editor, setModel } = await renderModelComposer({ onSend, unreachable: true });
+    type(editor, "/model son");
+    await screen.findByTestId("slash-model-menu");
+    fireEvent.keyDown(editor, { key: "ArrowDown" });
+    fireEvent.keyDown(editor, { key: "Enter" });
+
+    // The send is blocked, not run: the draft keeps the chosen text ready to resend.
+    expect(error).toHaveBeenCalledWith("The session is offline. Reconnect it to send.");
+    expect(composerTargetOf(editor)?.value).toBe("/model sonnet");
+    expect(setModel).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("clicking the Default row submits /model default and clears the draft", async () => {
+    const onSend = vi.fn();
+    const { editor, setModel } = await renderModelComposer({ onSend, inferenceConfigured: true });
+    type(editor, "/model ");
+    await screen.findByTestId("slash-model-menu");
+    fireEvent.click(screen.getByTestId("slash-model-option-default"));
+
+    expect(setModel).toHaveBeenCalledExactlyOnceWith(null, { expectConfirmation: true });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(composerTargetOf(editor)?.value).toBe("");
+  });
+
   it("a skill matching the draft keeps the list closed", async () => {
-    const { editor } = await renderModelComposer({ onSendSlashCommand: vi.fn() }, {
-      skills: [{ name: "model one", description: "Run one" }],
-    } as Partial<ChatState>);
+    const { editor } = await renderModelComposer(
+      { onSendSlashCommand: vi.fn() },
+      {
+        skills: [{ name: "model one", description: "Run one" }],
+      },
+    );
     type(editor, "/model one");
     expect(screen.queryByTestId("slash-model-menu")).toBeNull();
   });

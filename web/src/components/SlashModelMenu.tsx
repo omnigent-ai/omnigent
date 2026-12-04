@@ -28,11 +28,17 @@ export function SlashModelMenu({
   onChoose: (row: ModelArgumentRow) => void;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
-  // Keep the highlighted row in view as the arrows move past the visible window.
+  // Keep the highlighted row in view as the arrows move past the visible window; a new
+  // row set, or nothing highlighted, starts back at the top.
   useEffect(() => {
-    if (activeIndex < 0) return;
-    listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
-  }, [activeIndex]);
+    const list = listRef.current;
+    if (list === null) return;
+    if (activeIndex < 0) {
+      list.scrollTop = 0;
+      return;
+    }
+    list.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [activeIndex, rows]);
   return (
     <div
       data-testid="slash-model-menu"

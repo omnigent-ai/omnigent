@@ -11,10 +11,14 @@ import {
   type UseSlashModelArgumentOptions,
 } from "./useSlashModelArgument";
 
-const rows = modelArgumentRows([{ id: "opus" }, { id: "sonnet", displayName: "Sonnet 4.6" }], {
-  current: "opus",
-  offersDefault: false,
-});
+const rows = modelArgumentRows(
+  [
+    { id: "opus" },
+    { id: "sonnet", displayName: "Sonnet 4.6" },
+    { id: "claude-opus-x", displayName: "Opus" },
+  ],
+  { current: "opus", offersDefault: false },
+);
 const intent = { shouldPreferSendOverCompletion: false };
 
 /** A keydown the composer could deliver; Enter/Tab/arrows carry their own key. */
@@ -57,9 +61,51 @@ function stage(draft = "/model ") {
 it("opens on the command draft and filters the rows by the typed token", () => {
   const { view } = stage();
   expect(view.result.current.open).toBe(true);
-  expect(view.result.current.rows.map((row) => row.value)).toEqual(["opus", "sonnet"]);
+  expect(view.result.current.rows.map((row) => row.value)).toEqual([
+    "opus",
+    "sonnet",
+    "claude-opus-x",
+  ]);
   view.rerender({ text: "/model s", draftKey: "a" });
-  expect(view.result.current.rows.map((row) => row.value)).toEqual(["sonnet", "opus"]);
+  expect(view.result.current.rows.map((row) => row.value)).toEqual([
+    "sonnet",
+    "opus",
+    "claude-opus-x",
+  ]);
+});
+
+it("stays closed and ignores keys while the gate is off", () => {
+  const onChoose = vi.fn();
+  const setText = vi.fn();
+  const view = renderHook(
+    (allowOpen: boolean) =>
+      useSlashModelArgument({
+        text: "/model ",
+        draftKey: "a",
+        rows,
+        allowOpen,
+        onChoose,
+        setText,
+      }),
+    { initialProps: false },
+  );
+  expect(view.result.current.open).toBe(false);
+  expect(view.result.current.handleKey(key("ArrowDown"), intent)).toBe(false);
+  expect(view.result.current.handleKey(key("Enter"), intent)).toBe(false);
+  expect(onChoose).not.toHaveBeenCalled();
+  expect(setText).not.toHaveBeenCalled();
+});
+
+it("matches a single-token label and chooses the row's id", () => {
+  const { view, onChoose } = stage("/model opus");
+  // The exact id wins the auto-highlight over the exact label.
+  expect(view.result.current.rows.map((row) => row.value)).toEqual(["opus", "claude-opus-x"]);
+  expect(view.result.current.index).toBe(0);
+  // Down reaches the label-matched row; Enter chooses its id.
+  act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
+  expect(view.result.current.index).toBe(1);
+  expect(view.result.current.handleKey(key("Enter"), intent)).toBe(true);
+  expect(onChoose).toHaveBeenCalledWith("claude-opus-x");
 });
 
 it("stays closed when the filter matches no row", () => {
@@ -89,11 +135,11 @@ it("arrows and Ctrl-N/P move the highlight with wrap; modified arrows fall throu
   act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
   expect(view.result.current.index).toBe(0);
   act(() => void view.result.current.handleKey(key("ArrowUp"), intent));
-  expect(view.result.current.index).toBe(1);
+  expect(view.result.current.index).toBe(2);
   act(() => void view.result.current.handleKey(key("n", { ctrlKey: true, code: "KeyN" }), intent));
   expect(view.result.current.index).toBe(0);
   act(() => void view.result.current.handleKey(key("p", { ctrlKey: true, code: "KeyP" }), intent));
-  expect(view.result.current.index).toBe(1);
+  expect(view.result.current.index).toBe(2);
   for (const mods of [{ shiftKey: true }, { metaKey: true }, { altKey: true }, { ctrlKey: true }]) {
     const event = key("ArrowDown", mods);
     expect(view.result.current.handleKey(event, intent)).toBe(false);
@@ -156,6 +202,10 @@ it("stays closed while the selection spans a range or sits mid-draft", () => {
   expect(view.result.current.open).toBe(true);
   act(() => view.result.current.onSelectionChange(target("/model sonnet", 6)));
   expect(view.result.current.open).toBe(false);
-  act(() => view.result.current.onSelectionChange(target("/model sonnet", 3, 9)));
+  // A range reaching the end of the draft is still a range, not a collapsed caret.
+  act(() => view.result.current.onSelectionChange(target("/model sonnet", 7, 13)));
   expect(view.result.current.open).toBe(false);
+  // A reported collapsed caret at the end opens the list again.
+  act(() => view.result.current.onSelectionChange(target("/model sonnet", 13, 13)));
+  expect(view.result.current.open).toBe(true);
 });

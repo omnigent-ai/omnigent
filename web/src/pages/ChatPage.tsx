@@ -2558,7 +2558,8 @@ function setLoopCommandFeedback(sessionId: string, feedback?: LoopCommandFeedbac
  * clip the last line. Only the pill itself takes pointer events so the
  * transcript underneath stays interactive.
  */
-/** The rows a session that doesn't offer /model lists: none. */
+
+/** Empty model rows, for sessions that don't offer /model. */
 const NO_MODEL_ROWS: readonly ModelArgumentRow[] = [];
 
 /**
@@ -4293,7 +4294,14 @@ function ComposerImpl(
       !mentionListingPending &&
       (modelSkill === null || modelSkill.command.toLowerCase() === "/model"),
     // Through submit, so the choice runs exactly as typing it and pressing Enter would.
-    onChoose: (choice) => submit({ text: `/model ${choice}` }),
+    onChoose: (choice) => {
+      // A held or offline-blocked command keeps its text in the draft, ready to resend;
+      // the handler's own clear runs when the command goes through.
+      const command = `/model ${choice}`;
+      dirtyRef.current = true;
+      setValue(command);
+      submit({ text: command });
+    },
     setText: (completed) => {
       dirtyRef.current = true;
       setValue(completed);

@@ -198,8 +198,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   exact match or an arrow (or Ctrl-N/Ctrl-P) picks a row. Enter on a highlighted
   row runs `/model <id>` exactly as typing it would; with nothing highlighted it
   submits the typed text. Tab fills the draft without submitting, and Esc hides
-  the list until the draft changes. Bare `/model` with Enter opens the list
-  instead of the settings dialog. The standard textarea keeps today's behaviour.
+  the list until the draft changes. There are three ways in: typing `/model `
+  (the command menu adds the space), a bare `/model` sent with Enter — from the
+  key or the Send button — which opens the list instead of the settings dialog.
+  A draft carrying message context (reply quotes, attachments, @-mentions or
+  review comments) gets neither the list nor that intercept; it sends as today.
+  The standard textarea keeps today's behaviour.
 - `command-and-shell-tint`: in the main chat, side chats, Canvas grid cells
   and the new-session composer (textarea or CodeMirror), a leading known
   command or skill is tinted (the main chat's built-ins in any case, as they
@@ -475,7 +479,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   session menu (in the sheet itself on a phone); `/permissions` and
   Ctrl+Shift+M open that menu with the picker, and so does `/model` on the
   textarea — behind `chat_composer_codemirror`, the CodeMirror input lists the
-  models inline instead (see `model-argument-menu`). A tall draft's quotes and
+  models inline instead (see `model-argument-menu`), unless the draft carries
+  reply quotes or other message context. A tall draft's quotes and
   attachments scroll within the room the popover has, so Send stays in view.
   Escape, a click elsewhere or going back into the space closes it, a `Draft ·
   N quotes` badge on the Open session button (in the space's header on a
