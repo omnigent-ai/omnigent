@@ -43,7 +43,9 @@ def run_result(suite, needs, *, draft=False, event=None):
 def full_needs(suite):
     if suite == "ci":
         selection, jobs = "scope", CI_JOBS
-        outputs = dict.fromkeys(("backend", "database", "omnidev", "sidecar"), "true")
+        outputs = dict.fromkeys(
+            ("backend", "database", "beta_database", "omnidev", "sidecar"), "true"
+        )
     elif suite in {"web", "docker"}:
         selection = "scope"
         jobs = ("web-test", "ios") if suite == "web" else ("build",)
@@ -108,6 +110,17 @@ def test_selected_consumer_must_succeed(suite, job, result):
             {"database": "false", "backend": "true", "omnidev": "false", "sidecar": "false"},
             ("pytest", "claude-containment", "seatbelt-containment"),
         ),
+        (
+            "ci",
+            {
+                "database": "false",
+                "beta_database": "true",
+                "backend": "false",
+                "omnidev": "false",
+                "sidecar": "false",
+            },
+            ("stores-postgres", "stores-mysql"),
+        ),
         ("ui", {"ui": "full"}, UI_JOBS),
         ("ui", {"ui": "dependency"}, UI_JOBS),
         ("web", {"web": "false", "ios": "true"}, ("ios",)),
@@ -122,7 +135,9 @@ def test_selected_consumer_must_succeed(suite, job, result):
 def test_intentional_skips_allow_full_scoped_and_lint_only_runs(suite, outputs, selected):
     needs = full_needs(suite)
     selection = "setup" if suite == "ui" else "scope"
-    needs[selection]["outputs"] = outputs
+    needs[selection]["outputs"] = (
+        {"beta_database": "false", **outputs} if suite == "ci" else outputs
+    )
     for job in set(needs) - {selection}:
         needs[job]["result"] = "success" if job in selected else "skipped"
     process = run_result(suite, needs)
@@ -178,3 +193,19 @@ def test_web_vitest_shards_are_required_on_pull_requests(event, web, shard, draf
     assert (process.returncode == 0) == ok, process.stdout + process.stderr
     if not ok:
         assert "web-vitest" in process.stdout
+
+
+@pytest.mark.parametrize("job", ["stores-postgres", "stores-mysql"])
+@pytest.mark.parametrize("result", ["skipped", "failure", "cancelled", "missing"])
+def test_beta_only_runs_require_postgres_and_mysql(job, result):
+    needs = full_needs("ci")
+    needs["scope"]["outputs"]["database"] = "false"
+    needs["scope"]["outputs"]["beta_database"] = "true"
+    needs["stores-cockroachdb"]["result"] = "skipped"
+    if result == "missing":
+        del needs[job]
+    else:
+        needs[job]["result"] = result
+    process = run_result("ci", needs)
+    assert process.returncode == 1
+    assert job in process.stdout
