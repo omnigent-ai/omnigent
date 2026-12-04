@@ -2143,7 +2143,7 @@ def register_hooks_routes(
         _logger.debug("route-turn: session=%s rationale=%s", session_id, decision.rationale)
         from dataclasses import replace
 
-        from omnigent.server.routing_replay import save_replay
+        from omnigent.server.routing_replay import bind_replay
         from omnigent.server.session_level_cap import has_level_cap, hosted_by_requesting_runner
 
         if (
@@ -2153,7 +2153,7 @@ def register_hooks_routes(
             and hosted_by_requesting_runner(request, conv)
         ):
             replay_id = await asyncio.to_thread(
-                save_replay, conversation_store, session_id, route_request.prompt, decision.model
+                bind_replay, conversation_store, conv, route_request.prompt, decision.model
             )
             decision = replace(decision, replay_id=replay_id)
         return Response(

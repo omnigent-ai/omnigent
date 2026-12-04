@@ -1210,6 +1210,10 @@ async def test_a_capped_native_continuation_transfers_its_terminal_and_retries_o
     _app.state.host_store.upsert_on_connect(host_id=_HOST_ID, name="laptop", user_id=_OWNER)
     new_id = await create_placed_session(client, store)
     store.set_labels(new_id, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    from omnigent.server.routing_replay import save_prompt
+    from omnigent.session_level_cap import TURN_ROUTING_REPLAY_LABEL
+
+    save_prompt(store, store.get_conversation(new_id), SessionEventInput(**_MESSAGE_INPUT))
     from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
     from omnigent.native._native_supersession import clear_replacement_create_body
     from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
@@ -1331,3 +1335,4 @@ async def test_a_capped_native_continuation_transfers_its_terminal_and_retries_o
 
     refused = await client.post(f"/v1/sessions/{new_id}/fork", json={})
     assert refused.status_code == 403, refused.text
+    assert TURN_ROUTING_REPLAY_LABEL not in store.get_conversation(new_id).labels

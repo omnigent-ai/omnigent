@@ -4437,6 +4437,15 @@ def register_events_routes(
             if pending_background_title is not None:
                 pending_background_title.schedule(expected_seed_title=conv.title)
             return {"queued": True, "item_id": item_id}
+        if (
+            body.type == "message"
+            and has_level_cap(conv.labels)
+            and routing_replay is None
+            and _is_native_terminal_session(conv)
+        ):
+            from omnigent.server.routing_replay import save_prompt
+
+            await asyncio.to_thread(save_prompt, conversation_store, conv, body)
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,

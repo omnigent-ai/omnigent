@@ -1713,13 +1713,20 @@ async def test_a_capped_sessions_routed_first_prompt_replays_only_to_itself(
     client = client_for("factory")
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
     capped = await _created_session(
-        client, db_uri, project_id, LEVEL_EDIT, agent_id=NATIVE_AGENT_ID
+        client, db_uri, project_id, LEVEL_READ, agent_id=NATIVE_AGENT_ID
     )
     source_id, _token = _session_of(capped)
     peer = await _created_session(client, db_uri, project_id, None)
     independent = await _created_session(client, db_uri, project_id, None)
     store = SqlAlchemyConversationStore(db_uri)
     store.replace_runner_id(_session_of(peer)[0], store.get_conversation(source_id).runner_id)
+    higher = await _created_session(
+        client, db_uri, project_id, LEVEL_EDIT, agent_id=NATIVE_AGENT_ID
+    )
+    higher_id = _session_of(higher)[0]
+    store.replace_runner_id(higher_id, store.get_conversation(source_id).runner_id)
+    for native_id in (source_id, higher_id):
+        store.update_conversation(native_id, harness_override="claude-native")
     app, forwarded, runner = _deliveries(client, capped, monkeypatch)
     monkeypatch.setattr(
         turn_routing,
@@ -1744,6 +1751,37 @@ async def test_a_capped_sessions_routed_first_prompt_replays_only_to_itself(
             headers=_runner_of(capped),
             event_hooks={"response": [recorded]},
         ) as agent_client:
+
+            async def route_without_a_grant(destination: str, prompt: str) -> None:
+                response = await agent_client.post(
+                    f"/v1/sessions/{destination}/hooks/route-turn",
+                    json={"harness": "claude-native", "prompt": prompt, "model": "launch-model"},
+                )
+                assert response.status_code == 200, response.text
+                assert not response.json().get("replay_id")
+
+            # A runner's first hook call does not authorize a new prompt.
+            await route_without_a_grant(source_id, "A new unaccepted first prompt")
+            privileged = await client.post(
+                f"/v1/sessions/{higher_id}/events",
+                headers=HEADERS,
+                json=_message("The higher-cap peer's accepted prompt"),
+            )
+            assert privileged.status_code == 202, privileged.text
+            # Neither direction can borrow the other session's accepted text.
+            await route_without_a_grant(source_id, "The higher-cap peer's accepted prompt")
+            await route_without_a_grant(higher_id, "Replay this first prompt")
+            accepted = await client.post(
+                f"/v1/sessions/{source_id}/events",
+                headers=HEADERS,
+                json=_message("Replay this first prompt"),
+            )
+            assert accepted.status_code == 202, accepted.text
+
+            def delivered_prompts() -> int:
+                return sum("Replay this first prompt" in json.dumps(event) for event in forwarded)
+
+            delivered_before_replay = delivered_prompts()
             resolve = turn_routing.make_server_relay_resolver(agent_client, bridge_dir=tmp_path)
             verdict = await resolve(
                 source_id,
@@ -1760,6 +1798,8 @@ async def test_a_capped_sessions_routed_first_prompt_replays_only_to_itself(
             turn_routing.write_turn_routing_marker(
                 tmp_path, session_id=source_id, decision_id=verdict.decision_id
             )
+            if hasattr(turn_routing.TurnRouteDecision, "replay_id"):
+                assert verdict.replay_id is not None, store.get_conversation(source_id).labels
             if getattr(verdict, "replay_id", None) is not None:
                 assert verdict.replay_id is not None
                 replay_headers = {"X-Omnigent-Routing-Replay": verdict.replay_id}
@@ -1767,6 +1807,7 @@ async def test_a_capped_sessions_routed_first_prompt_replays_only_to_itself(
                     (source_id, "An altered first prompt"),
                     (_session_of(peer)[0], "Replay this first prompt"),
                     (_session_of(independent)[0], "Replay this first prompt"),
+                    (higher_id, "Replay this first prompt"),
                 ):
                     denied = await agent_client.post(
                         f"/v1/sessions/{destination}/events",
@@ -1802,9 +1843,11 @@ async def test_a_capped_sessions_routed_first_prompt_replays_only_to_itself(
             assert event_responses and event_responses[-1].status_code == 202, [
                 (r.status_code, r.text) for r in event_responses
             ]
-            await poll_until_async(lambda: "Replay this first prompt" in json.dumps(forwarded))
+            await poll_until_async(lambda: delivered_prompts() == delivered_before_replay + 1)
+            assert "Replay this first prompt" in json.dumps(forwarded[-1])
             assert turn_routing.read_pending_replay(tmp_path) is None
-            assert _cap_label(db_uri, source_id) == str(LEVEL_EDIT)
+            assert _cap_label(db_uri, source_id) == str(LEVEL_READ)
+            assert _cap_label(db_uri, higher_id) == str(LEVEL_EDIT)
             for destination in (source_id, _session_of(peer)[0], _session_of(independent)[0]):
                 assert not await turn_routing._deliver_prompt(
                     destination, prompt="An independent turn", server_client=agent_client

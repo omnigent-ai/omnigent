@@ -18,19 +18,62 @@ from omnigent.stores import ConversationStore
 REPLAY_HEADER = "X-Omnigent-Routing-Replay"
 
 
-def save_replay(store: ConversationStore, session_id: str, prompt: str, model: str | None) -> str:
-    """Persist the exact prompt and model authorized by the routing hook."""
-    nonce = secrets.token_hex(16)
+def save_prompt(store: ConversationStore, conv: Conversation, body: SessionEventInput) -> None:
+    """Remember a prompt only after the ordinary input path authorizes it."""
+    from omnigent.runner.turn_routing import already_routed
+
+    content = body.data.get("content")
+    if (
+        already_routed(conv)
+        or body.tools is not None
+        or body.created_by is not None
+        or body.workflow_run_id is not None
+        or not set(body.data).issubset({"role", "content", "stable_id"})
+        or body.data.get("role") != "user"
+        or not isinstance(content, list)
+        or len(content) != 1
+        or not isinstance(content[0], dict)
+        or set(content[0]) != {"type", "text"}
+        or content[0].get("type") != "input_text"
+        or not isinstance(content[0].get("text"), str)
+    ):
+        return
     record = json.dumps(
         {
-            "id": nonce,
-            "session_id": session_id,
-            "digest": hashlib.sha256(prompt.encode()).hexdigest(),
-            "model": model,
+            "id": secrets.token_hex(16),
+            "session_id": conv.id,
+            "digest": hashlib.sha256(content[0]["text"].encode()).hexdigest(),
+            "routed": False,
         }
     )
-    store.set_labels(session_id, {TURN_ROUTING_REPLAY_LABEL: record})
-    return nonce
+    store.set_labels(conv.id, {TURN_ROUTING_REPLAY_LABEL: record})
+
+
+def bind_replay(
+    store: ConversationStore, conv: Conversation, prompt: str, model: str | None
+) -> str | None:
+    """Bind a model only to this session's previously authorized prompt."""
+    raw = conv.labels.get(TURN_ROUTING_REPLAY_LABEL)
+    if not raw:
+        return None
+    try:
+        record: Any = json.loads(raw)
+    except ValueError:
+        return None
+    if (
+        not isinstance(record, dict)
+        or not isinstance(record.get("id"), str)
+        or record.get("session_id") != conv.id
+        or record.get("routed") is not False
+        or record.get("digest") != hashlib.sha256(prompt.encode()).hexdigest()
+    ):
+        return None
+    record.update(model=model, routed=True)
+    if not store.replace_label_if(
+        conv.id, TURN_ROUTING_REPLAY_LABEL, expected=raw, value=json.dumps(record)
+    ):
+        return None
+    return record["id"]
 
 
 def verified_replay(request: Request, conv: Conversation, body: SessionEventInput) -> str | None:
@@ -51,6 +94,7 @@ def verified_replay(request: Request, conv: Conversation, body: SessionEventInpu
         return None
     if (
         not isinstance(record, dict)
+        or record.get("routed") is not True
         or record.get("id") != nonce
         or record.get("session_id") != conv.id
     ):
