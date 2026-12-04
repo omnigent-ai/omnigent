@@ -16,7 +16,18 @@ from types import SimpleNamespace
 from typing import Any, TypeVar, cast
 
 from pydantic import ValidationError
-from sqlalchemy import CursorResult, and_, case, delete, func, or_, select, union_all, update
+from sqlalchemy import (
+    CursorResult,
+    and_,
+    bindparam,
+    case,
+    delete,
+    func,
+    or_,
+    select,
+    union_all,
+    update,
+)
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -558,6 +569,36 @@ def _human_asks(rows: builtins.list[SqlProjectTicketEvent]) -> builtins.list[_Hu
 _ASK_HISTORY_MAX = 20_000
 _ask_history: OrderedDict[tuple[int, str, str], tuple[int, tuple[_HumanAsk, ...]]] = OrderedDict()
 _ask_history_lock = threading.Lock()
+
+
+# The activity-sessions read for each ticket count, built once and reused with new values:
+# building and keying a union of up to a page of subqueries cost more than running it.
+_activity_sessions_statements: dict[tuple[int, int], Any] = {}
+_activity_sessions_lock = threading.Lock()
+
+
+def _activity_sessions_statement(count: int) -> Any:
+    """A union of *count* per-ticket session scans, bound by name (``ticket_0``…)."""
+    key = (count, TICKET_ACTIVITY_SESSION_MAX)
+    with _activity_sessions_lock:
+        statement = _activity_sessions_statements.get(key)
+        if statement is None:
+            # Each primary-key prefix scan is bounded before the union, including quiet tickets.
+            pages = [
+                select(SqlProjectTicketSession.ticket_id, SqlProjectTicketSession.session_id)
+                .where(
+                    SqlProjectTicketSession.workspace_id == bindparam("workspace_id"),
+                    SqlProjectTicketSession.project_id == bindparam("project_id"),
+                    SqlProjectTicketSession.ticket_id == bindparam(f"ticket_{index}"),
+                )
+                .order_by(SqlProjectTicketSession.session_id)
+                .limit(TICKET_ACTIVITY_SESSION_MAX + 1)
+                .subquery()
+                for index in range(count)
+            ]
+            statement = union_all(*(select(page) for page in pages))
+            _activity_sessions_statements[key] = statement
+        return statement
 
 
 _T = TypeVar("_T")
@@ -3200,22 +3241,14 @@ class ProjectTicketStore:
             project = self._project(session, project_id, user_id)
             if not ticket_ids:
                 return {}
-            # Each primary-key prefix scan is bounded before the union, including quiet tickets.
-            pages = [
-                select(SqlProjectTicketSession.ticket_id, SqlProjectTicketSession.session_id)
-                .where(
-                    SqlProjectTicketSession.workspace_id == project.workspace_id,
-                    SqlProjectTicketSession.project_id == project.id,
-                    SqlProjectTicketSession.ticket_id == ticket_id,
-                )
-                .order_by(SqlProjectTicketSession.session_id)
-                .limit(TICKET_ACTIVITY_SESSION_MAX + 1)
-                .subquery()
-                for ticket_id in ticket_ids
-            ]
             grouped: dict[str, builtins.list[str]] = {ticket_id: [] for ticket_id in ticket_ids}
+            params: dict[str, Any] = {
+                "workspace_id": project.workspace_id,
+                "project_id": project.id,
+                **{f"ticket_{index}": ticket_id for index, ticket_id in enumerate(ticket_ids)},
+            }
             for ticket_id, session_id in session.execute(
-                union_all(*(select(page) for page in pages))
+                _activity_sessions_statement(len(ticket_ids)), params
             ):
                 grouped[ticket_id].append(session_id)
             return {

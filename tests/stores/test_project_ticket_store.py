@@ -1837,3 +1837,22 @@ def test_unseen_activity_reuses_an_unchanged_ask_history_and_refreshes_a_changed
     after = tickets.unseen_activity(project.id, [ticket["id"]], user_id="alice")
     assert after[ticket["id"]]["new_comment_count"] == 1
     assert len(replays) == 2
+
+
+def test_activity_sessions_reuse_one_statement_per_page_size(board):
+    """Pages of the same size share one built statement and still get their own sessions."""
+    tickets, _, project = board
+    actor = TicketActor("alice")
+    made = [tickets.create(project.id, CreateTicket(title=f"T{n}"), actor) for n in range(4)]
+    linked = {ticket["id"]: uuid4().hex for ticket in made}
+    for ticket_id, session_id in linked.items():
+        tickets.link_session(project.id, ticket_id, session_id, "attach", actor)
+    pairs = [[made[0]["id"], made[1]["id"]], [made[2]["id"], made[3]["id"]]]
+    results = [tickets.activity_sessions(project.id, ids, user_id="alice") for ids in pairs]
+    for ids, result in zip(pairs, results, strict=True):
+        assert {ticket_id: result[ticket_id].session_ids for ticket_id in ids} == {
+            ticket_id: [linked[ticket_id]] for ticket_id in ids
+        }
+    assert project_ticket_store._activity_sessions_statement(2) is (
+        project_ticket_store._activity_sessions_statement(2)
+    )
