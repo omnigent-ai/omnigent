@@ -225,10 +225,14 @@ jobs:
           RC=$?
           set -e
           # 1 with a report = regression, 3 = a required journey was not measured.
-          # Anything else means the comparison broke (an uncaught exception exits 1, no report).
-          if { [ "$RC" -ne 0 ] && [ "$RC" -ne 1 ] && [ "$RC" -ne 3 ]; } || { [ "$RC" -eq 1 ] && [ ! -s ../comparison.md ]; }; then
+          # Every accepted outcome needs evidence, including a passing comparison.
+          if [ "$RC" -ne 0 ] && [ "$RC" -ne 1 ] && [ "$RC" -ne 3 ]; then
             echo "::error::compare.py failed (exit ${RC})."
             exit "$RC"
+          fi
+          if [ ! -s ../comparison.md ]; then
+            echo "::error::compare.py failed (exit ${RC}): no nonempty comparison report."
+            exit 1
           fi
           # Exit 1 (regression) can also have unmeasured journeys, so read them from the report.
           complete=true

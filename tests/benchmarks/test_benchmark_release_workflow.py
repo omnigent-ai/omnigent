@@ -125,3 +125,30 @@ def test_compare_step_fails_when_compare_writes_no_report(
     assert result.returncode != 0
     assert error in result.stdout
     assert outputs == {}
+
+
+@pytest.mark.parametrize("require", ["", "interrupt"])
+@pytest.mark.parametrize("exit_code", [0, 1, 3])
+def test_compare_step_requires_a_nonempty_comparison_report(
+    tmp_path: Path, require: str, exit_code: int
+) -> None:
+    report = {"journeys": {"interrupt": _MEASURED}}
+
+    result, outputs = _run_compare_step(
+        tmp_path,
+        report,
+        report,
+        require,
+        uv_body=f"#!/usr/bin/env bash\nexit {exit_code}\n",
+    )
+
+    assert result.returncode != 0
+    assert "no nonempty comparison report" in result.stdout
+    assert outputs == {}
+
+
+def test_compare_step_rejects_reports_without_any_journeys(tmp_path: Path) -> None:
+    result, outputs = _run_compare_step(tmp_path, {"journeys": {}}, {"journeys": {}}, "")
+
+    assert result.returncode != 0
+    assert outputs == {}
