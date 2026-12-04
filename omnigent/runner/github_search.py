@@ -174,7 +174,11 @@ _REFERENCES_QUERY = """query($q: String!, $first: Int!) {
 }"""
 
 
-def _in_repository(url: Any, reference: PullRequestRef) -> bool:
+def _in_repository(url: Any, host: str, repository: str) -> bool:
+    """Whether ``url`` is a GitHub pull request in ``repository`` on ``host``.
+
+    GitHub names repositories without regard to case, so ``Example-Org/Repo`` matches.
+    """
     if not isinstance(url, str):
         return False
     try:
@@ -183,8 +187,8 @@ def _in_repository(url: Any, reference: PullRequestRef) -> bool:
         return False
     return (
         found.provider == "github"
-        and found.host == reference.host
-        and found.repository.lower() == reference.repository.lower()
+        and found.host == host
+        and found.repository.lower() == repository.lower()
     )
 
 
@@ -206,7 +210,8 @@ def _references(root: str, reference: PullRequestRef, text: str) -> list[dict[st
             "is_draft": node.get("isDraft") is True,
         }
         for node in nodes
-        if isinstance(node, dict) and _in_repository(node.get("url"), reference)
+        if isinstance(node, dict)
+        and _in_repository(node.get("url"), reference.host, reference.repository)
     ]
 
 
@@ -327,18 +332,6 @@ def _repository_token(root: str, host: str, repository: str) -> str | None:
     return github._gh_auth_token(root, login, host) if login else None
 
 
-def _same_repository(url: str, host: str, repository: str) -> bool:
-    try:
-        reference = PullRequestRef.from_url(url)
-    except ValueError:
-        return False
-    return (
-        reference.provider == "github"
-        and reference.host == host
-        and reference.repository.lower() == repository.lower()
-    )
-
-
 def branch_pull_requests(root: str, *, branch: str) -> dict[str, Any]:
     """The pull requests from the workspace's ``branch``, in the workspace's own repository.
 
@@ -405,7 +398,7 @@ def branch_pull_requests(root: str, *, branch: str) -> dict[str, Any]:
         # What GitHub answers is untrusted, so the head filter is checked again here.
         and _head(entry)[0] == branch
         and str(_head(entry)[1] or "").lower() == source.lower()
-        and _same_repository(entry["html_url"], host, repository)
+        and _in_repository(entry["html_url"], host, repository)
     ]
     return {
         "object": "list",

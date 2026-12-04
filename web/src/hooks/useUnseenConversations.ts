@@ -20,6 +20,10 @@
 
 import { useEffect, useRef, useSyncExternalStore } from "react";
 
+import {
+  readHoldNotificationsForBackgroundWork,
+  subscribeHoldNotificationsForBackgroundWork,
+} from "@/lib/backgroundWorkNotifications";
 import { authenticatedFetch } from "@/lib/identity";
 
 // Bumped whenever the local mirror is written, so in-tab subscribers (the
@@ -33,6 +37,9 @@ function notifySubscribers(): void {
   writeVersion += 1;
   for (const cb of subscribers) cb();
 }
+
+// Holding notifications for background work changes which rows read as unread.
+if (typeof window !== "undefined") subscribeHoldNotificationsForBackgroundWork(notifySubscribers);
 
 type LastSeenMap = Record<string, number>;
 
@@ -379,9 +386,11 @@ export function useConversationReadState(
   updatedAt: number,
   status: string | undefined,
 ): { unseen: boolean; explicitlyUnread: boolean } {
+  // The hold preference bit re-renders memoized rows whose unread dot it gates.
   const read = () =>
     (isConversationUnseen(conversationId, updatedAt, status) ? 1 : 0) |
-    (isExplicitlyUnread(conversationId) ? 2 : 0);
+    (isExplicitlyUnread(conversationId) ? 2 : 0) |
+    (readHoldNotificationsForBackgroundWork() ? 4 : 0);
   const state = useSyncExternalStore(
     (onChange) => {
       subscribers.add(onChange);
@@ -409,6 +418,13 @@ export function isConversationUnseen(
   status: string | undefined,
 ): boolean {
   return isUnseenSince(lastSeenMap[conversationId], updatedAt, status);
+}
+
+/** True when this client read the conversation at or after `updatedAt` (and it isn't marked unread). */
+export function hasSeenSince(conversationId: string, updatedAt: number): boolean {
+  if (explicitlyUnread.has(conversationId)) return false;
+  const baseline = lastSeenMap[conversationId];
+  return baseline !== undefined && baseline >= updatedAt;
 }
 
 function isUnseenSince(

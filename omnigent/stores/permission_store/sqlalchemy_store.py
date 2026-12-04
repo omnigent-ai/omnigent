@@ -717,15 +717,28 @@ class SqlAlchemyPermissionStore(PermissionStore):
 
         def write(session: Session) -> int:
             require_active_account(session, user_id)
+            dialect = self._engine.dialect.name
             session.execute(
                 _upsert_grant(
-                    self._engine.dialect.name,
+                    dialect,
                     SqlSessionPermission,
                     {"user_id": user_id, "conversation_id": conversation_id},
                     level,
                     ensure_minimum=ensure_minimum,
                 )
             )
+            if dialect == "mysql" and user_id != RESERVED_USER_PUBLIC:
+                # The key's collation can treat a private grantee as the public ID.
+                public_alias = session.scalar(
+                    select(SqlSessionPermission.user_id).where(
+                        SqlSessionPermission.workspace_id == current_workspace_id(),
+                        SqlSessionPermission.conversation_id == conversation_id,
+                        SqlSessionPermission.user_id == user_id,
+                        SqlSessionPermission.user_id == RESERVED_USER_PUBLIC,
+                    )
+                )
+                if public_alias is not None:
+                    raise _reserved_grantee_error(user_id, "A session")
             session.flush()
             if ensure_minimum:
                 return session.execute(

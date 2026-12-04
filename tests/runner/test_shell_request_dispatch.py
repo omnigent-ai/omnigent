@@ -21,6 +21,7 @@ import pytest
 
 from omnigent.inner import os_env as os_env_module
 from omnigent.inner._bwrap_shell_request import BwrapShellRequest
+from omnigent.inner.async_utils import run_sync_cleanup
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import CallerProcessOSEnvironment, OSEnvironment, _HelperProcessClient
 from omnigent.inner.sandbox import SandboxPolicy, resolve_sandbox
@@ -35,13 +36,15 @@ _LIVE_LINUX = (
 )
 
 
-def _spec(cwd: Path, *, write_paths: list[str] | None = None) -> AgentSpec:
+def _spec(
+    cwd: Path, *, write_paths: list[str] | None = None, backend: str = "linux_bwrap"
+) -> AgentSpec:
     return AgentSpec(
         spec_version=1,
         os_env=OSEnvSpec(
             type="caller_process",
             cwd=str(cwd),
-            sandbox=OSEnvSandboxSpec(type="linux_bwrap", write_paths=write_paths),
+            sandbox=OSEnvSandboxSpec(type=backend, write_paths=write_paths),
         ),
     )
 
@@ -374,21 +377,39 @@ async def test_real_runner_shell_requests_retire_descendants_and_keep_only_clean
             os.close(descriptor)
 
 
-@pytest.mark.skipif(not _LIVE_LINUX, reason="requires Linux and Bubblewrap")
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param(
+            "linux_bwrap",
+            marks=pytest.mark.skipif(not _LIVE_LINUX, reason="requires Linux and Bubblewrap"),
+            id="linux-bwrap",
+        ),
+        pytest.param(
+            "darwin_seatbelt",
+            marks=pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt"),
+            id="darwin-seatbelt",
+        ),
+    ],
+)
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
 async def test_real_claude_sdk_requests_have_private_relays_and_parent_owned_credentials(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str
 ) -> None:
-    from omnigent.inner import _bwrap_shell_request as shell_request
     from omnigent.inner.claude_model_access import ClaudeModelAccess
+
+    if backend == "linux_bwrap":
+        from omnigent.inner import _bwrap_shell_request as shell_request
+    else:
+        from omnigent.inner import _posix_shell_request as shell_request
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     source = tmp_path / "synthetic-credential.json"
     source.write_text("synthetic-parent-only-secret")
     (workspace / "note.txt").write_text("ready\n")
-    spec = _spec(workspace)
+    spec = _spec(workspace, backend=backend)
     canonical_module = Path(shell_request.__file__).resolve()
     alias = tmp_path / "runtime-link"
     alias.symlink_to(canonical_module.parent, target_is_directory=True)
@@ -396,7 +417,8 @@ async def test_real_claude_sdk_requests_have_private_relays_and_parent_owned_cre
     monkeypatch.setattr(shell_request, "__file__", str(alias_module))
     assert spec.os_env is not None and spec.os_env.sandbox is not None
     spec.os_env.sandbox.read_paths = [str(workspace), str(canonical_module.parents[2])]
-    _require_request_launcher(spec, workspace)
+    if backend == "linux_bwrap":
+        _require_request_launcher(spec, workspace)
     access = ClaudeModelAccess(
         "https://api.anthropic.com",
         "x-api-key",
@@ -420,6 +442,16 @@ async def test_real_claude_sdk_requests_have_private_relays_and_parent_owned_cre
         start(helper)
 
     monkeypatch.setattr(_HelperProcessClient, "_start_locked", record_start)
+    request_owners: list[_HelperProcessClient] = []
+    request_tokens: list[str | None] = []
+    spawn = _HelperProcessClient._spawn_standalone_shell
+
+    def observe_request(owner: _HelperProcessClient, *args: object) -> subprocess.Popen[bytes]:
+        request_owners.append(owner)
+        request_tokens.append(owner._egress_auth_token)
+        return spawn(owner, *args)
+
+    monkeypatch.setattr(_HelperProcessClient, "_spawn_standalone_shell", observe_request)
     registry = SessionResourceRegistry()
     execute = partial(
         _execute_os_env_tool,
@@ -432,6 +464,12 @@ async def test_real_claude_sdk_requests_have_private_relays_and_parent_owned_cre
 import base64, json, os, socket, sys
 from pathlib import Path
 from urllib.parse import urlsplit
+def unreadable(path):
+    try:
+        Path(path).read_bytes()
+    except (FileNotFoundError, PermissionError):
+        return True
+    return False
 proxy = urlsplit(os.environ["HTTP_PROXY"])
 authorization = base64.b64encode((proxy.username + ":" + proxy.password).encode()).decode()
 with socket.create_connection((proxy.hostname, proxy.port), timeout=5) as connection:
@@ -443,8 +481,10 @@ with socket.create_connection((proxy.hostname, proxy.port), timeout=5) as connec
 print(json.dumps({
     "placeholder": os.environ.get("ANTHROPIC_AUTH_TOKEN", "").startswith("oa_cred_"),
     "raw_key_absent": "ANTHROPIC_API_KEY" not in os.environ,
-    "source_hidden": not Path(sys.argv[1]).exists(),
-    "runtime_alias_hidden": not Path(sys.argv[2]).exists(),
+    "source_unreadable": unreadable(sys.argv[1]),
+    "runtime_alias_unreadable": unreadable(sys.argv[2]),
+    "source_absent": not Path(sys.argv[1]).exists(),
+    "runtime_alias_absent": not Path(sys.argv[2]).exists(),
     "status": status,
 }))
 """
@@ -474,27 +514,56 @@ print(json.dumps({
                 )
             )
             assert result["exit_code"] == 0, result
-            assert json.loads(result["stdout"]) == {
+            observed = json.loads(result["stdout"])
+            source_absent = observed.pop("source_absent")
+            alias_absent = observed.pop("runtime_alias_absent")
+            if backend == "linux_bwrap":
+                assert source_absent and alias_absent, (source_absent, alias_absent)
+            assert observed == {
                 "placeholder": True,
                 "raw_key_absent": True,
-                "source_hidden": True,
-                "runtime_alias_hidden": True,
+                "source_unreadable": True,
+                "runtime_alias_unreadable": backend == "linux_bwrap",
                 "status": "HTTP/1.1 403 Forbidden",
             }
         assert len(starts) == 1
         assert await _helper_process(registry, spec) is original
         assert original.poll() is None
+        if backend == "darwin_seatbelt":
+            assert len(request_owners) == len(set(request_tokens)) == 2
+            assert (
+                None not in request_tokens and starts[0]._egress_auth_token not in request_tokens
+            )
+            assert all(
+                owner._tmpdir is None and owner._egress_handle is None for owner in request_owners
+            )
         upstream.assert_not_awaited()
     finally:
         await registry.cleanup_session("live-shell")
 
 
-@pytest.mark.skipif(not _LIVE_LINUX, reason="requires Linux and Bubblewrap")
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param(
+            "linux_bwrap",
+            marks=pytest.mark.skipif(not _LIVE_LINUX, reason="requires Linux and Bubblewrap"),
+            id="linux-bwrap",
+        ),
+        "none",
+        pytest.param(
+            "darwin_seatbelt",
+            marks=pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt"),
+            id="darwin-seatbelt",
+        ),
+    ],
+)
 @pytest.mark.parametrize(
     "mode",
     [
         "large-error",
         "timeout-invalid",
+        "invalid",
         "utf8-disabled",
         "utf8-enabled",
         "locale-coercion",
@@ -502,13 +571,14 @@ print(json.dumps({
 )
 @pytest.mark.asyncio
 @pytest.mark.timeout(45)
+@pytest.mark.posix_only
 async def test_real_runner_shell_bounds_output_and_preserves_invalid_byte_timeouts(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, backend: str
 ) -> None:
     from omnigent.inner._bounded_output import BoundedPipeCapture, CapturedOutput
 
-    monkeypatch.setenv("LC_ALL", "C.UTF-8")
-    spec = _spec(tmp_path)
+    monkeypatch.setenv("LC_ALL", "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8")
+    spec = _spec(tmp_path, backend=backend)
     if mode.startswith("utf8-"):
         monkeypatch.setenv("LC_ALL", "C")
         monkeypatch.setenv("PYTHONUTF8", "0" if mode == "utf8-disabled" else "1")
@@ -519,21 +589,23 @@ async def test_real_runner_shell_bounds_output_and_preserves_invalid_byte_timeou
         monkeypatch.setenv("LANG", "C")
         monkeypatch.setenv("LC_CTYPE", "C")
         monkeypatch.setenv("PYTHONCOERCECLOCALE", "0")
-    _require_request_launcher(spec, tmp_path)
+    if backend == "linux_bwrap":
+        _require_request_launcher(spec, tmp_path)
     observations: list[tuple[CapturedOutput, CapturedOutput]] = []
-    original_result = BoundedPipeCapture.result
+    original_result = BoundedPipeCapture.partial_result
 
     def observe(capture: BoundedPipeCapture) -> tuple[CapturedOutput, CapturedOutput]:
         output = original_result(capture)
         observations.append(output)
         return output
 
-    monkeypatch.setattr(BoundedPipeCapture, "result", observe)
+    monkeypatch.setattr(BoundedPipeCapture, "partial_result", observe)
     command = """
 import os, sys, time
-if sys.argv[1] == "timeout-invalid":
+if sys.argv[1] in {"timeout-invalid", "invalid"}:
     os.write(1, b"\\xff")
-    time.sleep(30)
+    if sys.argv[1] == "timeout-invalid":
+        time.sleep(30)
 elif sys.argv[1].startswith("utf8-"):
     os.write(1, b"\\xc3\\xa9")
 else:
@@ -548,13 +620,18 @@ else:
         if mode == "locale-coercion"
         else shlex.join([sys.executable, "-I", "-S", "-c", command, mode])
     )
+    timeout = (
+        (3 if backend == "linux_bwrap" else 1)
+        if mode == "timeout-invalid"
+        else (15 if backend == "linux_bwrap" else 10)
+    )
     try:
         result = json.loads(
             await _execute_os_env_tool(
                 "sys_os_shell",
                 {
                     "command": command_text,
-                    "timeout": 3 if mode == "timeout-invalid" else 15,
+                    "timeout": timeout,
                 },
                 agent_spec=spec,
                 conversation_id="live-shell",
@@ -564,23 +641,33 @@ else:
         assert len(observations) == 1
         stdout, stderr = observations[0]
         if mode.startswith("utf8-") or mode == "locale-coercion":
-            disposable = json.loads(
-                await _execute_os_env_tool(
-                    "sys_os_shell",
-                    {
-                        "command": command_text,
-                        "timeout": 15,
-                    },
-                    agent_spec=spec,
-                    conversation_id="disposable-encoding",
+            if backend == "linux_bwrap":
+                disposable = json.loads(
+                    await _execute_os_env_tool(
+                        "sys_os_shell",
+                        {"command": command_text, "timeout": timeout},
+                        agent_spec=spec,
+                        conversation_id="disposable-encoding",
+                    )
                 )
-            )
+            else:
+                assert spec.os_env is not None
+                reference = os_env_module.create_os_environment(spec.os_env)
+                assert reference is not None
+                try:
+                    disposable = await reference.shell(command_text, timeout=timeout)
+                finally:
+                    await run_sync_cleanup(reference.close, component="shell_locale_compatibility")
             if mode == "locale-coercion":
                 assert stdout.decoding_error is None
                 assert result == disposable
                 count, effective_locale = result["stdout"].split("|")
-                assert int(count.strip()) == 1
-                assert effective_locale.strip() not in {"", "C", "POSIX"}
+                if backend == "none":
+                    assert int(count.strip()) == 2
+                    assert effective_locale.strip() == "C"
+                else:
+                    assert int(count.strip()) == 1
+                    assert effective_locale.strip() not in {"", "C", "POSIX"}
             elif mode == "utf8-disabled":
                 assert stdout.decoding_error is not None
                 assert result == disposable
@@ -589,6 +676,9 @@ else:
                 assert stdout.decoding_error is None
                 assert result == disposable
                 assert result["stdout"] == "\u00e9" and result["exit_code"] == 0
+        elif mode == "invalid":
+            assert stdout.decoding_error is not None
+            assert result["error"].startswith("os_env helper exception:")
         elif mode == "timeout-invalid":
             assert stdout.decoding_error is not None
             assert result == {
@@ -596,7 +686,7 @@ else:
                 "stderr": "",
                 "exit_code": None,
                 "timed_out": True,
-                "error": "Command timed out after 3 seconds",
+                "error": f"Command timed out after {timeout} seconds",
                 "shell": shutil.which("bash") or shutil.which("sh") or "/bin/sh",
                 "cwd": str(tmp_path),
             }
