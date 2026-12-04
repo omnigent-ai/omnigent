@@ -165,8 +165,11 @@ ASSISTANT_LABEL_KEY = "omnigent.assistant"
 # routing or a closed or side-chat state never belong here.
 OMNIGENT_LABEL_PREFIX = "omnigent."
 CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY = "omnigent.claude_native.bridge_id"
-# Written by the session's bound runner. A client may seed one on create, but a PATCH
-# needs the runner's proof; see :func:`runner_only_label_keys`.
+# Written by the session's bound runner; a PATCH needs the runner's proof, see
+# :func:`runner_only_label_keys`. A client may still seed one on create: native
+# harnesses seed their bridge id there, and a forged id only reaches a bridge dir
+# under the creator's own per-user tmp root on a single-owner host. Shared hosts or
+# pools need server-derived ids first.
 RUNNER_OWNED_OMNIGENT_LABEL_KEYS = frozenset(
     {
         "omnigent.antigravity_native.bridge_id",

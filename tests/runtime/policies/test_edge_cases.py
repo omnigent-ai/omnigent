@@ -126,6 +126,29 @@ async def test_many_sequential_evaluations(
     assert engine.labels == {"integrity": "0"}
 
 
+@pytest.mark.asyncio
+async def test_evaluation_result_lists_only_label_writes_that_can_land(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A dropped server-owned write never shows in the result, so previews match applies."""
+    policy = make_fixed_policy(
+        name="marker",
+        on=[PhaseSelector(phase=Phase.TOOL_CALL, tool_name="web")],
+        action=PolicyAction.ALLOW,
+        set_labels={"omnigent.project_identity_id": "ident_forged", "integrity": "0"},
+    )
+    engine = _build(conversation_store, [policy])
+    result = await engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_CALL,
+            content={"name": "web", "arguments": {}},
+            tool_name="web",
+        ),
+    )
+    assert result.set_labels == {"integrity": "0"}
+    assert engine.labels == {"integrity": "0"}
+
+
 # ── Pathological content ──────────────────────────────
 
 

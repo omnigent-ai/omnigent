@@ -384,6 +384,9 @@ class PolicyEngine:
             # silently dropped per POLICIES.md §9.
             filtered_labels = _filter_writable_labels(result.set_labels, policy.spec)
             if filtered_labels:
+                # So the result, previews included, lists only writes that can land.
+                filtered_labels = self._drop_server_owned_labels(filtered_labels)
+            if filtered_labels:
                 accumulated.update(filtered_labels)
             if result.state_updates:
                 accumulated_state.extend(result.state_updates)
