@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -28,6 +29,10 @@ PERSON_CAP_PER_PERSON = 10
 PERSON_CAP_ALL = 20
 # Messages from other sessions waiting for this one.
 PEER_CAP = 10
+
+# The class of the message this request is sending, so a runner's "buffered" answer
+# is counted against the right cap.
+sending_class: ContextVar[str | None] = ContextVar("sending_class", default=None)
 
 
 @dataclass
@@ -80,6 +85,12 @@ def count_waiting(conv: Conversation, saved: list[Any] | None) -> Waiting:
         waiting.person += 1
         waiting.person_by_sender[sender] = waiting.person_by_sender.get(sender, 0) + 1
         waiting._note("person", float(item.created_at))
+    for sender, from_peer in session_queue_stats.buffered(conv.id):
+        if from_peer:
+            waiting.peer += 1
+        else:
+            waiting.person += 1
+            waiting.person_by_sender[sender] = waiting.person_by_sender.get(sender, 0) + 1
     for entry in pending_inputs.outstanding(conv.id):
         if entry.pending_id in seen:
             continue
@@ -158,6 +169,7 @@ async def check_room(
             {"class": "peer", "limit": "per_target", "queued": waiting.peer, "cap": PEER_CAP},
         )
     if refusal is None:
+        sending_class.set(input_class)
         return
     message, details = refusal
     session_queue_stats.record(conv.id, input_class, "refused")

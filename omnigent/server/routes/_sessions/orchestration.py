@@ -8290,6 +8290,27 @@ def _runner_reject_detail(response: httpx.Response) -> str:
     return f"{code}: {detail}" if code else detail
 
 
+def _note_runner_buffered(
+    session_id: str, conv: Conversation, response: httpx.Response, created_by: str | None
+) -> None:
+    """Count a message a non-native runner buffered for its next turn toward the caps.
+
+    Native sessions' waiting messages are already counted through the pending index.
+    """
+    if _native_coding_agent_for_session(conv) is not None:
+        return
+    try:
+        answer = response.json()
+    except (ValueError, TypeError, AttributeError):  # Not JSON, so not "buffered".
+        return
+    if isinstance(answer, dict) and answer.get("status") == "buffered":
+        session_queue_stats.note_buffered(
+            session_id,
+            created_by or RESERVED_USER_LOCAL,
+            from_peer=session_queue_limits.sending_class.get() == "peer",
+        )
+
+
 async def _forward_event_to_runner(
     session_id: str,
     conv: Conversation,
@@ -8860,6 +8881,7 @@ async def _forward_event_to_runner(
         # Publish input.consumed AFTER the forward succeeds —
         # the runner has the message and will start the turn.
         _publish_input_consumed(session_id, persisted_items[0])
+        _note_runner_buffered(session_id, conv, _forward_resp, created_by)
         _logger.info(
             "turn dispatched to runner for session=%s",
             session_id,

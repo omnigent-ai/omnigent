@@ -93,11 +93,30 @@ def _stats(session_id: str, now: float) -> _SessionStats:
     return stats
 
 
+# Messages a non-native runner is holding for its next turn: (sender, from a peer).
+_buffered: WorkspaceScopedCache[str, list[tuple[str, bool]]] = WorkspaceScopedCache()
+
+
 def record_status(session_id: str, status: str, *, now: float | None = None) -> None:
     """Note a turn-status transition: ``running`` and ``waiting`` count as busy."""
     at = time.time() if now is None else now
     with _lock:
         _stats(session_id, at).busy.set(status in _BUSY_STATUSES, at)
+        if status not in _BUSY_STATUSES:
+            # A non-native runner hands everything it buffered to the turn that follows.
+            _buffered.pop(session_id, None)
+
+
+def note_buffered(session_id: str, sender: str, *, from_peer: bool) -> None:
+    """Note a message the runner buffered for the session's next turn."""
+    with _lock:
+        _buffered.setdefault(session_id, []).append((sender, from_peer))
+
+
+def buffered(session_id: str) -> list[tuple[str, bool]]:
+    """The messages the runner holds for the session's next turn: (sender, from a peer)."""
+    with _lock:
+        return list(_buffered.get(session_id, ()))
 
 
 def record_queue_depth(
@@ -152,6 +171,7 @@ def forget(session_id: str) -> None:
     """Drop a deleted session's counters."""
     with _lock:
         _sessions.pop(session_id, None)
+        _buffered.pop(session_id, None)
 
 
 def _overlap(spans: list[tuple[float, float]], start: float, end: float) -> float:

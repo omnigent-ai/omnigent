@@ -149,3 +149,14 @@ def test_a_plain_read_reports_entries_its_expiry_dropped(
     finally:
         pending_inputs.set_drop_listener(None)
         pending_inputs.reset_for_tests()
+
+
+def test_runner_buffered_messages_clear_when_the_turn_ends(session_id: str) -> None:
+    stats.record_status(session_id, "running", now=1000.0)
+    stats.note_buffered(session_id, "ann", from_peer=False)
+    stats.note_buffered(session_id, "ann", from_peer=True)
+    assert stats.buffered(session_id) == [("ann", False), ("ann", True)]
+    stats.record_status(session_id, "waiting", now=1010.0)
+    assert len(stats.buffered(session_id)) == 2
+    stats.record_status(session_id, "idle", now=1020.0)
+    assert stats.buffered(session_id) == []

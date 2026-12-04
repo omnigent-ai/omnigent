@@ -246,6 +246,8 @@ from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
+# Warn each time one session's runner buffer reaches a multiple of this many messages.
+_BUFFER_WARN_DEPTH = 50
 _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="runner-bridge-notify")
 
 # Allow process termination and forwarder cleanup to finish before DELETE proceeds.
@@ -1645,6 +1647,18 @@ def create_runner_app(
     _model_dialog_watchers: set[asyncio.Task[None]] = set()
     _session_message_buffers: dict[str, list[dict[str, Any]]] = {}
     app.state.session_message_buffers = _session_message_buffers
+
+    def _warn_if_buffer_large(conversation_id: str) -> None:
+        # The server caps what it sends; a buffer this deep means messages it can't count.
+        depth = len(_session_message_buffers.get(conversation_id, ()))
+        if depth >= _BUFFER_WARN_DEPTH and depth % _BUFFER_WARN_DEPTH == 0:
+            _logger.warning(
+                "Session %s has %d messages buffered for its next turn",
+                conversation_id,
+                depth,
+                extra={"session_id": conversation_id},
+            )
+
     _claude_prompt_waiters: dict[str, asyncio.Task[None]] = {}
     app.state.claude_prompt_waiters = _claude_prompt_waiters
     # Sessions whose queued Claude message waits for a launcher sign-in.
@@ -8211,6 +8225,7 @@ def create_runner_app(
                         conversation_id,
                         [],
                     ).append(message_body)
+                    _warn_if_buffer_large(conversation_id)
                     if _can_forward and process_manager is not None:
                         try:
                             _hc = await process_manager.get_client(conversation_id, "any")
@@ -8268,6 +8283,7 @@ def create_runner_app(
                         _session_message_buffers.setdefault(conversation_id, []).append(
                             message_body
                         )
+                        _warn_if_buffer_large(conversation_id)
                         _start_claude_prompt_waiter(conversation_id, pending_bridge_dir)
                         _logger.info(
                             "post_session_events: buffering message for pending Claude prompt "
