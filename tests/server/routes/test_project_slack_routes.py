@@ -956,3 +956,17 @@ async def test_an_open_channels_responder_reads_only_its_threads_ticket(
     await client.put(audience, json={"members_only": True}, headers=_as_user(BOB))
     assert await status(tickets) == 200
     assert await status(f"{tickets}/{other['id']}") == 200
+
+
+async def test_a_lead_replies_only_for_its_own_project(multi_user_client, db_uri):
+    """The calling Lead's session names its project, so another project's replies are refused."""
+    client = multi_user_client
+    ours = await _project(client, ALICE, "zz-slack-ours (throwaway)")
+    theirs = await _project(client, ALICE, "zz-slack-theirs (throwaway)")
+    lead = _lead_headers(db_uri, ours, ALICE)
+    reply = {"thread": THREAD, "message": "Hi from the wrong project."}
+
+    refused = await client.post(
+        f"/v1/projects/{theirs['id']}/slack/replies", json=reply, headers=lead
+    )
+    assert refused.status_code == 403, refused.text

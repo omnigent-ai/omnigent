@@ -52,10 +52,13 @@ def project_board_gate(
     *,
     auth_provider: AuthProvider | None,
     write_level: int,
+    reading_posts: tuple[str, ...] = (),
 ) -> Callable[[Request], Awaitable[None]]:
     """A router dependency that applies the rules above to the path's ``project_id``.
 
     It does nothing for a route without a ``project_id``, or for the project's owner.
+
+    :param reading_posts: Route path suffixes whose POST only reads, such as a search.
     """
 
     async def gate(request: Request) -> None:
@@ -72,7 +75,8 @@ def project_board_gate(
         project = (await asyncio.to_thread(projects.get_for_access, [project_id])).get(project_id)
         if project is None or project.user_id == user_id:
             return
-        reading = request.method in _READ_METHODS
+        route_path = getattr(request.scope.get("route"), "path", "")
+        reading = request.method in _READ_METHODS or route_path.endswith(reading_posts)
         if await _factory_runs_for(request, project):
             needed = LEVEL_READ if reading else write_level
             factory = request.app.state.factory

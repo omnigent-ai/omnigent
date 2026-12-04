@@ -21,13 +21,13 @@ import asyncio
 from collections.abc import Callable, Coroutine
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
-from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature
 from omnigent.server.project_memory import (
     ProjectMemoryCaller,
@@ -38,6 +38,7 @@ from omnigent.server.project_memory import (
 )
 from omnigent.server.role_side_chat import project_role_of_session, side_chat_source_id
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes.project_board_access import project_board_gate
 from omnigent.server.session_orchestration import (
     require_bound_source,
     require_private_bound_source,
@@ -67,6 +68,7 @@ from omnigent.stores.memory_store import (
 )
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store.access import can_write
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 
@@ -221,7 +223,20 @@ def create_memory_router(
     :param project_store: Projects; mounts the project memory routes when set.
     :returns: The router.
     """
-    router = APIRouter(route_class=_MemoryRoute)
+    # Project routes gate by Factory's level where Factory runs, and refuse viewers otherwise.
+    router = APIRouter(
+        route_class=_MemoryRoute,
+        dependencies=[
+            Depends(
+                project_board_gate(
+                    project_store,
+                    auth_provider=auth_provider,
+                    write_level=LEVEL_EDIT,
+                    reading_posts=("/memory/search",),
+                )
+            )
+        ],
+    )
 
     def project_root(source: Any) -> Any:
         """The session in *source*'s lineage that is filed in a project, or ``None``.
@@ -353,8 +368,11 @@ def create_memory_router(
                     "An agent's project memory call must come from its session's memory tools",
                     code=ErrorCode.FORBIDDEN,
                 )
-            # Every project role (owner, Manager, member) edits the project today.
-            return ProjectMemoryCaller(project.id, is_agent=False, identity_id=None, may_edit=True)
+            # A viewer (a READ share) reads project memory and writes none of it.
+            role = project_store.role_of(project.id, user_id=user_id)
+            return ProjectMemoryCaller(
+                project.id, is_agent=False, identity_id=None, may_edit=can_write(role)
+            )
         if user_id is not None:
             if permission_store is None:
                 raise OmnigentError(

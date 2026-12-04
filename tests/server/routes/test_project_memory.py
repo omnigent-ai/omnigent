@@ -10,11 +10,19 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.memory_availability import MEMORY_HEADER, PROJECT_MEMORY_HEADER
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, UnifiedAuthProvider
+from omnigent.server.auth import (
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    SharingMode,
+    UnifiedAuthProvider,
+)
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -33,18 +41,13 @@ from tests.stores.fake_hindsight import FakeHindsight
 CAROL = "carol@example.com"
 
 
-@pytest.fixture(params=["sqlalchemy", "hindsight"])
-def memory_app(
-    request: pytest.FixtureRequest,
-    runtime_init: None,
-    db_uri: str,
-    tmp_path: Path,
-    project_agents: SqlAlchemyAgentStore,
+def _memory_app(
+    db_uri: str, tmp_path: Path, project_agents: SqlAlchemyAgentStore, store: str, features: str
 ) -> FastAPI:
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     memory_store = (
         HindsightMemoryStore(FakeHindsight())
-        if request.param == "hindsight"
+        if store == "hindsight"
         else SqlAlchemyMemoryStore(db_uri)
     )
     return create_app(
@@ -57,8 +60,19 @@ def memory_app(
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
         permission_store=SqlAlchemyPermissionStore(db_uri),
         memory_store=memory_store,
-        feature_flags=resolve_feature_flags({FEATURES_ENV_VAR: "memory"}),
+        feature_flags=resolve_feature_flags({FEATURES_ENV_VAR: features}),
     )
+
+
+@pytest.fixture(params=["sqlalchemy", "hindsight"])
+def memory_app(
+    request: pytest.FixtureRequest,
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    project_agents: SqlAlchemyAgentStore,
+) -> FastAPI:
+    return _memory_app(db_uri, tmp_path, project_agents, request.param, "memory")
 
 
 @pytest_asyncio.fixture()
@@ -727,3 +741,146 @@ async def test_a_slack_responder_reads_only_the_shared_area_and_its_roles(client
     )
     assert opened.status_code == 200, opened.text
     assert (await get("/project/stack")).status_code == 403
+
+
+def _share_to_bob(db_uri: str, project_id: str, level: int) -> None:
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(project, BOB, level, actor=ALICE)
+
+
+async def _memory_board(client: httpx.AsyncClient, db_uri: str, *, factory_on: bool) -> str:
+    """Alice's project, with Factory on for it when *factory_on*, and one shared note."""
+    created = await client.post(
+        "/v1/projects", json={"name": "Memory board"}, headers=_as_user(ALICE)
+    )
+    project_id = created.json()["id"]
+    if factory_on:
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=ALICE, changes={"enabled": True}
+        )
+    note = await client.put(
+        f"/v1/projects/{project_id}/memory/entry",
+        json={"path": "/project/notes.md", "content": "Alice's notes"},
+        headers=_as_user(ALICE),
+    )
+    assert note.status_code == 200, note.text
+    return project_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store", ["sqlalchemy", "hindsight"])
+@pytest.mark.parametrize("factory_on", [False, True], ids=["factory-off", "factory-on"])
+async def test_a_viewer_reads_project_memory_and_writes_none(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    project_agents: SqlAlchemyAgentStore,
+    store: str,
+    factory_on: bool,
+) -> None:
+    app = _memory_app(
+        db_uri, tmp_path, project_agents, store, "memory,factory" if factory_on else "memory"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        project_id = await _memory_board(client, db_uri, factory_on=factory_on)
+        base = f"/v1/projects/{project_id}/memory"
+        _share_to_bob(db_uri, project_id, LEVEL_READ)
+
+        read = await client.get(
+            f"{base}/entry", params={"path": "/project/notes.md"}, headers=_as_user(BOB)
+        )
+        assert read.status_code == 200 and read.json()["content"] == "Alice's notes"
+        # A search reads, so a viewer isn't refused; the SQL backend has no search at all.
+        searched = await client.post(
+            f"{base}/search", json={"query": "notes"}, headers=_as_user(BOB)
+        )
+        assert searched.status_code == (200 if store == "hindsight" else 404), searched.text
+        for path in ("/project/notes.md", "/identities/orchestrator/working-state.md"):
+            written = await client.put(
+                f"{base}/entry",
+                json={"path": path, "content": "Bob was here"},
+                headers=_as_user(BOB),
+            )
+            assert written.status_code == 403, written.text
+        deleted = await client.delete(
+            f"{base}/entry", params={"path": "/project/notes.md"}, headers=_as_user(BOB)
+        )
+        assert deleted.status_code == 403, deleted.text
+
+        kept = await client.get(
+            f"{base}/entry", params={"path": "/project/notes.md"}, headers=_as_user(ALICE)
+        )
+        assert kept.json()["content"] == "Alice's notes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store", ["sqlalchemy", "hindsight"])
+@pytest.mark.parametrize("factory_on", [False, True], ids=["factory-off", "factory-on"])
+async def test_an_editor_writes_and_deletes_project_memory(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    project_agents: SqlAlchemyAgentStore,
+    store: str,
+    factory_on: bool,
+) -> None:
+    app = _memory_app(
+        db_uri, tmp_path, project_agents, store, "memory,factory" if factory_on else "memory"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        project_id = await _memory_board(client, db_uri, factory_on=factory_on)
+        base = f"/v1/projects/{project_id}/memory"
+        _share_to_bob(db_uri, project_id, LEVEL_EDIT)
+
+        written = await client.put(
+            f"{base}/entry",
+            json={"path": "/project/notes.md", "content": "Bob's edit"},
+            headers=_as_user(BOB),
+        )
+        assert written.status_code == 200, written.text
+        deleted = await client.delete(
+            f"{base}/entry", params={"path": "/project/notes.md"}, headers=_as_user(BOB)
+        )
+        assert deleted.status_code == 200 and deleted.json()["deleted"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store", ["sqlalchemy", "hindsight"])
+async def test_a_read_only_sharing_mode_refuses_an_editors_memory_writes_on_a_factory_board(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    project_agents: SqlAlchemyAgentStore,
+    store: str,
+) -> None:
+    app = _memory_app(db_uri, tmp_path, project_agents, store, "memory,factory")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        project_id = await _memory_board(client, db_uri, factory_on=True)
+        base = f"/v1/projects/{project_id}/memory"
+        _share_to_bob(db_uri, project_id, LEVEL_EDIT)
+        written = await client.put(
+            f"{base}/entry",
+            json={"path": "/project/notes.md", "content": "Bob's edit"},
+            headers=_as_user(BOB),
+        )
+        assert written.status_code == 200, written.text
+
+        # Read-only caps Bob's EDIT share to READ on Factory's side, so his writes stop.
+        app.state.factory_sharing_mode = lambda: SharingMode.READ_ONLY
+        refused = await client.put(
+            f"{base}/entry",
+            json={"path": "/project/notes.md", "content": "Again"},
+            headers=_as_user(BOB),
+        )
+        assert refused.status_code == 403, refused.text
+        read = await client.get(
+            f"{base}/entry", params={"path": "/project/notes.md"}, headers=_as_user(BOB)
+        )
+        assert read.status_code == 200 and read.json()["content"] == "Bob's edit"
