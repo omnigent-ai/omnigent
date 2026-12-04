@@ -11,6 +11,7 @@ from omnigent.server.routes.usage import (
     _session_cost,
     _session_models,
 )
+from omnigent.stores.conversation_store import ASSISTANT_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -216,6 +217,30 @@ def test_build_usage_report_sessions_detail(
         "claude-opus-4-8": 6.02,
         "system.ai.claude-opus-4-8[1m]": 13.58,
     }
+
+
+def test_build_usage_report_counts_otto_in_the_totals_but_lists_no_otto_session(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    now = 1_700_000_000
+    plain = _add_session(store, monkeypatch, ts=now - 3600, cost=1.0, by_model={}, title="plain")
+    # The newest session is Otto's, and the second is one a rollover replaced, which
+    # keeps its label.
+    otto = _add_session(store, monkeypatch, ts=now - 60, cost=2.0, by_model={}, title="Otto")
+    former = _add_session(store, monkeypatch, ts=now - 120, cost=4.0, by_model={}, title="Otto")
+    for session_id in (otto, former):
+        store.set_labels(session_id, {ASSISTANT_LABEL_KEY: RESERVED_USER_LOCAL}, server_owned=True)
+    # Spend is recorded per person per day, whichever session made it.
+    today = "2023-11-14"
+    store.add_daily_cost(RESERVED_USER_LOCAL, today, 7.0)
+
+    monkeypatch.setattr("omnigent.db.utils.now_epoch", lambda: now)
+    report = _build_usage_report(store, None)
+
+    assert [session.id for session in report.sessions] == [plain]
+    assert (report.cost_today, report.total_cost_usd) == (7.0, 7.0)
 
 
 def test_build_usage_report_empty(db_uri: str) -> None:

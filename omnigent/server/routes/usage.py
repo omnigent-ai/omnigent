@@ -21,6 +21,7 @@ from omnigent.server.routes._sessions.helpers import (
 )
 from omnigent.server.schemas import DailyCost, SessionUsage, UsageReport
 from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import ASSISTANT_LABEL_KEY
 
 # The daily rollup floor for an "all-time" sum: earlier than any real row, so
 # ``sum_daily_cost`` with this lower bound totals every recorded day.
@@ -138,7 +139,9 @@ def _build_usage_report(
     The per-session detail is a separate view over each top-level session's
     cumulative ``session_usage`` (rolled up across its sub-agent subtree via
     :func:`load_session_usage_and_tree`), newest activity first, carrying the
-    authoritative session cost and the per-model breakdown.
+    authoritative session cost and the per-model breakdown. It leaves out the
+    person's assistant (Otto) sessions, which are hidden like they are from
+    session lists, while the summary still counts their spend.
 
     :param conversation_store: Store to read the rollup and sessions from.
     :param user_id: The caller / ACL scope. ``None`` in single-user mode maps
@@ -172,7 +175,9 @@ def _build_usage_report(
             sort_by="updated_at",
         )
         for conv in page.data:
-            if conv.agent_id is None:
+            # Otto's sessions, current or replaced, aren't the person's sessions to list.
+            # Their spend still counts in the totals, which come from the daily rollup.
+            if conv.agent_id is None or ASSISTANT_LABEL_KEY in (conv.labels or {}):
                 continue
             # The list page already holds each row, so pass its root to skip
             # re-reading the same conversation once per listed session. Sums and

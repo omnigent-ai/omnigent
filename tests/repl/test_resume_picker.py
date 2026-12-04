@@ -1688,3 +1688,48 @@ async def test_wrapper_label_picker_persistent_429_raises_typed_error(
         )
     # Initial attempt + one retry per configured delay, then give up.
     assert client.sessions.calls == 3
+
+
+async def test_neither_resume_nor_continue_offers_a_persons_otto_session(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """Otto's session is the person's newest, yet only their ordinary session is offered."""
+    import io
+
+    import httpx
+    from omnigent_client import OmnigentClient
+
+    from omnigent.chat import _resolve_latest_conversation_id_async
+    from omnigent.server.assistant_sessions import ASSISTANT_AGENT_ID
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests.server.assistant_support import build_app, fake_session_create, person
+
+    alice = "alice@example.com"
+    app = build_app(db_uri, tmp_path)
+    fake_session_create(app, created=[])
+    # The ordinary session runs Otto's agent too, so ``--continue`` can't tell them apart
+    # by agent name.
+    plain = app.state.test_conversations.create_conversation(
+        title="A normal session", agent_id=ASSISTANT_AGENT_ID
+    )
+    SqlAlchemyPermissionStore(db_uri).ensure_user(alice)
+    SqlAlchemyPermissionStore(db_uri).grant(alice, plain.id, LEVEL_OWNER)
+    async with person(app, alice) as browser:
+        otto = (await browser.get("/v1/assistant")).json()["session_id"]
+    assert otto is not None
+
+    async with OmnigentClient(
+        "http://test",
+        headers={"X-Forwarded-Email": alice},
+        transport=httpx.ASGITransport(app=app),
+    ) as client:
+        out = io.StringIO()
+        picked = await pick_conversation_cross_agent_from_sdk(
+            client, out=out, in_=io.StringIO("1\n")
+        )
+        latest = await _resolve_latest_conversation_id_async(client=client, agent_name="assistant")
+
+    assert picked == plain.id
+    assert "Otto" not in out.getvalue()
+    assert latest == plain.id
