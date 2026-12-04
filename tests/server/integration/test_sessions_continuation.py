@@ -863,32 +863,6 @@ async def test_continuation_keeps_the_original_sharing(
     )
 
 
-@pytest.mark.parametrize("factory_app", [True], indirect=True)
-@pytest.mark.parametrize("command", COMMANDS)
-async def test_a_capped_session_continues_with_its_cap(
-    factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    command: str,
-) -> None:
-    """A continuation replaces its session and keeps the session's level cap."""
-    _app, client, live_runner = factory_app
-    resolve_harness_as(monkeypatch, "claude-sdk")
-    store = SqlAlchemyConversationStore(db_uri)
-    source_id = await create_placed_session(client, store)
-    # Written as the server's capped create writes it.
-    store.set_labels(source_id, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
-
-    continued = await continue_session(client, store, source_id, command)
-
-    assert continued.is_success, continued.text
-    new_id = continued.json()["session_id"]
-    assert store.get_labels(new_id, (_TURN_LEVEL_CAP_LABEL,)) == {
-        _TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)
-    }
-    assert live_runner.superseded == [(source_id, new_id, command)]
-
-
 @pytest.mark.parametrize("command", COMMANDS)
 async def test_a_session_whose_cap_cant_be_read_doesnt_continue(
     factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
@@ -953,13 +927,22 @@ async def factory_app(
 
 
 @pytest.mark.parametrize("command", COMMANDS)
-@pytest.mark.parametrize("cap", [None, LEVEL_EDIT], ids=["uncapped", "editor"])
-async def test_a_runner_continuation_keeps_its_cap_configuration_and_tools(
+@pytest.mark.parametrize(
+    ("factory_app", "caller", "cap"),
+    [
+        pytest.param(True, "person", LEVEL_EDIT, id="person-editor"),
+        pytest.param(False, "runner", LEVEL_EDIT, id="runner-editor"),
+        pytest.param(False, "runner", None, id="runner-uncapped"),
+    ],
+    indirect=["factory_app"],
+)
+async def test_a_continuation_keeps_its_cap_configuration_and_tools(
     factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
     cap: int | None,
+    caller: str,
 ) -> None:
     """A continuation replaces its session, so it keeps the session's cap and what the
     session runs with: its agent and harness, its model settings and launch arguments,
@@ -968,23 +951,25 @@ async def test_a_runner_continuation_keeps_its_cap_configuration_and_tools(
     resolve_harness_as(monkeypatch, "claude-sdk")
     store = SqlAlchemyConversationStore(db_uri)
     token = f"runner-{uuid.uuid4().hex}"
-    runner_id = token_bound_runner_id(token)
-    register_test_runner(app, runner_id, capabilities=[CAP_MCP_REGISTRY] if cap else [])
+    runner_id = token_bound_runner_id(token) if caller == "runner" else _RUNNER_ID
+    if caller == "runner":
+        register_test_runner(app, runner_id, capabilities=[CAP_MCP_REGISTRY] if cap else [])
     try:
         source_id = await create_placed_session(client, store, runner_id=runner_id)
         tool_labels = {}
-        if cap is not None:
+        if caller == "runner" and cap is not None:
             store.update_conversation(source_id, harness_override="claude-sdk")
             tool_labels = {
                 FACTORY_MCP_SELECTION: "1",
                 f"{MCP_SELECTION_PREFIX}github": "1",
                 BROWSER_AGENT_TOOLS_LABEL: "on",
             }
+        if cap is not None:
             # Written as the server's capped create writes them.
             store.set_labels(source_id, {**tool_labels, _TURN_LEVEL_CAP_LABEL: str(cap)})
         source = store.get_conversation(source_id)
         assert source is not None
-        runner = {RUNNER_TUNNEL_TOKEN_HEADER: token}
+        runner = {RUNNER_TUNNEL_TOKEN_HEADER: token} if caller == "runner" else {}
         continued = await continue_session(client, store, source_id, command, headers=runner)
 
         assert continued.status_code == (202 if command == "clear" else 200), continued.text
@@ -1010,8 +995,14 @@ async def test_a_runner_continuation_keeps_its_cap_configuration_and_tools(
             source.terminal_launch_args,
         )
         assert new.runner_id == runner_id
+        assert (new.host_id, new.workspace, new.git_branch) == (
+            source.host_id,
+            source.workspace,
+            source.git_branch,
+        )
     finally:
-        app.state.tunnel_registry.deregister(runner_id)
+        if caller == "runner":
+            app.state.tunnel_registry.deregister(runner_id)
 
 
 @pytest.mark.parametrize("factory_app", [True], indirect=True)
