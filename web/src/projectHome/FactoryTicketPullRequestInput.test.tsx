@@ -44,3 +44,41 @@ it("shows a restored URL and locks both editing and removal while the parent pos
   expect(screen.getByRole("button", { name: "Remove pull request" })).toBeDisabled();
   expect(change).not.toHaveBeenCalled();
 });
+
+it("blocks implicit Enter submission while keeping the comment's command shortcut", () => {
+  const submit = vi.fn((event: React.FormEvent) => event.preventDefault());
+  render(
+    <form onSubmit={submit}>
+      <FactoryTicketPullRequestInput
+        value="https://github.com/example/repo/pull/7"
+        onChange={() => undefined}
+      />
+      <button type="submit">Comment</button>
+    </form>,
+  );
+  const input = screen.getByRole("textbox", { name: "Pull request URL" });
+  expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(false);
+  expect(submit).not.toHaveBeenCalled();
+  fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+
+it.each([{ isComposing: true }, { keyCode: 229 }])(
+  "lets IME Enter finish composition without invoking the shortcut: %o",
+  (composition) => {
+    const submit = vi.fn((event: React.FormEvent) => event.preventDefault());
+    render(
+      <form onSubmit={submit}>
+        <FactoryTicketPullRequestInput value="draft" onChange={() => undefined} />
+      </form>,
+    );
+    expect(
+      fireEvent.keyDown(screen.getByRole("textbox"), {
+        key: "Enter",
+        ctrlKey: true,
+        ...composition,
+      }),
+    ).toBe(true);
+    expect(submit).not.toHaveBeenCalled();
+  },
+);

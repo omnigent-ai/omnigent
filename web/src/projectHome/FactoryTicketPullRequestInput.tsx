@@ -2,6 +2,7 @@ import { useId, useRef, useState } from "react";
 import { GitPullRequestIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { submitOnCommandEnter } from "./factoryFormKeys";
 
 /** The parent keeps the URL with the comment draft and submits both together. */
@@ -49,7 +50,10 @@ export function FactoryTicketPullRequestInput({
             value={value}
             disabled={disabled}
             onChange={(event) => onChange(event.target.value)}
-            onKeyDown={submitOnCommandEnter}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !isImeCompositionKeyEvent(event)) event.preventDefault();
+              submitOnCommandEnter(event);
+            }}
           />
           <Button
             type="button"
