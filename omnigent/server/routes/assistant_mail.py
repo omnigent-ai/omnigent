@@ -207,7 +207,8 @@ def create_assistant_mail_router(
                 required=True,
             )
         )
-        assert source_id is not None
+        if source_id is None:
+            raise OmnigentError(f"{action} require a source session", code=ErrorCode.FORBIDDEN)
         sessions = assistant_sessions(request.app)
         if await asyncio.to_thread(sessions.owner_of, source_id) != owner:
             raise OmnigentError(

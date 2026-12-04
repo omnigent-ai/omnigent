@@ -150,3 +150,45 @@ def test_downgrade_drops_the_tables_and_upgrade_restores_them(tmp_path: Path) ->
 
     engine.dispose()
     clear_engine_cache()
+
+
+def _sqlite_indexes(engine: Engine, table: str) -> set[str]:
+    with engine.connect() as conn:
+        rows = conn.execute(
+            sa.text("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = :table"),
+            {"table": table},
+        )
+        return {name for (name,) in rows}
+
+
+def test_a_run_interrupted_part_way_succeeds_when_retried(tmp_path: Path) -> None:
+    uri = f"sqlite:///{tmp_path / 'retry.db'}"
+    engine = get_or_create_engine(uri)
+    config = _build_alembic_config(uri)
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, _PREVIOUS)
+    # The first run created one table and stopped, before recording its revision.
+    SqlAssistantMailbox.__table__.create(engine)
+
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.upgrade(config, _REVISION)
+    assert set(_TABLES) <= set(sa.inspect(engine).get_table_names())
+    assert {
+        "ix_assistant_mail_unread",
+        "ix_assistant_mail_counterpart",
+        "ix_assistant_mail_reply_due",
+        "uq_assistant_mail_dedupe_key",
+    } <= _sqlite_indexes(engine, "assistant_mail")
+
+    # A downgrade that stopped after dropping an index finishes on the next run too.
+    with engine.begin() as conn:
+        conn.execute(sa.text("DROP INDEX ix_assistant_mail_unread"))
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, _PREVIOUS)
+    assert not set(_TABLES) & set(sa.inspect(engine).get_table_names())
+
+    engine.dispose()
+    clear_engine_cache()
