@@ -198,7 +198,6 @@ def test_opening_from_spaces_after_another_view_does_not_wait_on_the_link(
 
     # Another view, then back to the space from the list: its session is cached and lists it.
     _go_to_session(page, f"/c/{other_session}")
-    page.wait_for_timeout(800)
     again = _open_from_list_timed(page, space_id, session_id, open_from_list)
     assert again.navigated_ms is not None and again.content_on_screen_ms is not None
     # The session opens without waiting for the link: the link answers after the session opened.
