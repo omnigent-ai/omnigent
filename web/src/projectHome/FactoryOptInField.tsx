@@ -11,6 +11,45 @@ import {
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 
+/** The shared owner-only control; creation saves the choice after the project exists. */
+export function FactoryOptInControl({
+  owner,
+  checked,
+  disabled,
+  onCheckedChange,
+  saveImmediately = true,
+}: {
+  owner: boolean;
+  checked: boolean;
+  disabled?: boolean;
+  onCheckedChange: (enabled: boolean) => void;
+  saveImmediately?: boolean;
+}) {
+  if (!owner) return null;
+  return (
+    <div className="flex flex-col gap-1 text-sm">
+      <div className="flex items-center justify-between gap-3">
+        <span>Factory</span>
+        <Switch
+          aria-label="Factory"
+          checked={checked}
+          disabled={disabled}
+          onCheckedChange={onCheckedChange}
+        />
+      </div>
+      <p className="text-muted-foreground">
+        A ticket board and a team of roles whose sessions run as you. Turning it off hides them and
+        keeps their data.{" "}
+        {saveImmediately
+          ? "Changes save immediately, independently of the project settings form."
+          : checked
+            ? "Factory will be turned on after the project is created."
+            : "Factory will stay off after the project is created."}
+      </p>
+    </div>
+  );
+}
+
 /** Mount the Factory request only for the owner while their personal rollout is enabled. */
 export function FactoryOptInField({ projectId }: { projectId: string }) {
   const featureOn = isFeatureEnabled(useServerInfo(), "factory");
@@ -35,19 +74,12 @@ function OwnerFactorySwitch({ projectId }: { projectId: string }) {
   });
   return (
     <div className="flex flex-col gap-1 text-sm">
-      <div className="flex items-center justify-between gap-3">
-        <span>Factory</span>
-        <Switch
-          aria-label="Factory"
-          checked={settings.data?.enabled === true}
-          disabled={settings.isPending || settings.isError || toggle.isPending}
-          onCheckedChange={(enabled) => toggle.mutate(enabled)}
-        />
-      </div>
-      <p className="text-muted-foreground">
-        A ticket board and a team of roles whose sessions run as you. Turning it off hides them and
-        keeps their data. Changes save immediately, independently of the project settings form.
-      </p>
+      <FactoryOptInControl
+        owner
+        checked={settings.data?.enabled === true}
+        disabled={settings.isPending || settings.isError || toggle.isPending}
+        onCheckedChange={(enabled) => toggle.mutate(enabled)}
+      />
       {settings.isError && (
         <Button type="button" size="sm" variant="outline" onClick={() => void settings.refetch()}>
           Try again
