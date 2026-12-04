@@ -844,7 +844,7 @@ describe("Factory project insights", () => {
                 200,
                 {
                   ...telemetry,
-                  counts: {},
+                  counts: { "future.event": 1 },
                   reasons: partial ? ["lossy_collection", partial] : ["lossy_collection"],
                 },
               ]
@@ -853,7 +853,7 @@ describe("Factory project insights", () => {
       renderHome(true);
       fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
       await screen.findByRole("region", { name: "Work started" });
-      expect(screen.queryByText("No activity recorded in this window.") !== null).toBe(
+      expect(screen.queryByText("No activity recorded for these metrics.") !== null).toBe(
         partial === undefined,
       );
       const dialog = screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" });
@@ -873,7 +873,7 @@ describe("Factory project insights", () => {
     "hides cached insights after %s and permits retry of service errors",
     async (status) => {
       let failed = false;
-      serve({
+      const recorded = serve({
         owned: true,
         level: LEVEL_MANAGE,
         betaAvailable: true,
@@ -899,6 +899,21 @@ describe("Factory project insights", () => {
           screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
         ).toBeNull();
         expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull();
+        const reads = recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
+        failed = false;
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: ["factory", PROJECT_ID] });
+        });
+        expect(recorded.filter(({ path }) => path.startsWith(telemetryPath))).toHaveLength(reads);
+        await act(async () => {
+          client.setQueryData(factoryKeys.telemetry(PROJECT_ID, 7), telemetry);
+        });
+        const button = await screen.findByRole("button", { name: "Insights · Beta" });
+        expect(
+          screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
+        ).toBeNull();
+        fireEvent.click(button);
+        await screen.findByRole("region", { name: "Work started" });
       } else {
         expect(screen.getByText("Insights unavailable")).toBeInTheDocument();
         failed = false;

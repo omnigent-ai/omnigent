@@ -53,14 +53,68 @@ export function FactoryProjectInsights({ projectId }: { projectId: string }) {
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  // Refused refreshes also discard previously shown metrics from the view.
-  if (telemetry.error instanceof ApiError && [401, 403, 404].includes(telemetry.error.status))
-    return null;
+  const denied =
+    telemetry.error instanceof ApiError && [401, 403, 404].includes(telemetry.error.status);
+  // Keep a restored permission or cache refresh from reopening a refused dialog.
+  if (open && denied) setOpen(false);
+  if (denied) return null;
   const data = telemetry.data;
   const empty =
     data &&
-    Object.values(data.counts).every((count) => count === 0) &&
+    GROUPS.every(({ metrics }) => metrics.every(([key]) => (data.counts[key] ?? 0) === 0)) &&
     !data.reasons.some((reason) => ["unreadable_events", "scan_limit"].includes(reason));
+  function renderBody() {
+    if (telemetry.isPending) return <p role="status">Loading insights…</p>;
+    if (telemetry.isError)
+      return (
+        <div className="flex items-center gap-2">
+          <p role="status">Insights unavailable</p>
+          <Button variant="outline" size="sm" onClick={() => void telemetry.refetch()}>
+            Retry insights
+          </Button>
+        </div>
+      );
+    if (!data) return null;
+    return (
+      <>
+        <p className="text-xs text-muted-foreground">
+          {formatUtcDay(data.first_day)} to {formatUtcDay(data.last_day)} UTC
+        </p>
+        {empty && <p className="text-sm">No activity recorded for these metrics.</p>}
+        <div className="grid gap-3 sm:grid-cols-2">
+          {GROUPS.map(({ title, metrics }) => (
+            <section key={title} aria-label={title} className="rounded-lg border p-3">
+              <h3 className="mb-3 text-sm font-medium">{title}</h3>
+              <dl className="space-y-2">
+                {metrics.map(([key, label]) => (
+                  <div key={key} className="flex items-center justify-between gap-3 text-sm">
+                    <dt className="text-muted-foreground">{label}</dt>
+                    <dd className="tabular-nums">{(data.counts[key] ?? 0).toLocaleString()}</dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
+          ))}
+        </div>
+        {data.approximate && (
+          <p className="text-xs text-muted-foreground">
+            Approximate counts of collected events; some activity may be missing. These are not an
+            audit log, unique people, or measures of completed work.
+          </p>
+        )}
+        {data.reasons.includes("unreadable_events") && (
+          <p className="text-xs text-muted-foreground">
+            Some recorded activity could not be read and is excluded.
+          </p>
+        )}
+        {data.reasons.includes("scan_limit") && (
+          <p className="text-xs text-muted-foreground">
+            The read limit was reached; some activity is not included.
+          </p>
+        )}
+      </>
+    );
+  }
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -75,58 +129,7 @@ export function FactoryProjectInsights({ projectId }: { projectId: string }) {
             Recorded activity in this project, including today (UTC).
           </DialogDescription>
         </DialogHeader>
-        {telemetry.isPending ? (
-          <p role="status">Loading insights…</p>
-        ) : telemetry.isError ? (
-          <div className="flex items-center gap-2">
-            <p role="status">Insights unavailable</p>
-            <Button variant="outline" size="sm" onClick={() => void telemetry.refetch()}>
-              Retry insights
-            </Button>
-          </div>
-        ) : (
-          data && (
-            <>
-              <p className="text-xs text-muted-foreground">
-                {formatUtcDay(data.first_day)} to {formatUtcDay(data.last_day)} UTC
-              </p>
-              {empty && <p className="text-sm">No activity recorded in this window.</p>}
-              <div className="grid gap-3 sm:grid-cols-2">
-                {GROUPS.map(({ title, metrics }) => (
-                  <section key={title} aria-label={title} className="rounded-lg border p-3">
-                    <h3 className="mb-3 text-sm font-medium">{title}</h3>
-                    <dl className="space-y-2">
-                      {metrics.map(([key, label]) => (
-                        <div key={key} className="flex items-center justify-between gap-3 text-sm">
-                          <dt className="text-muted-foreground">{label}</dt>
-                          <dd className="tabular-nums">
-                            {(data.counts[key] ?? 0).toLocaleString()}
-                          </dd>
-                        </div>
-                      ))}
-                    </dl>
-                  </section>
-                ))}
-              </div>
-              {data.approximate && (
-                <p className="text-xs text-muted-foreground">
-                  Approximate counts of collected events; some activity may be missing. These are
-                  not an audit log, unique people, or measures of completed work.
-                </p>
-              )}
-              {data.reasons.includes("unreadable_events") && (
-                <p className="text-xs text-muted-foreground">
-                  Some recorded activity could not be read and is excluded.
-                </p>
-              )}
-              {data.reasons.includes("scan_limit") && (
-                <p className="text-xs text-muted-foreground">
-                  The read limit was reached; some activity is not included.
-                </p>
-              )}
-            </>
-          )
-        )}
+        {renderBody()}
       </DialogContent>
     </Dialog>
   );
