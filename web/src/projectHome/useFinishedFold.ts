@@ -11,9 +11,10 @@ export interface FinishedFold {
   folded: boolean;
   /** Opens Finished, then focuses the control that folds it again. */
   open: () => void;
-  /** Folds Finished, then focuses the control that opens it. */
-  close: () => void;
-  /** The fold control for *stage*: the first end stage's, while there's more than one. */
+  /**
+   * The fold control for *stage*: the first end stage's, while there's more than one. It folds
+   * Finished, then focuses the control that opens it.
+   */
   foldControlFor: (stage: FactoryStage) => (() => void) | undefined;
   /** Holds both controls, so focus can follow from one to the other. */
   scope: RefObject<HTMLDivElement | null>;
@@ -52,7 +53,6 @@ export function useFinishedFold({
     expanded,
     folded: foldable && !expanded && !holdOpen,
     open: () => toggle(true),
-    close,
     foldControlFor: (stage) => (foldable && stage === ends[0] ? close : undefined),
     scope,
   };

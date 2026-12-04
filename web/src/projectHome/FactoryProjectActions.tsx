@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import { ChevronDownIcon, MessageCirclePlusIcon, PlusIcon } from "lucide-react";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -24,14 +24,14 @@ import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { PROJECT_PANEL_CHAT_PARAM, PROJECT_PANEL_TICKET_PARAM } from "./projectHomeNavigation";
 
-export function FactoryProjectActions({
+/** Owns a New ticket draft and write while triggers beneath it can come and go. */
+export function FactoryNewTicketDialog({
   projectId,
-  onNewSession,
+  children,
 }: {
   projectId: string;
-  onNewSession?: () => void;
+  children: ReactNode;
 }) {
-  const openingSession = useRef(false);
   const formId = useId();
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState({ title: "", description: "" });
@@ -82,51 +82,7 @@ export function FactoryProjectActions({
         if (!next) file.reset();
       }}
     >
-      <DropdownMenu>
-        <ButtonGroup aria-label="Create in this project">
-          <DialogTrigger asChild>
-            <Button>
-              <PlusIcon /> New ticket
-            </Button>
-          </DialogTrigger>
-          {onNewSession && (
-            <DropdownMenuTrigger asChild>
-              <Button
-                size="icon"
-                aria-label="More create options"
-                className="w-8 border-l! border-primary-cta-foreground/25!"
-              >
-                <ChevronDownIcon />
-              </Button>
-            </DropdownMenuTrigger>
-          )}
-        </ButtonGroup>
-        {onNewSession && (
-          <DropdownMenuContent
-            align="end"
-            className="min-w-0 rounded-lg border-0! bg-transparent! p-0 shadow-none"
-            onCloseAutoFocus={(event) => {
-              if (openingSession.current) {
-                event.preventDefault();
-                openingSession.current = false;
-                onNewSession();
-              }
-            }}
-          >
-            <DropdownMenuItem
-              className={cn(
-                buttonVariants(),
-                "w-full justify-start text-primary-cta-foreground hover:bg-primary-cta/80 focus:bg-primary-cta/80 focus:text-primary-cta-foreground dark:focus:bg-primary-cta/80 [&_svg]:text-current",
-              )}
-              onSelect={() => {
-                openingSession.current = true;
-              }}
-            >
-              <MessageCirclePlusIcon /> New session
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        )}
-      </DropdownMenu>
+      {children}
       <DialogContent>
         <form onSubmit={submit} className="flex flex-col gap-3">
           <DialogHeader>
@@ -178,5 +134,79 @@ export function FactoryProjectActions({
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** Opens the enclosing New ticket dialog without owning its draft. */
+export function FactoryNewTicketTrigger({
+  appearance = "primary",
+}: {
+  appearance?: "primary" | "lane";
+}) {
+  return (
+    <DialogTrigger asChild>
+      <Button
+        variant={appearance === "lane" ? "ghost" : "default"}
+        size={appearance === "lane" ? "sm" : "default"}
+        className={cn(appearance === "lane" && "justify-start text-muted-foreground")}
+      >
+        <PlusIcon /> New ticket
+      </Button>
+    </DialogTrigger>
+  );
+}
+
+export function FactoryProjectActions({
+  projectId,
+  onNewSession,
+}: {
+  projectId: string;
+  onNewSession?: () => void;
+}) {
+  const openingSession = useRef(false);
+  return (
+    <FactoryNewTicketDialog projectId={projectId}>
+      <DropdownMenu>
+        <ButtonGroup aria-label="Create in this project">
+          <FactoryNewTicketTrigger />
+          {onNewSession && (
+            <DropdownMenuTrigger asChild>
+              <Button
+                size="icon"
+                aria-label="More create options"
+                className="w-8 border-l! border-primary-cta-foreground/25!"
+              >
+                <ChevronDownIcon />
+              </Button>
+            </DropdownMenuTrigger>
+          )}
+        </ButtonGroup>
+        {onNewSession && (
+          <DropdownMenuContent
+            align="end"
+            className="min-w-0 rounded-lg border-0! bg-transparent! p-0 shadow-none"
+            onCloseAutoFocus={(event) => {
+              if (openingSession.current) {
+                event.preventDefault();
+                openingSession.current = false;
+                onNewSession();
+              }
+            }}
+          >
+            <DropdownMenuItem
+              className={cn(
+                buttonVariants(),
+                "w-full justify-start text-primary-cta-foreground hover:bg-primary-cta/80 focus:bg-primary-cta/80 focus:text-primary-cta-foreground dark:focus:bg-primary-cta/80 [&_svg]:text-current",
+              )}
+              onSelect={() => {
+                openingSession.current = true;
+              }}
+            >
+              <MessageCirclePlusIcon /> New session
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        )}
+      </DropdownMenu>
+    </FactoryNewTicketDialog>
   );
 }

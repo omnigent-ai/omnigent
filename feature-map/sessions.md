@@ -44,7 +44,9 @@ the header menu), and each place is a separate entry point.
 - `custom-order`: with `sidebar_grouping_ui` (on by default), drop one of your sessions onto
   another row of the same list, project or group (or use Move up/down) to switch
   Ordering to Custom. Positions are saved on this device and new sessions appear
-  above them; a drop on another project's row still files the session there.
+  above them, except that, best effort, a fork made in this tab is saved right
+  below its source when the same list, project or group shows both; a drop on
+  another project's row still files the session there.
 - `rename`: from the row, the header menu, the header title, or Cmd/Ctrl+Alt+R
   on desktop; long titles are limited.
 - `title-instructions`: Settings → General → Sessions → **Title instructions**
@@ -1246,7 +1248,11 @@ feature overrides cannot enable unavailable ticket routes.
   drag have web unit coverage in `web/src/shell/Sidebar.pinReorder.test.tsx`. No
   test drives a touch drag: in a narrow window open the drawer, press and hold a
   row, drop it on another row of its list, and expect the new order without the
-  session opening.
+  session opening. A fork's slot below its source has web unit coverage only:
+  `web/src/shell/sidebarNav.test.ts` (lists, groups and nests) and
+  `web/src/shell/Sidebar.test.tsx` (a Custom-order folder, including a fork
+  listed before its source is remembered and one listed with a cutoff-second
+  session, and Updated left unchanged).
 - **`title-instructions`:**
   `tests/e2e_ui/sessions/test_session_title_instructions_setting.py` saves and
   clears the field in the browser, then checks the next Claude SDK session's

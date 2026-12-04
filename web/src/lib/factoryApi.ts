@@ -145,6 +145,16 @@ export interface Ticket {
   completed_at?: number | null;
 }
 
+/** Where the search matched, with server-truncated context for description hits. */
+export interface TicketSearchMatch {
+  field: "title" | "description";
+  snippet: string;
+}
+
+export interface TicketSearchResult extends Ticket {
+  match: TicketSearchMatch;
+}
+
 export interface TicketEvent {
   id: string;
   position: number;
@@ -230,11 +240,13 @@ export interface TicketEdit {
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
 export const factoryKeys = {
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
+  optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
   telemetry: (projectId: string, days: number) =>
     ["factory", projectId, "telemetry", days] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
+  slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
   /** The ticket's linked pull requests, under its `ticket` key. */
@@ -246,6 +258,22 @@ export const factoryKeys = {
   /** Every ticket's query, as a prefix of each `ticket` key. */
   tickets: (projectId: string) => ["factory", projectId, "ticket"] as const,
 };
+
+/** One owner-managed Slack channel link for a Factory project. */
+export interface SlackLink {
+  id: string;
+  channel_id: string;
+  team_id: string | null;
+  channel_name: string | null;
+  linked_by: string | null;
+  linked_at: number;
+}
+
+export interface SlackLinkInput {
+  channel_id: string;
+  team_id?: string;
+  channel_name?: string;
+}
 
 /** A refused write, said plainly: the server stays the judge of who may do what. */
 export function writeErrorMessage(error: unknown): string {
@@ -302,6 +330,39 @@ export function getFactorySpend(projectId: string, days: number): Promise<Factor
 
 export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
   return request(projectPath(projectId, `/telemetry${query({ days })}`));
+}
+
+/** The owner's opt-in state; an off or unavailable Factory project reads as absent. */
+export async function getFactoryOptInSettings(projectId: string): Promise<FactorySettings | null> {
+  try {
+    return await getFactorySettings(projectId);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }
+}
+
+/** One page of Slack channels linked to a Factory project (owner only). */
+export function listSlackLinks(
+  projectId: string,
+  after: string | null = null,
+): Promise<Page<SlackLink>> {
+  return request(projectPath(projectId, `/slack/links${query({ after, limit: PAGE })}`));
+}
+
+/** Link a Slack channel to a Factory project (owner only). */
+export function linkSlackChannel(projectId: string, link: SlackLinkInput): Promise<SlackLink> {
+  return send(projectPath(projectId, "/slack/links"), "POST", link);
+}
+
+/** Unlink a Slack channel from a Factory project (owner only). */
+export function unlinkSlackChannel(
+  projectId: string,
+  linkId: string,
+): Promise<{ id: string; deleted: boolean }> {
+  return request(projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}`), {
+    method: "DELETE",
+  });
 }
 
 export function getTicketSummary(projectId: string): Promise<{ stages: StageCount[] }> {
@@ -387,8 +448,9 @@ export function searchTickets(
   projectId: string,
   q: string,
   after: string | null,
-): Promise<Page<Ticket>> {
-  return request(projectPath(projectId, `/tickets/search${query({ q, after })}`));
+  signal?: AbortSignal,
+): Promise<Page<TicketSearchResult>> {
+  return request(projectPath(projectId, `/tickets/search${query({ q, after })}`), { signal });
 }
 
 export function getTicket(projectId: string, ticketId: string): Promise<Ticket> {

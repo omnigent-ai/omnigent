@@ -73,6 +73,7 @@ class _Run:
         self._deadline = monotonic() + pacing.budget_seconds
         self.stopped = False
         self.deleted = 0
+        self._state: dict[str, Any] = {}
 
     def renew(self, state: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """Take or renew the lease, saving *state* when given; ``None`` when held elsewhere."""
@@ -81,6 +82,8 @@ class _Run:
                 self._lease, self._holder, LEASE_SECONDS, state=state
             )
         self.stopped = self.stopped or saved is None
+        if saved is not None:
+            self._state = saved
         return saved
 
     def finish(self, *, completed: bool = False) -> None:
@@ -107,6 +110,7 @@ class _Run:
         work: Callable[[], int | beta_store.PurgeBatch],
         *,
         state: dict[str, Any] | None = None,
+        cursor_key: str = "cursor",
     ) -> int:
         """Run one batch unless the run has stopped; returns its row count, 0 once stopped."""
         if self.out_of_time():
@@ -123,7 +127,9 @@ class _Run:
         stopped = self.slow(started)
         if isinstance(result, beta_store.PurgeBatch):
             # Save committed page progress even when this batch ends the run.
-            renewed = self.renew(state if state is not None else {"cursor": result.cursor})
+            renewed = self.renew(
+                state if state is not None else self._state | {cursor_key: result.cursor}
+            )
         else:
             renewed = None if stopped else self.renew()
         if not stopped and renewed is not None and count >= beta_store.DELETE_BATCH:
@@ -152,11 +158,25 @@ def run_purge(
         return 0
     try:
         steps = store.purge_steps(state.get("cursor"))
+        retired_after = state.get("retired_queue_after")
+
+        def retire_queue_rows() -> beta_store.PurgeBatch:
+            nonlocal retired_after
+            result = store.retire_queue_rows(retired_after)
+            retired_after = result.cursor
+            return result
+
+        steps.append(retire_queue_rows)
         while steps and not run.stopped:
             pending = []
             for step in steps:
                 try:
-                    count = run.batch(step)
+                    count = run.batch(
+                        step,
+                        cursor_key="retired_queue_after"
+                        if step is retire_queue_rows
+                        else "cursor",
+                    )
                 except beta_store.BetaUnreadableCounterError:
                     # The document step excludes this owner before the next batch.
                     if run.stopped:
@@ -194,9 +214,8 @@ def run_sweep(
     Each page of projects is checked against ``projects``. The cursor is saved in the
     lease once a page's projects are cleared, so the next run resumes there; a
     finished walk starts over. A walk of the workspace-wide claims then renews each
-    held claim and releases those whose holder is gone, one workspace at a time. A
-    separate primary-key walk removes orphaned queue rows, including projects with
-    no documents or events. Returns rows deleted.
+    held claim and releases those whose holder is gone, one workspace at a time.
+    Returns rows deleted.
 
     :param holder: This worker's identity, unique per process, e.g. ``"host:pid"``.
     """
@@ -253,12 +272,9 @@ def run_sweep(
             sleep(pacing.pause_seconds)
         if state.get("projects_complete") is True and state.get("claims_complete") is not True:
             _sweep_claims(run, store, state, monotonic)
-        while state.get("claims_complete") is True and not run.out_of_time():
-            run.batch(partial(store.sweep_queue, state), state=state)
-            if state.get("queue_complete"):
-                # A finished walk deletes its lease, so the next run starts over.
-                completed = True
-                break
+        # Older servers saved queue_after and queue_complete here. They no longer
+        # affect completion: only the project and claim walks have work left to do.
+        completed = state.get("claims_complete") is True and not run.stopped
     finally:
         run.finish(completed=completed)
     return run.deleted
