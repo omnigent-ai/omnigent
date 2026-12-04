@@ -256,14 +256,30 @@ def test_remap_goes_ahead_after_spaces_were_shown_and_hidden_beside_many_session
         alice.link_session(board["id"], session_id, {"linked": False})
     alice.delete(board["id"])
 
-    report = remap_identities(
-        get_or_create_engine(db_uri),
-        {"alice": "alice@example.com"},
-        dry_run=False,
-        space_store=store,
-    )
+    def remap(dry_run: bool) -> list[str]:
+        report = remap_identities(
+            get_or_create_engine(db_uri),
+            {"alice": "alice@example.com"},
+            dry_run=dry_run,
+            space_store=store,
+        )
+        return report.refused_spaces
 
-    assert report.refused_spaces == []
+    def session_documents() -> int:
+        total, cursor = 0, None
+        while True:
+            page = alice._shelf.list("sessions", limit=50, cursor=cursor)
+            total += len(page.items)
+            cursor = page.next_cursor
+            if cursor is None:
+                return total
+
+    # A dry run predicts the real run, and writes nothing: the documents are still there after it.
+    assert session_documents() == sessions
+    assert remap(dry_run=True) == []
+    assert session_documents() == sessions
+    assert remap(dry_run=False) == []
+    assert session_documents() == 0
     assert accounts.get_user("alice@example.com") is not None
 
 

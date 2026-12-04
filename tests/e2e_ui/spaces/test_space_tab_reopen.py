@@ -96,21 +96,6 @@ def _shot(page: Page, name: str) -> None:
         page.screenshot(path=os.path.join(_SHOTS, f"{name}.png"))
 
 
-def test_the_tab_close_control_says_it_hides_the_space_from_this_session(
-    page: Page, spaces_server: str
-) -> None:
-    base = spaces_server
-    name = _unique_name()
-    _, session_id = _space_with_session(base, name)
-    page.set_viewport_size({"width": 1280, "height": 800})
-
-    page.goto(f"{base}/c/{session_id}")
-    close = _tab(page, name).get_by_role("button", name=_HIDE)
-    expect(close).to_be_visible(timeout=_UI_MS)
-    close.hover()
-    expect(page.get_by_role("tooltip", name=_HIDE)).to_be_visible(timeout=5_000)
-
-
 def test_a_hidden_space_opened_from_spaces_shows_full_screen_in_its_session(
     page: Page, spaces_server: str
 ) -> None:

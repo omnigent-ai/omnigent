@@ -4149,6 +4149,19 @@ def test_a_choices_page_with_an_unreadable_space_still_continues(spaces: Fixture
     assert second["next_cursor"] is None
 
 
+def test_hiding_and_showing_a_space_in_a_cited_session_keeps_its_action_session(
+    spaces: Fixture,
+) -> None:
+    owner = spaces.service()
+    space = owner.create("Cited")
+    owner.link_session(space["id"], "Session_A1", {"linked": True})
+    # Cited in another session: shown there without taking the space's actions.
+    owner.link_session(space["id"], "Session_B2", {"linked": True, "handles_actions": False})
+    owner.link_session(space["id"], "Session_B2", {"linked": False})
+    owner.link_session(space["id"], "Session_B2", {"linked": True, "handles_actions": False})
+    assert owner.get_space_session(space["id"])["session_id"] == "Session_A1"
+
+
 def test_a_shelf_written_before_hidden_spaces_were_kept_still_reads(spaces: Fixture) -> None:
     owner = spaces.service()
     space = owner.create("Legacy")

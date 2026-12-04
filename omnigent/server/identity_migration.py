@@ -163,7 +163,7 @@ def build_domain_mapping(engine: Engine, domain: str) -> dict[str, str]:
     return mapping
 
 
-def _holds_space_data(user: SqlUser, space_store: SpaceStore | None) -> bool:
+def _holds_space_data(user: SqlUser, space_store: SpaceStore | None, *, prune: bool) -> bool:
     """Whether *user* has space data a remap would strand.
 
     Their own spaces and shelf are in *space_store*, owned under their username's
@@ -212,58 +212,12 @@ def _holds_space_data(user: SqlUser, space_store: SpaceStore | None) -> bool:
         ):
             return True
         # A session's document keeps the spaces hidden from it, so a live shown or hidden space
-        # is data; documents left empty by older builds are passed over, a bounded number of pages.
-        cursor = None
-        for _ in range(_SHELF_PAGES_CHECKED):
-            page = shelf.list("sessions", limit=_SHELF_SESSIONS_PER_PAGE, cursor=cursor)
-            listed = [
-                space_id
-                for document in page.items
-                for key in ("spaces", "hidden")
-                if isinstance(document.value.get(key), list)
-                for space_id in document.value[key]
-            ]
-            if any_live(listed):
-                return True
-            cursor = page.next_cursor
-            if cursor is None:
-                return False
-    except NotFound:
-        return False
-    return True  # More empty documents than one check reads: treated as in use.
-
-
-# A shelf's session documents one check reads: pages, and documents per page.
-_SHELF_PAGES_CHECKED = 4
-_SHELF_SESSIONS_PER_PAGE = 50
-# A run removes at most this many dead session documents, reading at most this many pages.
-# Removed documents are not listed again, so repeated runs get through any number of them.
-_SHELF_PRUNE_PAGES = 10
-_SHELF_PRUNE_DOCUMENTS = 500
-
-
-def _prune_dead_shelf_documents(user: SqlUser, space_store: SpaceStore) -> None:
-    """Removes the user's session documents that name no space still there.
-
-    Those are the history of spaces since deleted, which strands nothing, but a check reads only a
-    few pages of documents: without this, enough of them would refuse the user's remap for good.
-    Bounded per run, as above.
-    """
-    from omnigent.db.account_authority import account_registration
-    from omnigent.spaces.access import workspace_registration
-    from omnigent.spaces.documents import ImmutableDocumentStore
-    from omnigent.spaces.service import _STATE_STORE_LIMITS, SHELF_ROOT
-
-    registration = workspace_registration(account_registration(user.created_at))
-    shelf = ImmutableDocumentStore(
-        space_store.user_files(user.id, owner_registration=registration),
-        SHELF_ROOT,
-        limits=_STATE_STORE_LIMITS,
-    )
-    try:
+        # is data. A document naming no space still there is dead history: a run that prunes
+        # removes it, and both kinds of run scan the same bounded pages, so a dry run predicts
+        # the real one. Documents beyond the pages read count as holding data.
         cursor = None
         pruned = 0
-        for _ in range(_SHELF_PRUNE_PAGES):
+        for _ in range(_SHELF_PAGES):
             page = shelf.list("sessions", limit=_SHELF_SESSIONS_PER_PAGE, cursor=cursor)
             for document in page.items:
                 listed = [
@@ -273,24 +227,33 @@ def _prune_dead_shelf_documents(user: SqlUser, space_store: SpaceStore) -> None:
                     for space_id in document.value[key]
                     if isinstance(space_id, str)
                 ]
-                if listed and space_store.get_many(listed):
-                    continue
-                digest = hashlib.sha256(f"{document.id}\n{document.version}".encode()).hexdigest()
-                shelf.delete(
-                    "sessions",
-                    document.id,
-                    document.version,
-                    "sessions-prune-" + digest[:32],
-                    user.id,
-                )
-                pruned += 1
-                if pruned >= _SHELF_PRUNE_DOCUMENTS:
-                    return
+                if any_live(listed):
+                    return True
+                if prune and pruned < _SHELF_PRUNE_DOCUMENTS:
+                    digest = hashlib.sha256(
+                        f"{document.id}\n{document.version}".encode()
+                    ).hexdigest()
+                    shelf.delete(
+                        "sessions",
+                        document.id,
+                        document.version,
+                        "sessions-prune-" + digest[:32],
+                        user.id,
+                    )
+                    pruned += 1
             cursor = page.next_cursor
             if cursor is None:
-                return
+                return False
     except NotFound:
-        return
+        return False
+    return True
+
+
+# A shelf's session documents a check reads: pages, and documents per page. A run removes at most
+# _SHELF_PRUNE_DOCUMENTS dead ones; the rest are read past and refuse the remap until a later run.
+_SHELF_PAGES = 10
+_SHELF_SESSIONS_PER_PAGE = 50
+_SHELF_PRUNE_DOCUMENTS = 500
 
 
 def remap_identities(
@@ -345,9 +308,7 @@ def remap_identities(
                 report.skipped_missing.append(old_id)
                 continue
 
-            if not dry_run and space_store is not None:
-                _prune_dead_shelf_documents(old_user, space_store)
-            if _holds_space_data(old_user, space_store):
+            if _holds_space_data(old_user, space_store, prune=not dry_run):
                 report.refused_spaces.append(f"{old_id} -> {new_id}")
                 continue
 

@@ -238,8 +238,9 @@ export function useShowSpaceInSession() {
 }
 
 /**
- * Brings a space into view in a session's side panel. The tab is requested before the show, so
- * choosing another tab meanwhile takes the request back. The show itself is decided when its turn
+ * Brings a space into view in a session's side panel, without taking its actions from the session
+ * they belong to. The tab is requested before the show, so choosing another tab meanwhile takes the
+ * request back. The show itself is decided when its turn
  * comes on the shelf's queue, from the panel's list then: a hide still in flight has settled by
  * then, and a space the panel lists needs no show.
  */
@@ -252,7 +253,7 @@ export function useRevealSpaceInSession(sessionId: string) {
       );
       return listed
         ? Promise.resolve(null)
-        : linkSpaceToSession(spaceId, target, true, { handlesActions: true });
+        : linkSpaceToSession(spaceId, target, true, { handlesActions: false });
     },
     scope: SESSION_SHELF_SCOPE,
     onSuccess: (spaces, { sessionId: target }) => {

@@ -212,6 +212,8 @@ describe("space tabs in a session's side panel", () => {
     await screen.findByRole("tab", { name: "Report" });
     expect(hideTab("Report")).toHaveAccessibleName("Hide from this session");
     expect(hideTab("Board")).toHaveAccessibleName("Hide from this session");
+    fireEvent.focus(hideTab("Report"));
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Hide from this session");
   });
 
   it("brings a hidden space back from the Open new menu and shows its tab", async () => {
@@ -228,7 +230,7 @@ describe("space tabs in a session's side panel", () => {
     fireEvent.click(within(menu).getByRole("button", { name: "Report" }));
     await waitFor(() =>
       expect(linkSpaceToSession).toHaveBeenCalledWith("2", "conv_1", true, {
-        handlesActions: true,
+        handlesActions: false,
       }),
     );
     await waitFor(() =>
@@ -268,7 +270,7 @@ describe("space tabs in a session's side panel", () => {
     );
     await waitFor(() =>
       expect(linkSpaceToSession).toHaveBeenCalledWith("2", "conv_1", true, {
-        handlesActions: true,
+        handlesActions: false,
       }),
     );
     await waitFor(() =>
@@ -378,10 +380,35 @@ describe("space tabs in a session's side panel", () => {
     await act(async () => settleHide([BOARD]));
     await waitFor(() =>
       expect(linkSpaceToSession).toHaveBeenLastCalledWith("2", "conv_1", true, {
-        handlesActions: true,
+        handlesActions: false,
       }),
     );
     await waitFor(() => expect(screen.getByRole("tab", { name: "Report" })).toBeInTheDocument());
+  });
+
+  it("keeps a newer request when an older show fails", async () => {
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    vi.mocked(getSessionSpaceChoices).mockResolvedValue([
+      { ...BOARD, shown: true },
+      { ...REPORT, shown: false },
+    ]);
+    let rejectShow: (error: Error) => void = () => undefined;
+    vi.mocked(linkSpaceToSession).mockReturnValueOnce(
+      new Promise<Space[]>((_resolve, reject) => {
+        rejectShow = reject;
+      }),
+    );
+    renderWithSpaces(<Rail conversationId="conv_1" />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Board" }));
+    const menu = within(screen.getByRole("list", { name: "new items" }));
+
+    fireEvent.click(menu.getByRole("button", { name: "Report" }));
+    await waitFor(() => expect(linkSpaceToSession).toHaveBeenCalledTimes(1));
+    // The viewer asks for Board while Report's show is still on its way, then Report's fails.
+    fireEvent.click(menu.getByRole("button", { name: "Board" }));
+    await act(async () => rejectShow(new ApiError("Not found", 404, null)));
+
+    expect(useSpaceRailRequest.getState().requested?.key).toBe("space:1");
   });
 
   it("does not show a space the URL named once the viewer has navigated away", async () => {
