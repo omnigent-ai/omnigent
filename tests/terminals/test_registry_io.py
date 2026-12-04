@@ -158,8 +158,9 @@ async def test_shell_state_persists_across_separate_sends(
     assert spec.os_env is not None and not isinstance(spec.os_env, str)
     spec = replace(
         spec,
-        args=["--noprofile", "--norc"],
-        env={"PS1": "SHELL_READY> "},
+        # Set PS1 after tmux's noninteractive shell, which can discard an inherited PS1.
+        command="env",
+        args=["PS1=SHELL_READY> ", "bash", "--noprofile", "--norc"],
         os_env=replace(spec.os_env, sandbox=OSEnvSandboxSpec(type=sandbox)),
     )
     instance = await reg.launch("conv_a", "bash", "s1", spec)
@@ -171,7 +172,7 @@ async def test_shell_state_persists_across_separate_sends(
         assert len(str(instance.socket_path).encode()) <= 107
         assert instance.socket_path.resolve().parent == docker_control_root()
         assert instance.socket_path.is_socket()
-    assert "SHELL_READY>" in await _read_until(instance, "SHELL_READY>"), instance.last_exit_text
+    assert "SHELL_READY>" in await _read_until(instance, "SHELL_READY>"), instance.last_exit_text()
 
     await instance.send(text="MARKER_VAR=persisted_value", keys="Enter")
     await instance.send(text="echo VAR_IS_$MARKER_VAR", keys="Enter")
