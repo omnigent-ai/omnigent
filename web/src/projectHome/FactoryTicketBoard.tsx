@@ -13,6 +13,7 @@ import {
 } from "@dnd-kit/core";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  FolderIcon,
   ChevronsLeftIcon,
   ChevronsLeftRightIcon,
   ChevronsRightIcon,
@@ -53,6 +54,7 @@ import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryT
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
+import { ProjectFilesView } from "./ProjectFilesView";
 import { useProjectComposerStore } from "./ProjectHomeHeader";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
 import {
@@ -179,6 +181,20 @@ function FactoryProjectHome({
   const expanded = expansion.ticketId === ticketId && expansion.expanded;
   const composerOpen = Boolean(composer);
   const filesOpen = searchParams.get("view") === "files" && ticketId === null && !composerOpen;
+  const filesButton = useRef<HTMLButtonElement>(null);
+  const returnToFilesButton = useRef(false);
+  const closeFiles = useCallback(() => {
+    const next = new URLSearchParams(searchParams);
+    next.delete("view");
+    returnToFilesButton.current = true;
+    replaceSearchParams(next);
+  }, [searchParams, replaceSearchParams]);
+  useEffect(() => {
+    if (!filesOpen && returnToFilesButton.current) {
+      returnToFilesButton.current = false;
+      filesButton.current?.focus();
+    }
+  }, [filesOpen]);
   const [previousComposerOpen, setPreviousComposerOpen] = useState(composerOpen);
   if (previousComposerOpen !== composerOpen) {
     setPreviousComposerOpen(composerOpen);
@@ -227,9 +243,16 @@ function FactoryProjectHome({
     replaceSearchParams(next);
   }, [ticketId, chatSessionId, searchParams, replaceSearchParams]);
   useEffect(() => {
-    if (ticketId === null) return;
+    if (ticketId === null && !filesOpen) return;
     function closeOnEscape(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented || isKeyOwningOverlayOpen()) return;
+      if (filesOpen) {
+        if (!(event.target instanceof HTMLElement && isTextEntry(event.target))) {
+          event.preventDefault();
+          closeFiles();
+        }
+        return;
+      }
       // As the sessions board's side panel does, Escape closes a chat from its composer too.
       if (chatSessionId !== null) {
         event.preventDefault();
@@ -242,7 +265,7 @@ function FactoryProjectHome({
     }
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [ticketId, closePanel, closeChat, chatSessionId, expanded]);
+  }, [ticketId, closePanel, closeChat, chatSessionId, expanded, filesOpen, closeFiles]);
 
   if (settings.isPending) {
     return (
@@ -306,6 +329,29 @@ function FactoryProjectHome({
                   access={teamAccess(owner, level)}
                 />
               }
+              filesButton={
+                <Button
+                  ref={filesButton}
+                  size="sm"
+                  variant={filesOpen ? "secondary" : "outline"}
+                  aria-expanded={filesOpen}
+                  aria-controls={filesOpen ? `factory-project-files-${projectId}` : undefined}
+                  onClick={() => {
+                    if (filesOpen) closeFiles();
+                    else {
+                      const next = new URLSearchParams(searchParams);
+                      next.set("view", "files");
+                      next.delete(PROJECT_PANEL_TICKET_PARAM);
+                      next.delete(PROJECT_PANEL_CHAT_PARAM);
+                      useProjectComposerStore.getState().setOpen(false);
+                      replaceSearchParams(next);
+                    }
+                  }}
+                >
+                  <FolderIcon className="size-4" />
+                  Files
+                </Button>
+              }
               shareButton={
                 <FactoryShareButton
                   projectId={projectId}
@@ -362,6 +408,23 @@ function FactoryProjectHome({
           </div>
         </aside>
       )}
+      {filesOpen && (
+        <aside
+          id={`factory-project-files-${projectId}`}
+          aria-label="Files"
+          data-escape-owner=""
+          className="flex min-h-0 min-w-0 flex-1 flex-col border-l md:w-[28rem] md:max-w-[45vw] md:flex-none"
+        >
+          <ProjectFilesView
+            key={projectId}
+            projectId={projectId}
+            projectName={projectName}
+            canEdit={canEditBoard(level)}
+            level={level}
+            onClose={closeFiles}
+          />
+        </aside>
+      )}
     </div>
   );
 }
@@ -371,6 +434,7 @@ const DRAG_CLICK_SUPPRESS_MS = 250;
 
 function FactoryTicketBoard({
   teamButton,
+  filesButton,
   shareButton,
   betaViews,
   projectId,
@@ -391,6 +455,7 @@ function FactoryTicketBoard({
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
   teamButton: ReactNode;
+  filesButton: ReactNode;
   shareButton: ReactNode;
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
@@ -498,6 +563,7 @@ function FactoryTicketBoard({
         <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
       )}
       {teamButton}
+      {filesButton}
       {shareButton}
       {betaViews}
       {move.isError && (

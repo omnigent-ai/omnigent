@@ -24,8 +24,6 @@ import {
   useProjectComposerStore,
 } from "./ProjectHomeHeader";
 
-import { FactoryProjectFiles } from "./FactoryProjectFiles";
-
 const viewport = vi.hoisted(() => ({ phone: false }));
 vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => ({
   ...(await importOriginal<typeof MobileViewportModule>()),
@@ -278,7 +276,6 @@ function renderHome(
     client?: QueryClient;
     factoryAvailable?: boolean;
     push?: boolean;
-    onFilesCoverChange?: (covered: boolean) => void;
   } = {},
 ) {
   const client =
@@ -302,10 +299,6 @@ function renderHome(
                   <>
                     <ProjectHomeHeaderActions projectName="Payments" />
                     <ProjectHomePage />
-                    <FactoryProjectFiles
-                      projectName="Payments"
-                      onPhoneCoverChange={options.onFilesCoverChange}
-                    />
                   </>
                 }
               />
@@ -617,7 +610,7 @@ describe("Factory project home gate", () => {
       expect(factoryRequests(recorded)).toEqual([]);
       expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
       expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
-      expect(screen.queryByRole("navigation", { name: "Project tools" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Files" })).toBeNull();
       expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
       expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
     },
@@ -654,11 +647,7 @@ describe("Factory project home gate", () => {
       expect(within(panel).queryByRole("button", { name: "Retry attachments" })).toBeNull();
       expect(within(panel).getByRole("button", { name: "Edit" })).toBeInTheDocument();
       fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
-      fireEvent.click(
-        within(screen.getByRole("navigation", { name: "Project tools" })).getByRole("button", {
-          name: "Files",
-        }),
-      );
+      fireEvent.click(screen.getByRole("button", { name: "Files" }));
       expect(
         await screen.findByText("Files are not available on this server."),
       ).toBeInTheDocument();
@@ -1996,14 +1985,11 @@ describe("Factory board cursor and draft handling", () => {
               ? [500, { error: { message: "Temporary settings failure" } }]
               : undefined,
         });
-        const cover = vi.fn();
-        const client = renderHome(true, undefined, { onFilesCoverChange: cover });
+        const client = renderHome(true);
         const board = await screen.findByTestId("factory-ticket-board");
         board.scrollLeft = 96;
-        const tool = within(screen.getByRole("navigation", { name: "Project tools" })).getByRole(
-          "button",
-          { name: "Files" },
-        );
+        const tool = screen.getByRole("button", { name: "Files" });
+        expect(tool.previousElementSibling).toBe(screen.getByRole("button", { name: "Team" }));
         expect(screen.queryByRole("navigation", { name: "Project views" })).toBeNull();
         expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
         fireEvent.click(tool);
@@ -2011,7 +1997,6 @@ describe("Factory board cursor and draft handling", () => {
         expect(screen.getByTestId("factory-ticket-board")).toBe(board);
         expect(board.closest("[hidden]") !== null).toBe(phone);
         expect(tool).toHaveAttribute("aria-expanded", "true");
-        expect(cover).toHaveBeenLastCalledWith(phone);
         expect(within(panel).getByRole("button", { name: "Upload" })).toBeInTheDocument();
         expect(within(panel).getByRole("button", { name: "New folder" })).toBeInTheDocument();
         await waitFor(() =>
@@ -2038,7 +2023,6 @@ describe("Factory board cursor and draft handling", () => {
         expect(board.scrollLeft).toBe(96);
         expect(tool).toHaveFocus();
         expect(tool).toHaveAttribute("aria-expanded", "false");
-        expect(cover).toHaveBeenLastCalledWith(false);
         expect(screen.getByTestId("location")).not.toHaveTextContent("view=files");
         fireEvent.click(tool);
         await screen.findByRole("complementary", { name: "Files" });
@@ -2056,11 +2040,7 @@ describe("Factory board cursor and draft handling", () => {
     useProjectComposerStore.getState().setOpen(true);
     renderHome(true);
     expect(await screen.findByTestId("project-floating-composer")).toBeInTheDocument();
-    fireEvent.click(
-      within(await screen.findByRole("navigation", { name: "Project tools" })).getByRole("button", {
-        name: "Files",
-      }),
-    );
+    fireEvent.click(await screen.findByRole("button", { name: "Files" }));
     expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
     expect(screen.queryByTestId("project-floating-composer")).toBeNull();
   });
