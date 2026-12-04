@@ -24,6 +24,11 @@ def mark_compaction_dispatched() -> None:
         _pending_compaction_timeout.set(None)
 
 
+def compaction_admission_pending() -> bool:
+    """Whether this control still belongs to the deferred request queue."""
+    return _pending_compaction_timeout.get() is not None
+
+
 class SessionCompactionBusy(Exception):
     """The session became busy before compaction acquired the ingest gate."""
 

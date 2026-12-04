@@ -37,23 +37,6 @@ def test_self_compaction_is_available_without_a_target_argument(spec: AgentSpec 
 
 
 @pytest.mark.asyncio
-async def test_self_compaction_uses_only_the_calling_session() -> None:
-    session_id = "conv_current"
-    result = {"queued": True, "session_id": session_id}
-    request_compaction = Mock(return_value=result)
-
-    output = await execute_tool(
-        tool_name="sys_session_compact",
-        arguments="{}",
-        conversation_id=session_id,
-        request_compaction=request_compaction,
-    )
-
-    assert json.loads(output) == result
-    request_compaction.assert_called_once_with(session_id)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("arguments", ['{"session_id":"conv_other"}', '{"force":true}'])
 async def test_self_compaction_refuses_arguments(arguments: str) -> None:
     request_compaction = Mock()
@@ -110,7 +93,8 @@ async def test_self_compaction_preserves_scheduler_refusal() -> None:
 @pytest.mark.asyncio
 async def test_self_compaction_delivers_acceptance_to_the_harness() -> None:
     delivered: list[dict[str, object]] = []
-    request_compaction = Mock(return_value={"queued": True})
+    acceptance = {"queued": True, "session_id": "conv_current"}
+    request_compaction = Mock(return_value=acceptance)
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/sessions/conv_current/events"
@@ -130,7 +114,7 @@ async def test_self_compaction_delivers_acceptance_to_the_harness() -> None:
             request_compaction=request_compaction,
         )
 
-    assert json.loads(output) == {"queued": True}
+    assert json.loads(output) == acceptance
     assert delivered == [{"type": "tool_result", "call_id": "call_compact", "output": output}]
     request_compaction.assert_called_once_with("conv_current")
 

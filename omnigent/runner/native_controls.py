@@ -2399,6 +2399,13 @@ def build_native_controls(
             # — publishing an up-front spinner here would show "Compacting…" while
             # the prior turn is still working, so only the idle path does that.
             if conv_id in _active_turns:
+                from omnigent.runner.session_compaction import (
+                    SessionCompactionBusy,
+                    compaction_admission_pending,
+                )
+
+                if compaction_admission_pending():
+                    raise SessionCompactionBusy
                 _session_message_buffers.setdefault(conv_id, []).append(compact_body)
                 return Response(status_code=200)
 

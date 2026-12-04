@@ -11,6 +11,7 @@ from fastapi.responses import Response
 from omnigent.runner.session_compaction import (
     SessionCompactionBusy,
     SessionCompactionQueue,
+    compaction_admission_pending,
     mark_compaction_dispatched,
 )
 from tests._helpers.polling import poll_until_async
@@ -172,7 +173,9 @@ async def test_dispatch_finishes_after_its_admission_deadline() -> None:
     finish = asyncio.Event()
 
     async def compact(_session_id: str) -> Response:
+        assert compaction_admission_pending()
         mark_compaction_dispatched()
+        assert not compaction_admission_pending()
         admitted.set()
         # A child must not inherit an expired admission scope on a later turn.
         await asyncio.create_task(asyncio.to_thread(mark_compaction_dispatched))

@@ -3844,6 +3844,7 @@ async def test_events_compact_on_claude_sdk_buffers_behind_active_turn() -> None
     pm = _FakeProcessManager(hc)
 
     sdk_spec = _harness_spec("claude-sdk")
+    sdk_spec.executor.model = "claude-test"
 
     async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
         """Return the claude-sdk spec for any agent_id."""
@@ -4904,7 +4905,7 @@ async def test_late_sdk_compaction_is_refused_while_interrupt_forwarding(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["admission", "history"])
+@pytest.mark.parametrize("stage", ["admission", "history", "lost_admission"])
 @pytest.mark.parametrize("control", ["interrupt", "stop_session", "clear"])
 async def test_cancelling_dispatched_sdk_compaction_keeps_ingest_gate(
     monkeypatch: pytest.MonkeyPatch, stage: str, control: str
@@ -4915,6 +4916,7 @@ async def test_cancelling_dispatched_sdk_compaction_keeps_ingest_gate(
 
     gate: dict[str, Any] = {}
     held, release = asyncio.Event(), asyncio.Event()
+    model_started, finish_model = asyncio.Event(), asyncio.Event()
     build = runner_app.build_native_controls
     resolve_content = runner_app._resolve_forwarded_message_content
 
@@ -4937,12 +4939,33 @@ async def test_cancelling_dispatched_sdk_compaction_keeps_ingest_gate(
         return build(**kwargs)
 
     monkeypatch.setattr(runner_app, "build_native_controls", controls)
-    if stage == "admission":
+    if stage != "history":
         monkeypatch.setattr(runner_app, "_resolve_forwarded_message_content", hold_content)
+    if stage == "lost_admission":
+        stream = _ScriptedHarnessClient._StreamHandle.aiter_text
+
+        async def held_model(handle: Any) -> Any:
+            model_started.set()
+            await finish_model.wait()
+            async for frame in stream(handle):
+                yield frame
+
+        monkeypatch.setattr(_ScriptedHarnessClient._StreamHandle, "aiter_text", held_model)
     frames = [_sse({"type": "response.completed", "response": {"id": "resp_after_stop"}})]
     app, _, harness = _build_claude_sdk_compact_app(frames, executor_model="claude-test")
     sid = uuid.uuid4().hex
     tasks: list[asyncio.Task[Any]] = []
+    if stage == "lost_admission":
+        post = harness.post
+
+        async def acknowledge_interrupt(
+            url: str, *, json: dict[str, Any], timeout: Any = None
+        ) -> Any:
+            if json.get("type") == "interrupt":
+                finish_model.set()
+            return await post(url, json=json, timeout=timeout)
+
+        monkeypatch.setattr(harness, "post", acknowledge_interrupt)
     message = {"type": "message", "content": [{"type": "input_text", "text": "ahead"}]}
     async with _runner_client(app) as client:
         created = await client.post(
@@ -4950,7 +4973,7 @@ async def test_cancelling_dispatched_sdk_compaction_keeps_ingest_gate(
         )
         assert created.status_code == 201, created.text
         try:
-            if stage == "admission":
+            if stage != "history":
                 tasks.append(
                     asyncio.create_task(client.post(f"/v1/sessions/{sid}/events", json=message))
                 )
@@ -4961,6 +4984,15 @@ async def test_cancelling_dispatched_sdk_compaction_keeps_ingest_gate(
                 assert sid in app.state.sdk_compact_inprogress
             else:
                 await poll_until_async(lambda: gate["next_seq"].get(sid) == 2, timeout_s=2)
+            if stage == "lost_admission":
+                release.set()
+                await asyncio.wait_for(model_started.wait(), timeout=2)
+                await poll_until_async(lambda: gate["serving"].get(sid) == 2, timeout_s=2)
+                assert app.state.session_compaction.has_pending
+                assert not any(
+                    _body_carries_text(body, "/compact")
+                    for body in app.state.session_message_buffers.get(sid, [])
+                )
             tasks.append(
                 asyncio.create_task(
                     client.post(
@@ -4974,9 +5006,14 @@ async def test_cancelling_dispatched_sdk_compaction_keeps_ingest_gate(
             )
             release.set()
             responses = await asyncio.wait_for(asyncio.gather(*tasks), timeout=3)
-            assert all(response.status_code < 300 for response in responses)
+            if stage == "lost_admission" and control == "clear":
+                assert responses[-1].status_code == 409, responses[-1].text
+            else:
+                assert all(response.status_code < 300 for response in responses)
+            finish_model.set()
             await poll_until_async(lambda: sid not in app.state.active_turns, timeout_s=3)
             assert sid not in app.state.sdk_compact_inprogress
+            assert not any(_body_carries_text(body, "/compact") for body in harness.posted_bodies)
             if stage == "history":
                 events = await _accumulate_session_events(
                     sid, until_types={"response.compaction.failed"}
@@ -5001,6 +5038,7 @@ async def test_cancelling_dispatched_sdk_compaction_keeps_ingest_gate(
             assert gate["next_seq"][sid] == gate["serving"][sid]
         finally:
             release.set()
+            finish_model.set()
             for task in tasks:
                 if not task.done():
                     task.cancel()
