@@ -143,9 +143,9 @@ function stopSettlingIfDone() {
 }
 
 /**
- * Move text typed before sign-in was known to the person's draft, after any they already have.
- * Text typed as a known person waits for that person; only text typed before anyone was known
- * goes to whoever signs in.
+ * Move text typed before sign-in was known to the person's draft: typed text after any they
+ * already have, and a value written whole in place of it. Text typed as a known person waits
+ * for that person; only text typed before anyone was known goes to whoever signs in.
  */
 function settleEarlyText() {
   const owner = draftOwner();
@@ -158,9 +158,10 @@ function settleEarlyText() {
     unstored.delete(key);
     const target = keyOf(owner, projectId, ticket, field);
     const kept = textOf(target, true);
-    if (exact && !text.trim()) {
-      // A draft cleared on purpose is kept, unless the person has a saved one to keep instead.
-      if (valueOf(target, true) === null) saveValue(target, text, true);
+    if (exact) {
+      // A value written whole replaces the saved one; one cleared on purpose is kept only when
+      // nothing is saved, so text is never lost to a blank.
+      if (text.trim() || valueOf(target, true) === null) saveValue(target, text, true);
     } else if (text.trim() && kept.trim() !== text.trim()) {
       // Only the same text again is left out; any other is kept, even part of the saved draft.
       // Neither is lost: a title is one line, so it joins with a space. A field holding one

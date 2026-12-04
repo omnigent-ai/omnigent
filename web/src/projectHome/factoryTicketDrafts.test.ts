@@ -494,7 +494,7 @@ describe("Factory ticket drafts", () => {
   });
 
   it("takes the newest early value for a field that holds one, such as a link, instead of joining", () => {
-    // The pull request link field, which the ticket's PR controls add to FactoryDraftField.
+    // A field holding one link; FactoryDraftField doesn't name it yet, hence the cast.
     const link = "pullRequestUrl" as FactoryDraftField;
     const saved = renderHook(() => useFactoryDraft("project-1", "ticket-1", link));
     act(() => saved.result.current[1]("https://github.example.com/org/repo/pull/1"));
@@ -685,6 +685,18 @@ describe("Factory ticket drafts that tell none from cleared", () => {
         .current[0],
     ).toBe("Saved text");
     expect(stored()).toHaveLength(2);
+  });
+
+  it("lets a value written before sign-in settled replace the saved one, instead of joining it", () => {
+    const saved = value("title");
+    act(() => saved.current[1]("Fix login loop"));
+    person.owner = "(signed out)";
+    person.known = false;
+    const editor = value("title");
+    act(() => editor.current[1]("Fix login"));
+    signInSettles("ann@example.com");
+    expect(value("title").current[0]).toBe("Fix login");
+    expect(stored()).toHaveLength(1);
   });
 
   it("drops a cleared draft with the rest when the viewer is refused the ticket", () => {
