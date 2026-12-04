@@ -251,7 +251,7 @@ async def _new_private_tmux(inner: str) -> tuple[Path, str]:
     return sock, "main"
 
 
-async def _kill_tmux(sock: Path) -> None:
+async def _kill_tmux(sock: Path, *, remove_private_dir: bool = True) -> None:
     tmux = shutil.which("tmux")
     if tmux is None:
         return
@@ -265,7 +265,8 @@ async def _kill_tmux(sock: Path) -> None:
             stderr=asyncio.subprocess.DEVNULL,
         )
         await proc.communicate()
-    shutil.rmtree(sock.parent, ignore_errors=True)
+    if remove_private_dir:
+        shutil.rmtree(sock.parent, ignore_errors=True)
 
 
 async def _capture_when(
@@ -282,7 +283,9 @@ async def _capture_when(
     return seed
 
 
-async def _kill_and_join(sock: Path, task: asyncio.Task[None]) -> None:
+async def _kill_and_join(
+    sock: Path, task: asyncio.Task[None], *, remove_private_dir: bool = True
+) -> None:
     """Kill the tmux server and wind the bridge task down cleanly.
 
     Killing the server closes the control client's stdout, so the bridge
@@ -293,7 +296,7 @@ async def _kill_and_join(sock: Path, task: asyncio.Task[None]) -> None:
     :param sock: tmux socket whose server to kill.
     :param task: The running ``bridge_tmux_control_to_websocket`` task.
     """
-    await _kill_tmux(sock)
+    await _kill_tmux(sock, remove_private_dir=remove_private_dir)
     with contextlib.suppress(asyncio.TimeoutError):
         await asyncio.wait_for(task, timeout=5)
     if not task.done():
@@ -1146,7 +1149,8 @@ async def test_native_pbcopy_uses_consent_transport_not_host_clipboard(
             assert probe.read_text() == "denied"
     finally:
         if task is not None:
-            await _kill_and_join(instance.socket_path, task)
+            await _kill_and_join(instance.socket_path, task, remove_private_dir=False)
+            assert instance.socket_path.parent.is_dir(), "The shared control root must survive"
         await instance.close()
 
 
