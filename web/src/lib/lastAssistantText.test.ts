@@ -259,11 +259,13 @@ describe("fetchPreviousAssistantMessage", () => {
     expect(url).toContain("limit=50");
   });
 
-  it("skips user messages to reach the newest assistant reply", async () => {
+  it("returns the newest of several assistant replies", async () => {
+    // order=desc: the page leads with the newest reply.
     fetchMock.mockResolvedValue(
       okResponse([
         { type: "message", role: "user", content: [{ type: "input_text", text: "and next?" }] },
         reply("Export queued for Friday."),
+        reply("Starting the export now."),
       ]),
     );
     expect(await fetchPreviousAssistantMessage("conv_a")).toBe("Export queued for Friday.");

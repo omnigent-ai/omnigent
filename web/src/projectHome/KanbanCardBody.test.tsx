@@ -248,4 +248,68 @@ describe("KanbanCardBody", () => {
       "Turn finished with answer B.",
     );
   });
+
+  it("never shows a late stale reply from a superseded fetch", async () => {
+    // Deferred promises, so the two overlapping fetches can resolve out of order.
+    let resolveOlder: (text: string | undefined) => void = () => {};
+    let resolveNewer: (text: string | undefined) => void = () => {};
+    vi.mocked(fetchPreviousAssistantMessage)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveOlder = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveNewer = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(undefined);
+    const callsBefore = vi.mocked(fetchPreviousAssistantMessage).mock.calls.length;
+    const queryClient = new QueryClient();
+    const view = renderCardBody(
+      cardOf(session("head", "Ship the fix", { status: "running", updated_at: 100 })),
+      false,
+      queryClient,
+    );
+    // The newer key's fetch wins the race and its reply is shown.
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <KanbanCardBody
+            card={cardOf(session("head", "Ship the fix", { status: "running", updated_at: 200 }))}
+          />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    resolveNewer("Newer reply B.");
+    expect(await screen.findByTestId("kanban-card-response")).toHaveTextContent("Newer reply B.");
+    // The older key's fetch lands late, after the card moved on; let its
+    // continuation settle before the next key starts.
+    resolveOlder("Older reply A.");
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    // A later refetch comes back empty; the shown reply must not regress to A.
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <KanbanCardBody
+            card={cardOf(session("head", "Ship the fix", { status: "idle", updated_at: 300 }))}
+          />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() =>
+      expect(fetchPreviousAssistantMessage).toHaveBeenCalledTimes(callsBefore + 3),
+    );
+    // Let the third fetch's result reach the DOM before judging the outcome.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    expect(screen.getByTestId("kanban-card-response")).toHaveTextContent("Newer reply B.");
+    expect(screen.getByTestId("kanban-card-response")).not.toHaveTextContent("Older reply A.");
+  });
 });

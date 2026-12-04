@@ -631,26 +631,25 @@ function KanbanCardMenu({
  * per finished turn; a running turn keeps showing the previous response.
  */
 function useLastResponsePreview(conversation: Conversation): string | undefined {
-  // A mid-turn fetch can come back without a newer reply once tool activity
-  // outpaces the scan; the card keeps showing the reply it already had.
-  const lastResponseRef = useRef(new Map<string, string>());
+  // Keep the reply already shown when a refetch fails or finds none.
+  const lastShownRef = useRef<string | null>(null);
   // Completion can leave updated_at untouched (whole-second timestamps), so
   // the running flag keys the refetch that picks up the turn's final reply.
   const running = conversation.status === "running";
   const { data } = useQuery({
     queryKey: ["kanban-last-response", conversation.id, conversation.updated_at, running],
-    queryFn: async () => {
-      const text = await fetchPreviousAssistantMessage(conversation.id);
-      if (text !== undefined) {
-        lastResponseRef.current.set(conversation.id, text);
-        return text;
-      }
-      return lastResponseRef.current.get(conversation.id) ?? null;
-    },
+    queryFn: async () => (await fetchPreviousAssistantMessage(conversation.id)) ?? null,
     staleTime: Infinity,
     placeholderData: keepPreviousData,
   });
-  return data ? leadingSentences(data, RESPONSE_PREVIEW_SENTENCES) : undefined;
+  // Retain only what this card observed: a late response for a superseded key
+  // reaches the cache but never this observer's data, so it can neither be
+  // displayed nor kept as the fallback.
+  useEffect(() => {
+    if (data !== undefined && data !== null) lastShownRef.current = data;
+  }, [data]);
+  const retained = data ?? lastShownRef.current;
+  return retained ? leadingSentences(retained, RESPONSE_PREVIEW_SENTENCES) : undefined;
 }
 
 export function KanbanCardBody({
