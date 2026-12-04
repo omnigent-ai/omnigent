@@ -296,6 +296,30 @@ class AssistantMailbox:
         """
         return await asyncio.to_thread(self.store.note_told, owner, seqs, status="told")
 
+    async def record_action(
+        self,
+        owner: str,
+        text: str,
+        *,
+        refs: Sequence[dict[str, Any]] | None = None,
+        thread_id: str | None = None,
+        counterpart_session_id: str | None = None,
+    ) -> AssistantMail:
+        """Record something the assistant did for *owner*, for their Activity log.
+
+        Called by the assistant's write tools once a write succeeds.
+        """
+        return await asyncio.to_thread(
+            self.store.record_action,
+            owner,
+            text=text,
+            refs=refs,
+            thread_id=thread_id,
+            counterpart=MailSender(session_id=counterpart_session_id)
+            if counterpart_session_id
+            else None,
+        )
+
     async def needs_you(self, owner: str) -> list[dict[str, Any]]:
         """The mailbox's Needs-you items for *owner*; see :func:`needs_you_items`."""
         return await asyncio.to_thread(needs_you_items, self.store, owner)

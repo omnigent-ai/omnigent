@@ -3505,7 +3505,7 @@ class SqlAssistantMail(OmnigentBase):
     resolved_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     __table_args__ = (
-        CheckConstraint("kind IN (1, 2, 3, 4, 5, 6)", name="ck_assistant_mail_kind"),
+        CheckConstraint("kind IN (1, 2, 3, 4, 5, 6, 7)", name="ck_assistant_mail_kinds"),
         CheckConstraint("held IN (0, 1)", name="ck_assistant_mail_held"),
         CheckConstraint(
             "length(CAST(owner_user_id AS BLOB)) <= 512",

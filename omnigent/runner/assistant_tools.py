@@ -83,6 +83,11 @@ async def execute_assistant_tool(
                 return json.dumps(
                     {"error": "Give action list_upcoming or list_due, or done or cancel with seq"}
                 )
+        elif tool_name == "assistant_mail_note":
+            body = {key: args[key] for key in ("seqs", "status", "reason") if key in args}
+            response = await server_client.post(
+                "/v1/assistant/mail/notes", json=body, headers=headers, timeout=30.0
+            )
         else:
             body = {key: args[key] for key in _SEND_FIELDS if args.get(key) is not None}
             response = await server_client.post(

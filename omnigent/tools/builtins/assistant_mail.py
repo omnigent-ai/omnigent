@@ -15,6 +15,9 @@ forwards both to the server's ``/v1/assistant`` routes.
 
 ``assistant_reminders``
     List the person's reminders, or mark one done or cancel it.
+
+``assistant_mail_note``
+    Record that you didn't tell the person about some mail, and why, for their Activity.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from omnigent.entities.assistant_mail import (
     READ_PAGE_MAX,
     REMINDER_MAX_SECONDS,
     REMINDER_TEXT_MAX_CHARS,
+    TOLD_REASON_MAX_CHARS,
 )
 from omnigent.tools.base import Tool
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
@@ -235,10 +239,55 @@ class AssistantRemindersTool(Tool):
         }
 
 
+class AssistantMailNoteTool(Tool):
+    """Note whether the person was told about mail; dispatched to ``/v1/assistant/mail/notes``."""
+
+    @classmethod
+    def name(cls) -> str:
+        """:returns: ``"assistant_mail_note"``."""
+        return "assistant_mail_note"
+
+    @classmethod
+    def description(cls) -> str:
+        """:returns: Human-readable description of the tool."""
+        return (
+            "Record, for the person's Activity log, that you decided not to tell them about "
+            "some mail and why, e.g. 'routine status, nothing to act on'. Pass the mail "
+            "rows' seq values. Mail you mention to the person in the chat is recorded as "
+            "told for you; use status 'told' only to correct a note."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        """:returns: The OpenAI-format tool schema."""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "seqs": {
+                            "type": "array",
+                            "items": {"type": "integer", "minimum": 1},
+                            "minItems": 1,
+                            "maxItems": READ_PAGE_MAX,
+                        },
+                        "status": {"type": "string", "enum": ["not_told", "told"]},
+                        "reason": {"type": "string", "maxLength": TOLD_REASON_MAX_CHARS},
+                    },
+                    "required": ["seqs", "status"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
 ASSISTANT_MAIL_TOOLS: tuple[type[Tool], ...] = (
     AssistantMailTool,
     AssistantSendTool,
     AssistantRemindTool,
     AssistantRemindersTool,
+    AssistantMailNoteTool,
 )
 ASSISTANT_MAIL_TOOL_NAMES: frozenset[str] = frozenset(tool.name() for tool in ASSISTANT_MAIL_TOOLS)

@@ -25,6 +25,7 @@ import logging
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Literal
+from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -32,11 +33,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from omnigent.entities.assistant_mail import (
     DEFAULT_REPLY_WITHIN_SECONDS,
+    INBOUND_KINDS,
     LOOP_GUARD_WINDOW_SECONDS,
     MAIL_TEXT_MODEL_CHARS,
     MAX_REPLY_WITHIN_SECONDS,
     READ_PAGE_MAX,
     REMINDER_TEXT_MAX_CHARS,
+    TOLD_REASON_MAX_CHARS,
     AssistantMail,
     HeldSummary,
     LoopGuardError,
@@ -51,6 +54,7 @@ from omnigent.runtime import pending_inputs
 from omnigent.server.assistant_mailbox import DOORBELL_TEXT, AssistantMailbox, reminder_item
 from omnigent.server.assistant_sessions import assistant_owner_id, assistant_sessions
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.needs_you import _ticket_href
 from omnigent.server.routes._agent_origin import is_agent_connection, require_agent_origin
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.schemas import SessionEventInput
@@ -177,6 +181,77 @@ class ReminderBody(BaseModel):
 def _reminder_view(reminder: AssistantMail, state: str) -> dict[str, Any]:
     """A reminder for its routes; *state* is ``upcoming``, ``due``, ``done`` or ``cancelled``."""
     return {**reminder_item(reminder), "object": "assistant.reminder", "state": state}
+
+
+# Activity entries: their text as stored is capped for the drawer, and each row's kind
+# names what it was for the person.
+ACTIVITY_TEXT_MAX_CHARS = 2_000
+ACTIVITY_PAGE_MAX = 100
+_ACTIVITY_KIND = {
+    "message": "message_in",
+    "sent": "message_out",
+    "notice": "notice",
+    "nudge": "notice",
+    "brief": "notice",
+    "reminder": "reminder",
+    "action": "action",
+}
+# The mailbox kinds behind each entry kind, for the kind filter.
+_STORE_KINDS = {
+    "message_in": ("message",),
+    "message_out": ("sent",),
+    "notice": ("notice", "nudge", "brief"),
+    "reminder": ("reminder",),
+    "action": ("action",),
+}
+
+
+def _row_href(row: AssistantMail) -> str | None:
+    """An in-app path to what the row is about, from its references."""
+    for ref in row.refs:
+        if "session" in ref:
+            return f"/c/{quote(ref['session'], safe='')}"
+        if "ticket" in ref and row.sender.project_id:
+            return _ticket_href(row.sender.project_id, ref["ticket"])
+    return None
+
+
+def activity_entry(row: AssistantMail) -> dict[str, Any]:
+    """One Activity entry: plain text, capped, with in-app links built here only."""
+    entry: dict[str, Any] = {
+        "seq": row.seq,
+        "id": str(row.seq),
+        "at": row.created_at,
+        "kind": _ACTIVITY_KIND[row.kind],
+        "thread_id": row.thread_id,
+        "text": row.text[:ACTIVITY_TEXT_MAX_CHARS],
+        "truncated": len(row.text) > ACTIVITY_TEXT_MAX_CHARS,
+    }
+    if row.sender.session_id:
+        entry["counterpart"] = {
+            "label": row.sender.name or f"Session {row.sender.session_id[:8]}",
+            "href": f"/c/{quote(row.sender.session_id, safe='')}",
+        }
+    elif row.sender.name:
+        entry["counterpart"] = {"label": row.sender.name}
+    if row.kind in INBOUND_KINDS:
+        told: dict[str, Any] = {"status": row.told or "pending"}
+        if row.told_reason:
+            told["reason"] = row.told_reason
+        entry["told"] = told
+    if (href := _row_href(row)) is not None:
+        entry["href"] = href
+    return entry
+
+
+class MailNoteBody(BaseModel):
+    """Whether the assistant told the person about some of its mail, and why."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seqs: list[int] = Field(min_length=1, max_length=READ_PAGE_MAX)
+    status: Literal["told", "not_told"]
+    reason: str | None = Field(default=None, max_length=TOLD_REASON_MAX_CHARS)
 
 
 def _hex_id(value: str, what: str) -> str:
@@ -463,6 +538,50 @@ def create_assistant_mail_router(
         if reminder is None:
             raise OmnigentError("No open reminder with that seq", code=ErrorCode.NOT_FOUND)
         return _reminder_view(reminder, resolution)
+
+    @router.post("/assistant/mail/notes")
+    async def note_mail(request: Request, body: MailNoteBody) -> dict[str, Any]:
+        """Record whether the assistant told the person about mail rows, and why."""
+        _, owner, _ = await _assistant(request, "Noting mail")
+        noted = await asyncio.to_thread(
+            store.note_told, owner, body.seqs, status=body.status, reason=body.reason
+        )
+        return {"object": "assistant.mail_note", "noted": noted}
+
+    @router.get("/assistant/activity")
+    async def activity(
+        request: Request,
+        before: int | None = Query(default=None, ge=1),
+        limit: int = Query(default=50, ge=1, le=ACTIVITY_PAGE_MAX),
+        kind: str | None = Query(default=None, description="Comma-separated entry kinds."),
+    ) -> dict[str, Any]:
+        """The person's Activity log, newest first: what their assistant sent, received
+        and did, and whether it told them. For the person only, never an agent."""
+        if is_agent_connection(request):
+            raise OmnigentError(
+                "Activity is for the person; the assistant reads its mail with assistant_mail",
+                code=ErrorCode.FORBIDDEN,
+            )
+        _, owner = _caller(request)
+        kinds: list[str] | None = None
+        if kind:
+            wanted = [part.strip() for part in kind.split(",") if part.strip()]
+            unknown = sorted(set(wanted) - set(_STORE_KINDS))
+            if unknown:
+                raise OmnigentError(
+                    f"Unknown activity kind {unknown[0]!r}; expected one of "
+                    f"{', '.join(sorted(_STORE_KINDS))}",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            kinds = [store_kind for name in wanted for store_kind in _STORE_KINDS[name]]
+        rows, next_before = await asyncio.to_thread(
+            store.activity, owner, before=before, limit=limit, kinds=kinds
+        )
+        return {
+            "object": "assistant.activity",
+            "entries": [activity_entry(row) for row in rows],
+            "next_before": next_before,
+        }
 
     @router.get("/assistant/doorbell")
     async def doorbell(request: Request) -> dict[str, Any]:

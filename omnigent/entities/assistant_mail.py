@@ -15,8 +15,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-# What a row is. ``sent`` is Otto's own outgoing message; every other kind is mail for it.
-MailKind = Literal["message", "notice", "reminder", "nudge", "brief", "sent"]
+# What a row is. ``sent`` is Otto's own outgoing message and ``action`` something it did
+# for the person, both kept for Activity; every other kind is mail for it.
+MailKind = Literal["message", "notice", "reminder", "nudge", "brief", "sent", "action"]
 INBOUND_KINDS: frozenset[str] = frozenset({"message", "notice", "reminder", "nudge", "brief"})
 
 # Whether the assistant told the person about an inbound row; unset means pending.

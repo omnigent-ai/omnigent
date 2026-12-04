@@ -493,3 +493,94 @@ async def test_only_otto_sets_reminders(
         json={"text": "x", "delay_seconds": 600},
     )
     assert response.status_code == 403
+
+
+async def test_activity_lists_what_otto_sent_received_and_did_for_the_person(
+    app: FastAPI, client: httpx.AsyncClient, stores: SimpleNamespace, otto: str
+) -> None:
+    mail = stores.mail
+    lead = _session(stores, title="acme Lead")
+    inbound = mail.append_inbound(
+        _OWNER,
+        MailSender(session_id=lead, name="acme Lead", project_id="p" * 32),
+        "x" * 2_500,
+        refs=[{"ticket": "T-12"}],
+    )
+    mail.record_send(
+        _OWNER,
+        target_session_id=lead,
+        text="Thanks",
+        person_spoke_at=None,
+        thread_id=inbound.thread_id,
+        target=MailSender(session_id=lead, name="acme Lead"),
+    )
+    mail.append_notice(_OWNER, reason="no_reply", text="No reply yet", dedupe_key="n")
+    mail.record_action(_OWNER, text="Archived 3 sessions", refs=[{"session": lead}])
+    mail.append_inbound("bob@example.com", MailSender(session_id=lead), "Bob's mail")
+
+    page = (await client.get("/v1/assistant/activity")).json()
+    entries = page["entries"]
+    assert [entry["kind"] for entry in entries] == [
+        "action",
+        "notice",
+        "message_out",
+        "message_in",
+    ]
+    action, notice, sent, received = entries
+    # Grouped by thread: the reply sits in the message's thread.
+    assert sent["thread_id"] == received["thread_id"]
+    assert received["counterpart"] == {"label": "acme Lead", "href": f"/c/{lead}"}
+    assert (len(received["text"]), received["truncated"]) == (2_000, True)
+    assert received["href"] == f"/projects/{'p' * 32}?ticket=T-12"
+    assert action["href"] == f"/c/{lead}" and "told" not in action
+    assert received["told"] == {"status": "pending"} and notice["told"] == {"status": "pending"}
+    assert "told" not in sent
+    assert page["next_before"] is None
+    assert all("Bob" not in entry["text"] for entry in entries)
+
+    # Otto notes it didn't tell the person; the drawer shows why.
+    noted = await client.post(
+        "/v1/assistant/mail/notes",
+        headers=_from(otto),
+        json={"seqs": [received["seq"]], "status": "not_told", "reason": "Routine status"},
+    )
+    assert noted.json()["noted"] == 1
+    again = (await client.get("/v1/assistant/activity", params={"kind": "message_in"})).json()
+    (only,) = again["entries"]
+    assert only["told"] == {"status": "not_told", "reason": "Routine status"}
+
+    paged = (await client.get("/v1/assistant/activity", params={"limit": 2})).json()
+    assert len(paged["entries"]) == 2 and paged["next_before"] == paged["entries"][-1]["seq"]
+    bad = await client.get("/v1/assistant/activity", params={"kind": "gossip"})
+    assert bad.status_code == 400
+
+
+async def test_activity_is_for_the_person_and_notes_are_for_otto(
+    client: httpx.AsyncClient, stores: SimpleNamespace, otto: str
+) -> None:
+    other = _session(stores)
+    for source in (otto, other):
+        refused = await client.get("/v1/assistant/activity", headers=_from(source))
+        assert refused.status_code == 403
+    note = await client.post(
+        "/v1/assistant/mail/notes",
+        headers=_from(other),
+        json={"seqs": [1], "status": "not_told"},
+    )
+    assert note.status_code == 403
+    person = await client.post(
+        "/v1/assistant/mail/notes", json={"seqs": [1], "status": "not_told"}
+    )
+    assert person.status_code == 403
+
+
+def test_every_mailbox_kind_has_one_activity_kind() -> None:
+    from omnigent.db.enum_codecs import ASSISTANT_MAIL_KIND
+    from omnigent.server.routes import assistant_mail as routes
+
+    assert set(routes._ACTIVITY_KIND) == set(ASSISTANT_MAIL_KIND)
+    for entry_kind, store_kinds in routes._STORE_KINDS.items():
+        assert all(routes._ACTIVITY_KIND[kind] == entry_kind for kind in store_kinds)
+    assert sorted(k for kinds in routes._STORE_KINDS.values() for k in kinds) == sorted(
+        ASSISTANT_MAIL_KIND
+    )

@@ -548,3 +548,38 @@ def test_a_nudge_rings_now_for_due_mail_but_never_beside_a_ring(
     assert claim is not None
     # While a ring is claimed or in flight, a nudge leaves it alone.
     assert not store.nudge_doorbell(_OWNER)
+
+
+def test_actions_are_kept_for_activity_and_never_read_or_rung(store: AssistantMailStore) -> None:
+    action = store.record_action(
+        _OWNER, text="Filed 'Fix the sync'", refs=[{"ticket": "T-12"}, {"bad": "x"}]
+    )
+    assert (action.kind, action.read_at is not None, action.refs) == (
+        "action",
+        True,
+        [{"ticket": "T-12"}],
+    )
+    assert store.read(_OWNER).mail == []
+    assert store.doorbell(_OWNER).ring_due_at is None  # type: ignore[union-attr]
+
+
+def test_activity_pages_newest_first_and_filters_by_kind(store: AssistantMailStore) -> None:
+    inbound = store.append_inbound(_OWNER, _from(), "question")
+    send = store.record_send(
+        _OWNER,
+        target_session_id=_LEAD,
+        text="answer",
+        person_spoke_at=None,
+        thread_id=inbound.thread_id,
+    )
+    action = store.record_action(_OWNER, text="Archived 3 sessions")
+    store.append_inbound("bob@example.com", _from(), "not alice's")
+
+    page, next_before = store.activity(_OWNER, limit=2)
+    assert [row.seq for row in page] == [action.seq, send.seq] and next_before == send.seq
+    rest, end = store.activity(_OWNER, before=next_before, limit=2)
+    assert [row.seq for row in rest] == [inbound.seq] and end is None
+    # A send and the message it answers share a thread.
+    assert send.thread_id == inbound.thread_id
+    only_sent, _ = store.activity(_OWNER, kinds=["sent"])
+    assert [row.seq for row in only_sent] == [send.seq]

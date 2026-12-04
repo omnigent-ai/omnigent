@@ -97,7 +97,7 @@ def ring_time(kind: str, *, created_at: int, deliver_at: int, held: bool) -> int
     :param kind: The row's kind, e.g. ``"message"``.
     :returns: Unix epoch seconds, e.g. ``created_at + 60`` for an agent message.
     """
-    if held or kind == "sent":
+    if held or kind in ("sent", "action"):
         return None
     if kind == "message":
         return created_at + MESSAGE_DEBOUNCE_SECONDS
@@ -870,6 +870,80 @@ class AssistantMailStore:
             return len(rows)
 
         return run_write_transaction(self._write_session, "note_mail_told", write)
+
+    def record_action(
+        self,
+        owner: str,
+        *,
+        text: str,
+        refs: Sequence[dict[str, Any]] | None = None,
+        thread_id: str | None = None,
+        counterpart: MailSender | None = None,
+    ) -> AssistantMail:
+        """Record something the assistant did for the person, for their Activity log.
+
+        It's written read, so it never rings or comes back in a read.
+
+        :param text: What it did, in plain words, e.g. ``"Filed 'Fix the sync' on acme"``.
+        :param refs: What it acted on, e.g. ``[{"ticket": "T-12"}]``.
+        :param thread_id: The thread it belongs to, when it answers one.
+        :param counterpart: The session it acted with, if any.
+        """
+        now = self._clock()
+
+        def write(session: Session) -> AssistantMail:
+            box = self._lock_mailbox(session, owner, now)
+            sender = counterpart or MailSender()
+            row = self._insert(
+                session,
+                box,
+                kind="action",
+                thread_id=thread_id or _new_thread_id(),
+                counterpart_session_id=sender.session_id,
+                content={
+                    "text": text,
+                    "sender": _sender_content(sender),
+                    "refs": clean_refs(refs),
+                },
+                now=now,
+                read_at=now,
+            )
+            return _to_mail(row)
+
+        return run_write_transaction(self._write_session, "record_mail_action", write)
+
+    def activity(
+        self,
+        owner: str,
+        *,
+        before: int | None = None,
+        limit: int = 50,
+        kinds: Sequence[str] | None = None,
+    ) -> tuple[list[AssistantMail], int | None]:
+        """The owner's rows newest first, for their Activity log.
+
+        :param before: Return rows with a lower ``seq`` than this; ``None`` starts at
+            the newest.
+        :param kinds: Only rows of these kinds; ``None`` returns every kind.
+        :returns: The page, and the ``before`` for the next page, or ``None`` at the end.
+        """
+        statement = select(SqlAssistantMail).where(
+            SqlAssistantMail.workspace_id == current_workspace_id(),
+            SqlAssistantMail.owner_user_id == owner,
+        )
+        if before is not None:
+            statement = statement.where(SqlAssistantMail.seq < before)
+        if kinds is not None:
+            statement = statement.where(
+                SqlAssistantMail.kind.in_(sorted({encode_assistant_mail_kind(k) for k in kinds}))
+            )
+        with self._session("list_mail_activity") as session:
+            rows = list(
+                session.scalars(statement.order_by(SqlAssistantMail.seq.desc()).limit(limit + 1))
+            )
+        page = rows[:limit]
+        next_before = page[-1].seq if len(rows) > limit else None
+        return [_to_mail(row) for row in page], next_before
 
     def get(self, owner: str, seq: int) -> AssistantMail | None:
         """One row by ``seq``, or ``None``."""

@@ -110,7 +110,7 @@ def test_dedupe_key_is_unique_per_owner_and_nulls_repeat(db_engine: Engine) -> N
 @pytest.mark.parametrize(
     "values",
     [
-        {"kind": 7},
+        {"kind": 99},
         {"held": 2},
         {"seq": "not-a-number"},
         {"thread_id": b"short"},

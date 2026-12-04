@@ -188,6 +188,7 @@ ASSISTANT_MAIL_KIND: dict[str, int] = {
     "nudge": 4,
     "brief": 5,
     "sent": 6,
+    "action": 7,
 }
 
 # Whose memory a ``memories`` row is. The column's CHECK lists these codes, so a
