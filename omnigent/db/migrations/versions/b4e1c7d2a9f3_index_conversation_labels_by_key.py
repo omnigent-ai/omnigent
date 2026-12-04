@@ -1,7 +1,7 @@
 """Index conversation labels by key so the pinned-sessions list stays fast.
 
 Revision ID: b4e1c7d2a9f3
-Revises: 7a1d9c4e82b6
+Revises: 2f989bb985f7
 
 The primary key leads with ``conversation_id``, so a lookup by key alone (the
 sidebar's ``pinned=true`` list) read every label in the workspace. PostgreSQL
@@ -20,7 +20,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "b4e1c7d2a9f3"
-down_revision: str | None = "7a1d9c4e82b6"
+down_revision: str | None = "2f989bb985f7"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
