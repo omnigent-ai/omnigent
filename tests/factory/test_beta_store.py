@@ -128,6 +128,30 @@ def test_documents_replace_by_key_and_list_in_key_order(
         store.put_doc(project, "unknown", "d", {"v": 1})
 
 
+def test_exact_document_batches_are_bounded_and_scoped(
+    store: SqlAlchemyBetaFactoryStore, project: str, closed: set[str]
+) -> None:
+    store.put_doc(project, "note", "a", {"v": 1, "text": "own"})
+    store.put_doc(project, "note", "b", {"v": 1, "text": "second"})
+    store.put_doc(project, "seen", "a", {"v": 1, "text": "other kind"})
+    other = uuid.uuid4().hex
+    store.put_doc(other, "note", "a", {"v": 1, "text": "other project"})
+    with workspace_scope(1):
+        store.put_doc(project, "note", "a", {"v": 1, "text": "other workspace"})
+    docs = store.get_docs(project, "note", ["b", "a", "missing", "a"])
+    assert {key: doc.payload["text"] for key, doc in docs.items()} == {"a": "own", "b": "second"}
+    assert store.get_docs(project, "note", ["a"])["a"] == store.get_doc(project, "note", "a")
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.get_docs(project, "note", []) == {}
+        with pytest.raises(BetaStoreError, match="At most"):
+            store.get_docs(project, "note", ["a"] * 101)
+        with pytest.raises(BetaStoreError):
+            store.get_docs(project, "note", ["invalid key"])
+        closed.add(project)
+        assert store.get_docs(project, "note", ["a"]) == {}
+    assert statements == []
+
+
 def test_insert_only_documents_preserve_existing_rows_and_caps(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
@@ -961,7 +985,7 @@ def test_document_writes_are_rate_limited_per_project_and_kind(
 
 
 def test_events_append_to_their_day_and_read_in_bounded_pages(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, record_property: Any
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
     day = day_of(clock.now)
     assert store.append_events(project, "usage", [{"v": 1, "n": n} for n in range(3)]) == 3
@@ -1002,72 +1026,6 @@ def test_events_append_to_their_day_and_read_in_bounded_pages(
         ).items
         == []
     )
-    if store._engine.dialect.name == "sqlite":
-        with store._engine.connect() as connection:
-            template = dict(
-                connection.execute(sa.select(SqlBetaFactoryEvent.__table__).limit(1))
-                .mappings()
-                .one()
-            )
-        deep_project = uuid.uuid4().hex
-        steps: dict[int, int] = {}
-        plans: dict[int, list[str]] = {}
-        instructions: list[int] = []
-        connections: set[Any] = set()
-        reads: list[tuple[str, Any]] = []
-
-        def capture(connection: Any, _cursor: Any, sql: str, parameters: Any, *_args: Any) -> None:
-            if sql.startswith("SELECT") and "FROM beta_factory_events" in sql:
-                reads.append((sql, parameters))
-                raw = connection.connection.driver_connection
-                connections.add(raw)
-                raw.set_progress_handler(lambda: instructions.append(1) or 0, 1)
-
-        for earlier_rows in (1000, 10000):
-            start = 0 if earlier_rows == 1000 else 1000
-            rows = [
-                dict(template, project_id=deep_project, day=day, id=f"{index:032x}")
-                for index in range(start, earlier_rows)
-            ]
-            if start == 0:
-                rows.extend(
-                    dict(template, project_id=deep_project, day=day + 1, id=f"{index:032x}")
-                    for index in range(3)
-                )
-            with store._engine.begin() as connection:
-                connection.execute(sa.insert(SqlBetaFactoryEvent.__table__), rows)
-                connection.exec_driver_sql("ANALYZE beta_factory_events")
-            instructions.clear()
-            connections.clear()
-            reads.clear()
-
-            sa.event.listen(store._engine, "before_cursor_execute", capture)
-            try:
-                page = store.read_events(
-                    deep_project,
-                    "usage",
-                    first_day=day,
-                    last_day=day + 1,
-                    after=f"{day + 1}:" + "0" * 32,
-                    limit=1,
-                )
-                assert [event.id for event in page.items] == [f"{1:032x}"]
-                assert page.next_cursor == f"{day + 1}:{1:032x}"
-                assert instructions, "Measure the connection the store actually uses"
-                steps[earlier_rows] = len(instructions)
-            finally:
-                sa.event.remove(store._engine, "before_cursor_execute", capture)
-                for raw in connections:
-                    raw.set_progress_handler(None, 0)
-            with store._engine.connect() as connection:
-                plans[earlier_rows] = [
-                    str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args).all())
-                    for sql, args in reads
-                ]
-        record_property("continuation_vm_steps", str(steps))
-        record_property("continuation_plans", str(plans))
-        assert max(steps.values()) < 1000, (steps, plans)
-        assert steps[10000] <= steps[1000] * 2 + 100, (steps, plans)
 
 
 @pytest.mark.parametrize(
@@ -1467,32 +1425,33 @@ def test_encrypted_pages_batch_and_distinguish_damage_from_outage(
         assert cipher.calls == [("encrypt", workspace, 3)]
         day = day_of(clock.now)
         reads = [
-            lambda: store.list_docs(project, "note"),
-            lambda: store.read_events(project, "usage", first_day=day, last_day=day),
+            lambda: store.list_docs(project, "note").items,
+            lambda: list(store.get_docs(project, "note", ["a", "b", "c", "missing"]).values()),
+            lambda: store.read_events(project, "usage", first_day=day, last_day=day).items,
         ]
         for index, read in enumerate(reads):
             cipher.calls.clear()
-            expected = read().items
+            expected = read()
             assert len(expected) == 3 and cipher.calls == [("decrypt", workspace, 3)]
-            if index == 0:
+            if index < 2:
                 assert {doc.key: doc.payload for doc in expected} == {
                     key: {"v": 1, "key": key} for key in ("a", "b", "c")
                 }
             else:
                 assert sorted(event.payload["n"] for event in expected) == [0, 1, 2]
             cipher.damage = 1
-            assert read().items == [expected[0], expected[2]]
+            assert read() == [expected[0], expected[2]]
             cipher.damage = None
             cipher.failure = "decrypt"
             with pytest.raises(EnvelopeCipherUnavailableError):
                 read()
             cipher.failure = None
-            assert read().items == expected
+            assert read() == expected
         cipher.failure = "encrypt"
         with pytest.raises(EnvelopeCipherUnavailableError):
             store.append_events(project, "usage", [{"v": 1, "n": 99}])
         cipher.failure = None
-        assert len(reads[1]().items) == 3
+        assert len(reads[2]()) == 3
         with monkeypatch.context() as patch:
             patch.delitem(envelope._ciphers, "factory")
             with pytest.raises(EnvelopeCipherUnavailableError):

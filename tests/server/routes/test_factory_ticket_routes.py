@@ -423,16 +423,19 @@ async def test_cleanup_commits_short_batches_with_request_limits(
     }
 
 
-async def test_legacy_client_clears_previous_row_capacity_in_500_requests(
-    board: Any, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("batch_seconds", [0.0, 0.125])
+async def test_legacy_cleanup_capacity_depends_on_batch_time(
+    board: Any, monkeypatch: pytest.MonkeyPatch, batch_seconds: float
 ) -> None:
     client, _project_id, board_url = board
     # Simulate a large history so this protocol test does not need millions of DB rows.
     rows_left = 2_500_000
     batch_calls = 0
+    elapsed = 0.0
 
     def delete_batch(self: Any, project_id: str) -> dict[str, int]:
-        nonlocal rows_left, batch_calls
+        nonlocal rows_left, batch_calls, elapsed
+        elapsed += batch_seconds
         removed = min(200, rows_left)
         rows_left -= removed
         batch_calls += 1
@@ -444,23 +447,28 @@ async def test_legacy_client_clears_previous_row_capacity_in_500_requests(
 
     monkeypatch.setattr(SqlAlchemyProjectTicketStore, "delete_project_ticket_batch", delete_batch)
     monkeypatch.setattr(
-        ticket_routes, "time", SimpleNamespace(monotonic=lambda: 0.0), raising=False
+        ticket_routes, "time", SimpleNamespace(monotonic=lambda: elapsed), raising=False
     )
     removed_rows = 0
     deleted = 0
     for _ in range(500):
         progress = _ok(await client.post(f"{board_url}:delete-all", headers=AS_ALICE))
-        assert progress["removed_rows"] == 5_000
+        assert progress["removed_rows"] == (5_000 if batch_seconds == 0 else 3_200)
         removed_rows += progress["removed_rows"]
         deleted += progress["deleted"]
         if progress["remaining"] == 0:
             break
+    if batch_seconds == 0:
+        assert removed_rows == 2_500_000
+        assert rows_left == 0
+        assert deleted == 1
+        assert batch_calls == 12_500
     else:
-        pytest.fail("A client limited to 500 requests could not clear the previous row capacity")
-    assert removed_rows == 2_500_000
-    assert rows_left == 0
-    assert deleted == 1
-    assert batch_calls == 12_500
+        # Sixteen batches reach the two-second cutoff, so 500 requests leave work to retry.
+        assert removed_rows == 1_600_000
+        assert rows_left == 900_000
+        assert deleted == 0
+        assert batch_calls == 8_000
 
 
 async def test_filtered_reads_page_lanes_and_counts_through_their_routes(

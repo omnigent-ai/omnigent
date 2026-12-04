@@ -14,6 +14,7 @@ from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import not_found
 from omnigent.factory.identities import router_identity
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages
@@ -58,10 +59,21 @@ class BoardRead(BaseModel):
         return self
 
 
-def core_project(factory: FactoryRuntime, project_id: str | None) -> Project:
-    """Check a core project row before opening any Factory or beta table."""
+def require_open(factory: FactoryRuntime) -> None:
+    """Refuse a closed Factory gate before looking up any project or session."""
     if not factory.may_be_enabled() or not factory.beta_ready():
         raise not_found()
+
+
+def require_reader(own: Project, target: Project) -> None:
+    """Require the target owner's explicit permission for this source project."""
+    if own.id not in (factory_settings(target.config).get("board_readers") or []):
+        raise not_found()
+
+
+def core_project(factory: FactoryRuntime, project_id: str | None) -> Project:
+    """Check a core project row before opening any Factory or beta table."""
+    require_open(factory)
     parsed = parse_id(project_id)
     project = factory.project(parsed, refresh_gate=False) if parsed else None
     if (
@@ -86,7 +98,7 @@ def preflight(
 
 def _refused() -> OmnigentError:
     return OmnigentError(
-        "Only the project's active Lead may read another board", code=ErrorCode.FORBIDDEN
+        "Only the project's active Lead may act across projects", code=ErrorCode.FORBIDDEN
     )
 
 
@@ -95,9 +107,15 @@ def _has_level_cap(source: Conversation) -> bool:
     return "omnigent.turn_level_cap" in (source.labels or {})
 
 
-def _authorize(
-    factory: FactoryRuntime, source: Conversation, actor: dict[str, str] | None, target_id: str
+def authorize_lead(
+    factory: FactoryRuntime,
+    source: Conversation,
+    actor: dict[str, str] | None,
+    target_id: str,
+    *,
+    reading: bool = True,
 ) -> tuple[Project, Project, str | None]:
+    """Check the live router for reads or the live Lead for filing, with current grants."""
     own, target = preflight(factory, source, target_id)
     # Re-read the session: a cached tool conversation may predate a role rollover.
     store = factory.conversation_store
@@ -112,14 +130,17 @@ def _authorize(
             raise not_found()
         if (factory.project_level(project, user_id) or 0) < LEVEL_READ:
             raise not_found()
-    if own.id not in (factory_settings(target.config).get("board_readers") or []):
-        raise not_found()
-    factory.require_coordination(source.id, "Reading another project's board")
-    router = router_identity(factory, own)
-    role = factory.identities.get_identity(own.id, router) if router else None
+    if reading:
+        require_reader(own, target)
+    factory.require_coordination(
+        source.id,
+        "Reading another project's board" if reading else "Filing in another project",
+    )
+    identity_id = router_identity(factory, own) if reading else LEAD_IDENTITY_UUID
+    role = factory.identities.get_identity(own.id, identity_id) if identity_id else None
     if (
         role is None
-        or factory.session_identity(source.id, own.id) != router
+        or factory.session_identity(source.id, own.id) != identity_id
         or factory.project_session(own, source.id) is None
         or factory.live_identity_session(own, role) is None
     ):
@@ -191,7 +212,7 @@ def read_board(
     arguments: BoardRead,
 ) -> dict[str, Any]:
     """Authorize, audit and return one allowlisted page of foreign board data."""
-    own, target, user_id = _authorize(factory, source, actor, arguments.project_id)
+    own, target, user_id = authorize_lead(factory, source, actor, arguments.project_id)
     from omnigent.factory.beta.store import BetaRateLimitError
 
     try:

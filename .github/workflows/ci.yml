@@ -71,6 +71,7 @@ jobs:
       dependency: ${{ steps.scope.outputs.dependency }}
       backend: ${{ steps.scope.outputs.backend }}
       database: ${{ steps.scope.outputs.database }}
+      beta_database: ${{ steps.scope.outputs.beta_database }}
       python_matrix: ${{ steps.scope.outputs.python_matrix }}
       omnidev: ${{ steps.scope.outputs.omnidev }}
       sidecar: ${{ steps.scope.outputs.sidecar }}
@@ -393,7 +394,7 @@ jobs:
   stores-postgres:
     name: Pytest (stores-postgres)
     needs: scope
-    if: ${{ !github.event.pull_request.draft && needs.scope.outputs.database == 'true' }}
+    if: ${{ !github.event.pull_request.draft && (needs.scope.outputs.database == 'true' || needs.scope.outputs.beta_database == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
@@ -419,11 +420,11 @@ jobs:
           enable-cache: true
       - name: Install dependencies
         run: uv sync --locked --extra all --group test --extra databricks
-      - name: Run store + DB tests against PostgreSQL
+      - name: Run store, DB and beta store tests against PostgreSQL
         env:
           OMNIGENT_TEST_DB_URI: postgresql+psycopg://postgres:omnigent@localhost:5432/omnigent_root
         run: |
-          uv run pytest tests/stores tests/db \
+          uv run pytest tests/stores tests/db tests/factory/test_beta_*.py tests/factory/test_mysql_index_hints.py \
             -m "not databricks" \
             -n 4 \
             --dist=loadfile \
@@ -495,7 +496,7 @@ jobs:
   stores-mysql:
     name: Pytest (stores-mysql)
     needs: scope
-    if: ${{ !github.event.pull_request.draft && needs.scope.outputs.database == 'true' }}
+    if: ${{ !github.event.pull_request.draft && (needs.scope.outputs.database == 'true' || needs.scope.outputs.beta_database == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
@@ -523,11 +524,11 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -q libmysqlclient-dev
       - name: Install dependencies
         run: uv sync --locked --extra all --group test --extra databricks && uv pip install mysqlclient
-      - name: Run store + DB tests against MySQL
+      - name: Run store, DB and beta store tests against MySQL
         env:
           OMNIGENT_TEST_DB_URI: mysql+mysqldb://root:omnigent@127.0.0.1:3306/omnigent_root
         run: |
-          uv run pytest tests/stores tests/db \
+          uv run pytest tests/stores tests/db tests/factory/test_beta_*.py tests/factory/test_mysql_index_hints.py \
             -m "not databricks" \
             -n 4 \
             --dist=loadfile \

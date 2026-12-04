@@ -228,7 +228,13 @@ export interface Page<T> {
   next_cursor: string | null;
 }
 
+export interface TicketPullRequestOutput {
+  type: "pull_request";
+  url: string;
+}
+
 export interface TicketEdit {
+  outputs?: TicketPullRequestOutput[];
   title?: string;
   description?: string;
   stage_id?: string;

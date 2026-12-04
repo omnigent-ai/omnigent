@@ -8035,7 +8035,10 @@ function NewChatLandingContent({
                           </DropdownMenuTrigger>
                         </ComposerMenuTooltip>
                         <DropdownMenuContent
-                          align="start"
+                          // On mobile the chip sits at the header's trailing edge, so the menu
+                          // opens inward from it instead of running to the screen edge, where
+                          // a corner status cluster can cover it (as HostBadge's header menu).
+                          align={isMobileViewport ? "end" : "start"}
                           sideOffset={6}
                           className="composer-host-menu min-w-[220px] max-w-[min(360px,calc(100vw-24px))]"
                           data-testid="new-chat-landing-host-menu"

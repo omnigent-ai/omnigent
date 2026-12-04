@@ -655,6 +655,11 @@ describe("Factory activity paging", () => {
     expect(observers.at(-1)?.margin).toBe("200px");
     intersect();
     await screen.findByText("Comment 2");
+    expect(screen.getByRole("link", { name: /example\/repo #7/ })).toHaveAttribute(
+      "href",
+      "https://github.com/example/repo/pull/7",
+    );
+    expect(screen.getByText(/linked a pull request/)).toBeInTheDocument();
     expect(fetchEvents).toHaveBeenNthCalledWith(2, "project", "ticket", "4:cursor", true);
     expect(
       screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),

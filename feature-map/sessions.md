@@ -175,13 +175,18 @@ the header menu), and each place is a separate entry point.
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
   a "Waiting on" line for others), each role's session status and related
-  tickets. Activity names each entry's role or person, says what changed, tags
+  tickets. **Edit title**, **Edit description** and **Add description** enter the
+  chosen field; **Save** keeps refused input for retry, and **Cancel** leaves the
+  comment draft alone. Inline edits resume after closing/reopening the ticket,
+  and a pending save stays disabled through a remount. Expansion preserves input
+  and focus. Activity names each entry's role or person, says what changed, tags
   final and work updates, renders comments as Markdown with **Show more** for
   long ones, and folds runs of agent notes until opened or linked to. The comment
   box suggests the project's roles after "@" (a mention sends the comment to that
-  role), Ctrl+Enter or Cmd+Enter posts it, and the question's **Reply in your own
-  words** goes to it. Unsent comments and new tickets stay as drafts in this
-  browser window for the signed-in person, and a ticket's or project's go once
+  role), Ctrl+Enter or Cmd+Enter posts it (and, in the New ticket description,
+  files the ticket), and the question's **Reply in your own words** goes to it. Unsent
+  comments and new tickets stay as drafts in this browser window for the
+  signed-in person, and a ticket's or project's go once
   the viewer is refused it. Viewers can read; Editors and Managers can create,
   edit, label, assign and move tickets, and the server still refuses protected
   labels. On servers with ticket filters, **Group** splits the stage columns into
@@ -219,7 +224,11 @@ the header menu), and each place is a separate entry point.
   Viewer, Editor and Manager access; the server refuses levels its sharing mode
   disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
 - `factory-ticket-pull-requests`: a ticket lists the pull requests its comments
-  and edits added as outputs. Each stays a link and, once GitHub answers as the
+  and edits added as outputs. Editors can choose **Attach PR** in this section's
+  header, even when it is empty, enter a URL, then **Attach** or **Cancel**.
+  Enter attaches the PR; comment drafts and posting stay independent. A failed
+  attachment keeps its URL, including after reopening. PR activity entries open
+  readable repository/number links. Each PR stays a link and, once GitHub answers as the
   viewer's connected account or publicly, shows Draft, Open, Closed or Merged,
   plus merge conflicts and CI while open. Without a status the link stays
   plain; older servers show no section
@@ -496,7 +505,8 @@ the header menu), and each place is a separate entry point.
   **Build**, or open a template's **Preview** and press **Use template**; Blank
   is made in one click. Hill climber starts with a target chosen from scanned
   sessions or entered directly, evaluates feasibility and proposes a plan. The
-  person can revise the plan or approve it with **Go**, then follow the climb,
+  plan step lists the proposed hypotheses, and the person can add an idea with
+  **Add** there. The person can revise the plan or approve it with **Go**, then follow the climb,
   hypotheses and metric series and answer approvals, questions, or blocked tasks
   in **Waiting on you**. KPI keeper starts with a KPI or SLO chosen the same way,
   checks that the metric and its change sources (deploy history, feature-flag
@@ -1065,6 +1075,9 @@ the header's Open sidebar button or, in the iOS app, a right swipe from the
 left edge. Swipe left on the drawer or the dimmed chat strip beside it; past a
 third of the drawer's width or after a quick flick it closes on the current
 chat, otherwise it springs back. Settings and desktop widths don't use it.
+On a wide phone (an unfolded foldable, or landscape), the sidebar docks beside
+the chat; drag its right edge by finger or mouse to resize it. Dragging the edge
+on past the minimum width closes it, and it reopens at its earlier width.
 
 **Databricks Sandbox and Arclet sessions:** Fork is enabled in the header,
 sidebar menus, and message actions, and offers the same destinations as any
