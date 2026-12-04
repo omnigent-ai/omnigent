@@ -63,7 +63,7 @@ const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
 const NEW_TICKET_ID = "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb";
 // Every Factory route a project home could call; none may be called while it's off.
-const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/telemetry\b/;
+const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/telemetry\b|\/kpis\b/;
 
 interface Recorded {
   method: string;
@@ -717,6 +717,7 @@ describe("Factory project spend", () => {
       expect(screen.queryByText(/spend/i)).toBeNull();
       expect(recorded.some(({ path }) => path.includes("/telemetry"))).toBe(false);
       expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "KPI values · Beta" })).toBeNull();
     },
   );
 
@@ -909,6 +910,7 @@ describe("Factory project insights", () => {
     });
     renderHome(false, undefined, { factoryAvailable: true });
     const button = await screen.findByRole("button", { name: "Insights · Beta" });
+    expect(screen.getByRole("button", { name: "KPI values · Beta" })).toBeInTheDocument();
     expect(recorded.some(({ path }) => path.startsWith(telemetryPath))).toBe(false);
     fireEvent.click(button);
     const dialog = await screen.findByRole("dialog", {

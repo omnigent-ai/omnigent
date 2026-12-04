@@ -5,6 +5,7 @@ import {
   formatUtcDay,
   getFactorySpend,
   getFactoryTelemetry,
+  getFactoryKpiValues,
   getTicketCounts,
   listCellTickets,
   listTicketEvents,
@@ -18,6 +19,17 @@ import { authenticatedFetch } from "./identity";
 vi.mock("./identity", () => ({ authenticatedFetch: vi.fn() }));
 
 afterEach(() => vi.resetAllMocks());
+
+it("reads project KPI values with the requested window and cancellation signal", async () => {
+  const values = { kpis: [] };
+  vi.mocked(authenticatedFetch).mockResolvedValue(new Response(JSON.stringify(values)));
+  const { signal } = new AbortController();
+  await expect(getFactoryKpiValues("project/name", 30, signal)).resolves.toEqual(values);
+  expect(authenticatedFetch).toHaveBeenCalledWith(
+    "/v1/projects/project%2Fname/kpis/values?days=30",
+    { signal },
+  );
+});
 
 it("requests project telemetry with its bounded UTC window", async () => {
   const telemetry = { object: "project.telemetry", counts: {} };

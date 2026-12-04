@@ -1,0 +1,218 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, expect, it, vi } from "vitest";
+import { factoryKeys, type FactoryKpiValue, type FactoryKpiValues } from "@/lib/factoryApi";
+import { FactoryProjectKpiValues } from "./FactoryProjectKpiValues";
+
+const PROJECT = "project";
+const PATH = `/v1/projects/${PROJECT}/kpis/values`;
+type Reply = [number, unknown];
+
+function metric(overrides: Partial<FactoryKpiValue> = {}): FactoryKpiValue {
+  return {
+    name: "Shipped",
+    why: "Deliver useful work",
+    metric: "tickets_shipped",
+    target: 10,
+    direction: "at_least",
+    not_measured_reason: null,
+    value: 8,
+    sample_size: null,
+    status: "missed",
+    unavailable_reason: null,
+    by_day: [
+      { day: 20000, value: 0 },
+      { day: 20001, value: null },
+    ],
+    trend: {
+      first_day: 20000,
+      last_day: 20006,
+      value: 8,
+      sample_size: null,
+      status: "missed",
+      by_day: [],
+    },
+    ...overrides,
+  };
+}
+
+function values(kpis = [metric()]): FactoryKpiValues {
+  return {
+    revision: 2,
+    first_day: 20000,
+    last_day: 20006,
+    kpis,
+    approximate: true,
+    approximation_reasons: ["lossy_spend_collection", "cached_pr_snapshot", "undated_prs_excluded"],
+    partial: false,
+    skipped: 0,
+    skipped_by_source: {},
+  };
+}
+
+function setup(reply: (url: URL) => Reply | Promise<Reply>, cached?: FactoryKpiValues) {
+  const requests: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "https://example.test");
+      requests.push(`${url.pathname}${url.search}`);
+      const [status, body] = await reply(url);
+      return new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+    }),
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  if (cached) client.setQueryData(factoryKeys.kpiValues(PROJECT, 7), cached);
+  render(
+    <QueryClientProvider client={client}>
+      <FactoryProjectKpiValues projectId={PROJECT} />
+    </QueryClientProvider>,
+  );
+  return { client, requests };
+}
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+it("reads lazily and displays server target results, UTC daily values and collection limits", async () => {
+  const data = values([
+    metric({ value: 20, status: "missed" }),
+    metric({
+      name: "Spend",
+      metric: "spend_usd",
+      value: 12.5,
+      target: 20,
+      direction: "at_most",
+      status: "met",
+      trend: null,
+    }),
+    metric({
+      name: "Latency",
+      metric: "time_to_merged_p90_hours",
+      value: 1.5,
+      sample_size: 4,
+      target: null,
+      status: "no_data",
+      trend: null,
+    }),
+  ]);
+  const { requests } = setup(() => [200, data]);
+  expect(requests).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
+  const shipped = await screen.findByRole("region", { name: "Shipped" });
+  expect(shipped).toHaveTextContent("20");
+  expect(shipped).toHaveTextContent("Target missed");
+  expect(shipped).toHaveTextContent("2024-10-04 to 2024-10-10 UTC");
+  fireEvent.click(within(shipped).getByText("Daily values"));
+  const table = within(shipped).getByRole("table", { name: "Shipped daily values" });
+  expect(within(table).getByRole("row", { name: "2024-10-04 0" })).toBeInTheDocument();
+  expect(within(table).getByRole("row", { name: "2024-10-05 No value" })).toBeInTheDocument();
+  expect(screen.getByRole("region", { name: "Spend" })).toHaveTextContent("$12.50");
+  expect(screen.getByRole("region", { name: "Spend" })).toHaveTextContent("Target: At most $20.00");
+  expect(screen.getByRole("region", { name: "Latency" })).toHaveTextContent("1.5 hours");
+  expect(screen.getByRole("region", { name: "Latency" })).toHaveTextContent("Sample size: 4");
+  expect(screen.getByText(/Approximate: spend may miss usage/)).toBeInTheDocument();
+  await act(async () => {});
+  expect(requests).toEqual([`${PATH}?days=7`]);
+});
+
+it("keeps unavailable and unmeasured metrics distinct from zero and reports partial sources", async () => {
+  const data = values([
+    metric({
+      name: "PRs",
+      metric: "merged_prs",
+      value: null,
+      status: "unavailable",
+      unavailable_reason: "The merged PR snapshot changed while it was being read.",
+      by_day: [],
+      trend: null,
+    }),
+    metric({
+      name: "Quality",
+      metric: "none",
+      value: null,
+      target: null,
+      status: "not_measured",
+      not_measured_reason: "Requires a customer survey.",
+      by_day: [],
+      trend: null,
+    }),
+  ]);
+  setup(() => [
+    200,
+    { ...data, partial: true, skipped: 1, skipped_by_source: { ticket_history: 1 } },
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
+  const prs = await screen.findByRole("region", { name: "PRs" });
+  expect(prs).toHaveTextContent("No value");
+  expect(prs).toHaveTextContent("Unavailable");
+  expect(prs).toHaveTextContent("snapshot changed");
+  expect(screen.getByRole("region", { name: "Quality" })).toHaveTextContent("Not measured");
+  expect(screen.getByRole("region", { name: "Quality" })).toHaveTextContent(
+    "Requires a customer survey",
+  );
+  expect(screen.getByText(/Some source records could not be read/)).toBeInTheDocument();
+});
+
+it("loads a different window without presenting the old window as its result", async () => {
+  let finish: (reply: Reply) => void = () => {};
+  const pending = new Promise<Reply>((resolve) => {
+    finish = resolve;
+  });
+  const { requests } = setup((url) =>
+    url.searchParams.get("days") === "30" ? pending : [200, values()],
+  );
+  fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
+  await screen.findByRole("region", { name: "Shipped" });
+  fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
+  expect(await screen.findByText("Loading KPI values…")).toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
+  await act(async () => {
+    finish([200, { ...values([metric({ value: 35, status: "met" })]), first_day: 19977 }]);
+  });
+  expect(await screen.findByRole("region", { name: "Shipped" })).toHaveTextContent("35");
+  expect(requests).toEqual([`${PATH}?days=7`, `${PATH}?days=30`]);
+});
+
+it.each([401, 403, 404])(
+  "hides cached values and the trigger after a %i refusal",
+  async (status) => {
+    const { client } = setup(() => [status, { error: { message: "Unavailable" } }], values());
+    fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
+    await screen.findByRole("region", { name: "Shipped" });
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.kpiValues(PROJECT, 7), exact: true });
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.queryByRole("button", { name: "KPI values · Beta" })).toBeNull();
+    expect(screen.queryByText("Shipped")).toBeNull();
+  },
+);
+
+it("preserves a successful read during a transient failure and permits an explicit retry", async () => {
+  let failed = true;
+  const { client } = setup(
+    () =>
+      failed
+        ? [503, { error: { message: "Retry later" } }]
+        : [200, values([metric({ name: "Recovered" })])],
+    values(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: factoryKeys.kpiValues(PROJECT, 7), exact: true });
+  });
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Previously loaded values remain below",
+  );
+  expect(screen.getByRole("region", { name: "Shipped" })).toBeInTheDocument();
+  failed = false;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh values" }));
+  expect(await screen.findByRole("region", { name: "Recovered" })).toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
+});

@@ -171,7 +171,12 @@ the header menu), and each place is a separate entry point.
   `web/src/shell/NewProjectButton.test.tsx`).
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
-  place of session Kanban. Selecting a card opens ticket details, comments and
+  place of session Kanban. With beta availability, **KPI values · Beta** lets
+  Viewers read project values, server target results and daily values for the
+  last 7 or 30 completed UTC days. Unavailable or unmeasured values stay distinct
+  from zero; collection limits are shown and permission refusals hide cached
+  values (`web/src/projectHome/FactoryProjectKpiValues.test.tsx`).
+  Selecting a card opens ticket details, comments and
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
   a "Waiting on" line for others), each role's session status and related
