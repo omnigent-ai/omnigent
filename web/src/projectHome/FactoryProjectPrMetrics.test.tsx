@@ -172,34 +172,41 @@ it("paginates commit reports and retries a failed continuation independently of 
   expect(requested.filter(({ path }) => path.startsWith(PR))).toHaveLength(1);
 });
 
-it("discards both generations and the old cursor, then explicitly restarts at page one", async () => {
-  let restarted = false;
-  const { requested } = setup((url) => {
-    if (url.pathname !== PR) return emptyStats;
-    if (restarted) return [200, page([SECOND], "B")];
-    return [
-      200,
-      url.searchParams.has("after")
-        ? page([SECOND], "B", "unsafe-next")
-        : page([FIRST], "A", "old-cursor"),
-    ];
-  });
-  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
-  expect(await screen.findByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Load more PRs" }));
-  expect(await screen.findByText(/The recorded PR list changed while loading/)).toBeInTheDocument();
-  expect(screen.queryByRole("link", { name: /example\/repo/ })).toBeNull();
-  expect(screen.queryByRole("button", { name: "Load more PRs" })).toBeNull();
-  const reads = requested.length;
-  await act(async () => {});
-  expect(requested).toHaveLength(reads);
-  restarted = true;
-  fireEvent.click(screen.getByRole("button", { name: "Reload PR list" }));
-  expect(await screen.findByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
-  expect(screen.queryByRole("link", { name: /example\/repo #7/ })).toBeNull();
-  expect(requested.at(-1)?.path).toBe(`${PR}?limit=50`);
-  expect(requested.some(({ path }) => path.includes("unsafe-next"))).toBe(false);
-});
+it.each([200, 400])(
+  "discards a changed snapshot (%i) and restarts without its cursor",
+  async (status) => {
+    let restarted = false;
+    const { requested } = setup((url) => {
+      if (url.pathname !== PR) return emptyStats;
+      if (restarted) return [200, page([SECOND], "B")];
+      if (status === 400 && url.searchParams.has("after"))
+        return [400, { error: { code: "invalid_input", message: "Cursor generation changed" } }];
+      return [
+        200,
+        url.searchParams.has("after")
+          ? page([SECOND], "B", "unsafe-next")
+          : page([FIRST], "A", "old-cursor"),
+      ];
+    });
+    fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+    expect(await screen.findByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Load more PRs" }));
+    expect(
+      await screen.findByText(/The recorded PR list changed while loading/),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /example\/repo/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Load more PRs" })).toBeNull();
+    const reads = requested.length;
+    await act(async () => {});
+    expect(requested).toHaveLength(reads);
+    restarted = true;
+    fireEvent.click(screen.getByRole("button", { name: "Reload PR list" }));
+    expect(await screen.findByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /example\/repo #7/ })).toBeNull();
+    expect(requested.at(-1)?.path).toBe(`${PR}?limit=50`);
+    expect(requested.some(({ path }) => path.includes("unsafe-next"))).toBe(false);
+  },
+);
 
 it.each([null, { complete: false, generation: "A" }, { complete: true }])(
   "withholds an unproven snapshot without polling or exposing its next cursor: %j",
