@@ -47,6 +47,8 @@ from omnigent.stores.conversation_store import (
     SLACK_RESPONDER_LABEL_KEY,
     ConversationUpdateResult,
     is_client_settable_label_key,
+    policy_refused_label_keys,
+    runner_only_label_keys,
 )
 from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
@@ -11151,6 +11153,42 @@ def test_client_settable_label_keys_match_harness_constants() -> None:
     ):
         assert is_client_settable_label_key(key), key
     assert ROLE_CONTINUATION_SOURCE_LABEL_KEY in CLEAR_CARRIED_CONTINUATION_LABEL_KEYS
+
+
+def test_runner_only_label_keys_exempts_only_the_clear_rotation_marker() -> None:
+    """
+    A client PATCH of runner-owned keys needs the bound runner, except the /clear marker.
+
+    The claude /clear rotation re-keys the old session to its own ``-cleared`` bridge id;
+    that exact value passes, while another session's marker and other keys do not.
+    """
+    session_id = "conv_abc123"
+    labels = {
+        "omnigent.claude_native.bridge_id": f"{session_id}-cleared",
+        "omnigent.subagent.dispatch_id": "subagent_a1b2c3d4e5f6",
+        "omnigent.ui": "terminal",
+    }
+    assert runner_only_label_keys(labels, session_id=session_id) == [
+        "omnigent.subagent.dispatch_id"
+    ]
+    assert runner_only_label_keys(
+        {"omnigent.claude_native.bridge_id": "conv_other-cleared"}, session_id=session_id
+    ) == ["omnigent.claude_native.bridge_id"]
+    assert runner_only_label_keys(
+        {"omnigent.claude_native.bridge_id": session_id}, session_id=session_id
+    ) == ["omnigent.claude_native.bridge_id"]
+
+
+def test_policy_refused_label_keys_lists_server_owned_and_runner_owned_keys() -> None:
+    """A policy may write the client-settable keys, not the server-owned or runner-owned ones."""
+    assert policy_refused_label_keys(
+        [
+            "omnigent.project_identity_id",
+            "omnigent.subagent.dispatch_id",
+            "omnigent.ui",
+            "team",
+        ]
+    ) == ["omnigent.project_identity_id", "omnigent.subagent.dispatch_id"]
 
 
 def test_family_membership_is_independent_of_labels(conversation_store) -> None:

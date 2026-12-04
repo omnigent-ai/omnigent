@@ -15,6 +15,10 @@ writes still land atomically.
 
 from __future__ import annotations
 
+import logging
+
+import pytest
+
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.spec.types import LabelDef
 from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -121,3 +125,59 @@ def test_apply_label_writes_values_only_free_transitions(
     # Out-of-enum still rejected.
     engine.apply_label_writes({"role": "root"})
     assert engine.labels["role"] == "guest"
+
+
+# ── Server-owned omnigent.* keys ────────────────────────
+
+
+def test_apply_label_writes_drops_server_owned_omnigent_keys(
+    conversation_store: SqlAlchemyConversationStore,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Identity, approval and creator markers a client may not set are dropped,
+    and the other keys in the batch still land."""
+    engine = _build_engine_with_defs(conversation_store, {})
+    with caplog.at_level(logging.WARNING):
+        engine.apply_label_writes(
+            {
+                "omnigent.project_identity_id": "ident_forged",
+                "omnigent.role_approval_required": "true",
+                "omnigent.created_by_session": "conv_forged",
+                "omnigent.assistant": "1",
+                "team": "ml",
+            }
+        )
+    assert engine.labels == {"team": "ml"}
+    assert "omnigent.project_identity_id" in caplog.text
+
+
+def test_apply_label_writes_drops_runner_owned_keys(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Runner-written bridge and sub-agent ids are the bound runner's, never a policy's."""
+    engine = _build_engine_with_defs(conversation_store, {})
+    engine.apply_label_writes(
+        {
+            "omnigent.subagent.dispatch_id": "subagent_forged",
+            "omnigent.claude_native.bridge_id": "bridge_forged",
+            "team": "ml",
+        }
+    )
+    assert engine.labels == {"team": "ml"}
+
+
+def test_apply_label_writes_keeps_client_settable_omnigent_keys(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A policy can still write omnigent.* keys that clients set."""
+    engine = _build_engine_with_defs(conversation_store, {})
+    engine.apply_label_writes(
+        {
+            "omnigent.ui": "terminal",
+            "omnigent.composer_context.v1.0": "{}",
+        }
+    )
+    assert engine.labels == {
+        "omnigent.ui": "terminal",
+        "omnigent.composer_context.v1.0": "{}",
+    }

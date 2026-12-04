@@ -164,7 +164,20 @@ ASSISTANT_LABEL_KEY = "omnigent.assistant"
 # the route layer refuses any other key under the prefix. Markers that grant identity,
 # routing or a closed or side-chat state never belong here.
 OMNIGENT_LABEL_PREFIX = "omnigent."
-CLIENT_SETTABLE_OMNIGENT_LABEL_KEYS = frozenset(
+CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY = "omnigent.claude_native.bridge_id"
+# Written by the session's bound runner. A client may seed one on create, but a PATCH
+# needs the runner's proof; see :func:`runner_only_label_keys`.
+RUNNER_OWNED_OMNIGENT_LABEL_KEYS = frozenset(
+    {
+        "omnigent.antigravity_native.bridge_id",
+        CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY,
+        "omnigent.codex_native.bridge_id",
+        "omnigent.opencode_native.bridge_id",
+        "omnigent.subagent.delivered_id",
+        "omnigent.subagent.dispatch_id",
+    }
+)
+CLIENT_SETTABLE_OMNIGENT_LABEL_KEYS = RUNNER_OWNED_OMNIGENT_LABEL_KEYS | frozenset(
     {
         PINNED_LABEL_KEY,
         MUTED_LABEL_KEY,
@@ -172,22 +185,17 @@ CLIENT_SETTABLE_OMNIGENT_LABEL_KEYS = frozenset(
         CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY,
         # The session-import CLI sends it on create; it names no source session.
         FORK_CARRY_HISTORY_LABEL_KEY,
-        "omnigent.antigravity_native.bridge_id",
         "omnigent.browser_agent_tools",
-        "omnigent.claude_native.bridge_id",
         "omnigent.claude_native.permission_mode",
         "omnigent.client_create_token",
         # The create route derives the surface from the caller and ignores a body value.
         "omnigent.client_surface",
         "omnigent.codex_native.approval_mode",
-        "omnigent.codex_native.bridge_id",
         "omnigent.composer_context.v1",
         "omnigent.import.source",
-        "omnigent.opencode_native.bridge_id",
         # Sent by the smart-routing CLI on create.
         "omnigent.smart_routing",
-        "omnigent.subagent.delivered_id",
-        "omnigent.subagent.dispatch_id",
+        # Set by the web client and the CLI on create, and by the runner as a terminal mode.
         "omnigent.ui",
         "omnigent.wrapper",
     }
@@ -222,6 +230,26 @@ def carries_to_clear_replacement(key: str) -> bool:
     return is_client_settable_label_key(key) or key in CLEAR_CARRIED_CONTINUATION_LABEL_KEYS
 
 
+def runner_only_label_keys(labels: Mapping[str, str], *, session_id: str) -> list[str]:
+    """
+    Return the runner-owned keys a client PATCH may set only with the bound runner's proof.
+
+    The claude ``/clear`` rotation re-keys the superseded session to its own
+    ``"{session_id}-cleared"`` bridge id, so that one value is exempt.
+
+    :param labels: The PATCH's label mapping, e.g. ``{"omnigent.subagent.dispatch_id": "x"}``.
+    :param session_id: The session the PATCH targets, e.g. ``"conv_abc123"``.
+    :returns: Sorted keys needing runner proof, e.g. ``["omnigent.subagent.dispatch_id"]``.
+    """
+    cleared_bridge_id = f"{session_id}-cleared"
+    return sorted(
+        key
+        for key, value in labels.items()
+        if key in RUNNER_OWNED_OMNIGENT_LABEL_KEYS
+        and not (key == CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY and value == cleared_bridge_id)
+    )
+
+
 def unlisted_omnigent_label_keys(keys: Iterable[str]) -> list[str]:
     """
     Return the ``omnigent.*`` keys a client may not set, sorted.
@@ -231,6 +259,24 @@ def unlisted_omnigent_label_keys(keys: Iterable[str]) -> list[str]:
     :returns: e.g. ``["omnigent.assistant"]``.
     """
     return sorted(key for key in keys if not is_client_settable_label_key(key))
+
+
+def policy_refused_label_keys(keys: Iterable[str]) -> list[str]:
+    """
+    Return the ``omnigent.*`` keys a policy may not write or seed, sorted.
+
+    A policy is not the session's runner, so runner-owned keys are refused too,
+    alongside the keys a client may not set.
+
+    :param keys: Label keys a policy writes or seeds, e.g.
+        ``["omnigent.project_identity_id", "team"]``.
+    :returns: e.g. ``["omnigent.project_identity_id"]``.
+    """
+    key_list = list(keys)
+    return sorted(
+        set(unlisted_omnigent_label_keys(key_list))
+        | RUNNER_OWNED_OMNIGENT_LABEL_KEYS.intersection(key_list)
+    )
 
 
 def server_only_label_keys(keys: Iterable[str]) -> list[str]:

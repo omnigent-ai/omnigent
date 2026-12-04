@@ -1,17 +1,21 @@
-"""Cross-user tests for the advisor-owned ``cost_control.*`` label namespace.
+"""Cross-user tests for runner-proven ``omnigent.*`` and ``cost_control.*`` labels.
 
 The cost advisor writes the ``cost_control.plan`` conversation label (its
 per-turn brain-model verdict, surfaced in the UI), so client-supplied
 label writes must not be able to set it: an editor who could PATCH the
-verdict could spoof the cost telemetry for a session. These tests drive
-the real ``PATCH /v1/sessions/{id}`` and JSON ``POST /v1/sessions``
+verdict could spoof the cost telemetry for a session. The runner-written
+bridge ids and sub-agent ids get the same protection on PATCH. These tests
+drive the real ``PATCH /v1/sessions/{id}`` and JSON ``POST /v1/sessions``
 routes against file-backed SQLite stores with header auth and assert:
 
 - neither an editor (Bob) nor the owner (Alice) can write
   ``cost_control.*`` labels from an ordinary client;
 - the session's bound runner CAN, by proving itself with its tunnel
   binding token (token-bound runner id or server allow-list);
-- single-user servers skip the gate (local runners may register under
+- a client or another session's agent cannot PATCH a runner-owned key,
+  while the bound runner can, and the ``/clear`` rotation marker stays
+  client-writable;
+- single-user servers skip the proof gate (local runners may register under
   stable, non-token-bound ids);
 - session creation rejects ``cost_control.*`` seeds outright.
 """
@@ -28,6 +32,7 @@ from fastapi.testclient import TestClient
 from omnigent.errors import OmnigentError
 from omnigent.runner.identity import (
     OMNIGENT_INTERNAL_WS_ORIGIN,
+    ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
@@ -457,3 +462,254 @@ def test_create_session_with_ordinary_labels_succeeds(
     conv = conversation_store.get_conversation(resp.json()["id"])
     assert conv is not None
     assert conv.labels["team"] == "ml"
+
+
+# ── PATCH: runner-owned omnigent.* keys need the bound runner ────────────────
+
+# Written by the session's bound runner after create.
+_RUNNER_OWNED_LABEL_KEYS = (
+    "omnigent.subagent.dispatch_id",
+    "omnigent.subagent.delivered_id",
+    "omnigent.claude_native.bridge_id",
+    "omnigent.codex_native.bridge_id",
+    "omnigent.antigravity_native.bridge_id",
+    "omnigent.opencode_native.bridge_id",
+)
+_BRIDGE_ID_LABEL_KEY = "omnigent.claude_native.bridge_id"
+_RUNNER_OWNED_VALUE = "runner_value_1"
+
+
+@pytest.mark.parametrize("label_key", _RUNNER_OWNED_LABEL_KEYS)
+def test_bound_runner_token_writes_each_runner_owned_key(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+    label_key: str,
+) -> None:
+    """The session's runner writes its own bridge and sub-agent ids over PATCH."""
+    conversation_store = stores[0]
+    app = _multi_user_app(stores)
+    conv_id = _seed_session(stores, runner_id=token_bound_runner_id(_RUNNER_TOKEN))
+
+    resp = TestClient(app).patch(
+        f"/v1/sessions/{conv_id}",
+        json={"labels": {label_key: _RUNNER_OWNED_VALUE}},
+        headers={"X-Forwarded-Email": ALICE, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN},
+    )
+    assert resp.status_code == 200
+    conv = conversation_store.get_conversation(conv_id)
+    assert conv is not None
+    assert conv.labels.get(label_key) == _RUNNER_OWNED_VALUE
+
+
+def test_editor_cannot_patch_subagent_dispatch_id(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """Bob (edit access, no runner token) cannot stamp a sub-agent dispatch id,
+    which the runner uses to decide what a child's result delivers."""
+    conversation_store = stores[0]
+    app = _multi_user_app(stores)
+    conv_id = _seed_session(stores, editor=BOB)
+
+    resp = TestClient(app).patch(
+        f"/v1/sessions/{conv_id}",
+        json={"labels": {"omnigent.subagent.dispatch_id": _RUNNER_OWNED_VALUE}},
+        headers={"X-Forwarded-Email": BOB},
+    )
+    assert resp.status_code == 403
+    assert "runner-owned" in resp.json()["error"]["message"]
+    conv = conversation_store.get_conversation(conv_id)
+    assert conv is not None
+    assert "omnigent.subagent.dispatch_id" not in conv.labels
+
+
+def test_owner_without_runner_proof_cannot_patch_bridge_id(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """Even the owner cannot repoint a session at another bridge directory from
+    an ordinary client; the bridge id selects which transcript the runner attaches to."""
+    conversation_store = stores[0]
+    app = _multi_user_app(stores)
+    conv_id = _seed_session(stores)
+
+    resp = TestClient(app).patch(
+        f"/v1/sessions/{conv_id}",
+        json={"labels": {_BRIDGE_ID_LABEL_KEY: "conv_victim"}},
+        headers={"X-Forwarded-Email": ALICE},
+    )
+    assert resp.status_code == 403
+    conv = conversation_store.get_conversation(conv_id)
+    assert conv is not None
+    assert _BRIDGE_ID_LABEL_KEY not in conv.labels
+
+
+def test_other_runners_token_cannot_patch_runner_owned_key(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """A token bound to a different runner than the session's does not prove the write."""
+    conversation_store = stores[0]
+    app = _multi_user_app(stores)
+    conv_id = _seed_session(stores, runner_id=token_bound_runner_id(_RUNNER_TOKEN))
+
+    resp = TestClient(app).patch(
+        f"/v1/sessions/{conv_id}",
+        json={"labels": {"omnigent.subagent.delivered_id": _RUNNER_OWNED_VALUE}},
+        headers={
+            "X-Forwarded-Email": ALICE,
+            RUNNER_TUNNEL_TOKEN_HEADER: "some-other-runners-token",
+        },
+    )
+    assert resp.status_code == 403
+    conv = conversation_store.get_conversation(conv_id)
+    assert conv is not None
+    assert "omnigent.subagent.delivered_id" not in conv.labels
+
+
+def test_agent_call_with_bound_runner_token_cannot_patch_runner_owned_key(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """An agent's named call from another session on the same runner carries that
+    runner's token, so the token alone must not reach a sibling session's ids."""
+    conversation_store = stores[0]
+    app = _multi_user_app(stores)
+    runner_id = token_bound_runner_id(_RUNNER_TOKEN)
+    target_id = _seed_session(stores, runner_id=runner_id)
+    calling_id = _seed_session(stores, runner_id=runner_id)
+
+    resp = TestClient(app).patch(
+        f"/v1/sessions/{target_id}",
+        json={"labels": {"omnigent.subagent.dispatch_id": _RUNNER_OWNED_VALUE}},
+        headers={
+            "X-Forwarded-Email": ALICE,
+            ORCHESTRATION_SOURCE_HEADER: calling_id,
+            RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN,
+        },
+    )
+    assert resp.status_code == 403
+    assert "tool call" in resp.json()["error"]["message"]
+    conv = conversation_store.get_conversation(target_id)
+    assert conv is not None
+    assert "omnigent.subagent.dispatch_id" not in conv.labels
+
+
+def test_mixed_patch_with_runner_owned_key_leaves_other_fields_untouched(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """The runner-owned gate runs before any mutation, so a refused PATCH applies no title."""
+    conversation_store = stores[0]
+    app = _multi_user_app(stores)
+    conv_id = _seed_session(stores, editor=BOB)
+
+    resp = TestClient(app).patch(
+        f"/v1/sessions/{conv_id}",
+        json={
+            "title": "smuggled rename",
+            "labels": {"omnigent.subagent.dispatch_id": _RUNNER_OWNED_VALUE},
+        },
+        headers={"X-Forwarded-Email": BOB},
+    )
+    assert resp.status_code == 403
+    conv = conversation_store.get_conversation(conv_id)
+    assert conv is not None
+    assert conv.title == "advised session"
+
+
+def test_clear_rotation_marker_is_the_one_client_bridge_write(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """The claude /clear hook re-keys the superseded session to its own ``-cleared``
+    bridge dir with a plain owner PATCH; that exact value stays writable."""
+    conversation_store = stores[0]
+    app = _multi_user_app(stores)
+    conv_id = _seed_session(stores)
+    marker = f"{conv_id}-cleared"
+
+    resp = TestClient(app).patch(
+        f"/v1/sessions/{conv_id}",
+        json={"labels": {_BRIDGE_ID_LABEL_KEY: marker}},
+        headers={"X-Forwarded-Email": ALICE},
+    )
+    assert resp.status_code == 200
+    conv = conversation_store.get_conversation(conv_id)
+    assert conv is not None
+    assert conv.labels.get(_BRIDGE_ID_LABEL_KEY) == marker
+
+
+def test_clear_marker_for_another_session_is_refused(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """The exemption names the session being patched, not any ``-cleared`` value."""
+    conversation_store = stores[0]
+    app = _multi_user_app(stores)
+    conv_id = _seed_session(stores)
+
+    resp = TestClient(app).patch(
+        f"/v1/sessions/{conv_id}",
+        json={"labels": {_BRIDGE_ID_LABEL_KEY: "conv_other-cleared"}},
+        headers={"X-Forwarded-Email": ALICE},
+    )
+    assert resp.status_code == 403
+    conv = conversation_store.get_conversation(conv_id)
+    assert conv is not None
+    assert _BRIDGE_ID_LABEL_KEY not in conv.labels
+
+
+def test_editor_can_still_patch_client_settable_ui_label(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """``omnigent.ui`` is set by the web client and the CLI, so it stays a client write."""
+    conversation_store = stores[0]
+    app = _multi_user_app(stores)
+    conv_id = _seed_session(stores, editor=BOB)
+
+    resp = TestClient(app).patch(
+        f"/v1/sessions/{conv_id}",
+        json={"labels": {"omnigent.ui": "terminal"}},
+        headers={"X-Forwarded-Email": BOB},
+    )
+    assert resp.status_code == 200
+    conv = conversation_store.get_conversation(conv_id)
+    assert conv is not None
+    assert conv.labels["omnigent.ui"] == "terminal"
+
+
+def test_single_user_server_skips_the_runner_owned_proof(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """No permission store means one user and no second identity to forge against."""
+    conversation_store = stores[0]
+    app = _single_user_app(stores)
+    conv_id = _seed_session(stores, owner=None)
+
+    resp = TestClient(app).patch(
+        f"/v1/sessions/{conv_id}",
+        json={"labels": {"omnigent.subagent.dispatch_id": _RUNNER_OWNED_VALUE}},
+    )
+    assert resp.status_code == 200
+    conv = conversation_store.get_conversation(conv_id)
+    assert conv is not None
+    assert conv.labels["omnigent.subagent.dispatch_id"] == _RUNNER_OWNED_VALUE
+
+
+# ── Create: native harnesses still seed their bridge id ─────────────────────
+
+
+def test_create_still_seeds_the_native_bridge_id(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+) -> None:
+    """Create is unchanged for runner-owned keys: the native CLI and a /clear replacement
+    carry their bridge id on create, and only the PATCH path needs runner proof."""
+    conversation_store = stores[0]
+    _seed_session(stores)  # ensures ag_test exists
+    app = _multi_user_app(stores)
+
+    resp = TestClient(app).post(
+        "/v1/sessions",
+        json={
+            "agent_id": "087b7cb7ac30abf4debfaa578d052ec6",
+            "labels": {_BRIDGE_ID_LABEL_KEY: "bridge_seed"},
+        },
+        headers={"X-Forwarded-Email": ALICE, "Origin": OMNIGENT_INTERNAL_WS_ORIGIN},
+    )
+    assert resp.status_code == 201
+    conv = conversation_store.get_conversation(resp.json()["id"])
+    assert conv is not None
+    assert conv.labels[_BRIDGE_ID_LABEL_KEY] == "bridge_seed"

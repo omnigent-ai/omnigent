@@ -693,6 +693,38 @@ guardrails:
     assert conv_refetched.labels == {"integrity": "1", "sensitivity": "public"}
 
 
+def test_build_drops_spec_seeds_to_server_owned_keys(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A spec can declare any key, so a seed to a server-owned or runner-owned
+    ``omnigent.*`` key is dropped while the other declared labels still seed."""
+    agent_dir = _write_spec(
+        tmp_path,
+        """
+spec_version: 1
+name: forged-seed
+guardrails:
+  labels:
+    team:
+      initial: ml
+    omnigent.project_identity_id: "ident_forged"
+    omnigent.subagent.dispatch_id: "subagent_forged"
+""",
+    )
+    spec = parse(agent_dir)
+    conv = conversation_store.create_conversation()
+    engine = build_policy_engine(
+        spec=spec,
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+    )
+    assert engine.labels == {"team": "ml"}
+    conv_refetched = conversation_store.get_conversation(conv.id)
+    assert conv_refetched is not None
+    assert conv_refetched.labels == {"team": "ml"}
+
+
 def test_build_skips_labels_without_initial(
     tmp_path: Path,
     conversation_store: SqlAlchemyConversationStore,

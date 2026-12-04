@@ -32,7 +32,11 @@ from omnigent.spec.types import (
     StateUpdate,
     StateUpdateAction,
 )
-from omnigent.stores.conversation_store import ConversationStore, DailyCostState
+from omnigent.stores.conversation_store import (
+    ConversationStore,
+    DailyCostState,
+    policy_refused_label_keys,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -532,6 +536,11 @@ class PolicyEngine:
         the store so either every surviving write lands or
         none do.
 
+        ``omnigent.*`` keys a client may not set, and runner-owned
+        keys, are also dropped (with a log line): a policy is not
+        the session's runner, and the drop keeps the evaluation's
+        decision intact.
+
         :param set_labels: Mapping of label key to new value.
             No-op on empty dict. Writes update both the hot
             cache on this engine and the persistent row in
@@ -539,7 +548,7 @@ class PolicyEngine:
         """
         if not set_labels:
             return
-        filtered = self._filter_schema_valid(set_labels)
+        filtered = self._filter_schema_valid(self._drop_server_owned_labels(set_labels))
         if not filtered:
             return
         self._store.set_labels(self._conversation_id, filtered)
@@ -982,6 +991,23 @@ class PolicyEngine:
             title.
         """
         return replace(ctx, conversation_title=self._conversation_title)
+
+    def _drop_server_owned_labels(self, set_labels: dict[str, str]) -> dict[str, str]:
+        """
+        Drop policy writes to ``omnigent.*`` keys a policy may not set.
+
+        Covers the keys clients can't set (identity, routing, closed and
+        side-chat markers) and the runner-owned keys. Dropped keys are logged
+        by name, not raised, so the policy decision still applies.
+
+        :param set_labels: Caller's requested writes.
+        :returns: Subset of *set_labels* whose keys a policy may write.
+        """
+        refused = policy_refused_label_keys(set_labels)
+        if not refused:
+            return set_labels
+        logger.warning("Dropped policy label writes to server-owned keys: %s", refused)
+        return {key: value for key, value in set_labels.items() if key not in refused}
 
     def _filter_schema_valid(
         self,

@@ -12187,17 +12187,90 @@ def _require_cost_control_label_authority(
     """
     if not multi_user:
         return
+    if _runner_tunnel_proves_bound_runner(
+        tunnel_token=tunnel_token,
+        bound_runner_id=bound_runner_id,
+        allowed_tunnel_tokens=allowed_tunnel_tokens,
+    ):
+        return
     keys = ", ".join(repr(key) for key in reserved_keys)
-    token = (tunnel_token or "").strip()
-    if token:
-        if allowed_tunnel_tokens is not None and token in allowed_tunnel_tokens:
-            return
-        if bound_runner_id is not None and token_bound_runner_id(token) == bound_runner_id:
-            return
     raise OmnigentError(
         f"labels {keys} are in the policy-owned "
         f"{COST_CONTROL_LABEL_NAMESPACE}* namespace; only the session's "
         "bound runner may write them",
+        code=ErrorCode.FORBIDDEN,
+    )
+
+
+def _runner_tunnel_proves_bound_runner(
+    *,
+    tunnel_token: str | None,
+    bound_runner_id: str | None,
+    allowed_tunnel_tokens: frozenset[str] | None,
+) -> bool:
+    """
+    Return whether a runner tunnel token proves the session's bound runner.
+
+    Accepted when the token is on the server's allow-list, or when it is
+    token-bound to *bound_runner_id* (the tunnel route's trust model).
+
+    :param tunnel_token: The ``X-Omnigent-Runner-Tunnel-Token`` header, or ``None``.
+    :param bound_runner_id: The session's ``runner_id``, or ``None`` if unbound.
+    :param allowed_tunnel_tokens: The server's allow-list, or ``None``.
+    :returns: ``True`` only when the token is present and proves the runner.
+    """
+    token = (tunnel_token or "").strip()
+    if not token:
+        return False
+    if allowed_tunnel_tokens is not None and token in allowed_tunnel_tokens:
+        return True
+    return bound_runner_id is not None and token_bound_runner_id(token) == bound_runner_id
+
+
+def _require_runner_owned_label_authority(
+    *,
+    reserved_keys: Sequence[str],
+    agent_call: bool,
+    tunnel_token: str | None,
+    bound_runner_id: str | None,
+    allowed_tunnel_tokens: frozenset[str] | None,
+    multi_user: bool,
+) -> None:
+    """
+    Authorize a PATCH of runner-written ``omnigent.*`` label keys.
+
+    A session's bridge id and sub-agent ids are written by its bound runner. A
+    person's client PATCH is refused, and so is an agent's named tool call: the
+    runner's token rides on those calls too, so it would otherwise reach any
+    session on that runner. Single-user servers skip the runner-proof check, as
+    the cost-control gate does, because local runners may register under stable
+    ids unrelated to their token.
+
+    :param reserved_keys: The runner-owned keys the request writes, e.g.
+        ``("omnigent.subagent.dispatch_id",)``. Quoted in the error.
+    :param agent_call: Whether the request carries the orchestration-source
+        header, i.e. it is an agent's named call.
+    :param tunnel_token: Value of the ``X-Omnigent-Runner-Tunnel-Token`` header.
+    :param bound_runner_id: The session's current ``runner_id``, or ``None``.
+    :param allowed_tunnel_tokens: The server's tunnel-token allow-list, or ``None``.
+    :param multi_user: ``True`` when the server enforces per-user permissions.
+    :raises OmnigentError: 403 when the caller is an agent call, or presents no
+        runner proof on a multi-user server.
+    """
+    keys = ", ".join(repr(key) for key in reserved_keys)
+    if agent_call:
+        raise OmnigentError(
+            f"labels {keys} are runner-owned and cannot be set by an agent's tool call",
+            code=ErrorCode.FORBIDDEN,
+        )
+    if not multi_user or _runner_tunnel_proves_bound_runner(
+        tunnel_token=tunnel_token,
+        bound_runner_id=bound_runner_id,
+        allowed_tunnel_tokens=allowed_tunnel_tokens,
+    ):
+        return
+    raise OmnigentError(
+        f"labels {keys} are runner-owned; only the session's bound runner may write them",
         code=ErrorCode.FORBIDDEN,
     )
 
@@ -13879,6 +13952,7 @@ __all__ = [
     "_require_filesystem_attachment_harness",
     "_require_host_conn_for_worktree",
     "_require_permission_mode_forward",
+    "_require_runner_owned_label_authority",
     "_resolve_harness",
     "_resolve_llm_model",
     "_resolve_skill_meta_text_via_runner",

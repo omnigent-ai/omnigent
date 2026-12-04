@@ -245,6 +245,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_collaboration_mode_forward,
     _require_cost_control_label_authority,
     _require_permission_mode_forward,
+    _require_runner_owned_label_authority,
     _resolve_harness,
     _runner_supports_side_chat_settings,
     _RunnerForwardResult,
@@ -347,6 +348,7 @@ from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     muted_label_key,
     pinned_label_key,
+    runner_only_label_keys,
     runner_seen_is_fresh,
 )
 from omnigent.stores.conversation_store import (
@@ -4852,6 +4854,24 @@ def register_core_routes(
                     tunnel_token=request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER),
                     bound_runner_id=(
                         _conv_for_reserved.runner_id if _conv_for_reserved is not None else None
+                    ),
+                    allowed_tunnel_tokens=runner_tunnel_tokens,
+                    multi_user=permission_store is not None,
+                )
+            # Runner-written keys (bridge ids, sub-agent ids) need the bound runner's proof.
+            _runner_owned_keys = runner_only_label_keys(body.labels, session_id=session_id)
+            if _runner_owned_keys:
+                _conv_for_runner_owned = await asyncio.to_thread(
+                    conversation_store.get_conversation, session_id
+                )
+                _require_runner_owned_label_authority(
+                    reserved_keys=_runner_owned_keys,
+                    agent_call=ORCHESTRATION_SOURCE_HEADER in request.headers,
+                    tunnel_token=request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER),
+                    bound_runner_id=(
+                        _conv_for_runner_owned.runner_id
+                        if _conv_for_runner_owned is not None
+                        else None
                     ),
                     allowed_tunnel_tokens=runner_tunnel_tokens,
                     multi_user=permission_store is not None,

@@ -58,6 +58,7 @@ from omnigent.stores.conversation_store import (
     ConversationStore,
     DailyCostState,
     SpawnTreeUsage,
+    policy_refused_label_keys,
 )
 from omnigent.stores.policy_store import PolicyStore
 
@@ -1253,6 +1254,10 @@ def _seed_and_load_labels(
         for key, ldef in label_defs.items()
         if ldef.initial is not None and key not in existing
     }
+    # A spec can declare any key, so a seed to a server-owned key is dropped like a policy write.
+    if refused := policy_refused_label_keys(to_seed):
+        _logger.warning("Dropped spec label seeds to server-owned keys: %s", refused)
+        to_seed = {key: value for key, value in to_seed.items() if key not in refused}
     if to_seed:
         conversation_store.set_labels(conversation_id, to_seed)
         # Re-read to pick up the freshly seeded values plus any
