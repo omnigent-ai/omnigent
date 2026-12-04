@@ -120,9 +120,12 @@ def create_board_read_router(access: FactoryAccess) -> APIRouter:
 
     @router.get(path + "/stages", dependencies=dark)
     async def stages(
-        request: Request, caller: Annotated[BoardReadCaller, Depends(ready)]
+        request: Request,
+        caller: Annotated[BoardReadCaller, Depends(ready)],
+        after: str | None = Query(default=None, max_length=200),
+        limit: int = Query(default=50, ge=1, le=100),
     ) -> dict[str, Any]:
-        return await read(request, caller, action="stages")
+        return await read(request, caller, action="stages", after=after, limit=limit)
 
     async def manager(caller: Annotated[BoardReadCaller, Depends(ready)]) -> FactoryCaller:
         if caller.source is not None:

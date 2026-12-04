@@ -17,7 +17,11 @@ from omnigent.server.mcp_registry import McpRegistry, McpService
 from omnigent.server.permissions import session_owner_id
 from omnigent.server.registry_gateway import execute_registry_tool, registry_user
 from omnigent.server.routes._auth_helpers import require_access, require_user
-from omnigent.server.routes._sessions.helpers import _build_actor, _load_agent_spec_for_session
+from omnigent.server.routes._sessions.helpers import (
+    _build_actor,
+    _load_agent_spec_for_session,
+    _mcp_ok_response,
+)
 from omnigent.server.routes._sessions.orchestration import _handle_mcp_tools_call
 from omnigent.server.routes.connections_base import ConnectionError
 from omnigent.spec.types import MCPServerConfig
@@ -33,6 +37,8 @@ class McpPolicyContext:
     service: McpService | None
     credential_user: str
     policy_actor: dict[str, str] | None
+    #: Return this refusal without running the tool or its policies.
+    tool_error: str | None = None
 
 
 class McpPolicyAdapter:
@@ -106,18 +112,21 @@ class McpPolicyAdapter:
             raise HTTPException(404, "MCP service is unavailable")
         if not runner_authorized(request, conv):
             raise HTTPException(403, "Factory tools require the session's runner")
-        await factory.preflight_tool_request(request, conv)
-        owner = await asyncio.to_thread(
-            session_owner_id, self.conversation_store, self.permission_store, conv
-        )
-        if not await asyncio.to_thread(factory.session_active, conv, owner):
-            raise HTTPException(403, "Factory isn't on for this session")
+        actor = mcp_policy_actor(request, conv, caller)
+        tool_error = await factory.preflight_tool_request(request, conv, actor)
+        if tool_error is None:
+            owner = await asyncio.to_thread(
+                session_owner_id, self.conversation_store, self.permission_store, conv
+            )
+            if not await asyncio.to_thread(factory.session_active, conv, owner):
+                raise HTTPException(403, "Factory isn't on for this session")
         return McpPolicyContext(
             conv,
             MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry"),
             None,
             registry_user(_build_actor(caller)),
-            mcp_policy_actor(request, conv, caller),
+            actor,
+            tool_error,
         )
 
     async def list_tools(
@@ -141,6 +150,14 @@ class McpPolicyAdapter:
         rpc_id: int | str | None,
         params: dict[str, Any],
     ) -> Response:
+        if context.tool_error is not None:
+            return _mcp_ok_response(
+                rpc_id,
+                {
+                    "content": [{"type": "text", "text": context.tool_error}],
+                    "isError": True,
+                },
+            )
         name = f"{context.config.name}__{params['name']}"
 
         async def execute(arguments: dict[str, Any]) -> dict[str, Any]:

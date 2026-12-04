@@ -44,7 +44,7 @@ from tests.server.routes.test_factory_routes import (
     GATED_TABLES,
     _from_agent,
 )
-from tests.server.test_factory_tools import _call, _with_tools
+from tests.server.test_factory_tools import _call, _rpc, _with_tools
 
 pytestmark = pytest.mark.asyncio
 
@@ -221,7 +221,8 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
         return result
 
     monkeypatch.setattr(store, "record_board_read", audit)
-    response = await board.client.get(board.url(action), headers=board.agent)
+    paging = {"limit": 1} if action == "stages" else {}
+    response = await board.client.get(board.url(action), headers=board.agent, params=paging)
     assert response.status_code == 200, response.text
     failed, tool = await _call(
         board.client,
@@ -230,11 +231,40 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
         project_id=board.target,
         action=action,
         ticket_id=board.ticket,
+        **paging,
     )
     assert not failed, tool
     data = _data(response.json())
     assert data == _data(tool)
-    assert [row["action"] for row in recorded] == [action, action]
+    reads = 2
+    if action == "stages":
+        stages = []
+        for position in range(4):
+            assert len(data["stages"]) == 1
+            stages.append(data["stages"][0]["id"])
+            if position == 3:
+                assert data["next_cursor"] is None
+                break
+            assert isinstance(data["next_cursor"], str) and data["next_cursor"]
+            paging["after"] = data["next_cursor"]
+            response = await board.client.get(
+                board.url(action), headers=board.agent, params=paging
+            )
+            assert response.status_code == 200, response.text
+            failed, tool = await _call(
+                board.client,
+                board.agent,
+                "project_board_read",
+                project_id=board.target,
+                action=action,
+                **paging,
+            )
+            assert not failed, tool
+            data = _data(response.json())
+            assert data == _data(tool)
+            reads += 2
+        assert stages == ["open", "in_progress", "review", "done"]
+    assert [row["action"] for row in recorded] == [action] * reads
     assert all(
         row["source_session_id"] == board.session_id and row["user_id"] == ALICE
         for row in recorded
@@ -266,7 +296,7 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
         f"/v1/projects/{board.target}/board-reads/audit", headers=AS_BOB
     )
     assert audit_response.status_code == 200, audit_response.text
-    assert [row["action"] for row in audit_response.json()["data"]] == [action, action]
+    assert [row["action"] for row in audit_response.json()["data"]] == [action] * reads
 
 
 @pytest.mark.parametrize("transport", ["http", "mcp"])
@@ -319,7 +349,12 @@ async def test_cold_gate_checks_precede_factory_and_beta_tables(
                     },
                 },
             )
-            assert response.status_code in (403, 404), response.text
+            if gate.startswith("target"):
+                assert response.status_code == 200 and response.json()["result"]["isError"], (
+                    response.text
+                )
+            else:
+                assert response.status_code in (403, 404), response.text
     counted = [statement for statement in statements if not statement.startswith("PRAGMA")]
     assert not any(table in sql for table in GATED_TABLES for sql in counted), counted
     if gate == "global":
@@ -656,10 +691,79 @@ async def test_project_authentication_hides_project_state(
         for url in urls:
             response = await board.client.get(url, headers=headers)
             assert response.status_code == expected, response.text
+    responses = [
+        await _rpc(
+            board.client,
+            board.agent,
+            "tools/call",
+            {"name": "project_board_read", "arguments": {"project_id": project_id}},
+        )
+        for project_id in projects
+    ]
+    assert [response.status_code for response in responses] == [200, 200, 200]
+    payloads = [response.json() for response in responses]
+    assert payloads[0] == payloads[1] == payloads[2]
+    assert payloads[0] == {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"content": [{"type": "text", "text": "Project not found"}], "isError": True},
+    }
     monkeypatch.setattr(board.factory, "_may_be_enabled", lambda: False)
+    monkeypatch.setattr(
+        board.client._transport.app.state,
+        "feature_flags",
+        resolve_feature_flags({"OMNIGENT_FEATURES": ""}),
+    )
     with recorded_statements(db_uri) as statements:
         for headers in ({}, AS_ALICE):
             for url in urls:
                 response = await board.client.get(url, headers=headers)
                 assert response.status_code == 404, response.text
+        globally_off = [
+            await _rpc(
+                board.client,
+                board.agent,
+                "tools/call",
+                {"name": "project_board_read", "arguments": {"project_id": project_id}},
+            )
+            for project_id in projects
+        ]
+        assert [response.status_code for response in globally_off] == [404, 404, 404]
+        assert globally_off[0].json() == globally_off[1].json() == globally_off[2].json()
     assert statements == []
+
+
+async def test_stage_cursors_are_deterministic_and_reject_invalid_or_stale_pages(
+    board: Board,
+) -> None:
+    url = board.url("stages")
+    response = await board.client.get(url, headers=board.agent, params={"limit": 1})
+    assert response.status_code == 200, response.text
+    first = _data(response.json())
+    assert len(first["stages"]) == 1
+    cursor = first["next_cursor"]
+    assert cursor and cursor not in ("1", first["stages"][0]["id"])
+    repeated = await board.client.get(url, headers=board.agent, params={"limit": 1})
+    assert _data(repeated.json())["next_cursor"] == cursor
+    for invalid in ("", "malformed"):
+        refused = await board.client.get(url, headers=board.agent, params={"after": invalid})
+        assert refused.status_code == 400, refused.text
+    failed, problem = await _call(
+        board.client,
+        board.agent,
+        "project_board_read",
+        project_id=board.target,
+        action="stages",
+        after="malformed",
+    )
+    assert failed and "Invalid board read cursor" in problem, problem
+    full = await board.client.get(url, headers=board.agent)
+    stages = _data(full.json())["stages"]
+    edited = await board.client.put(
+        f"/v1/projects/{board.target}/factory/stages",
+        headers=AS_BOB,
+        json={"stages": [stages[0], stages[2], stages[1], stages[3]]},
+    )
+    assert edited.status_code == 200, edited.text
+    stale = await board.client.get(url, headers=board.agent, params={"after": cursor})
+    assert stale.status_code == 400, stale.text

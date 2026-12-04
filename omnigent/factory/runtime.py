@@ -403,29 +403,45 @@ class FactoryRuntime:
         return {"result": {"output": f"Unknown Factory tool {name!r}"}, "isError": True}
 
     async def preflight_tool_request(
-        self, request: Request, conversation: Conversation | None = None
-    ) -> None:
-        """Check a foreign board's core gate before MCP opens the source's Factory tables."""
-        from omnigent.factory.board_reads import preflight
+        self,
+        request: Request,
+        conversation: Conversation | None = None,
+        actor: dict[str, str] | None = None,
+    ) -> str | None:
+        """Check foreign board gates and target access before tool policies run."""
+        from omnigent.factory.access import project_access
+        from omnigent.factory.board_reads import core_project, preflight
 
         try:
             body = await request.json()
         except ValueError:
-            return  # The gateway owns JSON-RPC validation.
+            return None  # The gateway owns JSON-RPC validation.
         if not isinstance(body, dict) or body.get("method") != "tools/call":
-            return
+            return None
         params = body.get("params")
         if not isinstance(params, dict) or params.get("name") != "project_board_read":
-            return
+            return None
         if not self.may_be_enabled():
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if conversation is None:
-            return
+            return None
         arguments = params.get("arguments")
         target = arguments.get("project_id") if isinstance(arguments, dict) else None
-        await asyncio.to_thread(
-            preflight, self, conversation, target if isinstance(target, str) else ""
-        )
+        await asyncio.to_thread(core_project, self, conversation.project_id)
+        try:
+            own, project = await asyncio.to_thread(
+                preflight, self, conversation, target if isinstance(target, str) else ""
+            )
+            if own.id not in (factory_settings(project.config).get("board_readers") or []):
+                return "Project not found"
+            await asyncio.to_thread(
+                project_access, self, project.id, (actor or {}).get("run_as") or None
+            )
+        except OmnigentError as exc:
+            if exc.code in (ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN):
+                return "Project not found"
+            raise
+        return None
 
     # ── Session hooks ───────────────────────────────────────────────────────
 

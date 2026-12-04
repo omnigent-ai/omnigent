@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import time
 from typing import Any, Literal, get_args
@@ -37,8 +39,17 @@ class BoardRead(BaseModel):
     action: ReadAction = "list"
     ticket_id: str | None = Field(default=None, max_length=64)
     stage_id: str | None = Field(default=None, max_length=64)
-    after: str | None = Field(default=None, max_length=200)
-    limit: int = Field(default=50, ge=1, le=min(TICKET_PAGE_MAX, EVENT_PAGE_MAX))
+    after: str | None = Field(
+        default=None,
+        max_length=200,
+        description="The next_cursor from the previous ticket, comment or stage page.",
+    )
+    limit: int = Field(
+        default=50,
+        ge=1,
+        le=min(TICKET_PAGE_MAX, EVENT_PAGE_MAX),
+        description="Maximum items in a ticket, comment or stage page.",
+    )
 
     @model_validator(mode="after")
     def ticket_required(self) -> BoardRead:
@@ -133,6 +144,46 @@ def _framed(data: dict[str, Any]) -> str:
     return f"{BOARD_READ_NOTICE}\n<foreign_board_data>\n{encoded}\n</foreign_board_data>"
 
 
+def _stage_page(project: Project, arguments: BoardRead) -> dict[str, Any]:
+    stages = project_stages(factory_settings(project.config)).stages
+    # Bind the cursor to this project's ordered stage IDs, so reordering needs a fresh page.
+    fingerprint = hashlib.sha256(
+        json.dumps([project.id, [stage.id for stage in stages]], separators=(",", ":")).encode()
+    ).hexdigest()
+    start = 0
+    if arguments.after is not None:
+        raw = base64.b64decode(
+            arguments.after + "=" * (-len(arguments.after) % 4), altchars=b"-_", validate=True
+        ).decode("ascii")
+        version, offset, saved = raw.split(":")
+        start = int(offset)
+        if (
+            version != "1"
+            or saved != fingerprint
+            or str(start) != offset
+            or not 1 <= start <= len(stages)
+        ):
+            raise ValueError("Invalid stage cursor")
+    end = min(start + arguments.limit, len(stages))
+    next_cursor = (
+        base64.urlsafe_b64encode(f"1:{end}:{fingerprint}".encode()).decode("ascii").rstrip("=")
+        if end < len(stages)
+        else None
+    )
+    return {
+        "stages": [
+            {
+                "id": stage.id,
+                "name": stage.name,
+                "instructions": stage.instructions,
+                "is_complete": stage.is_complete,
+            }
+            for stage in stages[start:end]
+        ],
+        "next_cursor": next_cursor,
+    }
+
+
 def read_board(
     factory: FactoryRuntime,
     source: Conversation,
@@ -176,15 +227,7 @@ def read_board(
                 tickets=[_summary(ticket) for ticket in page.items], next_cursor=page.next_cursor
             )
         elif arguments.action == "stages":
-            data["stages"] = [
-                {
-                    "id": stage.id,
-                    "name": stage.name,
-                    "instructions": stage.instructions,
-                    "is_complete": stage.is_complete,
-                }
-                for stage in project_stages(factory_settings(target.config)).stages
-            ]
+            data.update(_stage_page(target, arguments))
         else:
             ticket_id = parse_id(arguments.ticket_id)
             ticket = factory.tickets.get_ticket(target.id, ticket_id or "")
