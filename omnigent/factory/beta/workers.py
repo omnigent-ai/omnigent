@@ -20,6 +20,7 @@ from functools import partial
 from typing import Any
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
+from omnigent.errors import OmnigentError
 from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.cleanup import delete_project_batch
@@ -263,10 +264,19 @@ def run_sweep(
                 if workspace in unavailable_workspaces:
                     continue
                 try:
+                    prepare = before_delete
                     while run.batch(
-                        partial(_delete_project_in_scope, store, workspace, project, before_delete)
+                        partial(_delete_project_in_scope, store, workspace, project, prepare)
                     ):
-                        pass
+                        # Prepare only the first batch; later batches have the same managers.
+                        prepare = None
+                except OmnigentError as error:
+                    _logger.warning(
+                        "Skipping beta cleanup for project %s in workspace %d (%s)",
+                        project,
+                        workspace,
+                        error.code,
+                    )
                 except BackgroundScopeUnavailableError:
                     unavailable_workspaces.add(workspace)
                     _logger.warning("Background principal unavailable in workspace %d", workspace)

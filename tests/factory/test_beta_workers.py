@@ -977,6 +977,54 @@ def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
     assert calls == [None]
 
 
+def test_cleanup_refusal_skips_one_project_and_still_walks_claims(
+    store: SqlAlchemyBetaFactoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    # Both projects are deleted. Their bindings and claims outlive them.
+    refused, healthy = "1" * 32, "2" * 32
+    for project_id, channel in ((refused, "C0REFUSED"), (healthy, "C0HEALTHY")):
+        store.put_with_claim(
+            project_id,
+            "slack_binding",
+            uuid.uuid4().hex,
+            {"v": 1, "channel_id": channel},
+            claim_kind="slack_channel",
+        )
+    for index in range(3):
+        store.put_doc(healthy, "note", f"k{index}", {"v": 1})
+    # The healthy project takes several delete batches, but preparation happens once.
+    monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
+    prepared = []
+
+    def prepare(project_id: str) -> None:
+        assert current_workspace_id() == 0
+        prepared.append(project_id)
+        if project_id == refused:
+            raise OmnigentError("private cleanup details", code=ErrorCode.CONFLICT)
+
+    run_sweep(store, holder="cleanup-test", before_delete=prepare, sleep=lambda _seconds: None)
+    assert prepared == [refused, healthy]
+    assert store.list_docs(refused, "slack_binding").items
+    assert store.list_docs(healthy, "slack_binding").items == []
+    assert store.list_docs(healthy, "note").items == []
+    # Claim cleanup must run even though a refused binding remains.
+    for channel in ("C0REFUSED", "C0HEALTHY"):
+        assert store.get_doc(WORKSPACE_SCOPE, "slack_channel", channel) is None
+    assert refused in caplog.text and "Skipping beta cleanup" in caplog.text
+    assert "private cleanup details" not in caplog.text
+    # A completed pass resets its cursor, so the refused project is retried next time.
+    assert store.acquire_lease("sweep", "cleanup-test", 1) == {}
+    run_sweep(
+        store, holder="cleanup-test", before_delete=prepared.append, sleep=lambda _seconds: None
+    )
+    assert prepared == [refused, healthy, refused]
+    assert store.list_docs(refused, "slack_binding").items == []
+
+
 def test_cross_workspace_queries_never_select_envelope_columns(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
