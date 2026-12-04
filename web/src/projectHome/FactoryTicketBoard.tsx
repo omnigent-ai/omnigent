@@ -171,14 +171,37 @@ function FactoryProjectHome({
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
-  // A role's chat opened from the ticket takes the panel's place; phones open the session.
+  const boardRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const previousTicket = useRef(ticketId);
+  // Phone role links open the session; a chat already open stays mounted on resize.
   const phone = useIsMobileViewport();
-  const chatSessionId =
-    ticketId !== null && !phone ? searchParams.get(PROJECT_PANEL_CHAT_PARAM) : null;
+  const chatSessionId = ticketId !== null ? searchParams.get(PROJECT_PANEL_CHAT_PARAM) : null;
   const [expansion, setExpansion] = useState({ ticketId, expanded: false });
   // Each newly selected ticket starts restored, including browser-history navigation.
   if (expansion.ticketId !== ticketId) setExpansion({ ticketId, expanded: false });
   const expanded = expansion.ticketId === ticketId && expansion.expanded;
+  useLayoutEffect(() => {
+    const active = document.activeElement;
+    if (
+      (phone || expanded) &&
+      ticketId !== null &&
+      active instanceof HTMLElement &&
+      boardRef.current?.contains(active)
+    ) {
+      panelRef.current?.focus();
+    }
+    if (ticketId === null && previousTicket.current !== null && active === document.body) {
+      const links = boardRef.current?.querySelectorAll<HTMLAnchorElement>("a[href]");
+      const card = Array.from(links ?? []).find(
+        (link) =>
+          new URL(link.href).searchParams.get(PROJECT_PANEL_TICKET_PARAM) ===
+          previousTicket.current,
+      );
+      card?.focus();
+    }
+    previousTicket.current = ticketId;
+  }, [ticketId, phone, expanded]);
   const composerOpen = Boolean(composer);
   const filesOpen = searchParams.get("view") === "files" && ticketId === null && !composerOpen;
   const filesButton = useRef<HTMLButtonElement>(null);
@@ -295,6 +318,7 @@ function FactoryProjectHome({
   return (
     <div className="flex min-h-0 min-w-0 flex-1">
       <div
+        ref={boardRef}
         hidden={expanded || (phone && (ticketId !== null || filesOpen))}
         className={cn(
           "relative min-h-0 min-w-0 flex-1",
@@ -368,11 +392,14 @@ function FactoryProjectHome({
       </div>
       {ticketId !== null && (
         <aside
+          ref={panelRef}
+          tabIndex={-1}
           aria-label="Ticket"
           data-escape-owner=""
           className={cn(
-            "flex min-h-0 min-w-0 flex-col pt-1 pr-4 pb-4 pl-4",
-            expanded ? "flex-1" : "flex-1 md:w-[28rem] md:max-w-[45vw] md:flex-none md:pl-0",
+            "flex min-h-0 min-w-0 flex-col",
+            phone ? "w-full flex-1" : "pt-1 pr-4 pb-4 pl-4",
+            !phone && (expanded ? "flex-1" : "w-[28rem] max-w-[45vw] shrink-0 pl-0"),
           )}
         >
           {chatSessionId !== null && (

@@ -4,19 +4,91 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 
+const viewport = vi.hoisted(() => ({ phone: false }));
+vi.mock("@/hooks/useIsMobileViewport", () => ({
+  useIsMobileViewport: () => viewport.phone,
+}));
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  viewport.phone = false;
 });
 
-function Draft() {
+function Draft({ label = "Draft" }: { label?: string }) {
   const [draft, setDraft] = useState("");
   return (
-    <textarea aria-label="Draft" value={draft} onChange={(event) => setDraft(event.target.value)} />
+    <textarea aria-label={label} value={draft} onChange={(event) => setDraft(event.target.value)} />
   );
 }
 
 describe("Factory ticket layout", () => {
+  it("keeps title and composer inputs, focus and scroll through phone and expanded presentations", () => {
+    const layout = (expanded: boolean) => (
+      <MemoryRouter>
+        <FactoryTicketLayout
+          title="A ticket"
+          titleContent={<Draft label="Title" />}
+          boardHref="?filter=open"
+          expanded={expanded}
+          onExpandedChange={vi.fn()}
+          onClose={vi.fn()}
+          actions={<button type="button">Copy link to ticket</button>}
+        >
+          {() => <Draft />}
+        </FactoryTicketLayout>
+      </MemoryRouter>
+    );
+    const view = render(layout(false));
+    const title = screen.getByRole("textbox", { name: "Title" });
+    const draft = screen.getByRole("textbox", { name: "Draft" });
+    const main = screen.getByTestId("factory-ticket-main");
+    fireEvent.change(title, { target: { value: "Unsaved title" } });
+    fireEvent.change(draft, { target: { value: "Unsent comment" } });
+    main.scrollTop = 180;
+    draft.focus();
+    viewport.phone = true;
+    view.rerender(layout(false));
+    expect(screen.getByRole("link", { name: "Back to board" })).toHaveAttribute(
+      "href",
+      "/?filter=open",
+    );
+    expect(screen.getByRole("button", { name: "Copy link to ticket" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Expand ticket" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Close ticket" })).toBeNull();
+    expect(draft).toHaveFocus();
+    viewport.phone = false;
+    view.rerender(layout(true));
+    view.rerender(layout(false));
+    expect(screen.getByRole("textbox", { name: "Title" })).toBe(title);
+    expect(title).toHaveValue("Unsaved title");
+    expect(screen.getByRole("textbox", { name: "Draft" })).toBe(draft);
+    expect(draft).toHaveValue("Unsent comment");
+    expect(draft).toHaveFocus();
+    expect(main.scrollTop).toBe(180);
+  });
+
+  it("moves focus out of a header control hidden by a phone resize", () => {
+    const layout = () => (
+      <MemoryRouter>
+        <FactoryTicketLayout
+          title="Ticket"
+          boardHref="?"
+          expanded={false}
+          onExpandedChange={vi.fn()}
+          onClose={vi.fn()}
+        >
+          {() => <p>Details</p>}
+        </FactoryTicketLayout>
+      </MemoryRouter>
+    );
+    const view = render(layout());
+    screen.getByRole("button", { name: "Expand ticket" }).focus();
+    viewport.phone = true;
+    view.rerender(layout());
+    expect(screen.getByTestId("factory-ticket-panel")).toHaveFocus();
+  });
+
   it("uses the expanded panel's 900 px boundary and keeps the main draft mounted", () => {
     let width = 1000;
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => width);

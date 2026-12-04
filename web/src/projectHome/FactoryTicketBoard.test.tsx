@@ -378,6 +378,64 @@ afterEach(() => {
 });
 
 describe("Expanded Factory ticket", () => {
+  it("uses the phone page width and returns Back to the mounted board context", async () => {
+    viewport.phone = true;
+    vi.mocked(useProjectFolderMenu).mockReturnValue({
+      actions: {},
+      dialogs: null,
+    } as unknown as ReturnType<typeof useProjectFolderMenu>);
+    serve({ owned: true, level: LEVEL_READ });
+    renderHome(true);
+    const board = await screen.findByTestId("factory-ticket-board");
+    const card = await within(board).findByRole("link", { name: /Fix the login redirect/ });
+    const scroller = screen.getByTestId("factory-lane-open").lastElementChild!;
+    scroller.scrollTop = 160;
+    card.focus();
+    fireEvent.click(card);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    expect(board).not.toBeVisible();
+    const aside = screen.getByRole("complementary", { name: "Ticket" });
+    expect(aside).toHaveClass("w-full", "flex-1");
+    expect(aside).not.toHaveClass("pr-4", "pl-4");
+    expect(aside).toHaveFocus();
+    expect(await within(panel).findByRole("button", { name: "Copy link to ticket" })).toBeVisible();
+    const back = within(panel).getByRole("link", { name: "Back to board" });
+    expect(back).toHaveAttribute("href", "/projects/Payments");
+    back.focus();
+    fireEvent.click(back);
+    expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+    expect(board).toBeVisible();
+    expect(screen.getByRole("tab", { selected: true })).toHaveTextContent("Open");
+    expect(scroller.scrollTop).toBe(160);
+    expect(card).toHaveFocus();
+    viewport.phone = false;
+  });
+
+  it("keeps an existing side chat and its input mounted when resizing to a phone", async () => {
+    serve({ owned: true, level: LEVEL_READ });
+    const client = renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&chat=lead-1`);
+    const message = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(message, { target: { value: "Unsent side chat" } });
+    message.focus();
+    const resize = async (phone: boolean) => {
+      await act(async () => {
+        viewport.phone = phone;
+        client.setQueryData<FactorySettings>(
+          factoryKeys.settings(PROJECT_ID),
+          (settings) => settings && { ...settings, mandate: String(phone) },
+        );
+      });
+    };
+    await resize(true);
+    expect(screen.getByRole("textbox", { name: "Message" })).toBe(message);
+    expect(message).toHaveValue("Unsent side chat");
+    expect(message).toHaveFocus();
+    expect(screen.getByTestId("factory-ticket-panel")).not.toBeVisible();
+    await resize(false);
+    expect(screen.getByRole("textbox", { name: "Message" })).toBe(message);
+    expect(message).toHaveFocus();
+  });
+
   it("keeps a failed description save visible when changing the stage", async () => {
     let refuseStage = true;
     serve({
