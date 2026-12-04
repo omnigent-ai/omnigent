@@ -139,14 +139,27 @@ export async function openSpaceInSession(
 export async function openSpaceFullScreen(
   app: SpaceInfo,
   navigate: SpaceNavigate,
-  { keepSidebar = false }: { keepSidebar?: boolean } = {},
+  {
+    keepSidebar = false,
+    listedIn = () => false,
+  }: {
+    keepSidebar?: boolean;
+    /** Whether the session's side panel already lists the space, from the caller's cache. */
+    listedIn?: (sessionId: string) => boolean;
+  } = {},
 ): Promise<void> {
   const sessionId = app.permissions.publish
     ? await getSpaceSession(app.id).catch(() => null)
     : null;
   if (sessionId !== null) {
     try {
-      await showSpaceInSession(app.id, sessionId);
+      if (listedIn(sessionId)) {
+        // The panel lists the space, so the session opens without waiting for the link. The
+        // link still runs: a tab hidden elsewhere appears once it answers.
+        void showSpaceInSession(app.id, sessionId).catch(() => undefined);
+      } else {
+        await showSpaceInSession(app.id, sessionId);
+      }
       requestSpaceRailTab(sessionId, spaceRailKey(app.id), {
         maximize: true,
         keepSidebar,
