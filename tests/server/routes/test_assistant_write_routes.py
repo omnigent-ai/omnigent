@@ -298,6 +298,7 @@ async def test_a_person_or_another_session_cannot_file_through_otto(
     "label_key",
     [
         "product-ok",
+        "risk",
         "risk-ok",
         "owner-ok",
         "push-ok",
@@ -430,7 +431,7 @@ async def test_a_ticket_in_a_shared_project_is_not_edited(writes: Writes) -> Non
 
 
 @pytest.mark.parametrize(
-    "label_key", ["product-ok", "risk-ok", "owner-ok", "push-ok", "needs-human"]
+    "label_key", ["product-ok", "risk", "risk-ok", "owner-ok", "push-ok", "needs-human"]
 )
 async def test_otto_cannot_add_or_remove_a_sign_off_or_needs_human(
     writes: Writes, label_key: str

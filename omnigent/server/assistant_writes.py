@@ -59,8 +59,9 @@ from omnigent.stores.project_ticket_store import ProjectTicketStore
 from omnigent.util.uuid import normalize_uuid
 
 # Sign-offs, the needs-human ask, and the ticket kind: a person's or a named role's edits.
+# ``risk`` is here too: removing it would let a ticket skip its ``risk-ok`` gate.
 PROTECTED_LABEL_KEYS = frozenset(
-    {"product-ok", "risk-ok", "owner-ok", "push-ok", "needs-human", KIND_LABEL}
+    {"product-ok", "risk", "risk-ok", "owner-ok", "push-ok", "needs-human", KIND_LABEL}
 )
 
 
@@ -192,7 +193,8 @@ def owned_project(
 
 
 def refuse_protected_labels(keys: list[str]) -> None:
-    """Refuse a label Otto may not set: a sign-off, an approval, the kind, or the needs-human ask.
+    """Refuse a label Otto may not set: a sign-off, an approval, the kind, the risk mark or
+    the needs-human ask.
 
     Approval labels (``approved``, ``approved-<repo>``) are the Reviewer's. The person's routes
     check them with the Reviewer, which Otto's routes don't, so Otto can't set them at all.
