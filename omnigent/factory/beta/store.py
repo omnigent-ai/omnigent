@@ -342,6 +342,15 @@ class Claimed:
 
 
 @dataclass(frozen=True)
+class DocReservation:
+    """Whether a document was created, already existed, or met a full marker prefix."""
+
+    created: bool
+    existing: dict[str, Any] | None = None
+    full: str | None = None
+
+
+@dataclass(frozen=True)
 class QueueItem:
     """A claimed work item; ``attempts`` counts this claim."""
 
@@ -743,6 +752,10 @@ class SqlAlchemyBetaFactoryStore:
         """Close the beta pool's connections."""
         self._engine.dispose()
 
+    def now(self) -> float:
+        """The store's clock, used for feature timestamps as well as expiry."""
+        return self._clock()
+
     def get_user_scope(self, user_id: str | None) -> str | None:
         """Read the caller's stored scope, without creating one when it is missing.
 
@@ -946,6 +959,93 @@ class SqlAlchemyBetaFactoryStore:
             return True
 
         return self._write("delete_doc", write)
+
+    def reserve_doc(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        marker: str,
+        limits: Sequence[tuple[str, int]],
+    ) -> DocReservation | None:
+        """Reserve a new key and its marker atomically, under the kind counter's lock.
+
+        An existing key returns its payload without writing. Each ``(prefix, most)``
+        limit counts marker keys only, bounded to ``most + 1`` rows. A full prefix
+        returns without writing either document. Both new documents count toward
+        the normal caps and expire under the kind's TTL. A closed gate returns None.
+        """
+        project = _project(project_id)
+        spec = _doc_kind(kind, project)
+        raw_key, raw_marker = _key(spec, key), _key(spec, marker)
+        _refuse_paired(kind)
+        _require_version(payload)
+        if raw_key == raw_marker:
+            raise BetaStoreError("a reservation's marker needs a key of its own")
+        for prefix, most in limits:
+            if not prefix or not _KEY_PREFIX.fullmatch(prefix) or not marker.startswith(prefix):
+                raise BetaStoreError("each limit counts a prefix of the marker's key")
+            if type(most) is not int or not 0 < most <= PAGE_MAX:
+                raise BetaStoreError(f"a limit allows from 1 to {PAGE_MAX} documents")
+        if not self._gate(project):
+            return None
+        workspace, now = current_workspace_id(), int(self._clock())
+        self._take_write(workspace, project, kind, spec)
+        pk = _doc_pk(workspace, project, spec.code, raw_key)
+
+        def write(session: Session) -> DocReservation:
+            self._lock_kind(session, workspace, project, spec, now)
+            row = session.execute(select(_RAW_DOC_PAYLOAD).where(*pk)).first()
+            if row is not None:
+                return DocReservation(created=False, existing=_readable(row[0]))
+            for prefix, most in limits:
+                if self._key_count(session, workspace, project, spec, prefix, most + 1) >= most:
+                    return DocReservation(created=False, full=prefix)
+            self._upsert(session, workspace, project, spec, raw_key, now, payload, exists=False)
+            self._upsert(session, workspace, project, spec, raw_marker, now, {"v": 1})
+            return DocReservation(created=True)
+
+        return self._write("reserve_doc", write)
+
+    def update_doc(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        change: Callable[[dict[str, Any]], dict[str, Any] | None],
+    ) -> bool:
+        """Change an existing payload under its row lock, keeping its original expiry.
+
+        The callback may run again after a transaction retry and must have no other
+        effect. None leaves the document alone. Missing or damaged documents are
+        left untouched. Returns whether it changed a document; False when gated off.
+        """
+        project = _project(project_id)
+        spec = _doc_kind(kind, project)
+        raw_key = _key(spec, key)
+        _refuse_paired(kind)
+        if not self._gate(project):
+            return False
+        workspace, now = current_workspace_id(), int(self._clock())
+        self._take_write(workspace, project, kind, spec)
+        pk = _doc_pk(workspace, project, spec.code, raw_key)
+
+        def write(session: Session) -> bool:
+            current = _locked_payload(session, pk)
+            if not current:
+                return False
+            changed = change(current)
+            if changed is None:
+                return False
+            _require_version(changed)
+            session.execute(
+                update(SqlBetaFactoryDoc).where(*pk).values(payload=changed, updated_at=now)
+            )
+            return True
+
+        return self._write("update_doc", write)
 
     # ── Documents that hold a workspace-wide claim ──────────────────────────
 
@@ -2422,6 +2522,40 @@ class SqlAlchemyBetaFactoryStore:
                 **values,
             )
         )
+
+    def _lock_kind(
+        self, session: Session, workspace: int, project: str, spec: DocKind, now: int
+    ) -> None:
+        """Lock the kind counter, creating it at zero if this is its first write."""
+        key = spec.code.to_bytes(2, "big")
+        pk = _doc_pk(workspace, project, COUNTER_KIND_CODE, key)
+        found = session.execute(
+            select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
+        ).first()
+        if found is None:
+            # A competing insert loses its unique-key race and _write retries it.
+            self._move_counter(session, workspace, project, key, 0, spec.cap, now)
+
+    @staticmethod
+    def _key_count(
+        session: Session, workspace: int, project: str, spec: DocKind, prefix: str, limit: int
+    ) -> int:
+        """Count a bounded primary-key range without loading any payloads."""
+        docs = SqlBetaFactoryDoc
+        rows = session.execute(
+            select(docs.doc_key)
+            .prefix_with(_HINT, dialect="mysql")
+            .with_hint(docs, "FORCE INDEX (PRIMARY)", "mysql")
+            .where(
+                docs.workspace_id == workspace,
+                docs.project_id == project,
+                docs.kind == spec.code,
+                docs.doc_key >= prefix.encode(),
+                docs.doc_key < _past_prefix(prefix),
+            )
+            .limit(limit)
+        )
+        return len(rows.all())
 
     def _count(
         self,
