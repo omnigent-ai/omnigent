@@ -16,13 +16,14 @@ import asyncio
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 
 from omnigent.entities import Project
 from omnigent.entities.project import OwnershipTransfer
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes.project_board_access import project_board_gate
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.routes.sessions import announce_projects_changed
 from omnigent.server.schemas import AcceptProjectTransferRequest, OfferProjectTransferRequest
@@ -119,7 +120,15 @@ def create_project_transfers_router(
         owner's private agent, and discards the roles' unused project agents.
     :param inbox_item_store: Posts the offer and its outcome to people's Inbox.
     """
-    router = APIRouter()
+    router = APIRouter(
+        dependencies=[
+            Depends(
+                project_board_gate(
+                    project_store, auth_provider=auth_provider, write_level=LEVEL_MANAGE
+                )
+            )
+        ]
+    )
 
     async def _signed_in(request: Request) -> str:
         _refuse_agent(request)

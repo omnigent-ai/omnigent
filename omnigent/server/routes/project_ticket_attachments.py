@@ -8,8 +8,9 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request, Response, UploadFile
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.auth import AuthProvider
+from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes.project_board_access import project_board_gate
 from omnigent.server.slack_responder import responder_write_guard
 from omnigent.stores import ConversationStore, ProjectStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -47,7 +48,12 @@ def create_project_ticket_attachments_router(
                 responder_write_guard(
                     conversation_store, "Attaching ticket images", projects=project_store
                 )
-            )
+            ),
+            Depends(
+                project_board_gate(
+                    project_store, auth_provider=auth_provider, write_level=LEVEL_EDIT
+                )
+            ),
         ],
     )
 

@@ -61,6 +61,7 @@ __all__ = [
     "LEVEL_READ",
     "MAX_LEVELS_BATCH",
     "SHARE_ROLES",
+    "WRITE_ROLES",
     "DefaultProjectAccessProvider",
     "Grant",
     "Page",
@@ -68,11 +69,13 @@ __all__ = [
     "ProjectRole",
     "ShareRole",
     "accessible_project_ids",
+    "can_write",
     "find_share",
     "matching_shares",
     "project_conversation_ids",
     "project_role",
     "project_session_owners",
+    "refuse_viewer",
     "same_member",
     "same_user_id",
     "session_level_via_project",
@@ -236,9 +239,22 @@ class DefaultProjectAccessProvider:
         del project
 
 
-ProjectRole = Literal["owner", "manager", "member"]
+ProjectRole = Literal["owner", "manager", "member", "viewer"]
 ShareRole = Literal["manager", "member"]
 SHARE_ROLES: tuple[ShareRole, ...] = ("member", "manager")
+#: The roles that may write to a project's board, identities and settings. A viewer reads only.
+WRITE_ROLES: frozenset[str] = frozenset({"owner", "manager", "member"})
+
+
+def can_write(role: ProjectRole | None) -> bool:
+    """Whether a caller holding *role* may write to the project; ``False`` without access."""
+    return role in WRITE_ROLES
+
+
+def refuse_viewer(role: ProjectRole | None, action: str = "change this project") -> None:
+    """Refuse a viewer's write: READ grants no writes. Callers check visibility first."""
+    if role == "viewer":
+        raise OmnigentError(f"Viewers can't {action}", code=ErrorCode.FORBIDDEN)
 
 
 def same_member(
@@ -294,7 +310,11 @@ def matching_shares(
 def project_role(
     session: Session, row: SqlProject | None, user_id: str | None
 ) -> ProjectRole | None:
-    """Return the caller's role on a loaded project row, or ``None`` without access."""
+    """Return the caller's role on a loaded project row, or ``None`` without access.
+
+    A READ share is a ``viewer``, which may read the board and write nothing. A share
+    at an unknown level gives no access, as Factory's grants do.
+    """
     if row is None:
         return None
     if row.user_id == user_id:
@@ -302,9 +322,13 @@ def project_role(
     if user_id is None:
         return None
     share = find_share(session, row.workspace_id, row.id, user_id)
-    if share is None:
+    if share is None or share.level not in GRANTABLE_LEVELS:
         return None
-    return "manager" if share.role == "manager" else "member"
+    if share.level == LEVEL_READ:
+        return "viewer"
+    if share.level == LEVEL_MANAGE or share.role == "manager":
+        return "manager"
+    return "member"
 
 
 def accessible_project_ids(user_id: str | None) -> Select[tuple[str]]:

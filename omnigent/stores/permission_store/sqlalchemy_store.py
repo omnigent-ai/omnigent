@@ -39,6 +39,7 @@ from omnigent.db.account_authority import (
 from omnigent.db.db_models import (
     SqlConversationMetadata,
     SqlProject,
+    SqlProjectIdentity,
     SqlProjectShare,
     SqlScheduledTask,
     SqlScheduledTaskShare,
@@ -63,6 +64,7 @@ from omnigent.entities import (
     WorkflowPermission,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
     LEVEL_MANAGE,
@@ -81,11 +83,20 @@ from omnigent.stores.permission_store import (
     PermissionStore,
     require_grantee_id_fits,
 )
+from omnigent.stores.project_store import FACTORY_CONFIG_KEY
 from omnigent.stores.project_store.access import (
     project_session_owners,
     same_member,
     session_level_via_project,
 )
+from omnigent.stores.project_store.sqlalchemy_store import decode_config
+
+
+def _no_factory_runs(owner_id: str | None) -> bool:
+    """The default answer: no owner has Factory on."""
+    del owner_id
+    return False
+
 
 # Sentinel rows excluded from list_users() — never real, actionable
 # actors. Mirrors accounts_store._HIDDEN_LIST_USERS so the admin user
@@ -725,6 +736,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
         # so a reader whose snapshot predates a concurrent grant/revoke commit
         # cannot re-poison the cache after that write already evicted.
         self._resolve_cache_generation = 0
+        self._factory_enabled_for: Callable[[str | None], bool] = _no_factory_runs
 
     def grant(
         self,
@@ -1461,11 +1473,14 @@ class SqlAlchemyPermissionStore(PermissionStore):
             self._resolve_cache_store(conversation_id, user_id, access, generation)
         return access
 
-    @staticmethod
     def _project_levels(
-        session: Session, user_id: str, conversation_ids: Sequence[str]
+        self, session: Session, user_id: str, conversation_ids: Sequence[str]
     ) -> dict[str, int]:
-        """Levels *user_id* holds through project membership, keyed by session."""
+        """Levels *user_id* holds through project membership, keyed by session.
+
+        A project where Factory runs gives its members Factory's levels instead, so the
+        sharing mode and a revoke apply on the next read.
+        """
         if not conversation_ids:
             return {}
         # The member's share level caps what the project confers, so a viewer stays a viewer.
@@ -1479,18 +1494,51 @@ class SqlAlchemyPermissionStore(PermissionStore):
             .correlate(SqlProject)
             .scalar_subquery()
         )
+        has_lead = (
+            select(SqlProjectIdentity.id)
+            .where(
+                SqlProjectIdentity.workspace_id == SqlProject.workspace_id,
+                SqlProjectIdentity.project_id == SqlProject.id,
+                SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
+            )
+            .correlate(SqlProject)
+            .exists()
+        )
         stmt = (
             project_session_owners(user_id)
-            .add_columns(share_level)
+            .add_columns(share_level, SqlProject.config, has_lead)
             .where(SqlConversationMetadata.id.in_(list(conversation_ids)))
         )
         levels: dict[str, int] = {}
-        for conversation_id, owner, member_level in session.execute(stmt).all():
-            # The owner manages sessions members start; a member gets what their share confers.
-            level = LEVEL_MANAGE if owner == user_id else session_level_via_project(member_level)
+        for conversation_id, owner, member_level, config, lead in session.execute(stmt).all():
+            # The owner manages sessions members start.
+            if owner == user_id:
+                levels[conversation_id] = LEVEL_MANAGE
+                continue
+            if self._factory_runs_for(owner, config, bool(lead)):
+                continue
+            level = session_level_via_project(member_level)
             if level is not None:
                 levels[conversation_id] = level
         return levels
+
+    def _factory_runs_for(self, owner_id: str | None, config: str | None, has_lead: bool) -> bool:
+        """Whether Factory runs for a project, by the rule its project access uses."""
+        if not has_lead:
+            return False
+        settings = decode_config(config).get(FACTORY_CONFIG_KEY)
+        return (
+            isinstance(settings, dict)
+            and settings.get("enabled") is True
+            and self._factory_enabled_for(owner_id)
+        )
+
+    def set_factory_enabled_for(self, enabled_for: Callable[[str | None], bool]) -> None:
+        """Set whether Factory is on for a project owner, with Factory's rule for the whole app.
+
+        Until set, no project counts as a Factory project, so membership applies everywhere.
+        """
+        self._factory_enabled_for = enabled_for
 
     def project_levels(
         self, user_id: str | None, conversation_ids: Sequence[str]

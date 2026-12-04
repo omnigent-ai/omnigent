@@ -40,6 +40,8 @@ from omnigent.entities.project_ticket import (
     parse_ticket_number,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.access import FactoryCaller
+from omnigent.factory.tickets import check_sign_offs
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.builder import load_session_usage_and_tree
@@ -102,6 +104,7 @@ from omnigent.server.routes._sessions.helpers import (
     _permission_level_from_grants,
     _resolve_harness,
 )
+from omnigent.server.routes.project_board_access import factory_project, project_board_gate
 from omnigent.server.routes.scheduled_task_permissions import (
     refuse_agent_without_source,
     request_from_agent,
@@ -608,7 +611,10 @@ def create_project_tickets_router(
                     projects=projects,
                     open_reads="thread_ticket",
                 )
-            )
+            ),
+            Depends(
+                project_board_gate(projects, auth_provider=auth_provider, write_level=LEVEL_EDIT)
+            ),
         ],
     )
 
@@ -791,6 +797,28 @@ def create_project_tickets_router(
                 f"Only the project owner can set {', '.join(f'`{key}`' for key in owner_only)}",
                 code=ErrorCode.FORBIDDEN,
             )
+
+    async def check_factory_sign_offs(
+        request: Request,
+        project_id: str,
+        who: TicketActor,
+        before_labels: list[dict[str, Any]],
+        after_labels: list[dict[str, Any]],
+    ) -> None:
+        """Where Factory runs, Factory's sign-off rules decide the labels a write sets."""
+        try:
+            project_hex = uuid_to_bytes(project_id).hex()
+        except InvalidUuidError:
+            return
+        project = await factory_project(request, projects, project_hex)
+        if project is None:
+            return
+        factory = request.app.state.factory
+        level = await asyncio.to_thread(factory.project_level, project, who.user_id)
+        if level is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        caller = FactoryCaller(who.user_id, project, level, who.session_id)
+        await asyncio.to_thread(check_sign_offs, factory, caller, before_labels, after_labels)
 
     async def check_approval_labels(
         request: Request,
@@ -1292,6 +1320,7 @@ def create_project_tickets_router(
         labels = [label.model_dump() for label in body.labels]
         await refuse_owner_label_change(request, project_id, [], labels, who)
         await check_approval_labels(request, project_id, who, [], labels)
+        await check_factory_sign_offs(request, project_id, who, [], labels)
         targets: PersonaMentionTargets | None = getattr(
             request.app.state, "persona_mention_targets", None
         )
@@ -1847,6 +1876,9 @@ def create_project_tickets_router(
         if proposed is not None:
             context = await check_approval_labels(
                 request, project_id, who, before.get("labels"), proposed
+            )
+            await check_factory_sign_offs(
+                request, project_id, who, before.get("labels") or [], proposed
             )
         with _storage_errors():
             ticket = await asyncio.to_thread(store.update, project_id, ticket_id, body, who)

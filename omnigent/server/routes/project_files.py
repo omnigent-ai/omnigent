@@ -17,6 +17,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Form, Request, Response, UploadFile
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.db.enum_codecs import COMMENT_STATUS
@@ -25,11 +26,14 @@ from omnigent.entities import Conversation, StoredFile
 from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.entities.project_ticket import external_link_url
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.files import content_path as factory_content_path
+from omnigent.factory.files import files_scope
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import AuthProvider
+from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.persona_mentions import person_display_name
 from omnigent.server.routes._auth_helpers import attribution_user, require_user
 from omnigent.server.routes.comments import AddCommentRequest, UpdateCommentRequest
+from omnigent.server.routes.project_board_access import factory_project, project_board_gate
 from omnigent.server.routes.project_ticket_attachments import PROJECT_METADATA_KEY
 from omnigent.server.routes.scheduled_task_permissions import refuse_agent_without_source
 from omnigent.server.session_orchestration import (
@@ -247,7 +251,12 @@ def create_project_files_router(
                 responder_write_guard(
                     conversation_store, "Changing project files", projects=project_store
                 )
-            )
+            ),
+            Depends(
+                project_board_gate(
+                    project_store, auth_provider=auth_provider, write_level=LEVEL_EDIT
+                )
+            ),
         ],
     )
 
@@ -787,6 +796,13 @@ def create_project_files_router(
     @router.get("/{file_id}/content")
     async def project_file_content(request: Request, project_id: str, file_id: str) -> Response:
         project = await require_project(request, project_id)
+        # Links written before Factory's files moved under /factory/ still point here.
+        if await factory_project(request, project_store, project) is not None:
+            stored_factory_file = await asyncio.to_thread(file_store.get, _hex(file_id, "File"))
+            if stored_factory_file is not None and stored_factory_file.session_id == files_scope(
+                project
+            ):
+                return RedirectResponse(factory_content_path(project_id, file_id), status_code=307)
         stored = await project_file(project, file_id)
         metadata = stored.source_metadata or {}
         link = metadata.get("kind") == LINK_KIND

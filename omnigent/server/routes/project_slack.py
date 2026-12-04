@@ -15,12 +15,14 @@ import re
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.product_approval import product_approvers
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes.project_board_access import project_board_gate
 from omnigent.server.slack_responder import (
     ANSWERING_ROLE_CONFIG_KEY,
     MEMBERS_ONLY_CONFIG_KEY,
@@ -206,7 +208,16 @@ def create_project_slack_router(
     *,
     auth_provider: AuthProvider | None = None,
 ) -> APIRouter:
-    router = APIRouter(prefix="/projects/{project_id}/slack")
+    router = APIRouter(
+        prefix="/projects/{project_id}/slack",
+        dependencies=[
+            Depends(
+                project_board_gate(
+                    project_store, auth_provider=auth_provider, write_level=LEVEL_MANAGE
+                )
+            )
+        ],
+    )
 
     async def load(request: Request, project_id: str) -> tuple[str | None, Project, bool]:
         user_id = require_user(request, auth_provider)

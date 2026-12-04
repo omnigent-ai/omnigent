@@ -91,8 +91,10 @@ from omnigent.stores.project_store.access import (
     SHARE_ROLES,
     ProjectRole,
     accessible_project_ids,
+    can_write,
     matching_shares,
     project_role,
+    refuse_viewer,
     same_user_id,
 )
 
@@ -547,7 +549,7 @@ def may_edit_project_rules(row: SqlProject, role: ProjectRole | None, user_id: s
     """The owner, or a member on ``product_approvers``, edits the mandate and the stages."""
     if role == "owner":
         return True
-    if role is None or user_id is None:
+    if role is None or role == "viewer" or user_id is None:
         return False
     approvers = decode_config(row.config).get("product_approvers")
     return isinstance(approvers, list) and user_id in {
@@ -673,6 +675,12 @@ class SqlAlchemyProjectStore(ProjectStore):
                 return None
             return project_entity(row)
 
+    def role_of(self, project_id: str, *, user_id: str | None) -> ProjectRole | None:
+        """The caller's board role on the project. See base class."""
+        with self._session("select_project_role") as session:
+            row = session.get(SqlProject, (current_workspace_id(), project_id))
+            return project_role(session, row, user_id)
+
     def get_for_access(self, project_ids: Sequence[str]) -> dict[str, Project]:
         """Up to ``MAX_LEVELS_BATCH`` projects by id, whoever owns them. See base class."""
         if len(project_ids) > MAX_LEVELS_BATCH:
@@ -761,6 +769,7 @@ class SqlAlchemyProjectStore(ProjectStore):
             role = project_role(session, row, user_id)
             if row is None or role is None:
                 return None
+            refuse_viewer(role)
             if role != "owner" and FACTORY_CONFIG_KEY in decode_config(row.config):
                 # Factory projects stay owner-only, as the Factory module expects.
                 return None
@@ -941,8 +950,10 @@ class SqlAlchemyProjectStore(ProjectStore):
             row = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
             )
-            if row is None or project_role(session, row, user_id) is None:
+            role = project_role(session, row, user_id)
+            if row is None or role is None:
                 return None
+            refuse_viewer(role, "propose a mandate change")
             pending = _decode_proposals(row.mandate_proposals)
             if len(pending) >= MANDATE_PROPOSALS_MAX_PENDING:
                 raise OmnigentError(
@@ -1055,8 +1066,10 @@ class SqlAlchemyProjectStore(ProjectStore):
             project = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
             )
-            if project is None or project_role(session, project, user_id) is None:
+            role = project_role(session, project, user_id)
+            if project is None or role is None:
                 return None
+            refuse_viewer(role, "propose a role change")
             live = self._live_identity_text(session, project, identity_id)
             if live is None:
                 raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
@@ -1316,8 +1329,10 @@ class SqlAlchemyProjectStore(ProjectStore):
             row = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
             )
-            if row is None or project_role(session, row, user_id) is None:
+            role = project_role(session, row, user_id)
+            if row is None or role is None:
                 return None
+            refuse_viewer(role, "change the Lead's session defaults")
             config = decode_config(row.config)
             for key, value in values.items():
                 if value and value.strip():
@@ -1721,11 +1736,13 @@ class SqlAlchemyProjectStore(ProjectStore):
             party = None
             if row is not None:
                 party = row.from_user_id if status == "withdrawn" else row.to_user_id
+            role = project_role(session, project, user_id)
+            refuse_viewer(role, "answer an ownership offer")
             if (
                 project is None
                 or row is None
                 or user_id is None
-                or project_role(session, project, user_id) is None
+                or role is None
                 or not same_user_id(party, user_id)
                 or (status == "withdrawn" and project.user_id != user_id)
             ):
@@ -1783,10 +1800,12 @@ class SqlAlchemyProjectStore(ProjectStore):
             require_active_account(session, user_id)
             project = self._lock_project(session, project_id)
             row = self._transfer_row(session, project_id, transfer_id)
+            role = project_role(session, project, user_id)
+            refuse_viewer(role, "accept an ownership offer")
             if (
                 project is None
                 or row is None
-                or project_role(session, project, user_id) is None
+                or role is None
                 or not same_user_id(row.to_user_id, user_id)
             ):
                 raise OmnigentError("Ownership offer not found", code=ErrorCode.NOT_FOUND)
@@ -1902,6 +1921,13 @@ class SqlAlchemyProjectStore(ProjectStore):
         row = session.get(SqlProject, (current_workspace_id(), project_id))
         return project_role(session, row, user_id) is not None
 
+    def _writable_project(self, session: Session, project_id: str, user_id: str | None) -> bool:
+        """Whether the caller may change the project's roles: viewers are refused."""
+        row = session.get(SqlProject, (current_workspace_id(), project_id))
+        role = project_role(session, row, user_id)
+        refuse_viewer(role, "change this project's roles")
+        return can_write(role)
+
     def _identity_rows(
         self, session: Session, project_id: str
     ) -> builtins.list[SqlProjectIdentity]:
@@ -2008,8 +2034,10 @@ class SqlAlchemyProjectStore(ProjectStore):
             project = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
             )
-            if project is None or project_role(session, project, user_id) is None:
+            role = project_role(session, project, user_id)
+            if project is None or role is None:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            refuse_viewer(role, "add a role")
             existing = session.get(
                 SqlProjectIdentity, (current_workspace_id(), project_id, identity_id)
             )
@@ -2060,8 +2088,10 @@ class SqlAlchemyProjectStore(ProjectStore):
             project = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
             )
-            if project is None or project_role(session, project, user_id) is None:
+            role = project_role(session, project, user_id)
+            if project is None or role is None:
                 return None
+            refuse_viewer(role, "change a role")
             row = session.get(
                 SqlProjectIdentity, (current_workspace_id(), project_id, identity_id)
             )
@@ -2102,7 +2132,7 @@ class SqlAlchemyProjectStore(ProjectStore):
     def delete_identity(self, project_id: str, identity_id: str, *, user_id: str | None) -> bool:
         def write(session: Session) -> bool:
             require_active_account(session, user_id)
-            if not self._owned_project(session, project_id, user_id):
+            if not self._writable_project(session, project_id, user_id):
                 return False
             row = session.get(
                 SqlProjectIdentity, (current_workspace_id(), project_id, identity_id)
@@ -2136,8 +2166,10 @@ class SqlAlchemyProjectStore(ProjectStore):
             project = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
             )
-            if project is None or project_role(session, project, user_id) is None:
+            role = project_role(session, project, user_id)
+            if project is None or role is None:
                 return False
+            refuse_viewer(role, "retire a role")
             row = session.get(
                 SqlProjectIdentity, (current_workspace_id(), project_id, identity_id)
             )
@@ -2167,8 +2199,10 @@ class SqlAlchemyProjectStore(ProjectStore):
             project = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
             )
-            if project is None or project_role(session, project, user_id) is None:
+            role = project_role(session, project, user_id)
+            if project is None or role is None:
                 return False
+            refuse_viewer(role, "restore a role")
             config = decode_config(project.config)
             retired = dict(config.get(RETIRED_ROLES_CONFIG_KEY) or {})
             if retired.pop(identity_id, None) is None:
@@ -2191,7 +2225,7 @@ class SqlAlchemyProjectStore(ProjectStore):
     ) -> ProjectIdentity:
         def write(session: Session) -> ProjectIdentity:
             require_active_account(session, user_id)
-            if not self._owned_project(session, project_id, user_id):
+            if not self._writable_project(session, project_id, user_id):
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
             row = session.get(
                 SqlProjectIdentity,
@@ -2231,7 +2265,7 @@ class SqlAlchemyProjectStore(ProjectStore):
 
         def write(session: Session) -> ProjectIdentity:
             require_active_account(session, user_id)
-            if not self._owned_project(session, project_id, user_id):
+            if not self._writable_project(session, project_id, user_id):
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
             row = session.get(
                 SqlProjectIdentity,

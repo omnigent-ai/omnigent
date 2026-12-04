@@ -101,6 +101,7 @@ from omnigent.stores.project_store.access import (
     accessible_project_ids,
     find_share,
     project_role,
+    refuse_viewer,
     same_member,
     same_user_id,
 )
@@ -810,9 +811,9 @@ class ProjectTicketStore:
         write: bool = False,
         lock: bool = False,
     ) -> SqlProject:
-        """The project, if *user_id* may see it.
+        """The project, if *user_id* may see it, and may write to it when *write* is set.
 
-        :param write: Lock the row and require an active account, for a write.
+        :param write: Lock the row, require an active account and refuse a viewer, for a write.
         :param lock: Lock the row without the account check, for upkeep done on a read.
         """
         stmt = select(SqlProject).where(
@@ -820,9 +821,11 @@ class ProjectTicketStore:
             SqlProject.id == _identifier(project_id),
         )
         project = session.scalar(stmt.with_for_update() if write or lock else stmt)
-        if project is None or project_role(session, project, user_id) is None:
+        role = project_role(session, project, user_id)
+        if project is None or role is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if write:
+            refuse_viewer(role, "change this project's board")
             require_active_account(session, user_id)
         return project
 
@@ -1566,7 +1569,7 @@ class ProjectTicketStore:
             return 0
 
         def write(session: Session) -> int:
-            self._project(session, project_id, user_id)
+            self._project(session, project_id, user_id, write=True)
             existing = set(
                 session.scalars(
                     select(SqlProjectCommitLineStats.sha).where(
@@ -3421,8 +3424,7 @@ class ProjectTicketStore:
         viewer = RESERVED_USER_LOCAL if user_id is None else user_id
 
         def write(session: Session) -> dict[str, Any]:
-            project = self._project(session, project_id, user_id)
-            require_active_account(session, user_id)
+            project = self._project(session, project_id, user_id, write=True)
             ticket = self._row(session, project_id, ticket_id)
             position = min(body.seen_position, ticket.next_event_position - 1)
             key = (project.workspace_id, project.id, ticket.id, viewer)

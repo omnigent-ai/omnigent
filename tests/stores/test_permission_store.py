@@ -22,6 +22,8 @@ from omnigent.db.account_authority import account_checks_scope
 from omnigent.db.db_models import SqlUser, SqlWorkflowShare, workspace_scope
 from omnigent.entities import ScheduledTaskPermission, SessionPermission, WorkflowPermission
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -2386,3 +2388,36 @@ def test_a_store_with_its_own_access_rule_keeps_its_per_session_check(
     assert store.accessible_sessions(_OWNER, list(cases.values()), LEVEL_READ) == {
         cases[name] for name in _READABLE[_OWNER]
     }
+
+
+@pytest.mark.parametrize(
+    ("factory_gate", "factory_enabled", "member_gets_edit"),
+    [
+        # Factory isn't on for the project, so membership gives the member EDIT.
+        (False, True, True),
+        (True, False, True),
+        # Factory is on for the project, so its provider decides and membership gives nothing.
+        (True, True, False),
+    ],
+    ids=["gate-closed", "not-enabled", "factory-on"],
+)
+def test_membership_gives_way_to_factory_where_factory_runs(
+    db_uri: str, factory_gate: bool, factory_enabled: bool, member_gets_edit: bool
+) -> None:
+    """Where Factory runs, its project access sets a member's levels; the owner keeps MANAGE."""
+    owner, member = "zz-gate-owner@example.com", "zz-gate-member@example.com"
+    conversations, projects = SqlAlchemyConversationStore(db_uri), SqlAlchemyProjectStore(db_uri)
+    store = SqlAlchemyPermissionStore(db_uri)
+    project = projects.create(uuid.uuid4().hex, "zz-gate (throwaway)", owner)
+    SqlProjectShareProvider(db_uri).grant(project, member, LEVEL_EDIT, actor=owner)
+    if factory_enabled:
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project.id, actor_user_id=owner, changes={"enabled": True}
+        )
+    session = conversations.create_conversation(project_id=project.id)
+    store.grant(owner, session.id, LEVEL_OWNER)
+    store.set_factory_enabled_for(lambda owner_id: factory_gate)
+
+    expected = {session.id: LEVEL_EDIT} if member_gets_edit else {}
+    assert store.project_levels(member, [session.id]) == expected
+    assert store.project_levels(owner, [session.id]) == {session.id: LEVEL_MANAGE}

@@ -589,6 +589,27 @@ def _reads(
     )
 
 
+def check_sign_offs(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    before: Sequence[Mapping[str, Any]],
+    after: Sequence[Mapping[str, Any]],
+) -> None:
+    """Apply Factory's sign-off rules to a label change made outside Factory's routes.
+
+    :raises OmnigentError: ``FORBIDDEN`` or ``INVALID_INPUT``, as :func:`given_sign_offs`.
+    """
+    removed = {label["key"] for label in before} - {label["key"] for label in after}
+    reads = _reads(factory, caller, after, removed)
+    given_sign_offs(
+        caller,
+        before,
+        after,
+        from_reviewer=reads.from_reviewer,
+        from_router=reads.from_router,
+    )
+
+
 @dataclass(frozen=True)
 class _Settled:
     """The labels a write leaves, the ask it raises, and what answered an open ask.

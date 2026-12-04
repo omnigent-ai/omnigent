@@ -22,7 +22,7 @@ import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.entities import Project
@@ -43,7 +43,12 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.server import session_live_state
-from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC, AuthProvider
+from omnigent.server.auth import (
+    LEVEL_MANAGE,
+    RESERVED_USER_LOCAL,
+    RESERVED_USER_PUBLIC,
+    AuthProvider,
+)
 from omnigent.server.board_readers import validate_board_readers
 from omnigent.server.persona_mentions import Mention, PersonaMentionTargets
 from omnigent.server.product_approval import OWNER_ONLY_CONFIG_KEYS
@@ -82,6 +87,7 @@ from omnigent.server.role_session_modes import (
 from omnigent.server.role_side_chat import refuse_role_side_chat
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import agent_owner_id
+from omnigent.server.routes.project_board_access import project_board_gate
 from omnigent.server.routes.scheduled_task_permissions import (
     refuse_agent_without_source,
     request_from_agent,
@@ -599,7 +605,15 @@ def create_projects_router(
         role's session, so Otto's role-session tool shares the person's start path.
     :returns: A configured :class:`APIRouter`.
     """
-    router = APIRouter()
+    router = APIRouter(
+        dependencies=[
+            Depends(
+                project_board_gate(
+                    project_store, auth_provider=auth_provider, write_level=LEVEL_MANAGE
+                )
+            )
+        ]
+    )
 
     async def response(project: Project, viewer: str | None) -> dict[str, Any]:
         identities = await asyncio.to_thread(

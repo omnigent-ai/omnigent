@@ -12,6 +12,8 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 
@@ -765,6 +767,47 @@ def test_share_grants_member_access_until_revoked(store: SqlAlchemyProjectStore)
     assert store.remove_share(_uid("shared"), "bob@example.com", user_id="alice@example.com")
     assert store.get(_uid("shared"), user_id="bob@example.com") is None
     assert store.list_shares(_uid("shared"), user_id="alice@example.com") == []
+
+
+@pytest.mark.parametrize(
+    ("level", "role"),
+    [(LEVEL_READ, "viewer"), (LEVEL_EDIT, "member"), (LEVEL_MANAGE, "manager")],
+)
+def test_a_share_level_sets_the_board_role(
+    store: SqlAlchemyProjectStore, db_uri: str, level: int, role: str
+) -> None:
+    """A READ share is a viewer, EDIT a member and MANAGE a manager, whatever the share's role."""
+    store.create(_uid("levelled"), "Levelled", "alice@example.com")
+    project = store.get(_uid("levelled"), user_id="alice@example.com")
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(
+        project, "bob@example.com", level, actor="alice@example.com"
+    )
+    assert store.role_of(_uid("levelled"), user_id="bob@example.com") == role
+
+
+def test_a_viewer_reads_the_project_and_changes_nothing(
+    store: SqlAlchemyProjectStore, db_uri: str
+) -> None:
+    """A READ share sees the project and changes none of it, not even as a product approver."""
+    alice, bob = "alice@example.com", "bob@example.com"
+    store.create(_uid("viewed"), "Viewed", alice)
+    project = store.get(_uid("viewed"), user_id=alice)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(project, bob, LEVEL_READ, actor=alice)
+    store.update(_uid("viewed"), user_id=alice, config={"product_approvers": [bob]})
+
+    assert store.get(_uid("viewed"), user_id=bob) is not None
+    with pytest.raises(OmnigentError) as renamed:
+        store.update(_uid("viewed"), user_id=bob, name="Renamed")
+    assert renamed.value.code == ErrorCode.FORBIDDEN
+    with pytest.raises(OmnigentError) as shared:
+        store.add_share(_uid("viewed"), "carol@example.com", user_id=bob)
+    assert shared.value.code == ErrorCode.FORBIDDEN
+    with pytest.raises(OmnigentError) as proposed:
+        store.propose_mandate_addition(_uid("viewed"), "Add a rule", user_id=bob)
+    assert proposed.value.code == ErrorCode.FORBIDDEN
+    assert store.get(_uid("viewed"), user_id=alice).name == "Viewed"
 
 
 def test_a_share_matches_its_member_in_any_letter_case(store: SqlAlchemyProjectStore) -> None:

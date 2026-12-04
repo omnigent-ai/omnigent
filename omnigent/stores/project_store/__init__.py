@@ -18,7 +18,7 @@ import builtins
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 
 from omnigent.entities import Project
 from omnigent.entities.project import (
@@ -46,6 +46,10 @@ class TransferHandover:
 
 #: ``projects.config`` key reserved for the Factory module's per-project settings.
 #: Generic config writes ignore a client-supplied value and keep the stored one.
+if TYPE_CHECKING:
+    from omnigent.stores.project_store.access import ProjectRole
+
+
 FACTORY_CONFIG_KEY = "factory"
 
 
@@ -589,6 +593,14 @@ class ProjectStore(ABC):
         """
         del project_ids
         return {}
+
+    def role_of(self, project_id: str, *, user_id: str | None) -> ProjectRole | None:
+        """The caller's board role: ``owner``, ``manager``, ``member``, ``viewer``, or ``None``.
+
+        A store that reports no roles returns ``None``; its writes still refuse viewers.
+        """
+        del project_id, user_id
+        return None
 
 
 _T = TypeVar("_T")

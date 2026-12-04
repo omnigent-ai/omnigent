@@ -3287,6 +3287,15 @@ def create_app(
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
         inputs.session_access = app.state.factory
+    if permission_store is not None:
+        # Where Factory runs, members get Factory's session levels, not membership's.
+        permission_store.set_factory_enabled_for(
+            lambda owner_id: (
+                app.state.factory is not None
+                and app.state.factory.may_be_enabled()
+                and app.state.factory.enabled_for(owner_id)
+            )
+        )
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 

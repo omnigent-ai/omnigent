@@ -544,6 +544,13 @@ class PermissionStore(ABC):
         """
         return {}
 
+    def set_factory_enabled_for(self, enabled_for: Callable[[str | None], bool]) -> None:
+        """Say which project owners have Factory on, so its members' levels defer to Factory.
+
+        Only a store that keeps project membership uses it; the default store has none.
+        """
+        del enabled_for
+
     def invalidate_access_cache(self) -> None:  # noqa: B027 — optional hook
         """Drop any cached access decisions; called when a project share changes."""
 

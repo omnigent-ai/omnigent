@@ -17,16 +17,17 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from omnigent.entities.project import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import AuthProvider
+from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.persona_mentions import MentionRateLimiter
 from omnigent.server.role_side_chat import refuse_role_side_chat
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes.project_board_access import project_board_gate
 from omnigent.server.session_orchestration import require_named_source_private
 from omnigent.server.system_turns import system_turn
 from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
@@ -173,7 +174,14 @@ def create_project_lead_messages_router(
     auth_provider: AuthProvider | None = None,
     permissions: PermissionStore | None = None,
 ) -> APIRouter:
-    router = APIRouter(prefix="/projects/{project_id}/lead-messages")
+    router = APIRouter(
+        prefix="/projects/{project_id}/lead-messages",
+        dependencies=[
+            Depends(
+                project_board_gate(projects, auth_provider=auth_provider, write_level=LEVEL_EDIT)
+            )
+        ],
+    )
 
     async def lead(request: Request, action: str) -> tuple[str | None, Any, Project]:
         return await calling_lead(

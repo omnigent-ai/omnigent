@@ -364,6 +364,7 @@ from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
 from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store.access import refuse_viewer
 from omnigent.stores.session_pull_request_store import SessionSummary
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
 from omnigent.util.claude_launch_args import (
@@ -5603,6 +5604,12 @@ def register_core_routes(
                     )
                     if owned is None:
                         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+                    refuse_viewer(
+                        await asyncio.to_thread(
+                            project_store.role_of, body.project_id, user_id=user_id
+                        ),
+                        "file sessions into this project",
+                    )
         if set_nest:
             from omnigent.server.session_orchestration import require_owned_session
 
