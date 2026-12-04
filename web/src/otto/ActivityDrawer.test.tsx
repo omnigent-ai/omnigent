@@ -32,6 +32,7 @@ const LEAD_THREAD: ActivityPage = {
       counterpart: "web-app Lead",
       counterpartHref: "/c/lead-session",
       text: "Queued. It starts when the design is approved.",
+      truncated: false,
       told: { status: "told", reason: "It answers what you asked me." },
       href: "/tickets/T-12",
     },
@@ -44,6 +45,7 @@ const LEAD_THREAD: ActivityPage = {
       counterpart: "web-app Lead",
       counterpartHref: "/c/lead-session",
       text: "Please start the build once the owner approves.",
+      truncated: true,
       told: null,
       href: null,
     },
@@ -56,6 +58,7 @@ const LEAD_THREAD: ActivityPage = {
       counterpart: "Platform Engineer",
       counterpartHref: null,
       text: "The branch is ready for review.",
+      truncated: false,
       told: { status: "not_told", reason: "Not worth a ping." },
       href: "/tickets/T-14",
     },
@@ -99,6 +102,9 @@ describe("Otto's Activity", () => {
     expect(within(lead).getByTestId("activity-told")).toHaveTextContent(
       "Told you: It answers what you asked me.",
     );
+    expect(
+      within(lead).getByText("Shortened here. The full message is in the session."),
+    ).toBeInTheDocument();
     expect(within(lead).getByRole("link", { name: "Open session" })).toHaveAttribute(
       "href",
       "/c/lead-session",

@@ -32,7 +32,10 @@ export interface ActivityEntry {
   counterpart: string | null;
   /** In-app path to the counterpart's session, when there is one. */
   counterpartHref: string | null;
+  /** Plain text, never Markdown: it can hold other agents' words. */
   text: string;
+  /** The server shortened `text`; the full message is in the counterpart's session. */
+  truncated: boolean;
   told: ActivityTold | null;
   /** In-app path to the ticket or session the entry refers to. */
   href: string | null;
@@ -44,7 +47,7 @@ export interface ActivityPage {
   nextBefore: number | null;
 }
 
-/** One row of `GET /v1/assistant/activity` (proposed). */
+/** One row of `GET /v1/assistant/activity`. */
 export interface ActivityEntryWire {
   seq: number;
   id: string;
@@ -53,12 +56,14 @@ export interface ActivityEntryWire {
   kind: ActivityKind;
   thread_id?: string | null;
   counterpart?: { label: string; href?: string | null } | null;
+  /** Capped by the server, with `truncated` set when cut. */
   text: string;
+  truncated?: boolean;
   told?: { status: ActivityTold["status"]; reason?: string | null } | null;
   href?: string | null;
 }
 
-/** `GET /v1/assistant/activity?before=<seq>&limit=<n>&kind=<kind,…>` (proposed), newest first. */
+/** `GET /v1/assistant/activity?before=<seq>&limit=<n>&kind=<kind,…>`, newest first. Person-only. */
 export interface ActivityPageWire {
   entries: ActivityEntryWire[];
   next_before: number | null;
@@ -91,6 +96,7 @@ export function activityPageFromWire(wire: ActivityPageWire): ActivityPage {
         counterpart: row.counterpart?.label ?? null,
         counterpartHref: inAppPath(row.counterpart?.href),
         text: row.text,
+        truncated: row.truncated === true,
         told:
           row.told && TOLD_STATUSES.includes(row.told.status)
             ? { status: row.told.status, reason: row.told.reason ?? null }

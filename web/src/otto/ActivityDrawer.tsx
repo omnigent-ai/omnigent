@@ -55,7 +55,7 @@ export function toldText(told: NonNullable<ActivityEntry["told"]>): string {
     case "not_told":
       return `Didn't tell you${reason}`;
     case "pending":
-      return "Deciding whether to tell you";
+      return "Not mentioned to you yet";
   }
 }
 
@@ -87,6 +87,11 @@ function EntryRow({ entry }: { entry: ActivityEntry }) {
       >
         {entry.text}
       </p>
+      {entry.truncated && (
+        <p className="text-sm text-muted-foreground">
+          Shortened here. The full message is in the session.
+        </p>
+      )}
       {long && (
         <button
           type="button"
