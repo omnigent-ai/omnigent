@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -106,24 +106,53 @@ function ValueCard({ kpi }: { kpi: FactoryKpiValue }) {
 export function FactoryProjectKpiValues({ projectId }: { projectId: string }) {
   const [open, setOpen] = useState(false);
   const [days, setDays] = useState(7);
+  const client = useQueryClient();
+  const refusalKey = ["factory", projectId, "kpi-values-refusal"] as const;
+  type Refusal = "denied" | "history" | null;
+  // A refusal covers every window and must survive navigation with the same cache.
+  const refusal = useQuery({
+    queryKey: refusalKey,
+    queryFn: skipToken,
+    initialData: null as Refusal,
+    gcTime: Infinity,
+  });
   const values = useQuery({
     queryKey: factoryKeys.kpiValues(projectId, days),
-    queryFn: ({ signal }) => getFactoryKpiValues(projectId, days, signal),
+    queryFn: async ({ signal }) => {
+      try {
+        const data = await getFactoryKpiValues(projectId, days, signal);
+        if (!signal.aborted) client.setQueryData(refusalKey, null);
+        return data;
+      } catch (error) {
+        if (error instanceof ApiError && !signal.aborted) {
+          const denied = [401, 403, 404].includes(error.status);
+          const history = error.status === 409 && error.code === "kpi_history_limit";
+          if (denied || history) {
+            client.setQueryData<Refusal>(refusalKey, (current) =>
+              denied || current === "denied" ? "denied" : "history",
+            );
+            // Older in-flight windows cannot restore availability after this refusal.
+            void client.cancelQueries({
+              queryKey: ["factory", projectId, "kpi-values"],
+              predicate: (query) => query.queryKey[3] !== days,
+            });
+          }
+        }
+        throw error;
+      }
+    },
     enabled: open,
     retry: false,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  const denied = values.error instanceof ApiError && [401, 403, 404].includes(values.error.status);
+  const denied = refusal.data === "denied";
   useEffect(() => {
     if (denied) setOpen(false);
   }, [denied]);
   if (denied) return null;
-  const historyTooLarge =
-    values.error instanceof ApiError &&
-    values.error.status === 409 &&
-    values.error.code === "kpi_history_limit";
+  const historyTooLarge = refusal.data === "history";
   const data = values.data;
   return (
     <Dialog open={open} onOpenChange={setOpen}>
