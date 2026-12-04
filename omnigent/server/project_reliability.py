@@ -30,8 +30,9 @@ orchestrator and:
 
 Settings live in project config ``reliability`` (see :func:`settings`). A stage
 whose ``stage_minutes`` is 0 or false gets no stall ladder, for stages like
-Verified that only wait on a push; a ``waiting`` wake-up there still fires. Ticket
-ladders are saved under the data directory so a server restart resumes them.
+Verified that only wait on a push; a ``waiting`` wake-up there still fires, and so
+does one on a finished ticket. Ticket ladders are saved under the data directory so a
+server restart resumes them.
 """
 
 from __future__ import annotations
@@ -50,10 +51,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from omnigent.entities.project_ticket import (
+    TICKET_PAGE_MAX,
     CommentOnTicket,
     TicketActor,
     TicketLabel,
     UpdateTicket,
+    end_stage_ids,
     review_stage_id,
     working_stage_ids,
 )
@@ -79,6 +82,10 @@ _ENABLED = os.environ.get("OMNIGENT_RELIABILITY_LOOP", "1") not in ("0", "false"
 _MID_TURN = ("running", "waiting")
 # Unfinished tickets one pass reads and checks, so a huge board can't stall the loop.
 _BOARD_TICKETS_MAX = 500
+# Finished tickets the first pass reads to find their `waiting` labels; later passes
+# read only those changed since, reaching back a little for writes still committing.
+_FINISHED_TICKETS_MAX = 10_000
+_FINISHED_READ_OVERLAP_S = 120
 _DEFAULTS: dict[str, Any] = {
     "enabled": True,
     "stall_minutes": 30.0,
@@ -377,6 +384,10 @@ class ProjectState:
     review_stage_warned: bool = False
     # The last pass hit the unfinished-ticket cap; logged once each time it starts.
     board_truncated: bool = False
+    # Finished tickets with a `waiting` label, and the wall-clock time they were last
+    # looked for; ``None`` until this process has read the finished tickets once.
+    finished_waits: set[str] = field(default_factory=set)
+    finished_read_at: int | None = None
 
 
 @dataclass
@@ -740,13 +751,14 @@ class ReliabilityLoop:
             await self._check_ticket(
                 project, state, config, ticket, working[ticket["stage_id"]], excluded, now
             )
+        finished = await self._check_finished_waits(project, state, config, stages, now)
         for ticket_id in set(state.owner_waits) - seen:
             state.owner_waits.pop(ticket_id, None)
         for ticket_id in set(state.parks) - seen:
             state.parks.pop(ticket_id, None)
         for ticket_id in set(state.mid_turn) - seen:
             state.mid_turn.pop(ticket_id, None)
-        for ticket_id in set(state.waits) - seen:
+        for ticket_id in set(state.waits) - seen - finished:
             state.waits.pop(ticket_id, None)
         for ticket_id in set(state.ship_reminded) - seen:
             state.ship_reminded.pop(ticket_id, None)
@@ -1160,8 +1172,13 @@ class ReliabilityLoop:
         config: Settings,
         ticket: dict[str, Any],
         now: float,
+        *,
+        finished: bool = False,
     ) -> bool:
-        """Handle a ticket's deliberate wait; return whether the ticket was handled."""
+        """Handle a ticket's deliberate wait; return whether the ticket was handled.
+
+        A *finished* ticket has no ladder to resume, so its wake-up fires even when late.
+        """
         ticket_id = ticket["id"]
         parsed = parse_wait(ticket)
         if parsed is None:
@@ -1197,7 +1214,7 @@ class ReliabilityLoop:
                 )
             return True
         grace = config.threshold(ticket["stage_id"])
-        if now >= wake_at + grace:
+        if not finished and now >= wake_at + grace:
             # The wake-up was missed (server down, or it kept failing): resume the
             # normal ladder from the nudge, as if the ticket stalled at its wake time.
             mark = await self._clear_wait(
@@ -1223,6 +1240,60 @@ class ReliabilityLoop:
         )
         state.waits.pop(ticket_id, None)
         return True
+
+    async def _check_finished_waits(
+        self,
+        project: Any,
+        state: ProjectState,
+        config: Settings,
+        stages: list[dict[str, Any]],
+        now: float,
+    ) -> set[str]:
+        """Handle ``waiting`` labels on finished tickets; return the ones still waiting.
+
+        The first pass reads the finished tickets once. Later passes read only those
+        changed since, then the few that carry the label, so the cost of a pass doesn't
+        grow with the board's finished work.
+        """
+        tickets = self._notifications.tickets
+        end_ids = end_stage_ids(stages)
+        read_at = int(time.time())
+        since = state.finished_read_at
+        changed = await tickets_in_stages(
+            tickets,
+            project,
+            end_ids,
+            cap=_FINISHED_TICKETS_MAX,
+            updated_since=None if since is None else since - _FINISHED_READ_OVERLAP_S,
+        )
+        if changed.truncated:
+            _logger.warning(
+                "Reliability: project %s has more than %d finished tickets; "
+                "`waiting` labels on the oldest are not read",
+                project.id,
+                _FINISHED_TICKETS_MAX,
+            )
+        state.finished_read_at = read_at
+        state.finished_waits.update(
+            ticket["id"] for ticket in changed.rows if parse_wait(ticket) is not None
+        )
+        if not state.finished_waits:
+            return set()
+        # Read them again together: a label or stage changes between passes.
+        ids = sorted(state.finished_waits)[:TICKET_PAGE_MAX]
+        page = await asyncio.to_thread(
+            tickets.list, project.id, user_id=project.user_id, ticket_ids=ids, limit=len(ids)
+        )
+        current = {ticket["id"]: ticket for ticket in page.get("data", [])}
+        for ticket_id in ids:
+            ticket = current.get(ticket_id)
+            if ticket is not None and ticket.get("stage_id") in end_ids:
+                await self._check_wait(project, state, config, ticket, now, finished=True)
+                if ticket_id in state.waits:
+                    continue
+            # Woken, its label removed, or moved back to unfinished work.
+            state.finished_waits.discard(ticket_id)
+        return set(state.finished_waits)
 
     async def _wake_target(self, project: Any, setter: str | None) -> tuple[str | None, str]:
         """The setter, restarted first if dead; the router when it's gone or unknown."""

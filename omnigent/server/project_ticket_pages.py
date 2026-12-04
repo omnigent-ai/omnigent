@@ -37,11 +37,12 @@ async def tickets_in_stages(
     *,
     cap: int,
     page_size: int = TICKET_PAGE_MAX,
+    updated_since: int | None = None,
 ) -> StageTickets:
     """At most *cap* tickets from *stage_ids*, stage by stage in that order.
 
     Every stage's count is read, even after the cap is reached, so a cap of 0 reads
-    only the counts.
+    only the counts. With *updated_since*, only tickets changed at or after that time.
     """
     rows: list[dict[str, Any]] = []
     totals: dict[str, int] = {}
@@ -58,6 +59,7 @@ async def tickets_in_stages(
                 after=after,
                 # Past the cap, one row is enough to read the stage's count.
                 limit=min(max(room, 1), page_size),
+                **({} if updated_since is None else {"updated_since": updated_since}),
             )
             data = page.get("data", [])
             if after is None:

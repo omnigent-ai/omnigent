@@ -98,6 +98,7 @@ class FakeTickets:
         after: str | None = None,
         limit: int = 50,
         updated_since: int | None = None,
+        ticket_ids: Any = None,
         **_: Any,
     ) -> dict[str, Any]:
         """Like the store: oldest first, at most a page of 100, paged with *after*."""
@@ -107,6 +108,7 @@ class FakeTickets:
             for ticket in self.tickets
             if (stage_id is None or ticket["stage_id"] == stage_id)
             and (updated_since is None or int(ticket.get("updated_at") or 0) >= updated_since)
+            and (ticket_ids is None or ticket["id"] in ticket_ids)
             and (after is None or order[ticket["id"]] > order[after])
         ]
         page = rows[: min(limit, 100)]
@@ -320,6 +322,136 @@ async def test_a_missed_wake_up_resumes_the_ladder(world: SimpleNamespace) -> No
     assert world.inputs.sent == [] and "was missed" in world.tickets.notes[-1][1]
     await world.loop.check_project("p1", None, now=46 * MINUTE)
     assert [sid for sid, _ in world.inputs.sent] == ["worker"]
+
+
+# Statements of a pass over a project's finished tickets once it has read them all:
+# with none waiting, and with one carrying a `waiting` label.
+IDLE_STATEMENTS = 2
+WAITING_STATEMENTS = 6
+
+
+def _shipped_waiting(wake_at: float, note: str) -> list[dict[str, Any]]:
+    from datetime import UTC, datetime
+
+    when = datetime.fromtimestamp(wake_at, UTC).isoformat()
+    return [{"key": "keep", "value": None}, {"key": "waiting", "value": f"{when} {note}"}]
+
+
+def _wake_ups(world: SimpleNamespace) -> list[tuple[str, str]]:
+    return [(sid, text) for sid, text in world.inputs.sent if "[Wake-up]" in text]
+
+
+async def test_a_wake_up_set_on_a_finished_ticket_fires_once_and_clears_its_label(world) -> None:
+    world.tickets.tickets[:] = [
+        {"id": "s1", "title": "Shipped", "stage_id": "done", "updated_at": 1}
+    ]
+    await world.loop.check_project("p1", None, now=1 * MINUTE)
+    # Set after the loop first read the finished tickets, like a check after a release.
+    shipped = world.tickets.tickets[0]
+    shipped["labels"] = _shipped_waiting(60 * MINUTE, "redeploy is live")
+    shipped["updated_at"] = int(time.time())
+    for minute in (20, 59):
+        await world.loop.check_project("p1", None, now=minute * MINUTE)
+    assert world.inputs.sent == [] and world.tickets.notes == []
+    for minute in (61, 62, 90):
+        await world.loop.check_project("p1", None, now=minute * MINUTE)
+    # No setter is known, so the lead is woken, once, and only the label is removed.
+    assert [(sid, "redeploy is live" in text) for sid, text in _wake_ups(world)] == [
+        ("lead", True)
+    ]
+    assert shipped["labels"] == [{"key": "keep", "value": None}]
+    assert world.restarts == [] and "was missed" not in str(world.tickets.notes)
+
+
+async def test_a_finished_tickets_wake_up_missed_while_the_server_was_down_still_fires(
+    world,
+) -> None:
+    world.tickets.tickets[:] = [
+        {
+            "id": "s1",
+            "title": "Shipped",
+            "stage_id": "done",
+            "updated_at": 1,
+            "labels": _shipped_waiting(30 * MINUTE, "redeploy is live"),
+        }
+    ]
+    # The first pass after a restart, long past the wake time and its grace.
+    await world.loop.check_project("p1", None, now=300 * MINUTE)
+    assert [sid for sid, _ in _wake_ups(world)] == ["lead"]
+    assert world.tickets.tickets[0]["labels"] == [{"key": "keep", "value": None}]
+    await world.loop.check_project("p1", None, now=310 * MINUTE)
+    # A finished ticket has no ladder to resume: nobody is nudged afterwards.
+    assert world.inputs.sent == _wake_ups(world) and world.restarts == []
+
+
+async def test_a_pass_reads_finished_tickets_once_then_only_the_changed_and_waiting_ones(
+    world, db_uri
+) -> None:
+    from uuid import uuid4
+
+    from sqlalchemy import event, update
+
+    from omnigent.db.db_models import SqlProjectTicket
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.entities.project_ticket import CreateTicket, TicketActor, UpdateTicket
+    from omnigent.server.project_ticket_pages import board_stages
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from omnigent.stores.project_ticket_store import ProjectTicketStore
+
+    store, projects = ProjectTicketStore(db_uri), SqlAlchemyProjectStore(db_uri)
+    world.loop.app.state.project_ticket_notifications.tickets = store
+    engine, actor = get_or_create_engine(db_uri), TicketActor("alice")
+    config = reliability.settings({})
+
+    def age(project: Any) -> None:
+        """Every ticket of *project* finished a week ago and untouched since."""
+        with engine.begin() as connection:
+            connection.execute(
+                update(SqlProjectTicket)
+                .where(SqlProjectTicket.project_id == project.id)
+                .values(stage_id="done", updated_at=int(time.time()) - 7 * 86400)
+            )
+
+    def board(finished: int) -> Any:
+        project = projects.create(uuid4().hex, f"Board {finished}", "alice")
+        for index in range(finished):
+            store.create(project.id, CreateTicket(title=f"Shipped {index}"), actor)
+        age(project)
+        return project
+
+    async def statements(project: Any, state: Any) -> int:
+        stages = await board_stages(store, project)
+        counted: list[str] = []
+
+        def count(_connection: Any, _cursor: Any, statement: str, *_: Any) -> None:
+            # SQLite's per-connection pragmas aren't the pass's own reads.
+            if not statement.lstrip().upper().startswith("PRAGMA"):
+                counted.append(statement)
+
+        event.listen(engine, "before_cursor_execute", count)
+        try:
+            await world.loop._check_finished_waits(project, state, config, stages, time.time())
+        finally:
+            event.remove(engine, "before_cursor_execute", count)
+        return len(counted)
+
+    passes = {}
+    for finished in (3, 150):
+        project, state = board(finished), reliability.ProjectState()
+        passes[finished] = [await statements(project, state) for _ in range(3)]
+    # Only the first pass reads every finished ticket; later ones cost the same however many.
+    assert passes[150][0] > passes[3][0]
+    assert passes[3][1:] == passes[150][1:] == [IDLE_STATEMENTS] * 2
+
+    # A `waiting` label set on one of them is found, then re-read by itself each pass.
+    shipped = store.list(project.id, user_id="alice", stage_id="done", limit=1)["data"][0]
+    wake = _shipped_waiting(time.time() + 86400, "redeploy is live")
+    store.update(project.id, shipped["id"], UpdateTicket(labels=wake), actor)
+    await statements(project, state)
+    assert state.finished_waits == {shipped["id"]}
+    age(project)
+    assert [await statements(project, state) for _ in range(2)] == [WAITING_STATEMENTS] * 2
+    assert state.finished_waits == {shipped["id"]}
 
 
 async def test_the_newest_tickets_on_a_large_board_are_still_woken_and_nudged(world) -> None:
