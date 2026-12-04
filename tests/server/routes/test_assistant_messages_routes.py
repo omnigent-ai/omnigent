@@ -17,6 +17,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.server.assistant_messages import TELL_REFS_MAX, TELL_TEXT_MAX_CHARS
+from omnigent.server.assistant_sessions import ASSISTANT_TELL_ORIGIN
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.server.assistant_support import build_app, fake_session_create
@@ -91,6 +92,7 @@ async def test_tell_person_writes_otto_message_with_a_receipt_per_reference(
     (message,) = _messages(otto_chat, otto_chat.otto)
     assert message["id"] == told.json()["item_id"]
     assert message["role"] == "assistant"
+    assert message["origin"] == ASSISTANT_TELL_ORIGIN
     assert message["content"][0] == {"type": "output_text", "text": "The nightly sync is back."}
     assert message["content"][1] == {
         "type": "receipt",
@@ -98,6 +100,20 @@ async def test_tell_person_writes_otto_message_with_a_receipt_per_reference(
         "label": "acme Lead",
         "at": 1_800_000_000,
     }
+
+
+async def test_a_told_message_is_what_the_unread_dot_points_at(
+    otto_chat: SimpleNamespace,
+) -> None:
+    told = await otto_chat.client.post(
+        TELL, json={"text": "The nightly sync is back."}, headers=_as(ALICE, otto_chat.otto)
+    )
+    assert told.status_code == 200, told.text
+
+    state = (await otto_chat.client.get("/v1/assistant", headers=_as(ALICE))).json()
+    assert state["unread"] is True
+    assert state["unread_item_id"] == told.json()["item_id"]
+    assert state["unread_preview"] == "The nightly sync is back."
 
 
 async def test_tell_person_marks_the_mail_it_answers_as_told_through_the_mailbox(

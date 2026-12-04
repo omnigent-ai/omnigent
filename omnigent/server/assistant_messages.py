@@ -13,7 +13,7 @@ from typing import Any
 from omnigent.db.utils import generate_task_id
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.assistant_sessions import ASSISTANT_AGENT_NAME
+from omnigent.server.assistant_sessions import ASSISTANT_AGENT_NAME, ASSISTANT_TELL_ORIGIN
 from omnigent.server.assistant_settings import (
     in_app_href,
     reject_unknown_fields,
@@ -100,7 +100,10 @@ def validate_tell(body: object) -> tuple[str, list[TellRef]]:
 
 
 def tell_item(text: str, refs: list[TellRef]) -> NewConversationItem:
-    """Otto's assistant message: its text, then a receipt block per reference."""
+    """Otto's assistant message: its text, then a receipt block per reference.
+
+    Its ``origin`` marks it as told, so the chat and the unread dot count it.
+    """
     content: list[dict[str, Any]] = [{"type": "output_text", "text": text}]
     for ref in refs:
         receipt: dict[str, Any] = {
@@ -114,7 +117,12 @@ def tell_item(text: str, refs: list[TellRef]) -> NewConversationItem:
     return NewConversationItem(
         type="message",
         response_id=generate_task_id(),
-        data=MessageData(role="assistant", agent=ASSISTANT_AGENT_NAME, content=content),
+        data=MessageData(
+            role="assistant",
+            agent=ASSISTANT_AGENT_NAME,
+            content=content,
+            origin=ASSISTANT_TELL_ORIGIN,
+        ),
     )
 
 
