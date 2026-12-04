@@ -1511,6 +1511,20 @@ aside[aria-label="Workspace"][data-maximized] {
     border-radius: var(--radius-lg, 0.5rem) 0 0 var(--radius-lg, 0.5rem);
     background: var(--background);
   }
+  /* Beside a split, the active border follows the keyboard: while the workspace sidebar has it,
+   * the sidebar's card shows the border and the split's focused pane shows a plain card. */
+  .app-shell[data-floating-panes]
+    [data-main-view]:has([data-pane-focus-shown]:not(aside[aria-label="Workspace"] *))
+    aside[aria-label="Workspace"]:not([data-maximized]):focus-within
+    [data-workspace-panel-content] {
+    border-color: var(--pane-active-border, var(--ring));
+  }
+  .app-shell[data-floating-panes]
+    [data-main-view]:has(aside[aria-label="Workspace"]:not([data-maximized]):focus-within)
+    [data-pane-focus-shown]:not(aside[aria-label="Workspace"] *) {
+    /* A plain card's border-border/60, from the card's own --border: a terminal card sets it. */
+    border-color: color-mix(in oklab, var(--border) 60%, transparent);
+  }
   /* Full screen, the body fills the window below the top row: only the corner facing the
    * sidebar is rounded, and it runs flush to the window's right and bottom edges. */
   .app-shell[data-floating-panes]

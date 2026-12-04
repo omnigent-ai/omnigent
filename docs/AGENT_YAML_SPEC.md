@@ -1370,8 +1370,9 @@ nothing; `files` defaults to `false`, so an agent that shares files with the
 user sets `files: true`. Values
 must be booleans and group names must match exactly; a typo fails the load
 rather than silently leaving the group registered. The `journal` group also
-requires the server's `workflows` feature flag, which defaults off; enable it
-with `OMNIGENT_FEATURES=workflows` on the server. The `user_inbox` group, which
+requires the server's `workflows` feature flag, which defaults on. To disable
+workflows for all agents, append `-workflows` to the server's
+`OMNIGENT_FEATURES`. The `user_inbox` group, which
 posts to and reads the session owner's Inbox, requires the server's `user_inbox`
 feature flag, which defaults on; turn it off with `OMNIGENT_FEATURES=-user_inbox`.
 The `spaces` group requires the server's `spaces` feature flag, which
