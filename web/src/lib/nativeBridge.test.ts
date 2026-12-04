@@ -565,6 +565,17 @@ describe("nativeNotify", () => {
     });
   });
 
+  it("forwards the tag so the shell replaces a repeat instead of stacking it", async () => {
+    setElectron(true);
+    await nativeNotify({ title: "Session 1", body: "done", tag: "omnigent:session:a" });
+    expect(electronNotify).toHaveBeenCalledWith({
+      title: "Session 1",
+      body: "done",
+      navigatePath: undefined,
+      tag: "omnigent:session:a",
+    });
+  });
+
   it("returns false when the bridge throws", async () => {
     setElectron(true);
     electronNotify.mockRejectedValueOnce(new Error("ipc down"));

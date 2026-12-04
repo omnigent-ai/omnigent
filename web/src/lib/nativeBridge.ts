@@ -1362,6 +1362,11 @@ export interface NativeNotifyParams {
    * `onNativeNotificationActivated`. Omitted -> click only focuses the window.
    */
   navigatePath?: string;
+  /**
+   * Dedupe key, e.g. `"omnigent:session:conv_abc123"`. A later notification with
+   * the same tag replaces this one instead of adding another banner.
+   */
+  tag?: string;
 }
 
 /**
@@ -1376,11 +1381,12 @@ export async function nativeNotify({
   title,
   body,
   navigatePath,
+  tag,
 }: NativeNotifyParams): Promise<boolean> {
   const native = nativeApi();
   if (!native) return false;
   try {
-    return await native.notify({ title, body, navigatePath });
+    return await native.notify({ title, body, navigatePath, tag });
   } catch (err) {
     // Only reachable inside a native shell. Log rather than swallow so a
     // broken bridge is visible instead of silently dropping notifications.

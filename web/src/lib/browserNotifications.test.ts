@@ -106,6 +106,23 @@ describe("showNotification", () => {
     expect(instances[0].options).toMatchObject({ body: "Done", tag: "t1" });
   });
 
+  it("hands the tag to the desktop shell, so a repeat replaces its banner", () => {
+    const notify = vi.fn().mockResolvedValue(true);
+    vi.stubGlobal("omnigentDesktop", { kind: "electron", notify });
+    installNotification("granted");
+
+    expect(
+      showNotification({ title: "My Session", body: "Done", tag: "t1", navigatePath: "/c/a" }),
+    ).toBeNull();
+    expect(notify).toHaveBeenCalledWith({
+      title: "My Session",
+      body: "Done",
+      navigatePath: "/c/a",
+      tag: "t1",
+    });
+    expect(instances).toHaveLength(0);
+  });
+
   it("returns null and shows nothing when permission is not granted", () => {
     installNotification("default");
     expect(showNotification({ title: "X" })).toBeNull();

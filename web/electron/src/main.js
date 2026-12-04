@@ -4223,6 +4223,22 @@ function shouldPlayNotificationSound(key) {
 const MAX_RETAINED_NOTIFICATIONS = 100;
 /** @type {Set<Electron.Notification>} */
 const retainedNotifications = new Set();
+// The newest notification per server and tag. A repeat with the same tag closes
+// it, so the OS shows one banner for the item rather than a stack.
+const MAX_NOTIFICATION_TAG_CHARS = 200;
+/** @type {Map<string, Electron.Notification>} */
+const notificationsByTag = new Map();
+/** @type {WeakMap<Electron.Notification, string>} */
+const notificationTagKeys = new WeakMap();
+
+/** Stop retaining *notification*, and forget it as its tag's newest. */
+function releaseNotification(notification) {
+  retainedNotifications.delete(notification);
+  const tagKey = notificationTagKeys.get(notification);
+  if (tagKey !== undefined && notificationsByTag.get(tagKey) === notification) {
+    notificationsByTag.delete(tagKey);
+  }
+}
 
 /**
  * Forget the saved server URL and return the focused window to the bundled
@@ -5908,9 +5924,9 @@ function registerIpc() {
     // With windows pinned to more than one server (multi-server),
     // prefix the firing server's hostname so alerts are attributable.
     let title = String(params?.title ?? "");
+    // isPinnedOriginSender above guarantees a pinned, parseable origin.
+    const origin = pinnedOrigin(BrowserWindow.fromWebContents(event.sender));
     if (multipleServersActive()) {
-      const origin = pinnedOrigin(BrowserWindow.fromWebContents(event.sender));
-      // isPinnedOriginSender above guarantees a pinned, parseable origin.
       title = `[${serverDisplayName(origin)}] ${title}`;
     }
     // On macOS we play the notification sound ourselves (afplay, after show())
@@ -5932,7 +5948,7 @@ function registerIpc() {
     // Focus the window that fired the notification (so a click lands on the
     // right one in a multi-window setup), falling back to any open window.
     notification.on("click", () => {
-      retainedNotifications.delete(notification);
+      releaseNotification(notification);
       const win = BrowserWindow.fromWebContents(event.sender) ?? activeWindow();
       if (win) {
         if (win.isMinimized()) win.restore();
@@ -5950,10 +5966,23 @@ function registerIpc() {
         }
       }
     });
-    notification.on("failed", () => retainedNotifications.delete(notification));
+    notification.on("failed", () => releaseNotification(notification));
+    // Tags are scoped to the server, so two servers' sessions never replace each other.
+    const tag =
+      typeof params?.tag === "string" ? params.tag.slice(0, MAX_NOTIFICATION_TAG_CHARS) : "";
+    if (tag) {
+      const tagKey = `${origin}\n${tag}`;
+      const previous = notificationsByTag.get(tagKey);
+      notificationTagKeys.set(notification, tagKey);
+      notificationsByTag.set(tagKey, notification);
+      if (previous) {
+        releaseNotification(previous);
+        previous.close();
+      }
+    }
     retainedNotifications.add(notification);
     if (retainedNotifications.size > MAX_RETAINED_NOTIFICATIONS) {
-      retainedNotifications.delete(retainedNotifications.values().next().value);
+      releaseNotification(retainedNotifications.values().next().value);
     }
     notification.show();
     signalForeground();

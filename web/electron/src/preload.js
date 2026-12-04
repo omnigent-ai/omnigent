@@ -118,13 +118,15 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
   },
   /**
    * Fire an OS notification. Resolves true when shown, false otherwise.
-   * @param {{title: string, body?: string, navigatePath?: string}} params
+   * A later notification with the same `tag` replaces this one.
+   * @param {{title: string, body?: string, navigatePath?: string, tag?: string}} params
    */
   notify: (params) =>
     ipcRenderer.invoke("omnigent:notify", {
       title: params?.title,
       body: params?.body,
       navigatePath: params?.navigatePath,
+      tag: params?.tag,
     }),
   /**
    * Subscribe to OS-notification clicks. The main process sends the in-app

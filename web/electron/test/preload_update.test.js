@@ -70,6 +70,24 @@ function loadPreload({ platform = "linux", fullScreen = false } = {}) {
   };
 }
 
+describe("notify", () => {
+  it("forwards the tag with the notification, so the shell can replace a repeat", async () => {
+    const h = loadPreload();
+    await h.desktop.notify({ title: "Done", body: "Ready", navigatePath: "/c/a", tag: "t1" });
+    await h.desktop.notify({ title: "Plain" });
+    assert.deepEqual(
+      h.invokes.map((invoke) => [invoke.channel, { ...invoke.args }]),
+      [
+        ["omnigent:notify", { title: "Done", body: "Ready", navigatePath: "/c/a", tag: "t1" }],
+        [
+          "omnigent:notify",
+          { title: "Plain", body: undefined, navigatePath: undefined, tag: undefined },
+        ],
+      ],
+    );
+  });
+});
+
 describe("floating panel launch offers", () => {
   const OFFER = "omnigent:floating-composer:launch-offer";
   const TAKERS = "omnigent:floating-composer:launch-takers";

@@ -473,7 +473,12 @@ function loadNavigationHarness({
     Notification: Object.assign(
       function Notification(options) {
         calls.notifications = [...(calls.notifications ?? []), options];
-        const notification = Object.assign(new EventEmitter(), { show: () => {} });
+        const notification = Object.assign(new EventEmitter(), {
+          show: () => {},
+          close: () => {
+            calls.closedNotifications = [...(calls.closedNotifications ?? []), options];
+          },
+        });
         calls.shownNotifications = [...(calls.shownNotifications ?? []), new WeakRef(notification)];
         return notification;
       },
@@ -8640,5 +8645,32 @@ describe("desktop notifications", () => {
       retainedIndexes(),
       newestIndexes.filter((index) => index !== max && index !== max - 2),
     );
+  });
+
+  it("replaces the earlier notification with the same tag instead of stacking another", (t) => {
+    const h = loadNavigationHarness({ serverUrl: server, notificationsSupported: true });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    const notify = (title, tag) => h.ipc.get("omnigent:notify")(pageEvent(h), { title, tag });
+    notify("Session A waiting", "omnigent:session:a");
+    notify("Session B waiting", "omnigent:session:b");
+    notify("Untagged", undefined);
+    notify("Session A finished", "omnigent:session:a");
+
+    // Only the first A banner is closed: another tag, or none, is left alone.
+    assert.deepEqual(
+      (h.calls.closedNotifications ?? []).map((options) => options.title),
+      ["Session A waiting"],
+    );
+    const retainedTitles = [...h.api.retainedNotifications()].map((notification) => {
+      const index = h.calls.shownNotifications.findIndex((ref) => ref.deref() === notification);
+      return h.calls.notifications[index].title;
+    });
+    assert.deepEqual(retainedTitles, ["Session B waiting", "Untagged", "Session A finished"]);
+
+    // Once the newest A is clicked, a later A has nothing to replace.
+    h.calls.shownNotifications.at(-1).deref().emit("click");
+    notify("Session A again", "omnigent:session:a");
+    assert.equal(h.calls.closedNotifications.length, 1);
   });
 });

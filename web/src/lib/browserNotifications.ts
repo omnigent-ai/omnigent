@@ -86,7 +86,7 @@ export function showNotification({
   // `navigatePath` (not the `onClick` closure, which can't cross the IPC
   // boundary) so the shell can route to the conversation on click.
   if (isNativeShell()) {
-    void nativeNotify({ title, body, navigatePath });
+    void nativeNotify({ title, body, navigatePath, tag });
     return null;
   }
   if (!isNotificationSupported() || Notification.permission !== "granted") return null;
