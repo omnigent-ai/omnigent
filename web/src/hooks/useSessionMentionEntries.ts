@@ -2,7 +2,10 @@ import { useMemo } from "react";
 
 import type { ChildSessionInfo } from "@/hooks/useChildSessions";
 import { type Conversation, useSessionSearch } from "@/hooks/useConversations";
-import { useLoadedConversationsSelector } from "@/hooks/useSidebarData";
+import {
+  useLoadedConversationsGetter,
+  useLoadedConversationsSelector,
+} from "@/hooks/useSidebarData";
 import { isTempConvId } from "@/lib/tempConversationId";
 import {
   type MentionState,
@@ -15,6 +18,10 @@ import { childPrimaryLabel } from "@/shell/subagentLabel";
 export const MENTION_SEARCH_DEBOUNCE_MS = 300;
 
 const NO_SUBAGENTS: readonly ChildSessionInfo[] = [];
+
+function subagentMention(child: ChildSessionInfo): SessionMention {
+  return { id: child.id, title: childPrimaryLabel(child), isSubagent: true };
+}
 
 function topLevelSessions(
   rows: readonly Conversation[] | undefined,
@@ -30,6 +37,21 @@ function topLevelSessions(
         !isTempConvId(row.id),
     )
     .map((row) => ({ id: row.id, title: row.title || "Untitled session", isSubagent: false }));
+}
+
+/** Find a destination's loaded session or child without subscribing to sidebar updates. */
+export function useFindSessionMention(
+  currentSessionId: string | null,
+  subagents: readonly ChildSessionInfo[] = NO_SUBAGENTS,
+): (id: string) => SessionMention | undefined {
+  const getLoaded = useLoadedConversationsGetter();
+  return (id) => {
+    if (id === currentSessionId) return undefined;
+    const child = subagents.find((item) => item.id === id);
+    return child
+      ? subagentMention(child)
+      : topLevelSessions(getLoaded().rows, currentSessionId).find((item) => item.id === id);
+  };
 }
 
 /**
@@ -67,11 +89,7 @@ export function useSessionMentionEntries({
   return useMemo(() => {
     if (!mention) return [];
     const candidates: SessionMention[] = [
-      ...subagents.map((child) => ({
-        id: child.id,
-        title: childPrimaryLabel(child),
-        isSubagent: true,
-      })),
+      ...subagents.map(subagentMention),
       ...topLevelSessions(loadedSessions, currentSessionId),
       ...topLevelSessions(
         search.data?.pages.flatMap((page) => page.data),

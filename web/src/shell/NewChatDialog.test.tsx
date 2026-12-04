@@ -14228,6 +14228,9 @@ describe("New Chat composer engine", () => {
   it("pastes a copied prompt's session tag back as a chip that sends its marker", async () => {
     resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
     setPendingInitialPromptMock.mockReset();
+    useConversationsMock.mockReturnValue({
+      data: { pages: [{ data: [{ id: "s_alpha", title: "Alpha planning" }] }], pageParams: [] },
+    });
     // The copied text's chip covers "@Alpha planning"; "continue it" stays plain text.
     const copied = "@Alpha planning continue it";
     rememberMentionCopy({

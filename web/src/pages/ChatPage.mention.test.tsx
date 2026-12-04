@@ -73,6 +73,10 @@ vi.mock("@/hooks/useSidebarData", async (importOriginal) => ({
   useLoadedConversationsSelector: (
     select: Parameters<typeof UseSidebarDataModule.useLoadedConversationsSelector>[0],
   ) => select({ rows: sessions.loaded as UseConversationsModule.Conversation[], isLoading: false }),
+  useLoadedConversationsGetter: () => () => ({
+    rows: sessions.loaded as UseConversationsModule.Conversation[],
+    isLoading: false,
+  }),
 }));
 vi.mock("@/hooks/useConversations", async (importOriginal) => ({
   ...(await importOriginal<typeof UseConversationsModule>()),
@@ -175,7 +179,6 @@ import { composerTargetOf } from "@/components/composer/engine/composerInput";
 import { redo, undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import { insertComposerText } from "@/lib/composerText";
-import { matchMentionCopy, rememberMentionCopy } from "@/lib/mentionCopy";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { ATTACHMENT_SIZE_LIMITS_MB } from "@/lib/attachments";
@@ -2005,6 +2008,7 @@ describe("Composer pasted chips", () => {
   });
 
   it("pastes the copied pills back as chips that send with their markers", async () => {
+    sessions.loaded = [sessionRow("s_fix", "Fix CI")];
     const onSend = await renderCodeMirrorComposer(vi.fn(), {}, sentMessageBubble());
     const copied = copySentMessage();
 
@@ -2025,27 +2029,28 @@ describe("Composer pasted chips", () => {
     );
   });
 
+  it("keeps a copied mention of the current conversation plain", async () => {
+    useChatStore.setState({ conversationId: "s_fix" });
+    sessions.loaded = [sessionRow("s_fix", "Fix CI")];
+    const onSend = await renderCodeMirrorComposer(vi.fn(), {}, sentMessageBubble());
+    const copied = copySentMessage();
+
+    paste({ text: copied });
+
+    expect(tokens()).toEqual(["@readme.md"]);
+    fireEvent.submit(composerInput().closest("form")!);
+    expect(onSend.mock.calls[0]![0]).toBe("Ask @Fix CI and [Attached: readme.md].");
+  });
+
   it("pastes the pills of a message another session sent as plain text", async () => {
     localStorage.setItem(PEER_SESSION_MESSAGES_STORAGE_KEY, "show");
+    onTestFinished(() => localStorage.removeItem(PEER_SESSION_MESSAGES_STORAGE_KEY));
     await renderCodeMirrorComposer(
       vi.fn(),
       {},
       sentMessageBubble(AGENT_SENT_MESSAGE, "user_origin"),
     );
-    const range = document.createRange();
-    range.selectNodeContents(screen.getByTestId("user-message-content"));
-    const text = range.toString();
-    const start = text.indexOf("@readme.md");
-    expect(start).toBeGreaterThanOrEqual(0);
-    rememberMentionCopy({
-      copiedText: text,
-      text,
-      chips: [{ start, end: start + 10, marker: "[Attached: readme.md]" }],
-    });
-    expect(matchMentionCopy(text)).not.toBeNull();
     const copied = copySentMessage();
-    expect(copied).toBe(text);
-    expect(matchMentionCopy(copied)).toBeNull();
 
     paste({ text: copied });
 

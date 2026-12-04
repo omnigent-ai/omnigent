@@ -95,10 +95,9 @@ function recalledTag(marker: string): { file?: MentionItem; session?: SessionMen
   const session = recallSessionMentions(withSessionMentionHint(marker, true)).sessions[0];
   if (session && sessionMentionMarker(session) === marker) return { session };
   const file = recallFileMentions(marker).files[0];
-  if (!file || file.path.startsWith("~") || file.path.includes("..")) return {};
+  if (!file || file.path.startsWith("~") || /(^|[\\/])\.\.([\\/]|$)/.test(file.path)) return {};
   // The readers scan text, so require the entire marker to name this file.
-  const canonical = marker.replace(/^\[Attached file:/, "[Attached:");
-  return mentionMarkerFor(null, mentionItemPath(file)) === canonical ? { file } : {};
+  return mentionMarkerFor(null, mentionItemPath(file)) === marker ? { file } : {};
 }
 
 /**
@@ -143,12 +142,10 @@ export interface MentionBrowserParams {
   };
   /** The harness takes file mentions here; gates paste restore only, not the picker. */
   fileMentionsEnabled?: boolean;
-  /** Other sessions can be tagged here; gates paste restore only, not the picker. */
-  sessionMentionsEnabled?: boolean;
+  /** Resolve a session against the destination's loaded picker rows. */
+  findSession?: (id: string) => SessionMention | undefined;
   /** Quote drafts neither record nor restore copies, since their copied text is rewritten. */
   hasReplyQuotes?: boolean;
-  /** The session this composer sends to; a pasted chip for it stays a plain label, as the @ menu leaves it out. */
-  currentSessionId?: string;
 }
 
 function resolveUpdate<T>(update: React.SetStateAction<T>, current: T): T {
@@ -247,9 +244,8 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     segments,
     tags,
     fileMentionsEnabled = false,
-    sessionMentionsEnabled = false,
+    findSession,
     hasReplyQuotes = false,
-    currentSessionId,
   } = params;
   const [mentionIndex, setMentionIndex] = useState(-1);
   const [localItems, setLocalItems] = useState<MentionItem[]>(() => initialMentions?.files ?? []);
@@ -599,13 +595,8 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     else setMentionedSessions((prev) => [...prev, { ...session, token }]);
   };
 
-  // Remembers the chips of a copied range for a paste anywhere. A copy with nothing to restore clears it.
   const recordCopy = (draft: string, range: { from: number; to: number } | null) => {
-    const restorable = (fileMentionsEnabled || sessionMentionsEnabled) && !hasReplyQuotes;
-    if (!range || !restorable) {
-      rememberMentionCopy(null);
-      return;
-    }
+    if (!range || hasReplyQuotes || (!fileMentionsEnabled && !findSession)) return;
     const live = activeRef.current;
     const markers = new Map(
       composerInlineMentions({ files: live.files, sessions: live.sessions }, null).map((inline) => [
@@ -620,7 +611,7 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
         : [],
     );
     const selected = draft.slice(range.from, range.to);
-    rememberMentionCopy(chips.length > 0 ? { copiedText: selected, text: selected, chips } : null);
+    if (chips.length > 0) rememberMentionCopy({ copiedText: selected, text: selected, chips });
   };
 
   // Restores a matching copy's chips. Eligible chips become tags at their own token, and the rest keep
@@ -632,15 +623,24 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
       Array.from(clipboardData.items ?? []).some((item) => item.kind === "file")
     )
       return false;
-    // Large text follows the existing attachment paste path.
+    // Large text never restores chips; the main composer turns it into a file.
     if (largePasteAsFile(clipboardData) !== null) return false;
     const record = matchMentionCopy(clipboardData.getData("text/plain"));
     if (!record) return false;
+    const live = activeRef.current;
     const chipTags = record.chips.map((chip) => {
-      const { file, session } = recalledTag(chip.marker);
+      const { file, session: copiedSession } = recalledTag(chip.marker);
+      const label = record.text.slice(chip.start, chip.end);
+      const session = copiedSession && findSession?.(copiedSession.id);
+      const existing = session && live.sessions.find((item) => item.id === session.id);
       return {
-        file: fileMentionsEnabled ? file : undefined,
-        session: sessionMentionsEnabled && session?.id !== currentSessionId ? session : undefined,
+        file: fileMentionsEnabled && file && label === fileMentionToken(file) ? file : undefined,
+        session:
+          session &&
+          label === `@${session.title}` &&
+          (!existing || sessionTagToken(existing) === label)
+            ? (existing ?? session)
+            : undefined,
       };
     });
     const incoming: TaggedMentions = {
@@ -648,13 +648,18 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
       sessions: chipTags.flatMap(({ session }) => (session ? [session] : [])),
     };
     if (incoming.files.length === 0 && incoming.sessions.length === 0) return false;
-    // The live tags are read from the ref, which already holds any tag restored in this same tick.
-    const live = activeRef.current;
     const released = releasedRef.current;
     const settled = mergeTaggedDrafts(
       {
         files: [...live.files, ...released.files],
-        sessions: [...live.sessions, ...released.sessions],
+        // A reclaimed tag uses the current destination row but keeps its reserved token.
+        sessions: [
+          ...live.sessions,
+          ...released.sessions.map((item) => {
+            const session = incoming.sessions.find((candidate) => candidate.id === item.id);
+            return session ? { ...session, token: sessionTagToken(item) } : item;
+          }),
+        ],
       },
       { text: "", mentions: incoming },
       ownedChipTokens(),

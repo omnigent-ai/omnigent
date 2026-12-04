@@ -24,6 +24,10 @@ export function loadedRowsSelectorMocks(pages: () => LoadedPages) {
     return cached.rows;
   };
   return {
+    useLoadedConversationsGetter: () => {
+      const snapshot = { rows: rows(), isLoading: false };
+      return () => snapshot;
+    },
     useLoadedConversationsSelector: <T>(select: (snapshot: LoadedRowsSnapshot) => T): T =>
       select({ rows: rows(), isLoading: false }),
     useLoadedConversation: (id: string | null | undefined): Conversation | undefined =>

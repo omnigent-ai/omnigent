@@ -176,6 +176,7 @@ import {
 import { useChildSessions } from "@/hooks/useChildSessions";
 import { useMentionListings } from "@/hooks/useMentionListings";
 import { useMentionBrowser } from "@/hooks/useMentionBrowser";
+import { useFindSessionMention } from "@/hooks/useSessionMentionEntries";
 import { getSessionDraft, promoteSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
 import { quoteTextStart, settleQuoteLines } from "@/lib/replyDraftDocument";
 import {
@@ -3486,6 +3487,7 @@ function ComposerImpl(
   };
   // Sessions: this session's subagents, then sidebar-loaded rows, then search hits.
   const { children: childSessions } = useChildSessions(conversationId);
+  const findSession = useFindSessionMention(conversationId ?? null, childSessions);
   // The "@" menu's rows come from useMentionListings, shared with the grid cell composer.
   const { mentionDir, mentionFilter, mentionEntries, sessionEntries, mentionListingPending } =
     useMentionListings({
@@ -3535,9 +3537,8 @@ function ComposerImpl(
     isMobile,
     segments: [draft.text, ...draft.quotes.map((quote) => quote.before)],
     fileMentionsEnabled: mentionEnabled,
-    sessionMentionsEnabled: true,
+    findSession,
     hasReplyQuotes: draft.quotes.length > 0,
-    currentSessionId: conversationId ?? undefined,
   });
 
   // Depends on mentionedItems (from the hook above), so it's computed here.
