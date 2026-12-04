@@ -91,7 +91,7 @@ def _refused() -> OmnigentError:
 
 
 def _has_level_cap(source: Conversation) -> bool:
-    # Use session_level_cap.has_level_cap once the shared cap helper is available.
+    # Refuse any session that carries a turn-cap label, whatever its value.
     return "omnigent.turn_level_cap" in (source.labels or {})
 
 

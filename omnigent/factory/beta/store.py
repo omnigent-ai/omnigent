@@ -1525,6 +1525,9 @@ class SqlAlchemyBetaFactoryStore:
         )
         if after is not None:
             day, _, last_id = after.partition(":")
+            # Match the event day's signed 32-bit column range.
+            if re.fullmatch(r"[0-9]{1,10}", day) is None or int(day) > 2**31 - 1:
+                raise BetaStoreError("malformed cursor")
             try:
                 cursor = (int(day), _project(last_id))
             except ValueError as exc:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 import uuid
@@ -21,7 +22,7 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.factory.tools import FactoryTools
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.stores.conversation_store import (
@@ -439,6 +440,11 @@ async def test_audit_requires_a_human_manager_and_hides_unshared_source_names(
     url = f"/v1/projects/{board.target}/board-reads/audit"
     assert (await board.client.get(url, headers=AS_ALICE)).status_code == 403
     assert (await board.client.get(url, headers=board.agent)).status_code == 403
+    _grant(db_uri, board.target, BOB, ALICE, LEVEL_MANAGE)
+    managed = await board.client.get(url, headers=AS_ALICE)
+    assert managed.status_code == 200, managed.text
+    assert managed.json()["data"][0]["source_project_name"] is not None
+    assert (await board.client.get(url, headers=board.agent)).status_code == 403
     _grant(db_uri, board.source, ALICE, BOB, None)
     response = await board.client.get(url, headers=AS_BOB)
     assert response.status_code == 200, response.text
@@ -491,15 +497,24 @@ async def test_pagination_advances_across_non_comment_events(board: Board, db_ur
 async def test_authorized_board_read_does_not_open_foreign_sessions(
     board: Board, db_uri: str
 ) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source = conversations.get_conversation(board.session_id)
+    assert source is not None
+    foreign = conversations.create_conversation(agent_id=source.agent_id, project_id=board.target)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.grant(BOB, foreign.id, LEVEL_OWNER)
+    url = f"/v1/sessions/{foreign.id}"
+    assert (await board.client.get(url, headers=AS_BOB)).status_code == 200
+    # The person's project share already permits access; the agent stays scoped.
+    person_before = await board.client.get(url, headers=AS_ALICE)
+    agent_before = await board.client.get(url, headers=board.agent)
+    assert person_before.status_code == 200, person_before.text
+    assert agent_before.status_code == 404, agent_before.text
     assert (await board.client.get(board.url("get"), headers=board.agent)).status_code == 200
-    foreign = _agent_in(db_uri, board.target)
-    session_id = foreign[ORCHESTRATION_SOURCE_HEADER]
-    assert (
-        await board.client.get(f"/v1/sessions/{session_id}", headers=AS_ALICE)
-    ).status_code == 200
-    assert (
-        await board.client.get(f"/v1/sessions/{session_id}", headers=board.agent)
-    ).status_code == 404
+    person_after = await board.client.get(url, headers=AS_ALICE)
+    agent_after = await board.client.get(url, headers=board.agent)
+    assert person_after.status_code == person_before.status_code
+    assert agent_after.status_code == agent_before.status_code
     create = await board.client.post(
         "/v1/sessions", headers=board.agent, json={"project_id": board.target}
     )
@@ -542,16 +557,36 @@ async def test_a_role_turn_needs_its_own_target_grant_but_not_a_personal_creatio
     assert response.status_code == 200, response.text
 
 
-@pytest.mark.parametrize("query", [{"limit": 0}, {"limit": 101}, {"after": "malformed"}])
+@pytest.mark.parametrize(
+    ("action", "query"),
+    [
+        ("list", {"limit": 0}),
+        ("list", {"limit": 101}),
+        ("list", {"after": "malformed"}),
+        ("list", {"after": f"{2**63}:" + "b" * 32}),
+        ("list", {"after": f"{-(2**63) - 1}:" + "b" * 32}),
+        ("comments", {"after": f"{2**31}:" + "b" * 32}),
+        ("comments", {"after": f"{-(2**31) - 1}:" + "b" * 32}),
+        ("audit", {"after": "9223372036854775808:" + "b" * 32}),
+        ("audit", {"after": "-9223372036854775809:" + "b" * 32}),
+        ("audit", {"after": "not-a-day:" + "b" * 32}),
+    ],
+)
 async def test_bad_paging_is_refused_and_off_projects_stay_dark(
-    board: Board, db_uri: str, query: dict[str, Any]
+    board: Board, db_uri: str, action: str, query: dict[str, Any]
 ) -> None:
-    response = await board.client.get(board.url("list"), headers=board.agent, params=query)
-    assert response.status_code in (400, 422), response.text
+    url = (
+        f"/v1/projects/{board.target}/board-reads/audit"
+        if action == "audit"
+        else board.url(action)
+    )
+    headers = AS_BOB if action == "audit" else board.agent
+    response = await board.client.get(url, headers=headers, params=query)
+    assert response.status_code == (422 if "limit" in query else 400), response.text
     SqlAlchemyFactorySettingsStore(db_uri).update(
         board.target, actor_user_id=BOB, changes={"enabled": False}
     )
-    response = await board.client.get(board.url("list"), headers=board.agent, params=query)
+    response = await board.client.get(url, headers=headers, params=query)
     assert response.status_code == 404, response.text
 
 
@@ -745,7 +780,14 @@ async def test_stage_cursors_are_deterministic_and_reject_invalid_or_stale_pages
     assert cursor and cursor not in ("1", first["stages"][0]["id"])
     repeated = await board.client.get(url, headers=board.agent, params={"limit": 1})
     assert _data(repeated.json())["next_cursor"] == cursor
-    for invalid in ("", "malformed"):
+    version, _offset, fingerprint = (
+        base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode().split(":")
+    )
+    overflowing = [
+        base64.urlsafe_b64encode(f"{version}:{offset}:{fingerprint}".encode()).decode().rstrip("=")
+        for offset in (2**63, -(2**63) - 1)
+    ]
+    for invalid in ("", "malformed", *overflowing):
         refused = await board.client.get(url, headers=board.agent, params={"after": invalid})
         assert refused.status_code == 400, refused.text
     failed, problem = await _call(

@@ -995,6 +995,46 @@ def test_events_append_to_their_day_and_read_in_bounded_pages(
         store.append_events(project, "usage", [{"v": 1}] * 51)
 
 
+@pytest.mark.parametrize(
+    "day",
+    [
+        "2147483648",
+        "9223372036854775808",
+        "-2147483649",
+        "-9223372036854775809",
+        "day",
+        "+1",
+        "1_0",
+        " 1",
+        "١",
+        "00000000000",
+    ],
+)
+def test_event_cursors_refuse_invalid_days_before_reading(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, day: str
+) -> None:
+    today = day_of(clock.now)
+    with recorded_statements(engines=(store._engine,)) as statements:
+        with pytest.raises(BetaStoreError, match=r"^malformed cursor$"):
+            store.read_events(
+                project, "usage", first_day=today, last_day=today, after=f"{day}:" + "b" * 32
+            )
+    assert statements == []
+
+
+@pytest.mark.parametrize("day", [0, 2**31 - 1])
+def test_event_cursors_accept_the_day_columns_bounds(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, day: int
+) -> None:
+    today = day_of(clock.now)
+    assert (
+        store.read_events(
+            project, "usage", first_day=today, last_day=today, after=f"{day}:" + "b" * 32
+        ).items
+        == []
+    )
+
+
 @pytest.mark.parametrize("stream", ["usage", "slack_audit"])
 def test_event_ids_keep_milliseconds_within_the_same_second(
     store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, stream: str
