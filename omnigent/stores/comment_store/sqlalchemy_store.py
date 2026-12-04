@@ -49,6 +49,61 @@ def _to_entity(row: SqlComment) -> Comment:
     )
 
 
+def add_comment_in_session(
+    session: Session,
+    *,
+    comment_id: str,
+    created_us: int,
+    conversation_id: str,
+    path: str,
+    body: str,
+    start_index: int,
+    end_index: int,
+    anchor_content: str | None,
+    created_by: str | None,
+    serialized_anchor: str | None,
+) -> Comment:
+    """Insert a comment using the caller's managed transaction."""
+    row = SqlComment(
+        id=comment_id,
+        conversation_id=conversation_id,
+        path=path,
+        start_index=start_index,
+        end_index=end_index,
+        body=body,
+        status=encode_comment_status("draft"),
+        created_at=created_us // 1_000_000,
+        updated_at=created_us,
+        anchor_content=anchor_content,
+        created_by=created_by,
+        anchor_metadata=serialized_anchor,
+    )
+    session.add(row)
+    return _to_entity(row)
+
+
+def update_comment_in_session(
+    session: Session,
+    comment_id: str,
+    conversation_id: str,
+    *,
+    status: str | None,
+    body: str | None,
+    updated_at: int | None,
+) -> Comment | None:
+    """Update a comment using the caller's managed transaction."""
+    row = session.get(SqlComment, (current_workspace_id(), conversation_id, comment_id))
+    if row is None:
+        return None
+    if status is not None:
+        row.status = encode_comment_status(status)
+    if body is not None:
+        row.body = body
+    if updated_at is not None:
+        row.updated_at = updated_at
+    return _to_entity(row)
+
+
 class SqlAlchemyCommentStore(CommentStore):
     """SQLAlchemy-backed implementation of :class:`CommentStore`.
 
@@ -106,22 +161,19 @@ class SqlAlchemyCommentStore(CommentStore):
         serialized_anchor = serialize_comment_anchor(anchor_metadata)
 
         def write(session: Session) -> Comment:
-            row = SqlComment(
-                id=comment_id,
+            return add_comment_in_session(
+                session,
+                comment_id=comment_id,
+                created_us=created_us,
                 conversation_id=conversation_id,
                 path=path,
+                body=body,
                 start_index=start_index,
                 end_index=end_index,
-                body=body,
-                status=encode_comment_status("draft"),
-                created_at=created_us // 1_000_000,
-                updated_at=created_us,
                 anchor_content=anchor_content,
                 created_by=created_by,
-                anchor_metadata=serialized_anchor,
+                serialized_anchor=serialized_anchor,
             )
-            session.add(row)
-            return _to_entity(row)
 
         return run_write_transaction(self._session_immediate, "insert_comment", write)
 
@@ -180,16 +232,14 @@ class SqlAlchemyCommentStore(CommentStore):
         updated_at = now_epoch_us() if status is not None or body is not None else None
 
         def write(session: Session) -> Comment | None:
-            row = session.get(SqlComment, (current_workspace_id(), conversation_id, comment_id))
-            if row is None:
-                return None
-            if status is not None:
-                row.status = encode_comment_status(status)
-            if body is not None:
-                row.body = body
-            if updated_at is not None:
-                row.updated_at = updated_at
-            return _to_entity(row)
+            return update_comment_in_session(
+                session,
+                comment_id,
+                conversation_id,
+                status=status,
+                body=body,
+                updated_at=updated_at,
+            )
 
         return run_write_transaction(self._session_immediate, "update_comment", write)
 

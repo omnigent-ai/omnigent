@@ -15,10 +15,12 @@ identity, and an agent may comment, reply, resolve and reopen but never rewrite 
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 from omnigent.db.enum_codecs import COMMENT_STATUS
+from omnigent.db.utils import get_or_create_engine, now_epoch_us
 from omnigent.entities import Comment, StoredFile
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import files
@@ -27,6 +29,11 @@ from omnigent.factory.ticket_store import parse_id
 from omnigent.factory.tickets import COMMENT_MAX_CHARS, _text, require_level
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.comment_store import MAX_COMMENT_PAGE_SIZE
+from omnigent.stores.comment_store.sqlalchemy_store import (
+    SqlAlchemyCommentStore,
+    add_comment_in_session,
+    update_comment_in_session,
+)
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
@@ -55,6 +62,17 @@ def _store(factory: FactoryRuntime) -> CommentStore:
     if factory.comment_store is None:
         raise _invalid("This server doesn't keep file comments")
     return factory.comment_store
+
+
+def _require_transaction_store(factory: FactoryRuntime) -> None:
+    store = _store(factory)
+    if not isinstance(store, SqlAlchemyCommentStore) or store._engine is not get_or_create_engine(
+        factory._storage_location
+    ):
+        raise OmnigentError(
+            "This server cannot coordinate file comments with project deletion",
+            code=ErrorCode.CONFLICT,
+        )
 
 
 def comment_view(comment: Comment) -> dict[str, Any]:
@@ -139,14 +157,26 @@ def _add(
     end_index: int,
     anchor_content: str | None,
 ) -> dict[str, Any]:
-    comment = _store(factory).add(
-        conversation_id=files.files_scope(caller.project.id),
-        path=stored.id,
-        body=_text(body, "comment", COMMENT_MAX_CHARS),
-        start_index=start_index,
-        end_index=end_index,
-        anchor_content=anchor_content,
-        created_by=_author(factory, caller),
+    _require_transaction_store(factory)
+    text = _text(body, "comment", COMMENT_MAX_CHARS)
+    author = _author(factory, caller)
+    comment_id, created_us = uuid.uuid4().hex, now_epoch_us()
+    comment = factory.file_lifecycle.run_locked(
+        caller.project.id,
+        "add_project_file_comment",
+        lambda session: add_comment_in_session(
+            session,
+            comment_id=comment_id,
+            created_us=created_us,
+            conversation_id=files.files_scope(caller.project.id),
+            path=stored.id,
+            body=text,
+            start_index=start_index,
+            end_index=end_index,
+            anchor_content=anchor_content,
+            created_by=author,
+            serialized_anchor=None,
+        ),
     )
     return comment_view(comment)
 
@@ -199,8 +229,19 @@ def update_comment(
         body = _text(body, "comment", COMMENT_MAX_CHARS)
     if status is not None and status not in COMMENT_STATUS:
         raise _invalid(f"status must be one of {sorted(COMMENT_STATUS)}")
-    updated = _store(factory).update_comment(
-        comment.id, files.files_scope(caller.project.id), status=status, body=body
+    _require_transaction_store(factory)
+    updated_at = now_epoch_us() if status is not None or body is not None else None
+    updated = factory.file_lifecycle.run_locked(
+        caller.project.id,
+        "update_project_file_comment",
+        lambda session: update_comment_in_session(
+            session,
+            comment.id,
+            files.files_scope(caller.project.id),
+            status=status,
+            body=body,
+            updated_at=updated_at,
+        ),
     )
     if updated is None:
         raise _not_found()

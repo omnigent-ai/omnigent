@@ -48,6 +48,7 @@ from omnigent.runtime.content_resolver import (
     attachment_upload_limit,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.stores.file_store.sqlalchemy_store import merge_file_metadata
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
@@ -466,17 +467,23 @@ def move_file(
     :raises OmnigentError: ``FORBIDDEN`` for an agent moving a file a person uploaded.
     """
     require_level(caller, LEVEL_EDIT)
-    file_store, _artifacts = _stores(factory)
+    _stores(factory)
     stored = _scoped_file(factory, caller.project.id, file_id)
     _require_agent_artifact(caller, stored, "move")
     path = folder_path(folder)
+    # The active pre-read prevents a project→pending-file lock cycle with publication.
     try:
-        moved = file_store.merge_source_metadata(
-            stored.id,
-            files_scope(caller.project.id),
-            _METADATA_KEY,
-            {FOLDER_KEY: path or None},
-            max_bytes=MAX_STORED_VALUE_BYTES,
+        moved = factory.file_lifecycle.run_locked(
+            caller.project.id,
+            "move_project_file",
+            lambda session: merge_file_metadata(
+                session,
+                stored.id,
+                files_scope(caller.project.id),
+                _METADATA_KEY,
+                {FOLDER_KEY: path or None},
+                max_bytes=MAX_STORED_VALUE_BYTES,
+            ),
         )
     except ValueError as exc:
         raise _invalid(str(exc)) from exc

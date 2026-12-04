@@ -6,7 +6,8 @@ import json
 import logging
 import threading
 import uuid
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -30,6 +31,8 @@ from omnigent.stores.file_store.sqlalchemy_store import (
 )
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
 from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
+
+_T = TypeVar("_T")
 
 FILES_NAMESPACE = uuid.UUID("5d0c7f3e-2b8a-4e61-9a47-0c2f6b1d8e93")
 FILES_DELETING = "files_deleting"
@@ -89,6 +92,15 @@ class FactoryFileLifecycle:
         publications = 1 if file_store._engine.dialect.name == "sqlite" else 4
         self._publications = threading.BoundedSemaphore(publications)
 
+    def run_locked(self, project_id: str, name: str, write: Callable[[Session], _T]) -> _T:
+        """Run SQL-only work under the project deletion fence; the callback may retry."""
+
+        def guarded(session: Session) -> _T:
+            _project(session, project_id)
+            return write(session)
+
+        return run_write_transaction(self._session, name, guarded)
+
     def register(
         self,
         project_id: str,
@@ -129,6 +141,7 @@ class FactoryFileLifecycle:
                 if row is None or row.session_id != scope(project_id, "pending"):
                     raise _conflict()
                 artifacts.put(_effective_blob_key(row), content)
+                # Only pending publication takes file then project; active never becomes pending.
                 # The short project lock fences activation against its deletion marker.
                 _project(session, project_id)
                 row.session_id = scope(project_id)
