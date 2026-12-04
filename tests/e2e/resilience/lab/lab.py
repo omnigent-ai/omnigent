@@ -226,11 +226,25 @@ def _status_publication_fields(fields: dict[str, Any]) -> dict[str, Any] | None:
 def _status_log_tail(path: Path, root: Path) -> list[str]:
     """Read a bounded tail from a regular log within the lab."""
     try:
-        if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+        relative = path.relative_to(root)
+        components = relative.parts
+        if (
+            not components
+            or relative.is_absolute()
+            or any(part in {"", ".."} or os.path.isabs(part) for part in components)
+            or root.is_symlink()
+        ):
             return []
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(path, flags)
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent_fd = os.open(root, directory_flags)
+        descriptors = [parent_fd]
         try:
+            for component in components[:-1]:
+                parent_fd = os.open(component, directory_flags, dir_fd=parent_fd)
+                descriptors.append(parent_fd)
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(components[-1], flags, dir_fd=parent_fd)
+            descriptors.append(fd)
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 return []
@@ -238,11 +252,12 @@ def _status_log_tail(path: Path, root: Path) -> list[str]:
             os.lseek(fd, offset, os.SEEK_SET)
             raw = os.read(fd, _STATUS_LOG_TAIL_BYTES)
         finally:
-            os.close(fd)
+            for descriptor in reversed(descriptors):
+                os.close(descriptor)
         if offset:
             raw = raw.partition(b"\n")[2]
         return raw.decode("utf-8", errors="replace").splitlines()
-    except (OSError, RuntimeError):
+    except (AttributeError, NotImplementedError, OSError, RuntimeError, ValueError):
         return []
 
 

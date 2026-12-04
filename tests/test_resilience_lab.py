@@ -947,6 +947,41 @@ def test_status_publications_reject_linked_or_nonregular_logs(
     assert [row["updatedAt"] for row in rows] == [2000]
 
 
+def test_status_log_tail_rejects_an_ancestor_swapped_before_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "working"
+    ancestor = root / "logs"
+    ancestor.mkdir(parents=True)
+    log = ancestor / "runner.log"
+    log.write_text("inside the lab\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / log.name).write_text("outside the lab\n")
+    real_open = lab_module.os.open
+    opened: list[int] = []
+    swapped = False
+
+    def swap_before_open(path, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        if not swapped and (path == log or (path == "logs" and dir_fd is not None)):
+            ancestor.rename(root / "original-logs")
+            ancestor.symlink_to(outside, target_is_directory=True)
+            swapped = True
+        descriptor = real_open(path, flags, mode, dir_fd=dir_fd)
+        opened.append(descriptor)
+        return descriptor
+
+    monkeypatch.setattr(lab_module.os, "open", swap_before_open)
+    rows = lab_module._status_log_tail(log, root)
+    assert swapped
+    assert rows == []
+    assert opened
+    for descriptor in opened:
+        with pytest.raises(OSError):
+            lab_module.os.fstat(descriptor)
+
+
 def test_status_publications_bound_log_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
