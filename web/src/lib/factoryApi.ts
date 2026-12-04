@@ -101,6 +101,17 @@ export interface TicketSession {
   involvement: string | null;
 }
 
+/** One linked pull request's live GitHub state, read as the viewer and up to a minute old. */
+export interface TicketPullRequestStatus {
+  url: string;
+  state: "OPEN" | "CLOSED" | "MERGED";
+  is_draft: boolean;
+  merge_state_status: string | null;
+  /** False when GitHub wouldn't show the head commit's checks. */
+  checks_supported?: boolean;
+  checks: { failing: number; pending: number; total: number; partial?: boolean };
+}
+
 export interface TicketReadState {
   ticket_id: string;
   unread: boolean;
@@ -133,6 +144,9 @@ export const factoryKeys = {
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
+  /** The ticket's linked pull requests, under its `ticket` key. */
+  ticketPullRequests: (projectId: string, ticketId: string) =>
+    ["factory", projectId, "ticket", ticketId, "pull-requests"] as const,
   /** Every ticket's query, as a prefix of each `ticket` key. */
   tickets: (projectId: string) => ["factory", projectId, "ticket"] as const,
 };
@@ -249,6 +263,24 @@ export function listTicketSessions(
   after: string | null = null,
 ): Promise<Page<TicketSession>> {
   return request(ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE })}`));
+}
+
+/** One page of the ticket's linked pull requests, newest first; a link can recur later. */
+export function listTicketPullRequests(
+  projectId: string,
+  ticketId: string,
+  after: string | null = null,
+): Promise<Page<{ url: string }>> {
+  return request(ticketPath(projectId, ticketId, `/pull-requests${query({ after })}`));
+}
+
+/** The linked pull requests on the page at *after* that GitHub shows; others are left out. */
+export function getTicketPullRequestStatuses(
+  projectId: string,
+  ticketId: string,
+  after: string | null = null,
+): Promise<{ data: TicketPullRequestStatus[] }> {
+  return request(ticketPath(projectId, ticketId, `/pull-requests/status${query({ after })}`));
 }
 
 /** File a ticket in the project's first stage. */

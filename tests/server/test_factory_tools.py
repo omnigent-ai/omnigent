@@ -250,7 +250,11 @@ async def test_each_tool_takes_the_level_its_service_requires(
     }
     writes = {
         "ticket_create": {"title": "Release"},
-        "ticket_comment": {"ticket_id": ticket["id"], "text": "Noted."},
+        "ticket_comment": {
+            "ticket_id": ticket["id"],
+            "text": "Opened the fix.",
+            "outputs": [{"type": "pull_request", "url": "https://github.com/example/repo/pull/7"}],
+        },
     }
     create_identity = {"name": "Writer", "instructions": "Write the release notes."}
     allowed = {
@@ -265,6 +269,10 @@ async def test_each_tool_takes_the_level_its_service_requires(
         for name, arguments in calls.items():
             failed, output = await _call(client, agent, name, **arguments)
             assert failed == (name not in may), (level, name, output)
+    failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
+    assert not failed, events
+    linked = {event["payload"].get("url") for event in events["data"] if event["kind"] == "output"}
+    assert linked == {"https://github.com/example/repo/pull/7"}
     # A Manager's agent edits only identities agents made, and only the project's owner
     # starts identities' sessions.
     failed, output = await _call(

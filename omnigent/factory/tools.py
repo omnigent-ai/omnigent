@@ -492,17 +492,19 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "ticket_update",
-        "Edit, move, label and comment on a ticket at once (Editor). A sign-off needs its "
-        "giver: product-ok, risk-ok and push-ok a Manager in person, owner-ok the owner in "
-        "person, and approved the owner or the project's Reviewer. Returns the ticket "
-        "with completed_at, as ticket_get does." + _SCOPE,
+        "Edit, move, label and comment on a ticket at once, and list the pull requests its "
+        "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
+        "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
+        "owner or the project's Reviewer. Returns the ticket with completed_at, as "
+        "ticket_get does." + _SCOPE,
         _TicketUpdate,
         _in_thread(tickets.update_ticket, "ticket_id"),
     ),
     _Tool(
         "ticket_comment",
-        "Comment on a ticket. A final update, for the human, needs Editor and a ticket in "
-        "one of its end stages. Returns the ticket, with completed_at, and the comment." + _SCOPE,
+        "Comment on a ticket, listing any pull requests it reports as outputs. A final "
+        "update, for the human, needs Editor and a ticket in one of its end stages. "
+        "Returns the ticket, with completed_at, and the comment." + _SCOPE,
         _TicketComment,
         _in_thread(tickets.comment_on_ticket, "ticket_id"),
     ),

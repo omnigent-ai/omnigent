@@ -745,13 +745,33 @@ describe("Factory ticket board levels", () => {
   });
 
   it("shows a Viewer the board and the ticket read-only, and marks what they read", async () => {
-    const recorded = serve({ owned: false, level: LEVEL_READ });
+    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+    const pullRequest = "https://github.com/example/repo/pull/7";
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      override: (_method, path) => {
+        if (path === `${ticketPath}/pull-requests`)
+          return [200, { object: "list", data: [{ url: pullRequest }], next_cursor: null }];
+        if (path === `${ticketPath}/pull-requests/status`) {
+          const checks = { failing: 0, pending: 0, total: 0, partial: false };
+          const closed = { url: pullRequest, state: "CLOSED", is_draft: false, checks };
+          return [200, { object: "list", data: [{ ...closed, merge_state_status: null }] }];
+        }
+        return undefined;
+      },
+    });
     renderHome(true);
     expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
       "Unread",
     );
     const panel = await openTicketCard();
     expect(await within(panel).findByText("Seen on staging too.")).toBeInTheDocument();
+    // A Viewer sees the ticket's pull requests and their live state too.
+    const pullRequests = await within(panel).findByRole("region", { name: "Pull requests" });
+    expect(await within(pullRequests).findByTestId("pr-status-pills")).toHaveTextContent(
+      /^Closed$/,
+    );
     expect(within(panel).getByText("It loops after sign-in.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /New ticket/ })).toBeNull();
     expect(within(panel).queryByRole("textbox", { name: "Comment" })).toBeNull();
@@ -773,6 +793,66 @@ describe("Factory ticket board levels", () => {
       expect(
         within(lane).getByRole("link", { name: /Fix the login redirect/ }),
       ).not.toHaveTextContent("Unread"),
+    );
+  });
+
+  it("shows a pull request an agent links while the ticket is open", async () => {
+    let activity: ((frame: SessionUpdatesFrame) => void) | undefined;
+    vi.mocked(watchTicketActivity).mockImplementation((_ticket, listener) => {
+      activity = listener;
+      return () => {
+        activity = undefined;
+      };
+    });
+    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+    const pullRequest = "https://github.com/example/repo/pull/7";
+    const output = {
+      id: "event-2",
+      ticket_id: TICKET_ID,
+      position: 2,
+      kind: "output",
+      user_id: "owner@example.com",
+      session_id: null,
+      payload: { type: "pull_request", url: pullRequest },
+      created_at: 1_700_000_200,
+    };
+    let linked = false;
+    let listingReads = 0;
+    const page = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) => {
+        if (path === `${ticketPath}/events`)
+          return [200, page(linked ? [...events, output] : events)];
+        if (path === `${ticketPath}/pull-requests`) {
+          listingReads += 1;
+          return [200, page(linked ? [{ url: pullRequest }] : [])];
+        }
+        return undefined;
+      },
+    });
+    renderHome(true, "/projects/Payments", { push: true });
+    const panel = await openTicketCard();
+    await within(panel).findByText("Seen on staging too.");
+    // The ticket's first listing has no pull requests, so it shows no section.
+    await waitFor(() => expect(listingReads).toBe(1));
+    await act(async () => {});
+    expect(within(panel).queryByRole("region", { name: "Pull requests" })).toBeNull();
+    // The agent's output arrives live; its pull request shows without reopening the ticket.
+    linked = true;
+    act(() =>
+      activity?.({
+        type: "ticket_activity",
+        project_id: PROJECT_ID,
+        ticket_id: TICKET_ID,
+        position: 2,
+      }),
+    );
+    const pullRequests = await within(panel).findByRole("region", { name: "Pull requests" });
+    expect(within(pullRequests).getByRole("link", { name: /example\/repo #7/ })).toHaveAttribute(
+      "href",
+      pullRequest,
     );
   });
 
@@ -1793,13 +1873,19 @@ describe("Factory board retained state", () => {
           request.method === "GET" &&
           request.path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
       ).length;
+    const pullRequestReads = () =>
+      recorded.filter((request) => request.path.endsWith(`/${TICKET_ID}/pull-requests`)).length;
     const readsUnderChat = ticketReads();
+    await waitFor(() => expect(pullRequestReads()).toBeGreaterThan(0));
+    const pullRequestReadsUnderChat = pullRequestReads();
     fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
     await waitFor(() =>
       expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
     );
-    // Closing the chat reads the ticket again, as a removal during it wasn't watched.
+    // Closing the chat reads the ticket again, as a removal during it wasn't watched, and
+    // the pull requests the chat's work may have linked.
     expect(ticketReads()).toBeGreaterThan(readsUnderChat);
+    await waitFor(() => expect(pullRequestReads()).toBeGreaterThan(pullRequestReadsUnderChat));
   });
 
   it("keeps Escape inside a comment draft, and closes the panel when pressed outside text entry", async () => {
