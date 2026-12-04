@@ -629,7 +629,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         def read() -> dict[str, Any]:
             store = request.app.state.factory.beta
             marker = store.get_doc(caller.project.id, "merged_prs_refresh", "refresh")
-            page = store.list_docs(caller.project.id, "merged_prs", after=after, limit=limit)
+            page = store.list_docs(
+                caller.project.id, "merged_prs", after=after, limit=limit, require_enabled=True
+            )
             latest = store.get_doc(caller.project.id, "merged_prs_refresh", "refresh")
             status, latest_status = _refresh_status(marker), _refresh_status(latest)
             if status is not None and status.get("complete") is True:

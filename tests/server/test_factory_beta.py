@@ -1392,6 +1392,34 @@ async def test_merged_pr_get_does_not_mark_a_partial_rebuild_complete(
         assert second_page["refresh"]["generation"] != first_page["refresh"]["generation"]
         assert second_page["refresh"]["count"] == completed["count"] == 3
 
+        scans: list[bool] = []
+
+        def gate_off_during_scan(*args: Any, **kwargs: Any) -> Any:
+            scans.append(True)
+            runtime.settings.update(project, actor_user_id=None, changes={"enabled": False})
+            assert runtime.project(project) is not None
+            assert runtime.beta_open(project) is False
+            try:
+                with recorded_statements(engines=[store._engine]) as closed_statements:
+                    try:
+                        return original_list(*args, **kwargs)
+                    finally:
+                        assert closed_statements == []
+            finally:
+                runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
+                assert runtime.project(project) is not None
+                assert runtime.beta_open(project) is True
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "list_docs", gate_off_during_scan)
+            refused = await client.get(url)
+        assert scans == [True]
+        assert refused.status_code == 400, refused.json()
+        assert refused.json()["error"]["message"] == "The beta request could not be completed"
+        recovered = (await client.get(url)).json()
+        assert len(recovered["items"]) == 3
+        assert recovered["refresh"] == second_page["refresh"]
+
 
 @pytest.mark.asyncio
 async def test_line_stats_route_uses_pagination_and_validates_input(make: Any) -> None:
