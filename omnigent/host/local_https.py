@@ -121,9 +121,10 @@ def https_url(port: int) -> str:
 def ensure_local_certificate(directory: Path | None = None) -> LocalCertificate:
     """Create the local authority and loopback certificate when needed.
 
-    The authority is created once. The server certificate is reissued when it
-    is missing, expires within 30 days, or was not signed by the current
-    authority. Concurrent callers serialize on a lock file.
+    The authority is created once and replaced only when its files are missing
+    or unreadable. The server certificate is reissued when it is missing,
+    expires within 30 days, does not match its key, or was not signed by the
+    current authority. Concurrent callers serialize on a lock file.
 
     :param directory: Certificate directory; defaults to :func:`tls_dir`.
     :returns: The certificate paths.
@@ -141,7 +142,7 @@ def ensure_local_certificate(directory: Path | None = None) -> LocalCertificate:
     )
     with FileLock(str(directory / ".lock")):
         ca_key_path = directory / _CA_KEY_NAME
-        if not files.ca_cert_path.is_file() or not ca_key_path.is_file():
+        if not _certificate_matches_key(files.ca_cert_path, ca_key_path):
             _write_authority(files.ca_cert_path, ca_key_path)
             # A new authority invalidates any recorded trust and the old leaf.
             with contextlib.suppress(OSError):
@@ -279,11 +280,33 @@ def _write_leaf(cert_path: Path, key_path: Path, ca_cert_path: Path, ca_key_path
     _write_certificate(cert_path, certificate)
 
 
+def _certificate_matches_key(cert_path: Path, key_path: Path) -> bool:
+    """Whether *cert_path* loads and certifies the EC private key at *key_path*."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    try:
+        certificate = x509.load_pem_x509_certificate(cert_path.read_bytes())
+        key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(key, ec.EllipticCurvePrivateKey):
+        return False
+    encoding = serialization.Encoding.DER
+    public_format = serialization.PublicFormat.SubjectPublicKeyInfo
+    return certificate.public_key().public_bytes(encoding, public_format) == (
+        key.public_key().public_bytes(encoding, public_format)
+    )
+
+
 def _leaf_is_current(cert_path: Path, key_path: Path, ca_cert_path: Path) -> bool:
     from cryptography import x509
     from cryptography.exceptions import InvalidSignature
 
-    if not key_path.is_file():
+    # The key and certificate are written separately, so an interrupted
+    # reissue can leave a new key beside the old certificate.
+    if not _certificate_matches_key(cert_path, key_path):
         return False
     try:
         leaf = x509.load_pem_x509_certificate(cert_path.read_bytes())
@@ -458,7 +481,18 @@ def untrust_commands(info: AuthorityInfo, platform: str) -> list[list[str]]:
 
 
 def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(command, capture_output=True, text=True, check=False, timeout=120)
+    """Run a trust-store command, turning launch failures and timeouts into CLI errors."""
+    try:
+        return subprocess.run(command, capture_output=True, text=True, check=False, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise click.ClickException(f"`{' '.join(command)}` timed out.") from exc
+    except OSError as exc:
+        raise click.ClickException(f"`{' '.join(command)}` could not run: {exc}") from exc
+
+
+def _command_failure(command: list[str], result: subprocess.CompletedProcess[str]) -> str:
+    detail = (result.stderr or result.stdout).strip()
+    return f"`{' '.join(command)}` failed (exit {result.returncode}): {detail}"
 
 
 def trust_local_authority(platform: str = sys.platform) -> LocalCertificate:
@@ -473,10 +507,7 @@ def trust_local_authority(platform: str = sys.platform) -> LocalCertificate:
     for command in trust_commands(files.ca_cert_path, info, platform):
         result = _run(command)
         if result.returncode != 0:
-            detail = (result.stderr or result.stdout).strip()
-            raise click.ClickException(
-                f"`{' '.join(command)}` failed (exit {result.returncode}): {detail}"
-            )
+            raise click.ClickException(_command_failure(command, result))
     from omnigent.host.local_server import _atomic_write
 
     _atomic_write(files.ca_cert_path.parent / _TRUST_MARKER_NAME, f"{info.sha256}\n")
@@ -486,16 +517,27 @@ def trust_local_authority(platform: str = sys.platform) -> LocalCertificate:
 def untrust_local_authority(platform: str = sys.platform) -> bool:
     """Remove the authority from the user trust store.
 
+    A failed removal is reported as "not in the store" only when ``omnigent
+    https trust`` never recorded trusting this authority; otherwise it raises
+    and keeps the trust record, since the store may still trust it.
+
     :param platform: ``sys.platform`` value; injectable for tests.
     :returns: ``True`` when the store removed it, ``False`` when there was no
-        authority or the store did not hold it.
+        authority or it was never trusted and the store did not hold it.
+    :raises click.ClickException: If removing a trusted authority fails.
     """
     directory = tls_dir()
     ca_cert_path = directory / _CA_CERT_NAME
     if not ca_cert_path.is_file():
         return False
     info = authority_info(ca_cert_path)
-    removed = all(_run(command).returncode == 0 for command in untrust_commands(info, platform))
+    marked_trusted = authority_marked_trusted(directory)
+    for command in untrust_commands(info, platform):
+        result = _run(command)
+        if result.returncode != 0:
+            if not marked_trusted:
+                return False
+            raise click.ClickException(_command_failure(command, result))
     with contextlib.suppress(OSError):
         (directory / _TRUST_MARKER_NAME).unlink()
-    return removed
+    return True

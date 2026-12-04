@@ -131,17 +131,33 @@ class HttpsListener:
     async def wait_stopped(self, task: asyncio.Task[None]) -> None:
         """Await *task* (running :meth:`serve`) within the graceful window.
 
-        Connections that outlive the window are cancelled with the task.
+        Connections that outlive the window are cancelled with the task. A
+        cancellation of the caller cancels the task and propagates.
         """
-        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+        try:
             await asyncio.wait_for(asyncio.shield(task), self._graceful_timeout + 1)
+        except TimeoutError:
+            pass
+        except asyncio.CancelledError:
+            task.cancel()
+            if _current_task_is_cancelling():
+                raise
         if not task.done():
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            try:
                 await task
+            except asyncio.CancelledError:
+                if _current_task_is_cancelling():
+                    raise
 
     def close(self) -> None:
         """Release the bound socket; safe to call more than once."""
         for sock in self._sockets.secure_sockets:
             with contextlib.suppress(OSError):
                 sock.close()
+
+
+def _current_task_is_cancelling() -> bool:
+    """Whether the running task itself was cancelled, not just an awaited task."""
+    current = asyncio.current_task()
+    return current is not None and current.cancelling() > 0

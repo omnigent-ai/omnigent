@@ -516,7 +516,8 @@ def test_start_https_flag_sets_the_local_opinion(
     monkeypatch: pytest.MonkeyPatch, flag: str, expected: str
 ) -> None:
     """The flag reaches the daemon and server spawn through the environment."""
-    monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS", raising=False)
+    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "")
+    monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS")
     monkeypatch.setattr("omnigent.cli._resolve_host_server", lambda server: None)
     seen: list[str | None] = []
 
@@ -536,7 +537,8 @@ def test_start_https_flag_sets_the_local_opinion(
 def test_start_without_https_flag_keeps_the_running_choice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS", raising=False)
+    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "")
+    monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS")
     monkeypatch.setattr("omnigent.cli._resolve_host_server", lambda server: None)
     seen: list[str | None] = []
 

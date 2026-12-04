@@ -156,3 +156,32 @@ def test_listener_fails_before_startup_when_the_port_is_taken(tmp_path: Path) ->
             )
     finally:
         first.close()
+
+
+async def test_wait_stopped_propagates_the_callers_cancellation(tmp_path: Path) -> None:
+    files = ensure_local_certificate(tmp_path / "tls")
+    listener = HttpsListener(
+        _app(),
+        host="127.0.0.1",
+        port=0,
+        certfile=files.cert_path,
+        keyfile=files.key_path,
+        graceful_timeout=30,
+    )
+    try:
+        serving = asyncio.create_task(asyncio.Event().wait())
+        waiter = asyncio.create_task(listener.wait_stopped(serving))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        await asyncio.sleep(0)
+        assert serving.cancelled()
+
+        # The awaited task's own cancellation is not the caller's and stays quiet.
+        already_cancelled = asyncio.create_task(asyncio.Event().wait())
+        await asyncio.sleep(0)
+        already_cancelled.cancel()
+        await listener.wait_stopped(already_cancelled)
+    finally:
+        listener.close()

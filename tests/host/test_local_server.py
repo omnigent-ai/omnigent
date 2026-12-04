@@ -1895,7 +1895,8 @@ def _patch_https_sidecar(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Pat
     """Point the HTTPS-port sidecar at *tmp_path* and clear any env opinion."""
     path = tmp_path / "local_server.https_port"
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_HTTPS_PORT_PATH", path)
-    monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS", raising=False)
+    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "")
+    monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS")
     return path
 
 
@@ -2022,6 +2023,38 @@ def test_no_https_respawns_plain_and_drops_the_sidecar(
     assert "--https-port" not in spawns[0]["args"]
     assert spawns[0]["env"]["OMNIGENT_LOCAL_HTTPS"] == "0"
     assert not sidecar.exists()
+
+
+def test_ensure_retries_when_a_foreign_process_takes_the_https_port(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A concurrent spawner can take the probed HTTPS port before the child
+    binds it; that startup failure retries on fresh ports like plain-port
+    contention."""
+    _patch_spawn_env(monkeypatch, tmp_path)
+    sidecar = _patch_https_sidecar(monkeypatch, tmp_path)
+    monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "1")
+    from omnigent.host import local_https
+
+    monkeypatch.setattr(local_https, "ensure_local_certificate", lambda: None)
+    monkeypatch.setattr(local_server, "pick_local_port", lambda preferred=6767: preferred)
+    free_ports = iter([9111, 9112])
+    monkeypatch.setattr(local_server, "_find_free_local_port", lambda: next(free_ports))
+    monkeypatch.setattr(local_server.subprocess, "Popen", _proc_cls_with_pids([9001, 9002]))
+    owners = {6767: None, 6768: 4242, 9111: 9002}
+    monkeypatch.setattr(local_server, "_pid_listening_on_port", lambda port: owners[port])
+    monkeypatch.setattr(local_server, "_terminate_pid", _raise_if_called)
+
+    def _wait(base_url: str, proc: object, log_path: object, timeout: float = 45.0) -> None:
+        if "6767" in base_url:
+            raise click.ClickException("Background local server failed to start")
+
+    monkeypatch.setattr(local_server, "_wait_for_local_omnigent_server", _wait)
+
+    result = local_server.ensure_local_omnigent_server()
+
+    assert result.url == "http://127.0.0.1:9111"
+    assert sidecar.read_text().strip() == "9112"
 
 
 def test_https_port_never_equals_the_plain_port(monkeypatch: pytest.MonkeyPatch) -> None:

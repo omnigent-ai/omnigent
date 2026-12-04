@@ -166,7 +166,7 @@ all = [
 ]
 # HTTPS + HTTP/2 listener for the local server (`omnigent start --https`).
 # Imported lazily, only when that listener is enabled.
-https = ["hypercorn>=0.17,<1"]
+https = ["cryptography>=42", "hypercorn>=0.17,<1"]
 # From omnigent.
 bedrock = ["boto3>=1.30,<2", "botocore>=1.30,<2"]
 # The credential store's AWS KMS backend (omnigent/stores/credential_store/secret_cipher.py)

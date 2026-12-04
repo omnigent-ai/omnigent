@@ -10,6 +10,7 @@ from pathlib import Path
 import click
 import pytest
 from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 from omnigent.host import local_https
@@ -77,6 +78,31 @@ def test_new_authority_reissues_leaf_and_forgets_trust(tmp_path: Path) -> None:
 
     _load(files.cert_path).verify_directly_issued_by(_load(files.ca_cert_path))
     assert not local_https.authority_marked_trusted(tmp_path)
+
+
+def test_unreadable_authority_is_replaced(tmp_path: Path) -> None:
+    files = local_https.ensure_local_certificate(tmp_path)
+    (tmp_path / "trusted").write_text(local_https.authority_info(files.ca_cert_path).sha256)
+    (tmp_path / "ca-key.pem").write_text("truncated")
+
+    local_https.ensure_local_certificate(tmp_path)
+
+    _load(files.cert_path).verify_directly_issued_by(_load(files.ca_cert_path))
+    assert not (tmp_path / "trusted").exists()
+
+
+def test_leaf_is_reissued_when_its_key_does_not_match(tmp_path: Path) -> None:
+    files = local_https.ensure_local_certificate(tmp_path)
+    first_leaf = files.cert_path.read_bytes()
+    authority = files.ca_cert_path.read_bytes()
+    # An interrupted reissue: the new key was written but not its certificate.
+    local_https._write_private_key(files.key_path, ec.generate_private_key(ec.SECP256R1()))
+
+    local_https.ensure_local_certificate(tmp_path)
+
+    assert files.cert_path.read_bytes() != first_leaf
+    assert local_https._certificate_matches_key(files.cert_path, files.key_path)
+    assert files.ca_cert_path.read_bytes() == authority
 
 
 def _info() -> local_https.AuthorityInfo:
@@ -198,6 +224,51 @@ def test_untrust_without_an_authority_is_a_no_op(
 
     monkeypatch.setattr(local_https, "_run", _must_not_run)
     assert local_https.untrust_local_authority(platform="linux") is False
+
+
+def _trusted_authority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(local_https, "tls_dir", lambda: tmp_path)
+    files = local_https.ensure_local_certificate(tmp_path)
+    (tmp_path / "trusted").write_text(local_https.authority_info(files.ca_cert_path).sha256)
+
+
+def test_failed_untrust_of_a_trusted_authority_keeps_the_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _trusted_authority(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        local_https,
+        "_run",
+        lambda command: subprocess.CompletedProcess(command, 1, "", "user canceled"),
+    )
+
+    with pytest.raises(click.ClickException, match="user canceled"):
+        local_https.untrust_local_authority(platform="win32")
+    assert local_https.authority_marked_trusted(tmp_path)
+
+
+def test_untrust_of_an_untrusted_authority_reports_not_in_the_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(local_https, "tls_dir", lambda: tmp_path)
+    local_https.ensure_local_certificate(tmp_path)
+    monkeypatch.setattr(
+        local_https,
+        "_run",
+        lambda command: subprocess.CompletedProcess(command, 1, "", "not found"),
+    )
+
+    assert local_https.untrust_local_authority(platform="win32") is False
+
+
+def test_trust_store_command_timeout_is_a_cli_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _timeout(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(["certutil"], 120)
+
+    monkeypatch.setattr(local_https.subprocess, "run", _timeout)
+
+    with pytest.raises(click.ClickException, match="timed out"):
+        local_https._run(["certutil", "-user", "-delstore", "Root", "1f"])
 
 
 @pytest.mark.parametrize(

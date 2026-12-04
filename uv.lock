@@ -3463,6 +3463,7 @@ hindsight = [
     { name = "hindsight-client" },
 ]
 https = [
+    { name = "cryptography" },
     { name = "hypercorn" },
 ]
 islo = [
@@ -3599,6 +3600,7 @@ requires-dist = [
     { name = "claude-agent-sdk", specifier = ">=0.1.62" },
     { name = "click", specifier = ">=8.0,<10" },
     { name = "connectrpc", marker = "extra == 'workspace-api'", specifier = ">=0.13,<0.14" },
+    { name = "cryptography", marker = "extra == 'https'", specifier = ">=42" },
     { name = "cursor-sdk", marker = "extra == 'cursor'", specifier = ">=0.1.7" },
     { name = "cwsandbox", marker = "extra == 'cwsandbox'", specifier = ">=0.24,<1" },
     { name = "databricks-ai-bridge", marker = "extra == 'databricks'", specifier = ">=0.19" },

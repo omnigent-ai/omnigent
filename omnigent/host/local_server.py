@@ -772,7 +772,13 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
             _wait_for_local_omnigent_server(spawned.base_url, spawned.proc, spawned.log_path)
         except click.ClickException as exc:
             startup_error = exc
+        contended_port = port
         foreign_owner = _foreign_port_owner(port, spawned.proc.pid)
+        if foreign_owner is None and startup_error is not None and https_port is not None:
+            # The HTTPS port is probed, not held, until the child binds it, so a
+            # concurrent spawner can take it in between; retry like the plain port.
+            contended_port = https_port
+            foreign_owner = _foreign_port_owner(https_port, spawned.proc.pid)
         if foreign_owner is None:
             if startup_error is not None:
                 raise startup_error
@@ -807,7 +813,7 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
         if retried:
             _record_server_startup_failure(spawned.log_path)
             raise LocalServerStartupError(
-                f"Local server port contention persists: port {port} is owned by "
+                f"Local server port contention persists: port {contended_port} is owned by "
                 f"pid {foreign_owner} even after a free-port respawn. "
                 f"Server log: {spawned.log_path}"
             )

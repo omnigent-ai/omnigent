@@ -119,8 +119,7 @@ def conversation_url(base_url: str, conversation_id: str) -> str:
     # BrowserRouter basename) under that prefix, so a bare /c/<id> link would
     # load a shell whose router matches nothing and render blank. Prefix it for
     # our own local managed server only; "" for remote/root (probe-free).
-    # A local server started with --https gives browsers its HTTPS/HTTP-2
-    # origin instead of the plain one.
+    # Use the HTTPS origin when the local server serves one.
     from omnigent.host.local_server import local_server_base_path, local_server_browser_origin
 
     base_path = local_server_base_path(base_url)
