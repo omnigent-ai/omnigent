@@ -6,7 +6,7 @@ import builtins
 import json
 from typing import Any
 
-from sqlalchemy import asc, desc, func, or_, select
+from sqlalchemy import Engine, asc, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normalize_uuid
@@ -134,6 +134,11 @@ class SqlAlchemyFileStore(FileStore):
             query_name_prefix="omnigent.file_store",
             immediate=True,
         )
+
+    @property
+    def transaction_engine(self) -> Engine:
+        """Expose the engine for coordinated writes to core file rows."""
+        return self._engine
 
     def create(
         self,

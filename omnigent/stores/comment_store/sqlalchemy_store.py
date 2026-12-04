@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import uuid
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import Engine, delete, func, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlComment, current_workspace_id
@@ -129,6 +129,11 @@ class SqlAlchemyCommentStore(CommentStore):
             query_name_prefix="omnigent.comment_store",
             immediate=True,
         )
+
+    @property
+    def transaction_engine(self) -> Engine:
+        """Expose the engine for coordinated writes to core comment rows."""
+        return self._engine
 
     def get(self, comment_id: str, conversation_id: str) -> Comment | None:
         """Fetch a single comment by id, scoped to a conversation. See base class for contract."""
