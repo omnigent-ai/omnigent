@@ -50,12 +50,6 @@ export function sessionSpaceChoicesKey(sessionId: string) {
   return [...SPACES_KEY, "choices", sessionId] as const;
 }
 
-/** Whether the cached side panel list of a session shows the space. */
-export function isSpaceListedIn(queryClient: QueryClient, spaceId: string, sessionId: string) {
-  const spaces = queryClient.getQueryData<Space[]>(sessionSpacesKey(sessionId));
-  return spaces?.some((space) => space.id === spaceId) ?? false;
-}
-
 // A space's frame is recreated when the viewer leaves and returns, so its published content
 // stays cached well past the default 5 minutes. It is keyed by revision, and a publish loads again.
 const SPACE_CONTENT_GC_TIME_MS = 30 * 60 * 1000;

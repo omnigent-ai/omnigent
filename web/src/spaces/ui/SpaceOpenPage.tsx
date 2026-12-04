@@ -6,7 +6,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
-import { toast } from "sonner";
 
 import { PageScroll } from "@/components/PageScroll";
 import { Link, useLocation, useNavigate, useParams } from "@/lib/routing";
@@ -14,14 +13,7 @@ import { withSpaceFullScreen } from "@/lib/spaceRailTabs";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { SpaceUnavailable } from "./SpaceUnavailable";
 import { appPathFromUrl, spaceOpenKeepsSidebar } from "./spaceNavigation";
-import {
-  isSpaceListedIn,
-  sessionSpacesKey,
-  spaceContentQuery,
-  useLinkedSpacesSync,
-  useShowSpaceInSession,
-  useSpace,
-} from "./spaceQueries";
+import { spaceContentQuery, useLinkedSpacesSync, useSpace } from "./spaceQueries";
 
 export function SpaceOpenPage() {
   const { spaceId = "" } = useParams<{ spaceId: string }>();
@@ -32,8 +24,6 @@ export function SpaceOpenPage() {
   // before the page moves there, so the link's answer is kept in the cache.
   useLinkedSpacesSync();
   const queryClient = useQueryClient();
-  // The background link goes through the shelf writes' queue, so a hide made meanwhile lands after it.
-  const { mutateAsync: showInSession } = useShowSpaceInSession();
   const navigate = useNavigate();
   const go = useCallback(
     (url: string) =>
@@ -48,7 +38,7 @@ export function SpaceOpenPage() {
   const [attempt, setAttempt] = useState(0);
 
   const data = space.data;
-  // The page's content loads while the session is looked up, so the session's frame finds it there.
+  // The content loads while the viewer's session is looked up, so its frame finds it there.
   useEffect(() => {
     if (data?.published_revision) {
       void queryClient.prefetchQuery(spaceContentQuery(data, data.published_revision));
@@ -61,25 +51,13 @@ export function SpaceOpenPage() {
     const open = (url: string) => {
       if (!cancelled) go(url);
     };
-    const listedIn = (sessionId: string) => isSpaceListedIn(queryClient, data.id, sessionId);
-    // The page has moved on by a failure: say so, and read the session's shelf from the server.
-    const linkWhileOpening = async (sessionId: string) => {
-      try {
-        await showInSession({ spaceId: data.id, sessionId, shown: true });
-      } catch {
-        toast.error("Couldn’t show this space in its session. Open it from Spaces to try again.");
-        void queryClient.invalidateQueries({ queryKey: sessionSpacesKey(sessionId) });
-      }
-    };
-    openSpaceFullScreen(data, open, { keepSidebar, listedIn, linkWhileOpening }).catch(
-      (error: unknown) => {
-        if (!cancelled) setOpenError(error);
-      },
-    );
+    openSpaceFullScreen(data, open, { keepSidebar }).catch((error: unknown) => {
+      if (!cancelled) setOpenError(error);
+    });
     return () => {
       cancelled = true;
     };
-  }, [data, go, keepSidebar, attempt, queryClient, showInSession]);
+  }, [data, go, keepSidebar, attempt]);
 
   const error = space.isError ? space.error : openError;
   if (error === undefined) {
