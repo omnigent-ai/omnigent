@@ -857,7 +857,19 @@ describe("Factory project KPI definitions", () => {
         level,
         betaAvailable: true,
         override: (_method, path) =>
-          path === kpisPath ? [200, { revision: 3, kpis: [measured, unmeasured] }] : undefined,
+          path === kpisPath
+            ? [
+                200,
+                {
+                  revision: 3,
+                  kpis: [
+                    measured,
+                    unmeasured,
+                    { ...measured, name: "New target", metric: "future_metric" },
+                  ],
+                },
+              ]
+            : undefined,
       });
       const client = renderHome(false, undefined, { factoryAvailable: true });
       const button = await screen.findByRole("button", { name: "KPIs · Beta" });
@@ -867,6 +879,7 @@ describe("Factory project KPI definitions", () => {
       const dialog = screen.getByRole("dialog", { name: "Project KPI definitions · Beta" });
       expect(dialog).toHaveTextContent("Target: At least 5 count");
       expect(dialog).toHaveTextContent(unmeasured.not_measured_reason);
+      expect(dialog).toHaveTextContent("future_metric");
       expect(within(dialog).queryByRole("button", { name: "Edit KPIs" })).toBeNull();
       expect(recorded.filter(({ path }) => path === kpisPath).map(({ method }) => method)).toEqual([
         "GET",
@@ -884,7 +897,8 @@ describe("Factory project KPI definitions", () => {
 
   it("preserves a conflicting draft, requires explicit reload and saves against that new revision", async () => {
     let revision = 1;
-    let kpis = [measured];
+    const initial = { ...measured, metric: "future_metric" };
+    let kpis = [initial];
     let refuseReload = false;
     const recorded = serve({
       owned: true,
@@ -913,6 +927,9 @@ describe("Factory project KPI definitions", () => {
     const client = renderHome(true);
     fireEvent.click(await screen.findByRole("button", { name: "KPIs · Beta" }));
     fireEvent.click(await screen.findByRole("button", { name: "Edit KPIs" }));
+    expect(screen.getByRole("combobox", { name: "KPI 1 metric" })).toHaveTextContent(
+      "future_metric",
+    );
     fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
       target: { value: "My unsaved target" },
     });
@@ -946,7 +963,7 @@ describe("Factory project KPI definitions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
     await screen.findByText("Target: At least 0 count");
     expect(recorded.filter(({ method }) => method === "PUT").map(({ body }) => body)).toEqual([
-      { base_revision: 1, kpis: [{ ...measured, name: "My unsaved target" }] },
+      { base_revision: 1, kpis: [{ ...initial, name: "My unsaved target" }] },
       { base_revision: 2, kpis: [{ ...measured, name: "A newer definition", target: 0 }] },
     ]);
   });
