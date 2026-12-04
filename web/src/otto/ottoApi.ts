@@ -10,9 +10,8 @@ import {
   type OttoNotificationPrefs,
   type OttoNotificationPrefsPatch,
   type OttoNotificationPrefsWire,
-  applyNotificationPrefsPatch,
   notificationPrefsFromWire,
-  notificationPrefsToWire,
+  notificationPrefsPatchToWire,
 } from "./ottoNotifications";
 
 /** Whether Otto's session can take a turn right now. */
@@ -200,29 +199,22 @@ export async function sendToOtto(sessionId: string, text: string): Promise<void>
   });
 }
 
-const PREFS_STORAGE_KEY = "omnigent:otto-notification-prefs";
-
-function readStoredPrefs(): Partial<OttoNotificationPrefsWire> | null {
-  try {
-    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as Partial<OttoNotificationPrefsWire>) : null;
-  } catch {
-    return null;
-  }
-}
-
-/** `GET /v1/assistant/notifications`. The stub keeps them in this browser. */
+/** `GET /v1/assistant/notifications`. */
 export async function getOttoNotificationPrefs(): Promise<OttoNotificationPrefs> {
-  return notificationPrefsFromWire(readStoredPrefs());
+  const res = await authenticatedFetch("/v1/assistant/notifications");
+  return notificationPrefsFromWire(await readJson<Partial<OttoNotificationPrefsWire>>(res));
 }
 
 /** `PATCH /v1/assistant/notifications` with only the changed fields; returns the full result. */
 export async function saveOttoNotificationPrefs(
   patch: OttoNotificationPrefsPatch,
 ): Promise<OttoNotificationPrefs> {
-  const saved = applyNotificationPrefsPatch(notificationPrefsFromWire(readStoredPrefs()), patch);
-  window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(notificationPrefsToWire(saved)));
-  return saved;
+  const res = await authenticatedFetch("/v1/assistant/notifications", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(notificationPrefsPatchToWire(patch)),
+  });
+  return notificationPrefsFromWire(await readJson<Partial<OttoNotificationPrefsWire>>(res));
 }
 
 /** `POST /v1/assistant/seen {item_id}`: the person has seen the chat up to this item. The

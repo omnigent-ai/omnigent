@@ -4,6 +4,7 @@ import { authenticatedFetch } from "@/lib/identity";
 import { ApiError } from "@/lib/sessionsApi";
 import {
   OTTO_CHAT_WINDOW,
+  getOttoNotificationPrefs,
   getOttoStatus,
   isInAppPath,
   listNeedsYou,
@@ -12,6 +13,7 @@ import {
   needsYouListFromWire,
   markOttoSeen,
   ottoStatusFromWire,
+  saveOttoNotificationPrefs,
   sendToOtto,
   snoozeNeedsYou,
   snoozeUntil,
@@ -223,6 +225,26 @@ describe("the live client", () => {
       json({ error: { message: "That item isn't in Otto's session" } }, 404),
     );
     await expect(markOttoSeen("x")).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it("reads and saves notification preferences, sending only what changed", async () => {
+    const wire = {
+      toasts: true,
+      sound: false,
+      desktop: "needs_you",
+      quiet_hours: { enabled: true, start_hour: 9, end_hour: 18, timezone: "Europe/London" },
+    };
+    vi.mocked(authenticatedFetch).mockResolvedValue(json(wire));
+    expect((await getOttoNotificationPrefs()).quietHours.timezone).toBe("Europe/London");
+    expect(authenticatedFetch).toHaveBeenCalledWith("/v1/assistant/notifications");
+
+    vi.mocked(authenticatedFetch).mockResolvedValue(json({ ...wire, sound: true }));
+    const saved = await saveOttoNotificationPrefs({ sound: true, quietHours: { startHour: 8 } });
+    expect(saved.sound).toBe(true);
+    const [url, init] = vi.mocked(authenticatedFetch).mock.calls[1];
+    expect(url).toBe("/v1/assistant/notifications");
+    expect(init?.method).toBe("PATCH");
+    expect(JSON.parse(String(init?.body))).toEqual({ sound: true, quiet_hours: { start_hour: 8 } });
   });
 
   it("snoozes an item until a time, in epoch seconds, with the choice made", async () => {

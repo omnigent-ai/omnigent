@@ -405,6 +405,15 @@ const OMNI_ADVISOR_PROMPT: SettingsRoute = {
 const OTTO_OFF =
   "Shows only where the server offers Otto; the web › Otto offered scenario checks it.";
 const OTTO_ROWS = ["otto-toasts", "otto-sound", "otto-desktop-alerts", "otto-quiet-hours"];
+const OTTO_NOTIFICATIONS: SettingsRoute = {
+  url: "/v1/assistant/notifications",
+  body: {
+    toasts: true,
+    sound: false,
+    desktop: "needs_you",
+    quiet_hours: { enabled: true, start_hour: 9, end_hour: 18, timezone: "UTC" },
+  },
+};
 const FLOATING_PANES_UNAVAILABLE =
   "Shows only where sidebar v2 or floating panes is on; the web › sidebar v2 scenario checks it.";
 const APPEARANCE_HIDES = { "pane-corners": FLOATING_PANES_UNAVAILABLE };
@@ -704,6 +713,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     section: "general",
     scenario: "web › Otto offered",
     info: { features: { ...SERVER_INFO.features, assistant: true } },
+    routes: [OTTO_NOTIFICATIONS],
     ready: [TITLES_LOADED, { row: "otto-quiet-hours" }],
     hides: Object.fromEntries(
       Object.entries(GENERAL_WEB_HIDES).filter(([id]) => !OTTO_ROWS.includes(id)),

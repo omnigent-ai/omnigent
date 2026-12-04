@@ -56,6 +56,25 @@ describe("Otto's notification settings", () => {
     expect(screen.getByRole("combobox", { name: "Working hours end" })).toHaveTextContent("18:00");
   });
 
+  it("shows a change at once and puts it back when saving fails", async () => {
+    let failSave: (error: Error) => void = () => {};
+    vi.mocked(saveOttoNotificationPrefs).mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          failSave = reject;
+        }),
+    );
+    renderWithOtto(<OttoNotificationsGroup />);
+    const sound = await screen.findByRole("switch", {
+      name: "Play a sound for Otto's notifications",
+    });
+    fireEvent.click(sound);
+    await waitFor(() => expect(sound).toBeChecked());
+    failSave(new Error("500"));
+    expect(await screen.findByText("Couldn't save that change. Try again.")).toBeInTheDocument();
+    expect(sound).not.toBeChecked();
+  });
+
   it("disables the hours while quiet hours are off", async () => {
     vi.mocked(getOttoNotificationPrefs).mockResolvedValue({
       ...DEFAULT_OTTO_NOTIFICATION_PREFS,

@@ -19,6 +19,7 @@ import {
   snoozeNeedsYou,
   snoozeUntil,
 } from "./ottoApi";
+import { type OttoNotificationPrefs, applyNotificationPrefsPatch } from "./ottoNotifications";
 import { recordSnooze } from "./ottoSeenStore";
 
 export const OTTO_QUERY_KEYS = {
@@ -146,10 +147,21 @@ export function useOttoNotificationPrefs() {
   });
 }
 
+/** Saves a change, showing it straight away and putting the old value back if it fails. */
 export function useSaveOttoNotificationPrefs() {
   const queryClient = useQueryClient();
+  const key = OTTO_QUERY_KEYS.notificationPrefs;
   return useMutation({
     mutationFn: saveOttoNotificationPrefs,
-    onSuccess: (saved) => queryClient.setQueryData(OTTO_QUERY_KEYS.notificationPrefs, saved),
+    onMutate: async (patch) => {
+      await queryClient.cancelQueries({ queryKey: key });
+      const previous = queryClient.getQueryData<OttoNotificationPrefs>(key);
+      if (previous) queryClient.setQueryData(key, applyNotificationPrefsPatch(previous, patch));
+      return { previous };
+    },
+    onError: (_error, _patch, context) => {
+      if (context?.previous) queryClient.setQueryData(key, context.previous);
+    },
+    onSuccess: (saved) => queryClient.setQueryData(key, saved),
   });
 }

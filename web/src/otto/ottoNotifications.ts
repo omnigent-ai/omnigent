@@ -86,20 +86,6 @@ export function notificationPrefsFromWire(
   };
 }
 
-export function notificationPrefsToWire(prefs: OttoNotificationPrefs): OttoNotificationPrefsWire {
-  return {
-    toasts: prefs.toasts,
-    sound: prefs.sound,
-    desktop: prefs.desktop,
-    quiet_hours: {
-      enabled: prefs.quietHours.enabled,
-      start_hour: prefs.quietHours.startHour,
-      end_hour: prefs.quietHours.endHour,
-      timezone: prefs.quietHours.timezone,
-    },
-  };
-}
-
 /** A change to some preferences; the server applies only what's sent. */
 export interface OttoNotificationPrefsPatch {
   toasts?: boolean;
