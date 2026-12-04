@@ -3,6 +3,7 @@ import { PersonaAvatar } from "@/components/PersonaAvatar";
 import { SessionAgentIcon } from "@/components/SessionAgentIcon";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
+import { InstantTooltip } from "./TicketControls";
 import { sessionAgentIdentity, type SessionAgentIdentity } from "@/lib/sessionAgentIdentity";
 import { cn } from "@/lib/utils";
 // Stacked orbs overlap by half, and every layer is opaque so no orb shows through another.
@@ -73,19 +74,21 @@ export function TicketAgentIcons({
     <div role="group" aria-label="Ticket agents" className={cn("z-10 flex -space-x-3", className)}>
       {orbs.slice(0, VISIBLE_AGENT_ORBS).map(([key, orb]) =>
         "persona" in orb ? (
-          <span
-            key={key}
-            role="img"
-            aria-label={orb.persona}
-            title={orb.persona}
-            className={`inline-flex items-center justify-center ${ORB_CLASS}`}
-          >
-            <PersonaAvatar name={orb.persona} size="sm" />
-          </span>
+          <InstantTooltip key={key} content={orb.persona}>
+            <span
+              role="img"
+              tabIndex={0}
+              aria-label={orb.persona}
+              className={`inline-flex items-center justify-center outline-none focus-visible:ring-ring ${ORB_CLASS}`}
+            >
+              <PersonaAvatar name={orb.persona} size="sm" />
+            </span>
+          </InstantTooltip>
         ) : (
           <SessionAgentIcon
             key={key}
             agent={orb.agent}
+            openDelay={0}
             className={`${ORB_CLASS} ${ORB_HOVER_CLASS}`}
             iconClassName="size-4"
           />
@@ -106,11 +109,13 @@ function MoreAgentsOrb({ names, others }: { names: string[]; others: boolean }) 
   const [open, setOpen] = useState(false);
   const cardId = useId();
   return (
-    <HoverCard open={open} onOpenChange={setOpen} openDelay={150}>
+    <HoverCard open={open} onOpenChange={setOpen} openDelay={0}>
       <HoverCardTrigger asChild>
         <button
           type="button"
-          aria-label={names.length ? `${names.length} more agents` : "More agents"}
+          aria-label={
+            names.length ? `${names.length} more agents: ${names.join(", ")}` : "More agents"
+          }
           aria-expanded={open}
           aria-controls={open ? cardId : undefined}
           onClick={() => setOpen(true)}

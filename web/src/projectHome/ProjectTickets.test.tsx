@@ -625,7 +625,11 @@ describe("Project ticket board", () => {
         />,
       );
       expect(await screen.findByText("area: Board")).toBeInTheDocument();
-      expect(screen.getByTestId("ticket-assignee")).toHaveTextContent("PM");
+      // The panel's assignee chip wraps a long role name rather than cutting it off.
+      const assignee = screen.getByTestId("ticket-assignee");
+      expect(assignee).toHaveTextContent("PM");
+      expect(assignee).toHaveClass("whitespace-normal", "wrap-anywhere", "max-w-full");
+      expect(assignee.querySelector(".truncate")).toBeNull();
       expect(screen.getByText("source: ISSUE-123")).not.toHaveClass("truncate");
       expect(screen.getByText("status: Waiting for the investigation to finish")).not.toHaveClass(
         "truncate",
@@ -1335,10 +1339,15 @@ describe("Project ticket board", () => {
     };
     renderBoard(<ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />);
     const card = await screen.findByRole("link", { name: "Open ticket: Ship the board" });
-    expect(within(card).getByTestId("ticket-requester")).toHaveAccessibleName(/^Owner: Bob/);
-    // Initials only, named on hover, so the footer keeps to one line.
+    const owner = within(card).getByTestId("ticket-requester");
+    expect(owner).toHaveAccessibleName(/^Owner: Bob/);
+    // Initials only, named at once on hover or focus, so the footer keeps to one line.
     expect(card).not.toHaveTextContent("Bob");
     expect(card).not.toHaveTextContent("Ann");
+    expect(owner).not.toHaveAttribute("title");
+    expect(owner).toHaveAttribute("tabindex", "0");
+    fireEvent.focus(owner);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(/^Owner: Bob/);
   });
 
   it("stacks a card's agents, folding those past three into a +N that names them", async () => {
@@ -1356,12 +1365,26 @@ describe("Project ticket board", () => {
       expect(orb).toHaveClass("bg-card-solid", "ring-card-solid", "hover:z-10");
       expect(orb.className).not.toMatch(/(^| )(bg|ring)-card( |$)/);
     }
-    expect(
-      within(icons)
-        .getAllByRole("img")
-        .map((orb) => orb.getAttribute("title")),
-    ).toEqual(["Lead", "Reviewer", "Platform Engineer"]);
-    const more = within(icons).getByRole("button", { name: "2 more agents" });
+    const personas = within(icons).getAllByRole("img");
+    expect(personas.map((orb) => orb.getAttribute("aria-label"))).toEqual([
+      "Lead",
+      "Reviewer",
+      "Platform Engineer",
+    ]);
+    for (const orb of personas) {
+      expect(orb).not.toHaveAttribute("title");
+      expect(orb).toHaveAttribute("tabindex", "0");
+    }
+    // Named at once, on hover or on keyboard focus.
+    await user.hover(personas[1]);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(/^Reviewer$/);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+    await user.unhover(personas[1]);
+    fireEvent.focus(personas[2]);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(/^Platform Engineer$/);
+    fireEvent.blur(personas[2]);
+    const more = within(icons).getByRole("button", { name: "2 more agents: Docs Writer, Analyst" });
     expect(more).toHaveTextContent(/^\+2$/);
     await user.click(more);
     const names = await screen.findByRole("list");

@@ -227,56 +227,50 @@ function CardLabelIcons({
   const hidden = items.slice(shown);
   const more = `${hidden.length} more ${hidden.length === 1 ? "label" : "labels"}`;
   return (
-    <TooltipProvider delayDuration={0} skipDelayDuration={0}>
-      <div role="group" aria-label="Ticket labels" className="flex min-w-0 items-center gap-1.5">
-        {items.slice(0, shown).map(({ key, Icon, tone, description, testId }) => (
-          <CardLabelTooltip key={key} content={description}>
-            <span
-              role="img"
-              tabIndex={0}
-              aria-label={description}
-              data-testid={testId}
-              className={cn(
-                CARD_LABEL_CHIP_CLASS,
-                "size-5.5 justify-center",
-                CARD_LABEL_TONES[tone],
-              )}
-            >
-              <Icon aria-hidden className="size-3.5" />
-            </span>
-          </CardLabelTooltip>
-        ))}
-        {hidden.length > 0 && (
-          <CardLabelTooltip
-            content={
-              <>
-                <span className="font-medium">{more}</span>
-                <ul className="text-muted-foreground">
-                  {hidden.map(({ key, description }) => (
-                    <li key={key}>{description}</li>
-                  ))}
-                </ul>
-              </>
-            }
-            className="flex-col items-start gap-0.5"
+    <div role="group" aria-label="Ticket labels" className="flex min-w-0 items-center gap-1.5">
+      {items.slice(0, shown).map(({ key, Icon, tone, description, testId }) => (
+        <InstantTooltip key={key} content={description}>
+          <span
+            role="img"
+            tabIndex={0}
+            aria-label={description}
+            data-testid={testId}
+            className={cn(CARD_LABEL_CHIP_CLASS, "size-5.5 justify-center", CARD_LABEL_TONES[tone])}
           >
-            <span
-              role="img"
-              tabIndex={0}
-              aria-label={`${more}: ${hidden.map(({ description }) => description).join("; ")}`}
-              data-testid="ticket-more-labels"
-              className={cn(
-                CARD_LABEL_CHIP_CLASS,
-                "px-1.5 text-xs tabular-nums",
-                CARD_LABEL_TONES.muted,
-              )}
-            >
-              +{hidden.length}
-            </span>
-          </CardLabelTooltip>
-        )}
-      </div>
-    </TooltipProvider>
+            <Icon aria-hidden className="size-3.5" />
+          </span>
+        </InstantTooltip>
+      ))}
+      {hidden.length > 0 && (
+        <InstantTooltip
+          content={
+            <>
+              <span className="font-medium">{more}</span>
+              <ul className="text-muted-foreground">
+                {hidden.map(({ key, description }) => (
+                  <li key={key}>{description}</li>
+                ))}
+              </ul>
+            </>
+          }
+          className="flex-col items-start gap-0.5"
+        >
+          <span
+            role="img"
+            tabIndex={0}
+            aria-label={`${more}: ${hidden.map(({ description }) => description).join("; ")}`}
+            data-testid="ticket-more-labels"
+            className={cn(
+              CARD_LABEL_CHIP_CLASS,
+              "px-1.5 text-xs tabular-nums",
+              CARD_LABEL_TONES.muted,
+            )}
+          >
+            +{hidden.length}
+          </span>
+        </InstantTooltip>
+      )}
+    </div>
   );
 }
 
@@ -288,7 +282,8 @@ function stopAtTooltip(event: SyntheticEvent) {
   event.stopPropagation();
 }
 
-function CardLabelTooltip({
+/** A board tooltip that opens at once on hover or keyboard focus, as card icons need. */
+export function InstantTooltip({
   content,
   className,
   children,
@@ -297,22 +292,25 @@ function CardLabelTooltip({
   className?: string;
   children: ReactNode;
 }) {
+  // Its own provider: no delay, and usable outside the app's slower default.
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>{children}</TooltipTrigger>
-      <TooltipContent
-        side="top"
-        collisionPadding={8}
-        className={cn(
-          "max-w-[min(18rem,var(--radix-tooltip-content-available-width))] wrap-anywhere",
-          className,
-        )}
-        onClick={stopAtTooltip}
-        onPointerDown={stopAtTooltip}
-      >
-        {content}
-      </TooltipContent>
-    </Tooltip>
+    <TooltipProvider delayDuration={0} skipDelayDuration={0}>
+      <Tooltip>
+        <TooltipTrigger asChild>{children}</TooltipTrigger>
+        <TooltipContent
+          side="top"
+          collisionPadding={8}
+          className={cn(
+            "max-w-[min(18rem,var(--radix-tooltip-content-available-width))] wrap-anywhere",
+            className,
+          )}
+          onClick={stopAtTooltip}
+          onPointerDown={stopAtTooltip}
+        >
+          {content}
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
   );
 }
 
@@ -441,10 +439,11 @@ function AssigneeBadge({ name }: { name: string }) {
       title={`Assigned to ${name}`}
       aria-label={`Assigned to ${name}`}
       data-testid="ticket-assignee"
-      className="h-5 min-w-0 max-w-36 shrink gap-1 rounded-full border-transparent bg-primary/10 px-1.5 py-0 text-xs font-medium text-primary"
+      // A long role name wraps inside the chip rather than being cut off.
+      className="h-auto min-h-5 max-w-full gap-1 rounded-full border-transparent bg-primary/10 px-1.5 py-0 text-left text-xs font-medium whitespace-normal text-primary wrap-anywhere"
     >
       <UserRoundIcon className="size-3 shrink-0" />
-      <span className="truncate">{name}</span>
+      <span>{name}</span>
     </Badge>
   );
 }

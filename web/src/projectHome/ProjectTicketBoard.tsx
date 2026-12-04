@@ -51,7 +51,13 @@ import {
 import { BoardGroupMenu } from "./BoardGroupMenu";
 import { markdownPlainText } from "@/lib/markdownPlainText";
 import { cn } from "@/lib/utils";
-import { shownLoadError, TicketError, TicketLabels, TicketLoadError } from "./TicketControls";
+import {
+  InstantTooltip,
+  shownLoadError,
+  TicketError,
+  TicketLabels,
+  TicketLoadError,
+} from "./TicketControls";
 import { TicketApprovalBadge } from "./TicketApprovals";
 import { TicketShipBlocker } from "./TicketShipBlocker";
 import { TicketNumberLabel } from "./TicketNumber";
@@ -1474,17 +1480,20 @@ function TicketRequester({ ticket }: { ticket: ProjectTicket }) {
         <RequesterName requestedBy={owner} viewer={viewer} />
       </span>
     );
-  // A person shows as their initials, named on hover.
+  // A person shows as their initials, named at once on hover or focus.
+  const name = `Owner: ${personTitle(owner)}`;
   return (
-    <span
-      role="img"
-      aria-label={`Owner: ${personTitle(owner)}`}
-      title={personTitle(owner)}
-      className="flex shrink-0 items-center"
-      data-testid="ticket-requester"
-    >
-      <PersonAvatar userId={owner} className="size-5 text-[9px]" />
-    </span>
+    <InstantTooltip content={name}>
+      <span
+        role="img"
+        tabIndex={0}
+        aria-label={name}
+        className="flex shrink-0 items-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        data-testid="ticket-requester"
+      >
+        <PersonAvatar userId={owner} className="size-5 text-[9px]" />
+      </span>
+    </InstantTooltip>
   );
 }
 

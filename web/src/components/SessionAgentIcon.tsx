@@ -9,15 +9,18 @@ export function SessionAgentIcon({
   agent,
   className,
   iconClassName,
+  openDelay = 150,
 }: {
   agent: SessionAgentIdentity;
   className?: string;
   iconClassName?: string;
+  /** Hover delay before the name shows; board cards show it at once. */
+  openDelay?: number;
 }) {
   const [open, setOpen] = useState(false);
   const cardId = useId();
   return (
-    <HoverCard open={open} onOpenChange={setOpen} openDelay={150}>
+    <HoverCard open={open} onOpenChange={setOpen} openDelay={openDelay}>
       <HoverCardTrigger asChild>
         <button
           type="button"
