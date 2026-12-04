@@ -1,6 +1,7 @@
 import { appConfig } from "./appConfig";
 import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { AppQueryClient } from "@/lib/appQueryClient";
 import { APP_QUERY_DEFAULTS } from "./lib/queryRetry";
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -50,7 +51,7 @@ initBrowserTelemetry();
 // is great for SaaS dashboards but noisy for chat. We can re-enable
 // per-query later (e.g. the agents list, when we add it) by passing
 // `refetchOnWindowFocus: true` on that specific `useQuery`.
-const queryClient = new QueryClient({
+const queryClient = new AppQueryClient({
   defaultOptions: {
     queries: APP_QUERY_DEFAULTS,
   },

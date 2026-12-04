@@ -10,6 +10,8 @@ import {
 
 /** How often to check whether a restarting server is back. */
 const RESTART_POLL_MS = 2_000;
+/** Failed requests in a row, with no answer between, before the banner shows. */
+export const RESTART_FAILURES_TO_SHOW = 3;
 
 async function serverIsBack(): Promise<boolean> {
   try {
@@ -29,17 +31,25 @@ export function ServerRestartBanner() {
   const [restarting, setRestarting] = useState(false);
 
   useEffect(() => {
-    const onRestart = () => setRestarting(true);
+    // One slow or dropped request on a busy server isn't a restart; a run of them is.
+    let failuresInARow = 0;
+    const onRestart = () => {
+      failuresInARow += 1;
+      if (failuresInARow >= RESTART_FAILURES_TO_SHOW) setRestarting(true);
+    };
+    const onAnswer = () => {
+      failuresInARow = 0;
+    };
     window.addEventListener(SERVER_RESTART_EVENT, onRestart);
     const unsubscribeQueries = queryClient.getQueryCache().subscribe((event) => {
-      if (event.type === "updated" && event.action.type === "error") {
-        if (isServerRestartError(event.action.error)) onRestart();
-      }
+      if (event.type !== "updated") return;
+      if (event.action.type === "error" && isServerRestartError(event.action.error)) onRestart();
+      if (event.action.type === "success" && !event.action.manual) onAnswer();
     });
     const unsubscribeMutations = queryClient.getMutationCache().subscribe((event) => {
-      if (event.type === "updated" && event.action.type === "error") {
-        if (isServerRestartError(event.action.error)) onRestart();
-      }
+      if (event.type !== "updated") return;
+      if (event.action.type === "error" && isServerRestartError(event.action.error)) onRestart();
+      if (event.action.type === "success") onAnswer();
     });
     return () => {
       window.removeEventListener(SERVER_RESTART_EVENT, onRestart);
@@ -51,8 +61,13 @@ export function ServerRestartBanner() {
   useEffect(() => {
     if (!restarting) return;
     let cancelled = false;
+    let checking = false;
     const timer = window.setInterval(() => {
+      // One check at a time: a slow answer is waited for, not stacked behind.
+      if (checking) return;
+      checking = true;
       void serverIsBack().then((back) => {
+        checking = false;
         if (!back || cancelled) return;
         cancelled = true;
         window.clearInterval(timer);
