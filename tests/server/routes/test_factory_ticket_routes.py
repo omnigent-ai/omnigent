@@ -591,8 +591,13 @@ async def test_outputs_link_a_tickets_pull_requests_once_each(
         "data": [],
         "next_cursor": None,
     }
-    # A comment adds its pull requests in canonical form, each once.
-    outputs = _pull_requests(f"{PR}/files?w=1#diff", PR.replace("github.com", "GitHub.com"))
+    # A comment adds its pull requests in canonical form, each once, deep links included.
+    outputs = _pull_requests(
+        f"{PR}/files?w=1#diff",
+        PR.replace("github.com", "GitHub.com"),
+        "https://github.com/Example/Repo/pull/7/changes",
+        f"https://github.com/EXAMPLE/REPO/pull/7/commits/{'a' * 40}",
+    )
     body = {"text": "Opened the fix", "outputs": outputs}
     _ok(await client.post(f"{ticket}/comments", json=body, headers=AS_ALICE))
     # An edit adds them without a comment.

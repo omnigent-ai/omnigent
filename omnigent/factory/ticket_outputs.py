@@ -56,9 +56,13 @@ def pull_request_url(url: str) -> str:
         raise _invalid(
             "Link a pull request, such as https://github.com/<owner>/<repo>/pull/<number>"
         )
-    return urlunsplit(
+    trimmed = urlunsplit(
         parts._replace(netloc=parts.netloc.lower(), path=path[1], query="", fragment="")
     )
+    # A page under the pull request, such as its changes or one commit, canonicalizes
+    # as the pull request itself does.
+    known = resolve_pr_url(trimmed)
+    return known.url if known is not None else trimmed
 
 
 def output_events(outputs: Sequence[Mapping[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
