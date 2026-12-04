@@ -206,6 +206,31 @@ def test_the_fast_parse_agrees_with_checking_each_record(output: bytes, chunk_si
     assert reader.finish() == sorted(files_module._checked_paths(output))
 
 
+def test_a_record_spanning_many_chunks_does_not_rescan_the_pending_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    searches = 0
+
+    class CountingBuffer(bytearray):
+        def find(self, *args: object) -> int:
+            nonlocal searches
+            searches += 1
+            return super().find(*args)
+
+        def rfind(self, *args: object) -> int:
+            nonlocal searches
+            searches += 1
+            return super().rfind(*args)
+
+    monkeypatch.setattr(files_module, "bytearray", CountingBuffer, raising=False)
+    reader = files_module._TrackedListReader(None)
+    for _ in range(8):
+        reader.feed(b"x" * 1024)
+    reader.feed(b"\0ok.txt\0")
+    assert reader.finish() == ["ok.txt", "x" * 8192]
+    assert searches == 0, "Only the new chunk should be searched for record boundaries."
+
+
 def test_a_record_spanning_many_chunks_takes_linear_copying_work(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
