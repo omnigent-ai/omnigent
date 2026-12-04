@@ -6092,6 +6092,10 @@ async def _auto_create_codex_terminal(
         _codex_memory_import,
         workspace=workspace,
     )
+    from omnigent.harnesses.codex_native.worktree_permissions import codex_worktree_args
+
+    worktree_args = await asyncio.to_thread(codex_worktree_args, launch_config.workspace)
+    server_launch_args = (*(launch_config.terminal_launch_args or ()), *worktree_args)
     # SDK initialization can block on DNS/auth before model discovery times out.
     # Keep it off the runner loop so heartbeats and other sessions can progress.
     app_server = await asyncio.to_thread(
@@ -6113,7 +6117,7 @@ async def _auto_create_codex_terminal(
         ap_auth_headers=policy_headers,
         bypass_sandbox=launch_config.bypass_sandbox,
         developer_instructions=_codex_developer_instructions,
-        terminal_launch_args=launch_config.terminal_launch_args or (),
+        terminal_launch_args=server_launch_args,
         reasoning_effort=launch_config.reasoning_effort,
         model_catalog_rows=_fresh_codex_catalog,
         # Codex can show project-trust and legacy-model migration prompts before
@@ -6201,7 +6205,7 @@ async def _auto_create_codex_terminal(
                         launch_config.external_session_id,
                         terminal_launch_args=[
                             *terminal_cli.codex_args,
-                            *(launch_config.terminal_launch_args or ()),
+                            *server_launch_args,
                         ],
                         cwd=Path(workspace),
                         model_provider=(
