@@ -24,6 +24,10 @@ _INTERACTIVE_ECHO_WINDOW_S: Final[float] = 0.75
 # Application-level WebSocket close codes (RFC 6455 reserves 4xxx).
 WS_CLOSE_TERMINAL_NOT_FOUND: Final[int] = 4404
 WS_CLOSE_TERMINAL_DETACHED: Final[int] = 4405
+# The loopback port-forward relay refused the port (denylisted / invalid).
+WS_CLOSE_PORT_FORWARD_DENIED: Final[int] = 4406
+# Nothing listens on the loopback port the relay tried to dial.
+WS_CLOSE_PORT_UNREACHABLE: Final[int] = 4407
 # The runner tunnel exists on another replica; the client retries keyless.
 WS_CLOSE_WRONG_REPLICA: Final[int] = 4400
 WS_CLOSE_INTERNAL_ERROR: Final[int] = 4500

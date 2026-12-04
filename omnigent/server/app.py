@@ -162,6 +162,7 @@ from omnigent.server.routes.imports import create_imports_router
 from omnigent.server.routes.inbox_items import create_inbox_items_router
 from omnigent.server.routes.memory import create_memory_router
 from omnigent.server.routes.policy_registry import create_policy_registry_router
+from omnigent.server.routes.port_forward import create_port_forward_router
 from omnigent.server.routes.preferences import create_preferences_router
 from omnigent.server.routes.proactive_agent_admin import create_proactive_agent_admin_router
 from omnigent.server.routes.proactive_agent_settings import (
@@ -4843,6 +4844,15 @@ def create_app(
         ),
         prefix="/v1",
         tags=["terminals"],
+    )
+    app.include_router(
+        create_port_forward_router(
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+            conversation_store=conversation_store,
+        ),
+        prefix="/v1",
+        tags=["ports"],
     )
     app.include_router(
         create_session_mcp_servers_router(

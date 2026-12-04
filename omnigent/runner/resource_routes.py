@@ -67,6 +67,7 @@ from omnigent.runner.native import (
     _resolved_spec_workdir,
     _unwrap_resolved_spec,
 )
+from omnigent.runner.port_forward import relay_loopback_port
 from omnigent.runner.resource_registry import (
     CLAUDE_NATIVE_TERMINAL_ROLE,
     CODEX_NATIVE_TERMINAL_ROLE,
@@ -1127,6 +1128,17 @@ def register_resource_routes(
     # token-gated 127.0.0.1 port so a same-machine browser can skip the
     # server relay.
     app.state.terminal_attach_handler = terminal_resource_attach_ws
+
+    @app.websocket("/v1/sessions/{session_id}/resources/ports/{port}/connect")
+    async def port_forward_connect_ws(
+        websocket: WebSocket,
+        session_id: str,
+        port: int,
+    ) -> None:
+        """Relay one WebSocket to a loopback TCP port on this host."""
+        await relay_loopback_port(websocket, session_id, port)
+
+    app.state.port_forward_handler = port_forward_connect_ws
 
     async def _require_os_env(session_id: str) -> AgentSpec | None:
         spec = await _resolve_session_agent_spec(session_id)

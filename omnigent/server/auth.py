@@ -630,8 +630,11 @@ class UnifiedAuthProvider(AuthProvider):
         Accounts / OIDC modes sign a session JWT in the same HS256 format
         :meth:`_check_cookie` validates, so the runner can present it as
         ``Authorization: Bearer <jwt>`` on its HTTP callbacks and resolve
-        to *user_id*. Header/proxy mode returns ``None`` — identity there
-        is asserted by the upstream proxy and can't be minted server-side.
+        to *user_id*. The token carries a ``token_kind == "runner"``
+        claim so routes the runner must never call itself can refuse
+        it (see :meth:`is_runner_token`). Header/proxy mode returns
+        ``None`` — identity there is asserted by the upstream proxy and
+        can't be minted server-side.
 
         :param user_id: The session owner the runner acts as, e.g.
             ``"alice@example.com"``.
@@ -655,7 +658,45 @@ class UnifiedAuthProvider(AuthProvider):
             ttl_seconds,
             self._source,
             account_generation=account_generation(user_id),
+            token_kind="runner",
         )
+
+    def is_runner_token(self, request: HTTPConnection) -> bool:
+        """Whether the request presents a runner-minted owner token.
+
+        Runner tokens carry the same HS256 shape as a user session
+        JWT (see :meth:`mint_runner_token`) and resolve to the same
+        user id, so identity alone cannot tell them apart. The
+        ``token_kind == "runner"`` claim added at mint time is the
+        distinction: routes a runner must never call itself — such
+        as the port-forward relay — refuse the request when this
+        returns ``True``. Tokens minted before this claim was added
+        have no kind and are treated as ordinary user tokens.
+
+        :param request: The incoming HTTP request or WebSocket
+            handshake.
+        :returns: ``True`` when a verifiable runner token is
+            presented as the session cookie or Bearer token.
+        """
+        if self._source not in ("oidc", "accounts"):
+            return False
+        cookie_config = self._oidc_config if self._source == "oidc" else self._accounts_config
+        if cookie_config is None:
+            return False
+        token = request.cookies.get(cookie_config.session_cookie_name)
+        if not token:
+            auth_header = request.headers.get("Authorization", "")
+            if auth_header.startswith("Bearer "):
+                token = auth_header[7:]
+        if not token:
+            return False
+        import jwt
+
+        try:
+            claims = jwt.decode(token, cookie_config.cookie_secret, algorithms=["HS256"])
+        except Exception:  # noqa: BLE001 -- any undecodable token is not a runner token
+            return False
+        return claims.get("token_kind") == "runner"
 
     def _check_cookie(self, request: HTTPConnection) -> str | None:
         """Validate the session cookie or Bearer token and return the

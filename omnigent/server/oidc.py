@@ -100,6 +100,7 @@ def mint_session_token(
     *,
     account_generation: str | None = None,
     cli_login_ticket: str | None = None,
+    token_kind: str | None = None,
 ) -> str:
     """
     Mint a signed session JWT with a second-granularity lifetime.
@@ -118,6 +119,9 @@ def mint_session_token(
         ``"accounts"``. Stored as an informational claim.
     :param cli_login_ticket: Ticket authenticated by the browser callback,
         never included in runner, refresh, or CLI-issued credentials.
+    :param token_kind: Optional token kind, e.g. ``"runner"`` for a
+        runner-minted owner token. Validators ignore unknown kinds;
+        routes that must refuse runner tokens read this claim.
     :returns: An HS256-signed JWT string.
     """
     now = int(time.time())
@@ -131,6 +135,8 @@ def mint_session_token(
         payload["account_generation"] = account_generation
     if cli_login_ticket is not None:
         payload["cli_login_ticket"] = cli_login_ticket
+    if token_kind is not None:
+        payload["token_kind"] = token_kind
     return jwt.encode(payload, cookie_secret, algorithm="HS256")
 
 
