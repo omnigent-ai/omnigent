@@ -13,12 +13,14 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, StrictStr
 
+from omnigent.db.utils import now_epoch
 from omnigent.entities.conversation import Conversation, ConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.assistant_needs_you import owner_needs_you
 from omnigent.server.assistant_provisioning import AssistantStart, ensure_assistant_session
 from omnigent.server.assistant_sessions import ASSISTANT_TELL_ORIGIN, assistant_owner_id
 from omnigent.server.auth import AuthProvider
-from omnigent.server.needs_you import NEEDS_YOU_LIMIT_DEFAULT, read_needs_you
+from omnigent.server.needs_you import NEEDS_YOU_LIMIT_DEFAULT
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.routes.sessions import SessionLiveness
@@ -209,13 +211,15 @@ def create_assistant_router(
     ) -> int:
         if project_store is None or ticket_store is None:
             return 0
-        page = read_needs_you(
+        page = owner_needs_you(
             user_id,
             project_store=project_store,
             ticket_store=ticket_store,
             conversation_store=conversations,
             factory=factory,
+            profiles=profiles,
             limit=NEEDS_YOU_LIMIT_DEFAULT,
+            now=now_epoch(),
             assistant_mail=assistant_mail,
             assistant_owner=owner,
         )

@@ -203,6 +203,7 @@ class ToolManager:
         self._register_journal_tools()
         self._register_user_inbox_tools()
         self._register_assistant_tools()
+        self._register_assistant_workspace_tools()
         self._register_memory_tools()
         self._register_space_tools()
         self._register_browser_tools()
@@ -287,6 +288,19 @@ class ToolManager:
         from omnigent.tools.builtins.assistant_mail import ASSISTANT_MAIL_TOOLS
 
         for tool_class in ASSISTANT_MAIL_TOOLS:
+            self._tools[tool_class.name()] = tool_class()
+
+    def _register_assistant_workspace_tools(self) -> None:
+        """Register Otto's workspace, Needs-you and message tools for agents that opt in.
+
+        ``tool_groups.assistant: true`` only offers them; the server answers only for the
+        person's own Otto session.
+        """
+        if not self._spec.tool_groups.assistant:
+            return
+        from omnigent.tools.builtins.assistant_workspace import ASSISTANT_WORKSPACE_TOOLS
+
+        for tool_class in ASSISTANT_WORKSPACE_TOOLS:
             self._tools[tool_class.name()] = tool_class()
 
     def _register_memory_tools(self) -> None:

@@ -29,8 +29,9 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
-from tests.server.helpers import FakeSandboxLauncher
+from tests.server.helpers import FakeSandboxLauncher, seed_native_agents
 
 CreateHook = Callable[..., Any]
 
@@ -54,13 +55,21 @@ def build_app(
     managed: bool = True,
     header_sign_in: bool = True,
     assistant_on: bool = True,
+    with_projects: bool = False,
+    features: str = "",
 ) -> FastAPI:
     """An app with Otto's profile store, built-in agents seeded and session creation faked.
 
     :param managed: Whether the deployment can launch managed sandboxes.
     :param header_sign_in: Whether requests name their person in ``X-Forwarded-Email``.
     :param assistant_on: Whether the ``assistant`` feature is on.
+    :param with_projects: Whether the app has the project stores, so projects and their boards
+        are served. Their Lead needs the native agents seeded.
+    :param features: Other ``OMNIGENT_FEATURES`` for the app, e.g. ``"factory"``.
     """
+    enabled_features = [name for name in features.split(",") if name.strip()]
+    if assistant_on:
+        enabled_features.append("assistant")
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     agents = SqlAlchemyAgentStore(db_uri)
     conversations = SqlAlchemyConversationStore(db_uri)
@@ -76,6 +85,7 @@ def build_app(
         host_store=HostStore(db_uri),
         inbox_item_store=SqlAlchemyInboxItemStore(db_uri),
         assistant_profile_store=AssistantProfileStore(db_uri),
+        project_store=SqlAlchemyProjectStore(db_uri) if with_projects else None,
         auth_provider=(
             UnifiedAuthProvider(source="header", local_single_user=False)
             if header_sign_in
@@ -84,11 +94,13 @@ def build_app(
         # Without sign-in, create_app takes no permission store.
         permission_store=SqlAlchemyPermissionStore(db_uri) if header_sign_in else None,
         feature_flags=resolve_feature_flags(
-            {"OMNIGENT_FEATURES": "assistant"} if assistant_on else {}
+            {"OMNIGENT_FEATURES": ",".join(enabled_features)} if enabled_features else {}
         ),
     )
     # The lifespan seeds built-in agents; these tests skip it.
     _ensure_default_agents(agents, artifacts, cache)
+    if with_projects:
+        seed_native_agents(db_uri, tmp_path)
     app.state.test_conversations = conversations
     return app
 

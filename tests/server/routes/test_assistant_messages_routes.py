@@ -1,0 +1,234 @@
+"""Otto's ``tell_person`` and ``assistant_propose``: its chat messages and its cards."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+import pytest_asyncio
+
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
+from omnigent.server.assistant_messages import TELL_REFS_MAX, TELL_TEXT_MAX_CHARS
+from omnigent.server.auth import LEVEL_OWNER
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server.assistant_support import build_app, fake_session_create
+
+ALICE = "alice@example.com"
+BOB = "bob@example.com"
+RUNNER_TOKEN = "otto-test-runner-token"
+TELL = "/v1/assistant/agent/tell"
+PROPOSE = "/v1/assistant/agent/propose"
+
+
+class _Mailbox:
+    """The mailbox seam 1.4 installs: ``mark_told`` is async and counts the rows it marked."""
+
+    def __init__(self, marked: int) -> None:
+        self.marked = marked
+        self.calls: list[tuple[str, list[int]]] = []
+
+    async def mark_told(self, owner: str, seqs: list[int]) -> int:
+        self.calls.append((owner, list(seqs)))
+        return self.marked
+
+
+def _as(user: str, source: str | None = None) -> dict[str, str]:
+    headers = {"X-Forwarded-Email": user}
+    if source is not None:
+        headers[ORCHESTRATION_SOURCE_HEADER] = source
+        headers[RUNNER_TUNNEL_TOKEN_HEADER] = RUNNER_TOKEN
+    return headers
+
+
+@pytest_asyncio.fixture
+async def otto_chat(db_uri: str, tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
+    app = build_app(db_uri, tmp_path)
+    fake_session_create(app, created=[])
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        opened = await client.get("/v1/assistant", headers=_as(ALICE))
+        otto = opened.json()["session_id"]
+        app.state.test_conversations.set_runner_id(otto, token_bound_runner_id(RUNNER_TOKEN))
+        other = app.state.test_conversations.create_conversation(title="Alice's chat").id
+        permissions = SqlAlchemyPermissionStore(db_uri)
+        permissions.ensure_user(ALICE)
+        permissions.grant(ALICE, other, LEVEL_OWNER)
+        app.state.test_conversations.set_runner_id(other, token_bound_runner_id(RUNNER_TOKEN))
+        yield SimpleNamespace(app=app, client=client, otto=otto, other=other)
+
+
+def _messages(chat: SimpleNamespace, session_id: str) -> list[dict[str, Any]]:
+    page = chat.app.state.test_conversations.list_items(session_id, limit=100, type="message")
+    return [item.to_api_dict() for item in page.data]
+
+
+# tell_person
+
+
+async def test_tell_person_writes_otto_message_with_a_receipt_per_reference(
+    otto_chat: SimpleNamespace,
+) -> None:
+    told = await otto_chat.client.post(
+        TELL,
+        json={
+            "text": "The nightly sync is back.",
+            "refs": [{"direction": "from", "label": "acme Lead", "at": 1_800_000_000}],
+        },
+        headers=_as(ALICE, otto_chat.otto),
+    )
+
+    assert told.status_code == 200, told.text
+    assert told.json()["marked"] == 0
+    (message,) = _messages(otto_chat, otto_chat.otto)
+    assert message["id"] == told.json()["item_id"]
+    assert message["role"] == "assistant"
+    assert message["content"][0] == {"type": "output_text", "text": "The nightly sync is back."}
+    assert message["content"][1] == {
+        "type": "receipt",
+        "direction": "from",
+        "label": "acme Lead",
+        "at": 1_800_000_000,
+    }
+
+
+async def test_tell_person_marks_the_mail_it_answers_as_told_through_the_mailbox(
+    otto_chat: SimpleNamespace,
+) -> None:
+    mailbox = _Mailbox(marked=2)
+    otto_chat.app.state.assistant_mailbox = mailbox
+
+    told = await otto_chat.client.post(
+        TELL,
+        json={
+            "text": "Two replies are in.",
+            "refs": [
+                {"direction": "from", "label": "acme Lead", "mail_seq": 7},
+                {"direction": "from", "label": "beta Lead", "mail_seq": 3},
+                {"direction": "to", "label": "beta Lead"},
+            ],
+        },
+        headers=_as(ALICE, otto_chat.otto),
+    )
+
+    assert told.status_code == 200, told.text
+    assert told.json()["marked"] == 2
+    assert mailbox.calls == [(ALICE, [3, 7])]
+
+
+async def test_tell_person_with_mail_refs_and_no_mailbox_writes_the_message_and_marks_nothing(
+    otto_chat: SimpleNamespace,
+) -> None:
+    told = await otto_chat.client.post(
+        TELL,
+        json={"text": "Noted.", "refs": [{"direction": "from", "label": "x", "mail_seq": 5}]},
+        headers=_as(ALICE, otto_chat.otto),
+    )
+
+    assert told.status_code == 200, told.text
+    assert told.json()["marked"] == 0
+    assert len(_messages(otto_chat, otto_chat.otto)) == 1
+
+
+async def test_tell_person_is_refused_from_any_session_that_is_not_otto(
+    otto_chat: SimpleNamespace,
+) -> None:
+    from_other = await otto_chat.client.post(
+        TELL, json={"text": "Not from Otto."}, headers=_as(ALICE, otto_chat.other)
+    )
+    unsourced = await otto_chat.client.post(TELL, json={"text": "No source."}, headers=_as(ALICE))
+
+    assert from_other.status_code == 403
+    assert unsourced.status_code == 403
+    assert _messages(otto_chat, otto_chat.other) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"text": "   "},
+        {"text": "x" * (TELL_TEXT_MAX_CHARS + 1)},
+        {"text": "ok", "refs": [{"direction": "sideways", "label": "x"}]},
+        {"text": "ok", "refs": [{"direction": "to", "label": ""}]},
+        {"text": "ok", "refs": [{"direction": "to", "label": "x", "mail_seq": -1}]},
+        {"text": "ok", "refs": [{"direction": "to", "label": "x", "mail_seq": True}]},
+        {"text": "ok", "refs": [{"direction": "to", "label": "x", "extra": 1}]},
+        {"text": "ok", "refs": [{"direction": "to", "label": "x"}] * (TELL_REFS_MAX + 1)},
+        {"text": "ok", "unknown": True},
+        {},
+    ],
+)
+async def test_a_bad_tell_is_a_400_and_writes_nothing(
+    otto_chat: SimpleNamespace, body: dict[str, Any]
+) -> None:
+    refused = await otto_chat.client.post(TELL, json=body, headers=_as(ALICE, otto_chat.otto))
+
+    assert refused.status_code == 400, refused.text
+    assert _messages(otto_chat, otto_chat.otto) == []
+
+
+# assistant_propose
+
+
+async def test_a_proposed_card_keeps_in_app_links_and_drops_the_rest(
+    otto_chat: SimpleNamespace,
+) -> None:
+    proposed = await otto_chat.client.post(
+        PROPOSE,
+        json={
+            "kind": "ask_first",
+            "title": "Create a ticket on the Board",
+            "fields": [{"label": "Title", "value": "Fix the sync"}],
+            "requested_by": "acme Lead",
+            "actions": [
+                {"label": "Open the board", "href": "/projects/abc?ticket=t1"},
+                {"label": "Phish", "href": "https://example.com/login"},
+                {"label": "Protocol-relative", "href": "//example.com/x"},
+                {"label": "Script", "href": "javascript:alert(1)"},
+            ],
+        },
+        headers=_as(ALICE, otto_chat.otto),
+    )
+
+    assert proposed.status_code == 200, proposed.text
+    card = proposed.json()
+    assert card["object"] == "assistant.card"
+    assert card["kind"] == "ask_first"
+    assert card["actions"] == [{"label": "Open the board", "href": "/projects/abc?ticket=t1"}]
+    assert card["dropped_actions"] == 3
+    assert card["fields"] == [{"label": "Title", "value": "Fix the sync"}]
+    # A card changes nothing: Otto's chat is untouched.
+    assert _messages(otto_chat, otto_chat.otto) == []
+
+
+async def test_a_card_needs_a_known_kind_and_a_title(otto_chat: SimpleNamespace) -> None:
+    for body in (
+        {"kind": "just_do_it", "title": "Go"},
+        {"kind": "you_do_it", "title": ""},
+        {"kind": "you_do_it", "title": "Go", "fields": [{"label": "a"}]},
+        {"kind": "you_do_it", "title": "Go", "actions": [{"label": "a", "href": 3}]},
+    ):
+        refused = await otto_chat.client.post(
+            PROPOSE, json=body, headers=_as(ALICE, otto_chat.otto)
+        )
+        assert refused.status_code == 400, body
+
+
+async def test_a_card_is_refused_from_a_session_that_is_not_otto(
+    otto_chat: SimpleNamespace,
+) -> None:
+    refused = await otto_chat.client.post(
+        PROPOSE,
+        json={"kind": "you_do_it", "title": "Go"},
+        headers=_as(ALICE, otto_chat.other),
+    )
+
+    assert refused.status_code == 403

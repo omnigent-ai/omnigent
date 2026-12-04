@@ -92,6 +92,7 @@ from omnigent.tools.base import Tool, ToolContext
 from omnigent.tools.browser_agent_tools import ADVANCED_BROWSER_TOOL_NAMES
 from omnigent.tools.builtins._arguments import parse_json_object_arguments
 from omnigent.tools.builtins.assistant_mail import ASSISTANT_MAIL_TOOL_NAMES
+from omnigent.tools.builtins.assistant_workspace import ASSISTANT_WORKSPACE_TOOL_NAMES
 from omnigent.tools.builtins.async_inbox import (
     SysCallAsyncTool,
     SysCancelAsyncTool,
@@ -519,6 +520,9 @@ _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
 # The assistant's mailbox — the runner proxies /v1/assistant. Registered only for
 # agents that opt into ``tool_groups.assistant``; the server checks the caller.
 _ASSISTANT_TOOLS = ASSISTANT_MAIL_TOOL_NAMES
+# Otto's workspace, Needs-you and message tools. The runner proxies them to /v1/assistant/agent;
+# they're dispatched only for agents that opt into ``tool_groups.assistant``.
+_ASSISTANT_WORKSPACE_TOOLS = ASSISTANT_WORKSPACE_TOOL_NAMES
 
 # Priority 5l.3: Long-term memory — proxied to the server's /v1/memory routes, which
 # decide whose memory it is. Proxy them only for memory-enabled specs; otherwise
@@ -527,7 +531,8 @@ _MEMORY_TOOLS = MEMORY_TOOL_NAMES
 
 
 def _assistant_tool_on(agent_spec: object) -> bool:
-    """Whether *agent_spec* opts into the assistant tools, so the names mean them."""
+    """Whether *agent_spec* opts into the assistant tools (mailbox and workspace), so the
+    names mean them."""
     return bool(getattr(getattr(agent_spec, "tool_groups", None), "assistant", False))
 
 
@@ -601,6 +606,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _JOURNAL_TOOLS
     | _SPACE_TOOLS
     | _USER_INBOX_TOOLS
+    | _ASSISTANT_WORKSPACE_TOOLS
     | _MEMORY_TOOLS
     | _TERMINAL_TOOLS
     # A timer's wake reaches a native session as a message does, and a saved one
@@ -1200,6 +1206,8 @@ def should_dispatch_locally(tool_name: str, agent_spec: object = None) -> bool:
     """
     if tool_name in _MEMORY_TOOLS:
         return _memory_tool_on(agent_spec, tool_name)
+    if tool_name in _ASSISTANT_WORKSPACE_TOOLS:
+        return _assistant_tool_on(agent_spec)
     return tool_name in _ALL_LOCAL_TOOLS
 
 
@@ -9022,6 +9030,17 @@ async def execute_tool(
             from omnigent.runner.assistant_tools import execute_assistant_tool
 
             output = await execute_assistant_tool(
+                tool_name,
+                arguments,
+                server_client=server_client,
+                conversation_id=conversation_id,
+            )
+        elif tool_name in _ASSISTANT_WORKSPACE_TOOLS and _assistant_tool_on(agent_spec):
+            from omnigent.runner.assistant_workspace_tools import (
+                execute_assistant_workspace_tool,
+            )
+
+            output = await execute_assistant_workspace_tool(
                 tool_name,
                 arguments,
                 server_client=server_client,

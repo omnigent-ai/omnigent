@@ -1,0 +1,276 @@
+"""Otto's workspace routes: projects, Needs you, flags, snoozes and notifications.
+
+Person routes (``/v1/assistant/notifications``, ``/v1/assistant/needs-you/{id}/snooze``) refuse
+agent calls. Agent routes live under ``/v1/assistant/agent/`` and serve the tools Otto calls. Each
+checks that the caller is the owner's Otto session and reads only what the owner can read.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Body, Depends, Query, Request
+
+from omnigent.db.utils import now_epoch
+from omnigent.server.assistant_needs_you import (
+    add_flag,
+    owner_needs_you,
+    remove_flag,
+    resolve_flag_target,
+    snooze_item,
+)
+from omnigent.server.assistant_project_reads import (
+    PAGE_DEFAULT,
+    PAGE_MAX,
+    fenced_read,
+    overview,
+    project_view,
+    resolve_project,
+)
+from omnigent.server.assistant_settings import (
+    NOTIFICATIONS_KEY,
+    merge_notifications,
+    notifications_settings,
+    validate_flag_body,
+    validate_item_id,
+    validate_notifications,
+    validate_snooze,
+    validate_unflag,
+)
+from omnigent.server.auth import AuthProvider
+from omnigent.server.needs_you import NEEDS_YOU_LIMIT_DEFAULT, NEEDS_YOU_LIMIT_MAX
+from omnigent.server.routes._assistant_authority import (
+    agent_assistant,
+    assistant_feature_gate,
+    person_owner,
+)
+from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
+from omnigent.stores.assistant_profile_store import AssistantProfileStore
+from omnigent.stores.file_store import FileStore
+from omnigent.stores.project_ticket_store import ProjectTicketStore
+
+_PROJECT_REFERENCE_MAX_CHARS = 200
+_CURSOR_MAX_CHARS = 200
+_ID_MAX_CHARS = 200
+
+
+def create_assistant_workspace_router(
+    *,
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+    profiles: AssistantProfileStore,
+    project_store: ProjectStore,
+    ticket_store: ProjectTicketStore,
+    file_store: FileStore,
+    auth_provider: AuthProvider | None,
+) -> APIRouter:
+    """Build Otto's workspace routes (mounted under ``/v1``).
+
+    :param conversations: Sessions the reads and flag targets are checked against.
+    :param permissions: Session permissions; ``None`` when sign-in is off.
+    :param profiles: The per-person settings: notifications, flags and snoozes.
+    :param project_store: The projects a person owns or is shared on.
+    :param ticket_store: The feature board's tickets.
+    :param file_store: Files kept on the feature board.
+    :param auth_provider: Auth provider; ``None`` when auth is off.
+    """
+    router = APIRouter(dependencies=[Depends(assistant_feature_gate)])
+
+    def factory_of(request: Request) -> Any:
+        return getattr(request.app.state, "factory", None)
+
+    async def set_notifications(owner: str, body: Any) -> dict[str, Any]:
+        changes = validate_notifications(body)
+        if not changes:
+            return notifications_settings(await asyncio.to_thread(profiles.get_settings, owner))
+
+        def change(settings: dict[str, Any]) -> dict[str, Any]:
+            return {**settings, NOTIFICATIONS_KEY: merge_notifications(settings, changes)}
+
+        stored = await asyncio.to_thread(profiles.update_settings, owner, change)
+        return notifications_settings(stored)
+
+    @router.get("/assistant/notifications")
+    async def read_notifications(request: Request) -> dict[str, Any]:
+        _, owner = person_owner(request, auth_provider)
+        settings = await asyncio.to_thread(profiles.get_settings, owner)
+        return notifications_settings(settings)
+
+    @router.patch("/assistant/notifications")
+    async def patch_notifications(
+        request: Request, body: Annotated[Any, Body()]
+    ) -> dict[str, Any]:
+        _, owner = person_owner(request, auth_provider)
+        return await set_notifications(owner, body)
+
+    @router.post("/assistant/needs-you/{item_id:path}/snooze")
+    async def snooze(
+        request: Request, item_id: str, body: Annotated[Any, Body()]
+    ) -> dict[str, Any]:
+        _, owner = person_owner(request, auth_provider)
+        item = validate_item_id(item_id)
+        now = now_epoch()
+        until, choice = validate_snooze(body, now=now)
+        return await asyncio.to_thread(
+            snooze_item, profiles, owner, item, until=until, choice=choice, now=now
+        )
+
+    @router.get("/assistant/agent/overview")
+    async def agent_overview(request: Request) -> dict[str, Any]:
+        user_id, _, _ = await agent_assistant(
+            request,
+            "Reading the overview",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            permissions=permissions,
+        )
+        return await asyncio.to_thread(
+            overview,
+            user_id,
+            project_store=project_store,
+            ticket_store=ticket_store,
+            conversation_store=conversations,
+            factory=factory_of(request),
+        )
+
+    @router.get("/assistant/agent/project")
+    async def agent_project(
+        request: Request,
+        project: str = Query(min_length=1, max_length=_PROJECT_REFERENCE_MAX_CHARS),
+        view: str = Query(max_length=20),
+        ticket_id: str | None = Query(default=None, max_length=_ID_MAX_CHARS),
+        stage_id: str | None = Query(default=None, max_length=_ID_MAX_CHARS),
+        cursor: str | None = Query(default=None, max_length=_CURSOR_MAX_CHARS),
+        limit: int = Query(default=PAGE_DEFAULT, ge=1, le=PAGE_MAX),
+    ) -> dict[str, Any]:
+        user_id, _, _ = await agent_assistant(
+            request,
+            "Reading a project",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            permissions=permissions,
+        )
+        factory = factory_of(request)
+
+        def read() -> dict[str, Any]:
+            target = resolve_project(
+                project, user_id=user_id, project_store=project_store, factory=factory
+            )
+            return project_view(
+                target,
+                view,
+                ticket_store=ticket_store,
+                project_store=project_store,
+                file_store=file_store,
+                factory=factory,
+                ticket_id=ticket_id,
+                stage_id=stage_id,
+                cursor=cursor,
+                limit=limit,
+            )
+
+        return await asyncio.to_thread(read)
+
+    @router.get("/assistant/agent/needs-you")
+    async def agent_needs_you(
+        request: Request,
+        limit: int = Query(default=NEEDS_YOU_LIMIT_DEFAULT, ge=1, le=NEEDS_YOU_LIMIT_MAX),
+    ) -> dict[str, Any]:
+        user_id, _, _ = await agent_assistant(
+            request,
+            "Reading Needs you",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            permissions=permissions,
+        )
+        page = await asyncio.to_thread(
+            owner_needs_you,
+            user_id,
+            project_store=project_store,
+            ticket_store=ticket_store,
+            conversation_store=conversations,
+            factory=factory_of(request),
+            profiles=profiles,
+            limit=limit,
+            now=now_epoch(),
+        )
+        return {
+            "object": "assistant.needs_you",
+            "has_more": page.has_more,
+            "is_complete": page.is_complete,
+            "content": fenced_read({"items": [item.view() for item in page.items]}),
+        }
+
+    @router.post("/assistant/agent/flags")
+    async def agent_flag(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
+        user_id, owner, _ = await agent_assistant(
+            request,
+            "Flagging for Needs you",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            permissions=permissions,
+        )
+        kind, ref_id, project_ref, reason = validate_flag_body(body)
+        factory = factory_of(request)
+        now = now_epoch()
+
+        def flag() -> dict[str, Any]:
+            project_id, target_id = resolve_flag_target(
+                kind,
+                ref_id,
+                project_ref,
+                user_id=user_id,
+                project_store=project_store,
+                ticket_store=ticket_store,
+                conversation_store=conversations,
+                permission_store=permissions,
+                factory=factory,
+            )
+            record = add_flag(
+                profiles,
+                owner,
+                kind=kind,
+                ref_id=target_id,
+                project_id=project_id,
+                reason=reason,
+                now=now,
+            )
+            return {
+                "object": "assistant.flag",
+                "id": record.id,
+                "kind": record.kind,
+                "ref_id": record.ref_id,
+                "project_id": record.project_id,
+                "reason": record.reason,
+            }
+
+        return await asyncio.to_thread(flag)
+
+    @router.post("/assistant/agent/unflag")
+    async def agent_unflag(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
+        _, owner, _ = await agent_assistant(
+            request,
+            "Unflagging",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            permissions=permissions,
+        )
+        item_id, outcome = validate_unflag(body)
+        await asyncio.to_thread(remove_flag, profiles, owner, item_id)
+        return {"object": "assistant.unflag", "id": item_id, "outcome": outcome}
+
+    @router.patch("/assistant/agent/notifications")
+    async def agent_set_notifications(
+        request: Request, body: Annotated[Any, Body()]
+    ) -> dict[str, Any]:
+        _, owner, _ = await agent_assistant(
+            request,
+            "Changing notification settings",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            permissions=permissions,
+        )
+        return await set_notifications(owner, body)
+
+    return router

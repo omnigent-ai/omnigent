@@ -8,9 +8,10 @@ claim's lease (``updated_at``) lets a later open take over when the claimant die
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 from sqlalchemy import CursorResult, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
@@ -19,7 +20,12 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
-from omnigent.db.db_models import SqlAssistantProfile, current_workspace_id
+from omnigent.db.compression import encode
+from omnigent.db.db_models import (
+    ASSISTANT_SETTINGS_MAX_STORED_BYTES,
+    SqlAssistantProfile,
+    current_workspace_id,
+)
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -73,6 +79,17 @@ def _to_profile(row: SqlAssistantProfile) -> AssistantProfile:
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
+
+
+def _decode_settings(stored: str | None) -> dict[str, Any]:
+    """The stored settings document, or ``{}`` when none is stored or it isn't an object."""
+    if not stored:
+        return {}
+    try:
+        document = json.loads(stored)
+    except ValueError:
+        return {}
+    return document if isinstance(document, dict) else {}
 
 
 def _insert_if_missing(session: Session, values: dict[str, object]) -> bool:
@@ -199,6 +216,63 @@ class AssistantProfileStore:
             )
 
         run_write_transaction(self._session_immediate, "release_assistant_profile", write)
+
+    def get_settings(self, owner_user_id: str) -> dict[str, Any]:
+        """Otto's settings document for *owner_user_id*; ``{}`` when none is stored."""
+        stmt = select(SqlAssistantProfile.settings).where(
+            SqlAssistantProfile.workspace_id == current_workspace_id(),
+            SqlAssistantProfile.owner_user_id == owner_user_id,
+        )
+        with self._session("read_assistant_settings") as session:
+            return _decode_settings(session.scalar(stmt))
+
+    def update_settings(
+        self,
+        owner_user_id: str,
+        change: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Replace the settings document with ``change(current)``, under the row's lock.
+
+        A person's first settings write creates the row unclaimed and already expired, so
+        their first open still provisions Otto. The document is refused (``CONFLICT``)
+        when its stored form exceeds the column's bound.
+
+        :returns: The stored document.
+        """
+        now = self._clock()
+
+        def write(session: Session) -> dict[str, Any]:
+            require_active_account(session, owner_user_id)
+            _insert_if_missing(
+                session,
+                {
+                    "workspace_id": current_workspace_id(),
+                    "owner_user_id": owner_user_id,
+                    "session_id": None,
+                    "enabled": True,
+                    "last_seen_position": 0,
+                    "created_at": now,
+                    "updated_at": 0,
+                },
+            )
+            row = session.get(
+                SqlAssistantProfile,
+                (current_workspace_id(), owner_user_id),
+                with_for_update=True,
+            )
+            if row is None:
+                raise OmnigentError("Otto's profile is missing", code=ErrorCode.CONFLICT)
+            settings = change(_decode_settings(row.settings))
+            serialized = json.dumps(settings, sort_keys=True, separators=(",", ":"))
+            stored = encode(serialized) or b""
+            if len(stored) > ASSISTANT_SETTINGS_MAX_STORED_BYTES:
+                raise OmnigentError(
+                    "Otto's settings are full; remove something first", code=ErrorCode.CONFLICT
+                )
+            row.settings = serialized
+            return settings
+
+        return run_write_transaction(self._session_immediate, "update_assistant_settings", write)
 
     def advance_last_seen(self, owner_user_id: str, position: int) -> None:
         """Move the seen position forward to *position*; an older one changes nothing."""

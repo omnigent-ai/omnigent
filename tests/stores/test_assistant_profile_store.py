@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Callable
 
 import pytest
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.stores.assistant_profile_store import (
     PROVISIONING_LEASE_S,
     AssistantClaim,
@@ -116,3 +118,54 @@ def test_each_person_has_their_own_binding(profiles: AssistantProfileStore) -> N
     assert profiles.claim("bob@example.com") == AssistantClaim(session_id=None, claimed=True)
     alice = profiles.get("alice@example.com")
     assert alice is not None and alice.session_id == _SESSION
+
+
+def test_settings_are_empty_until_written_and_then_round_trip(
+    profiles: AssistantProfileStore,
+) -> None:
+    assert profiles.get_settings("alice@example.com") == {}
+
+    written = profiles.update_settings(
+        "alice@example.com",
+        lambda settings: {**settings, "flags": [{"id": "flagged:project:p1"}]},
+    )
+
+    assert written == {"flags": [{"id": "flagged:project:p1"}]}
+    assert profiles.get_settings("alice@example.com") == written
+
+
+def test_a_settings_write_before_the_first_open_still_lets_the_first_open_provision(
+    profiles: AssistantProfileStore,
+) -> None:
+    profiles.update_settings("alice@example.com", lambda settings: {**settings, "sound": True})
+
+    # The row exists with no session, but its lease is already expired, so the open claims it.
+    assert profiles.claim("alice@example.com") == AssistantClaim(session_id=None, claimed=True)
+    assert profiles.get_settings("alice@example.com") == {"sound": True}
+
+
+def test_settings_are_read_and_replaced_under_the_same_change(
+    profiles: AssistantProfileStore,
+) -> None:
+    profiles.update_settings("alice@example.com", lambda settings: {**settings, "count": 1})
+
+    profiles.update_settings(
+        "alice@example.com",
+        lambda settings: {**settings, "count": settings["count"] + 1},
+    )
+
+    assert profiles.get_settings("alice@example.com") == {"count": 2}
+
+
+def test_a_document_past_the_column_bound_is_refused_and_nothing_is_written(
+    profiles: AssistantProfileStore,
+) -> None:
+    profiles.update_settings("alice@example.com", lambda settings: {**settings, "small": 1})
+    # Random hex does not compress, so the stored form is past the column's bound.
+    oversized = {"blob": secrets.token_hex(8_000)}
+
+    with pytest.raises(OmnigentError) as raised:
+        profiles.update_settings("alice@example.com", lambda settings: oversized)
+
+    assert raised.value.code == ErrorCode.CONFLICT
+    assert profiles.get_settings("alice@example.com") == {"small": 1}

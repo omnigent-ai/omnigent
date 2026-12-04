@@ -140,11 +140,10 @@ def test_the_response_is_items_has_more_and_is_complete() -> None:
     }
 
 
-def test_the_flag_source_is_a_placeholder_that_returns_nothing() -> None:
-    # A stub is replaced when its source is built; reminders and unreachable read the mailbox.
-    assert needs_you.read_flagged in needs_you.SOURCE_READERS
-    assert needs_you.read_flagged(_inputs()).items == []
-    assert needs_you.read_reminders in needs_you.SOURCE_READERS
-    assert needs_you.read_unreachable in needs_you.SOURCE_READERS
+def test_the_flag_and_mailbox_sources_are_read() -> None:
+    # Flags come from the caller and reminders and unreachable from the mailbox; the
+    # assistant route tests read them together.
+    for reader in (needs_you.read_flagged, needs_you.read_reminders, needs_you.read_unreachable):
+        assert reader in needs_you.SOURCE_READERS
     assert needs_you.GROUP_OF_KIND[REMINDER] == needs_you.GROUP_OF_KIND[FLAGGED]
     assert needs_you.GROUP_OF_KIND[UNREACHABLE] == needs_you.GROUP_OF_KIND[FLAGGED]

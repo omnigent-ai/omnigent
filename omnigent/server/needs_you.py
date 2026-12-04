@@ -9,7 +9,7 @@ Fixed server rules, with no model call. Each source reader returns items for one
 - ``blocked``: a session that asked the caller a question and is waiting on the reply;
 - ``reminder`` and ``unreachable``: the person's assistant mailbox, read from the
   database alone;
-- ``flagged``: not built yet. Its reader returns nothing.
+- ``flagged``: items Otto flagged for the caller, passed in by the caller.
 
 Items vanish when their source is resolved, because every read is computed from the
 source at call time. Order: decisions and approvals, then blocked, then the rest. Within
@@ -117,6 +117,22 @@ class NeedsYouItem:
 
 
 @dataclass(frozen=True)
+class FlaggedRef:
+    """One item Otto flagged for the caller, as stored.
+
+    :param project_id: The project the flagged thing belongs to, or ``None`` for a session
+        outside any project. The item is hidden once the caller can't read that project.
+    """
+
+    id: str
+    kind: str
+    ref_id: str
+    project_id: str | None
+    reason: str
+    flagged_at: int
+
+
+@dataclass(frozen=True)
 class SourceRead:
     """One source's items, and whether it was read in full.
 
@@ -137,6 +153,7 @@ class NeedsYouInputs:
         predicate the server routes use. Every other project is on the feature board.
     :param assistant_mail: The assistant mailboxes, for the items they hold; ``None`` on
         a server without them.
+    :param flags: The caller's flagged items, oldest first.
     """
 
     user_id: str | None
@@ -147,6 +164,7 @@ class NeedsYouInputs:
     conversation_store: ConversationStore
     assistant_mail: AssistantMailStore | None = None
     assistant_owner: str | None = None
+    flags: Sequence[FlaggedRef] = ()
 
     @property
     def session_viewer(self) -> str:
@@ -417,9 +435,34 @@ def read_reminders(inputs: NeedsYouInputs) -> SourceRead:
 
 
 def read_flagged(inputs: NeedsYouInputs) -> SourceRead:
-    """Items the assistant flagged for the caller. Not built yet."""
-    del inputs
-    return SourceRead()
+    """Items the assistant flagged for the caller, hidden once the caller loses their project."""
+    items = []
+    for flag in inputs.flags:
+        project = inputs.projects.get(flag.project_id) if flag.project_id is not None else None
+        if flag.project_id is not None and project is None:
+            continue
+        if flag.kind == "ticket":
+            href = _ticket_href(flag.project_id or "", flag.ref_id)
+            refs = {"ticket_id": flag.ref_id}
+        elif flag.kind == "session":
+            href = f"/c/{quote(flag.ref_id, safe='')}"
+            refs = {"session_id": flag.ref_id}
+        else:
+            href = f"/projects/{quote(flag.ref_id, safe='')}"
+            refs = {"project_id": flag.ref_id}
+        items.append(
+            NeedsYouItem(
+                id=flag.id,
+                kind=FLAGGED,
+                title=_clip(flag.reason, TITLE_MAX_CHARS),
+                where=_where(project.name if project else None),
+                waiting_since=flag.flagged_at,
+                href=href,
+                project=_project_ref(project, inputs.factory_running_ids),
+                refs=refs,
+            )
+        )
+    return SourceRead(items)
 
 
 def read_unreachable(inputs: NeedsYouInputs) -> SourceRead:
@@ -489,6 +532,7 @@ def read_needs_you(
     limit: int = NEEDS_YOU_LIMIT_DEFAULT,
     assistant_mail: AssistantMailStore | None = None,
     assistant_owner: str | None = None,
+    flags: Sequence[FlaggedRef] = (),
 ) -> NeedsYouPage:
     """The caller's Needs you list. The one entry point; the route and any tool call it.
 
@@ -508,5 +552,6 @@ def read_needs_you(
         conversation_store=conversation_store,
         assistant_mail=assistant_mail,
         assistant_owner=assistant_owner,
+        flags=flags,
     )
     return collect_needs_you(inputs, limit=limit)
