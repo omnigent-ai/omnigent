@@ -3237,6 +3237,13 @@ def create_app(
     managed_host_keepalive.configure(conversation_store, host_store, sandbox_config)
     pending_elicitations.set_count_persist_hook(session_live_state.persist_pending_count)
 
+    # Identical polls in flight together share one run. Inside sign-in and the
+    # request metrics, so every caller is authenticated and counted.
+    from omnigent.server.single_flight import PollSingleFlightMiddleware, single_flight_enabled
+
+    if single_flight_enabled():
+        app.add_middleware(PollSingleFlightMiddleware)
+
     @app.middleware("http")
     async def _record_server_metrics(
         request: Request,
