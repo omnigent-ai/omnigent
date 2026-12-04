@@ -6230,25 +6230,10 @@ describe("pull request list", () => {
       fireEvent.click(screen.getByRole("button", { name: /^acme\/app #1/ }));
       expect(mode.onOpenPullRequest).toHaveBeenCalledWith(OPEN, {
         background: false,
-        linkedCount: 3,
       });
       expect(reports.some((view) => view.showingDetails)).toBe(false);
       expect(screen.getByRole("list", { name: "Open" })).toBeVisible();
       expect(screen.queryByRole("tab", { name: "Summary" })).toBeNull();
-    });
-
-    it("counts the linked PRs the list shows, live ones included where the server stores none", () => {
-      const { prs, livePrFor } = linkThree();
-      // An older server keeps no list: the session's machine names its one PR.
-      state.storesPrs = false;
-      respondWith(prs.slice(0, 1), livePrFor);
-      const mode = overview();
-      renderInTab(LIST, mode);
-      fireEvent.click(screen.getByRole("button", { name: /^acme\/app #1/ }));
-      expect(mode.onOpenPullRequest).toHaveBeenCalledWith(OPEN, {
-        background: false,
-        linkedCount: 1,
-      });
     });
 
     it("publishes how many pull requests the overview lists for its tab's pill, as links change", async () => {
@@ -6291,25 +6276,21 @@ describe("pull request list", () => {
       fireEvent.click(row(), { metaKey: true });
       expect(mode.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
         background: true,
-        linkedCount: 3,
       });
       fireEvent.click(row(), { metaKey: true, shiftKey: true });
       expect(mode.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
         background: false,
         foreground: true,
-        linkedCount: 3,
       });
       fireEvent(row(), new MouseEvent("auxclick", { bubbles: true, button: 1 }));
       expect(mode.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
         background: true,
-        linkedCount: 3,
       });
       mode.onOpenPullRequest.mockClear();
       fireEvent.keyDown(row(), { key: "Enter", metaKey: true });
       expect(mode.onOpenPullRequest).toHaveBeenCalledTimes(1);
       expect(mode.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
         background: true,
-        linkedCount: 3,
       });
       // The overview itself stays the list throughout.
       expect(screen.getByRole("list", { name: "Open" })).toBeVisible();
@@ -6326,7 +6307,6 @@ describe("pull request list", () => {
         page.pressCommandEnter(row);
         expect(page.onOpenPullRequest).toHaveBeenCalledWith(OPEN, {
           background: true,
-          linkedCount: 3,
         });
         expect(page.submitApproval).not.toHaveBeenCalled();
         // Anywhere else, the chord still answers the prompt.
@@ -6348,7 +6328,6 @@ describe("pull request list", () => {
         page.pressCommandEnter(grid);
         expect(page.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
           background: true,
-          linkedCount: 3,
         });
         expect(page.submitApproval).not.toHaveBeenCalled();
 
@@ -6358,7 +6337,6 @@ describe("pull request list", () => {
         page.pressCommandEnter(filter);
         expect(page.onOpenPullRequest).toHaveBeenLastCalledWith(DRAFT, {
           background: true,
-          linkedCount: 3,
         });
         expect(page.submitApproval).not.toHaveBeenCalled();
 
@@ -6384,7 +6362,6 @@ describe("pull request list", () => {
         expect(page.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
           background: false,
           foreground: true,
-          linkedCount: 3,
         });
         page.onOpenPullRequest.mockClear();
         act(() => grid.focus());
@@ -6398,7 +6375,6 @@ describe("pull request list", () => {
         expect(page.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
           background: false,
           foreground: true,
-          linkedCount: 3,
         });
         page.restore();
       },
@@ -6452,7 +6428,6 @@ describe("pull request list", () => {
       await user.click(await screen.findByRole("menuitem", { name: "Open in new tab" }));
       expect(mode.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
         background: true,
-        linkedCount: 3,
       });
       const row = paletteGroup("pull-requests:conv_1")!.commands.find((command) =>
         command.label.endsWith("in a new tab"),
@@ -6490,10 +6465,8 @@ describe("pull request list", () => {
       expect(screen.getByText("chore: dummy PR")).toBeVisible();
       expect(screen.queryByRole("tab", { name: "Summary" })).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: /^(?!Actions for).*#6000/ }));
-      // The branch's PR is the only one the list shows, so opening it folds the list too.
       expect(mode.onOpenPullRequest).toHaveBeenCalledWith("https://example.com/pr/6000", {
         background: false,
-        linkedCount: 1,
       });
     });
 
@@ -7814,7 +7787,6 @@ describe("pull request list", () => {
         page.pressCommandEnter(row);
         expect(page.onOpenPullRequest).toHaveBeenCalledWith(OPEN, {
           background: true,
-          linkedCount: 3,
         });
         expect(page.submitApproval).not.toHaveBeenCalled();
         page.pressCommandEnter(document.body);

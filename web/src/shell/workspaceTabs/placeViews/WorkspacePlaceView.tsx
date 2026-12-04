@@ -81,6 +81,8 @@ export interface PlaceViewFileSettings {
 
 export interface WorkspacePlaceViewProps {
   conversationId: string;
+  /** The tab showing this place. */
+  tabId: string;
   place: FilesPlace | ChangesPlace | PullRequestPlace;
   /** How the tab last landed on `place`, by a step, a link or an open. */
   landing?: TabLanding;

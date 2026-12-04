@@ -1469,6 +1469,7 @@ function WorkspaceTabsPanelImpl({
           <PaletteCommandScope enabled={ownsKeyboard}>
             <WorkspacePlaceView
               conversationId={conversationId}
+              tabId={tab.id}
               place={place}
               filesTab={tab.role === "files"}
               active={active}

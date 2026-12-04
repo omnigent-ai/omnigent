@@ -149,6 +149,7 @@ function renderView(
     return (
       <WorkspacePlaceView
         conversationId="conv_1"
+        tabId="tab_1"
         place={place}
         filesTab={filesTab}
         active={active}
