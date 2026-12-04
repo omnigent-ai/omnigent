@@ -48,7 +48,9 @@ from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.session_pull_requests import parse_reports
 from omnigent.stores.session_pull_request_store import (
     FetchedState,
+    SessionPullRequests,
     SessionPullRequestStore,
+    StoredPullRequest,
 )
 from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
@@ -93,100 +95,127 @@ def _ticket(
 
 
 @pytest.mark.parametrize(
-    ("suffix", "invalid_url"),
+    ("url", "expected"),
     [
-        ("", None),
-        ("/files", None),
-        ("/commits?x=1#comment", None),
-        ("?x=1", None),
-        ("/", None),
-        pytest.param("", "https://[::1/team/repo/pull/7", id="authority-bracket"),
-        pytest.param("", "https://example.com:bad/team/repo/pull/7", id="authority-port"),
-        pytest.param("", "https://example.com:65536/team/repo/pull/7", id="authority-port-range"),
-        pytest.param("", URL + "oops", id="numeric-suffix"),
-        pytest.param("", URL + "oops/files?view=diff", id="numeric-suffix-subpath"),
-        pytest.param("", "https://github.com/team/repo/pull/7oops", id="github-numeric-suffix"),
-        pytest.param(
-            "", "https://gitlab.com/team/repo/-/merge_requests/7oops", id="gitlab-numeric-suffix"
-        ),
-        pytest.param(
-            "",
-            "https://dev.azure.com/team/project/_git/repo/pullrequest/7oops",
-            id="azure-numeric-suffix",
-        ),
-    ],
-)
-def test_urls_are_canonicalized_without_changing_repository_case(
-    suffix: str, invalid_url: str | None
-) -> None:
-    if invalid_url is not None:
-        with pytest.raises(BetaStoreError):
-            canonical_pr_url(invalid_url)
-        return
-    nested = [
-        "https://gitlab.com/Team/Space/pull/42/Repo/-/merge_requests/7",
-        "https://gitlab.com/Team/Space/pull/42/Other/-/merge_requests/9",
-    ]
-    gitlab_suffix = "/diffs" if suffix == "/files" else suffix
-    assert [canonical_pr_url(url + gitlab_suffix) for url in nested] == [
-        url.lower() for url in nested
-    ]
-    assert pr_key(nested[0] + gitlab_suffix) != pr_key(nested[1] + gitlab_suffix)
-    unconfigured = [url.replace("gitlab.com", "code.example.com") for url in nested]
-    assert [canonical_pr_url(url + suffix) for url in unconfigured] == unconfigured
-    assert [canonical_pr_url(url + "/diffs") for url in unconfigured] == unconfigured
-    assert pr_key(unconfigured[0] + suffix) != pr_key(unconfigured[1] + suffix)
-    for url in unconfigured:
-        with pytest.raises(BetaStoreError):
-            canonical_pr_url(url + "oops/diffs")
-    for url, output_url, canonical in [
-        (
-            "https://github.com:443/Team/Repo/pull/7",
-            "https://github.com/team/repo/pull/7",
-            "https://github.com/team/repo/pull/7",
-        ),
-        (
-            "https://github.com/team/repo/pull/7",
-            "https://github.com:443/Team/Repo/pull/7",
-            "https://github.com/team/repo/pull/7",
-        ),
+        ("HTTPS://EXAMPLE.COM/team/repo/pull/7", URL),
+        (URL + "/files", URL),
+        (URL + "/commits?x=1#comment", URL),
+        (URL + "?x=1", URL),
+        (URL + "/", URL),
+        ("HTTPS://EXAMPLE.COM/Team/Repo/pull/7", "https://example.com/Team/Repo/pull/7"),
+        ("https://example.com/Team/Repo/pull/7/files", "https://example.com/Team/Repo/pull/7"),
+        ("https://github.com:443/Team/Repo/pull/7", "https://github.com/team/repo/pull/7"),
+        ("https://github.com/Team/Repo/pull/7", "https://github.com/team/repo/pull/7"),
+        ("https://github.com:443/O/R/pull/7/files", "https://github.com/o/r/pull/7"),
         (
             "https://gitlab.com/Team/Repo/-/merge_requests/7",
             "https://gitlab.com/team/repo/-/merge_requests/7",
+        ),
+        (
+            "https://gitlab.com/Team/Repo/-/merge_requests/7/files",
             "https://gitlab.com/team/repo/-/merge_requests/7",
         ),
         (
             "https://dev.azure.com/Team/Project/_git/Repo/pullrequest/7",
             "https://dev.azure.com/team/project/_git/repo/pullrequest/7",
+        ),
+        (
+            "https://dev.azure.com/Team/Project/_git/Repo/pullrequest/7/files",
             "https://dev.azure.com/team/project/_git/repo/pullrequest/7",
         ),
-    ]:
-        assert canonical_pr_url(url + suffix) == canonical
-        assert canonical_pr_url(output_url + suffix) == canonical
-        assert pr_key(url + suffix) == pr_key(output_url + suffix) == pr_key(canonical)
-    assert canonical_pr_url("HTTPS://EXAMPLE.COM/team/repo/pull/7" + suffix) == URL
-    assert pr_key(URL + suffix) == pr_key(URL)
+        ("http://example.com:80/Team/Repo/pull/7", "http://example.com/Team/Repo/pull/7"),
+        ("https://example.com:8443/Team/Repo/pull/7", "https://example.com:8443/Team/Repo/pull/7"),
+        ("https://[::1]:443/Team/Repo/pull/7", "https://[::1]/Team/Repo/pull/7"),
+        ("https://[::1]:8443/Team/Repo/pull/7", "https://[::1]:8443/Team/Repo/pull/7"),
+        (
+            "https://gitlab.com/Team/Space/pull/42/Repo/-/merge_requests/7",
+            "https://gitlab.com/team/space/pull/42/repo/-/merge_requests/7",
+        ),
+        (
+            "https://gitlab.com/Team/Space/pull/42/Other/-/merge_requests/9",
+            "https://gitlab.com/team/space/pull/42/other/-/merge_requests/9",
+        ),
+        (
+            "https://gitlab.com/Team/Space/pull/42/Repo/-/merge_requests/7/diffs",
+            "https://gitlab.com/team/space/pull/42/repo/-/merge_requests/7",
+        ),
+        (
+            "https://gitlab.com/Team/Space/pull/42/Other/-/merge_requests/9/commits?x=1#comment",
+            "https://gitlab.com/team/space/pull/42/other/-/merge_requests/9",
+        ),
+        (
+            "https://code.example.com/Team/Space/pull/42/Repo/-/merge_requests/7",
+            "https://code.example.com/Team/Space/pull/42/Repo/-/merge_requests/7",
+        ),
+        (
+            "https://code.example.com/Team/Space/pull/42/Other/-/merge_requests/9",
+            "https://code.example.com/Team/Space/pull/42/Other/-/merge_requests/9",
+        ),
+        (
+            "https://code.example.com/Team/Space/pull/42/Repo/-/merge_requests/7/files",
+            "https://code.example.com/Team/Space/pull/42/Repo/-/merge_requests/7",
+        ),
+        (
+            "https://code.example.com/Team/Space/pull/42/Other/-/merge_requests/9/diffs",
+            "https://code.example.com/Team/Space/pull/42/Other/-/merge_requests/9",
+        ),
+        (
+            "https://code.example.com/Team/Space/pull/42/Repo/-/merge_requests/7/commits?x=1#comment",
+            "https://code.example.com/Team/Space/pull/42/Repo/-/merge_requests/7",
+        ),
+    ],
+)
+def test_urls_are_canonicalized_without_changing_repository_case(url: str, expected: str) -> None:
+    assert canonical_pr_url(url) == expected
+
+
+@pytest.mark.parametrize(
+    "invalid_url",
+    [
+        pytest.param("https://[::1/team/repo/pull/7", id="authority-bracket"),
+        pytest.param("https://example.com:bad/team/repo/pull/7", id="authority-port"),
+        pytest.param("https://example.com:65536/team/repo/pull/7", id="authority-port-range"),
+        pytest.param(URL + "oops", id="numeric-suffix"),
+        pytest.param(URL + "oops/files?view=diff", id="numeric-suffix-subpath"),
+        pytest.param("https://github.com/team/repo/pull/7oops", id="github-numeric-suffix"),
+        pytest.param(
+            "https://gitlab.com/team/repo/-/merge_requests/7oops", id="gitlab-numeric-suffix"
+        ),
+        pytest.param(
+            "https://dev.azure.com/team/project/_git/repo/pullrequest/7oops",
+            id="azure-numeric-suffix",
+        ),
+        pytest.param(
+            "https://code.example.com/Team/Space/pull/42/Repo/-/merge_requests/7oops/diffs",
+            id="unconfigured-first-numeric-suffix",
+        ),
+        pytest.param(
+            "https://code.example.com/Team/Space/pull/42/Other/-/merge_requests/9oops/diffs",
+            id="unconfigured-second-numeric-suffix",
+        ),
+    ],
+)
+def test_invalid_pr_urls_are_rejected(invalid_url: str) -> None:
+    with pytest.raises(BetaStoreError):
+        canonical_pr_url(invalid_url)
+
+
+def test_pr_keys_preserve_canonical_identity_and_distinct_namespaces() -> None:
     assert len(pr_key(URL)) == 32
-    mixed_case = "https://example.com/Team/Repo/pull/7"
-    assert canonical_pr_url("HTTPS://EXAMPLE.COM/Team/Repo/pull/7" + suffix) == mixed_case
-    assert pr_key(mixed_case + suffix) == pr_key(mixed_case) != pr_key(URL)
-    assert canonical_pr_url("https://github.com:443/O/R/pull/7" + suffix) == (
-        "https://github.com/o/r/pull/7"
+    assert pr_key(URL + "/files") == pr_key(URL)
+    assert pr_key("https://example.com/Team/Repo/pull/7") != pr_key(URL)
+    assert pr_key("https://github.com:443/O/R/pull/7") == pr_key("https://github.com/o/r/pull/7")
+    assert pr_key("https://gitlab.com/Team/Repo/-/merge_requests/7") == pr_key(
+        "https://gitlab.com/team/repo/-/merge_requests/7"
     )
-    assert pr_key("https://github.com:443/O/R/pull/7" + suffix) == pr_key(
-        "https://github.com/o/r/pull/7"
+    assert pr_key("https://dev.azure.com/Team/Project/_git/Repo/pullrequest/7") == pr_key(
+        "https://dev.azure.com/team/project/_git/repo/pullrequest/7"
     )
-    assert canonical_pr_url("http://example.com:80/Team/Repo/pull/7" + suffix) == (
-        "http://example.com/Team/Repo/pull/7"
+    assert pr_key("https://gitlab.com/Team/Space/pull/42/Repo/-/merge_requests/7") != pr_key(
+        "https://gitlab.com/Team/Space/pull/42/Other/-/merge_requests/9"
     )
-    assert canonical_pr_url("https://example.com:8443/Team/Repo/pull/7" + suffix) == (
-        "https://example.com:8443/Team/Repo/pull/7"
-    )
-    assert canonical_pr_url("https://[::1]:443/Team/Repo/pull/7" + suffix) == (
-        "https://[::1]/Team/Repo/pull/7"
-    )
-    assert canonical_pr_url("https://[::1]:8443/Team/Repo/pull/7" + suffix) == (
-        "https://[::1]:8443/Team/Repo/pull/7"
+    assert pr_key("https://code.example.com/Team/Space/pull/42/Repo/-/merge_requests/7") != pr_key(
+        "https://code.example.com/Team/Space/pull/42/Other/-/merge_requests/9"
     )
 
 
@@ -234,6 +263,21 @@ def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
     assert [doc.key for doc in runtime.beta.list_docs(project, "merged_prs").items] == [
         pr_key(canonical)
     ]
+
+
+def test_equal_rank_session_claims_use_time_then_id_in_either_order() -> None:
+    source = StoredPullRequest(
+        URL, "github", "example.com", "team/repo", 7, "created", 10, 30, state="MERGED"
+    )
+    claims = [
+        ("1" * 32, SessionPullRequests([replace(source, first_seen_at=20)], synced=True)),
+        ("3" * 32, SessionPullRequests([source], synced=True)),
+        ("2" * 32, SessionPullRequests([source], synced=True)),
+    ]
+    for ordered in (claims, list(reversed(claims))):
+        items = pr_metrics._session_items(dict(ordered), canonical_pr_url)
+        assert set(items) == {URL}
+        assert items[URL]["session_id"] == "2" * 32
 
 
 def test_undated_session_prs_stay_undated_and_other_projects_and_workspaces_do_not_count(
@@ -317,6 +361,9 @@ def test_refresh_replaces_stale_rows_and_keeps_a_marker(
     )
     stale = _ticket(runtime, project, URL + "8")
     assert refresh(runtime, entity)["count"] == 2
+    retained = runtime.beta.get_doc(project, "merged_prs", pr_key(URL))
+    stale_key = b"f" * 32
+    assert pr_key(URL).encode() < stale_key
     with get_or_create_engine(db_uri).begin() as connection:
         connection.execute(
             sa.update(SqlBetaFactoryDoc)
@@ -326,17 +373,37 @@ def test_refresh_replaces_stale_rows_and_keeps_a_marker(
                 SqlBetaFactoryDoc.kind == kinds.DOC_KINDS["merged_prs"].code,
                 SqlBetaFactoryDoc.doc_key == pr_key(URL + "8").encode(),
             )
-            .values(payload={"url": URL + "8"})
+            .values(doc_key=stale_key, payload={"url": URL + "8"})
         )
     tickets.update_ticket(
         runtime, FactoryCaller(None, entity, LEVEL_MANAGE), stale, stage_id="open"
     )
     _ticket(runtime, project, URL + "9")
     assert runtime.beta.list_docs(project, "merged_prs").unreadable == 1
-    assert refresh(runtime, entity)["complete"] is True
+    first = runtime.beta.list_docs(project, "merged_prs", limit=1)
+    assert first.raw_keys == (pr_key(URL).encode(),) and first.next_cursor
+    later = runtime.beta.list_docs(project, "merged_prs", after=first.next_cursor, limit=1)
+    assert later.raw_keys == (stale_key,) and later.unreadable == 1
+    assert later.next_cursor is None
+    with monkeypatch.context() as patch:
+        patch.setattr(pr_metrics, "PAGE_MAX", 1)
+        completed = refresh(runtime, entity)
+    assert completed["complete"] is True and completed["count"] == 2
     assert {doc.payload["url"] for doc in runtime.beta.list_docs(project, "merged_prs").items} == {
         URL,
         URL + "9",
+    }
+    assert runtime.beta.get_doc(project, "merged_prs", pr_key(URL)) == retained
+    physical = _docs(db_uri, project, kinds.DOC_KINDS["merged_prs"].code)
+    assert set(physical) == {pr_key(URL).encode(), pr_key(URL + "9").encode()}
+    assert stale_key not in physical
+    assert {
+        key: value[0]["n"]
+        for key, value in _docs(db_uri, project, kinds.COUNTER_KIND_CODE).items()
+    } == {
+        kinds.DOC_KINDS["merged_prs"].code.to_bytes(2, "big"): 2,
+        kinds.DOC_KINDS["merged_prs_refresh"].code.to_bytes(2, "big"): 1,
+        b"total": 3,
     }
 
 
