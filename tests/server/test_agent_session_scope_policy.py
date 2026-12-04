@@ -466,7 +466,12 @@ async def test_filing_and_rebinding_are_refused_after_read_scope(
         return {"type": "http.request", "body": json.dumps(patch).encode()}
 
     if status == 200:
-        await scope.dependency()(Request(state, receive))
+        request = Request(state, receive)
+        await scope.dependency()(request)
+        assert request.scope["agent_runner_confirmation"] == (
+            target_id,
+            sessions[target].runner_id,
+        )
     else:
         with pytest.raises(OmnigentError) as error:
             await scope.dependency()(Request(state, receive))
