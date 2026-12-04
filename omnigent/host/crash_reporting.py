@@ -197,10 +197,13 @@ def _uptime_s() -> float:
 
 def log_host_started() -> None:
     """Log the ``host_started`` lifecycle event."""
+    from omnigent.inner._proc import process_age_ms
+
     _logger.info(
         "host started (pid %d)",
         os.getpid(),
-        extra=_event(HOST_STARTED_EVENT),
+        # Exec-to-started time: interpreter start, imports and identity load.
+        extra=_event(HOST_STARTED_EVENT, process_age_ms=process_age_ms()),
     )
 
 
