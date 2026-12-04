@@ -242,9 +242,12 @@ async def deliver_turn(
             conv.id, event, user_id=user_id, headers=Headers(), first=False, automatic=automatic
         )
     except OmnigentError as exc:
-        # The id names a turn saved by an earlier try, before its text changed.
         if exc.code != ErrorCode.CONFLICT:
             raise
+        # A conflict can also mean the queue refused this input before saving it.
+        saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
+        if saved is None:
+            return None
     return True if await inputs.deliver_pending(app, conv.id) else None
 
 

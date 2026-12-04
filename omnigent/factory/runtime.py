@@ -802,6 +802,17 @@ class FactoryRuntime:
             return None
         return session
 
+    def notification_input_saved(self, project: Project, session_id: str, input_id: str) -> bool:
+        """Whether an expiring reservation already has an input in its owner's project."""
+        if self._sessions is None:
+            return False
+        session = self._sessions.get_conversation(session_id)
+        if session is None or parse_id(session.project_id) != parse_id(project.id):
+            return False
+        if self._session_owner is not None and self._session_owner(session) != project.user_id:
+            return False
+        return self._sessions.get_item(session_id, input_id) is not None
+
     def finish_identity_session_start(self, session_id: str) -> None:
         """Commit readiness only while this creator still owns its reservation."""
         if self._sessions is None or not self._sessions.replace_label_if(

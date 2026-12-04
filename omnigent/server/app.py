@@ -2738,7 +2738,13 @@ def create_app(
         # Recover pending events across replicas, with every scan gated on Factory.
         factory_notifications = (
             FactoryNotifications(
-                app.state.factory, deliver_factory_turn, owner_scope=factory_owner_scope
+                app.state.factory,
+                deliver_factory_turn,
+                owner_scope=factory_owner_scope,
+                batch_writes_enabled=lambda: deployment_gate_enabled(
+                    lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+                    "factory_digest_writes",
+                ),
             )
             if app.state.factory is not None
             else None
