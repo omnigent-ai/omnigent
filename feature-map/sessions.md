@@ -220,7 +220,11 @@ the header menu), and each place is a separate entry point.
   Viewer, Editor and Manager access; the server refuses levels its sharing mode
   disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
 - `factory-ticket-pull-requests`: a ticket lists the pull requests its comments
-  and edits added as outputs. Each stays a link and, once GitHub answers as the
+  and edits added as outputs. Editors can choose **Attach PR** in this section's
+  header, even when it is empty, enter a URL, then **Attach** or **Cancel**.
+  Enter attaches the PR; comment drafts and posting stay independent. A failed
+  attachment keeps its URL, including after reopening. PR activity entries open
+  readable repository/number links. Each PR stays a link and, once GitHub answers as the
   viewer's connected account or publicly, shows Draft, Open, Closed or Merged,
   plus merge conflicts and CI while open. Without a status the link stays
   plain; older servers show no section

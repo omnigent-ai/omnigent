@@ -113,6 +113,8 @@ function serve(
     if (path === TICKET && method === "GET") return [200, ticket(shown)];
     if (path === TICKET && method === "PATCH") return [200, ticket(shown)];
     if (path === `${TICKET}/events`) return [200, list([])];
+    if (path === `${TICKET}/pull-requests`) return [200, list([])];
+    if (path === `${TICKET}/pull-requests/status`) return [200, list([])];
     if (path === `${TICKET}/sessions`) return [200, list([])];
     if (path === `${TICKET}/seen`) return [200, { ticket_id: TICKET_ID, seen_position: 0 }];
     if (path === `${TICKET}/comments`) return [200, { ticket: ticket(shown), comment: {} }];
@@ -202,6 +204,7 @@ describe("Factory ticket details", () => {
     serve({});
     await renderPanel(false);
     const description = screen.getByTestId("factory-ticket-description");
+    expect(screen.queryByRole("button", { name: "Attach PR" })).not.toBeInTheDocument();
     expect(description.querySelector('[data-streamdown="strong"]')).toHaveTextContent("sign-in");
     fireEvent.click(screen.getByRole("button", { name: "Copy link to ticket" }));
     await waitFor(() => expect(mocks.copyText).toHaveBeenCalledTimes(1));
@@ -582,6 +585,153 @@ describe("Factory ticket details", () => {
     fireEvent.keyDown(box, { key: "Enter" });
     expect(writes(recorded, "POST", `${TICKET}/comments`)).toHaveLength(1);
   });
+
+  it("attaches from the empty PR section, keeps a rejected URL across reopening and leaves comments independent", async () => {
+    let refused = true;
+    let urls: string[] = [];
+    const canonical = "https://github.com/example/repo/pull/7";
+    const recorded = serve({}, (method, path) => {
+      if (method === "GET" && path === `${TICKET}/pull-requests`) {
+        return [200, list(urls.map((url) => ({ url })))];
+      }
+      if (method === "PATCH" && path === TICKET) {
+        if (refused)
+          return [
+            400,
+            { error: { code: "invalid_input", message: "Check the pull request URL." } },
+          ];
+        urls = [canonical];
+        return [200, ticket()];
+      }
+      return undefined;
+    });
+    const client = await renderPanel(true);
+    const comment = screen.getByRole("textbox", { name: "Comment" });
+    fireEvent.change(comment, { target: { value: "Unsent comment" } });
+    const section = await screen.findByRole("region", { name: "Pull requests" });
+    expect(section).toHaveTextContent("No pull requests attached.");
+    fireEvent.click(within(section).getByRole("button", { name: "Attach PR" }));
+    const input = within(section).getByRole("textbox", { name: "Pull request URL" });
+    fireEvent.change(input, { target: { value: "https://example.test/not-a-pr" } });
+    fireEvent.click(within(section).getByRole("button", { name: "Attach" }));
+    expect(await within(section).findByRole("alert")).toHaveTextContent(
+      "Check the pull request URL.",
+    );
+    cleanup();
+    await renderPanel(true, client);
+    const reopened = await screen.findByRole("region", { name: "Pull requests" });
+    const restored = within(reopened).getByRole("textbox", { name: "Pull request URL" });
+    expect(restored).toHaveValue("https://example.test/not-a-pr");
+    expect(within(reopened).getByRole("alert")).toHaveTextContent("Check the pull request URL.");
+    expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("Unsent comment");
+    const url = `${canonical}/files?view=1#diff`;
+    fireEvent.change(restored, { target: { value: ` ${url} ` } });
+    refused = false;
+    fireEvent.keyDown(restored, { key: "Enter" });
+    await waitFor(() => expect(within(reopened).queryByRole("form")).not.toBeInTheDocument());
+    expect(await within(reopened).findByRole("link", { name: /example\/repo #7/ })).toHaveAttribute(
+      "href",
+      canonical,
+    );
+    expect(writes(recorded, "PATCH", TICKET)).toEqual([
+      { outputs: [{ type: "pull_request", url: "https://example.test/not-a-pr" }] },
+      { outputs: [{ type: "pull_request", url }] },
+    ]);
+    // An already listed URL still goes to the server, which owns deduplication.
+    fireEvent.click(within(reopened).getByRole("button", { name: "Attach PR" }));
+    fireEvent.change(within(reopened).getByRole("textbox"), { target: { value: canonical } });
+    fireEvent.click(within(reopened).getByRole("button", { name: "Attach" }));
+    await waitFor(() => expect(within(reopened).queryByRole("form")).not.toBeInTheDocument());
+    expect(within(reopened).getAllByRole("link")).toHaveLength(1);
+    expect(writes(recorded, "PATCH", TICKET)).toHaveLength(3);
+    expect(writes(recorded, "POST", `${TICKET}/comments`)).toEqual([]);
+    const keptComment = screen.getByRole("textbox", { name: "Comment" });
+    expect(keptComment).toHaveValue("Unsent comment");
+    fireEvent.keyDown(keptComment, { key: "Enter", ctrlKey: true });
+    await waitFor(() =>
+      expect(writes(recorded, "POST", `${TICKET}/comments`)).toEqual([{ text: "Unsent comment" }]),
+    );
+  });
+
+  it("guards an attachment across remount and keeps its late error and URL without changing newer comment text", async () => {
+    let finish!: (reply: Reply) => void;
+    let defer = true;
+    const recorded = serve({}, (method, path) =>
+      method === "PATCH" && path === TICKET && defer
+        ? new Promise<Reply>((resolve) => {
+            finish = resolve;
+          })
+        : undefined,
+    );
+    const client = await renderPanel(true);
+    const section = await screen.findByRole("region", { name: "Pull requests" });
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "A thought" },
+    });
+    fireEvent.click(within(section).getByRole("button", { name: "Attach PR" }));
+    const url = "https://github.com/example/repo/pull/7";
+    fireEvent.change(within(section).getByRole("textbox"), { target: { value: url } });
+    fireEvent.click(within(section).getByRole("button", { name: "Attach" }));
+    await waitFor(() => expect(writes(recorded, "PATCH", TICKET)).toHaveLength(1));
+    cleanup();
+    await renderPanel(true, client);
+    const reopened = await screen.findByRole("region", { name: "Pull requests" });
+    expect(within(reopened).getByRole("textbox")).toHaveValue(url);
+    expect(within(reopened).getByRole("textbox")).toHaveAttribute("readonly");
+    expect(within(reopened).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(within(reopened).getByRole("button", { name: "Attaching…" })).toBeDisabled();
+    fireEvent.submit(within(reopened).getByRole("form"));
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "A newer thought" },
+    });
+    await act(async () => {
+      finish([500, { error: { message: "Try later" } }]);
+    });
+    expect(await within(reopened).findByRole("alert")).toHaveTextContent("Try later");
+    expect(within(reopened).getByRole("textbox")).toHaveValue(url);
+    expect(writes(recorded, "PATCH", TICKET)).toHaveLength(1);
+    defer = false;
+    fireEvent.click(within(reopened).getByRole("button", { name: "Attach" }));
+    await waitFor(() => expect(within(reopened).queryByRole("form")).not.toBeInTheDocument());
+    expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("A newer thought");
+    expect(writes(recorded, "PATCH", TICKET)).toEqual([
+      { outputs: [{ type: "pull_request", url }] },
+      { outputs: [{ type: "pull_request", url }] },
+    ]);
+    expect(writes(recorded, "POST", `${TICKET}/comments`)).toEqual([]);
+  });
+
+  it.each([false, true])(
+    "returns focus after deferred attachment unless it moved to the comment (%s)",
+    async (moved) => {
+      let finish!: (reply: Reply) => void;
+      serve({}, (method, path) =>
+        method === "PATCH" && path === TICKET
+          ? new Promise<Reply>((resolve) => {
+              finish = resolve;
+            })
+          : undefined,
+      );
+      await renderPanel(true);
+      const comment = screen.getByRole("textbox", { name: "Comment" });
+      fireEvent.change(comment, { target: { value: "Unposted thought" } });
+      const section = await screen.findByRole("region", { name: "Pull requests" });
+      const trigger = within(section).getByRole("button", { name: "Attach PR" });
+      fireEvent.click(trigger);
+      const input = within(section).getByRole("textbox");
+      fireEvent.change(input, { target: { value: "https://github.com/example/repo/pull/7" } });
+      input.focus();
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(await within(section).findByRole("button", { name: "Attaching…" })).toBeDisabled();
+      if (moved) comment.focus();
+      await act(async () => {
+        finish([200, ticket()]);
+      });
+      await waitFor(() => expect(within(section).queryByRole("form")).not.toBeInTheDocument());
+      await waitFor(() => expect(moved ? comment : trigger).toHaveFocus());
+      expect(comment).toHaveValue("Unposted thought");
+    },
+  );
 
   it("suggests the project's roles after @, and picks one with Enter", async () => {
     serve({});
