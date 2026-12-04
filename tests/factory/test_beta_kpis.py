@@ -179,6 +179,10 @@ def test_concurrent_first_saves_cannot_replace_the_winning_revision(
     pause_at: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if runtime.beta._engine.dialect.name == "sqlite" and pause_at == "revision":
+        pytest.skip(
+            "SQLite serializes writers; both pause values run the same concurrent-start case"
+        )
     identity_id = (
         runtime.identities.create_identity(project, actor_user_id=OWNER, name="Builder").id
         if role
@@ -190,7 +194,7 @@ def test_concurrent_first_saves_cannot_replace_the_winning_revision(
     engine = runtime.beta._engine
     controlled = engine.dialect.name in {"postgresql", "mysql"}
     if engine.dialect.name == "mysql":
-        # This store alone uses READ COMMITTED so a missing head holds no gap lock.
+        # Use READ COMMITTED so the deliberate pause doesn't keep a missing-head gap lock.
         engine.update_execution_options(isolation_level="READ COMMITTED")
     first_thread: int | None = None
     original = runtime.beta._upsert
@@ -596,6 +600,27 @@ def test_closed_gate_runs_no_beta_statements_or_rebuild_event_reads(
     [
         {"kpis": [DEFINITION] * 7},
         {"kpis": [DEFINITION, DEFINITION]},
+        pytest.param(
+            {"kpis": [DEFINITION, {**DEFINITION, "name": "  WEEKLY \t deliveries "}]},
+            id="normalized-name-collision",
+        ),
+        pytest.param(
+            {"kpis": [{**DEFINITION, "not_measured_reason": "Waiting for data"}]},
+            id="measured-with-unmeasured-reason",
+        ),
+        pytest.param(
+            {
+                "kpis": [
+                    {
+                        **DEFINITION,
+                        "metric": "none",
+                        "not_measured_reason": "Waiting for data",
+                        "direction": None,
+                    }
+                ]
+            },
+            id="unmeasured-target-without-direction",
+        ),
         {"kpis": [{**DEFINITION, "name": " "}]},
         {"kpis": [{**DEFINITION, "target": -1}]},
         {"kpis": [{**DEFINITION, "target": float("inf")}]},
