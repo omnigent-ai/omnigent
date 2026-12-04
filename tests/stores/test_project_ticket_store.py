@@ -1971,6 +1971,45 @@ def test_unseen_counts_reread_only_what_changed_and_match_a_fresh_count(board, m
     assert counts("bob") == {busy["id"]: 1, quiet["id"]: 0}
 
 
+def test_a_comment_committed_mid_read_is_counted_once(board, db_uri, monkeypatch):
+    """A comment landing between the stamp read and the comment read isn't counted twice."""
+    from omnigent.stores import project_ticket_store as store_module
+
+    tickets, projects, project = board
+    projects.add_share(project.id, "bob", user_id="alice")
+    person = TicketActor("bob")
+    ticket = tickets.create(project.id, CreateTicket(title="Busy"), person)
+    tickets.comment(project.id, ticket["id"], CommentOnTicket(text="first"), person)
+    ids = [ticket["id"]]
+    assert (
+        tickets.unseen_activity(project.id, ids, user_id="alice")[ticket["id"]][
+            "new_comment_count"
+        ]
+        == 1
+    )
+    tickets.comment(project.id, ticket["id"], CommentOnTicket(text="second"), person)
+    other_writer = ProjectTicketStore(db_uri)
+    real = ProjectTicketStore._kept_unseen_counts
+    landed: list[bool] = []
+
+    def commit_mid_read(*args):
+        if not landed:
+            landed.append(True)
+            other_writer.comment(project.id, ticket["id"], CommentOnTicket(text="mid"), person)
+        return real(*args)
+
+    monkeypatch.setattr(ProjectTicketStore, "_kept_unseen_counts", staticmethod(commit_mid_read))
+    first = tickets.unseen_activity(project.id, ids, user_id="alice")[ticket["id"]]
+    following = tickets.unseen_activity(project.id, ids, user_id="alice")[ticket["id"]]
+    store_module._unseen_counts.clear()
+    fresh = tickets.unseen_activity(project.id, ids, user_id="alice")[ticket["id"]]
+    assert landed == [True]
+    # The read that raced the comment counts up to its stamp; the next one adds it once.
+    assert first["new_comment_count"] == 2
+    assert following == fresh
+    assert fresh["new_comment_count"] == 3
+
+
 def test_only_a_comments_own_audience_is_kept_not_the_author_fallback():
     """Comments without an audience of their own are judged by author on every read."""
     from omnigent.stores import project_ticket_store as store_module

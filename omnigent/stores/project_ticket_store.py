@@ -3503,17 +3503,23 @@ class ProjectTicketStore:
 
             # Only human-facing comments count; stage, label and other edits are routine.
             # Who a comment is for lives in its payload, so agent notes are filtered here.
-            comments = session.execute(
-                select(
-                    event.id,
-                    event.ticket_id,
-                    event.position,
-                    event.session_id,
-                    event.agent_id,
-                )
-                .outerjoin(read, seen_marker)
-                .where(unseen, event.kind.in_(NEW_COMMENT_KINDS))
-            ).all()
+            # Each ticket counts only up to its stamp: a comment committed since the stamp
+            # was read is left for the next read, which takes it as the ticket having grown.
+            comments = [
+                row
+                for row in session.execute(
+                    select(
+                        event.id,
+                        event.ticket_id,
+                        event.position,
+                        event.session_id,
+                        event.agent_id,
+                    )
+                    .outerjoin(read, seen_marker)
+                    .where(unseen, event.kind.in_(NEW_COMMENT_KINDS))
+                ).all()
+                if row.position < stamps[row.ticket_id][0]
+            ]
             stated = self._stated_audiences(session, project, [row.id for row in comments])
             rows = [
                 (
