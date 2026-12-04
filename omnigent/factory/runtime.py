@@ -1305,23 +1305,39 @@ class FactoryRuntime:
         or project opt-in is turned off, so deletion leaves no core rows behind.
         Beta documents and events are removed by retention outside this request.
         Queue storage needs deleted-project cleanup before a production consumer is enabled.
+        External providers still receive their post-commit notification when
+        Factory tables are unavailable; the SQL provider's callback is skipped.
 
         :returns: ``False`` without mutations when tickets remain, so the
             caller must keep the project row and try again; otherwise ``True``.
         """
-        if not self.tables_ready() or FACTORY_CONFIG_KEY not in project.config:
+        if FACTORY_CONFIG_KEY not in project.config:
             return True
-        if self.tickets.count_project_tickets(project.id, limit=1):
+        tables_ready = self.tables_ready()
+        if tables_ready and self.tickets.count_project_tickets(project.id, limit=1):
             return False
         try:
-            self.identities.delete_project_identities(project.id)
-            self.seen.delete_project(
-                project.id, self.project_cleanup_users(project) if user_ids is None else user_ids
-            )
+            if tables_ready:
+                self.identities.delete_project_identities(project.id)
+                self.seen.delete_project(
+                    project.id,
+                    self.project_cleanup_users(project) if user_ids is None else user_ids,
+                )
         finally:
             self._remember(project.id, None)
-            self._access_provider.on_project_deleted(project)
+            self._notify_project_deleted(project, tables_ready=tables_ready)
         return True
+
+    def _notify_project_deleted(self, project: Project, *, tables_ready: bool) -> None:
+        """Notify external providers even when SQL cleanup is unavailable."""
+        from omnigent.factory.share_provider import SqlProjectShareProvider
+        from omnigent.factory.sharing_policy import SharingPolicyProvider
+
+        provider = self._access_provider
+        while isinstance(provider, SharingPolicyProvider):
+            provider = provider.inner
+        if tables_ready or not isinstance(provider, SqlProjectShareProvider):
+            self._access_provider.on_project_deleted(project)
 
     def _delete_project_files(self, project_id: str) -> bool:
         """Delete the project's files in bounded batches; ``False`` while some remain."""

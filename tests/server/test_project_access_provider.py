@@ -58,7 +58,6 @@ _PROVIDER_METHODS = (
     "session_levels",
     "on_project_created",
     "on_project_deleted",
-    "cleanup_project_grants",
 )
 
 
@@ -190,7 +189,7 @@ def _recording(name: str) -> Callable[..., Any]:
     return method
 
 
-for _name in _PROVIDER_METHODS:
+for _name in (*_PROVIDER_METHODS, "cleanup_project_grants"):
     setattr(_RecordingProvider, _name, _recording(_name))
 
 
@@ -248,7 +247,7 @@ def test_project_delete_uses_the_registered_provider_with_factory_off(
         )
     with recorded_statements(engines=[projects._engine]) as statements:
         assert projects.delete(project.id, user_id=ALICE)
-    assert statements and not any("project_shares" in sql for sql in statements)
+    assert any("project_shares" in sql for sql in statements)
     assert provider.calls == ["cleanup_project_grants"]
 
 
@@ -278,7 +277,7 @@ async def test_structural_provider_without_cleanup_supports_project_delete(
                 )
         assert response.status_code == 200, response.text
         assert projects.get(project.id, user_id=ALICE) is None
-        assert statements and not any("project_shares" in sql for sql in statements)
+        assert any("project_shares" in sql for sql in statements)
     finally:
         app.state.factory.close()
 

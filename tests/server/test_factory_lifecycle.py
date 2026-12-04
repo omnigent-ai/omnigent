@@ -67,7 +67,8 @@ def _app(db_uri: str, tmp_path: Path, features: str, **overrides: Any) -> FastAP
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
         project_store=overrides.pop("project_store", None) or SqlAlchemyProjectStore(db_uri),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
-        project_access_provider=SqlProjectShareProvider(db_uri),
+        project_access_provider=overrides.pop("project_access_provider", None)
+        or SqlProjectShareProvider(db_uri),
         **overrides,
     )
 
@@ -175,7 +176,11 @@ async def test_default_project_delete_keeps_its_statements(client_for: Any, db_u
 @pytest.mark.parametrize("features", ["", "factory"], ids=["flag-off", "flag-on"])
 @pytest.mark.parametrize("initially_ready", [False, True])
 async def test_project_delete_reads_table_readiness_once(
-    client_for: Any, db_uri: str, features: str, initially_ready: bool
+    client_for: Any,
+    db_uri: str,
+    features: str,
+    initially_ready: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     reads: list[bool] = []
 
@@ -185,7 +190,15 @@ async def test_project_delete_reads_table_readiness_once(
         return value
 
     projects = SqlAlchemyProjectStore(db_uri, factory_tables_ready=ready)
-    app, client = client_for(features, project_store=projects)
+    provider = DefaultProjectAccessProvider()
+    notified: list[str] = []
+
+    def on_deleted(project: Project) -> None:
+        assert projects.get(project.id, user_id=None) is None
+        notified.append(project.id)
+
+    monkeypatch.setattr(provider, "on_project_deleted", on_deleted)
+    app, client = client_for(features, project_store=projects, project_access_provider=provider)
     project_id = await _create_project(client)
     engine = get_or_create_engine(db_uri)
     with engine.begin() as connection:
@@ -197,6 +210,7 @@ async def test_project_delete_reads_table_readiness_once(
     with recorded_statements(engines=[engine]) as statements:
         response = await client.delete(f"/v1/projects/{project_id}")
     assert response.status_code == 200, response.text
+    assert notified == [project_id]
     assert reads == [initially_ready]
     assert statements
     tables = {
@@ -212,8 +226,9 @@ async def test_project_delete_reads_table_readiness_once(
     assert projects.factory_tables_ready() is not initially_ready
 
 
+@pytest.mark.parametrize("wrapped_provider", [False, True])
 def test_direct_project_cleanup_skips_unready_tables(
-    runtime_init: None, db_uri: str, tmp_path: Path
+    runtime_init: None, db_uri: str, tmp_path: Path, wrapped_provider: bool
 ) -> None:
     projects = SqlAlchemyProjectStore(db_uri, factory_tables_ready=lambda: False)
     app = _app(db_uri, tmp_path, "factory", project_store=projects)
@@ -221,6 +236,8 @@ def test_direct_project_cleanup_skips_unready_tables(
         id=uuid.uuid4().hex, name="Cleanup", user_id=None, created_at=0, config={"factory": {}}
     )
     factory = app.state.factory
+    if not wrapped_provider:
+        factory._access_provider = factory._access_provider.inner
     try:
         with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
             assert factory.project_cleanup_users(project) == [RESERVED_USER_LOCAL]
@@ -382,7 +399,14 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
     external_provider: bool,
 ) -> None:
     monkeypatch.setattr(runtime_module, "PROJECT_DELETE_MAX_BATCHES", 1)
-    app, client = client_for("factory")
+    _app, client = client_for(
+        "factory",
+        **(
+            {"project_access_provider": DefaultProjectAccessProvider()}
+            if external_provider
+            else {}
+        ),
+    )
     project_id = await _create_project(client)
     _seed(db_uri, project_id, namespace="on")
     if residual_shares:
@@ -400,9 +424,26 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
                     for index in range(residual_shares - 1)
                 ],
             )
-    if external_provider:
-        # A supported provider change leaves grants from the former SQL provider.
-        monkeypatch.setattr(app.state.factory, "_access_provider", DefaultProjectAccessProvider())
+    # A registered external provider must also drain state left by the SQL provider.
+    with get_or_create_engine(db_uri).begin() as connection:
+        members = connection.scalars(
+            sa.select(SqlProjectShare.user_id).where(
+                SqlProjectShare.workspace_id == current_workspace_id(),
+                SqlProjectShare.project_id == project_id,
+            )
+        ).all()
+        connection.execute(
+            sa.insert(SqlPreference),
+            [
+                {
+                    "workspace_id": current_workspace_id(),
+                    "user_id": user,
+                    "key": seen_key(project_id),
+                    "value": "{}",
+                }
+                for user in members
+            ],
+        )
     tickets = SqlAlchemyProjectTicketStore(db_uri)
     for index in range(150):
         tickets.create_ticket(
@@ -424,6 +465,18 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
     if residual_shares >= 200:
         assert second.status_code == 409, second.text
         assert _factory_rows(db_uri, project_id)["project_shares"] == residual_shares - 200
+        with get_or_create_engine(db_uri).connect() as connection:
+            assert (
+                connection.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(SqlPreference)
+                    .where(
+                        SqlPreference.workspace_id == current_workspace_id(),
+                        SqlPreference.key == seen_key(project_id),
+                    )
+                )
+                == residual_shares - 200
+            )
         assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
         assert _factory_rows(db_uri, project_id)["project_identities"] == 0
         retried = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
@@ -438,6 +491,13 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
         for table, count in _factory_rows(db_uri, project_id).items()
         if table != "beta_factory_docs"
     )
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert not connection.scalars(
+            sa.select(SqlPreference.user_id).where(
+                SqlPreference.workspace_id == current_workspace_id(),
+                SqlPreference.key == seen_key(project_id),
+            )
+        ).all()
 
 
 class _PilotOnlyFlags(FeatureFlags):

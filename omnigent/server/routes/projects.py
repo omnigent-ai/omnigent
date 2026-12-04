@@ -299,13 +299,11 @@ def create_projects_router(
         await _require_private_source(request, user_id)
         with project_store.project_deletion_scope():
             factory = getattr(request.app.state, "factory", None)
-            if factory is not None and not factory.tables_ready():
-                factory = None
             project = None
             cleanup_users = None
             if factory is not None:
                 project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
-                if project is not None and "factory" in project.config:
+                if factory.tables_ready() and project is not None and "factory" in project.config:
                     remaining = await asyncio.to_thread(
                         factory.tickets.count_project_tickets, project.id, limit=1
                     )

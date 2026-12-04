@@ -404,6 +404,10 @@ class SqlAlchemyProjectStore(ProjectStore):
             if FACTORY_CONFIG_KEY in decode_config(row.config) and self.factory_tables_ready():
                 from omnigent.factory.identity_store import delete_project_identities_batch
                 from omnigent.factory.seen import seen_key
+                from omnigent.factory.share_provider import (
+                    DELETE_BATCH as SHARE_DELETE_BATCH,
+                )
+                from omnigent.factory.share_provider import delete_project_shares_batch
                 from omnigent.factory.ticket_store import DELETE_BATCH, count_project_tickets
 
                 remaining = count_project_tickets(session, project_id, limit=1)
@@ -418,12 +422,10 @@ class SqlAlchemyProjectStore(ProjectStore):
                         "Project identity cleanup is incomplete; try deleting it again",
                         code=ErrorCode.CONFLICT,
                     )
-                provider = self._access_provider
-                if provider is None:
-                    from omnigent.factory.share_provider import SqlProjectShareProvider
-
-                    provider = SqlProjectShareProvider(self.storage_location)
-                cleanup = getattr(provider, "cleanup_project_grants", None)
+                # Grants may remain from before the registered provider changed.
+                if delete_project_shares_batch(session, project_id) == SHARE_DELETE_BATCH:
+                    return None
+                cleanup = getattr(self._access_provider, "cleanup_project_grants", None)
                 if cleanup is not None and not cleanup(project_entity(row), session=session):
                     # Commit this batch before asking the caller to retry deletion.
                     return None

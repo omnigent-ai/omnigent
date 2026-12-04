@@ -364,10 +364,6 @@ class SqlProjectShareProvider:
     def on_project_created(self, project: Project) -> None:
         del project
 
-    def cleanup_project_grants(self, project: Project, *, session: Session) -> bool:
-        """Delete one batch using the project store's existing transaction."""
-        return delete_project_shares_batch(session, project.id) < DELETE_BATCH
-
     def on_project_deleted(self, project: Project) -> None:
         """Commit one batch of grant cleanup; ask the caller to retry a full batch."""
         deleted = run_write_transaction(
