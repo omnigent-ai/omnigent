@@ -3693,6 +3693,9 @@ describe("Factory board controls", () => {
           body: { stage_id: "merged" },
         }),
       );
+      // The drag showed the end lanes only while it lasted: Finished folds back as it was.
+      expect(await screen.findByTestId("factory-lane-finished")).toBeInTheDocument();
+      expect(screen.queryByRole("region", { name: "Merged" })).toBeNull();
       width.mockRestore();
     },
   );
