@@ -667,11 +667,22 @@ describe("Factory files", () => {
 
   it("keeps newly posted comments visible beyond loaded pages through edit, resolve and deletion", async () => {
     let saved = { ...comment, id: "new-comment", body: "Fresh comment" };
-    serve((path, init) => {
+    let finishEdit: (() => void) | undefined;
+    let delayEdit = true;
+    serve(async (path, init) => {
       if (path.endsWith("/comments"))
         return json(init?.method === "POST" ? saved : page([], "later"));
       if (path.endsWith("/comments/new-comment")) {
-        if (init?.method === "PATCH") saved = { ...saved, ...JSON.parse(init.body as string) };
+        if (init?.method === "PATCH") {
+          const changes = JSON.parse(init.body as string);
+          if (changes.body && delayEdit) {
+            await new Promise<void>((resolve) => {
+              finishEdit = resolve;
+            });
+            delayEdit = false;
+          }
+          saved = { ...saved, ...changes };
+        }
         return json(saved);
       }
       return undefined;
@@ -693,16 +704,25 @@ describe("Factory files", () => {
       target: { value: "Edited comment" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Save comment" }));
+    await waitFor(() => expect(finishEdit).toBeTypeOf("function"));
+    fireEvent.change(screen.getByLabelText("Edit file comment"), {
+      target: { value: "Newer comment draft" },
+    });
+    finishEdit!();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save comment" })).toBeEnabled());
+    expect(screen.getByLabelText("Edit file comment")).toHaveValue("Newer comment draft");
+    expect(saved.body).toBe("Edited comment");
+    fireEvent.click(screen.getByRole("button", { name: "Save comment" }));
     await waitFor(() => expect(screen.queryByLabelText("Edit file comment")).toBeNull());
-    expect(screen.getByText("Edited comment")).toBeInTheDocument();
+    expect(screen.getByText("Newer comment draft")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Resolve" }));
     expect(await screen.findByRole("button", { name: "Reopen" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Delete comment" }));
-    await waitFor(() => expect(screen.queryByText("Edited comment")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("Newer comment draft")).toBeNull());
     await client.invalidateQueries({
       queryKey: [...factoryKeys.file("project", "file"), "comments"],
     });
-    expect(screen.queryByText("Edited comment")).toBeNull();
+    expect(screen.queryByText("Newer comment draft")).toBeNull();
   });
 
   it("moves metadata without re-downloading unchanged content or refetching comments", async () => {

@@ -287,7 +287,7 @@ function FileBody({
         setBody((current) => (current === write.body ? "" : current));
         setSelection((current) => (current === write.selection ? null : current));
       }
-      if (write.kind === "edit") setEditingComment(null);
+      if (write.kind === "edit" && editedBody === write.body) setEditingComment(null);
       void client.invalidateQueries({ queryKey: key });
     },
   });
