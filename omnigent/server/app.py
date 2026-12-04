@@ -29,7 +29,7 @@ from sqlalchemy.exc import StatementError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
-from starlette.routing import Match, Mount, Route
+from starlette.routing import BaseRoute, Host, Match, Mount, Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from omnigent._platform import resolve_repo_symlink
@@ -986,9 +986,25 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
     route (or ``/v1/sessions`` list) resolves to a null session id. Returns
     ``("unmatched", "<unmatched>", None)`` when nothing matches.
     """
-    for route in request.app.router.routes:
+    routes = request.app.router.routes
+    scope = request.scope
+    # Matching reads only these, so one answer serves every request that shares them.
+    key = (scope.get("type"), scope.get("method"), scope.get("root_path", ""), scope.get("path"))
+    known = _audit_routes_known(request.app.router, routes)
+    if known is not None and (found := known.get(key)) is not None:
+        return found
+    resolved = _match_audit_route(routes, scope)
+    if known is not None:
+        if len(known) >= _AUDIT_ROUTE_MEMO_SIZE:
+            known.clear()
+        known[key] = resolved
+    return resolved
+
+
+def _match_audit_route(routes: list[BaseRoute], scope: Scope) -> tuple[str, str, str | None]:
+    for route in routes:
         try:
-            match, child_scope = route.matches(request.scope)
+            match, child_scope = route.matches(scope)
         except Exception:  # noqa: BLE001 — route matching must never fail a request
             continue
         if match is Match.FULL:
@@ -997,6 +1013,26 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
             session_id = child_scope.get("path_params", {}).get("session_id")
             return name, template, session_id
     return "unmatched", _UNMATCHED_ROUTE_TEMPLATE, None
+
+
+_AUDIT_ROUTE_MEMO_SIZE = 4096
+_AUDIT_ROUTE_MEMO_ATTR = "_omnigent_audit_route_memo"
+
+
+def _audit_routes_known(
+    router: Any, routes: list[BaseRoute]
+) -> dict[Any, tuple[str, str, str | None]] | None:
+    """The remembered answers for *router*'s current routes; ``None`` if they can't be kept.
+
+    A host route matches on a header, so a router with one isn't remembered.
+    """
+    version = (id(routes), len(routes))
+    memo = getattr(router, _AUDIT_ROUTE_MEMO_ATTR, None)
+    if memo is None or memo[0] != version:
+        known = None if any(isinstance(route, Host) for route in routes) else {}
+        memo = (version, known)
+        setattr(router, _AUDIT_ROUTE_MEMO_ATTR, memo)
+    return memo[1]
 
 
 def _emit_audit_event(
@@ -2376,6 +2412,10 @@ def create_app(
         install_default_executor(
             asyncio.get_running_loop(), getattr(conversation_store, "storage_location", None)
         )
+        # The server has configured logging by now; write its access log in batches.
+        from omnigent.server.access_log import flush_access_logs, install_batched_access_log
+
+        install_batched_access_log()
 
         # Initialise usage telemetry (fire-and-forget; no-op when disabled).
         from omnigent.telemetry import init_client as _init_telemetry
@@ -2732,6 +2772,7 @@ def create_app(
             # endpoint. Best-effort — individual close failures are logged
             # inside shutdown_all().
             await _mcp_pool.shutdown_all()
+            flush_access_logs()
 
     from omnigent.server.auth import AccountAuthorityMiddleware, UnifiedAuthProvider
 

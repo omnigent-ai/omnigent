@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from typing import Any
 
 import httpx
 import pytest
@@ -81,6 +82,45 @@ def test_resolve_audit_route_unmatched() -> None:
         "unmatched",
         "<unmatched>",
         None,
+    )
+
+
+def test_resolve_audit_route_remembers_answers_until_the_routes_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import omnigent.server.app as server_app
+
+    app = _app()
+    scanned: list[tuple[str, str]] = []
+    match = server_app._match_audit_route
+
+    def counted(routes: list[Any], scope: dict[str, Any]) -> tuple[str, str, str | None]:
+        scanned.append((scope["method"], scope["path"]))
+        return match(routes, scope)
+
+    monkeypatch.setattr(server_app, "_match_audit_route", counted)
+    session = ("get_session", "/v1/sessions/{session_id}", "abc123")
+    assert _resolve_audit_route(_request(app, "GET", "/v1/sessions/abc123")) == session
+    assert _resolve_audit_route(_request(app, "GET", "/v1/sessions/abc123")) == session
+    # Another method or path is its own answer.
+    unmatched = ("unmatched", "<unmatched>", None)
+    assert _resolve_audit_route(_request(app, "POST", "/v1/sessions/abc123")) == unmatched
+    assert _resolve_audit_route(_request(app, "GET", "/v1/sessions/def456"))[2] == "def456"
+    assert scanned == [
+        ("GET", "/v1/sessions/abc123"),
+        ("POST", "/v1/sessions/abc123"),
+        ("GET", "/v1/sessions/def456"),
+    ]
+
+    # A route added later is found.
+    @app.post("/v1/sessions/{session_id}")
+    def update_session(session_id: str) -> dict[str, str]:  # pragma: no cover - not called
+        return {}
+
+    assert _resolve_audit_route(_request(app, "POST", "/v1/sessions/abc123")) == (
+        "update_session",
+        "/v1/sessions/{session_id}",
+        "abc123",
     )
 
 

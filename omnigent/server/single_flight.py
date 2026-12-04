@@ -224,6 +224,8 @@ class _Kept:
     built_tick: int
     messages: list[Message]
     size: int
+    # Every request with this entry's key has these read keys, so they're worked out once.
+    read_keys: tuple[Any, ...]
 
 
 @dataclass
@@ -305,9 +307,9 @@ class PollSingleFlightMiddleware:
         scopes = _read_scopes(scope.get("path", ""), scope.get("query_string", b""))
         return (("viewer", _viewer(scope)), ("access",), *scopes)
 
-    def _fresh(self, kept: _Kept, scope: Scope) -> bool:
+    def _fresh(self, kept: _Kept) -> bool:
         return kept.expires_at > self._clock() and all(
-            self._bumped.get(key, (0, 0.0))[0] < kept.built_tick for key in self._read_keys(scope)
+            self._bumped.get(key, (0, 0.0))[0] < kept.built_tick for key in kept.read_keys
         )
 
     def _bump(self, scope: Scope) -> None:
@@ -343,7 +345,7 @@ class PollSingleFlightMiddleware:
         key = _flight_key(scope)
         kept = self._kept.get(key)
         if kept is not None:
-            if self._fresh(kept, scope):
+            if self._fresh(kept):
                 self._kept.move_to_end(key)
                 await self._replay(kept.messages, scope, send)
                 return
@@ -360,14 +362,19 @@ class PollSingleFlightMiddleware:
             self._kept_bytes -= kept.size
 
     def _keep(
-        self, key: tuple[Any, ...], built_tick: int, started_at: float, messages: list[Message]
+        self,
+        key: tuple[Any, ...],
+        built_tick: int,
+        started_at: float,
+        messages: list[Message],
+        read_keys: tuple[Any, ...],
     ) -> None:
         if not self._ttl_s:
             return
         size = sum(len(m.get("body", b"")) for m in messages)
         self._forget(key)
         # Expires a time limit after its read started, which keeps pruning safe.
-        self._kept[key] = _Kept(started_at + self._ttl_s, built_tick, messages, size)
+        self._kept[key] = _Kept(started_at + self._ttl_s, built_tick, messages, size, read_keys)
         self._kept_bytes += size
         while self._kept and (
             len(self._kept) > _MAX_CACHE_ENTRIES or self._kept_bytes > _MAX_CACHE_BYTES
@@ -436,7 +443,7 @@ class PollSingleFlightMiddleware:
             if not flight.result.done():
                 flight.result.set_result(shared)
         if shared is not None:
-            self._keep(key, built_tick, started_at, shared)
+            self._keep(key, built_tick, started_at, shared, self._read_keys(scope))
             await self._replay(shared, scope, send)
         elif not streaming:
             for message in held:
