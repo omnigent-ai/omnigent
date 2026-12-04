@@ -10860,6 +10860,8 @@ async def _relay_runner_stream_once(
                         _rid = resp_obj.get("id")
                         if isinstance(_rid, str) and _rid:
                             current_response_id = _rid
+                            if _session_active_response_cache.get(session_id) != _rid:
+                                session_queue_stats.turn_started(session_id)
                             # Keep the turn identity across transport retries until final status.
                             _session_active_response_cache[session_id] = _rid
                         _model = resp_obj.get("model")

@@ -17,6 +17,8 @@ _logger = logging.getLogger(__name__)
 EVENT_QUEUE_CAP = 50_000
 INBOX_CAP = 1_000
 _dropped: dict[tuple[str, str], int] = {}
+# How many queues' drop counts are kept at once.
+_MAX_TRACKED = 1_024
 
 
 def bounded_put(
@@ -27,6 +29,9 @@ def bounded_put(
         with contextlib.suppress(asyncio.QueueEmpty):
             queue.get_nowait()
         key = (what, session_id or "")
+        if key not in _dropped and len(_dropped) >= _MAX_TRACKED:
+            # Keep the counts bounded: forget the longest-tracked queue.
+            del _dropped[next(iter(_dropped))]
         dropped = _dropped[key] = _dropped.get(key, 0) + 1
         if dropped == 1 or dropped % 1_000 == 0:
             _logger.warning(

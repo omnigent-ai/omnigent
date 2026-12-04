@@ -19,3 +19,15 @@ def test_a_full_queue_drops_its_oldest_item_and_warns(caplog: pytest.LogCaptureF
     assert warnings == [
         "Session sess-bounded's test queue is full at 3; dropped its oldest item (1 so far)"
     ]
+
+
+def test_drop_counts_stay_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.runner import bounded_queue
+
+    monkeypatch.setattr(bounded_queue, "_MAX_TRACKED", 2)
+    monkeypatch.setattr(bounded_queue, "_dropped", {})
+    for session in ("a", "b", "c"):
+        queue: asyncio.Queue[int] = asyncio.Queue()
+        bounded_put(queue, 1, cap=1, what="q", session_id=session)
+        bounded_put(queue, 2, cap=1, what="q", session_id=session)
+    assert list(bounded_queue._dropped) == [("q", "b"), ("q", "c")]

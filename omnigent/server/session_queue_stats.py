@@ -110,6 +110,17 @@ def record_status(session_id: str, status: str, *, now: float | None = None) -> 
             _timers_waiting.pop(session_id, None)
 
 
+def turn_started(session_id: str) -> None:
+    """A new turn began: it took everything the runner buffered and every prompt waiting.
+
+    A non-native runner chains turns without an idle edge between them while its
+    buffer holds messages, so the turn start, not the idle edge, settles them.
+    """
+    with _lock:
+        _buffered.pop(session_id, None)
+        _timers_waiting.pop(session_id, None)
+
+
 def note_timer_sent(session_id: str, task_id: str) -> None:
     """Note a scheduled task's prompt sent to the session; it waits if the session is busy."""
     with _lock:

@@ -1157,7 +1157,9 @@ def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDelivery
     }
     if entry.corrected_status is not None:
         item["corrected_status"] = entry.corrected_status
-    bounded_put(inbox, item, cap=INBOX_CAP, what="sub-agent inbox", session_id=None)
+    bounded_put(
+        inbox, item, cap=INBOX_CAP, what="sub-agent inbox", session_id=entry.parent_session_id
+    )
     entry.delivered = True
     return _SubagentDeliveryAck(
         entry=entry,

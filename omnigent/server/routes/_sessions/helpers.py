@@ -5449,6 +5449,8 @@ def _publish_status(
     # turn opens it; any idle/failed edge closes it.
     if status in ("running", "waiting"):
         if response_id is not None:
+            if _session_active_response_cache.get(session_id) != response_id:
+                session_queue_stats.turn_started(session_id)
             _session_active_response_cache[session_id] = response_id
     else:
         _session_active_response_cache.pop(session_id, None)

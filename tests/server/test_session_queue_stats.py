@@ -160,3 +160,33 @@ def test_runner_buffered_messages_clear_when_the_turn_ends(session_id: str) -> N
     assert len(stats.buffered(session_id)) == 2
     stats.record_status(session_id, "idle", now=1020.0)
     assert stats.buffered(session_id) == []
+
+
+def test_a_chained_turn_takes_what_was_buffered_and_waiting(session_id: str) -> None:
+    """A non-native runner chains turns with no idle edge; each turn start settles the rest."""
+    stats.record_status(session_id, "running", now=1000.0)
+    for _ in range(3):
+        stats.note_buffered(session_id, "ann", from_peer=False)
+    stats.note_timer_sent(session_id, "task_1")
+    stats.turn_started(session_id)
+    assert stats.buffered(session_id) == []
+    assert not stats.timer_waiting(session_id, "task_1")
+    for _ in range(3):
+        stats.note_buffered(session_id, "ann", from_peer=False)
+    assert len(stats.buffered(session_id)) == 3
+
+
+def test_a_running_edge_for_a_new_turn_settles_buffered_messages(session_id: str) -> None:
+    """The status edge naming the next turn's response clears what that turn took in."""
+    from omnigent.server.routes import sessions as sessions_module
+
+    try:
+        sessions_module._publish_status(session_id, "running", response_id="resp_1")
+        stats.note_buffered(session_id, "ann", from_peer=False)
+        sessions_module._publish_status(session_id, "running", response_id="resp_1")
+        assert len(stats.buffered(session_id)) == 1
+        sessions_module._publish_status(session_id, "running", response_id="resp_2")
+        assert stats.buffered(session_id) == []
+    finally:
+        sessions_module._session_active_response_cache.pop(session_id, None)
+        sessions_module._session_status_cache.pop(session_id, None)
