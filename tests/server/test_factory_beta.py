@@ -1204,6 +1204,7 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
         response = await client.get(base, headers=bob)
     assert response.status_code == 200
     viewer = response.json()
+    assert viewer["refresh"]["count"] == owner["refresh"]["count"] == 2
     expected = (
         [{**row, "session_id": None} for row in owner["items"] if row["url"] == ticket_url]
         if mode == "restricted_read_only"
