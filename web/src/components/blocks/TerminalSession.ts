@@ -44,7 +44,7 @@ function terminalFontOptions({ sizePx, family, weight }: CodeFont) {
 export const WS_CLOSE_WRONG_REPLICA = 4400;
 
 /**
- * Return an xterm `ITheme` object matched to the app's light or dark palette.
+ * Return an xterm `ITheme` in the given appearance of the theme on screen, custom ones included.
  */
 export function terminalTheme(isDark: boolean): ITheme {
   const { background: bg, foreground, selection } = terminalSurfaceColors(isDark);
