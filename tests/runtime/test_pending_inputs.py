@@ -721,8 +721,11 @@ def test_an_echo_carrying_its_hidden_note_still_matches_its_entry() -> None:
     pending_inputs.attach_framework_note("conv_a", noted, note)
     pending_inputs.attach_framework_note("conv_a", with_image, note)
 
-    # Without the note, only an exact echo matches: "first" is not "first <note>".
-    assert pending_inputs.resolve_matching_text("conv_a", f"first\n{note}").matched is None
+    # A note no queued message was sent with doesn't make a match: "first" is not
+    # "first <other note>".
+    assert (
+        pending_inputs.resolve_matching_text("conv_a", "first\nQueue: 9 waiting.").matched is None
+    )
     drained = pending_inputs.resolve_matching_text("conv_a", f"go on\n{note}\n\nmore context")
     imaged = pending_inputs.resolve_matching_text(
         "conv_a", f"[Attached: /tmp/x.png]\n\nlook\n{note}"
@@ -733,6 +736,28 @@ def test_an_echo_carrying_its_hidden_note_still_matches_its_entry() -> None:
     assert drained.matched.framework_notes == (note,)
     assert [entry.pending_id for entry in drained.skipped] == [plain]
     assert imaged.matched is not None and imaged.matched.pending_id == with_image
+
+
+def test_an_echo_carrying_a_later_messages_note_still_matches_its_own_entry() -> None:
+    """Claude has one hidden-context slot: the prompt read first may carry the next one's note."""
+    first_note, second_note = "Queue: 1 waiting.", "Queue: 2 waiting."
+    first = pending_inputs.record("conv_a", [_text_block("first")])
+    second = pending_inputs.record("conv_a", [_text_block("second")])
+    pending_inputs.attach_framework_note("conv_a", first, first_note)
+    pending_inputs.attach_framework_note("conv_a", second, second_note)
+
+    early = pending_inputs.resolve_matching_text("conv_a", f"first\n\n{second_note}")
+    assert early.matched is not None and early.matched.pending_id == first
+    assert early.match_method == "framework_note_text"
+    assert early.skipped == [] and early.uncertain == []
+    assert pending_inputs.strip_framework_notes(
+        [{"type": "input_text", "text": f"first\n\n{second_note}"}],
+        early.matched.framework_notes,
+    ) == [{"type": "input_text", "text": "first"}]
+    # The later message's own echo came without the note, and matches as typed.
+    late = pending_inputs.resolve_matching_text("conv_a", "second")
+    assert late.matched is not None and late.matched.pending_id == second
+    assert pending_inputs.snapshot_for("conv_a") == []
 
 
 def test_an_echo_matches_whichever_form_of_its_notes_the_harness_appended() -> None:

@@ -1114,23 +1114,27 @@ def resolve_matching_text(
                 ):
                     marker_matches.append(index)
             match_index = _prefer_live(marker_matches, interrupted)
+        matched_note: str | None = None
         if match_index is None and not shell_command:
             # Claude appends a prompt's hidden context to it when the prompt waits
             # behind a busy turn, so the echo can end with the note sent alongside.
+            # Its one hidden-context slot serves whichever waiting prompt it reads
+            # first, so that may carry the note of a message queued after it.
             match_method = "framework_note_text"
-            noted_matches = [
-                index
-                for index, (_pid, entry) in enumerate(ordered)
-                if texts[index]
-                and any(
-                    without_framework_note(
-                        text, note, attachments=_attachment_count(entry.content)
-                    )
-                    == texts[index]
-                    for note in entry.framework_notes
-                )
-            ]
-            match_index = _prefer_live(noted_matches, interrupted)
+            queued_notes = tuple(
+                dict.fromkeys(note for entry in entries.values() for note in entry.framework_notes)
+            )
+            notes_found: dict[int, str] = {}
+            for index, (_pid, entry) in enumerate(ordered):
+                if not texts[index]:
+                    continue
+                attachments = _attachment_count(entry.content)
+                for note in dict.fromkeys((*entry.framework_notes, *queued_notes)):
+                    if without_framework_note(text, note, attachments=attachments) == texts[index]:
+                        notes_found[index] = note
+                        break
+            match_index = _prefer_live(list(notes_found), interrupted)
+            matched_note = None if match_index is None else notes_found[match_index]
         if match_index is None:
             return MatchedDrain(matched=None, skipped=[])
         # Bound one drain's work: report at most a cap's worth of skipped
@@ -1161,8 +1165,12 @@ def resolve_matching_text(
                 uncertain.append(_drained_input(entry))
             else:
                 lost.append(_drained_input(entry))
+        matched = _drained_input(matched_entry)
+        if matched_note is not None and matched_note not in matched.framework_notes:
+            # The mirror strips the note its echo really carried.
+            matched = replace(matched, framework_notes=(matched_note, *matched.framework_notes))
         return MatchedDrain(
-            matched=_drained_input(matched_entry),
+            matched=matched,
             match_method=match_method,
             skipped=lost,
             uncertain=uncertain,
