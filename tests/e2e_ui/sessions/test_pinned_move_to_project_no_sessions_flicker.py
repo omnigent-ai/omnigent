@@ -83,13 +83,13 @@ _SECTION_TRACE_SCRIPT = """
   };
   state.rafId = requestAnimationFrame(loop);
   record("init");
-  window.__sectionTrace = state;
+  window.__sectionTraces = { ...window.__sectionTraces, [href]: state };
 }
 """
 
 _STOP_TRACE_SCRIPT = """
-() => {
-  const state = window.__sectionTrace;
+(href) => {
+  const state = window.__sectionTraces[href];
   cancelAnimationFrame(state.rafId);
   state.observer.disconnect();
   return {
@@ -165,7 +165,7 @@ def _assert_settled_without_sessions_transit(
     # Filing unpins as a side effect, so it offers no unpin Undo.
     expect(page.get_by_test_id("unpin-undo-toast-item")).to_have_count(0)
 
-    result = page.evaluate(_STOP_TRACE_SCRIPT)
+    result = page.evaluate(_STOP_TRACE_SCRIPT, f"/c/{session_id}")
     assert not result["sawInSessions"], (
         "pinned session transited the flat Sessions section on its way into "
         f"the project ({result['sessionsFrames']} rendered frame(s)); "
@@ -312,6 +312,7 @@ def test_session_drag_to_new_project_never_shows_in_both_sections(
         patch_session(base_url, nested_id, nest_source_id=session_id)
     project_name = f"Proj-{uuid.uuid4().hex[:6]}"
     href = f"/c/{session_id}"
+    traced_hrefs = [href, f"/c/{nested_id}"] if nested else [href]
 
     try:
         page.goto(f"{base_url}{href}")
@@ -319,7 +320,8 @@ def test_session_drag_to_new_project_never_shows_in_both_sections(
         expect(link_in_sessions).to_be_visible()
         _create_project(page, project_name)
         folder_header = _reveal_project_folder(page, project_name)
-        page.evaluate(_SECTION_TRACE_SCRIPT, {"href": href, "projectName": project_name})
+        for traced in traced_hrefs:
+            page.evaluate(_SECTION_TRACE_SCRIPT, {"href": traced, "projectName": project_name})
 
         held, handler = _hold_flat_list_reads(page)
         with page.expect_request(_is_flat_list_read):
@@ -327,7 +329,7 @@ def test_session_drag_to_new_project_never_shows_in_both_sections(
         link_in_project = _section(page, project_name).locator(f'a[href="{href}"]')
         expect(link_in_project).to_be_visible()
         if nested:
-            nested_link = f'a[href="/c/{nested_id}"]'
+            nested_link = f'a[href="{traced_hrefs[1]}"]'
             expect(_section(page, project_name).locator(nested_link)).to_be_visible()
             expect(_section(page, "Sessions").locator(nested_link)).to_have_count(0)
         page.wait_for_timeout(3000)
@@ -336,15 +338,17 @@ def test_session_drag_to_new_project_never_shows_in_both_sections(
         expect(link_in_project).to_be_visible()
         expect(link_in_sessions).to_have_count(0)
         page.wait_for_timeout(1500)
-        result = page.evaluate(_STOP_TRACE_SCRIPT)
-        both = [
-            entry
-            for entry in result["trace"]
-            if {"Project", "Sessions"} <= set(entry["state"].split("+"))
+        traces = {
+            traced: page.evaluate(_STOP_TRACE_SCRIPT, traced)["trace"] for traced in traced_hrefs
+        }
+        in_both = [
+            traced
+            for traced, trace in traces.items()
+            if any({"Project", "Sessions"} <= set(entry["state"].split("+")) for entry in trace)
         ]
-        assert not both, (
-            "dropped session rendered in both Sessions and the project; "
-            f"section trace: {result['trace']}"
+        assert not in_both, (
+            f"dropped session rows {in_both} rendered in both Sessions and the project; "
+            f"section traces: {traces}"
         )
     finally:
         for project in httpx.get(f"{base_url}/v1/projects", timeout=10.0).json()["data"]:
