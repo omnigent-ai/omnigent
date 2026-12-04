@@ -438,7 +438,7 @@ function FileBody({
                   setSelection({
                     start_index: start,
                     end_index: start + range.toString().length,
-                    anchor_content: range.toString().slice(0, COMMENT_ANCHOR_MAX_CHARS),
+                    anchor_content: range.toString(),
                   });
                 }}
               >

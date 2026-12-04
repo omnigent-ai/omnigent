@@ -628,6 +628,34 @@ describe("Factory files", () => {
     window.getSelection()!.removeAllRanges();
   });
 
+  it("blocks a text selection that is too long to quote", async () => {
+    const content = "x".repeat(2_001);
+    serve((path) =>
+      path.endsWith("/content")
+        ? new Response(content, { headers: { "Content-Type": "text/plain" } })
+        : undefined,
+    );
+    show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    const text = await screen.findByText(content);
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(text);
+    expect(screen.getByRole("alert")).toHaveTextContent("Select a smaller range");
+    fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "Review" } });
+    expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+    window.getSelection()!.removeAllRanges();
+  });
+
   it("clears a revoked image URL when a replacement preview fails", async () => {
     const create = vi
       .fn()
