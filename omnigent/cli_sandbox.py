@@ -175,7 +175,7 @@ def sandbox() -> None:
     Provider notes:
       modal    Sandboxes live at most 24 hours (platform cap). Needs
                `pip install 'omnigent[modal]'` + `modal token new`.
-      daytona  No lifetime cap is set (idle auto-stop is disabled). Needs
+      daytona  No lifetime cap (idle auto-stop is disabled). Needs
                `pip install 'omnigent[daytona]'` + DAYTONA_API_KEY.
                Tier 1/2 orgs only reach allowlisted domains, so
                `connect` needs an allowlisted --server (see

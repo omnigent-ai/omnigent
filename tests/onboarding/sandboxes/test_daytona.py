@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass, field
 from enum import Enum
@@ -11,6 +12,7 @@ import click
 import pytest
 
 from omnigent.harnesses.opencode_native.app_server import filtered_server_env
+from omnigent.host.connect import _build_runner_env
 from omnigent.onboarding.sandboxes.base import (
     DEFAULT_HOST_IMAGE,
     SandboxCapabilityError,
@@ -590,21 +592,30 @@ def test_provision_outbound_proxy_url_empty_string_treated_as_unset(
 def test_provision_secrets_forwarded_to_create(
     fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Mount a named secret and preserve the proxy's CA through the OpenCode env filter."""
+    """The mounted placeholder and proxy settings survive the host and OpenCode filters."""
     DaytonaSandboxLauncher(secrets={"OPENAI_API_KEY": "my-secret-name"}).provision("a")
 
     [create] = fake_daytona.create_calls
     assert create.params.secrets == {"OPENAI_API_KEY": "my-secret-name"}
     assert create.params.env_vars is not None
-    proxy_env = {
+    secret_env = {
+        "OPENAI_API_KEY": "dtn_secret_example",
         "HTTPS_PROXY": "http://proxy.example:8080",
         "NODE_EXTRA_CA_CERTS": "/etc/example/ca.pem",
         "SSL_CERT_FILE": "/etc/example/ca-bundle.pem",
     }
-    for name, value in (create.params.env_vars | proxy_env).items():
-        monkeypatch.setenv(name, value)
+    runner_env = _build_runner_env(
+        create.params.env_vars | secret_env | {"UNRELATED_VALUE": "host-only"},
+        server_url="https://server.example",
+        runner_id="runner",
+        binding_token="token",
+        workspace=str(tmp_path),
+        parent_pid=1,
+    )
+    assert "UNRELATED_VALUE" not in runner_env
+    monkeypatch.setattr(os, "environ", runner_env)
     opencode_env = filtered_server_env(bridge_dir=tmp_path, auth_secret="test")
-    assert {name: opencode_env.get(name) for name in proxy_env} == proxy_env
+    assert {name: opencode_env.get(name) for name in secret_env} == secret_env
 
 
 def test_provision_secrets_keep_configured_runner_passthrough(
