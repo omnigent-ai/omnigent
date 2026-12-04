@@ -1185,6 +1185,9 @@ describe("startSpaceBridge", () => {
   it("sends the app's look once with the context, then only when it changes", () => {
     const theme = { colorScheme: "dark" as const, tokens: { "--omni-bg": "#0e0b19" } };
     const { port, bridge } = start({ context: { ...CONTEXT, theme } });
+    expect(port.posted).toContainEqual(
+      expect.objectContaining({ kind: "init", context: expect.objectContaining({ theme }) }),
+    );
     bridge.setTheme(theme);
     bridge.setTheme({ ...theme, colorScheme: "light" });
     bridge.setTheme({ ...theme, colorScheme: "light" });

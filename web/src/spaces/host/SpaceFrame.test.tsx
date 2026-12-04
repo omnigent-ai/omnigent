@@ -31,6 +31,7 @@ import {
   setOmnigentHostConfig,
   type SpaceFrameHostProps,
 } from "@/lib/host";
+import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import { SPACES_INFO } from "../ui/testUtils";
@@ -1516,6 +1517,24 @@ describe("app theme in an embedded app", () => {
     expect(currentSpaceTheme().colorScheme).toBe("dark");
     stop();
   });
+
+  it("reports a palette change on its own, with the scheme unchanged", async () => {
+    const scope = document.createElement("div");
+    const inner = document.createElement("div");
+    scope.append(inner);
+    document.body.append(scope);
+    setEmbedScopeRoot(scope);
+    setEmbedRoot(inner);
+    inner.style.setProperty("--background", "#0e0b19");
+    inner.classList.add("dark");
+
+    const changes: string[] = [];
+    const stop = watchSpaceTheme(() => changes.push(currentSpaceTheme().tokens["--omni-bg"] ?? ""));
+    inner.style.setProperty("--background", "#1e1a2b");
+    await waitFor(() => expect(changes).toEqual(["#1e1a2b"]));
+    expect(currentSpaceTheme().colorScheme).toBe("dark");
+    stop();
+  });
 });
 
 describe("watchSpaceTheme", () => {
@@ -1534,7 +1553,7 @@ describe("watchSpaceTheme", () => {
     const onChange = vi.fn();
 
     const stop = watchSpaceTheme(onChange);
-    expect(matchMedia).toHaveBeenCalledWith("(width < 73.8125rem)");
+    expect(matchMedia).toHaveBeenCalledWith(UI_FONT_SIZE_MOBILE_QUERY);
     for (const listener of listeners) listener();
     expect(onChange).toHaveBeenCalledTimes(1);
 

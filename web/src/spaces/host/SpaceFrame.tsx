@@ -26,6 +26,7 @@ import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentSpaceFrame, getThemeRoots } from "@/lib/host";
+import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
 import { collectInboxItems, type InboxItem } from "@/lib/inbox";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { randomUUID } from "@/lib/randomUUID";
@@ -166,7 +167,7 @@ export function watchSpaceTheme(onChange: () => void): () => void {
   }
   // The app's mobile breakpoint (index.css `--breakpoint-md`) changes the body's text size.
   const mobileQuery =
-    typeof window.matchMedia === "function" ? window.matchMedia("(width < 73.8125rem)") : null;
+    typeof window.matchMedia === "function" ? window.matchMedia(UI_FONT_SIZE_MOBILE_QUERY) : null;
   mobileQuery?.addEventListener("change", onChange);
   return () => {
     observer.disconnect();
