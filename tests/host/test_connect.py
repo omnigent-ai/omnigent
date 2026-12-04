@@ -8865,28 +8865,6 @@ async def test_refused_connections_are_retried_promptly_while_a_server_restarts(
     assert [level for level, _wait_s in waits] == [logging.WARNING] + [logging.DEBUG] * 3
 
 
-async def test_refused_connections_fall_back_to_backoff_after_the_restart_window(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A server that stays down is probed on the backoff ladder, not the prompt cadence."""
-    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.01)
-    monkeypatch.setattr("omnigent.host.connect._RECONNECT_CAP_S", 0.02)
-    monkeypatch.setattr("omnigent.host.connect._REFUSED_RETRY_S", 0.0)
-    monkeypatch.setattr("omnigent.host.connect._REFUSED_PROMPT_WINDOW_LOOPBACK_S", 0.0)
-    refused = _refused_exc()
-    spy = _ConnectSpy([refused, refused, refused, asyncio.CancelledError()])
-    _patch_connect(monkeypatch, spy)
-
-    with caplog.at_level(logging.DEBUG, logger="omnigent.host.connect"):
-        await _host("http://127.0.0.1:5566").run()
-
-    waits = _reconnect_waits(caplog)
-    assert len(waits) == 3
-    assert all(wait_s >= 0.01 for _level, wait_s in waits)
-    assert all(level == logging.WARNING for level, _wait_s in waits)
-
-
 async def test_refused_retries_cross_the_window_and_restart_after_a_connect(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -8921,10 +8899,25 @@ async def test_refused_retries_cross_the_window_and_restart_after_a_connect(
 
     _patch_connect(monkeypatch, spy)
     monkeypatch.setattr("websockets.asyncio.client.connect", _connect_ten_seconds_later)
+    host = _host("http://127.0.0.1:5566")
+    serve_frames = host._serve_frames
+    refused_since_when_serving: list[float | None] = []
+
+    async def _serve_frames_recording_outage(*args: object, **kwargs: object) -> object:
+        # Read before the tunnel drops: the drop clears the outage on its own.
+        refused_since_when_serving.append(host._refused_since)
+        return await serve_frames(*args, **kwargs)
+
+    monkeypatch.setattr(host, "_serve_frames", _serve_frames_recording_outage)
 
     with caplog.at_level(logging.DEBUG, logger="omnigent.host.connect"):
-        await _host("http://127.0.0.1:5566").run()
+        await host.run()
 
+    assert refused_since_when_serving == [None]
+    levels = [level for level, _wait_s in _reconnect_waits(caplog)]
+    # One warning per outage while retrying promptly; the backoff ladder warns again.
+    assert levels[:4] == [logging.WARNING, logging.DEBUG, logging.DEBUG, logging.WARNING]
+    assert levels[-1] == logging.WARNING
     waits = [wait_s for _level, wait_s in _reconnect_waits(caplog)]
     # Refusals at 0s, 10s and 20s into the outage are inside the 25s window.
     assert all(wait_s <= 0.002 for wait_s in waits[:3])
