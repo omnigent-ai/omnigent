@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import threading
 import uuid
 from collections.abc import AsyncIterator
@@ -1151,3 +1152,57 @@ async def test_a_capped_native_continuation_transfers_its_terminal_and_replays_a
         _TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)
     }
     assert store.get_conversation(old_id).labels[_TURN_LEVEL_CAP_LABEL] == str(LEVEL_EDIT)
+
+    # Exercise the inherited cap through real traffic after the replacement.
+    prompt = "Continue in the replacement"
+    before_input = len(live_runner.posts)
+    delivered = await client.post(
+        f"/v1/sessions/{new_id}/events",
+        headers=headers,
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "stable_id": uuid.uuid4().hex,
+                "content": [{"type": "input_text", "text": prompt}],
+            },
+        },
+    )
+    assert delivered.status_code == 202, delivered.text
+    await poll_until_async(
+        lambda: any(
+            path == f"/v1/sessions/{new_id}/events" and prompt in json.dumps(body)
+            for path, body in live_runner.posts[before_input:]
+        ),
+        timeout_s=5,
+    )
+    assert store.get_labels(new_id, (_TURN_LEVEL_CAP_LABEL,)) == {
+        _TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)
+    }
+    native_reply = await client.post(
+        f"/v1/sessions/{new_id}/events",
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: token},
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "source_id": uuid.uuid4().hex,
+                "response_id": "replacement-answer",
+                "item_data": {
+                    "role": "assistant",
+                    "agent": "claude-native-ui",
+                    "content": [{"type": "output_text", "text": "Replacement answered"}],
+                },
+            },
+        },
+    )
+    assert native_reply.status_code == 202, native_reply.text
+    reply_id = native_reply.json()["item_id"]
+    saved_reply = store.get_item(new_id, reply_id)
+    assert saved_reply is not None and saved_reply.response_id == "replacement-answer"
+    assert isinstance(saved_reply.data, MessageData) and saved_reply.data.role == "assistant"
+    assert saved_reply.data.content == [{"type": "output_text", "text": "Replacement answered"}]
+    assert store.get_item(old_id, reply_id) is None
+    assert store.get_labels(new_id, (_TURN_LEVEL_CAP_LABEL,)) == {
+        _TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)
+    }
