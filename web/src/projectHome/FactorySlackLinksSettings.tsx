@@ -28,7 +28,7 @@ export function FactorySlackLinksSettings({ projectId }: { projectId: string }) 
 
 function OwnerSlackLinksSettings({ projectId }: { projectId: string }) {
   const settings = useQuery({
-    queryKey: ["factory", projectId, "opt-in"],
+    queryKey: factoryKeys.optIn(projectId),
     queryFn: () => getFactoryOptInSettings(projectId),
     retry: false,
   });
@@ -38,6 +38,7 @@ function OwnerSlackLinksSettings({ projectId }: { projectId: string }) {
 
 function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
   const queryClient = useQueryClient();
+  const titleId = useId();
   const linkErrorId = useId();
   const [draft, setDraft] = useState({ channel_id: "", team_id: "", channel_name: "" });
   const links = useInfiniteQuery({
@@ -64,7 +65,14 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
     },
   });
   const unlink = useMutation({
-    mutationFn: (linkId: string) => unlinkSlackChannel(projectId, linkId),
+    mutationFn: async (linkId: string) => {
+      try {
+        return await unlinkSlackChannel(projectId, linkId);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) return;
+        throw error;
+      }
+    },
     onSettled: refresh,
   });
   const currentLinks = links.data?.pages.flatMap((page) => page.data) ?? [];
@@ -86,9 +94,9 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
   if (links.error instanceof ApiError && links.error.status === 404) return null;
 
   return (
-    <section className="flex flex-col gap-3 border-t pt-4" aria-labelledby="slack-links-title">
+    <section className="flex flex-col gap-3 border-t pt-4" aria-labelledby={titleId}>
       <div>
-        <h3 id="slack-links-title" className="font-medium text-ui">
+        <h3 id={titleId} className="font-medium text-ui">
           Slack channels
         </h3>
         <p className="text-muted-foreground text-sm">

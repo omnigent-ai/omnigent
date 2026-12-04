@@ -297,9 +297,31 @@ describe("Factory Slack link settings", () => {
     await within(section).findByText("#project-updates");
     fireEvent.click(within(section).getByRole("button", { name: "Unlink #project-updates" }));
     expect(await within(section).findByText("No Slack channels linked.")).toBeInTheDocument();
+    expect(within(section).queryByRole("alert")).toBeNull();
     expect(
       recorded.filter((call) => call.method === "GET" && call.path.startsWith(LINKS)),
     ).toHaveLength(2);
+  });
+
+  it("uses a distinct heading id for each rendered settings section", async () => {
+    serve();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <FactorySlackLinksSettings projectId={PROJECT_ID} />
+        <FactorySlackLinksSettings projectId={PROJECT_ID} />
+      </QueryClientProvider>,
+    );
+
+    const sections = await screen.findAllByRole("region", { name: "Slack channels" });
+    expect(sections).toHaveLength(2);
+    const titleIds = sections.map((section) => section.getAttribute("aria-labelledby"));
+    expect(titleIds[0]).toBeTruthy();
+    expect(titleIds[1]).toBeTruthy();
+    expect(titleIds[0]).not.toBe(titleIds[1]);
+    for (const titleId of titleIds) {
+      expect(document.getElementById(titleId!)).toHaveTextContent("Slack channels");
+    }
   });
 
   it("shows a failed list with a retry and no empty-state lie", async () => {
