@@ -583,18 +583,24 @@ class SqlAlchemyProjectIdentityStore:
 
     @staticmethod
     def _other_names(session: Session, project_id: str, *, exclude_id: str | None) -> set[str]:
-        """Casefolded names of the project's identities besides the Lead (at most the cap)."""
+        """Read at most one more name than the cap, excluding the Lead.
+
+        Filter the Lead in Python to avoid a not-equal query filter and decrypting its name.
+        """
         stmt = (
             select(SqlProjectIdentity.id, type_coerce(SqlProjectIdentity.name, LargeBinary))
             .with_hint(SqlProjectIdentity, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
             .where(
                 SqlProjectIdentity.workspace_id == current_workspace_id(),
                 SqlProjectIdentity.project_id == project_id,
-                SqlProjectIdentity.id != LEAD_IDENTITY_UUID,
             )
-            .limit(IDENTITY_MAX_COUNT + 1)
+            .limit(IDENTITY_MAX_COUNT + 2)
         )
-        rows = list(session.execute(stmt.order_by(SqlProjectIdentity.id)))
+        rows = [
+            row
+            for row in session.execute(stmt.order_by(SqlProjectIdentity.id))
+            if row[0] != LEAD_IDENTITY_UUID
+        ][: IDENTITY_MAX_COUNT + 1]
         column_type = SqlProjectIdentity.__table__.c.name.type
         assert isinstance(column_type, EnvelopedText)
         names = open_text_envelopes(
