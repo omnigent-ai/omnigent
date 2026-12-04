@@ -431,7 +431,8 @@ async def test_only_the_current_otto_of_the_owner_starts_a_role(world: Any) -> N
         "label-only": (_runner_headers(world.db_uri, unbound, ALICE), 403),
         "former": (_runner_headers(world.db_uri, world.alice_otto, ALICE), 403),
         "ordinary agent": (_runner_headers(world.db_uri, plain, ALICE), 403),
-        "another person's Otto": (_runner_headers(world.db_uri, world.bob_otto, BOB), 404),
+        # Refused before the route looks the project up, whether it exists.
+        "another person's Otto": (_runner_headers(world.db_uri, world.bob_otto, BOB), 403),
     }
     for name, (headers, status) in cases.items():
         response = await world.client.post(url, headers=headers)
@@ -445,6 +446,62 @@ async def test_an_otto_cannot_start_a_role_in_a_shared_project(world: Any) -> No
         f"/v1/projects/{world.theirs}/factory/identities/{reviewer}/session", headers=otto
     )
     assert response.status_code == 403, response.text
+
+
+@pytest.mark.parametrize("factory_on", [True, False])
+async def test_an_otto_changes_only_its_owners_projects_and_reads_shared_ones(
+    world: Any, factory_on: bool
+) -> None:
+    otto = _runner_headers(world.db_uri, world.alice_otto, ALICE)
+    body = {"title": "Ship it"}
+    own = await world.client.post(
+        f"/v1/projects/{world.own}/factory/tickets", json=body, headers=otto
+    )
+    assert own.status_code == 200, own.text
+    if not factory_on:
+        world.app.state.feature_flags = resolve_feature_flags({})
+    # MANAGE on Bob's project lets Alice change it in person, but never through her Otto.
+    shared = f"/v1/projects/{world.theirs}"
+    for method, path, payload in (
+        ("POST", f"{shared}/factory/tickets", body),
+        ("PATCH", shared, {"name": "Renamed"}),
+    ):
+        refused = await world.client.request(method, path, json=payload, headers=otto)
+        assert refused.status_code == 403, (method, path, refused.text)
+        assert "its owner owns" in refused.json()["error"]["message"]
+    world.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    listed = await world.client.get(f"{shared}/factory/tickets", headers=AS_ALICE)
+    assert listed.status_code == 200 and not listed.json()["data"], listed.text
+    # Reads keep the route's own rule: the shared project is readable.
+    assert (await world.client.get(shared, headers=otto)).status_code == 200
+    in_person = await world.client.post(f"{shared}/factory/tickets", json=body, headers=AS_ALICE)
+    assert in_person.status_code == 200, in_person.text
+
+
+@pytest.mark.parametrize("factory_on", [True, False])
+async def test_an_otto_messages_only_its_owners_sessions(world: Any, factory_on: bool) -> None:
+    """A shared project's sessions are someone else's, so Otto's sends there are refused."""
+    otto = _runner_headers(world.db_uri, world.alice_otto, ALICE)
+    bobs_role = _session(world.db_uri, BOB, project_id=world.theirs)
+    if not factory_on:
+        world.app.state.feature_flags = resolve_feature_flags({})
+    sent = await world.client.post(
+        f"/v1/sessions/{bobs_role}/events",
+        json={"type": "session_message", "data": {"message": "DO_NOT_DELIVER"}},
+        headers=otto,
+    )
+    # With Factory on the scope hides the session; with it off the same-owner rule refuses.
+    assert sent.status_code == (404 if factory_on else 403), sent.text
+    if not factory_on:
+        assert "not owned" in sent.json()["error"]["message"]
+    lead = await world.client.post(
+        f"/v1/projects/{world.theirs}/lead-messages",
+        json={"message": "DO_NOT_DELIVER"},
+        headers=otto,
+    )
+    assert lead.status_code == 403, lead.text
+    assert "its owner owns" in lead.json()["error"]["message"]
+    world.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
 
 
 # --- In-person refusals -------------------------------------------------------------

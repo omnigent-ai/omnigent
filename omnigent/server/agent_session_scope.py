@@ -10,7 +10,8 @@ same-owner rule) are unaffected. The scope only removes reach; each route still 
 its ordinary permissions.
 
 A verified Otto request (see ``assistant_source``) reaches only the projects its owner
-owns, and unfiled sessions as any unfiled agent does.
+owns, and unfiled sessions as any unfiled agent does. On ``/projects/{project_id}/…`` it
+changes only a project its owner owns, Factory on or off; reads keep each route's rule.
 """
 
 from __future__ import annotations
@@ -50,6 +51,7 @@ from omnigent.util.uuid import normalize_uuid
 _MAX_LINEAGE = 32
 _MAX_MUTATION_SUBTREE = 256
 SESSION_SCOPE_LABEL_KEYS = (CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
+_READ_METHODS = frozenset({"GET", "HEAD"})
 SessionOperation = Literal["read", "change", "own"]
 
 
@@ -508,10 +510,34 @@ class AgentSessionScope:
                     self.require(connection, target, operation)
                     checked.add((target, operation))
 
+    def assistant_write_refused(self, connection: HTTPConnection, project_id: str) -> bool:
+        """Whether a verified Otto request would change a project its owner doesn't own."""
+        owner = assistant_source(connection)
+        if owner is None:
+            return False
+        return project_owner(self._projects, project_id, self._auth_provider) != owner
+
     def dependency(self) -> Callable[[HTTPConnection], Awaitable[None]]:
         refuse_while_factory_off = agent_session_scope(self._conversations)
 
+        async def refuse_assistant_shared_project_write(connection: HTTPConnection) -> None:
+            # Otto reads what its owner can read, but changes only the projects its owner owns.
+            project_id = connection.path_params.get("project_id")
+            if (
+                not isinstance(project_id, str)
+                or connection.scope.get("method") in _READ_METHODS
+                or ORCHESTRATION_SOURCE_HEADER not in connection.headers
+            ):
+                return
+            if self._auth_provider is not None and self._owner(connection) is None:
+                return  # Preserve the route's authentication response before scope lookup.
+            if await asyncio.to_thread(self.assistant_write_refused, connection, project_id):
+                raise OmnigentError(
+                    "An agent can only change a project its owner owns", code=ErrorCode.FORBIDDEN
+                )
+
         async def refuse_other_project_session(connection: HTTPConnection) -> None:
+            await refuse_assistant_shared_project_write(connection)
             if not agent_scope_enabled(connection):
                 await refuse_while_factory_off(connection)
                 return
