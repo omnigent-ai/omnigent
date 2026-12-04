@@ -66,6 +66,11 @@ describe("Factory ticket drafts", () => {
     const reloaded = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
     expect(reloaded.result.current[0]).toBe("Half a thought");
     expect(Object.keys(localStorage)).toEqual([]);
+    // Two forms open on the same draft each show the other's edits at once.
+    act(() => reloaded.result.current[1]("Half a thought, and more"));
+    expect(result.current[0]).toBe("Half a thought, and more");
+    act(() => result.current[1]("Half a thought, and more."));
+    expect(reloaded.result.current[0]).toBe("Half a thought, and more.");
     // Blank text stays in the form but isn't kept.
     act(() => result.current[1]("   "));
     expect(result.current[0]).toBe("   ");
@@ -177,7 +182,7 @@ describe("Factory ticket drafts", () => {
   it("clears what a known person sent while their sign-in was unchecked, even once someone else signs in", () => {
     const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
     act(() => anns.result.current[1]("Ann's draft"));
-    // Should sign-in become unknown again while Ann is still the owner.
+    // identity.ts never unsettles a known person today; this guards that it stays theirs if so.
     person.known = false;
     const typing = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
     act(() => typing.result.current[1]("Sent unchecked"));
@@ -256,7 +261,7 @@ describe("Factory ticket drafts", () => {
   it("drops only the drafts of a known person whose read was refused while their sign-in was unchecked", () => {
     const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
     act(() => anns.result.current[1]("Ann's draft"));
-    // Should sign-in become unknown again while Ann is still the owner.
+    // identity.ts never unsettles a known person today; this guards that it stays theirs if so.
     person.known = false;
     const ann = factoryDraftSender();
     signInSettles("sam@example.com");
@@ -404,6 +409,40 @@ describe("Factory ticket drafts", () => {
     ).toBe("Typed early");
   });
 
+  it("stores early text for the person once sign-in settles, even after every form closed", () => {
+    person.owner = "(signed out)";
+    person.known = false;
+    const { result, unmount } = renderHook(() =>
+      useFactoryDraft("project-1", "ticket-1", "comment"),
+    );
+    act(() => result.current[1]("Typed early"));
+    // The person leaves Factory before the server says who they are.
+    unmount();
+    expect(stored()).toEqual([]);
+    signInSettles("ann@example.com");
+    // Stored before any form opens again, so a reload now keeps it.
+    expect(stored()).toHaveLength(1);
+    // With nothing left to store, it stops listening for sign-in.
+    expect(person.listeners.size).toBe(0);
+    expect(
+      renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment")).result.current[0],
+    ).toBe("Typed early");
+  });
+
+  it("stops listening for sign-in once the last early text is cleared", () => {
+    person.owner = "(signed out)";
+    person.known = false;
+    const { result, unmount } = renderHook(() =>
+      useFactoryDraft("project-1", "ticket-1", "comment"),
+    );
+    act(() => result.current[1]("Typed early"));
+    unmount();
+    expect(person.listeners.size).toBe(1);
+    // A post that lands late clears it, so there's nothing left to wait for.
+    act(() => result.current[1](""));
+    expect(person.listeners.size).toBe(0);
+  });
+
   it("adds early text after a draft the person already has, so neither is lost", () => {
     const draft = (ticketId: string | null, field: FactoryDraftField) =>
       renderHook(() => useFactoryDraft("project-1", ticketId, field)).result;
@@ -445,7 +484,7 @@ describe("Factory ticket drafts", () => {
   it("keeps text typed while a known person's sign-in couldn't be checked for that person alone", () => {
     const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
     act(() => anns.result.current[1]("Ann's draft"));
-    // Should sign-in become unknown again while Ann is still the owner.
+    // identity.ts never unsettles a known person today; this guards that it stays theirs if so.
     person.known = false;
     const typing = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
     act(() => typing.result.current[1]("Typed while unchecked"));
@@ -456,6 +495,28 @@ describe("Factory ticket drafts", () => {
     signInSettles("ann@example.com");
     typing.rerender();
     expect(typing.result.current[0]).toBe("Ann's draft\n\nTyped while unchecked");
+  });
+
+  it("stores a known person's unchecked text for them once they're back, even with every form closed", () => {
+    const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => anns.result.current[1]("Ann's draft"));
+    anns.unmount();
+    // identity.ts never unsettles a known person today; this guards that it stays theirs if so.
+    person.known = false;
+    const typing = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => typing.result.current[1]("Typed while unchecked"));
+    typing.unmount();
+    // Read from storage itself, since a form opening would move the text on its own.
+    const storedText = () =>
+      Object.keys(sessionStorage)
+        .filter((key) => key.includes("factory-tickets"))
+        .map(
+          (key) => (JSON.parse(sessionStorage.getItem(key) ?? "{}") as { value?: string }).value,
+        );
+    signInSettles("sam@example.com");
+    expect(storedText()).toEqual(["Ann's draft"]);
+    signInSettles("ann@example.com");
+    expect(storedText()).toEqual(["Ann's draft\n\nTyped while unchecked"]);
   });
 
   it("drops text typed before sign-in was known along with a refused project's drafts", () => {
