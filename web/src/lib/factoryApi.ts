@@ -41,7 +41,7 @@ export interface FactorySettings {
   /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
   review_stage?: string | null;
   permission_level: number;
-  /** Whether this server filters tickets by owner, assignee or kind; older servers omit it. */
+  /** Whether this server filters tickets by owner; older servers omit it. */
   ticket_filters?: boolean;
   /**
    * The groups this server's database compares exactly: Owner only once owner ids do.
@@ -51,9 +51,9 @@ export interface FactorySettings {
 }
 
 /** What the board can split its stage columns into lanes by. */
-export type TicketGroup = "owner" | "assignee" | "kind";
+export type TicketGroup = "owner";
 
-const TICKET_GROUPS: readonly TicketGroup[] = ["owner", "assignee", "kind"];
+const TICKET_GROUPS: readonly TicketGroup[] = ["owner"];
 
 /**
  * The groupings the board may offer: only those the server lists as compared exactly, since
@@ -151,10 +151,6 @@ export interface TicketGroupLane {
   /** Empty only for the `no_value` lane. */
   value: string;
   no_value?: boolean;
-  /** An assignee role's current name, or a kind's name from the project's kind list. */
-  name?: string;
-  retired?: boolean;
-  removed?: boolean;
 }
 
 /** `GET …/tickets/lanes`: one page of a grouping's lanes; the `no_value` lane ends the last. */
@@ -223,7 +219,7 @@ function ticketPath(projectId: string, ticketId: string, rest = ""): string {
   return projectPath(projectId, `/tickets/${encodeURIComponent(ticketId)}${rest}`);
 }
 
-/** A query string; an empty value stays (`kind=`), and a list repeats its key. */
+/** A query string; an empty value stays (`owner=`), and a list repeats its key. */
 function query(
   params: Record<string, string | number | readonly string[] | null | undefined>,
 ): string {

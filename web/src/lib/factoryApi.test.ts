@@ -46,7 +46,7 @@ describe("Factory filtered reads", () => {
   }
 
   it.each([
-    [{ group: "kind", value: "" }, null, `${PROJECT}/tickets?stage_id=open&kind=&limit=10`],
+    [{ group: "owner", value: "" }, null, `${PROJECT}/tickets?stage_id=open&owner=&limit=10`],
     [
       { group: "owner", value: "BuildBot" },
       "f1.a+b/c=",
@@ -57,24 +57,27 @@ describe("Factory filtered reads", () => {
   });
 
   it("repeats each counted value, keeping the empty one", async () => {
-    expect(await requestedPath(() => getTicketCounts("p1", "assignee", ["r1", ""]))).toBe(
-      `${PROJECT}/tickets/counts?group=assignee&value=r1&value=`,
+    expect(await requestedPath(() => getTicketCounts("p1", "owner", ["BuildBot", ""]))).toBe(
+      `${PROJECT}/tickets/counts?group=owner&value=BuildBot&value=`,
     );
   });
 
   it.each([
-    [null, `${PROJECT}/tickets/lanes?group=kind`],
-    ["next", `${PROJECT}/tickets/lanes?group=kind&after=next`],
+    [null, `${PROJECT}/tickets/lanes?group=owner`],
+    ["next", `${PROJECT}/tickets/lanes?group=owner&after=next`],
   ])("lists lanes after %s", async (after, path) => {
-    expect(await requestedPath(() => listTicketLanes("p1", "kind", after))).toBe(path);
+    expect(await requestedPath(() => listTicketLanes("p1", "owner", after))).toBe(path);
   });
 
   it.each([
-    [true, ["kind", "owner", "assignee"], ["owner", "assignee", "kind"]],
-    [true, ["assignee", "kind", "other"], ["assignee", "kind"]],
+    [true, ["owner"], ["owner"]],
+    // Groups this board doesn't offer are ignored.
+    [true, ["kind", "owner", "assignee"], ["owner"]],
+    // A database whose owner ids don't compare exactly lists none.
+    [true, [], []],
     // Without the exact-groups list, nothing is known to compare exactly.
     [true, undefined, []],
-    [false, ["owner", "assignee", "kind"], []],
+    [false, ["owner"], []],
     [undefined, undefined, []],
   ])("offers groupings for ticket_filters=%s and exact groups %o", (filters, exact, groupings) => {
     const settings: FactorySettings = {

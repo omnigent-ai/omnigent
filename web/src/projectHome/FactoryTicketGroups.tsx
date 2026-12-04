@@ -1,10 +1,9 @@
-// The ticket board split into lanes by assignee, kind or owner. Lanes, counts and each
-// cell's tickets come from the server, so a lane shows even when none of its tickets is on
-// a stage's first page, and every cell pages on its own.
+// The ticket board split into lanes by owner. Lanes, counts and each cell's tickets come
+// from the server, so a lane shows even when none of its tickets is on a stage's first
+// page, and every cell pages on its own.
 
 import { useCallback, useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import {
-  hashKey,
   keepPreviousData,
   useInfiniteQuery,
   useQuery,
@@ -31,7 +30,6 @@ import {
   listTicketLanes,
   TICKET_COUNTS_MAX_LANES,
   type FactoryStage,
-  type IdentityPage,
   type StageCount,
   type Ticket,
   type TicketGroup,
@@ -45,17 +43,9 @@ import { cn } from "@/lib/utils";
 /** Past this many lanes, the rest start collapsed and load their counts when opened. */
 export const OPEN_LANES = TICKET_COUNTS_MAX_LANES;
 
-const GROUP_LABELS: Record<TicketGroup, string> = {
-  owner: "Owner",
-  assignee: "Assignee",
-  kind: "Kind",
-};
+const GROUP_LABELS: Record<TicketGroup, string> = { owner: "Owner" };
 
-const NO_VALUE_LABELS: Record<TicketGroup, string> = {
-  owner: "No owner",
-  assignee: "No role",
-  kind: "No kind",
-};
+const NO_VALUE_LABELS: Record<TicketGroup, string> = { owner: "No owner" };
 
 // Dropped once nothing shows them, so reopening a lane, or returning to a grouping,
 // starts each cell again from its first page. A refusal such as a 409 isn't retried.
@@ -83,7 +73,7 @@ function useReportRefusal(error: Error | null, onRefused: () => void) {
 }
 
 function laneLabel(group: TicketGroup, lane: TicketGroupLane): string {
-  return lane.no_value ? NO_VALUE_LABELS[group] : (lane.name ?? lane.value);
+  return lane.no_value ? NO_VALUE_LABELS[group] : lane.value;
 }
 
 /** A page's lanes by heading, the lane without a value last; pages keep the server's order. */
@@ -103,13 +93,6 @@ function uniqueLanes(lanes: TicketGroupLane[]): TicketGroupLane[] {
     seen.add(lane.value);
     return true;
   });
-}
-
-/** What assignee lanes show of the project's roles: which exist, their names and retirement. */
-function laneRoles(page: IdentityPage | undefined): string | null {
-  if (!page) return null;
-  const roles = page.data.map((role) => [role.id, role.name, role.retired !== null] as const);
-  return JSON.stringify(roles.toSorted(([left], [right]) => left.localeCompare(right)));
 }
 
 /** A lane's counts from a counts response, joined on its exact value. */
@@ -241,23 +224,6 @@ export function FactoryTicketGroups({
   }, [refused, projectId, queryClient]);
   useReportRefusal(lanePages.error, onRefused);
   useReportRefusal(sharedCounts.error, onRefused);
-  // Assignee lanes carry role names and retirement, which Team edits change through the
-  // project's identities. The first read only records them; a change refreshes the lanes once.
-  useEffect(() => {
-    if (group !== "assignee") return;
-    const identitiesKey = factoryKeys.identities(projectId);
-    const identities = hashKey(identitiesKey);
-    let shown = laneRoles(queryClient.getQueryData<IdentityPage>(identitiesKey));
-    return queryClient.getQueryCache().subscribe((event) => {
-      if (event.type !== "updated" || event.action.type !== "success") return;
-      if (event.query.queryHash !== identities) return;
-      const next = laneRoles(event.query.state.data as IdentityPage | undefined);
-      if (shown !== null && next !== shown) {
-        void queryClient.invalidateQueries({ queryKey: [...groupKey(projectId, group), "lanes"] });
-      }
-      shown = next;
-    });
-  }, [group, projectId, queryClient]);
   const columns: CSSProperties = {
     gridTemplateColumns: `repeat(${stages.length}, minmax(13rem, 1fr))`,
   };
@@ -414,14 +380,10 @@ function GroupLane({
             )}
             <span
               title={label}
-              className={cn(
-                "max-w-80 truncate",
-                (lane.no_value || lane.removed) && "text-muted-foreground",
-              )}
+              className={cn("max-w-80 truncate", lane.no_value && "text-muted-foreground")}
             >
               {label}
             </span>
-            {lane.retired && <Badge variant="outline">Retired</Badge>}
             {counts && (
               <span className="font-normal text-muted-foreground tabular-nums">
                 {laneTotal(counts)}
