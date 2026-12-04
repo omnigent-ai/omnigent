@@ -1625,12 +1625,14 @@ async def test_an_archived_lead_backs_off_until_heal_replaces_it(
 async def test_a_replaced_lead_gets_the_updates_without_waiting_out_the_backoff(
     project_client, project_app, db_uri, monkeypatch
 ):
-    """Backing off from a Lead that's gone, the next flush tries a new Lead at once."""
+    """Backing off from a Lead that's gone, a new Lead gets the updates at the next router
+    check, well before the backoff ends; between checks the router isn't looked up."""
     store = SqlAlchemyConversationStore(db_uri)
     project, _ = await _project_with_comment(project_client, "Replaced")
     store.update_conversation(project["main_session_id"], archived=True)
     service = project_app.state.project_ticket_notifications
-    _clock, attempts = _tracked(service, monkeypatch)
+    clock, attempts = _tracked(service, monkeypatch)
+    monkeypatch.setattr(service, "retry_delay", lambda _failures: 300.0)
     await service.flush_page(project_app)
     await service.flush_page(project_app)
     assert attempts == [project["id"]]
@@ -1643,7 +1645,15 @@ async def test_a_replaced_lead_gets_the_updates_without_waiting_out_the_backoff(
         user_id=None,
         expected_main_session_id=project["main_session_id"],
     )
-    # Well inside the backoff: no clock change.
+    lookups = []
+    original_get = service.projects.get
+    monkeypatch.setattr(
+        service.projects, "get", lambda *a, **k: lookups.append(a) or original_get(*a, **k)
+    )
+    clock[0] += 10
+    await service.flush_page(project_app)
+    assert (attempts, lookups) == ([project["id"]], [])
+    clock[0] += 21
     await service.flush_page(project_app)
     assert attempts == [project["id"], project["id"]]
     assert service.tickets.pending_notifications() == []

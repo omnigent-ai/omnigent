@@ -2211,3 +2211,46 @@ async def test_saved_delivery_identifies_failed_boundary(
             if getattr(r, "event_name", None) == "scheduled_run_prompt_sent"
         ]
     ) == int(reported_stage == "post_delivery")
+
+
+async def test_peer_messages_in_the_saved_queue_count_as_peer_not_as_the_owners(
+    startup_env: _Env,
+) -> None:
+    """Peer messages saved for a busy session hit the peer cap; the owner can still send."""
+    from omnigent.errors import QueueFullError
+    from omnigent.server import session_queue_limits
+
+    env = startup_env
+    session_id = await _create(env)
+    startup = env.app.state.startup_inputs
+    sender = uuid4().hex
+    for number in range(session_queue_limits.PEER_CAP):
+        await startup.enqueue(
+            session_id,
+            SessionEventInput.model_validate(
+                {
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": f"From a worker {number}"}],
+                    },
+                }
+            ),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+            from_session=sender,
+        )
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None
+    with pytest.raises(QueueFullError) as refused:
+        await session_queue_limits.check_room(env.app, conv, input_class="peer", user_id=None)
+    assert refused.value.details == {
+        "class": "peer",
+        "limit": "per_target",
+        "queued": session_queue_limits.PEER_CAP,
+        "cap": session_queue_limits.PEER_CAP,
+    }
+    await session_queue_limits.check_room(env.app, conv, input_class="person", user_id=None)
+    followup = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+    assert followup.status_code == 202, followup.text

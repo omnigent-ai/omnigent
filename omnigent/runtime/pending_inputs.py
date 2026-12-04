@@ -354,8 +354,16 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
     if entries is None:
         return
     stale = [pid for pid, entry in entries.items() if now - entry.created_at > _TTL_S]
+    if stale:
+        logging.getLogger(__name__).warning(
+            "Stopped tracking %d waiting message(s) for session %s after %.0f s",
+            len(stale),
+            conversation_id,
+            _TTL_S,
+        )
     for pid in stale:
         entries.pop(pid, None)
+        _dropped.append((conversation_id, pid, "expired"))
     if not entries:
         _pending.pop(conversation_id, None)
 
@@ -370,6 +378,18 @@ def make_pending_id(conversation_id: str, stable_id: str | None = None) -> str:
     return f"pending_{identifier.hex}"
 
 
+# Entries dropped by expiry or the cap, reported outside the lock: (conversation, pending id, why).
+_dropped: list[tuple[str, str, str]] = []
+DropListener = Callable[[str, bool, str], None]
+_drop_listener: DropListener | None = None
+
+
+def set_drop_listener(listener: DropListener | None) -> None:
+    """Install (or clear) the callback told of each dropped entry: (session, from peer, why)."""
+    global _drop_listener
+    _drop_listener = listener
+
+
 _Params = ParamSpec("_Params")
 _Result = TypeVar("_Result")
 DepthListener = Callable[[str, int], None]
@@ -382,6 +402,26 @@ def set_depth_listener(listener: DepthListener | None) -> None:
     _depth_listener = listener
 
 
+def _report_drops(conversation_id: str) -> None:
+    """Tell the drop listener about this conversation's entries dropped since last time."""
+    with _lock:
+        mine = [drop for drop in _dropped if drop[0] == conversation_id]
+        if not mine:
+            return
+        _dropped[:] = [drop for drop in _dropped if drop[0] != conversation_id]
+        reports = [
+            (_senders.get((conversation_id, pending_id)) is not None, reason)
+            for _, pending_id, reason in mine
+        ]
+    listener = _drop_listener
+    for from_peer, reason in reports:
+        if listener is not None:
+            try:
+                listener(conversation_id, from_peer, reason)
+            except Exception:
+                logging.getLogger(__name__).debug("Drop listener failed", exc_info=True)
+
+
 def _reports_depth(
     function: Callable[Concatenate[str, _Params], _Result],
 ) -> Callable[Concatenate[str, _Params], _Result]:
@@ -392,6 +432,7 @@ def _reports_depth(
         try:
             return function(conversation_id, *args, **kwargs)
         finally:
+            _report_drops(conversation_id)
             listener = _depth_listener
             if listener is not None:
                 try:
@@ -459,11 +500,11 @@ def record(
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
-        _evict_beyond_cap(entries)
+        _evict_beyond_cap(entries, conversation_id)
     return pending_id
 
 
-def _evict_beyond_cap(entries: dict[str, _Entry]) -> None:
+def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> None:
     """
     Drop the oldest unheld entries until at most the cap remain unheld.
 
@@ -475,18 +516,21 @@ def _evict_beyond_cap(entries: dict[str, _Entry]) -> None:
     persist's drain, so the queue never exceeds twice the cap.
 
     :param entries: One conversation's ``{pending_id: entry}`` map.
+    :param conversation_id: Its conversation, for the log and the drop report.
     """
     unheld = [pid for pid, entry in entries.items() if not entry.held]
     excess = len(unheld) - _MAX_ENTRIES_PER_CONVERSATION
     if excess <= 0:
         return
     logging.getLogger(__name__).warning(
-        "Dropped %d waiting message record(s) past the per-session cap of %d",
+        "Dropped %d waiting message record(s) for session %s past the cap of %d",
         excess,
+        conversation_id,
         _MAX_ENTRIES_PER_CONVERSATION,
     )
     for pending_id in unheld[:excess]:
         entries.pop(pending_id, None)
+        _dropped.append((conversation_id, pending_id, "over_cap"))
 
 
 def pending_id_for_stable_id(conversation_id: str, stable_id: str) -> str | None:
@@ -1096,12 +1140,14 @@ def outstanding(conversation_id: str) -> list[Outstanding]:
         entries = _pending.get(conversation_id)
         if entries is None:
             return []
+        # Entries keep a monotonic clock; callers compare wall-clock times.
+        offset = time.time() - _now()
         return [
             Outstanding(
                 pending_id=entry.pending_id,
                 created_by=entry.created_by,
                 from_peer=_senders.get((conversation_id, entry.pending_id)) is not None,
-                created_at=entry.created_at,
+                created_at=entry.created_at + offset,
             )
             for entry in entries.values()
             if not entry.interrupted and not entry.held
@@ -1446,3 +1492,4 @@ def reset_for_tests() -> None:
         _pending.clear()
         _outcomes.clear()
         _senders.clear()
+        _dropped.clear()

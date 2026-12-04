@@ -116,11 +116,16 @@ def record_queue_depth(
 
 
 def install() -> None:
-    """Have the pending index report its depth, as the saved queue does."""
+    """Have the pending index report its depth and drops, as the saved queue does."""
     from omnigent.runtime import pending_inputs
 
     pending_inputs.set_depth_listener(
         lambda session_id, queued: record_queue_depth(session_id, queued, source="pending")
+    )
+    pending_inputs.set_drop_listener(
+        lambda session_id, from_peer, _reason: record(
+            session_id, "peer" if from_peer else "person", "dropped"
+        )
     )
 
 

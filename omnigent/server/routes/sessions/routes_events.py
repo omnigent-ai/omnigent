@@ -2000,9 +2000,10 @@ def register_events_routes(
         async def queue_for_startup() -> dict[str, Any]:
             """Save an authorized input for background delivery, not runner readiness."""
             assert startup is not None
+            from_session = None
             if peer_message:
                 assert isinstance(request, Request)
-                await asyncio.to_thread(
+                source = await asyncio.to_thread(
                     require_orchestration_source,
                     request,
                     user_id,
@@ -2010,10 +2011,16 @@ def register_events_routes(
                     permission_store,
                     target_id=session_id,
                 )
+                from_session = source.id
             # Identity is needed for deferred authorization; a saved task stays
             # accepted after later sharing.
             saved = await startup.enqueue(
-                session_id, body, user_id=user_id, headers=request.headers, first=False
+                session_id,
+                body,
+                user_id=user_id,
+                headers=request.headers,
+                first=False,
+                from_session=from_session,
             )
             await startup.deliver_pending(request.app, session_id)
             return {

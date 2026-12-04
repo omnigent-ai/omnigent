@@ -19187,6 +19187,17 @@
             "title": "Background Titles Enabled",
             "type": "boolean"
           },
+          "from_session": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "From Session"
+          },
           "model_override": {
             "anyOf": [
               {

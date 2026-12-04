@@ -110,3 +110,20 @@ def test_the_pending_index_reports_its_depth_after_each_change(session_id: str) 
         pending_inputs.set_depth_listener(None)
         pending_inputs.reset_for_tests()
     assert seen == [(session_id, 1), (session_id, 2), (session_id, 1)]
+
+
+def test_the_pending_index_reports_each_message_it_drops(
+    session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime import pending_inputs
+
+    monkeypatch.setattr(pending_inputs, "_MAX_ENTRIES_PER_CONVERSATION", 1)
+    dropped: list[tuple[str, bool, str]] = []
+    pending_inputs.set_drop_listener(lambda *drop: dropped.append(drop))
+    try:
+        pending_inputs.record(session_id, [{"type": "input_text", "text": "one"}])
+        pending_inputs.record(session_id, [{"type": "input_text", "text": "two"}])
+    finally:
+        pending_inputs.set_drop_listener(None)
+        pending_inputs.reset_for_tests()
+    assert dropped == [(session_id, False, "over_cap")]

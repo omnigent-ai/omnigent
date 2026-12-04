@@ -118,6 +118,12 @@ def automatic_kind(item: ConversationItem, session_id: str) -> str | None:
     return "scheduled_prompt" if options.scheduled_run is not None else None
 
 
+def peer_sender(item: ConversationItem) -> str | None:
+    """The session that sent a saved peer message, or None for anyone else's input."""
+    options = item.data.startup_options if isinstance(item.data, MessageData) else None
+    return options.from_session if options is not None else None
+
+
 def _expired_ledger(conv: Conversation | None) -> tuple[int, int] | None:
     raw = conv.labels.get(EXPIRED_AUTOMATIC_LABEL) if conv is not None else None
     try:
@@ -317,6 +323,7 @@ class ManagedStartupInputs:
         headers: Headers,
         first: bool = True,
         automatic: str | None = None,
+        from_session: str | None = None,
     ) -> ConversationItem:
         from omnigent.server.background_session_titles import background_session_titles_enabled
         from omnigent.server.routes._sessions.helpers import (
@@ -353,6 +360,7 @@ class ManagedStartupInputs:
                     background_titles_enabled=background_session_titles_enabled(headers),
                     scheduled_run=current_scheduled_run(),
                     automatic=automatic,
+                    from_session=from_session,
                 )
             }
         )
@@ -991,6 +999,7 @@ class ManagedStartupInputs:
         session_queue_stats.record_queue_depth(
             conv.id, sum(1 for item in items if item.status != "failed")
         )
+        first_automatic = None
         for item in items:
             if item.status == "failed":
                 continue
@@ -999,8 +1008,12 @@ class ManagedStartupInputs:
                     return None, item
                 self._watch_receipt(conv, item)
                 continue
-            return item, None
-        return None, None
+            # A person's or another session's message goes before automatic ones.
+            if automatic_kind(item, conv.id) is None:
+                return item, None
+            if first_automatic is None:
+                first_automatic = item
+        return first_automatic, None
 
     def _holds_back(self, conv: Conversation, item: ConversationItem) -> bool:
         """Whether a submitted input awaiting its echo is still within its hold."""

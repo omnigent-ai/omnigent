@@ -70,6 +70,8 @@ GIVE_UP_SWEEP_SECONDS = 60.0
 
 # A sent update the router hasn't read holds the next batch back at most this long.
 FOLD_WHILE_UNREAD_SECONDS = 120.0
+# While backing off, how often to look for a new router, e.g. a healed Lead.
+ROUTER_CHECK_SECONDS = 30.0
 DeliveryOutcome = Literal["delivered", "idle", "failed"]
 
 
@@ -163,7 +165,8 @@ class ProjectTicketNotifications:
         # retries at once, and the give-up sweep still bounds how long anything waits.
         self._retry: dict[tuple[str, str], tuple[int, float]] = {}
         # The router each backing-off project last failed to reach, and its owner.
-        self._failed_router: dict[tuple[int, str], tuple[str, str | None]] = {}
+        self._failed_router: dict[tuple[Any, str], tuple[str, str | None]] = {}
+        self._router_checked_at: dict[tuple[Any, str], float] = {}
         self._swept_at = 0.0
         self._random = rng or random.Random()
         self._wake = asyncio.Event()
@@ -209,6 +212,8 @@ class ProjectTicketNotifications:
         waiting = {(project["workspace_id"], project["project_id"]) for project in pending}
         for key in [key for key in self._retry if key not in waiting]:
             del self._retry[key]
+            self._failed_router.pop(key, None)
+            self._router_checked_at.pop(key, None)
         due_before = now - self.digest_seconds
         for project in pending:
             key = (project["workspace_id"], project["project_id"])
@@ -218,6 +223,10 @@ class ProjectTicketNotifications:
                 continue
             retry = self._retry.get(key)
             if retry is not None and now < retry[1] and not force_digest:
+                # Looked up at most every ROUTER_CHECK_SECONDS, so backing off stays cheap.
+                if now - self._router_checked_at.get(key, 0.0) < ROUTER_CHECK_SECONDS:
+                    continue
+                self._router_checked_at[key] = now
                 if not await self._router_changed(app, key):
                     continue
                 # A healed or replaced router can take the updates now.
@@ -570,7 +579,7 @@ class ProjectTicketNotifications:
         self._failed_router[key] = (router_session, project.user_id)
         return "failed"
 
-    async def _router_changed(self, app: Any, key: tuple[int, str]) -> bool:
+    async def _router_changed(self, app: Any, key: tuple[Any, str]) -> bool:
         """Whether a project backing off now has a different router than the one that failed."""
         failed = self._failed_router.get(key)
         if failed is None:

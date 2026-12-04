@@ -357,6 +357,8 @@ class StartupInputOptions(BaseModel):
     scheduled_run: ScheduledRunLogContext | None = None
     # Server-sent turns such as ticket digests; they expire instead of showing as undelivered.
     automatic: str | None = None
+    # The session that sent a peer message, so it counts toward the peer cap, not a person's.
+    from_session: str | None = None
 
 
 # Longest harness message phase kept, e.g. Codex ``"partial_answer"``.

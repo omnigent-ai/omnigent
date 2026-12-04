@@ -55,7 +55,7 @@ def count_waiting(conv: Conversation, saved: list[Any] | None) -> Waiting:
     :param saved: Its saved inputs (``list_pending_inputs``), or ``None`` when it
         keeps no saved queue.
     """
-    from omnigent.server.startup_inputs import automatic_kind
+    from omnigent.server.startup_inputs import automatic_kind, peer_sender
 
     waiting = Waiting()
     seen: set[str] = set()
@@ -71,6 +71,10 @@ def count_waiting(conv: Conversation, saved: list[Any] | None) -> Waiting:
             else:
                 waiting.automatic += 1
             waiting._note(input_class, float(item.created_at))
+            continue
+        if peer_sender(item) is not None:
+            waiting.peer += 1
+            waiting._note("peer", float(item.created_at))
             continue
         sender = item.created_by or RESERVED_USER_LOCAL
         waiting.person += 1
