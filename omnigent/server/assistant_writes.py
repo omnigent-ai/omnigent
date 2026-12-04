@@ -15,13 +15,32 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.requests import Request
 
 from omnigent.entities.project import Project
-from omnigent.errors import OmnigentError
+from omnigent.entities.project_ticket import CreateTicket, TicketActor, TicketLabel
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory import tickets as factory_tickets
+from omnigent.factory.access import FactoryCaller
 from omnigent.server.assistant_messages import REQUESTED_BY_MAX_CHARS
-from omnigent.server.assistant_write_limits import PROJECT_NAME_MAX_CHARS
+from omnigent.server.assistant_source import owner_of_project
+from omnigent.server.assistant_write_limits import (
+    ID_MAX_CHARS,
+    LABEL_KEY_MAX_CHARS,
+    LABEL_VALUE_MAX_CHARS,
+    PROJECT_NAME_MAX_CHARS,
+    TICKET_DESCRIPTION_MAX_CHARS,
+    TICKET_LABELS_MAX,
+    TICKET_TITLE_MAX_CHARS,
+)
+from omnigent.server.auth import LEVEL_MANAGE, AuthProvider
+from omnigent.server.needs_you import factory_running_ids
 from omnigent.server.project_main_session import create_initial_main_session
 from omnigent.server.routes._sessions.helpers import announce_projects_changed
 from omnigent.server.session_orchestration import require_named_source_private
 from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
+from omnigent.stores.project_ticket_store import ProjectTicketStore
+from omnigent.util.uuid import normalize_uuid
+
+# Sign-off labels and the needs-human ask: a person's own edits, which Otto never makes.
+PROTECTED_LABEL_KEYS = frozenset({"product-ok", "risk-ok", "owner-ok", "push-ok", "needs-human"})
 
 
 class AssistantProjectCreate(BaseModel):
@@ -87,4 +106,153 @@ def project_create_response(project: Project) -> dict[str, Any]:
         "object": "assistant.project",
         "id": project.id,
         "main_session_id": project.main_session_id,
+    }
+
+
+class AssistantTicketLabel(BaseModel):
+    """One label on a ticket Otto files."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = Field(min_length=1, max_length=LABEL_KEY_MAX_CHARS)
+    value: str | None = Field(default=None, max_length=LABEL_VALUE_MAX_CHARS)
+
+
+class AssistantTicketCreate(BaseModel):
+    """The arguments of ``assistant_ticket_create``, filed in one owned project."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project: str = Field(min_length=1, max_length=ID_MAX_CHARS)
+    title: str = Field(min_length=1, max_length=TICKET_TITLE_MAX_CHARS)
+    description: str = Field(default="", max_length=TICKET_DESCRIPTION_MAX_CHARS)
+    labels: list[AssistantTicketLabel] = Field(default_factory=list, max_length=TICKET_LABELS_MAX)
+    requested_by: str | None = Field(default=None, max_length=REQUESTED_BY_MAX_CHARS)
+
+    @field_validator("title")
+    @classmethod
+    def trim_title(cls, value: str) -> str:
+        """Trim the title, and refuse one that is only whitespace."""
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("title must not be empty")
+        return trimmed
+
+    @field_validator("labels")
+    @classmethod
+    def unique_label_keys(cls, labels: list[AssistantTicketLabel]) -> list[AssistantTicketLabel]:
+        """Refuse two labels with the same key."""
+        if len({label.key for label in labels}) != len(labels):
+            raise ValueError("label keys must be unique")
+        return labels
+
+
+def owned_project(
+    project_store: ProjectStore,
+    reference: str,
+    *,
+    user_id: str | None,
+    owner: str,
+    auth_provider: AuthProvider | None,
+) -> Project:
+    """The project *reference* names, when *owner* owns it. Shared projects are refused.
+
+    :raises OmnigentError: ``NOT_FOUND`` when the person can't see the project, and ``FORBIDDEN``
+        when it is shared with them rather than owned, whatever the share level.
+    """
+    project = project_store.get(normalize_uuid(reference.strip()), user_id=user_id)
+    if project is None:
+        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+    if owner_of_project(project, auth_provider) != owner:
+        raise OmnigentError(
+            "An agent can only change a project its owner owns", code=ErrorCode.FORBIDDEN
+        )
+    return project
+
+
+def refuse_protected_labels(keys: list[str]) -> None:
+    """Refuse a label Otto may not set: a sign-off or the needs-human ask.
+
+    :raises OmnigentError: ``FORBIDDEN`` naming the protected keys.
+    """
+    protected = sorted(set(keys) & PROTECTED_LABEL_KEYS)
+    if protected:
+        raise OmnigentError(
+            f"Otto can't set {', '.join(f'`{key}`' for key in protected)}; "
+            "a person sets sign-offs and answers needs-human asks",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
+def runs_factory(project: Project, factory: Any) -> bool:
+    """Whether Factory runs *project*'s board, so its tickets live in Factory's store."""
+    return factory is not None and project.id in factory_running_ids(
+        {project.id: project}, factory
+    )
+
+
+async def create_owned_ticket(
+    request: Request,
+    user_id: str | None,
+    owner: str,
+    source_session_id: str,
+    body: AssistantTicketCreate,
+    *,
+    project_store: ProjectStore,
+    ticket_store: ProjectTicketStore,
+    auth_provider: AuthProvider | None,
+) -> dict[str, Any]:
+    """File *body* as a ticket in the owner's project, on the board that project uses.
+
+    A Factory project files through Factory's ticket logic as the owner's Otto session. Any other
+    project files on the feature board. Mention delivery, wake-ups and usage metrics that a
+    person's create runs are skipped, so filing a ticket messages no one.
+
+    :raises OmnigentError: ``NOT_FOUND``, ``FORBIDDEN`` for a shared project or a protected label,
+        or the board's own refusal.
+    """
+    project = await asyncio.to_thread(
+        owned_project,
+        project_store,
+        body.project,
+        user_id=user_id,
+        owner=owner,
+        auth_provider=auth_provider,
+    )
+    refuse_protected_labels([label.key for label in body.labels])
+    labels = [label.model_dump(exclude_none=True) for label in body.labels]
+    factory = getattr(request.app.state, "factory", None)
+    if factory is not None and runs_factory(project, factory):
+        caller = FactoryCaller(
+            user_id=user_id,
+            project=project,
+            level=LEVEL_MANAGE,
+            source_session_id=source_session_id,
+        )
+        ticket = await asyncio.to_thread(
+            factory_tickets.create_ticket,
+            factory,
+            caller,
+            title=body.title,
+            description=body.description,
+            labels=labels,
+        )
+        board = "factory"
+    else:
+        ticket = await asyncio.to_thread(
+            ticket_store.create,
+            project.id,
+            CreateTicket(
+                title=body.title,
+                description=body.description,
+                labels=[TicketLabel(**label) for label in labels],
+            ),
+            TicketActor(user_id=user_id, session_id=source_session_id),
+        )
+        board = "tickets"
+    return {
+        "object": "assistant.ticket",
+        "id": ticket["id"],
+        "project_id": project.id,
+        "board": board,
     }

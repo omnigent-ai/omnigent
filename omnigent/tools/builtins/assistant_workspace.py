@@ -30,7 +30,14 @@ from omnigent.server.assistant_settings import (
     FLAG_OUTCOMES,
     FLAG_REASON_MAX_CHARS,
 )
-from omnigent.server.assistant_write_limits import PROJECT_NAME_MAX_CHARS
+from omnigent.server.assistant_write_limits import (
+    LABEL_KEY_MAX_CHARS,
+    LABEL_VALUE_MAX_CHARS,
+    PROJECT_NAME_MAX_CHARS,
+    TICKET_DESCRIPTION_MAX_CHARS,
+    TICKET_LABELS_MAX,
+    TICKET_TITLE_MAX_CHARS,
+)
 from omnigent.tools.base import Tool
 
 # The largest page a project read returns. Kept equal to the server's cap by a test.
@@ -329,6 +336,45 @@ class AssistantProjectCreateTool(_AssistantWorkspaceTool):
     )
 
 
+class AssistantTicketCreateTool(_AssistantWorkspaceTool):
+    """File a ticket in one of the person's projects. Asks first."""
+
+    tool_name = "assistant_ticket_create"
+    tool_description = (
+        "File a ticket in a project the person owns, on the board that project uses. The person "
+        "sees every field on a card and approves it before the ticket is filed. Sign-off labels "
+        "and needs-human are the person's to set, so they are refused here. Pass requested_by "
+        "when someone asked for the ticket; it is shown on the card and records nothing."
+    )
+    parameters = _object(
+        {
+            "project": {
+                **_ID,
+                "description": "The project's ID. Shared projects are read-only for Otto.",
+            },
+            "title": {"type": "string", "minLength": 1, "maxLength": TICKET_TITLE_MAX_CHARS},
+            "description": {"type": "string", "maxLength": TICKET_DESCRIPTION_MAX_CHARS},
+            "labels": {
+                "type": "array",
+                "maxItems": TICKET_LABELS_MAX,
+                "items": _object(
+                    {
+                        "key": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": LABEL_KEY_MAX_CHARS,
+                        },
+                        "value": {"type": "string", "maxLength": LABEL_VALUE_MAX_CHARS},
+                    },
+                    required=("key",),
+                ),
+            },
+            "requested_by": {"type": "string", "maxLength": REQUESTED_BY_MAX_CHARS},
+        },
+        required=("project", "title"),
+    )
+
+
 ASSISTANT_WORKSPACE_TOOLS: tuple[type[Tool], ...] = (
     AssistantOverviewTool,
     AssistantProjectReadTool,
@@ -339,6 +385,7 @@ ASSISTANT_WORKSPACE_TOOLS: tuple[type[Tool], ...] = (
     TellPersonTool,
     AssistantProposeTool,
     AssistantProjectCreateTool,
+    AssistantTicketCreateTool,
 )
 ASSISTANT_WORKSPACE_TOOL_NAMES: frozenset[str] = frozenset(
     tool.name() for tool in ASSISTANT_WORKSPACE_TOOLS

@@ -12,12 +12,15 @@ from fastapi import APIRouter, Depends, Request
 
 from omnigent.server.assistant_writes import (
     AssistantProjectCreate,
+    AssistantTicketCreate,
     create_owned_project,
+    create_owned_ticket,
     project_create_response,
 )
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._assistant_authority import agent_assistant, assistant_feature_gate
 from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
+from omnigent.stores.project_ticket_store import ProjectTicketStore
 
 
 def create_assistant_writes_router(
@@ -25,6 +28,7 @@ def create_assistant_writes_router(
     conversations: ConversationStore,
     permissions: PermissionStore | None,
     project_store: ProjectStore,
+    ticket_store: ProjectTicketStore,
     auth_provider: AuthProvider | None,
 ) -> APIRouter:
     """Build Otto's write routes (mounted under ``/v1``).
@@ -32,6 +36,7 @@ def create_assistant_writes_router(
     :param conversations: Sessions the caller is checked against.
     :param permissions: Session permissions; ``None`` when sign-in is off.
     :param project_store: The projects a person owns or is shared on.
+    :param ticket_store: The feature board's tickets.
     :param auth_provider: Auth provider; ``None`` when auth is off.
     """
     router = APIRouter(dependencies=[Depends(assistant_feature_gate)])
@@ -56,5 +61,25 @@ def create_assistant_writes_router(
             permission_store=permissions,
         )
         return project_create_response(project)
+
+    @router.post("/assistant/agent/tickets")
+    async def agent_ticket_create(request: Request, body: AssistantTicketCreate) -> dict[str, Any]:
+        user_id, owner, source = await agent_assistant(
+            request,
+            "Filing tickets",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            permissions=permissions,
+        )
+        return await create_owned_ticket(
+            request,
+            user_id,
+            owner,
+            source,
+            body,
+            project_store=project_store,
+            ticket_store=ticket_store,
+            auth_provider=auth_provider,
+        )
 
     return router

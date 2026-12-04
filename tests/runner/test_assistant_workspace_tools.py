@@ -26,7 +26,13 @@ from omnigent.server.assistant_messages import (
 )
 from omnigent.server.assistant_project_reads import PAGE_MAX
 from omnigent.server.assistant_settings import FLAG_REASON_MAX_CHARS
-from omnigent.server.assistant_write_limits import PROJECT_NAME_MAX_CHARS
+from omnigent.server.assistant_write_limits import (
+    LABEL_KEY_MAX_CHARS,
+    PROJECT_NAME_MAX_CHARS,
+    TICKET_DESCRIPTION_MAX_CHARS,
+    TICKET_LABELS_MAX,
+    TICKET_TITLE_MAX_CHARS,
+)
 from omnigent.spec.types import AgentSpec, ToolGroupsConfig
 from omnigent.tools.builtins.assistant_workspace import (
     ASSISTANT_WORKSPACE_TOOL_NAMES,
@@ -100,6 +106,7 @@ def test_the_tools_have_the_contract_names() -> None:
         "tell_person",
         "assistant_propose",
         "assistant_project_create",
+        "assistant_ticket_create",
     } == ASSISTANT_WORKSPACE_TOOL_NAMES
     assert ASSISTANT_WORKSPACE_ROUTE_NAMES == ASSISTANT_WORKSPACE_TOOL_NAMES
 
@@ -152,6 +159,11 @@ def test_the_schema_bounds_match_the_server_bounds() -> None:
     assert card["actions"]["maxItems"] == CARD_ACTIONS_MAX
     project_name = _parameters("assistant_project_create")["properties"]["name"]
     assert project_name["maxLength"] == PROJECT_NAME_MAX_CHARS
+    ticket = _parameters("assistant_ticket_create")["properties"]
+    assert ticket["title"]["maxLength"] == TICKET_TITLE_MAX_CHARS
+    assert ticket["description"]["maxLength"] == TICKET_DESCRIPTION_MAX_CHARS
+    assert ticket["labels"]["maxItems"] == TICKET_LABELS_MAX
+    assert ticket["labels"]["items"]["properties"]["key"]["maxLength"] == LABEL_KEY_MAX_CHARS
 
 
 def test_the_required_arguments_are_the_contract_arguments() -> None:
@@ -306,3 +318,29 @@ async def test_a_call_without_a_server_or_a_session_is_refused() -> None:
     )
 
     assert "requires a session with server access" in out["error"]
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("assistant_project_create", {"name": "Docs", "requested_by": "serena-test Lead"}),
+        (
+            "assistant_ticket_create",
+            {
+                "project": "p1",
+                "title": "Export drops rows",
+                "description": "Page two",
+                "labels": [{"key": "kind", "value": "bug"}, {"key": "triage"}],
+                "requested_by": "serena-test Lead",
+            },
+        ),
+    ],
+)
+async def test_a_write_sends_exactly_the_arguments_its_card_shows(
+    name: str, arguments: dict[str, Any]
+) -> None:
+    seen, handler = _recorder()
+
+    await _run(name, {**arguments, "extra": "dropped"}, handler)
+
+    assert json.loads(seen[-1].content) == arguments

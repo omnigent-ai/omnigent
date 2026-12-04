@@ -15,6 +15,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -28,6 +29,7 @@ ALICE = "alice@example.com"
 BOB = "bob@example.com"
 RUNNER_TOKEN = "otto-test-runner-token"
 AGENT_PROJECTS_PATH = "/v1/assistant/agent/projects"
+AGENT_TICKETS_PATH = "/v1/assistant/agent/tickets"
 PROJECTS_PATH = "/v1/projects"
 
 
@@ -86,6 +88,13 @@ async def _writes(db_uri: str, tmp_path: Path, features: str) -> AsyncIterator[W
 async def writes(db_uri: str, tmp_path: Path) -> AsyncIterator[Writes]:
     """Otto on the feature board: Factory off, so a new project's Lead starts here."""
     async for ws in _writes(db_uri, tmp_path, features=""):
+        yield ws
+
+
+@pytest_asyncio.fixture
+async def writes_factory(db_uri: str, tmp_path: Path) -> AsyncIterator[Writes]:
+    """Otto with Factory on, so a project that turns Factory on files through Factory."""
+    async for ws in _writes(db_uri, tmp_path, features="factory"):
         yield ws
 
 
@@ -180,3 +189,151 @@ async def test_a_project_whose_lead_cannot_start_is_removed_again(writes: Writes
         )
 
     assert await _owned_project_names(writes.client, ALICE) == []
+
+
+# Ticket create
+
+
+async def _feature_project(client: httpx.AsyncClient, user: str, name: str) -> str:
+    created = await client.post(PROJECTS_PATH, json={"name": name}, headers=_as(user))
+    assert created.status_code == 200, created.text
+    return created.json()["id"]
+
+
+async def _factory_project(client: httpx.AsyncClient, db_uri: str, name: str) -> str:
+    project_id = await _feature_project(client, ALICE, name)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=ALICE, changes={"enabled": True}
+    )
+    return project_id
+
+
+def _ticket_body(project: str, **changes: Any) -> dict[str, Any]:
+    return {"project": project, "title": "Export drops rows", **changes}
+
+
+async def test_otto_files_a_ticket_on_a_feature_board_project(writes: Writes) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+
+    response = await writes.client.post(
+        AGENT_TICKETS_PATH,
+        json=_ticket_body(
+            project, description="Page two", labels=[{"key": "kind", "value": "bug"}]
+        ),
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["board"] == "tickets"
+    assert response.json()["project_id"] == project
+    listed = await writes.client.get(f"/v1/projects/{project}/tickets", headers=_as(ALICE))
+    assert "Export drops rows" in listed.text
+
+
+async def test_otto_files_a_ticket_on_a_factory_project_through_factory(
+    writes_factory: Writes,
+) -> None:
+    project = await _factory_project(writes_factory.client, writes_factory.db_uri, "Factory board")
+
+    response = await writes_factory.client.post(
+        AGENT_TICKETS_PATH, json=_ticket_body(project), headers=_as(ALICE, writes_factory.otto)
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["board"] == "factory"
+    listed = await writes_factory.client.get(
+        f"/v1/projects/{project}/factory/tickets", headers=_as(ALICE)
+    )
+    assert "Export drops rows" in listed.text
+
+
+async def test_a_shared_project_is_refused_at_manager_level_and_nothing_is_filed(
+    writes: Writes,
+) -> None:
+    shared = await _feature_project(writes.client, BOB, "Bob's board")
+    shared_to_alice = await writes.client.post(
+        f"/v1/projects/{shared}/shares",
+        json={"user_id": ALICE, "role": "manager"},
+        headers=_as(BOB),
+    )
+    assert shared_to_alice.status_code == 200, shared_to_alice.text
+
+    response = await writes.client.post(
+        AGENT_TICKETS_PATH, json=_ticket_body(shared), headers=_as(ALICE, writes.otto)
+    )
+
+    assert response.status_code == 403
+    assert "An agent can only change a project its owner owns" in response.text
+    listed = await writes.client.get(f"/v1/projects/{shared}/tickets", headers=_as(BOB))
+    assert "Export drops rows" not in listed.text
+
+
+async def test_a_project_the_person_cannot_see_is_not_found(writes: Writes) -> None:
+    hidden = await _feature_project(writes.client, BOB, "Bob's private board")
+
+    response = await writes.client.post(
+        AGENT_TICKETS_PATH, json=_ticket_body(hidden), headers=_as(ALICE, writes.otto)
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize("source", [None, "other"])
+async def test_a_person_or_another_session_cannot_file_through_otto(
+    writes: Writes, source: str | None
+) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+    source_id = writes.other if source == "other" else None
+
+    response = await writes.client.post(
+        AGENT_TICKETS_PATH, json=_ticket_body(project), headers=_as(ALICE, source_id)
+    )
+
+    assert response.status_code == 403
+    listed = await writes.client.get(f"/v1/projects/{project}/tickets", headers=_as(ALICE))
+    assert "Export drops rows" not in listed.text
+
+
+@pytest.mark.parametrize(
+    "label_key", ["product-ok", "risk-ok", "owner-ok", "push-ok", "needs-human"]
+)
+async def test_otto_cannot_file_a_sign_off_or_a_needs_human_label(
+    writes: Writes, label_key: str
+) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+
+    response = await writes.client.post(
+        AGENT_TICKETS_PATH,
+        json=_ticket_body(project, labels=[{"key": label_key, "value": "yes"}]),
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 403
+    assert "Otto can't set" in response.text
+    listed = await writes.client.get(f"/v1/projects/{project}/tickets", headers=_as(ALICE))
+    assert "Export drops rows" not in listed.text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"title": "   "},
+        {"title": "x" * 161},
+        {"title": "Docs", "labels": [{"key": f"k{index}"} for index in range(21)]},
+        {"title": "Docs", "labels": [{"key": "kind"}, {"key": "kind"}]},
+        {"title": "Docs", "owner_id": BOB},
+        {"title": "Docs", "stage_id": "done"},
+    ],
+)
+async def test_a_bad_ticket_body_is_refused_and_files_nothing(
+    writes: Writes, body: dict[str, Any]
+) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+
+    response = await writes.client.post(
+        AGENT_TICKETS_PATH, json={"project": project, **body}, headers=_as(ALICE, writes.otto)
+    )
+
+    assert response.status_code == 422, response.text
+    listed = await writes.client.get(f"/v1/projects/{project}/tickets", headers=_as(ALICE))
+    assert "Docs" not in listed.text
