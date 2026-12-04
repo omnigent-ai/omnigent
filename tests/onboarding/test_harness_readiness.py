@@ -107,9 +107,9 @@ def _isolate_cli_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     # install can't flip the binary-missing verdict these tests assert.
     import omnigent._platform as platform
 
-    monkeypatch.delenv("OMNIGENT_CODEX_PATH", raising=False)
-    monkeypatch.delenv("OMNIGENT_PI_PATH", raising=False)
-    monkeypatch.delenv("HARNESS_PI_PATH", raising=False)
+    for name in list(os.environ):
+        if name.startswith(("OMNIGENT_", "HARNESS_")) and name.endswith("_PATH"):
+            monkeypatch.delenv(name)
     monkeypatch.setattr(platform, "_cli_fallback_dirs", lambda: ())
     # Native readiness also requires tmux; pin a supported one ahead of the
     # host's so these verdicts don't depend on whether the machine has tmux.
@@ -838,6 +838,86 @@ def test_configured_harness_map_probes_codex_readiness_once(
     assert result["codex"] == "needs-auth"
     assert result["codex-native"] == "needs-auth"
     assert result["native-codex"] == "needs-auth"
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("auth_ready", [True, False])
+@pytest.mark.parametrize(
+    "scenario", ["explicit", "invalid-explicit", "path", "fallback", "absent"]
+)
+def test_codex_picker_uses_the_selected_executable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    scenario: str,
+    auth_ready: bool,
+) -> None:
+    """All picker aliases inspect the launch-selected CLI and retain auth checks."""
+    import json
+
+    from omnigent import _platform
+    from omnigent.harnesses.codex_native import app_server
+    from omnigent.harnesses.codex_native import main as codex_native
+    from omnigent.onboarding import harness_readiness as readiness
+
+    selected = _write_fake_executable(tmp_path / "selected with spaces", "codex", "9.9.9")
+    default = _write_fake_executable(tmp_path / "path", "codex", "9.9.9")
+    fallback = _write_fake_executable(tmp_path / "fallback", "codex", "9.9.9")
+    for executable in (selected, default, fallback):
+        marker = executable.parent / "probes"
+        body = executable.read_text()
+        executable.write_text(
+            body.replace(
+                "#!/bin/sh\n",
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(marker))}\n',
+                1,
+            )
+        )
+    path_dirs = [str(tmp_path / "tmux-bin")]
+    if scenario in {"path", "invalid-explicit"}:
+        path_dirs.append(str(default.parent))
+    monkeypatch.setenv("PATH", os.pathsep.join(path_dirs))
+    monkeypatch.delenv("HARNESS_CODEX_PATH", raising=False)
+    if scenario == "explicit":
+        monkeypatch.setenv("OMNIGENT_CODEX_PATH", str(selected))
+    elif scenario == "invalid-explicit":
+        monkeypatch.setenv("OMNIGENT_CODEX_PATH", str(tmp_path / "missing" / "codex"))
+    if scenario == "fallback":
+        monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (fallback.parent,))
+
+    auth_path = tmp_path / "auth.json"
+    if auth_ready:
+        auth_path.write_text(json.dumps({"tokens": {"access_token": "synthetic-test-token"}}))
+    config_path = tmp_path / "config.toml"
+    config_path.write_text("")
+    monkeypatch.setattr(
+        codex_native,
+        "_resolve_codex_auth_source",
+        lambda: codex_native._CodexAuthSource(auth_path=auth_path, config_path=config_path),
+    )
+    monkeypatch.setattr(
+        codex_native,
+        "resolve_native_codex_launch",
+        lambda model=None: app_server.NativeCodexLaunch(
+            config_overrides=[], model=None, profile=None
+        ),
+    )
+    availability = readiness._harness_availability
+
+    def codex_only(canonical: str) -> HarnessAvailability:
+        return availability(canonical) if readiness._is_codex_family_harness(canonical) else False
+
+    monkeypatch.setattr(readiness, "_harness_availability", codex_only)
+    binary = {"explicit": selected, "path": default, "fallback": fallback}.get(scenario)
+    expected = (True if auth_ready else HARNESS_NEEDS_AUTH) if binary else HARNESS_BINARY_MISSING
+    reported = configured_harness_map()
+    assert {
+        alias: reported[alias] for alias in ("codex", "codex-native", "native-codex")
+    } == dict.fromkeys(("codex", "codex-native", "native-codex"), expected)
+    for executable in (selected, default, fallback):
+        marker = executable.parent / "probes"
+        assert (marker.read_text().splitlines() if marker.exists() else []) == (
+            ["--version"] if executable == binary else []
+        )
 
 
 def test_configured_harness_map_runs_independent_probes_concurrently(
