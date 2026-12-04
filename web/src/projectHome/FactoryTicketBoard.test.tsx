@@ -885,6 +885,7 @@ describe("Factory project KPI definitions", () => {
   it("preserves a conflicting draft, requires explicit reload and saves against that new revision", async () => {
     let revision = 1;
     let kpis = [measured];
+    let refuseReload = false;
     const recorded = serve({
       owned: true,
       level: LEVEL_MANAGE,
@@ -901,21 +902,41 @@ describe("Factory project KPI definitions", () => {
           kpis = edit.kpis;
           revision += 1;
         }
+        if (method === "GET" && refuseReload)
+          return [
+            503,
+            { error: { code: "unavailable", message: "Reload temporarily unavailable" } },
+          ];
         return [200, { revision, kpis }];
       },
     });
-    renderHome(true);
+    const client = renderHome(true);
     fireEvent.click(await screen.findByRole("button", { name: "KPIs · Beta" }));
     fireEvent.click(await screen.findByRole("button", { name: "Edit KPIs" }));
     fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
       target: { value: "My unsaved target" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Definitions changed while you were editing",
+    act(() =>
+      client.setQueryData(factoryKeys.kpis(PROJECT_ID), {
+        revision: 2,
+        kpis: [{ ...measured, name: "A newer definition" }],
+      }),
     );
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("KPI revision changed");
     expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("My unsaved target");
     expect(screen.getByRole("button", { name: "Save KPIs" })).toBeDisabled();
+    refuseReload = true;
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));
+    await screen.findByText("Reload temporarily unavailable");
+    expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("My unsaved target");
+    expect(screen.getByRole("button", { name: "Save KPIs" })).toBeDisabled();
+    expect(
+      screen
+        .getAllByRole("alert")
+        .some((alert) => alert.textContent?.includes("KPI revision changed")),
+    ).toBe(true);
+    refuseReload = false;
     fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));
     await screen.findByRole("heading", { name: "A newer definition" });
     fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
@@ -978,7 +999,8 @@ describe("Factory project KPI definitions", () => {
     ]);
   });
 
-  it.each([403, 503])("keeps the draft and shows a refused save (%s)", async (status) => {
+  it.each([403, 409, 503])("keeps the draft and shows a refused save (%s)", async (status) => {
+    const message = status === 409 ? "KPI document cap reached" : "Cannot save these definitions";
     const recorded = serve({
       owned: true,
       level: LEVEL_MANAGE,
@@ -987,7 +1009,7 @@ describe("Factory project KPI definitions", () => {
         path !== kpisPath
           ? undefined
           : method === "PUT"
-            ? [status, { error: { code: "refused", message: "Cannot save these definitions" } }]
+            ? [status, { error: { code: "refused", message } }]
             : [200, { revision: 1, kpis: [measured] }],
     });
     renderHome(true);
@@ -997,7 +1019,7 @@ describe("Factory project KPI definitions", () => {
       target: { value: "Keep this draft" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Cannot save these definitions");
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
     expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("Keep this draft");
     expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(1);
   });

@@ -562,6 +562,13 @@ the header menu), and each place is a separate entry point.
   Choose **Insights · Beta** when available to view recorded activity and its UTC
   date range. Escape or **Close** returns to the board. Service errors offer
   **Retry insights**; revoked access hides the view and its entry point.
+  Choose **KPIs · Beta** when available to read the project's targets. The owner
+  uses **Add KPIs** or **Edit KPIs** to define up to six targets, then **Save KPIs**;
+  a KPI that is not measured yet needs a reason and may omit its target. Shared
+  Viewers and Managers can read definitions without edit controls. Refused saves
+  show the server's explanation and keep the draft. After a competing edit,
+  **Discard draft and reload** starts from the current definitions; a failed
+  reload keeps the draft. Unreadable saved definitions are preserved.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked
