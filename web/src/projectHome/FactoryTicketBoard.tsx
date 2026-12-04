@@ -38,22 +38,26 @@ import { cn } from "@/lib/utils";
 import {
   canEditBoard,
   factoryKeys,
+  formatTicketCount,
   getFactorySettings,
   getReadState,
   getTicketSummary,
   listTickets,
   searchTickets,
+  ticketGroupings,
   updateTicket,
   writeErrorMessage,
   type FactoryStage,
   type StageCount,
   type Ticket,
+  type TicketGroup,
 } from "@/lib/factoryApi";
 import { endStages, stageOutcome } from "@/lib/factoryStages";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryShareButton } from "./FactoryShareDialog";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
+import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { LaneTabs } from "./LaneTabs";
 import { useProjectComposerStore } from "./ProjectHomeHeader";
@@ -285,6 +289,8 @@ function FactoryProjectHome({
           projectName={projectName}
           stages={stages}
           canEdit={canEditBoard(level)}
+          groupings={ticketGroupings(settings.data)}
+          groupingsReported={settings.data.ticket_filter_groups !== undefined}
           searchQuery={searchQuery}
           selectedTicketId={ticketId}
           teamButton={
@@ -362,6 +368,8 @@ function FactoryTicketBoard({
   projectName,
   stages,
   canEdit,
+  groupings,
+  groupingsReported,
   searchQuery,
   selectedTicketId,
   overlayClearance,
@@ -373,11 +381,21 @@ function FactoryTicketBoard({
   canEdit: boolean;
   teamButton: ReactNode;
   shareButton: ReactNode;
+  /** Groupings the server can page exactly; none hides the Group menu. */
+  groupings: TicketGroup[];
+  /** Whether the settings list the groups; from a server that omits them, nothing is known. */
+  groupingsReported: boolean;
   searchQuery: string;
   selectedTicketId: string | null;
   overlayClearance?: string;
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
+  const [chosenGroup, setChosenGroup] = useState<TicketGroup | null>(null);
+  // A grouping the server says it no longer offers is dropped, so it doesn't come back by
+  // itself; settings without the list (an older replica, say) only hide it meanwhile.
+  const offered = chosenGroup !== null && groupings.includes(chosenGroup);
+  if (chosenGroup !== null && !offered && groupingsReported) setChosenGroup(null);
+  const group = offered ? chosenGroup : null;
   const summary = useQuery({
     queryKey: [...factoryKeys.board(projectId), "summary"],
     queryFn: () => getTicketSummary(projectId),
@@ -474,33 +492,66 @@ function FactoryTicketBoard({
   };
   const foldFinished =
     searchTerm === "" && ends.length > 1 ? () => toggleFinished(false) : undefined;
+  const toolbar = (
+    <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
+      {searchTerm !== "" && (
+        <p className="text-sm text-muted-foreground" aria-live="polite">
+          {searchStatus}
+        </p>
+      )}
+      {searchTerm !== "" && search.isError && (
+        <Button
+          variant="outline"
+          size="xs"
+          onClick={() =>
+            void (search.isFetchNextPageError ? search.fetchNextPage() : search.refetch())
+          }
+        >
+          Try again
+        </Button>
+      )}
+      {/* Search lists its matches by stage, so the grouping applies once the search clears. */}
+      {searchTerm === "" && groupings.length > 0 && (
+        <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
+      )}
+      {teamButton}
+      {shareButton}
+      {move.isError && (
+        <p role="alert" className="text-sm text-destructive">
+          Couldn’t move {move.variables?.ticket.title}: {writeErrorMessage(move.error)}
+        </p>
+      )}
+    </div>
+  );
+  if (searchTerm === "" && group !== null) {
+    return (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {toolbar}
+        <FactoryTicketGroups
+          key={group}
+          projectId={projectId}
+          projectName={projectName}
+          stages={stages}
+          group={group}
+          stageCounts={counts}
+          renderCards={(tickets, emptyLabel, stage) => (
+            <TicketCards
+              tickets={tickets}
+              // Read markers page by stage only, so filtered cells show none, as search does.
+              unread={[]}
+              cancelled={stageOutcome(stages, stage) === "cancelled"}
+              selectedTicketId={selectedTicketId}
+              emptyLabel={emptyLabel}
+            />
+          )}
+          overlayClearance={overlayClearance}
+        />
+      </div>
+    );
+  }
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
-        {searchTerm !== "" && (
-          <p className="text-sm text-muted-foreground" aria-live="polite">
-            {searchStatus}
-          </p>
-        )}
-        {searchTerm !== "" && search.isError && (
-          <Button
-            variant="outline"
-            size="xs"
-            onClick={() =>
-              void (search.isFetchNextPageError ? search.fetchNextPage() : search.refetch())
-            }
-          >
-            Try again
-          </Button>
-        )}
-        {teamButton}
-        {shareButton}
-        {move.isError && (
-          <p role="alert" className="text-sm text-destructive">
-            Couldn’t move {move.variables?.ticket.title}: {writeErrorMessage(move.error)}
-          </p>
-        )}
-      </div>
+      {toolbar}
       <DndContext
         sensors={sensors}
         onDragStart={({ active }) => {
@@ -545,7 +596,7 @@ function FactoryTicketBoard({
                       {stage.name}
                     </span>
                   ),
-                  count: count && formatCount(count),
+                  count: count && formatTicketCount(count),
                 };
               })}
               value={phoneLane}
@@ -576,7 +627,7 @@ function FactoryTicketBoard({
                   key={stage.id}
                   projectId={projectId}
                   stage={stage}
-                  countLabel={count && formatCount(count)}
+                  countLabel={count && formatTicketCount(count)}
                   cancelled={cancelled}
                   onFold={stage === ends[0] ? foldFinished : undefined}
                   collapsed={collapsed.has(stage.id)}
@@ -646,10 +697,6 @@ function FactoryTicketBoard({
   );
 }
 
-function formatCount(count: StageCount): string {
-  return `${count.count}${count.more ? "+" : ""}`;
-}
-
 /** Folded end lanes: their total, each stage's count in the label, and a way to open them. */
 function FinishedStrip({
   stages,
@@ -663,15 +710,14 @@ function FinishedStrip({
   const known = stages.map((stage) => counts.get(stage.id));
   const loaded = known.every((count) => count !== undefined);
   const total = loaded
-    ? formatCount({
-        id: "finished",
+    ? formatTicketCount({
         count: known.reduce((sum, count) => sum + (count?.count ?? 0), 0),
         more: known.some((count) => count?.more),
       })
     : undefined;
   const parts = stages.map((stage, index) => {
     const count = known[index];
-    return count ? `${formatCount(count)} ${stage.name}` : stage.name;
+    return count ? `${formatTicketCount(count)} ${stage.name}` : stage.name;
   });
   return (
     <section

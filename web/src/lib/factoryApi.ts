@@ -41,6 +41,29 @@ export interface FactorySettings {
   /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
   review_stage?: string | null;
   permission_level: number;
+  /** Whether this server filters tickets by owner; older servers omit it. */
+  ticket_filters?: boolean;
+  /**
+   * The groups this server's database compares exactly: Owner only once owner ids do.
+   * Older servers omit it.
+   */
+  ticket_filter_groups?: string[];
+}
+
+/** What the board can split its stage columns into lanes by. */
+export type TicketGroup = "owner";
+
+const TICKET_GROUPS: readonly TicketGroup[] = ["owner"];
+
+/**
+ * The groupings the board may offer: only those the server lists as compared exactly, since
+ * an inexact comparison (of owner ids, say) would merge distinct values into one lane. A
+ * server without the list offers none.
+ */
+export function ticketGroupings(settings: FactorySettings): TicketGroup[] {
+  if (settings.ticket_filters !== true) return [];
+  const exact = settings.ticket_filter_groups ?? [];
+  return TICKET_GROUPS.filter((group) => exact.includes(group));
 }
 
 export interface TicketLabel {
@@ -123,6 +146,33 @@ export interface StageCount {
   more: boolean;
 }
 
+/** One lane of a grouping: the tickets holding `value` exactly, or, if `no_value`, none. */
+export interface TicketGroupLane {
+  /** Empty only for the `no_value` lane. */
+  value: string;
+  no_value?: boolean;
+}
+
+/** `GET …/tickets/lanes`: one page of a grouping's lanes; the `no_value` lane ends the last. */
+export interface TicketGroupLanePage {
+  group: TicketGroup;
+  lanes: TicketGroupLane[];
+  has_more: boolean;
+  next_cursor: string | null;
+}
+
+/** `GET …/tickets/counts`: each lane's tickets in every stage, capped as `more`. */
+export interface TicketGroupCounts {
+  group: TicketGroup;
+  lanes: { value: string; stages: StageCount[] }[];
+}
+
+/** One lane as a ticket filter; an empty `value` selects tickets without one. */
+export interface TicketFilter {
+  group: TicketGroup;
+  value: string;
+}
+
 export interface Page<T> {
   data: T[];
   next_cursor: string | null;
@@ -169,10 +219,14 @@ function ticketPath(projectId: string, ticketId: string, rest = ""): string {
   return projectPath(projectId, `/tickets/${encodeURIComponent(ticketId)}${rest}`);
 }
 
-function query(params: Record<string, string | number | null | undefined>): string {
+/** A query string; an empty value stays (`owner=`), and a list repeats its key. */
+function query(
+  params: Record<string, string | number | readonly string[] | null | undefined>,
+): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
-    if (value !== null && value !== undefined) search.set(key, String(value));
+    if (value === null || value === undefined) continue;
+    for (const item of Array.isArray(value) ? value : [value]) search.append(key, String(item));
   }
   const text = search.toString();
   return text ? `?${text}` : "";
@@ -214,6 +268,53 @@ export function listTickets(
   return request(
     projectPath(projectId, `/tickets${query({ stage_id: stageId, after, limit: PAGE })}`),
   );
+}
+
+/** Tickets a page in one cell; a stage's column holds a cell per open lane. */
+const CELL_PAGE = 10;
+
+/**
+ * One page of a board cell, a stage's tickets in one lane, newest first. Its cursor
+ * continues only this cell, and a page can be short while more remain.
+ */
+export function listCellTickets(
+  projectId: string,
+  stageId: string,
+  filter: TicketFilter,
+  after: string | null,
+  signal?: AbortSignal,
+): Promise<Page<Ticket>> {
+  const params = { stage_id: stageId, [filter.group]: filter.value, after, limit: CELL_PAGE };
+  return request(projectPath(projectId, `/tickets${query(params)}`), { signal });
+}
+
+/** One page of the lanes the board splits into when grouped by *group*. */
+export function listTicketLanes(
+  projectId: string,
+  group: TicketGroup,
+  after: string | null,
+  signal?: AbortSignal,
+): Promise<TicketGroupLanePage> {
+  return request(projectPath(projectId, `/tickets/lanes${query({ group, after })}`), { signal });
+}
+
+/** Most lanes one counts request takes. */
+export const TICKET_COUNTS_MAX_LANES = 8;
+
+/** How many tickets each of *values*' lanes holds in each stage, at most 8 lanes. */
+export function getTicketCounts(
+  projectId: string,
+  group: TicketGroup,
+  values: readonly string[],
+  signal?: AbortSignal,
+): Promise<TicketGroupCounts> {
+  const path = projectPath(projectId, `/tickets/counts${query({ group, value: values })}`);
+  return request(path, { signal });
+}
+
+/** A capped count as shown: "100+" past the cap. */
+export function formatTicketCount(count: { count: number; more: boolean }): string {
+  return `${count.count}${count.more ? "+" : ""}`;
 }
 
 /** Which of the same page of a stage's tickets have activity the caller hasn't read. */

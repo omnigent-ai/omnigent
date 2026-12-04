@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { listTicketEvents } from "./factoryApi";
+import {
+  getTicketCounts,
+  listCellTickets,
+  listTicketEvents,
+  listTicketLanes,
+  ticketGroupings,
+  type FactorySettings,
+} from "./factoryApi";
 import { authenticatedFetch } from "./identity";
 
 vi.mock("./identity", () => ({ authenticatedFetch: vi.fn() }));
@@ -25,4 +32,72 @@ describe("listTicketEvents", () => {
       expect(url.searchParams.get("newest_first")).toBe(newestFirst ? "true" : null);
     },
   );
+});
+
+// An empty filter value selects tickets without one, so it must reach the server.
+describe("Factory filtered reads", () => {
+  const PROJECT = "/v1/projects/p1";
+
+  async function requestedPath(read: () => Promise<unknown>): Promise<string> {
+    vi.mocked(authenticatedFetch).mockResolvedValue(new Response("{}"));
+    await read();
+    const [path] = vi.mocked(authenticatedFetch).mock.calls[0]!;
+    return String(path);
+  }
+
+  it.each([
+    [{ group: "owner", value: "" }, null, `${PROJECT}/tickets?stage_id=open&owner=&limit=10`],
+    [
+      { group: "owner", value: "BuildBot" },
+      "f1.a+b/c=",
+      `${PROJECT}/tickets?stage_id=open&owner=BuildBot&after=f1.a%2Bb%2Fc%3D&limit=10`,
+    ],
+  ] as const)("lists a cell for %o after %s", async (filter, after, path) => {
+    expect(await requestedPath(() => listCellTickets("p1", "open", filter, after))).toBe(path);
+  });
+
+  it("passes the caller's abort signal to each grouped read", async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(() => Promise.resolve(new Response("{}")));
+    const { signal } = new AbortController();
+    await listCellTickets("p1", "open", { group: "owner", value: "" }, null, signal);
+    await listTicketLanes("p1", "owner", null, signal);
+    await getTicketCounts("p1", "owner", [""], signal);
+    const inits = vi.mocked(authenticatedFetch).mock.calls.map(([, init]) => init);
+    expect(inits.map((init) => init?.signal)).toEqual([signal, signal, signal]);
+  });
+
+  it("repeats each counted value, keeping the empty one", async () => {
+    expect(await requestedPath(() => getTicketCounts("p1", "owner", ["BuildBot", ""]))).toBe(
+      `${PROJECT}/tickets/counts?group=owner&value=BuildBot&value=`,
+    );
+  });
+
+  it.each([
+    [null, `${PROJECT}/tickets/lanes?group=owner`],
+    ["next", `${PROJECT}/tickets/lanes?group=owner&after=next`],
+  ])("lists lanes after %s", async (after, path) => {
+    expect(await requestedPath(() => listTicketLanes("p1", "owner", after))).toBe(path);
+  });
+
+  it.each([
+    [true, ["owner"], ["owner"]],
+    // Groups this board doesn't offer are ignored.
+    [true, ["kind", "owner", "assignee"], ["owner"]],
+    // A database whose owner ids don't compare exactly lists none.
+    [true, [], []],
+    // Without the exact-groups list, nothing is known to compare exactly.
+    [true, undefined, []],
+    [false, ["owner"], []],
+    [undefined, undefined, []],
+  ])("offers groupings for ticket_filters=%s and exact groups %o", (filters, exact, groupings) => {
+    const settings: FactorySettings = {
+      enabled: true,
+      mandate: "",
+      stages: { stages: [] },
+      permission_level: 0,
+      ticket_filters: filters,
+      ticket_filter_groups: exact,
+    };
+    expect(ticketGroupings(settings)).toEqual(groupings);
+  });
 });
