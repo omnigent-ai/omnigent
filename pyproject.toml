@@ -164,6 +164,9 @@ all = [
     "opentelemetry-instrumentation-httpx>=0,<1",
     "opentelemetry-instrumentation-sqlalchemy>=0,<1",
 ]
+# HTTPS + HTTP/2 listener for the local server (`omnigent start --https`).
+# Imported lazily, only when that listener is enabled.
+https = ["hypercorn>=0.17,<1"]
 # From omnigent.
 bedrock = ["boto3>=1.30,<2", "botocore>=1.30,<2"]
 # The credential store's AWS KMS backend (omnigent/stores/credential_store/secret_cipher.py)
@@ -368,6 +371,7 @@ test = [
     # and execute the real packages against mocks.
     "hindsight-client>=0.4.0",
     "nimble-python>=1.2.0,<2",
+    "hypercorn>=0.17,<1",
     "connectrpc>=0.13,<0.14",
     "pytest-asyncio>=0.21",
     "pytest-xdist>=3.6",

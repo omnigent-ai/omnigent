@@ -142,6 +142,7 @@ if TYPE_CHECKING:
     from omnigent.inner.databricks_executor import _DatabricksBearerAuth
     from omnigent.install_ledger import InstallLedger
     from omnigent.onboarding.acp_auth import AcpAgentEntry
+    from omnigent.server.https_listener import HttpsListener
     from omnigent.server.smart_routing import LLMRoutingClient
     from omnigent.smart_routing_cli import ArmedSession
     from omnigent.spec.types import LLMConfig
@@ -2237,6 +2238,7 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
         "hermes",
         "host",
         "host-service-entry",
+        "https",
         "import",
         "integration",
         "_internal",
@@ -4812,6 +4814,17 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
         "with or without the prefix. Default: served at the origin root."
     ),
 )
+@click.option(
+    "--https-port",
+    default=None,
+    type=click.IntRange(0, 65535),
+    help=(
+        "Also serve the Web UI over HTTPS with HTTP/2 on this loopback port, "
+        "using a local certificate (see `omnigent https trust`). Browsers then "
+        "share one connection instead of HTTP/1.1's six per origin. Needs the "
+        "`https` extra. `omnigent start --https` sets this up for you."
+    ),
+)
 @click.pass_context
 def server(
     ctx: click.Context,
@@ -4828,6 +4841,7 @@ def server(
     admin_password: str | None,
     background: bool,
     base_path: str | None,
+    https_port: int | None,
 ) -> None:
     """Start the Omnigent server, or manage the background server.
 
@@ -4866,6 +4880,8 @@ def server(
     :param base_path: Optional public URL path prefix from ``--base-path``,
         e.g. ``"/proxy/6767"``. Folded into the ``OMNIGENT_WEB_BASE_PATH`` env
         var that ``create_app`` reads; ``None`` leaves the env var untouched.
+    :param https_port: Optional loopback port for an extra HTTPS/HTTP-2
+        listener, e.g. ``6768``; ``None`` serves plain HTTP only.
     :returns: None.
     """
     if ctx.invoked_subcommand is not None:
@@ -4886,6 +4902,9 @@ def server(
     # server (which spawns inheriting this process's environ) picks it up too.
     if base_path:
         os.environ["OMNIGENT_WEB_BASE_PATH"] = base_path
+
+    if https_port is not None:
+        _validate_server_https_port(host, background=background)
 
     if background:
         if memory_backend is not None:
@@ -4976,6 +4995,9 @@ def server(
                 err=True,
             )
         port = _picked
+
+    if https_port is not None and https_port == port and port != 0:
+        raise click.UsageError(f"--https-port must differ from --port ({port}).")
 
     import uvicorn
     import uvicorn.server
@@ -5309,6 +5331,21 @@ def server(
     click.echo(f"  artifacts: {art_loc}")
     click.echo(f"  log:       {_display_path(server_log_path)}")
 
+    from omnigent.server.graceful_shutdown import (
+        SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
+        ShutdownSignalingServer,
+    )
+
+    https_listener = None
+    if https_port is not None:
+        https_listener = _bind_https_listener(
+            app, host, https_port, graceful_timeout=SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S
+        )
+        ctx.call_on_close(https_listener.close)
+        from omnigent.util.server_url import format_host_port
+
+        click.echo(f"  https:     https://{format_host_port(host, https_listener.port)} (HTTP/2)")
+
     # Warn loudly when the SPA bundle is absent: the server still boots
     # but serves an API-only JSON landing at "/", so the operator hits
     # http://host:port expecting the web UI and gets JSON with no clue
@@ -5330,19 +5367,18 @@ def server(
     # daemon discovers and reuses it (loopback only). Cleared on exit so
     # a clean shutdown doesn't leave a stale record.
     if _is_canonical_local_server:
+        from omnigent.host.local_https import LOCAL_HTTPS_ENV_VAR
         from omnigent.host.local_server import (
             register_local_server,
         )
 
         # Stamp the same config signature host/run compute so they reuse
         # this foreground server instead of tearing it down on a spurious
-        # sig mismatch.
-        register_local_server(port)
-
-    from omnigent.server.graceful_shutdown import (
-        SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
-        ShutdownSignalingServer,
-    )
+        # sig mismatch. The HTTPS opinion is this server's actual listener.
+        os.environ[LOCAL_HTTPS_ENV_VAR] = "1" if https_listener is not None else "0"
+        register_local_server(
+            port, https_port=https_listener.port if https_listener is not None else None
+        )
 
     _config = uvicorn.Config(
         app,
@@ -5371,7 +5407,7 @@ def server(
         timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
     )
     try:
-        server_instance = ShutdownSignalingServer(_config)
+        server_instance = ShutdownSignalingServer(_config, https_listener=https_listener)
         if listener is not None:
             server_instance.run(sockets=[listener])
         else:
@@ -5385,6 +5421,95 @@ def server(
             from omnigent.host.local_server import clear_local_server_record
 
             clear_local_server_record()
+
+
+def _apply_local_https_opinion(https: bool, resolved_server: str | None) -> None:
+    """Record ``start --https`` / ``--no-https`` for the local server spawn.
+
+    The opinion travels as :data:`~omnigent.host.local_https.LOCAL_HTTPS_ENV_VAR`
+    so the config signature sees it (restarting a daemon and server that
+    disagree) and the daemon inherits it.
+
+    :param https: Whether the local server should serve HTTPS.
+    :param resolved_server: Target from :func:`_resolve_host_server`; a
+        non-empty value is a remote server.
+    :raises click.UsageError: When a remote server is targeted.
+    :raises click.ClickException: When ``--https`` lacks the ``https`` extra.
+    """
+    from omnigent.host.local_https import LOCAL_HTTPS_ENV_VAR, require_https_support
+
+    if resolved_server:
+        flag = "--https" if https else "--no-https"
+        raise click.UsageError(
+            f"{flag} applies to the local server only; {resolved_server} manages its own TLS."
+        )
+    if https:
+        require_https_support()
+    os.environ[LOCAL_HTTPS_ENV_VAR] = "1" if https else "0"
+
+
+def _validate_server_https_port(host: str, *, background: bool) -> None:
+    """Reject ``server --https-port`` combinations it cannot serve.
+
+    :param host: Bind interface, e.g. ``"127.0.0.1"``.
+    :param background: Whether ``--background`` was passed.
+    :raises click.UsageError: For ``--background`` or a non-loopback host.
+    :raises click.ClickException: When the ``https`` extra is not installed.
+    """
+    if background:
+        raise click.UsageError(
+            "--https-port can't be combined with --background: run "
+            f"`{cli_invocation()} start --https` for a background server with HTTPS."
+        )
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise click.UsageError(
+            "--https-port uses a certificate for localhost only; bind --host 127.0.0.1, "
+            "or put a TLS reverse proxy in front of a server on another interface."
+        )
+    from omnigent.host.local_https import require_https_support
+
+    require_https_support()
+
+
+def _bind_https_listener(
+    app: Any,  # type: ignore[explicit-any]
+    host: str,
+    https_port: int,
+    *,
+    graceful_timeout: float,
+) -> HttpsListener:
+    """Create the local certificate if needed and bind the HTTPS listener.
+
+    :param app: The ASGI app uvicorn serves.
+    :param host: Loopback bind address, e.g. ``"127.0.0.1"``.
+    :param https_port: Port to bind, e.g. ``6768``.
+    :param graceful_timeout: Seconds open HTTPS requests get on shutdown.
+    :returns: The bound listener.
+    :raises click.ClickException: If the port is taken or the certificate fails to load.
+    """
+    import ssl
+
+    from omnigent.host.local_https import ensure_local_certificate
+    from omnigent.server.https_listener import HttpsListener
+
+    certificate = ensure_local_certificate()
+    try:
+        return HttpsListener(
+            app,
+            host=host,
+            port=https_port,
+            certfile=certificate.cert_path,
+            keyfile=certificate.key_path,
+            graceful_timeout=graceful_timeout,
+        )
+    except ssl.SSLError as exc:
+        raise click.ClickException(
+            f"Could not load the local HTTPS certificate in {certificate.cert_path.parent}: {exc}"
+        ) from exc
+    except OSError as exc:
+        raise click.ClickException(
+            f"Could not listen for HTTPS on port {https_port}: {exc.strerror or exc}"
+        ) from exc
 
 
 def _stop_local_server_and_daemon(*, force: bool) -> bool:
@@ -5517,6 +5642,7 @@ def server_status(json_output: bool) -> None:
                     "port": info.port,
                     "url": info.url,
                     "log_path": str(info.log_path) if info.log_path else None,
+                    "https_url": info.https_url,
                     "live_sessions": sessions,
                     "daemon_attached": daemon_attached,
                 },
@@ -5528,6 +5654,8 @@ def server_status(json_output: bool) -> None:
         click.echo("Background server: not running.")
         return
     click.echo(f"Background server: running at {info.url} (pid {info.pid}, port {info.port})")
+    if info.https_url is not None:
+        click.echo(f"  web (HTTPS, HTTP/2): {info.https_url}")
     if info.log_path is not None:
         click.echo(f"  log: {_display_path(info.log_path)}")
     if sessions is not None:
@@ -5562,7 +5690,25 @@ def server_status(json_output: bool) -> None:
         "launching the browser login flow. Use this in scripts and CI."
     ),
 )
-def start(server: str | None, no_open: bool, open_in_desktop: bool, non_interactive: bool) -> None:
+@click.option(
+    "--https/--no-https",
+    "https",
+    default=None,
+    help=(
+        "Serve the local web UI over HTTPS with HTTP/2 on a second loopback "
+        "port (6768 by default) so many open conversations stream at once "
+        "without stalling. Runners and the CLI keep the plain port. Stays on "
+        "until --no-https or `omnigent stop`. Run `omnigent https trust` once "
+        "so browsers accept the local certificate. Needs the `https` extra."
+    ),
+)
+def start(
+    server: str | None,
+    no_open: bool,
+    open_in_desktop: bool,
+    non_interactive: bool,
+    https: bool | None,
+) -> None:
     """Start Omnigent on this machine, in the background.
 
     The on switch, and the counterpart of ``omnigent stop``: brings up the
@@ -5584,10 +5730,15 @@ def start(server: str | None, no_open: bool, open_in_desktop: bool, non_interact
     :param non_interactive: When ``True``, never launch the browser login for
         an un-authed remote server — fail with the ``omnigent login`` hint
         instead.
+    :param https: ``True`` to add the local HTTPS/HTTP-2 listener, ``False``
+        to remove it, ``None`` to keep what the running local server has.
     :returns: None.
     """
+    resolved_server = _resolve_host_server(server)
+    if https is not None:
+        _apply_local_https_opinion(https, resolved_server)
     _run_background_host(
-        _resolve_host_server(server),
+        resolved_server,
         stop_command=f"{cli_invocation()} stop",
         non_interactive=non_interactive,
         no_open=no_open,
@@ -5647,6 +5798,50 @@ def stop(force: bool) -> None:
         click.echo("Nothing to stop.")
     if failures:
         raise click.ClickException("; ".join(failures) + " — retry with --force.")
+
+
+@cli.group("https")
+def https_group() -> None:
+    """Manage the local certificate behind ``omnigent start --https``.
+
+    The certificate authority lives in ``<data-dir>/tls`` and can only vouch
+    for localhost and loopback addresses.
+    """
+
+
+@https_group.command("trust")
+def https_trust() -> None:
+    """Trust the local certificate authority in your user trust store.
+
+    Creates the authority if needed, then adds it to the login keychain on
+    macOS, the NSS database Chrome and Chromium use on Linux, or the current
+    user's Root store on Windows. Firefox keeps its own store: import the
+    printed certificate there.
+
+    :returns: None.
+    """
+    from omnigent.host.local_https import trust_local_authority
+
+    files = trust_local_authority()
+    click.echo(
+        _cli_style("Trusted the Omnigent local certificate authority.", fg="green", bold=True)
+    )
+    _echo_host_field("cert", _display_path(files.ca_cert_path))
+    click.echo("Restart your browser if it was open, then use the https:// web address.")
+
+
+@https_group.command("untrust")
+def https_untrust() -> None:
+    """Remove the local certificate authority from your user trust store.
+
+    :returns: None.
+    """
+    from omnigent.host.local_https import untrust_local_authority
+
+    if untrust_local_authority():
+        click.echo("Removed the Omnigent local certificate authority from the trust store.")
+    else:
+        click.echo("The Omnigent local certificate authority was not in the trust store.")
 
 
 def _uninstall_script_path() -> Path:
@@ -10040,22 +10235,39 @@ def _maybe_open_host_web_ui(
     if _resolve_auto_open_conversation_setting(cfg) is False:
         return
     from omnigent.conversation_browser import open_conversation_url
-    from omnigent.host.local_server import local_server_base_path
-    from omnigent.util.server_url import display_server_url
 
-    web_url = display_server_url(server_url)
-    # A local server started with --base-path serves the UI under that prefix;
-    # opening the bare root renders blank (BrowserRouter basename mismatch).
-    # No-op for a remote --server or an unconfigured/root local server.
-    base_path = local_server_base_path(server_url)
-    if base_path:
-        web_url = web_url.rstrip("/") + base_path
+    web_url = _host_web_ui_origin(server_url)
     try:
         opened = open_conversation_url(web_url, desktop=open_in_desktop)
     except OSError:
         opened = False
     if not opened:
         click.echo(f"Open the Omnigent web UI: {web_url}", err=True)
+
+
+def _host_web_ui_origin(server_url: str) -> str:
+    """Browser URL of the web UI for *server_url*, including any base path.
+
+    A local server started with ``--https`` is opened on its HTTPS/HTTP-2
+    origin; any other server uses its display URL.
+
+    :param server_url: The server the host connects to, e.g.
+        ``"http://127.0.0.1:6767"``.
+    :returns: e.g. ``"https://127.0.0.1:6768"`` or ``"http://127.0.0.1:6767/proxy/6767"``.
+    """
+    from omnigent.host.local_https import https_url
+    from omnigent.host.local_server import local_server_base_path, local_server_https_port
+    from omnigent.util.server_url import display_server_url
+
+    https_port = local_server_https_port(server_url)
+    web_url = https_url(https_port) if https_port is not None else display_server_url(server_url)
+    # A local server started with --base-path serves the UI under that prefix;
+    # opening the bare root renders blank (BrowserRouter basename mismatch).
+    # No-op for a remote --server or an unconfigured/root local server.
+    base_path = local_server_base_path(server_url)
+    if base_path:
+        web_url = web_url.rstrip("/") + base_path
+    return web_url
 
 
 def _run_background_host(
@@ -10154,6 +10366,7 @@ def _run_background_host(
     from omnigent.util.server_url import display_server_url
 
     _echo_host_field("server", _cli_style(display_server_url(server_url), fg="cyan"))
+    _echo_local_https_fields(server_url)
     if record.log_path is not None:
         _echo_host_field("log", _display_path(Path(record.log_path)))
     click.echo()
@@ -10165,6 +10378,25 @@ def _run_background_host(
         no_open=no_open,
         open_in_desktop=open_in_desktop,
     )
+
+
+def _echo_local_https_fields(server_url: str) -> None:
+    """Show the HTTPS web origin of a local server started with ``--https``.
+
+    Adds a trust hint while the local certificate authority has not been
+    added to the trust store with ``omnigent https trust``.
+
+    :param server_url: The plain server URL, e.g. ``"http://127.0.0.1:6767"``.
+    """
+    from omnigent.host.local_https import authority_marked_trusted
+    from omnigent.host.local_server import local_server_https_port
+
+    if local_server_https_port(server_url) is None:
+        return
+    _echo_host_field("web", _cli_style(_host_web_ui_origin(server_url), fg="cyan"))
+    if not authority_marked_trusted():
+        trust_command = _cli_style(f"{cli_invocation()} https trust", bold=True)
+        click.echo(f"  Browsers warn until you trust the local certificate: {trust_command}")
 
 
 def _echo_host_field(label: str, value: str) -> None:

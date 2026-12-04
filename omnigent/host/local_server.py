@@ -32,6 +32,7 @@ import click
 import psutil  # type: ignore[import-untyped]
 
 from omnigent.config import global_config_path
+from omnigent.host.local_https import LOCAL_HTTPS_ENV_VAR
 from omnigent.inner import _proc
 from omnigent.process_logging import (
     PROCESS_LOG_FILE_ENV_VAR,
@@ -128,6 +129,10 @@ _LOCAL_SERVER_LOG_REF_PATH = _local_data_dir() / "local_server.logpath"
 # this value rather than defaulting to root (see `_resolve_effective_base_path`).
 _LOCAL_SERVER_BASE_PATH_PATH = _local_data_dir() / "local_server.base_path"
 
+# HTTPS port of a local server started with ``omnigent start --https``. Sticky
+# like the base path: commands with no HTTPS opinion keep the running choice.
+_LOCAL_SERVER_HTTPS_PORT_PATH = _local_data_dir() / "local_server.https_port"
+
 
 def _read_local_server_base_path() -> str:
     """Last resolved base path the running local server was spawned with.
@@ -162,6 +167,35 @@ def _resolve_effective_base_path() -> str:
     return _read_local_server_base_path()
 
 
+def _read_local_server_https_port() -> int | None:
+    """HTTPS port the running local server was spawned with, if any.
+
+    :returns: The port, e.g. ``6768``, or ``None`` when the sidecar is absent
+        (plain-HTTP server or no server) or malformed.
+    """
+    try:
+        return int(_LOCAL_SERVER_HTTPS_PORT_PATH.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _resolve_effective_https() -> bool:
+    """Whether this invocation wants the local server to serve HTTPS.
+
+    ``omnigent start --https`` / ``--no-https`` set an explicit opinion. Every
+    other command has none and keeps what the running server carries, so a
+    plain ``omnigent run`` never respawns an HTTPS server back to HTTP.
+
+    :returns: ``True`` to serve HTTPS beside the plain port.
+    """
+    from omnigent.host.local_https import https_opinion_from_env
+
+    opinion = https_opinion_from_env()
+    if opinion is not None:
+        return opinion
+    return _read_local_server_https_port() is not None
+
+
 def server_config_signature(*, include_features: bool = True) -> str:
     """
     Compute a signature of the server-affecting config for one invocation.
@@ -194,7 +228,10 @@ def server_config_signature(*, include_features: bool = True) -> str:
       whatever the running server currently carries rather than root — see
       :func:`_resolve_effective_base_path` — so an unrelated command (a plain
       ``omnigent run``, ``connect``, ...) never looks like drift back to the
-      origin root and silently drops a configured subpath.
+      origin root and silently drops a configured subpath; and
+    * whether the local server also serves HTTPS (``omnigent start --https``),
+      resolved the same sticky way by :func:`_resolve_effective_https`. Only
+      an enabled listener adds a key, so plain-HTTP signatures are unchanged.
 
     Deliberately narrow otherwise, so unrelated env churn does not force
     needless restarts.
@@ -226,16 +263,16 @@ def server_config_signature(*, include_features: bool = True) -> str:
 
     base_path = _resolve_effective_base_path()
 
-    payload = json.dumps(
-        {
-            "auth": resolve_auth_source(),
-            "base_path": base_path,
-            "features": (resolve_feature_flags().enabled_names() if include_features else ()),
-            "session_title_instructions": title_instructions,
-            "version": version,
-        },
-        sort_keys=True,
-    )
+    fields: dict[str, object] = {
+        "auth": resolve_auth_source(),
+        "base_path": base_path,
+        "features": (resolve_feature_flags().enabled_names() if include_features else ()),
+        "session_title_instructions": title_instructions,
+        "version": version,
+    }
+    if include_features and _resolve_effective_https():
+        fields["https"] = True
+    payload = json.dumps(fields, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -362,8 +399,54 @@ def local_server_base_path(server_url: str) -> str:
     return ""
 
 
+def local_server_https_port(server_url: str) -> int | None:
+    """HTTPS port of our local managed server when *server_url* is that server.
+
+    Probe-free, like :func:`local_server_base_path`.
+
+    :param server_url: The plain server URL the CLI talks to, e.g.
+        ``"http://127.0.0.1:6767"``.
+    :returns: The HTTPS port, e.g. ``6768``, or ``None`` for a remote server or
+        a local server without an HTTPS listener.
+    """
+    from urllib.parse import urlsplit
+
+    existing = _read_local_server_pid_file()
+    if existing is None:
+        return None
+    _pid, port = existing
+    parsed = urlsplit(server_url)
+    if parsed.hostname not in ("127.0.0.1", "localhost", "::1") or parsed.port != port:
+        return None
+    return _read_local_server_https_port()
+
+
+def local_server_browser_origin(server_url: str) -> str:
+    """Origin a browser should use for *server_url*.
+
+    The CLI, runners, and hosts keep talking to the plain port; browsers use
+    the HTTPS/HTTP-2 origin when the local server has one, so the web UI is not
+    limited to HTTP/1.1's six connections per origin.
+
+    :param server_url: The plain server URL, e.g. ``"http://127.0.0.1:6767"``.
+    :returns: ``"https://127.0.0.1:6768"`` when the local server serves HTTPS,
+        else *server_url* with any trailing slash removed.
+    """
+    https_port = local_server_https_port(server_url)
+    if https_port is None:
+        return server_url.rstrip("/")
+    from omnigent.host.local_https import https_url
+
+    return https_url(https_port)
+
+
 def _write_local_server_record(
-    pid: int, port: int, sig: str, base_path: str, log_path: Path | None = None
+    pid: int,
+    port: int,
+    sig: str,
+    base_path: str,
+    log_path: Path | None = None,
+    https_port: int | None = None,
 ) -> None:
     """Write the pidfile + config-signature sidecars for the canonical server.
 
@@ -386,6 +469,9 @@ def _write_local_server_record(
         ``None`` for a foreground server whose logs stream to the terminal —
         any stale log-ref sidecar is then removed so status never reports a
         log file that doesn't apply to the running server.
+    :param https_port: Port of the server's HTTPS/HTTP-2 listener, e.g.
+        ``6768``; ``None`` for a plain-HTTP server, which removes any stale
+        HTTPS sidecar.
     """
     _LOCAL_SERVER_PID_PATH.parent.mkdir(parents=True, exist_ok=True)
     # Write each file atomically (temp + os.replace) so a concurrent
@@ -400,6 +486,11 @@ def _write_local_server_record(
     else:
         with contextlib.suppress(OSError):
             _LOCAL_SERVER_LOG_REF_PATH.unlink()
+    if https_port is not None:
+        _atomic_write(_LOCAL_SERVER_HTTPS_PORT_PATH, f"{https_port}\n")
+    else:
+        with contextlib.suppress(OSError):
+            _LOCAL_SERVER_HTTPS_PORT_PATH.unlink()
     _atomic_write(_LOCAL_SERVER_PID_PATH, f"{pid}\n{port}\n")
 
 
@@ -533,6 +624,8 @@ def stop_local_omnigent_server() -> None:
         _LOCAL_SERVER_BASE_PATH_PATH.unlink()
     with contextlib.suppress(OSError):
         _LOCAL_SERVER_LOG_REF_PATH.unlink()
+    with contextlib.suppress(OSError):
+        _LOCAL_SERVER_HTTPS_PORT_PATH.unlink()
 
 
 @dataclass(frozen=True)
@@ -549,6 +642,8 @@ class LocalServerInfo:
         file, e.g. ``Path("/Users/alice/.omnigent/logs/server/server-ab12cd.log")``.
         ``None`` for a foreground server (logs stream to its terminal) or a
         legacy record without the log-path sidecar.
+    :param https_url: Browser origin of the HTTPS/HTTP-2 listener when running
+        with one, e.g. ``"https://127.0.0.1:6768"``; else ``None``.
     """
 
     running: bool
@@ -556,6 +651,7 @@ class LocalServerInfo:
     port: int | None
     url: str | None
     log_path: Path | None = None
+    https_url: str | None = None
 
 
 def local_server_status() -> LocalServerInfo:
@@ -576,7 +672,19 @@ def local_server_status() -> LocalServerInfo:
             running=url is not None, pid=None, port=None, url=url, log_path=log_path
         )
     pid, port = existing
-    return LocalServerInfo(running=url is not None, pid=pid, port=port, url=url, log_path=log_path)
+    https_origin = None
+    if url is not None and (https_port := _read_local_server_https_port()) is not None:
+        from omnigent.host.local_https import https_url
+
+        https_origin = https_url(https_port)
+    return LocalServerInfo(
+        running=url is not None,
+        pid=pid,
+        port=port,
+        url=url,
+        log_path=log_path,
+        https_url=https_origin,
+    )
 
 
 @dataclass(frozen=True)
@@ -631,6 +739,13 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
     """
     desired_sig = server_config_signature()
     desired_base_path = _resolve_effective_base_path()
+    # Resolved before a drift stop clears the sidecars this falls back to.
+    desired_https = _resolve_effective_https()
+    if desired_https:
+        from omnigent.host.local_https import ensure_local_certificate, require_https_support
+
+        require_https_support()
+        ensure_local_certificate()
     reused = local_server_url_if_healthy()
     if reused is not None:
         if _read_local_server_sig() == desired_sig:
@@ -648,9 +763,10 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
     # keeps them from ever both running); fall back to a free port if
     # taken.
     port = pick_local_port()
+    https_port = _pick_https_port(port) if desired_https else None
     retried = False
     while True:
-        spawned = _spawn_local_server(port, desired_base_path)
+        spawned = _spawn_local_server(port, desired_base_path, https_port)
         startup_error: click.ClickException | None = None
         try:
             _wait_for_local_omnigent_server(spawned.base_url, spawned.proc, spawned.log_path)
@@ -672,6 +788,7 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
                 desired_sig,
                 desired_base_path,
                 log_path=spawned.log_path,
+                https_port=https_port,
             )
             return LocalServerStartup(
                 url=spawned.base_url, spawned=True, log_path=spawned.log_path
@@ -696,6 +813,23 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
             )
         retried = True
         port = _find_free_local_port()
+        if https_port is not None:
+            https_port = _pick_https_port(port, preferred=_find_free_local_port())
+
+
+def _pick_https_port(plain_port: int, *, preferred: int | None = None) -> int:
+    """Choose the HTTPS listener port, never equal to *plain_port*.
+
+    :param plain_port: Port the plain listener will bind, e.g. ``6767``.
+    :param preferred: Port to try first; defaults to ``6768``.
+    :returns: A currently free loopback port.
+    """
+    from omnigent.host.local_https import DEFAULT_LOCAL_HTTPS_PORT
+
+    port = pick_local_port(preferred if preferred is not None else DEFAULT_LOCAL_HTTPS_PORT)
+    while port == plain_port:
+        port = _find_free_local_port()
+    return port
 
 
 @dataclass(frozen=True)
@@ -754,7 +888,9 @@ def _foreign_port_owner(port: int, own_pid: int) -> int | None:
     return owner
 
 
-def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
+def _spawn_local_server(
+    port: int, base_path: str, https_port: int | None = None
+) -> _SpawnedLocalServer:
     """Spawn the detached background server subprocess on *port*.
 
     Deliberately does NOT write the pidfile record: the caller
@@ -770,6 +906,8 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
         ``OMNIGENT_WEB_BASE_PATH`` opinion of its own; without this, the
         child would boot at root while the sidecar record (stamped from the
         same resolution) claims the configured prefix.
+    :param https_port: Port for the HTTPS/HTTP-2 listener, e.g. ``6768``, or
+        ``None`` to serve plain HTTP only.
     :returns: The spawned subprocess plus its log path and base URL; the
         caller awaits readiness via :func:`_wait_for_local_omnigent_server`.
     """
@@ -809,6 +947,7 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
         **os.environ,
         PROCESS_LOG_FILE_ENV_VAR: str(log_path),
         "OMNIGENT_WEB_BASE_PATH": base_path,
+        LOCAL_HTTPS_ENV_VAR: "1" if https_port is not None else "0",
     }
     # Mirror create_auth_provider's resolution via the shared helper so the
     # daemon-owned server agrees with the server's own auth wiring: header is
@@ -856,6 +995,7 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
                     "--artifact-location",
                     str(artifact_path),
                     *(["--config", str(p)] if (p := global_config_path()).exists() else []),
+                    *(["--https-port", str(https_port)] if https_port is not None else []),
                 ],
                 env=child_env,
                 stdout=log_fh,
@@ -1025,7 +1165,7 @@ def stop_untracked_local_server(port: int = _DEFAULT_LOCAL_PORT) -> int | None:
     return pid
 
 
-def register_local_server(port: int) -> None:
+def register_local_server(port: int, *, https_port: int | None = None) -> None:
     """Record THIS process as the canonical local server in the pidfile.
 
     Lets a foreground ``omnigent server`` advertise itself in the same
@@ -1039,9 +1179,15 @@ def register_local_server(port: int) -> None:
     foreground server on the next ``connect`` / ``run``.
 
     :param port: The port this server bound, e.g. ``6767``.
+    :param https_port: Port of this server's HTTPS/HTTP-2 listener, e.g.
+        ``6768``, or ``None`` when it serves plain HTTP only.
     """
     _write_local_server_record(
-        os.getpid(), port, server_config_signature(), _resolve_effective_base_path()
+        os.getpid(),
+        port,
+        server_config_signature(),
+        _resolve_effective_base_path(),
+        https_port=https_port,
     )
 
 
@@ -1066,6 +1212,8 @@ def clear_local_server_record() -> None:
             _LOCAL_SERVER_BASE_PATH_PATH.unlink()
         with contextlib.suppress(OSError):
             _LOCAL_SERVER_LOG_REF_PATH.unlink()
+        with contextlib.suppress(OSError):
+            _LOCAL_SERVER_HTTPS_PORT_PATH.unlink()
 
 
 def _wait_for_local_omnigent_server(
@@ -1167,6 +1315,8 @@ def _raise_local_server_failed(base_url: str, log_path: Path) -> None:
         _LOCAL_SERVER_SIG_PATH.unlink()
     with contextlib.suppress(OSError):
         _LOCAL_SERVER_BASE_PATH_PATH.unlink()
+    with contextlib.suppress(OSError):
+        _LOCAL_SERVER_HTTPS_PORT_PATH.unlink()
     raise LocalServerStartupError(
         f"Background local server failed to start ({base_url}).\n"
         f"  Server log: {log_path}\n"

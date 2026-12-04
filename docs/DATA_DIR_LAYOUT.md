@@ -41,6 +41,7 @@ directly instead of going through `data_dir()`.
 | `chat.db` (+ `-shm`, `-wal`) | Main SQLite runtime DB — conversations, sessions, messages. Machine-global unless a project-local `.omnigent/` is used. | `omnigent/cli.py`, `omnigent/host/local_server.py` |
 | `auth_tokens.json` / `auth_tokens.lock` | Per-server OIDC/session tokens keyed by server URL, written with user-only permissions, plus its lock file (`.json` is replaced by `.lock`, so it is `auth_tokens.lock`, not `auth_tokens.json.lock`). | `omnigent/cli_auth.py` |
 | `local_server.pid` / `local_server.sig` | Recorded pid/port and signature of the running local server. | `omnigent/host/local_server.py` |
+| `local_server.https_port` | HTTPS port of a local server started with `omnigent start --https`; absent when HTTPS is off. | `omnigent/host/local_server.py` |
 | `host.pid` | Recorded pid of the local host process. | `omnigent/cli.py` |
 | `telemetry.json` | Telemetry state, including the persistent `installation_id`. | `omnigent/telemetry/installation_id.py` |
 | `.update_check.json` **†** | Cached result of the (potentially slow) update check. | `omnigent/update_check.py` |
@@ -62,6 +63,7 @@ directly instead of going through `data_dir()`.
 | `cache/` | Derived caches: `model-catalogs/` (per-harness model lists) and `codex-model-probe/` **†**. | `omnigent/models/model_catalog_store.py`, `omnigent/harnesses/codex_native/app_server.py` |
 | `models/` **†** | Downloaded models, e.g. `dictation/asr` and `dictation/punct`. | `omnigent/server/dictation.py` |
 | `agents/` **†** | User-level agent directory (`_GLOBAL_AGENTS_DIR`). | `omnigent/cli.py` |
+| `tls/` | Local HTTPS certificate authority (`ca.pem`, `ca-key.pem`), the leaf `localhost.pem` and `localhost-key.pem`, and the `trusted` marker written by `omnigent https trust`. Keys are user-only. | `omnigent/host/local_https.py` |
 | `profiles/` | cProfile output when CLI profiling is enabled. | `omnigent/cli.py` |
 | `debug/` **†** | Per-session JSONL event tapes, `events-<session_id>.jsonl`. | `omnigent/repl/_event_tape.py` |
 

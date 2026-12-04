@@ -478,6 +478,35 @@ The text is an editable draft: the user chooses a host and agent and presses
 Send to start the session. The prompt parameter is removed from the current URL
 after loading, while other query parameters and the fragment are retained.
 
+<details>
+<summary>Serve the local web UI over HTTPS (HTTP/2)</summary>
+
+Browsers allow only six HTTP/1.1 connections per origin, so several open
+Omnigent tabs can stall each other. Serving the UI over HTTP/2 multiplexes
+every tab on one connection:
+
+```bash
+uv tool install "omnigent[https]"   # or: pip install "omnigent[https]"
+omnigent https trust                # trust the local certificate once
+omnigent start --https
+```
+
+`start` then prints `web: https://127.0.0.1:6768`, and opens that address.
+The plain `http://127.0.0.1:6767` port keeps serving hosts, runners and the
+CLI. The choice is kept across later `omnigent start` runs until
+`omnigent start --no-https` or `omnigent stop`.
+
+`omnigent https trust` creates a local certificate authority that can sign
+certificates for localhost and loopback addresses only, and adds it to the
+user trust store (the login keychain on macOS, the user root store on
+Windows, and the NSS database Chrome uses on Linux, which needs `certutil`
+from `libnss3-tools`). Firefox keeps its own trust store, so import
+`~/.omnigent/tls/ca.pem` there or accept the warning once. Remove the trust
+with `omnigent https untrust`. The HTTPS address is a new browser origin,
+so UI preferences saved on the HTTP address do not carry over.
+
+</details>
+
 To suppress the automatic browser tab, use `omni host --no-open` or set
 `OMNIGENT_HOST_NO_OPEN=1` in your shell. Both also apply to `omni host
 --background` and `omni start`. Sign-in may still open a browser; use

@@ -119,10 +119,12 @@ def conversation_url(base_url: str, conversation_id: str) -> str:
     # BrowserRouter basename) under that prefix, so a bare /c/<id> link would
     # load a shell whose router matches nothing and render blank. Prefix it for
     # our own local managed server only; "" for remote/root (probe-free).
-    from omnigent.host.local_server import local_server_base_path
+    # A local server started with --https gives browsers its HTTPS/HTTP-2
+    # origin instead of the plain one.
+    from omnigent.host.local_server import local_server_base_path, local_server_browser_origin
 
     base_path = local_server_base_path(base_url)
-    return f"{base_url.rstrip('/')}{base_path}/c/{encoded_id}"
+    return f"{local_server_browser_origin(base_url)}{base_path}/c/{encoded_id}"
 
 
 def open_conversation_url(url: str, *, desktop: bool = False) -> bool:

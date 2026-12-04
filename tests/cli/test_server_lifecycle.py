@@ -101,6 +101,7 @@ def test_server_status_json(monkeypatch: pytest.MonkeyPatch) -> None:
         "port": 8123,
         "url": "http://127.0.0.1:8123",
         "log_path": "/tmp/.omnigent/logs/server/server-ab12.log",
+        "https_url": None,
         "live_sessions": 0,
         "daemon_attached": False,
     }
@@ -482,3 +483,166 @@ def test_server_stop_finds_untracked_orphan_when_pidfile_lost(
 
     assert result.exit_code == 0, result.output
     assert "Stopped the background server." in result.output
+
+
+def test_server_status_reports_the_https_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server started with ``start --https`` shows its browser origin."""
+    monkeypatch.setattr(
+        "omnigent.cli.local_server_status",
+        lambda: LocalServerInfo(
+            running=True,
+            pid=4321,
+            port=6767,
+            url="http://127.0.0.1:6767",
+            https_url="https://127.0.0.1:6768",
+        ),
+    )
+    monkeypatch.setattr("omnigent.cli._find_daemon_record", lambda target: None)
+    monkeypatch.setattr(
+        "omnigent.cli._fetch_session_pages",
+        lambda **kwargs: _SessionPagesResult(sessions=[], error=None),
+    )
+
+    text = CliRunner().invoke(cli, ["server", "status"])
+    assert text.exit_code == 0, text.output
+    assert "web (HTTPS, HTTP/2): https://127.0.0.1:6768" in text.output
+
+    as_json = CliRunner().invoke(cli, ["server", "status", "--json"])
+    assert json.loads(as_json.output)["https_url"] == "https://127.0.0.1:6768"
+
+
+@pytest.mark.parametrize(("flag", "expected"), [("--https", "1"), ("--no-https", "0")])
+def test_start_https_flag_sets_the_local_opinion(
+    monkeypatch: pytest.MonkeyPatch, flag: str, expected: str
+) -> None:
+    """The flag reaches the daemon and server spawn through the environment."""
+    monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS", raising=False)
+    monkeypatch.setattr("omnigent.cli._resolve_host_server", lambda server: None)
+    seen: list[str | None] = []
+
+    def _fake_background_host(server: str | None, **_kwargs: object) -> None:
+        import os
+
+        seen.append(os.environ.get("OMNIGENT_LOCAL_HTTPS"))
+
+    monkeypatch.setattr("omnigent.cli._run_background_host", _fake_background_host)
+
+    result = CliRunner().invoke(cli, ["start", flag, "--no-open"])
+
+    assert result.exit_code == 0, result.output
+    assert seen == [expected]
+
+
+def test_start_without_https_flag_keeps_the_running_choice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS", raising=False)
+    monkeypatch.setattr("omnigent.cli._resolve_host_server", lambda server: None)
+    seen: list[str | None] = []
+
+    def _fake_background_host(server: str | None, **_kwargs: object) -> None:
+        import os
+
+        seen.append(os.environ.get("OMNIGENT_LOCAL_HTTPS"))
+
+    monkeypatch.setattr("omnigent.cli._run_background_host", _fake_background_host)
+
+    result = CliRunner().invoke(cli, ["start", "--no-open"])
+
+    assert result.exit_code == 0, result.output
+    assert seen == [None]
+
+
+def test_start_https_rejects_a_remote_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "omnigent.cli._resolve_host_server", lambda server: "https://omnigent.example.com"
+    )
+
+    def _must_not_start(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("started a host for a rejected flag")
+
+    monkeypatch.setattr("omnigent.cli._run_background_host", _must_not_start)
+
+    result = CliRunner().invoke(cli, ["start", "--https", "--no-open"])
+
+    assert result.exit_code == 2
+    assert "applies to the local server only" in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--https-port", "6768", "--background"], "start --https"),
+        (["--https-port", "6768", "--host", "0.0.0.0"], "localhost only"),
+    ],
+)
+def test_server_https_port_rejects_unservable_combinations(args: list[str], message: str) -> None:
+    result = CliRunner().invoke(cli, ["server", *args])
+
+    assert result.exit_code == 2
+    assert message in result.output
+
+
+def test_host_report_names_the_https_origin_and_trust_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.cli import _echo_local_https_fields
+    from omnigent.host import local_https, local_server
+
+    monkeypatch.setattr(local_server, "local_server_https_port", lambda url: 6768)
+    monkeypatch.setattr(local_server, "local_server_base_path", lambda url: "")
+    trusted = [False]
+    monkeypatch.setattr(local_https, "authority_marked_trusted", lambda: trusted[0])
+    runner = CliRunner()
+
+    with runner.isolation() as (out, _err, _in):
+        _echo_local_https_fields("http://127.0.0.1:6767")
+    untrusted_output = out.getvalue().decode()
+    assert "web:    https://127.0.0.1:6768" in untrusted_output
+    assert "https trust" in untrusted_output
+
+    trusted[0] = True
+    with runner.isolation() as (out, _err, _in):
+        _echo_local_https_fields("http://127.0.0.1:6767")
+    assert "https trust" not in out.getvalue().decode()
+
+
+def test_https_trust_command_reports_the_certificate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.host import local_https
+
+    ca = tmp_path / "tls" / "ca.pem"
+    monkeypatch.setattr(
+        local_https,
+        "trust_local_authority",
+        lambda: local_https.LocalCertificate(
+            ca_cert_path=ca, cert_path=tmp_path / "leaf.pem", key_path=tmp_path / "key.pem"
+        ),
+    )
+
+    result = CliRunner().invoke(cli, ["https", "trust"])
+
+    assert result.exit_code == 0, result.output
+    assert "Trusted the Omnigent local certificate authority." in result.output
+    assert "ca.pem" in result.output
+
+
+@pytest.mark.parametrize(
+    ("https_port", "base_path", "expected"),
+    [
+        (None, "", "http://127.0.0.1:6767"),
+        (6768, "", "https://127.0.0.1:6768"),
+        (6768, "/proxy/6767", "https://127.0.0.1:6768/proxy/6767"),
+    ],
+)
+def test_host_web_ui_origin_prefers_the_https_listener(
+    monkeypatch: pytest.MonkeyPatch, https_port: int | None, base_path: str, expected: str
+) -> None:
+    from omnigent.cli import _host_web_ui_origin
+    from omnigent.host import local_server
+
+    monkeypatch.setattr(local_server, "local_server_https_port", lambda url: https_port)
+    monkeypatch.setattr(local_server, "local_server_base_path", lambda url: base_path)
+
+    assert _host_web_ui_origin("http://127.0.0.1:6767") == expected
