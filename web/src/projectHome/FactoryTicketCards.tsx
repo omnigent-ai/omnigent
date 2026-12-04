@@ -1,10 +1,13 @@
 import {
   createContext,
   useContext,
+  useEffect,
   useMemo,
   useState,
   type ComponentProps,
+  type Dispatch,
   type ReactNode,
+  type SetStateAction,
 } from "react";
 import { useDraggable } from "@dnd-kit/core";
 import { Link } from "@/lib/routing";
@@ -31,19 +34,39 @@ export interface TicketCardsProps {
   emptyAction?: ReactNode;
 }
 
+interface TicketRelation {
+  id: string;
+  relatedIds: ReadonlySet<string>;
+}
+
+type RelationSetter = Dispatch<SetStateAction<TicketRelation | null>>;
+
 interface TicketCardRelations {
-  hovered: Ticket | null;
-  setHovered: (ticket: Ticket | null) => void;
-  focused: Ticket | null;
-  setFocused: (ticket: Ticket | null) => void;
+  hovered: TicketRelation | null;
+  setHovered: RelationSetter;
+  focused: TicketRelation | null;
+  setFocused: RelationSetter;
 }
 
 const TicketCardRelationsContext = createContext<TicketCardRelations | null>(null);
 
+function relationOf(ticket: Ticket): TicketRelation {
+  return { id: ticket.id, relatedIds: new Set(ticket.related_ids ?? []) };
+}
+
+function releasing(ticketId: string) {
+  return (current: TicketRelation | null) => (current?.id === ticketId ? null : current);
+}
+
+function refreshing(ticket: Ticket) {
+  return (current: TicketRelation | null) =>
+    current?.id === ticket.id ? relationOf(ticket) : current;
+}
+
 /** Shares hover and focus relations between cards in different stage lanes. */
 export function TicketCardRelationsProvider({ children }: { children: ReactNode }) {
-  const [hovered, setHovered] = useState<Ticket | null>(null);
-  const [focused, setFocused] = useState<Ticket | null>(null);
+  const [hovered, setHovered] = useState<TicketRelation | null>(null);
+  const [focused, setFocused] = useState<TicketRelation | null>(null);
   const relations = useMemo(
     () => ({ hovered, setHovered, focused, setFocused }),
     [hovered, focused],
@@ -68,15 +91,15 @@ export function TicketCards({
   emptyAction,
 }: TicketCardsProps) {
   const sharedRelations = useContext(TicketCardRelationsContext);
-  const [localHovered, setLocalHovered] = useState<Ticket | null>(null);
-  const [localFocused, setLocalFocused] = useState<Ticket | null>(null);
+  const [localHovered, setLocalHovered] = useState<TicketRelation | null>(null);
+  const [localFocused, setLocalFocused] = useState<TicketRelation | null>(null);
   const relations = sharedRelations ?? {
     hovered: localHovered,
     setHovered: setLocalHovered,
     focused: localFocused,
     setFocused: setLocalFocused,
   };
-  const activeTicket = relations.hovered ?? relations.focused;
+  const activeRelation = relations.hovered ?? relations.focused;
   if (tickets.length === 0) {
     return (
       <div className="flex flex-col items-start gap-1">
@@ -94,10 +117,10 @@ export function TicketCards({
           cancelled,
           selected: ticket.id === selectedTicketId,
           related:
-            activeTicket !== null &&
-            activeTicket.id !== ticket.id &&
-            (activeTicket.related_ids?.includes(ticket.id) === true ||
-              ticket.related_ids?.includes(activeTicket.id) === true),
+            activeRelation !== null &&
+            activeRelation.id !== ticket.id &&
+            (activeRelation.relatedIds.has(ticket.id) ||
+              ticket.related_ids?.includes(activeRelation.id) === true),
           onHover: relations.setHovered,
           onFocus: relations.setFocused,
         };
@@ -153,10 +176,13 @@ export interface TicketCardProps {
   cancelled: boolean;
   selected: boolean;
   related?: boolean;
-  onHover?: (ticket: Ticket | null) => void;
-  onFocus?: (ticket: Ticket | null) => void;
+  onHover?: RelationSetter;
+  onFocus?: RelationSetter;
   linkRef?: (element: HTMLElement | null) => void;
-  linkProps?: Omit<ComponentProps<"a">, "ref" | "href">;
+  linkProps?: Omit<
+    ComponentProps<"a">,
+    "ref" | "href" | "onMouseEnter" | "onMouseLeave" | "onFocus" | "onBlur"
+  >;
   dragging?: boolean;
 }
 
@@ -173,20 +199,31 @@ export function TicketCard({
   linkProps,
   dragging = false,
 }: TicketCardProps) {
+  useEffect(() => {
+    onHover?.(refreshing(ticket));
+    onFocus?.(refreshing(ticket));
+  }, [ticket, onHover, onFocus]);
+  useEffect(() => {
+    const ticketId = ticket.id;
+    // Removed nodes receive no leave or blur event, so release their relation on unmount.
+    return () => {
+      onHover?.(releasing(ticketId));
+      onFocus?.(releasing(ticketId));
+    };
+  }, [ticket.id, onHover, onFocus]);
   return (
     <Link
       {...linkProps}
       ref={linkRef}
       to={projectTicketPanelSearch(ticket.id)}
-      aria-label={`Open ticket: ${ticket.title}`}
       aria-current={selected ? "true" : undefined}
       data-testid="factory-ticket-card"
       data-cancelled={cancelled ? "" : undefined}
       data-related-highlight={related || undefined}
-      onMouseEnter={() => onHover?.(ticket)}
-      onMouseLeave={() => onHover?.(null)}
-      onFocus={() => onFocus?.(ticket)}
-      onBlur={() => onFocus?.(null)}
+      onMouseEnter={() => onHover?.(relationOf(ticket))}
+      onMouseLeave={() => onHover?.(releasing(ticket.id))}
+      onFocus={() => onFocus?.(relationOf(ticket))}
+      onBlur={() => onFocus?.(releasing(ticket.id))}
       className={cn(
         "flex flex-col gap-2 rounded-xl border bg-card p-3 text-left shadow-xs outline-none transition-colors",
         "hover:border-primary/60 hover:bg-primary/5 hover:ring-2 hover:ring-primary/15",
@@ -232,6 +269,7 @@ export function TicketCard({
                 name={personName(ticket.requested_by)}
                 colorKey={ticket.requested_by}
               />
+              <span className="sr-only">Requested by </span>
               <span className="truncate">{personName(ticket.requested_by)}</span>
             </span>
           )}
