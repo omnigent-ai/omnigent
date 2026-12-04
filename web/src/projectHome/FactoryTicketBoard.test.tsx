@@ -1133,12 +1133,21 @@ describe("Factory project KPI definitions", () => {
       expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(1);
       if (status === 400 || status === 409 || status === 422) {
         refused = false;
-        fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
-          target: { value: "Corrected definition" },
-        });
+        if (status !== 409)
+          fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
+            target: { value: "Corrected definition" },
+          });
         fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
-        await screen.findByRole("heading", { name: "Corrected definition" });
-        expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(2);
+        await screen.findByRole("heading", {
+          name: status === 409 ? "Keep this draft" : "Corrected definition",
+        });
+        const writes = recorded.filter(({ method }) => method === "PUT");
+        expect(writes).toHaveLength(2);
+        if (status === 409)
+          expect(writes.map(({ body }) => body)).toEqual([
+            { base_revision: 1, kpis: [{ ...measured, name: "Keep this draft" }] },
+            { base_revision: 1, kpis: [{ ...measured, name: "Keep this draft" }] },
+          ]);
       }
     },
   );
