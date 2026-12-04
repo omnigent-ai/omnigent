@@ -1,3 +1,4 @@
+import { projectQueryKey } from "@/lib/projectQueryKey";
 import {
   addNestedSessionDraft,
   updateNestedSessionDraft,
@@ -7216,7 +7217,7 @@ function NewChatLandingContent({
         if (localConv) removeLocalConversation(localConv.tempConvId);
         draftState.mainCreation = undefined;
         void queryClient.invalidateQueries({
-          queryKey: ["project-record", projectMainSession.projectId],
+          queryKey: projectQueryKey(projectMainSession.projectId),
         });
         showToast("Session created, but setup didn't finish. Open the session to continue.");
         return;

@@ -1,11 +1,12 @@
 import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getProject } from "@/lib/projectsApi";
+import { projectQueryKey } from "@/lib/projectQueryKey";
 import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
 import { useTicketProject } from "./useProjectTickets";
 
 /** Cache key of the full project record (the sidebar's project list is only a summary). */
-export const projectRecordKey = (projectId: string | null) => ["project-record", projectId];
+export const projectRecordKey = projectQueryKey;
 
 /** The full project record, including its main session and routing settings. */
 export function useProjectRecord(projectId: string | null) {

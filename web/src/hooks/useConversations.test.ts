@@ -2833,7 +2833,7 @@ describe("useUpdateProjectConfig cache seeding", () => {
     // Pre-seed both caches with a STALE snapshot: a label-only folder (id=null)
     // and its (empty) config.
     queryClient.setQueryData(["projects"], [{ id: null, name: "Work" }]);
-    queryClient.setQueryData(["project-config", "p_new"], {});
+    queryClient.setQueryData(["project", "p_new"], { id: "p_new", name: "Work", config: {} });
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client: queryClient }, children);
 
@@ -2849,8 +2849,10 @@ describe("useUpdateProjectConfig cache seeding", () => {
     result.current.mutate({ id: null, name: "Work", config: { agent_id: "ag_x" } });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
-    // The config cache holds the fresh value keyed by the NEW id.
-    expect(queryClient.getQueryData(["project-config", "p_new"])).toEqual({ agent_id: "ag_x" });
+    // The project's record, which config readers share, holds the fresh value keyed by the NEW id.
+    expect(queryClient.getQueryData<{ config: unknown }>(["project", "p_new"])?.config).toEqual({
+      agent_id: "ag_x",
+    });
     // The projects list now resolves "Work" → the promoted first-class id.
     expect(queryClient.getQueryData(["projects"])).toEqual([{ id: "p_new", name: "Work" }]);
   });

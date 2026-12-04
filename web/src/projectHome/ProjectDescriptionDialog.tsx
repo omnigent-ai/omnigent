@@ -16,6 +16,7 @@ import {
   updateProjectDescription,
   type Project,
 } from "@/lib/projectsApi";
+import { projectQueryKey } from "@/lib/projectQueryKey";
 import { useProjectMandate } from "./ProjectMandateDialog";
 import { TicketError } from "./TicketControls";
 import { useTicketProject } from "./useProjectTickets";
@@ -69,7 +70,7 @@ export function ProjectDescriptionDialog({
       return updateProjectDescription(id, description);
     },
     onSuccess: (project: Project) => {
-      client.setQueryData(["project-mandate", project.id], project);
+      client.setQueryData(projectQueryKey(project.id), project);
       void client.invalidateQueries({ queryKey: ["project-status-summary", project.id] });
       onClose();
     },

@@ -95,7 +95,8 @@ export function useNewTicketCount(projectId: string | null, enabled = true): num
 export function useMarkProjectTicketsSeen(projectId: string | null, active: boolean): void {
   const supported = useSummarySupported();
   const query = useQuery({
-    queryKey: ["project-tickets", projectId, "summary", "created-after", "board"],
+    // The same read as the sidebar's before anything is seen, so the two share it.
+    queryKey: ["project-tickets", projectId, "summary", "created-after", null],
     queryFn: () => getTicketCreationSummary(projectId!),
     enabled: projectId !== null && supported && active,
     refetchInterval: BOARD_POLL_MS,

@@ -23,6 +23,7 @@ import {
   type MandateProposal,
   type Project,
 } from "@/lib/projectsApi";
+import { projectQueryKey } from "@/lib/projectQueryKey";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { TextLineDiff } from "./TextLineDiff";
@@ -73,7 +74,7 @@ export const canEditStages = canEditMandate;
 /** The project's mandate and pending proposals; agents' proposals refresh it live. */
 export function useProjectMandate(projectId: string | null, enabled = true) {
   return useQuery<Project>({
-    queryKey: ["project-mandate", projectId],
+    queryKey: projectQueryKey(projectId),
     queryFn: () => getProject(projectId as string),
     enabled: projectId !== null && enabled,
     staleTime: 30_000,
@@ -121,8 +122,7 @@ export function ProjectMandateDialog({
   }, [draft, projects.isLoading, projects.error, projectId, query.data]);
   const loadError = projects.error ?? query.error;
   const client = useQueryClient();
-  const remember = (project: Project) =>
-    client.setQueryData(["project-mandate", project.id], project);
+  const remember = (project: Project) => client.setQueryData(projectQueryKey(project.id), project);
   const save = useMutation({
     mutationFn: async (mandate: string) => {
       const id = projectId ?? (await ensure.mutateAsync());

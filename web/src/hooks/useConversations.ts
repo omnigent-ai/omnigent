@@ -73,6 +73,7 @@ import {
   renameProject as apiRenameProject,
   updateProjectConfig as apiUpdateProjectConfig,
 } from "@/lib/projectsApi";
+import { projectQueryKey } from "@/lib/projectQueryKey";
 import { releaseConversation, useChatStore } from "@/store/chatStore";
 import { listTickets } from "@/lib/projectTicketsApi";
 import type { Session, SessionFamily } from "@/lib/types";
@@ -3083,9 +3084,10 @@ export function useRenameProject() {
  * `id` is `null` (a label-only folder has no first-class row to read).
  */
 export function useProjectConfig(id: string | null) {
-  return useQuery<ProjectConfig>({
-    queryKey: ["project-config", id],
-    queryFn: async () => (await apiGetProject(id as string)).config ?? {},
+  return useQuery({
+    queryKey: projectQueryKey(id),
+    queryFn: () => apiGetProject(id as string),
+    select: (project): ProjectConfig => project.config ?? {},
     enabled: id !== null,
     staleTime: 30_000,
   });
@@ -3118,7 +3120,7 @@ export function useUpdateProjectConfig() {
       // — the prefill settles once and would otherwise latch onto the stale
       // cached value during the 30s staleTime window while a refetch is still
       // in flight.
-      queryClient.setQueryData<ProjectConfig>(["project-config", project.id], project.config ?? {});
+      queryClient.setQueryData(projectQueryKey(project.id), project);
       // Upsert the projects list too, so a just-promoted label-only folder
       // resolves to its NEW first-class id immediately (name → id is how the
       // composer keys the config lookup); a stale `id: null` would resolve the
@@ -3130,7 +3132,7 @@ export function useUpdateProjectConfig() {
           ? prev.map((p) => (p.name === project.name ? summary : p))
           : [...prev, summary];
       });
-      void queryClient.invalidateQueries({ queryKey: ["project-config"] });
+      void queryClient.invalidateQueries({ queryKey: ["project"] });
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
     },
   });

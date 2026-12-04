@@ -248,7 +248,6 @@ export function ProjectProductApproversSection({ projectId }: { projectId: strin
     onSuccess: () => {
       setDraft("");
       void queryClient.invalidateQueries({ queryKey: ["project", projectId] });
-      void queryClient.invalidateQueries({ queryKey: ["project-config", projectId] });
     },
   });
   const isOwner = project.data !== undefined && project.data.shared !== true;
@@ -355,7 +354,6 @@ export function ProjectReviewersSection({ projectId }: { projectId: string }) {
     onSuccess: () => {
       setDraft("");
       void queryClient.invalidateQueries({ queryKey: ["project", projectId] });
-      void queryClient.invalidateQueries({ queryKey: ["project-config", projectId] });
     },
   });
   const isOwner = project.data !== undefined && project.data.shared !== true;
@@ -488,7 +486,6 @@ export function ProjectBoardReadersSection({ projectId }: { projectId: string })
     onSuccess: () => {
       setDraft("");
       void queryClient.invalidateQueries({ queryKey: ["project", projectId] });
-      void queryClient.invalidateQueries({ queryKey: ["project-config", projectId] });
     },
   });
   const isOwner = project.data !== undefined && project.data.shared !== true;
