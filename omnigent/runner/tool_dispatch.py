@@ -71,6 +71,7 @@ from omnigent.policies.builtins.safety import (
     apply_scheduled_task_clear,
     scheduled_task_review_error,
 )
+from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
@@ -10255,8 +10256,12 @@ def _spawn_async_tool(
     cancel_event = asyncio.Event()
 
     def _report(status: str, output: str) -> None:
-        session_inbox.put_nowait(
-            {"handle_id": handle_id, "tool_name": target_tool, "status": status, "output": output}
+        bounded_put(
+            session_inbox,
+            {"handle_id": handle_id, "tool_name": target_tool, "status": status, "output": output},
+            cap=INBOX_CAP,
+            what="sub-agent inbox",
+            session_id=conversation_id,
         )
         if status == "cancelled" or wake_on_async_result is None or conversation_id is None:
             return
