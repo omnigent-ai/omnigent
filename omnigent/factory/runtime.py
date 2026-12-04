@@ -516,12 +516,19 @@ class FactoryRuntime:
         params = body.get("params")
         if not isinstance(params, dict) or params.get("name") != "project_board_read":
             return None
-        if not self.may_be_enabled():
+        if not self.may_be_enabled() or not self.beta_ready():
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        if conversation is None:
-            return None
         arguments = params.get("arguments")
         target = arguments.get("project_id") if isinstance(arguments, dict) else None
+        if conversation is None:
+            if isinstance(target, str):
+                try:
+                    await asyncio.to_thread(core_project, self, target)
+                except OmnigentError as exc:
+                    if exc.code in (ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN):
+                        return "Project not found"
+                    raise
+            return None
         await asyncio.to_thread(core_project, self, conversation.project_id)
         try:
             own, project = await asyncio.to_thread(

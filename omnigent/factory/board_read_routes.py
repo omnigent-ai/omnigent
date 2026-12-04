@@ -45,6 +45,8 @@ def create_board_read_router(access: FactoryAccess) -> APIRouter:
         user_id = require_user(request, access.auth_provider)
 
         def resolve() -> BoardReadCaller:
+            # Check the named target before looking up the caller's session.
+            target = board_reads.core_project(factory, project_id)
             source = None
             actor = None
             acting_user = user_id
@@ -66,8 +68,6 @@ def create_board_read_router(access: FactoryAccess) -> APIRouter:
                 board_reads.core_project(factory, source.project_id)
                 actor = mcp_policy_actor(request, source, user_id)
                 acting_user = (actor or {}).get("run_as") or None
-            # Both core gates precede any Factory table or share-provider lookup.
-            target = board_reads.core_project(factory, project_id)
             caller = project_access(factory, target.id, acting_user)
             return BoardReadCaller(caller, source, actor)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -305,7 +306,12 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
     "gate", ["global", "source-owner", "target-owner", "source-opt-in", "target-opt-in"]
 )
 async def test_cold_gate_checks_precede_factory_and_beta_tables(
-    board: Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, transport: str, gate: str
+    board: Board,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    transport: str,
+    gate: str,
+    record_property: Any,
 ) -> None:
     factory = board.factory
     if gate.endswith("opt-in"):
@@ -358,6 +364,14 @@ async def test_cold_gate_checks_precede_factory_and_beta_tables(
                 assert response.status_code in (403, 404), response.text
     counted = [statement for statement in statements if not statement.startswith("PRAGMA")]
     assert not any(table in sql for table in GATED_TABLES for sql in counted), counted
+    record_property("disabled_gate_statements", json.dumps(counted))
+    if gate.startswith("target"):
+        assert counted, "Read the target's core project row before refusing"
+        assert all(
+            sql.startswith("SELECT")
+            and re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql) == ["projects"]
+            for sql in counted
+        ), counted
     if gate == "global":
         assert counted == []
     assert "beta" not in factory._stores
@@ -590,7 +604,7 @@ async def test_bad_paging_is_refused_and_off_projects_stay_dark(
     assert response.status_code == 404, response.text
 
 
-async def test_explicit_ids_and_strict_tool_arguments(board: Board) -> None:
+async def test_explicit_ids_and_strict_tool_arguments(board: Board, db_uri: str) -> None:
     response = await board.client.get(
         board.url("list", target="a project name"), headers=board.agent
     )
@@ -603,6 +617,25 @@ async def test_explicit_ids_and_strict_tool_arguments(board: Board) -> None:
         source_project_id=board.source,
     )
     assert failed and "Invalid arguments" in problem, problem
+    board.factory.settings.update(board.target, actor_user_id=BOB, changes={"enabled": False})
+    with recorded_statements(db_uri) as malformed_statements:
+        malformed = await _rpc(
+            board.client,
+            board.agent,
+            "tools/call",
+            {
+                "name": "project_board_read",
+                "arguments": {"project_id": board.target},
+                "requestState": False,
+            },
+        )
+    assert malformed.status_code == 200, malformed.text
+    assert malformed.json()["error"] == {"code": -32602, "message": "Expected string requestState"}
+    assert all(
+        re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql) == ["projects"]
+        for sql in malformed_statements
+        if not sql.startswith("PRAGMA")
+    ), malformed_statements
 
 
 @pytest.mark.parametrize("transport", ["http", "mcp"])

@@ -371,6 +371,7 @@ def test_event_continuations_seek_both_ranges_with_the_primary_key(
                 assert "day=?" in plan and "id>?" in plan, plan
             else:
                 assert "sqlite_autoindex_beta_factory_events_1" in plan, plan
+                assert "day>?" in plan and "day<?" in plan, plan
         elif dialect == "postgresql":
             assert "Index" in plan and "Seq Scan" not in plan and "Filter:" not in plan, plan
             assert "Index Cond:" in plan and "workspace_id =" in plan and "project_id =" in plan, (

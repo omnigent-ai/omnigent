@@ -20,6 +20,7 @@ from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._sessions.helpers import (
     _build_actor,
     _load_agent_spec_for_session,
+    _mcp_error_response,
     _mcp_ok_response,
 )
 from omnigent.server.routes._sessions.orchestration import _handle_mcp_tools_call
@@ -56,14 +57,38 @@ class McpPolicyAdapter:
         self.auth_provider = auth_provider
         self.permission_store = permission_store
 
+    async def preflight(self, request: Request, service_id: str) -> Response | None:
+        """Refuse a disabled named Factory target before reading session scope."""
+        if service_id != FACTORY_MCP_SERVICE:
+            return None
+        factory = getattr(request.app.state, "factory", None)
+        if factory is None:
+            return None
+        require_user(request, self.auth_provider)
+        tool_error = await factory.preflight_tool_request(request)
+        if tool_error is None:
+            return None
+        body = await request.json()
+        rpc_id = body.get("id")
+        params = body["params"]
+        # Keep the gateway's protocol errors without resolving a disabled target's caller.
+        if body.get("jsonrpc") != "2.0" or (rpc_id is not None and type(rpc_id) not in (int, str)):
+            return _mcp_error_response(None, -32600, "Invalid JSON-RPC request")
+        if not isinstance(params.get("arguments", {}), dict):
+            return _mcp_error_response(rpc_id, -32602, "Expected object arguments")
+        if "requestState" in params and not isinstance(params["requestState"], str):
+            return _mcp_error_response(rpc_id, -32602, "Expected string requestState")
+        if not isinstance(params.get("inputResponses", {}), dict):
+            return _mcp_error_response(rpc_id, -32602, "Expected object inputResponses")
+        return _mcp_ok_response(
+            rpc_id,
+            {"content": [{"type": "text", "text": tool_error}], "isError": True},
+        )
+
     async def authorize(
         self, request: Request, session_id: str, service_id: str
     ) -> McpPolicyContext:
         caller = require_user(request, self.auth_provider)
-        if service_id == FACTORY_MCP_SERVICE:
-            factory = getattr(request.app.state, "factory", None)
-            if factory is not None:
-                await factory.preflight_tool_request(request)
         await require_access(
             caller, session_id, LEVEL_EDIT, self.permission_store, self.conversation_store
         )
