@@ -388,11 +388,22 @@ def create_spaces_router(
         limit, cursor = _page(request, 100)
         return _json(await run(request, lambda service: service.list_owned(limit, cursor)))
 
-    @router.post("/spaces", status_code=201, openapi_extra=_json_body({"name": _STRING}, ["name"]))
+    @router.post(
+        "/spaces",
+        status_code=201,
+        openapi_extra=_json_body({"name": _STRING, "description": _STRING}, ["name"]),
+    )
     async def create_space(request: Request) -> Response:
-        """Create a private space from ``{"name"}``; answers the space with 201."""
+        """Create a private space from ``{"name", "description"?}``; answers the space with 201.
+
+        A ``description`` is the build the viewer means to start: the space is an unbuilt
+        draft, listed as one until a session builds it (see ``draft`` on the space).
+        """
         body = await _body(request)
-        result = await run(request, lambda service: service.create(body.get("name")))
+        result = await run(
+            request,
+            lambda service: service.create(body.get("name"), body.get("description")),
+        )
         return _json(result, 201)
 
     # Before ``/spaces/{app_id}``, which would otherwise match these.
@@ -460,6 +471,22 @@ def create_spaces_router(
         limit, cursor = _page(request, 20)
         return _json(
             await run(request, lambda service: service.session_spaces(session_id, limit, cursor))
+        )
+
+    @router.get(
+        "/spaces/sessions/{session_id}/choices",
+        openapi_extra={"parameters": _SESSION_SPACES_PARAMETERS},
+    )
+    async def session_space_choices(session_id: str, request: Request) -> Response:
+        """A page of every space the caller can show beside one of their sessions,
+        ``{"session_id", "items", "next_cursor"}``: the shown ones, then those hidden from it,
+        each with ``shown``."""
+        limit, cursor = _page(request, 20)
+        return _json(
+            await run(
+                request,
+                lambda service: service.session_space_choices(session_id, limit, cursor),
+            )
         )
 
     @router.put("/spaces/{app_id}/pin")

@@ -181,10 +181,10 @@ def test_kind_id_requires_valid_syntax(value: str, expected: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    "assignee", ["", "Role name", "person@example.test", ROLE, f"identity:{'Z' * 32}"]
+    "assignee", [None, "", "Role name", "person@example.test", ROLE, f"identity:{'Z' * 32}"]
 )
 def test_removing_labels_clears_columns_and_person_assignees_have_no_role(
-    tickets: SqlAlchemyProjectTicketStore, project: str, assignee: str
+    tickets: SqlAlchemyProjectTicketStore, project: str, assignee: str | None
 ) -> None:
     ticket = _create(
         tickets,
@@ -192,7 +192,10 @@ def test_removing_labels_clears_columns_and_person_assignees_have_no_role(
         [{"key": "kind", "value": "fix"}, {"key": "assignee", "value": f"identity:{ROLE}"}],
     )
     tickets.update_ticket(
-        project, ticket, actor=ACTOR, labels=[{"key": "assignee", "value": assignee}]
+        project,
+        ticket,
+        actor=ACTOR,
+        labels=[] if assignee is None else [{"key": "assignee", "value": assignee}],
     )
     assert _columns(tickets, project, ticket) == (OWNER, None, None)
 
@@ -243,3 +246,50 @@ def test_legacy_missing_label_value_survives_a_write(
     tickets.update_ticket(project, ticket, actor=ACTOR, title="Renamed")
     assert _columns(tickets, project, ticket)[2] is None
     assert tickets.get_ticket(project, ticket).labels == [{"key": "kind"}]
+
+
+@pytest.mark.parametrize("writer", ["create", "update", "edit", "move"])
+def test_each_writer_emits_all_filter_columns(
+    tickets: SqlAlchemyProjectTicketStore, project: str, writer: str
+) -> None:
+    labels = [{"key": "kind", "value": "bug"}, {"key": "assignee", "value": f"identity:{ROLE}"}]
+    ticket = None
+    if writer != "create":
+        ticket = _create(tickets, project, labels)
+        with tickets._session_immediate("seed_missing_filter_columns") as session:
+            session.execute(
+                update(SqlProjectTicket)
+                .where(SqlProjectTicket.project_id == project, SqlProjectTicket.id == ticket)
+                .values(owner_id=None, assignee_id=None, kind=None)
+            )
+    with recorded_statements(engines=[tickets._engine]) as statements:
+        if writer == "create":
+            ticket = _create(tickets, project, labels)
+        elif writer == "update":
+            tickets.update_ticket(project, ticket, actor=ACTOR, title="Updated")
+        elif writer == "edit":
+            tickets.edit_ticket(
+                project, ticket, actor=ACTOR, edit=lambda *args: TicketChange(title="Updated")
+            )
+        else:
+            with tickets._session_immediate("move_ticket") as session:
+                row = session.get(SqlProjectTicket, (0, project, ticket), with_for_update=True)
+                assert row is not None
+                move_locked_ticket(
+                    session,
+                    row,
+                    "done",
+                    latest_update="Done",
+                    payload={},
+                    actor=ACTOR,
+                    session_ids=UUID_SESSION_IDS,
+                )
+    writes = [
+        sql
+        for sql in statements
+        if sql.startswith(("INSERT INTO project_tickets ", "UPDATE project_tickets "))
+    ]
+    assert len(writes) == 1
+    for column in ("owner_id", "assignee_id", "kind"):
+        assert column in writes[0]
+    assert _columns(tickets, project, ticket) == (OWNER, ROLE, "bug")

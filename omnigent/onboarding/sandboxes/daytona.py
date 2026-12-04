@@ -23,10 +23,13 @@ Platform notes that shape this launcher:
 - **No hard lifetime cap, but idle auto-stop.** Daytona stops sandboxes
   after 15 idle minutes BY DEFAULT — fatal for a session host that may
   sit between turns — so :meth:`DaytonaSandboxLauncher.provision`
-  disables auto-stop. Sandboxes then live until the session is deleted
-  or they are stopped, out-of-band or through
-  :meth:`DaytonaSandboxLauncher.stop`. Stopped and archived sandboxes wake
-  in place; the dead-sandbox relaunch path replaces one that was deleted.
+  disables auto-stop unless ``sandbox.daytona.auto_stop_minutes`` opts in
+  to a longer idle stop, which :meth:`DaytonaSandboxLauncher.keep_alive`
+  pushes back while the runner works. Sandboxes then live until the
+  session is deleted or they are stopped, by that idle stop, out-of-band
+  or through :meth:`DaytonaSandboxLauncher.stop`. Stopped and archived
+  sandboxes wake in place; the dead-sandbox relaunch path replaces one
+  that was deleted.
 - **Workload env rides sandbox creation.** Daytona has no named-secret
   store to attach at create time; harness credentials are injected as
   literal ``env_vars``, resolved BY NAME from the server process
@@ -40,6 +43,7 @@ Platform notes that shape this launcher:
 
 from __future__ import annotations
 
+import math
 import os
 import time
 import uuid
@@ -55,6 +59,7 @@ from omnigent.onboarding.sandboxes.base import (
     SandboxGoneError,
     SandboxLauncher,
     host_image_wheel_install_command,
+    resolve_managed_keepalive_interval_s,
 )
 from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 
@@ -112,9 +117,9 @@ _CREATE_TIMEOUT_S: float = 900.0
 _RESUME_TIMEOUT_S: float = 900.0
 
 # Daytona's idle auto-stop default is 15 minutes; 0 disables it. An
-# Omnigent host must survive arbitrary idle gaps between turns, so
-# auto-stop is always disabled (sandbox lifecycle is owned by the
-# managed-session machinery: session delete / relaunch terminate it).
+# Omnigent host must survive idle gaps between turns, so auto-stop is
+# disabled unless ``sandbox.daytona.auto_stop_minutes`` configures a longer
+# idle stop (a stopped sandbox resumes in place on the next message).
 _AUTO_STOP_DISABLED: int = 0
 
 # Terminate retries when Daytona reports a state-change conflict (e.g.
@@ -123,6 +128,11 @@ _AUTO_STOP_DISABLED: int = 0
 # teardown callers.
 _TERMINATE_CONFLICT_RETRIES: int = 3
 _TERMINATE_CONFLICT_BACKOFF_S: float = 2.0
+
+
+def minimum_auto_stop_minutes() -> int:
+    """Return twice the managed keepalive interval, rounded up to whole minutes."""
+    return math.ceil(2 * resolve_managed_keepalive_interval_s("daytona") / 60)
 
 
 def _ensure_sdk() -> None:
@@ -250,6 +260,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         cpu: int | None = None,
         memory: int | None = None,
         disk: int | None = None,
+        auto_stop_minutes: int | None = None,
         auto_delete_interval: int | None = None,
     ) -> None:
         """
@@ -276,6 +287,11 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         :param disk: Optional disk in GiB — ``sandbox.daytona.disk``.
             ``None`` leaves Daytona's default (the account's per-sandbox
             cap applies either way).
+        :param auto_stop_minutes: Optional idle minutes before Daytona
+            stops a sandbox — ``sandbox.daytona.auto_stop_minutes``.
+            ``None`` or ``0`` disables Daytona's idle auto-stop; a positive
+            value lets an idle sandbox stop, and :meth:`keep_alive` then
+            refreshes its activity instead while the runner works.
         :param auto_delete_interval: Optional minutes a STOPPED sandbox
             lingers before Daytona deletes it server-side —
             ``sandbox.daytona.auto_delete_interval``. ``None`` leaves
@@ -288,6 +304,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         self._cpu = cpu if cpu is not None else _SANDBOX_CPU
         self._memory = memory if memory is not None else _SANDBOX_MEMORY_GIB
         self._disk = disk
+        self._auto_stop_minutes = auto_stop_minutes or _AUTO_STOP_DISABLED
         self._auto_delete_interval = auto_delete_interval
         self._client: daytona_sdk.Daytona | None = None
         self._sandboxes: dict[str, DaytonaSandbox] = {}
@@ -308,12 +325,13 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             self._client = daytona.Daytona()
         return self._client
 
-    def _resolve(self, sandbox_id: str) -> DaytonaSandbox:
+    def _resolve(self, sandbox_id: str, *, refresh: bool = False) -> DaytonaSandbox:
         """
         Return the cached handle for *sandbox_id*, looking it up on
         first use.
 
         :param sandbox_id: Daytona sandbox id (a UUID string).
+        :param refresh: Fetch the current provider settings even for a cached handle.
         :returns: The sandbox handle.
         :raises click.ClickException: When the SDK is not installed or
             the sandbox does not exist.
@@ -323,7 +341,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         # install hint rather than a raw ImportError.
         _ensure_sdk()
         handle = self._sandboxes.get(sandbox_id)
-        if handle is None:
+        if handle is None or refresh:
             import daytona
 
             try:
@@ -394,7 +412,8 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         Create a new Daytona sandbox from the host image.
 
         Idle auto-stop is disabled (Daytona's 15-minute default would
-        kill a host sitting between turns); the sandbox lives until the
+        kill a host sitting between turns) unless ``auto_stop_minutes``
+        configures a longer idle stop; otherwise the sandbox lives until the
         managed-session machinery terminates it. The first creation
         from a given image is slow (Daytona pulls it and builds an
         internal snapshot); later creations reuse the snapshot.
@@ -416,10 +435,10 @@ class DaytonaSandboxLauncher(SandboxLauncher):
                     image=resolved_ref,
                     env_vars=env_vars or None,
                     labels={"omnigent-name": name},
-                    # Disable idle auto-stop (Daytona's 15-minute default
-                    # would kill the host between turns); the managed-
-                    # session machinery owns sandbox termination.
-                    auto_stop_interval=_AUTO_STOP_DISABLED,
+                    # 0 disables idle auto-stop (Daytona's 15-minute default
+                    # would kill the host between turns); a configured
+                    # interval stops an idle sandbox until its next message.
+                    auto_stop_interval=self._auto_stop_minutes,
                     outbound_proxy_url=os.environ.get(OUTBOUND_PROXY_URL_ENV_VAR) or None,
                     # None keeps Daytona's default (auto-delete disabled);
                     # a configured value reaps stopped sandboxes server-side.
@@ -596,23 +615,42 @@ class DaytonaSandboxLauncher(SandboxLauncher):
                 f"Could not stop Daytona sandbox '{sandbox_id}': {exc}"
             ) from exc
 
-    def keep_alive(self, sandbox_id: str) -> None:
+    def keep_alive(self, sandbox_id: str) -> bool | None:
         """
-        Disable Daytona's idle auto-stop so the host survives idle
-        gaps between turns.
+        Keep the host alive across idle gaps between turns.
 
-        ``provision`` already creates sandboxes with auto-stop
-        disabled; this re-asserts it for attached sandboxes created
-        outside this flow. Soft-fail per the launcher contract: a
-        rejected setting warns rather than aborting the bootstrap.
+        With ``auto_stop_minutes`` configured, refresh the sandbox's
+        activity so Daytona's idle timer restarts while the runner works.
+        Otherwise disable Daytona's idle auto-stop: ``provision`` already
+        creates sandboxes with it disabled, so this re-asserts it for
+        attached sandboxes created outside this flow. Soft-fail per the
+        launcher contract: a rejected call warns rather than aborting.
 
         :param sandbox_id: The sandbox to configure.
+        :returns: ``False`` when the provider rejected the call, else ``None``.
         """
         # _resolve runs first and owns the missing-SDK preflight, so the
         # function-local import below can only succeed.
-        handle = self._resolve(sandbox_id)
+        handle = self._resolve(sandbox_id, refresh=bool(self._auto_stop_minutes))
         import daytona
 
+        if self._auto_stop_minutes:
+            try:
+                handle.refresh_activity()
+                # A longer keepalive cadence can outgrow a previously safe timer.
+                interval = handle.auto_stop_interval
+                floor = min(self._auto_stop_minutes, minimum_auto_stop_minutes())
+                if interval is not None and 0 < interval < floor:
+                    handle.set_autostop_interval(floor)
+            except daytona.DaytonaError as exc:
+                ui.console.print(
+                    f"  → warning: could not keep sandbox '{sandbox_id}' alive ({exc}); "
+                    "the sandbox may stop before the next keepalive.",
+                    style="omni.warning",
+                    markup=False,
+                )
+                return False
+            return None
         try:
             handle.set_autostop_interval(_AUTO_STOP_DISABLED)
         except daytona.DaytonaError as exc:
@@ -623,8 +661,9 @@ class DaytonaSandboxLauncher(SandboxLauncher):
                 style="omni.warning",
                 markup=False,
             )
-        else:
-            click.echo("  → idle auto-stop disabled (sandbox lives until deleted)")
+            return False
+        click.echo("  → idle auto-stop disabled (sandbox lives until deleted)")
+        return None
 
     def run(self, sandbox_id: str, command: str, *, check: bool = True) -> RemoteCommandResult:
         """
