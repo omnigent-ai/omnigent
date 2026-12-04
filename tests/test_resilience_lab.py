@@ -868,10 +868,10 @@ def test_status_publications_use_completion_before_failure_not_the_next_turn(
     tmp_path: Path, stop_available: bool, year_boundary: bool
 ) -> None:
     base = (
-        datetime(2026, 12, 31, 23, 59, 40, tzinfo=UTC)
+        datetime(2027, 1, 1).astimezone().timestamp() - 20
         if year_boundary
-        else datetime(2026, 12, 4, 12, tzinfo=UTC)
-    ).timestamp()
+        else datetime(2026, 12, 4, 12, tzinfo=UTC).timestamp()
+    )
     lab = Lab.__new__(Lab)
     lab.root = tmp_path / "working"
     log = lab.root / "data" / "logs" / "runner" / "runner-test.log"
