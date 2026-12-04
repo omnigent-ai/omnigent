@@ -30,9 +30,10 @@ lifecycle metadata.
 Web flags listed in `OVERRIDABLE_UI_FEATURES` (`web/src/lib/uiFeatureOverrides.ts`)
 can be set to On, Off or Automatic in one browser from ⌘K →
 **Override UI feature flag…**, without changing the server. The choice is saved
-in that browser for the UI's address (its origin), so under `just dev ui` it
-stays with the local UI address whichever `--server` is picked, and `--https`
-starts with none. It applies only while the QuickPick palette is on; where `quick_pick_palette` is off, search ⌘K for **Enable feature
+in that browser for the UI's exact origin, so under `just dev ui` it stays with
+the local UI address whichever `--server` is picked, and switching scheme or
+port (`--https`, `--prod`) means setting it again. It applies only while the
+QuickPick palette is on; where `quick_pick_palette` is off, search ⌘K for **Enable feature
 preview: new QuickPick command palette** first. Add a new web flag to that list
 when people should be able to try it before it ramps;
 `tests/server/test_ui_feature_overrides.py` checks which flags qualify.
