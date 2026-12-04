@@ -609,7 +609,9 @@ the header menu), and each place is a separate entry point.
   in the description open in the Lead's session when the viewer can read it.
   Under **Pull requests**, each linked PR opens on its code host and shows its
   Draft, Open, Closed or Merged state with conflict and CI pills once GitHub
-  answers; **Show older pull requests** loads earlier links.
+  answers; **Show older pull requests** loads earlier links. Editors choose
+  **Attach PR** in this section (also available when it is empty), enter the pull
+  request URL, then choose **Attach** to save it or **Cancel** to discard the URL.
   Choose **Expand** for more room, then **Restore** to return to the side panel;
   unsaved title, description and comment drafts survive both actions. Expanded
   panels at least 900 px wide show properties in a separately scrolling column;
