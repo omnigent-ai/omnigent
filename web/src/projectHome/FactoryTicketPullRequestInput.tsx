@@ -1,77 +1,76 @@
-import { useId, useRef, useState } from "react";
-import { GitPullRequestIcon, XIcon } from "lucide-react";
+import type { FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
-import { submitOnCommandEnter } from "./factoryFormKeys";
+import { writeErrorMessage } from "@/lib/factoryApi";
 
-/** The parent keeps the URL with the comment draft and submits both together. */
+/** The ticket's PR section keeps this URL draft independently of its comment. */
 export function FactoryTicketPullRequestInput({
+  id,
   value,
   onChange,
-  disabled = false,
+  onAttach,
+  onCancel,
+  pending = false,
+  error,
 }: {
+  id: string;
   value: string;
   onChange: (value: string) => void;
-  disabled?: boolean;
+  onAttach: (url: string) => void;
+  onCancel: () => void;
+  pending?: boolean;
+  error?: unknown;
 }) {
-  const id = useId();
-  const [expanded, setExpanded] = useState(false);
-  const input = useRef<HTMLInputElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const shown = expanded || value.length > 0;
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!pending && value.trim()) onAttach(value.trim());
+  }
   return (
-    <div className="flex min-w-0 flex-col gap-1.5">
-      <Button
-        ref={trigger}
-        type="button"
-        variant="ghost"
-        size="xs"
-        className="self-start text-muted-foreground"
-        disabled={disabled}
-        aria-expanded={shown}
-        aria-controls={id}
-        onClick={() => {
-          setExpanded(true);
-          requestAnimationFrame(() => input.current?.focus());
+    <form
+      id={id}
+      aria-label="Attach pull request"
+      onSubmit={submit}
+      className="flex min-w-0 flex-col gap-2 rounded-md border border-border/60 p-2"
+    >
+      <Input
+        id={`${id}-url`}
+        aria-label="Pull request URL"
+        aria-invalid={!!error}
+        aria-describedby={error ? `${id}-error` : undefined}
+        inputMode="url"
+        autoComplete="off"
+        spellCheck={false}
+        placeholder="Paste a pull request URL"
+        value={value}
+        readOnly={pending}
+        onChange={(event) => {
+          if (!pending) onChange(event.target.value);
         }}
-      >
-        <GitPullRequestIcon aria-hidden className="size-3.5" /> Attach PR
-      </Button>
-      {shown && (
-        <div id={id} className="flex min-w-0 items-center gap-1">
-          <Input
-            ref={input}
-            aria-label="Pull request URL"
-            inputMode="url"
-            autoComplete="off"
-            spellCheck={false}
-            placeholder="Paste a pull request URL"
-            value={value}
-            disabled={disabled}
-            onChange={(event) => onChange(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !isImeCompositionKeyEvent(event)) event.preventDefault();
-              submitOnCommandEnter(event);
-            }}
-          />
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            className="shrink-0"
-            aria-label="Remove pull request"
-            disabled={disabled}
-            onClick={() => {
-              onChange("");
-              setExpanded(false);
-              trigger.current?.focus();
-            }}
-          >
-            <XIcon aria-hidden className="size-3.5" />
-          </Button>
-        </div>
+        onKeyDown={(event) => {
+          if (isImeCompositionKeyEvent(event)) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            if (!event.repeat) event.currentTarget.form?.requestSubmit();
+          } else if (event.key === "Escape" && !pending) {
+            event.preventDefault();
+            onCancel();
+          }
+        }}
+      />
+      {error != null && (
+        <p id={`${id}-error`} role="alert" className="text-sm text-destructive">
+          {writeErrorMessage(error)}
+        </p>
       )}
-    </div>
+      <div className="flex flex-wrap justify-end gap-1">
+        <Button type="button" variant="ghost" size="xs" disabled={pending} onClick={onCancel}>
+          Cancel
+        </Button>
+        <Button type="submit" size="xs" disabled={pending || !value.trim()}>
+          {pending ? "Attaching…" : "Attach"}
+        </Button>
+      </div>
+    </form>
   );
 }

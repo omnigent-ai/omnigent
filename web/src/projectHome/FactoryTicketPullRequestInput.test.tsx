@@ -1,84 +1,115 @@
 import { useState } from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
 import { FactoryTicketPullRequestInput } from "./FactoryTicketPullRequestInput";
 
-afterEach(cleanup);
-
-function Draft({ disabled = false }: { disabled?: boolean }) {
-  const [url, setUrl] = useState("");
-  return <FactoryTicketPullRequestInput value={url} onChange={setUrl} disabled={disabled} />;
-}
-
-it("opens without submitting the comment, keeps the controlled URL and removes it explicitly", async () => {
-  const submit = vi.fn((event: React.FormEvent) => event.preventDefault());
-  render(
-    <form onSubmit={submit}>
-      <Draft />
-    </form>,
-  );
-  const attach = screen.getByRole("button", { name: "Attach PR" });
-  fireEvent.click(attach);
-  const input = screen.getByRole("textbox", { name: "Pull request URL" });
-  await waitFor(() => expect(input).toHaveFocus());
-  fireEvent.change(input, { target: { value: "https://github.com/example/repo/pull/7" } });
-  fireEvent.click(attach);
-  expect(input).toHaveValue("https://github.com/example/repo/pull/7");
-  expect(submit).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: "Remove pull request" }));
-  expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
-  expect(attach).toHaveFocus();
-  fireEvent.click(attach);
-  expect(screen.getByRole("textbox")).toHaveValue("");
-});
-
-it("shows a restored URL and locks both editing and removal while the parent posts", () => {
-  const change = vi.fn();
-  const props = { value: "invalid link kept for correction", onChange: change };
-  const { rerender } = render(<FactoryTicketPullRequestInput {...props} />);
-  const input = screen.getByRole("textbox", { name: "Pull request URL" });
-  input.focus();
-  rerender(<FactoryTicketPullRequestInput {...props} disabled />);
-  expect(input).toHaveValue(props.value);
-  expect(input).toBeDisabled();
-  expect(screen.getByRole("button", { name: "Remove pull request" })).toBeDisabled();
-  expect(change).not.toHaveBeenCalled();
-});
-
-it("blocks implicit Enter submission while keeping the comment's command shortcut", () => {
-  const submit = vi.fn((event: React.FormEvent) => event.preventDefault());
-  render(
-    <form onSubmit={submit}>
+it("keeps the controlled URL and cancels without attaching", () => {
+  const attach = vi.fn();
+  const cancel = vi.fn();
+  function Draft() {
+    const [url, setUrl] = useState("");
+    return (
       <FactoryTicketPullRequestInput
-        value="https://github.com/example/repo/pull/7"
-        onChange={() => undefined}
+        id="attach"
+        value={url}
+        onChange={setUrl}
+        onAttach={attach}
+        onCancel={cancel}
       />
-      <button type="submit">Comment</button>
-    </form>,
-  );
+    );
+  }
+  render(<Draft />);
   const input = screen.getByRole("textbox", { name: "Pull request URL" });
-  expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(false);
-  expect(submit).not.toHaveBeenCalled();
-  fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
-  expect(submit).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("button", { name: "Attach" })).toBeDisabled();
+  fireEvent.change(input, { target: { value: "https://github.com/example/repo/pull/7" } });
+  expect(input).toHaveValue("https://github.com/example/repo/pull/7");
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(cancel).toHaveBeenCalledTimes(1);
+  expect(attach).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["Enter", {}],
+  ["Ctrl+Enter", { ctrlKey: true }],
+  ["Cmd+Enter", { metaKey: true }],
+])("submits the dedicated attachment form once with %s", (_name, modifiers) => {
+  const attach = vi.fn();
+  render(
+    <FactoryTicketPullRequestInput
+      id="attach"
+      value=" https://github.com/example/repo/pull/7 "
+      onChange={() => undefined}
+      onAttach={attach}
+      onCancel={() => undefined}
+    />,
+  );
+  expect(fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter", ...modifiers })).toBe(
+    false,
+  );
+  expect(attach).toHaveBeenCalledExactlyOnceWith("https://github.com/example/repo/pull/7");
+});
+
+it("locks editing, attach and cancel while the request is pending", () => {
+  const attach = vi.fn();
+  const change = vi.fn();
+  const cancel = vi.fn();
+  render(
+    <FactoryTicketPullRequestInput
+      id="attach"
+      value="kept URL"
+      pending
+      onChange={change}
+      onAttach={attach}
+      onCancel={cancel}
+    />,
+  );
+  expect(screen.getByRole("textbox")).toHaveAttribute("readonly");
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "blocked edit" } });
+  expect(change).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Attaching…" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+  fireEvent.submit(screen.getByRole("form"));
+  fireEvent.keyDown(screen.getByRole("textbox"), { key: "Escape" });
+  expect(attach).not.toHaveBeenCalled();
+  expect(cancel).not.toHaveBeenCalled();
 });
 
 it.each([{ isComposing: true }, { keyCode: 229 }])(
-  "lets IME Enter finish composition without invoking the shortcut: %o",
+  "leaves IME Enter to composition: %o",
   (composition) => {
-    const submit = vi.fn((event: React.FormEvent) => event.preventDefault());
+    const attach = vi.fn();
     render(
-      <form onSubmit={submit}>
-        <FactoryTicketPullRequestInput value="draft" onChange={() => undefined} />
-      </form>,
+      <FactoryTicketPullRequestInput
+        id="attach"
+        value="draft"
+        onChange={() => undefined}
+        onAttach={attach}
+        onCancel={() => undefined}
+      />,
     );
     expect(
       fireEvent.keyDown(screen.getByRole("textbox"), {
         key: "Enter",
-        ctrlKey: true,
         ...composition,
       }),
     ).toBe(true);
-    expect(submit).not.toHaveBeenCalled();
+    expect(attach).not.toHaveBeenCalled();
   },
 );
+
+it("prevents a held Enter from sending a second attachment", () => {
+  const attach = vi.fn();
+  render(
+    <FactoryTicketPullRequestInput
+      id="attach"
+      value="kept URL"
+      onChange={() => undefined}
+      onAttach={attach}
+      onCancel={() => undefined}
+    />,
+  );
+  expect(fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter", repeat: true })).toBe(
+    false,
+  );
+  expect(attach).not.toHaveBeenCalled();
+});

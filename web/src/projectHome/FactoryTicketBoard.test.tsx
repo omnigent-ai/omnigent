@@ -1352,10 +1352,11 @@ describe("Factory ticket board levels", () => {
     renderHome(true, "/projects/Payments", { push: true });
     const panel = await openTicketCard();
     await within(panel).findByText("Seen on staging too.");
-    // The ticket's first listing has no pull requests, so it shows no section.
+    // Editors can attach a PR even before any links arrive.
     await waitFor(() => expect(listingReads).toBe(1));
-    await act(async () => {});
-    expect(within(panel).queryByRole("region", { name: "Pull requests" })).toBeNull();
+    const emptySection = await within(panel).findByRole("region", { name: "Pull requests" });
+    expect(within(emptySection).getByRole("button", { name: "Attach PR" })).toBeEnabled();
+    expect(within(emptySection).queryByRole("link")).toBeNull();
     // The agent's output arrives live; its pull request shows without reopening the ticket.
     linked = true;
     act(() =>
@@ -1367,10 +1368,9 @@ describe("Factory ticket board levels", () => {
       }),
     );
     const pullRequests = await within(panel).findByRole("region", { name: "Pull requests" });
-    expect(within(pullRequests).getByRole("link", { name: /example\/repo #7/ })).toHaveAttribute(
-      "href",
-      pullRequest,
-    );
+    expect(
+      await within(pullRequests).findByRole("link", { name: /example\/repo #7/ }),
+    ).toHaveAttribute("href", pullRequest);
   });
 
   it.each([

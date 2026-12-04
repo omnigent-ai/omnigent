@@ -228,7 +228,13 @@ export interface Page<T> {
   next_cursor: string | null;
 }
 
+export interface TicketPullRequestOutput {
+  type: "pull_request";
+  url: string;
+}
+
 export interface TicketEdit {
+  outputs?: TicketPullRequestOutput[];
   title?: string;
   description?: string;
   stage_id?: string;
@@ -517,21 +523,12 @@ export function updateTicket(
   return send(ticketPath(projectId, ticketId), "PATCH", edit);
 }
 
-export interface TicketPullRequestOutput {
-  type: "pull_request";
-  url: string;
-}
-
 export function commentOnTicket(
   projectId: string,
   ticketId: string,
   text: string,
-  outputs?: TicketPullRequestOutput[],
 ): Promise<{ ticket: Ticket; comment: TicketEvent }> {
-  return send(ticketPath(projectId, ticketId, "/comments"), "POST", {
-    text,
-    ...(outputs?.length ? { outputs } : {}),
-  });
+  return send(ticketPath(projectId, ticketId, "/comments"), "POST", { text });
 }
 
 /** Record that the caller has read *ticketId* up to *position*. */

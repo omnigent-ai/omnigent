@@ -6,6 +6,7 @@ import { useEffect, useId, useRef, useState, type FormEvent, type RefObject } fr
 import {
   useIsMutating,
   useMutation,
+  useMutationState,
   useQuery,
   useQueryClient,
   type MutationKey,
@@ -35,7 +36,6 @@ import {
   type FactoryStage,
   type Ticket,
   type TicketEdit,
-  type TicketPullRequestOutput,
   type ProjectIdentity,
 } from "@/lib/factoryApi";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
@@ -55,7 +55,6 @@ import {
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
-import { FactoryTicketPullRequestInput } from "./FactoryTicketPullRequestInput";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
 import { submitOnCommandEnter } from "./factoryFormKeys";
 import {
@@ -69,6 +68,11 @@ import {
 
 const NO_RELATED: string[] = [];
 const NO_ROLES: ProjectIdentity[] = [];
+
+interface PullRequestAttachmentVariables {
+  url: string;
+  sender: FactoryDraftSender;
+}
 
 interface TicketPanelLayoutProps {
   boardHref: string;
@@ -124,6 +128,31 @@ export function FactoryTicketPanel({
   const answer = useTicketWrite(projectId, ticketId, (text: string) =>
     commentOnTicket(projectId, ticketId, text),
   );
+  const attachKey = [...factoryKeys.ticket(projectId, ticketId), "attach-pull-request"];
+  const attachWrite = useTicketWrite(
+    projectId,
+    ticketId,
+    ({ url }: PullRequestAttachmentVariables) =>
+      updateTicket(projectId, ticketId, { outputs: [{ type: "pull_request", url }] }),
+    {
+      mutationKey: attachKey,
+      onDone: ({ url, sender }) =>
+        clearSentFactoryDrafts(projectId, ticketId, { pullRequestUrl: url }, sender),
+    },
+  );
+  const attaching = useIsMutating({ mutationKey: attachKey }) > 0;
+  const attachmentResult = useMutationState({
+    filters: { mutationKey: attachKey, exact: true },
+    select: (mutation) => ({
+      error: mutation.state.status === "error" ? mutation.state.error : undefined,
+      variables: mutation.state.variables as PullRequestAttachmentVariables | undefined,
+    }),
+  }).at(-1);
+  async function attachPullRequest(url: string): Promise<boolean> {
+    if (!canEdit || client.isMutating({ mutationKey: attachKey }) > 0) return false;
+    await attachWrite.mutateAsync({ url, sender: factoryDraftSender() });
+    return true;
+  }
   // Description file paths open in the Lead's workspace once a read of its session
   // succeeds; a refusal or deletion unbinds them, a transient failure doesn't.
   const leadId = identities.data?.data.find((role) => role.is_lead)?.active_session_id ?? null;
@@ -317,7 +346,23 @@ export function FactoryTicketPanel({
           </>
         )}
       </dl>
-      <FactoryTicketPullRequests projectId={projectId} ticketId={ticketId} />
+      <FactoryTicketPullRequests
+        projectId={projectId}
+        ticketId={ticketId}
+        attachment={
+          canEdit
+            ? {
+                pending: attaching,
+                error:
+                  attachmentResult?.variables?.sender.owner === factoryDraftSender().owner
+                    ? attachmentResult.error
+                    : undefined,
+                failedUrl: attachmentResult?.variables?.url,
+                submit: attachPullRequest,
+              }
+            : undefined
+        }
+      />
       <FactoryTicketRoles
         projectId={projectId}
         ticketId={ticketId}
@@ -538,11 +583,6 @@ function TicketActivity({
   commentBox: RefObject<HTMLTextAreaElement | null>;
 }) {
   const [text, setText] = useFactoryDraft(projectId, ticketId, "comment");
-  const [pullRequestUrl, setPullRequestUrl] = useFactoryDraft(
-    projectId,
-    ticketId,
-    "pullRequestUrl",
-  );
   const queryClient = useQueryClient();
   // One per ticket, so a post still pending when the panel reopens, or sign-in settles, isn't
   // made twice.
@@ -551,38 +591,19 @@ function TicketActivity({
   const comment = useTicketWrite(
     projectId,
     ticketId,
-    ({
-      sent,
-      outputs,
-    }: {
-      sent: string;
-      sender: FactoryDraftSender;
-      outputs: TicketPullRequestOutput[];
-    }) => commentOnTicket(projectId, ticketId, sent.trim(), outputs),
+    ({ sent }: { sent: string; sender: FactoryDraftSender }) =>
+      commentOnTicket(projectId, ticketId, sent.trim()),
     {
       mutationKey,
-      onDone: ({ sent, sender, outputs }) => {
-        clearSentFactoryDrafts(projectId, ticketId, { comment: sent }, sender);
-        clearSentFactoryDrafts(
-          projectId,
-          ticketId,
-          { pullRequestUrl: outputs[0]?.url ?? "" },
-          sender,
-        );
-      },
+      onDone: ({ sent, sender }) =>
+        clearSentFactoryDrafts(projectId, ticketId, { comment: sent }, sender),
     },
   );
   function post(event: FormEvent) {
     event.preventDefault();
     // Ctrl/Cmd+Enter submits even while the button is disabled, so a pending post is checked here.
     if (text.trim() && queryClient.isMutating({ mutationKey }) === 0) {
-      comment.mutate({
-        sent: text,
-        sender: factoryDraftSender(),
-        outputs: pullRequestUrl.trim()
-          ? [{ type: "pull_request", url: pullRequestUrl.trim() }]
-          : [],
-      });
+      comment.mutate({ sent: text, sender: factoryDraftSender() });
     }
   }
   return (
@@ -608,11 +629,6 @@ function TicketActivity({
             roles={roles}
             onValueChange={setText}
             onKeyDown={submitOnCommandEnter}
-          />
-          <FactoryTicketPullRequestInput
-            value={pullRequestUrl}
-            onChange={setPullRequestUrl}
-            disabled={posting}
           />
           {comment.isError && <WriteError error={comment.error} />}
           <Button type="submit" size="sm" className="self-end" disabled={!text.trim() || posting}>

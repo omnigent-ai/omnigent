@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  commentOnTicket,
+  updateTicket,
   formatMicroUsd,
   formatUtcDay,
   getFactorySpend,
@@ -29,24 +29,17 @@ it("requests project telemetry with its bounded UTC window", async () => {
   );
 });
 
-it.each([
-  undefined,
-  [],
-  [{ type: "pull_request" as const, url: "https://github.com/example/repo/pull/7/files?view=1" }],
-])(
-  "posts a comment and optional PR outputs without changing the server's URL input: %o",
-  async (outputs) => {
-    vi.mocked(authenticatedFetch).mockResolvedValue(new Response("{}"));
-    await commentOnTicket("project", "ticket", "Ready for review", outputs);
-    const [path, init] = vi.mocked(authenticatedFetch).mock.calls[0]!;
-    expect(path).toBe("/v1/projects/project/tickets/ticket/comments");
-    expect(init?.method).toBe("POST");
-    expect(JSON.parse(String(init?.body))).toEqual({
-      text: "Ready for review",
-      ...(outputs?.length ? { outputs } : {}),
-    });
-  },
-);
+it("attaches PR outputs with an outputs-only ticket PATCH", async () => {
+  const outputs = [
+    { type: "pull_request" as const, url: "https://github.com/example/repo/pull/7/files?view=1" },
+  ];
+  vi.mocked(authenticatedFetch).mockResolvedValue(new Response("{}"));
+  await updateTicket("project", "ticket", { outputs });
+  const [path, init] = vi.mocked(authenticatedFetch).mock.calls[0]!;
+  expect(path).toBe("/v1/projects/project/tickets/ticket");
+  expect(init?.method).toBe("PATCH");
+  expect(JSON.parse(String(init?.body))).toEqual({ outputs });
+});
 
 it.each([
   [0, "$0.00"],
