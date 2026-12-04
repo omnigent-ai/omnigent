@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from fastapi.responses import JSONResponse
 
-from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+from omnigent._wrapper_labels import ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
@@ -710,6 +710,19 @@ def is_codex_native_subagent_wrapper(wrapper_label: str | None) -> bool:
     return agent is not None and wrapper_label == agent.subagent_wrapper_label
 
 
+def subagent_needs_inbox_wake(entry: _SubagentWorkEntry) -> bool:
+    """
+    Decide whether the runner should wake the parent for an inbox result.
+
+    :param entry: Child dispatch whose terminal result is in the parent inbox.
+    :returns: Whether the parent needs a separate Omnigent wake.
+    """
+    if entry.wrapper_label == ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE:
+        # agy resumes its own parent when a native child cascade completes.
+        return entry.status != "completed"
+    return not is_codex_native_subagent_wrapper(entry.wrapper_label)
+
+
 def latest_wake_eligible_subagent_work(
     entries: list[_SubagentWorkEntry],
 ) -> _SubagentWorkEntry | None:
@@ -717,17 +730,13 @@ def latest_wake_eligible_subagent_work(
     The most recently completed entry that still owes the parent an inbox wake.
 
     Stranded-wake recovery nudges an idle parent to drain its inbox, so it must
-    skip codex-native sub-agents: a suppressed thread completing after an
-    independent child would otherwise shadow the child's stranded wake, which
-    the ownership guard then drops.
+    skip results handled by the native parent. A later native completion
+    must not shadow an independent child whose inbox wake is still owed.
 
     :param entries: Candidate work entries for one parent.
-    :returns: The latest wake-eligible entry, or ``None`` when every entry is a
-        codex-native sub-agent.
+    :returns: The latest wake-eligible entry, or ``None`` when none needs a wake.
     """
-    eligible = [
-        entry for entry in entries if not is_codex_native_subagent_wrapper(entry.wrapper_label)
-    ]
+    eligible = [entry for entry in entries if subagent_needs_inbox_wake(entry)]
     if not eligible:
         return None
     return max(

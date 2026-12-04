@@ -11721,6 +11721,13 @@
             "title": "Pending Elicitations Count",
             "type": "integer"
           },
+          "pending_elicitations_revision": {
+            "default": 0,
+            "description": "Changes on every park and resolve of this session's prompts, so a client sees a re-asked prompt even when the count reads the same. Clients fall back to the count and `updated_at` when a server omits it.",
+            "format": "int64",
+            "title": "Pending Elicitations Revision",
+            "type": "integer"
+          },
           "permission_level": {
             "anyOf": [
               {
@@ -30039,6 +30046,62 @@
           }
         },
         "summary": "Session Spaces",
+        "tags": [
+          "spaces"
+        ]
+      }
+    },
+    "/v1/spaces/sessions/{session_id}/choices": {
+      "get": {
+        "description": "A page of every space the caller can show beside one of their sessions,\n`{\"session_id\", \"items\", \"next_cursor\"}`: the shown ones, then those hidden from it,\neach with `shown`.",
+        "operationId": "session_space_choices_v1_spaces_sessions__session_id__choices_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 20,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Session Space Choices",
         "tags": [
           "spaces"
         ]

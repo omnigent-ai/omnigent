@@ -4370,11 +4370,11 @@ async def test_rotate_session_for_cascade_mirrors_claude_sequence(
     PATCH runner_id → POST terminal transfer → PATCH old runner_id="" → the
     ``/clear`` notice to the OLD session — and that bridge state is rewritten with
     the new session id + new cascade id. Crucially,
-    NO ``external_session_id`` PATCH is made: agy is one long-lived process hosting
-    many cascades, so the new cascade is already live (reached via the rewritten
-    bridge state, not a later ``--resume``), exactly as claude's
-    ``_create_clear_replacement_session`` makes no such PATCH. The old code PATCHed
-    it, which 400'd on the auto-cold-started session and looped the rotation.
+    NO ``external_session_id`` PATCH is made inside the sequence, where a rejected
+    PATCH would abort the rotation: the old code PATCHed it, which 400'd on the
+    auto-cold-started session and looped the rotation. The caller records it once
+    the rotation has committed (see
+    ``test_run_reader_with_bridge_rebinds_after_rotation``).
     """
     from omnigent.harnesses.antigravity_native.bridge import (
         ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
@@ -4540,8 +4540,14 @@ async def test_run_reader_with_bridge_rebinds_after_rotation(
         rotate_calls.append((old_session_id, new_cascade_id))
         return new_session
 
+    recorded_external: list[tuple[str, str]] = []
+
+    async def _fake_record_external(client: object, session_id: str, cascade_id: str) -> None:
+        recorded_external.append((session_id, cascade_id))
+
     monkeypatch.setattr(reader, "supervise_reader", _fake_supervise)
     monkeypatch.setattr(reader, "_rotate_session_for_cascade", _fake_rotate)
+    monkeypatch.setattr(reader, "_record_external_session_id", _fake_record_external)
     # Avoid importing the heavy interaction-bridge module in this unit test.
     monkeypatch.setattr(
         "omnigent.harnesses.antigravity_native.interactions.bridge_interaction",
@@ -4561,6 +4567,9 @@ async def test_run_reader_with_bridge_rebinds_after_rotation(
     # supervise_reader ran twice: first on the original session, then rebound on
     # the new (rotated) session id.
     assert supervise_session_ids == [_SESSION_ID, new_session]
+    # The replacement session records the new cascade, so a cold relaunch resumes
+    # the post-/clear conversation instead of starting an empty one.
+    assert recorded_external == [(new_session, new_cascade)]
 
 
 @pytest.mark.asyncio
@@ -4681,8 +4690,14 @@ async def test_run_reader_with_bridge_keeps_old_binding_when_rotation_fails(
     ) -> str | None:
         return None  # rotation fails
 
+    recorded_external: list[tuple[str, str]] = []
+
+    async def _fake_record_external(client: object, session_id: str, cascade_id: str) -> None:
+        recorded_external.append((session_id, cascade_id))
+
     monkeypatch.setattr(reader, "supervise_reader", _fake_supervise)
     monkeypatch.setattr(reader, "_rotate_session_for_cascade", _fake_rotate_fail)
+    monkeypatch.setattr(reader, "_record_external_session_id", _fake_record_external)
     monkeypatch.setattr(
         "omnigent.harnesses.antigravity_native.interactions.bridge_interaction",
         lambda *a, **k: None,
@@ -4701,6 +4716,8 @@ async def test_run_reader_with_bridge_keeps_old_binding_when_rotation_fails(
     assert len(supervise_calls) == 2
     assert supervise_calls[0] == (_SESSION_ID, frozenset())
     assert supervise_calls[1] == (_SESSION_ID, frozenset({failed_cascade}))
+    # No session took the cascade, so nothing is recorded for a later resume.
+    assert recorded_external == []
 
 
 class _BlockingStream:
@@ -5157,8 +5174,10 @@ def _child_transcript() -> list[dict[str, Any]]:
     ]
 
 
+@pytest.mark.parametrize("parent_message", [False, True], ids=["user-input", "parent-assignment"])
 async def test_mirror_posts_the_child_cascade_into_the_child_session(
     monkeypatch: pytest.MonkeyPatch,
+    parent_message: bool,
 ) -> None:
     """
     A sub-agent's own steps reach its child session, and the mirror then stops.
@@ -5169,7 +5188,30 @@ async def test_mirror_posts_the_child_cascade_into_the_child_session(
     closing its turn before the poll returns — so the turn-open check has to run
     per step, not per poll, or the mirror never notices it ended.
     """
-    monkeypatch.setattr(reader, "get_trajectory_steps", lambda _p, _c: _child_transcript())
+    transcript = _child_transcript()
+    if parent_message:
+        # agy 1.5 sends the child its task as a message from the parent cascade.
+        transcript[0] = {
+            "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": transcript[0]["metadata"],
+            "systemMessage": {
+                "eventType": "agent_message",
+                "agentMessage": {"sender": "parent", "content": "Read the file."},
+            },
+        }
+        transcript.insert(
+            0,
+            {
+                "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "systemMessage": {
+                    "eventType": "agent_message",
+                    "agentMessage": {"sender": "other", "content": "Unrelated notice."},
+                },
+            },
+        )
+    monkeypatch.setattr(reader, "get_trajectory_steps", lambda _p, _c: transcript)
     sink = _PostSink()
     monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
 
@@ -5178,6 +5220,7 @@ async def test_mirror_posts_the_child_cascade_into_the_child_session(
         await asyncio.wait_for(
             reader._mirror_subagent_cascade(
                 port=4242,
+                parent_cascade_id="parent",
                 child_cascade_id="child-aaa",
                 client=client,
                 child_session_id="conv_child_a",
@@ -5191,6 +5234,14 @@ async def test_mirror_posts_the_child_cascade_into_the_child_session(
     assert set(sink.urls) == {"/v1/sessions/conv_child_a/events"}, (
         f"the child's work must post to the CHILD session; got {set(sink.urls)}"
     )
+    if parent_message:
+        first_message = next(
+            data["item_data"] for typ, data in sink.posts if typ == "external_conversation_item"
+        )
+        assert first_message == {
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Read the file."}],
+        }
     # The closing step fires the child's own IDLE edge, clearing the rail badge.
     assert sink.statuses() == ["running", "idle"], (
         f"Expected the child's turn to open then close; got {sink.statuses()}"
@@ -5228,6 +5279,7 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
         await asyncio.wait_for(
             reader._mirror_subagent_cascade(
                 port=4242,
+                parent_cascade_id="parent",
                 child_cascade_id="child-aaa",
                 client=client,
                 child_session_id="conv_child_a",
@@ -5270,6 +5322,7 @@ async def test_a_child_that_goes_quiet_without_closing_is_closed_from_agy_status
         await asyncio.wait_for(
             reader._mirror_subagent_cascade(
                 port=4242,
+                parent_cascade_id="parent",
                 child_cascade_id="child-aaa",
                 client=client,
                 child_session_id="conv_child_a",
@@ -5319,6 +5372,7 @@ async def test_a_quiet_child_agy_still_reports_running_is_not_closed(
         await asyncio.wait_for(
             reader._mirror_subagent_cascade(
                 port=4242,
+                parent_cascade_id="parent",
                 child_cascade_id="child-aaa",
                 client=client,
                 child_session_id="conv_child_a",
@@ -5375,6 +5429,7 @@ async def test_the_quiescence_recheck_backs_off_after_agy_vetoes_a_close(
         mirror = asyncio.create_task(
             reader._mirror_subagent_cascade(
                 port=4242,
+                parent_cascade_id="parent",
                 child_cascade_id="child-aaa",
                 client=client,
                 child_session_id="conv_child_a",
@@ -5443,6 +5498,7 @@ async def test_a_finished_child_takes_its_own_grandchild_mirrors_down(
         await asyncio.wait_for(
             reader._mirror_subagent_cascade(
                 port=4242,
+                parent_cascade_id="parent",
                 child_cascade_id="child-aaa",
                 client=client,
                 child_session_id="conv_child_a",

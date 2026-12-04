@@ -15,6 +15,7 @@ from omnigent.server.feature_flags import (
     FeatureFlags,
     FeatureIntent,
     factory_enabled,
+    factory_may_be_enabled,
     harness_install_enabled,
     resolve_effective_features,
     resolve_feature_flags,
@@ -501,6 +502,7 @@ def test_factory_is_off_by_default_and_frontend_visible() -> None:
 
     assert not flags.enabled(Feature.FACTORY)
     assert not factory_enabled(flags)
+    assert not factory_may_be_enabled(flags)
     assert flags.frontend_dict()["factory"] is False
 
 
@@ -513,6 +515,7 @@ def test_factory_resolves_from_the_environment(override: str, enabled: bool) -> 
 
     assert flags.enabled(Feature.FACTORY) is enabled
     assert factory_enabled(flags) is enabled
+    assert factory_may_be_enabled(flags) is enabled
     assert flags.frontend_dict()["factory"] is enabled
 
 
@@ -521,6 +524,10 @@ def test_factory_gate_fails_closed(caplog: pytest.LogCaptureFixture) -> None:
         def enabled(self, feature: Feature) -> bool:
             raise RuntimeError("rollout service unavailable")
 
+        def may_be_enabled(self, feature: Feature) -> bool:
+            raise RuntimeError("rollout service unavailable")
+
     with caplog.at_level(logging.WARNING):
         assert not factory_enabled(Failing())
+        assert not factory_may_be_enabled(Failing())
     assert "factory gate failed" in caplog.text

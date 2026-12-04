@@ -18,6 +18,7 @@ import type {
   SpaceSessionListRequest,
   SpaceViewerSession,
   SpaceResponseMessage,
+  SpaceTheme,
   SpaceWireError,
 } from "../sdk/spaceProtocol";
 import {
@@ -136,6 +137,8 @@ export interface SpaceBridge {
   setPendingInput: (items: SpacePendingInputItem[]) => void;
   /** Tells the frame that the answer UI `token` names closed. */
   pendingInputClosed: (token: string, answered: boolean) => void;
+  /** Tells the frame the app's look changed, when it did. */
+  setTheme: (theme: SpaceTheme) => void;
 }
 
 const MAX_ERROR_MESSAGE_LENGTH = 500;
@@ -444,6 +447,15 @@ export function toRpcParams(
         collection: requireString(params, "collection", id),
         id: requireString(params, "id", id),
       };
+    case "data.v1.changes": {
+      requireKeys(params, [], ["since"]);
+      const result: { since?: string } = {};
+      if (params.since !== undefined) {
+        // The cursor is an opaque server token.
+        result.since = requireString(params, "since", 256);
+      }
+      return result;
+    }
     case "data.v1.list": {
       requireKeys(params, ["collection"], ["limit", "cursor"]);
       const result: { collection: string; limit?: number; cursor?: string } = {
@@ -546,6 +558,24 @@ export function toSdkResult(method: SpaceMethod, result: unknown): unknown {
   switch (method) {
     case "data.v1.get":
       return result === null || result === undefined ? null : toSdkDocument(result);
+    case "data.v1.changes": {
+      if (
+        !isRecord(result) ||
+        typeof result.cursor !== "string" ||
+        !Array.isArray(result.changed) ||
+        !result.changed.every((name) => typeof name === "string") ||
+        typeof result.resync !== "boolean" ||
+        typeof result.more !== "boolean"
+      ) {
+        throw new BridgeError("INTERNAL", "The server returned a malformed change check");
+      }
+      return {
+        cursor: result.cursor,
+        changed: result.changed as string[],
+        resync: result.resync,
+        more: result.more,
+      };
+    }
     case "data.v1.list": {
       if (!isRecord(result) || !Array.isArray(result.items)) {
         throw new BridgeError("INTERNAL", "The server returned a malformed page");
@@ -718,6 +748,8 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
   // Whether the frame asked to be told of pending input changes, and what it was last told.
   let pendingInputSubscribed = false;
   let pendingInputSent = "";
+  // The look the frame was last sent: its init context, then each change.
+  let themeSent = context.theme ? JSON.stringify(context.theme) : "";
 
   function respond(message: SpaceResponseMessage): void {
     if (closed) {
@@ -1078,6 +1110,18 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         kind: "event",
         event: "sessions.pendingInput",
         items,
+      });
+    },
+    setTheme: (theme) => {
+      if (closed) return;
+      const key = JSON.stringify(theme);
+      if (key === themeSent) return;
+      themeSent = key;
+      port.postMessage({
+        v: SPACE_PROTOCOL_VERSION,
+        kind: "event",
+        event: "ui.theme",
+        theme,
       });
     },
     pendingInputClosed: (token, answered) => {

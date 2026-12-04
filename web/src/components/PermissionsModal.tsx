@@ -12,6 +12,7 @@
 import {
   type FormEvent,
   type KeyboardEvent,
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -173,7 +174,7 @@ function shareTarget(props: PermissionsModalProps): ShareTarget {
   return { kind: "session", id: props.sessionId };
 }
 
-export function PermissionsModal(props: PermissionsModalProps) {
+export const PermissionsModal = memo(function PermissionsModal(props: PermissionsModalProps) {
   const { workspace, filePath, open, onOpenChange } = props;
   const enablesWorkspaceSharing =
     props.sessionId !== undefined ? (props.enablesWorkspaceSharing ?? true) : true;
@@ -935,7 +936,7 @@ export function PermissionsModal(props: PermissionsModalProps) {
       )}
     </Dialog>
   );
-}
+});
 
 interface AddUserFieldProps {
   value: string;

@@ -1877,9 +1877,24 @@ async def _subagent_cascade_is_idle(port: int, child_cascade_id: str) -> bool:
     return _cascade_is_idle(summaries, child_cascade_id)
 
 
+def _subagent_turn_step(step: dict[str, object], parent_cascade_id: str) -> dict[str, object]:
+    """Treat a parent's structured assignment as the input to its child's turn."""
+    message = step.get("systemMessage")
+    if not isinstance(message, dict) or message.get("eventType") != "agent_message":
+        return step
+    assignment = message.get("agentMessage")
+    if not isinstance(assignment, dict) or assignment.get("sender") != parent_cascade_id:
+        return step
+    content = assignment.get("content")
+    if not isinstance(content, str) or not content.strip() or step.get("status") != _STATUS_DONE:
+        return step
+    return {**step, "type": _TYPE_USER_INPUT, "userInput": {"userResponse": content}}
+
+
 async def _mirror_subagent_cascade(
     *,
     port: int,
+    parent_cascade_id: str,
     child_cascade_id: str,
     client: httpx.AsyncClient,
     child_session_id: str,
@@ -1910,13 +1925,13 @@ async def _mirror_subagent_cascade(
       :data:`_SUBAGENT_QUIESCENT_POLLS_MAX` rather than re-asking at the same
       cadence forever.
 
-    Sub-agents are headless (they never raise an interaction), so the pending
-    handler is a no-op rather than the parent's bridge.
+    This mirror records the transcript and status. It does not bridge child interactions.
 
     Runs until one of those two ends; the caller cancels it on reader teardown.
     Whichever way it ends, it takes its own nested mirrors down with it.
 
     :param port: agy connect-RPC port (shared with the parent).
+    :param parent_cascade_id: The cascade assigning work to this child.
     :param child_cascade_id: The sub-agent's agy conversation id.
     :param client: HTTP client for Omnigent event posts.
     :param child_session_id: The Omnigent child conversation to mirror into.
@@ -1924,7 +1939,7 @@ async def _mirror_subagent_cascade(
     """
 
     async def _no_interaction(_cascade: str, _port: int, _pending: PendingInteraction) -> None:
-        """A sub-agent has no terminal to prompt in; nothing to bridge."""
+        """Only the parent session has an interaction bridge."""
         return
 
     child_state = _ReaderState(seen=set(), interacted=set(), port=port)
@@ -1948,7 +1963,7 @@ async def _mirror_subagent_cascade(
                 if not isinstance(step, dict):
                     continue
                 await _process_committed_step(
-                    step,
+                    _subagent_turn_step(step, parent_cascade_id),
                     client=client,
                     session_id=child_session_id,
                     cascade_id=child_cascade_id,
@@ -2057,6 +2072,7 @@ async def _maybe_mirror_subagents(
         task = asyncio.create_task(
             _mirror_subagent_cascade(
                 port=state.port,
+                parent_cascade_id=cascade_id,
                 child_cascade_id=child_cascade_id,
                 client=client,
                 child_session_id=child_session_id,
@@ -3118,7 +3134,8 @@ async def _request_agy_elicitation(
 # rotation's external_session_id PATCH then hit that already-set, set-once-immutable
 # field → 400 → rotation aborted, but the cold-start had already rebound the reader
 # to its fresh cascade → the detector re-fired → an infinite session-spawn loop. The
-# fix: drop the external_session_id PATCH entirely (claude never does it) AND gate
+# fix: drop the external_session_id PATCH from the rotation sequence (the caller
+# records it, best-effort, only after the rotation has committed) AND gate
 # the runner's antigravity auto-create on an inbound-transfer check (mirroring
 # claude's ``_terminal_inbound`` guard) so the cold-start is skipped for a rotation
 # target and the existing agy is transferred instead.
@@ -3200,7 +3217,8 @@ async def _record_external_session_id(
 
     So a later ``omnigent antigravity --resume`` / omnigent server restart
     relaunches agy with ``--conversation <cascade_id>`` and continues THIS
-    conversation. Called on first-cascade adoption with the TUI-minted cascade.
+    conversation. Called on first-cascade adoption with the TUI-minted cascade,
+    and after a ``/clear`` rotation with the replacement session's cascade.
 
     The cold-start no longer records its headless ``StartCascade`` phantom (which
     the agy TUI never displays) — that was the data-loss bug: a resume launched
@@ -3267,11 +3285,11 @@ async def _rotate_session_for_cascade(
        owns it), when the old session had one.
     4. POST the terminal ``/transfer`` to move the live agy tmux pane old→new (the
        pane — the SAME agy process — keeps running under the new conversation).
-       NO ``external_session_id`` PATCH is made: unlike a resume launch, the new
-       cascade ``new_cascade_id`` is ALREADY live on the existing agy and reached via
-       the rewritten bridge state below, not via a later ``--resume``. (The old code
-       PATCHed it, which 400'd on the auto-cold-started session's already-set,
-       set-once-immutable field and looped the rotation — see the module header.)
+       NO ``external_session_id`` PATCH is made here: a rejected PATCH would abort
+       the rotation. (The old code PATCHed it, which 400'd on the auto-cold-started
+       session's already-set, set-once-immutable field and looped the rotation —
+       see the module header.) The caller records it, best-effort, once the
+       rotation has committed, so a later cold relaunch resumes the new cascade.
     5. Rewrite agy bridge state in ``bridge_dir`` with the new session id + new
        conversation id (the reader re-reads this on rebind to bind the new cascade).
     6. PATCH the old session's ``runner_id`` to ``""`` to release it (best-effort;
@@ -3554,4 +3572,7 @@ async def run_reader_with_bridge(
                 # on this same cascade (it would just fail again every few seconds).
                 failed_rotations.add(new_cascade_id)
                 continue
+            # A cold relaunch of the replacement session (idle reap, runner restart,
+            # --resume) resumes agy only from external_session_id.
+            await _record_external_session_id(client, new_session_id, new_cascade_id)
             current["session_id"] = new_session_id
