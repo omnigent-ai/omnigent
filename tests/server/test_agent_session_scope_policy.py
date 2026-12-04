@@ -13,10 +13,12 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.server.agent_session_scope import _MAX_LINEAGE, AgentSessionScope
+from omnigent.server.assistant_ownership import with_assistant_label
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
+    ASSISTANT_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
@@ -58,12 +60,15 @@ def policy():
         session(f"overflow_{index}", "P", "overflow")
     store = Mock(spec=ConversationStore)
 
+    projections = (
+        (CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY),
+        (),
+        (CLOSED_LABEL_KEY, SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY),
+    )
+
     def get(value, *, label_keys):
-        assert label_keys in (
-            (CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY),
-            (),
-            (CLOSED_LABEL_KEY, SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY),
-        )
+        # An access decision's load also reads the Otto label, in the same query.
+        assert label_keys in {*projections, *map(with_assistant_label, projections)}
         row = next((row for row in sessions.values() if row.id == value), None)
         return (
             SimpleNamespace(
@@ -179,7 +184,7 @@ def test_operation_table(policy, actor, target, expected, operation, index):
     assert status == expected[index]
 
 
-def test_permission_parent_reads_use_an_empty_label_projection(policy, monkeypatch):
+def test_permission_parent_reads_project_only_the_otto_label(policy, monkeypatch):
     scope, sessions, store, connection, create = policy
     child = create("child", "P", parent=sessions["peer"].id)
     permissions = Mock()
@@ -188,7 +193,7 @@ def test_permission_parent_reads_use_an_empty_label_projection(policy, monkeypat
     scope._permission_store = permissions
     monkeypatch.setattr(scope, "_calling_sessions", lambda connection, cache: [sessions["source"]])
     scope.require(connection("named"), child.id)
-    store.get_conversation.assert_any_call(sessions["peer"].id, label_keys=())
+    store.get_conversation.assert_any_call(sessions["peer"].id, label_keys=(ASSISTANT_LABEL_KEY,))
     assert all(
         call.kwargs.get("label_keys") is not None for call in store.get_conversation.call_args_list
     )
