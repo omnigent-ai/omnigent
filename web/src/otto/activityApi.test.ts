@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+import { authenticatedFetch } from "@/lib/identity";
+import { ApiError } from "@/lib/sessionsApi";
 
 import {
   type ActivityEntry,
@@ -6,6 +9,8 @@ import {
   groupActivity,
   listOttoActivity,
 } from "./activityApi";
+
+vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
 
 function entry(overrides: Partial<ActivityEntry>): ActivityEntry {
   return {
@@ -82,17 +87,35 @@ describe("grouping by thread", () => {
   });
 });
 
-describe("the preview stub", () => {
-  it("filters by kind and pages back by seq", async () => {
-    const messages = await listOttoActivity({ filter: "messages" });
-    expect(new Set(messages.entries.map((item) => item.kind))).toEqual(
-      new Set(["message_in", "message_out"]),
-    );
+describe("reading Activity", () => {
+  const page = {
+    object: "assistant.activity",
+    entries: [
+      { seq: 7, id: "7", at: 70, kind: "notice", thread_id: "t1", text: "Couldn't deliver." },
+    ],
+    next_before: 7,
+  };
 
-    const first = await listOttoActivity({ limit: 2 });
-    expect(first.entries.map((item) => item.seq)).toEqual([7, 6]);
-    expect(first.nextBefore).toBe(6);
-    const next = await listOttoActivity({ before: first.nextBefore, limit: 2 });
-    expect(next.entries.map((item) => item.seq)).toEqual([5, 4]);
+  it("asks the server for one filtered page, older than the cursor", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(new Response(JSON.stringify(page)));
+    const result = await listOttoActivity({ before: 12, filter: "actions", limit: 20 });
+    expect(authenticatedFetch).toHaveBeenCalledWith(
+      "/v1/assistant/activity?limit=20&before=12&kind=action%2Creminder",
+    );
+    expect(result.nextBefore).toBe(7);
+    expect(result.entries[0]).toMatchObject({ seq: 7, kind: "notice", threadId: "t1" });
+  });
+
+  it("asks for every kind when the filter is All", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(new Response(JSON.stringify(page)));
+    await listOttoActivity();
+    expect(authenticatedFetch).toHaveBeenCalledWith("/v1/assistant/activity?limit=50");
+  });
+
+  it("fails with the server's error", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      new Response(JSON.stringify({ detail: "Activity is for the person" }), { status: 403 }),
+    );
+    await expect(listOttoActivity()).rejects.toBeInstanceOf(ApiError);
   });
 });
