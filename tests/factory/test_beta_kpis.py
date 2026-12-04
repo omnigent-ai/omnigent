@@ -18,7 +18,7 @@ from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import kinds, kpis
-from omnigent.factory.beta.kpi_models import SetProjectKpis
+from omnigent.factory.beta.kpi_models import SetProjectKpis, parse_revision
 from omnigent.factory.beta.store import (
     BetaCapError,
     BetaRateLimitError,
@@ -110,7 +110,11 @@ def test_revisions_are_numeric_and_heads_and_roles_are_independent(
     ]
     assert kpis.current(runtime, project)["revision"] == 12
     assert kpis.current(runtime, project)["kpis"] == expected
-    page = kpis.revisions(runtime, project, limit=5)
+    with recorded_statements(engines=[runtime.beta._engine]) as statements:
+        page = kpis.revisions(runtime, project, limit=5)
+    reads = [statement for statement in statements if statement.startswith("SELECT")]
+    assert len(reads) == 2
+    assert " IN (" in reads[1] and "LIMIT" in reads[1]
     assert [row["revision"] for row in page["items"]] == [12, 11, 10, 9, 8]
     for row in page["items"]:
         assert row["kpis"] == [
@@ -376,6 +380,36 @@ def test_bad_head_and_existing_next_revision_are_never_overwritten(
     assert kpis.current(runtime, project)["revision"] == 0
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"v": 2},
+        {"v": True},
+        {"kpis": "not a list"},
+        {"kpis": [{**DEFINITION, "metric": "unknown"}]},
+        {"kpis": [DEFINITION, DEFINITION]},
+        {"kpis": [{**DEFINITION, "name": str(index)} for index in range(7)]},
+        {"revision": 1},
+        {"revision": "2"},
+        {"created_at": None},
+        {"created_by_user_id": []},
+    ],
+)
+def test_stored_revision_validation(changes: dict[str, Any]) -> None:
+    payload = {
+        "v": 1,
+        "revision": 2,
+        "kpis": [DEFINITION],
+        "created_at": 123,
+        "created_by_user_id": OWNER,
+        "created_by_session_id": None,
+    }
+    assert parse_revision(payload, 2) is not None
+    assert parse_revision({**payload, **changes}, 2) is None
+    del payload["created_at"]
+    assert parse_revision(payload, 2) is None
+
+
 @pytest.mark.parametrize("role", [False, True])
 @pytest.mark.parametrize(
     "damage",
@@ -384,10 +418,7 @@ def test_bad_head_and_existing_next_revision_are_never_overwritten(
         "revision_version",
         "unreadable_revision",
         "missing_revision",
-        "invalid_schema",
         "invalid_definition",
-        "mismatched_revision",
-        "missing_metadata",
     ],
 )
 def test_readers_skip_unsupported_or_unreadable_current_payloads(
@@ -423,14 +454,7 @@ def test_readers_skip_unsupported_or_unreadable_current_payloads(
             )
         assert runtime.beta.get_doc(project, kind, key) is None
     else:
-        if damage == "invalid_schema":
-            latest["kpis"] = "not a list"
-        elif damage == "invalid_definition":
-            latest["kpis"] = [{**DEFINITION, "metric": "unknown"}]
-        elif damage == "mismatched_revision":
-            latest["revision"] = 1
-        else:
-            del latest["created_at"]
+        latest["kpis"] = [{**DEFINITION, "metric": "unknown"}]
         runtime.beta.put_doc(project, kind, key, latest)
     page = kpis.revisions(runtime, project, identity_id=identity_id, limit=1)
     assert page["items"] == []

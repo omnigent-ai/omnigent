@@ -130,6 +130,30 @@ def test_documents_replace_by_key_and_list_in_key_order(
         store.put_doc(project, "unknown", "d", {"v": 1})
 
 
+def test_exact_document_batches_are_bounded_and_scoped(
+    store: SqlAlchemyBetaFactoryStore, project: str, closed: set[str]
+) -> None:
+    store.put_doc(project, "note", "a", {"v": 1, "text": "own"})
+    store.put_doc(project, "note", "b", {"v": 1, "text": "second"})
+    store.put_doc(project, "seen", "a", {"v": 1, "text": "other kind"})
+    other = uuid.uuid4().hex
+    store.put_doc(other, "note", "a", {"v": 1, "text": "other project"})
+    with workspace_scope(1):
+        store.put_doc(project, "note", "a", {"v": 1, "text": "other workspace"})
+    docs = store.get_docs(project, "note", ["b", "a", "missing", "a"])
+    assert {key: doc.payload["text"] for key, doc in docs.items()} == {"a": "own", "b": "second"}
+    assert store.get_docs(project, "note", ["a"])["a"] == store.get_doc(project, "note", "a")
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.get_docs(project, "note", []) == {}
+        with pytest.raises(BetaStoreError, match="At most"):
+            store.get_docs(project, "note", ["a"] * 101)
+        with pytest.raises(BetaStoreError):
+            store.get_docs(project, "note", ["invalid key"])
+        closed.add(project)
+        assert store.get_docs(project, "note", ["a"]) == {}
+    assert statements == []
+
+
 def test_insert_only_documents_preserve_existing_rows_and_caps(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
@@ -1577,32 +1601,33 @@ def test_encrypted_pages_batch_and_distinguish_damage_from_outage(
         assert cipher.calls == [("encrypt", workspace, 3)]
         day = day_of(clock.now)
         reads = [
-            lambda: store.list_docs(project, "note"),
-            lambda: store.read_events(project, "usage", first_day=day, last_day=day),
+            lambda: store.list_docs(project, "note").items,
+            lambda: list(store.get_docs(project, "note", ["a", "b", "c", "missing"]).values()),
+            lambda: store.read_events(project, "usage", first_day=day, last_day=day).items,
         ]
         for index, read in enumerate(reads):
             cipher.calls.clear()
-            expected = read().items
+            expected = read()
             assert len(expected) == 3 and cipher.calls == [("decrypt", workspace, 3)]
-            if index == 0:
+            if index < 2:
                 assert {doc.key: doc.payload for doc in expected} == {
                     key: {"v": 1, "key": key} for key in ("a", "b", "c")
                 }
             else:
                 assert sorted(event.payload["n"] for event in expected) == [0, 1, 2]
             cipher.damage = 1
-            assert read().items == [expected[0], expected[2]]
+            assert read() == [expected[0], expected[2]]
             cipher.damage = None
             cipher.failure = "decrypt"
             with pytest.raises(EnvelopeCipherUnavailableError):
                 read()
             cipher.failure = None
-            assert read().items == expected
+            assert read() == expected
         cipher.failure = "encrypt"
         with pytest.raises(EnvelopeCipherUnavailableError):
             store.append_events(project, "usage", [{"v": 1, "n": 99}])
         cipher.failure = None
-        assert len(reads[1]().items) == 3
+        assert len(reads[2]()) == 3
         with monkeypatch.context() as patch:
             patch.delitem(envelope._ciphers, "factory")
             with pytest.raises(EnvelopeCipherUnavailableError):
