@@ -38,6 +38,8 @@ class _OpenTiming:
     content_requests: int
     link_started_ms: int | None
     link_answered_ms: int | None
+    link_status: int | None
+    navigated_path: str | None
 
 
 def _path(url: str) -> str:
@@ -61,6 +63,8 @@ def _open_from_list_timed(
         "content_on_screen": None,
         "link_started": None,
         "link_answered": None,
+        "link_status": None,
+        "navigated_path": None,
     }
     content_requests = 0
 
@@ -76,8 +80,13 @@ def _open_from_list_timed(
         if request.method == "PUT" and _path(request.url) == link_path:
             marks["link_answered"] = marks["link_answered"] or now_ms()
 
+    def on_response(response) -> None:
+        if response.request.method == "PUT" and _path(response.url) == link_path:
+            marks["link_status"] = response.status
+
     page.on("request", on_request)
     page.on("requestfinished", on_finished)
+    page.on("response", on_response)
     try:
         open_space()
         shown = story(page)
@@ -86,6 +95,7 @@ def _open_from_list_timed(
             path, frame_shown = page.evaluate(_SAMPLE_JS)
             if path.startswith("/c/") and marks["navigated"] is None:
                 marks["navigated"] = now_ms()
+                marks["navigated_path"] = path
             if frame_shown and shown.count() > 0:
                 marks["content_on_screen"] = now_ms()
                 break
@@ -99,6 +109,7 @@ def _open_from_list_timed(
     finally:
         page.remove_listener("request", on_request)
         page.remove_listener("requestfinished", on_finished)
+        page.remove_listener("response", on_response)
     return _OpenTiming(
         navigated_ms=marks["navigated"],
         content_on_screen_ms=marks["content_on_screen"],
@@ -106,6 +117,8 @@ def _open_from_list_timed(
         content_requests=content_requests,
         link_started_ms=marks["link_started"],
         link_answered_ms=marks["link_answered"],
+        link_status=marks["link_status"],
+        navigated_path=marks["navigated_path"],
     )
 
 
@@ -169,9 +182,12 @@ def test_opening_from_spaces_after_another_view_does_not_wait_on_the_link(
     # it, so the session opens without waiting for the link, which still goes out.
     _go_to_session(page, f"/c/{session_b}")
     again = _open_from_list_timed(page, space_id, session_a, open_from_list)
-    assert again.navigated_ms is not None and again.content_on_screen_ms is not None
+    assert again.navigated_path == f"/c/{session_a}", f"opened {again.navigated_path}"
+    assert again.content_on_screen_ms is not None
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
     assert again.link_started_ms is not None, "the link to the session was never sent"
     assert again.link_answered_ms is not None, "the link to the session never answered"
+    assert again.link_status == 200, f"the link answered with {again.link_status}"
     assert again.navigated_ms < again.link_answered_ms, (
         f"the session opened at {again.navigated_ms} ms, after the link answered at "
         f"{again.link_answered_ms} ms"

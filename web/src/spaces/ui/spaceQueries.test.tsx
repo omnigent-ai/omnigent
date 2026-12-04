@@ -16,7 +16,7 @@ vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
 const BOARD = spaceFixture({ id: "board" });
 
 describe("shelf writes for a session", () => {
-  it("runs a hide made while a show is in flight after the show answers", async () => {
+  it("runs a hide made while a show is in flight after the show answers, from another page", async () => {
     let answerShow: (spaces: Space[]) => void = () => undefined;
     vi.mocked(linkSpaceToSession)
       .mockImplementationOnce(
@@ -30,10 +30,16 @@ describe("shelf writes for a session", () => {
     const wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
     );
-    const { result } = renderHook(() => useShowSpaceInSession(), { wrapper });
-
-    const show = result.current.mutateAsync({ spaceId: "board", sessionId: "conv_1", shown: true });
-    const hide = result.current.mutateAsync({
+    // The page that opened the space unmounts, then the session's panel hides it.
+    const opener = renderHook(() => useShowSpaceInSession(), { wrapper });
+    const show = opener.result.current.mutateAsync({
+      spaceId: "board",
+      sessionId: "conv_1",
+      shown: true,
+    });
+    opener.unmount();
+    const panel = renderHook(() => useShowSpaceInSession(), { wrapper });
+    const hide = panel.result.current.mutateAsync({
       spaceId: "board",
       sessionId: "conv_1",
       shown: false,

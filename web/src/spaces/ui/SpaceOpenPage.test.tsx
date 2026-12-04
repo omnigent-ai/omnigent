@@ -3,8 +3,15 @@ import { Link, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { QueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 
-import { SpaceApiError, getSpace, getSpaceShelf, linkSpaceToSession } from "@/spaces/api/spaceApi";
+import {
+  SpaceApiError,
+  getSpace,
+  getSpaceContent,
+  getSpaceShelf,
+  linkSpaceToSession,
+} from "@/spaces/api/spaceApi";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { SpaceOpenPage } from "./SpaceOpenPage";
 import { sessionSpacesKey } from "./spaceQueries";
@@ -15,6 +22,7 @@ import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
   getSpace: vi.fn(),
+  getSpaceContent: vi.fn(() => neverAnswers()),
   getSpaceShelf: vi.fn(),
   linkSpaceToSession: vi.fn(),
 }));
@@ -24,6 +32,13 @@ vi.mock("@/spaces/host/spaceSession", async (importOriginal) => ({
 }));
 
 const BOARD = spaceFixture({ id: "board" });
+
+/** A request that never answers, so the content stays in flight for the test. */
+function neverAnswers(): Promise<never> {
+  return new Promise<never>(() => {
+    // Pending for the whole test.
+  });
+}
 
 /** Shows the link state the session's page got. */
 function StateProbe() {
@@ -76,6 +91,45 @@ describe("a space's link", () => {
       handlesActions: true,
     });
     expect(queryClient.getQueryData(sessionSpacesKey("conv_listed"))).toEqual([BOARD]);
+  });
+
+  it("starts loading the space's content before the session opens", async () => {
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    let contentRequestedAtOpen = false;
+    vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, go) => {
+      contentRequestedAtOpen = vi.mocked(getSpaceContent).mock.calls.length > 0;
+      go("/c/conv_7");
+    });
+    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
+
+    await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7"));
+    expect(contentRequestedAtOpen).toBe(true);
+    expect(getSpaceContent).toHaveBeenCalledWith("board", expect.anything());
+  });
+
+  it("says when a background link fails after the page has moved on, and reads the shelf again", async () => {
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(linkSpaceToSession).mockRejectedValueOnce(new Error("network down"));
+    const errorToast = vi.spyOn(toast, "error").mockImplementation(() => "");
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(sessionSpacesKey("conv_listed"), [BOARD]);
+    let linkWhileOpening: ((sessionId: string) => Promise<unknown>) | undefined;
+    vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, _go, options) => {
+      linkWhileOpening = options?.linkWhileOpening;
+    });
+    const view = renderWithSpaces(<SpaceOpenPage />, {
+      path: "/space/board",
+      route: "/space/:spaceId",
+      queryClient,
+    });
+    await waitFor(() => expect(linkWhileOpening).toBeDefined());
+
+    view.unmount();
+    await expect(linkWhileOpening!("conv_listed")).resolves.toBeUndefined();
+
+    expect(errorToast).toHaveBeenCalledTimes(1);
+    expect(queryClient.getQueryState(sessionSpacesKey("conv_listed"))?.isInvalidated).toBe(true);
+    errorToast.mockRestore();
   });
 
   it("knows a session already lists the space only from that session's cached panel list", async () => {

@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
+import { toast } from "sonner";
 
 import { PageScroll } from "@/components/PageScroll";
 import { Link, useLocation, useNavigate, useParams } from "@/lib/routing";
@@ -15,6 +16,7 @@ import { SpaceUnavailable } from "./SpaceUnavailable";
 import { appPathFromUrl, spaceOpenKeepsSidebar } from "./spaceNavigation";
 import {
   isSpaceListedIn,
+  sessionSpacesKey,
   spaceContentQuery,
   useLinkedSpacesSync,
   useShowSpaceInSession,
@@ -60,8 +62,15 @@ export function SpaceOpenPage() {
       if (!cancelled) go(url);
     };
     const listedIn = (sessionId: string) => isSpaceListedIn(queryClient, data.id, sessionId);
-    const linkWhileOpening = (sessionId: string) =>
-      showInSession({ spaceId: data.id, sessionId, shown: true });
+    // The page has moved on by a failure: say so, and read the session's shelf from the server.
+    const linkWhileOpening = async (sessionId: string) => {
+      try {
+        await showInSession({ spaceId: data.id, sessionId, shown: true });
+      } catch {
+        toast.error("Couldn’t show this space in its session. Open it from Spaces to try again.");
+        void queryClient.invalidateQueries({ queryKey: sessionSpacesKey(sessionId) });
+      }
+    };
     openSpaceFullScreen(data, open, { keepSidebar, listedIn, linkWhileOpening }).catch(
       (error: unknown) => {
         if (!cancelled) setOpenError(error);
