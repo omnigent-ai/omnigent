@@ -65,12 +65,12 @@ export function FactoryProjectInsights({ projectId }: { projectId: string }) {
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button variant="ghost" size="xs">
-          Insights
+          Insights · Beta
         </Button>
       </DialogTrigger>
       <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
-          <DialogTitle>Project insights · last {DAYS} days</DialogTitle>
+          <DialogTitle>Project insights · last {DAYS} days · Beta</DialogTitle>
           <DialogDescription>
             Recorded activity in this project, including today (UTC).
           </DialogDescription>

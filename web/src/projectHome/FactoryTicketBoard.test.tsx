@@ -619,7 +619,7 @@ describe("Factory project spend", () => {
       expect(recorded.some(({ path }) => path.includes("/factory/beta/"))).toBe(false);
       expect(screen.queryByText(/spend/i)).toBeNull();
       expect(recorded.some(({ path }) => path.includes("/telemetry"))).toBe(false);
-      expect(screen.queryByRole("button", { name: "Insights" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull();
     },
   );
 
@@ -810,10 +810,12 @@ describe("Factory project insights", () => {
       override: (_method, path) => (path === telemetryPath ? [200, telemetry] : undefined),
     });
     renderHome(false, undefined, { factoryAvailable: true });
-    const button = await screen.findByRole("button", { name: "Insights" });
+    const button = await screen.findByRole("button", { name: "Insights · Beta" });
     expect(recorded.some(({ path }) => path.startsWith(telemetryPath))).toBe(false);
     fireEvent.click(button);
-    const dialog = await screen.findByRole("dialog", { name: "Project insights · last 7 days" });
+    const dialog = await screen.findByRole("dialog", {
+      name: "Project insights · last 7 days · Beta",
+    });
     const work = await within(dialog).findByRole("region", { name: "Work started" });
     expect(work).toHaveTextContent("Tickets filed12");
     expect(work).toHaveTextContent("Sessions started5");
@@ -849,12 +851,12 @@ describe("Factory project insights", () => {
             : undefined,
       });
       renderHome(true);
-      fireEvent.click(await screen.findByRole("button", { name: "Insights" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
       await screen.findByRole("region", { name: "Work started" });
       expect(screen.queryByText("No activity recorded in this window.") !== null).toBe(
         partial === undefined,
       );
-      const dialog = screen.getByRole("dialog", { name: "Project insights · last 7 days" });
+      const dialog = screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" });
       expect(
         within(dialog)
           .getAllByRole("definition")
@@ -883,7 +885,7 @@ describe("Factory project insights", () => {
             : undefined,
       });
       const client = renderHome(true);
-      fireEvent.click(await screen.findByRole("button", { name: "Insights" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
       await screen.findByRole("region", { name: "Work started" });
       failed = true;
       await act(async () => {
@@ -893,8 +895,10 @@ describe("Factory project insights", () => {
         expect(screen.queryByRole("region", { name: "Work started" })).toBeNull(),
       );
       if (status === 403) {
-        expect(screen.queryByRole("dialog", { name: "Project insights · last 7 days" })).toBeNull();
-        expect(screen.queryByRole("button", { name: "Insights" })).toBeNull();
+        expect(
+          screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
+        ).toBeNull();
+        expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull();
       } else {
         expect(screen.getByText("Insights unavailable")).toBeInTheDocument();
         failed = false;
@@ -904,16 +908,22 @@ describe("Factory project insights", () => {
     },
   );
 
-  it("polls once a minute only while the Insights dialog is open", async () => {
+  it("polls while open, stops after errors, retries manually and stops when closed", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    let failed = false;
     const recorded = serve({
       owned: true,
       level: LEVEL_READ,
       betaAvailable: true,
-      override: (_method, path) => (path === telemetryPath ? [200, telemetry] : undefined),
+      override: (_method, path) =>
+        path === telemetryPath
+          ? failed
+            ? [503, { error: { code: "unavailable", message: "Unavailable" } }]
+            : [200, telemetry]
+          : undefined,
     });
     renderHome(true);
-    fireEvent.click(await screen.findByRole("button", { name: "Insights" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
     await screen.findByRole("region", { name: "Work started" });
     const reads = () => recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
     await act(async () => {
@@ -924,15 +934,31 @@ describe("Factory project insights", () => {
       await vi.advanceTimersByTimeAsync(1000);
     });
     expect(reads()).toBe(2);
-    const dialog = screen.getByRole("dialog", { name: "Project insights · last 7 days" });
+    failed = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    await screen.findByText("Insights unavailable");
+    expect(reads()).toBe(3);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(reads()).toBe(3);
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry insights" }));
+    await screen.findByRole("region", { name: "Work started" });
+    expect(reads()).toBe(4);
+    const dialog = screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
     await waitFor(() =>
-      expect(screen.queryByRole("dialog", { name: "Project insights · last 7 days" })).toBeNull(),
+      expect(
+        screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
+      ).toBeNull(),
     );
     await act(async () => {
       await vi.advanceTimersByTimeAsync(120_000);
     });
-    expect(reads()).toBe(2);
+    expect(reads()).toBe(4);
   });
 });
 
