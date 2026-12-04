@@ -18,12 +18,16 @@ checks blobs.
 
 from __future__ import annotations
 
+import json
 import unicodedata
 import uuid
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
+from omnigent.db.db_models import SqlFile, current_workspace_id
+from omnigent.db.utils import now_epoch
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.ticket_store import parse_id
@@ -107,35 +111,49 @@ def register_folder(factory: FactoryRuntime, caller: FactoryCaller, path: str) -
 
     Reads at most one placeholder per level, by primary key.
     """
-    file_store = _file_store(factory)
+    _file_store(factory)
     project_id = caller.project.id
     scope = folders_scope(project_id)
     parts = path.split("/") if path else []
-    for depth in range(1, len(parts) + 1):
-        prefix = "/".join(parts[:depth])
-        placeholder = _placeholder_id(project_id, prefix)
-        if file_store.get(placeholder, session_id=scope) is not None:
-            continue
-        fields = {
-            "kind": "folder",
-            FOLDER_KEY: prefix,
-            "user_id": caller.user_id,
-            "session_id": caller.source_session_id,
-        }
-        try:
-            file_store.create(
-                filename=parts[depth - 1],
-                bytes=0,
-                content_type=FOLDER_CONTENT_TYPE,
-                session_id=scope,
-                file_id=placeholder,
-                source_metadata={
-                    _METADATA_KEY: {key: value for key, value in fields.items() if value}
-                },
-            )
-        except IntegrityError:
-            # Another request registered it between the read and this write.
-            continue
+    created_at = now_epoch()
+
+    def write(session: Session) -> None:
+        for depth in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:depth])
+            placeholder = _placeholder_id(project_id, prefix)
+            if session.get(SqlFile, (current_workspace_id(), placeholder)) is not None:
+                continue
+            fields = {
+                "kind": "folder",
+                FOLDER_KEY: prefix,
+                "user_id": caller.user_id,
+                "session_id": caller.source_session_id,
+            }
+            try:
+                with session.begin_nested():
+                    session.add(
+                        SqlFile(
+                            id=placeholder,
+                            created_at=created_at,
+                            filename=parts[depth - 1],
+                            bytes=0,
+                            content_type=FOLDER_CONTENT_TYPE,
+                            session_id=scope,
+                            blob_key=placeholder,
+                            source_metadata=json.dumps(
+                                {
+                                    _METADATA_KEY: {
+                                        key: value for key, value in fields.items() if value
+                                    }
+                                }
+                            ),
+                        )
+                    )
+            except IntegrityError:
+                # A concurrent registration may have committed after our snapshot.
+                continue
+
+    factory.file_lifecycle.run_locked(project_id, "register_project_folders", write)
 
 
 def list_folders(

@@ -74,6 +74,40 @@ def _delete_rows_returning_orphans(
     return orphaned
 
 
+def merge_file_metadata(
+    session: Session,
+    file_id: str,
+    session_id: str,
+    key: str,
+    changes: dict[str, Any],
+    *,
+    max_bytes: int,
+) -> StoredFile | None:
+    """Merge metadata in the caller's transaction after a locked scope check."""
+    with query_name_scope("omnigent.file_store.lock_file_by_id"):
+        row = session.scalar(
+            select(SqlFile)
+            .where(
+                SqlFile.workspace_id == current_workspace_id(),
+                SqlFile.id == file_id,
+                SqlFile.session_id == normalize_uuid(session_id),
+            )
+            .with_for_update()
+        )
+    if row is None or row.session_id != normalize_uuid(session_id):
+        return None
+    metadata = json.loads(row.source_metadata) if row.source_metadata else {}
+    nested = metadata.get(key)
+    merged = dict(nested) if isinstance(nested, dict) else {}
+    merged.update(changes)
+    metadata[key] = {name: value for name, value in merged.items() if value is not None}
+    encoded = json.dumps(metadata)
+    if len(encoded.encode("utf-8")) > max_bytes:
+        raise ValueError("The file's metadata is too large to store")
+    row.source_metadata = encoded
+    return _to_entity(row)
+
+
 class SqlAlchemyFileStore(FileStore):
     """
     SQLAlchemy-backed implementation of :class:`FileStore`.
@@ -281,20 +315,9 @@ class SqlAlchemyFileStore(FileStore):
         """Merge *changes* into a session file's metadata dict. See base class for contract."""
 
         def write(session: Session) -> StoredFile | None:
-            with query_name_scope("omnigent.file_store.lock_file_by_id"):
-                row = session.get(SqlFile, (current_workspace_id(), file_id), with_for_update=True)
-            if row is None or row.session_id != normalize_uuid(session_id):
-                return None
-            metadata = json.loads(row.source_metadata) if row.source_metadata else {}
-            nested = metadata.get(key)
-            merged = dict(nested) if isinstance(nested, dict) else {}
-            merged.update(changes)
-            metadata[key] = {name: value for name, value in merged.items() if value is not None}
-            encoded = json.dumps(metadata)
-            if len(encoded.encode("utf-8")) > max_bytes:
-                raise ValueError("The file's metadata is too large to store")
-            row.source_metadata = encoded
-            return _to_entity(row)
+            return merge_file_metadata(
+                session, file_id, session_id, key, changes, max_bytes=max_bytes
+            )
 
         return run_write_transaction(self._session_immediate, "merge_file_metadata", write)
 

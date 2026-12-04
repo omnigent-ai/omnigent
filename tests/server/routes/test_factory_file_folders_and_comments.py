@@ -10,8 +10,9 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import file_comments, file_folders, files
+from omnigent.factory import file_comments, file_folders, files, redaction
 from omnigent.factory import runtime as runtime_module
+from omnigent.factory.access import FactoryCaller
 from omnigent.factory.ticket_store import TicketEventCapError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.routes.comments import create_comments_router
@@ -37,6 +38,134 @@ from tests.server.routes.test_factory_routes import (
 from tests.server.test_project_access_provider import ALICE, BOB
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.parametrize("by_agent", [False, True], ids=["human", "agent"])
+@pytest.mark.parametrize("scan_fails", [False, True], ids=["scan", "scanner_failure"])
+async def test_file_metadata_and_comments_scan_agent_text_before_storage(
+    board: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    by_agent: bool,
+    scan_fails: bool,
+) -> None:
+    client, app, project_id = board
+    comments_store = _with_comments(app, db_uri)
+    factory = app.state.factory
+    secret = "gh" + "p_" + "Example0123456789abcdef"
+    caplog.set_level("INFO", logger=redaction.__name__)
+    if scan_fails:
+
+        def broken_scan(_text: str) -> Any:
+            raise RuntimeError(f"scanner unavailable: {secret}")
+
+        monkeypatch.setattr(redaction, "redact_log_text_with_hits", broken_scan)
+    headers = _from_agent(db_uri, ALICE) if by_agent else AS_ALICE
+    tickets_url = f"/v1/projects/{project_id}/tickets"
+    ticket = _ok(await client.post(tickets_url, json={"title": "Review"}, headers=AS_ALICE))
+    saved = _created(
+        await _upload(
+            client,
+            f"{tickets_url}/{ticket['id']}/attachments",
+            f"{secret}.md",
+            content=secret.encode(),
+            title=secret,
+            description=secret,
+            headers=headers,
+        )
+    )
+    expected = "[REDACTED]" if by_agent else secret
+    expected_name = "[REDACTED]" if by_agent and scan_fails else f"{expected}.md"
+    assert (saved["filename"], saved["title"], saved["description"]) == (
+        expected_name,
+        expected,
+        expected,
+    )
+    assert saved["content_type"] == "text/markdown"
+    assert factory.artifact_store.get(saved["id"]) == secret.encode()
+    stored = factory.file_store.get(saved["id"])
+    assert stored.filename == expected_name
+    assert stored.source_metadata["factory"]["title"] == expected
+    events = factory.tickets.list_events_of_kind(project_id, ticket["id"], "output")
+    output = events.items[0].payload
+    assert (output["filename"], output["title"], output["description"]) == (
+        expected_name,
+        expected,
+        expected,
+    )
+    comments_url = f"/v1/projects/{project_id}/files/{saved['id']}/comments"
+    comment = _created(
+        await client.post(
+            comments_url,
+            json={"body": secret, "anchor_content": secret, "start_index": 0, "end_index": 1},
+            headers=headers,
+        )
+    )
+    assert (comment["body"], comment["anchor_content"]) == (expected, expected)
+    assert comments_store.get(comment["id"], files.files_scope(project_id)).body == expected
+    # Replies retain the original human anchor; only the newly written body is scanned.
+    original = _created(
+        await client.post(
+            comments_url,
+            json={"body": secret, "anchor_content": secret, "start_index": 0, "end_index": 1},
+            headers=AS_ALICE,
+        )
+    )
+    caller = FactoryCaller(ALICE, factory.project(project_id), LEVEL_EDIT, saved["session_id"])
+    reply = file_comments.reply(factory, caller, saved["id"], original["id"], secret)
+    assert (reply["body"], reply["anchor_content"]) == (expected, secret)
+    rewritten = await client.patch(
+        f"{comments_url}/{original['id']}",
+        json={"body": secret},
+        headers=headers,
+    )
+    if by_agent:
+        assert rewritten.status_code == 403
+    else:
+        assert _ok(rewritten)["body"] == secret
+    audits = [
+        r.args[1]
+        for r in caplog.records
+        if r.getMessage().startswith("Stored redacted Factory text")
+    ]
+    rule = "scan_failed" if scan_fails else "github_token"
+    assert audits == (
+        [
+            [
+                {"field": f"file.{field}", "rules": [rule]}
+                for field in ("filename", "title", "description")
+            ],
+            [
+                {"field": f"file_comment.{field}", "rules": [rule]}
+                for field in ("body", "anchor_content")
+            ],
+            [{"field": "file_comment.body", "rules": [rule]}],
+        ]
+        if by_agent
+        else []
+    )
+    assert secret not in repr(audits)
+    assert secret not in "\n".join(
+        r.getMessage() for r in caplog.records if r.name == redaction.__name__
+    )
+    if by_agent and not scan_fails:
+        # Scan the complete normalized basename before truncating it to the column bound.
+        assert files._filename("a" * 249 + " " + secret + ".md", []) == "a" * 249 + " [REDA"
+    factory.file_lifecycle.mark_project_deleting(project_id)
+    caplog.clear()
+    before = comments_store.list_page(files.files_scope(project_id))[0]
+    refused = await _upload(
+        client, f"/v1/projects/{project_id}/files", f"{secret}.md", headers=headers, title=secret
+    )
+    assert refused.status_code == 409
+    with pytest.raises(OmnigentError) as refused_reply:
+        file_comments.reply(factory, caller, saved["id"], original["id"], secret)
+    assert refused_reply.value.code == ErrorCode.CONFLICT
+    assert comments_store.list_page(files.files_scope(project_id))[0] == before
+    assert not any(
+        r.getMessage().startswith("Stored redacted Factory text") for r in caplog.records
+    )
 
 
 def _with_comments(app: FastAPI, db_uri: str) -> SqlAlchemyCommentStore:
@@ -361,20 +490,17 @@ async def test_folder_paths_refuse_unusable_names(raw: str) -> None:
     assert refused.value.code == ErrorCode.INVALID_INPUT
 
 
-async def test_a_folder_registered_concurrently_is_kept_once(
+async def test_a_folder_registered_twice_is_kept_once(
     board: Any,  # noqa: F811
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    client, app, project_id = board
+    client, _app, project_id = board
     _created(
         await client.post(
             f"/v1/projects/{project_id}/files/folders", json={"path": "a"}, headers=AS_ALICE
         )
     )
-    # Another request wrote the placeholder between this one's read and its insert.
-    file_store = app.state.factory.file_store
-    monkeypatch.setattr(file_store, "get", lambda *_args, **_kwargs: None)
+    # Registration is idempotent under the project lock.
     again = await client.post(
         f"/v1/projects/{project_id}/files/folders", json={"path": "a"}, headers=AS_ALICE
     )
@@ -419,3 +545,102 @@ async def test_a_folder_is_registered_only_after_its_file_is_saved_or_moved(
         )
     assert saved["folder"] == "drafts" and _ok(moved)["folder"] == "final"
     assert file_store.list(folders).data == []
+
+
+@pytest.mark.parametrize("barrier", ["deleting", "missing"])
+async def test_deletion_marker_refuses_all_file_review_writers(
+    board: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    barrier: str,
+) -> None:
+    from sqlalchemy import delete
+
+    from omnigent.db.db_models import SqlProject, current_workspace_id
+    from omnigent.factory.access import FactoryCaller
+
+    client, app, project_id = board
+    comments_store = _with_comments(app, db_uri)
+    factory = app.state.factory
+    url = f"/v1/projects/{project_id}/files"
+    saved = _created(await _upload(client, url, folder="before"))
+    comments = f"{url}/{saved['id']}/comments"
+    first = _created(
+        await client.post(
+            comments,
+            json={"body": "Before", "start_index": 0, "end_index": 1},
+            headers=AS_ALICE,
+        )
+    )
+    caller = FactoryCaller(ALICE, factory.project(project_id), LEVEL_EDIT)
+    file_store = SqlAlchemyFileStore(db_uri)
+    before_file = file_store.get(saved["id"])
+    before_folders = file_store.list(file_folders.folders_scope(project_id)).data
+    # Injected stores must share the project transaction engine.
+    with monkeypatch.context() as patch:
+        patch.setattr(comments_store, "_engine", object())
+        with pytest.raises(OmnigentError) as unsupported:
+            file_comments.add_comment(
+                factory, caller, saved["id"], body="Unsafe", start_index=0, end_index=1
+            )
+        assert unsupported.value.code == ErrorCode.CONFLICT
+        with pytest.raises(OmnigentError) as unsupported_update:
+            file_comments.update_comment(factory, caller, saved["id"], first["id"], body="Unsafe")
+        assert unsupported_update.value.code == ErrorCode.CONFLICT
+    expected = ErrorCode.CONFLICT if barrier == "deleting" else ErrorCode.NOT_FOUND
+    if barrier == "deleting":
+        factory.file_lifecycle.mark_project_deleting(project_id)
+    else:
+        # Simulate a project removed outside the preflight, with its file still present.
+        with file_store._session("remove_project_fixture") as session:
+            session.execute(
+                delete(SqlProject).where(
+                    SqlProject.workspace_id == current_workspace_id(), SqlProject.id == project_id
+                )
+            )
+    for method, target, body in (
+        ("POST", f"{url}/folders", {"path": "after"}),
+        ("PATCH", f"{url}/{saved['id']}", {"folder": "after"}),
+        ("POST", comments, {"body": "After", "start_index": 0, "end_index": 1}),
+        ("PATCH", f"{comments}/{first['id']}", {"body": "After", "status": "addressed"}),
+    ):
+        refused = await client.request(method, target, json=body, headers=AS_ALICE)
+        assert refused.status_code == (409 if barrier == "deleting" else 404), refused.text
+    with pytest.raises(OmnigentError) as refused:
+        file_folders.register_folder(factory, caller, "late/child")
+    assert refused.value.code == expected
+    with pytest.raises(OmnigentError) as reply_refused:
+        file_comments.reply(factory, caller, saved["id"], first["id"], "Late reply")
+    assert reply_refused.value.code == expected
+    assert file_store.get(saved["id"]) == before_file
+    assert file_store.list(file_folders.folders_scope(project_id)).data == before_folders
+    assert [
+        file_comments.comment_view(c)
+        for c in comments_store.list_for_conversation(files.files_scope(project_id))
+    ] == [first]
+    if barrier == "missing":
+        return
+    # Data written before the barrier is removed in file/folder/comment order.
+    _ok(await client.post(f"/v1/projects/{project_id}/tickets:delete-all", headers=AS_ALICE))
+    _ok(await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE))
+    assert file_store.get(saved["id"]) is None
+    assert file_store.list(file_folders.folders_scope(project_id)).data == []
+    assert comments_store.list_for_conversation(files.files_scope(project_id)) == []
+
+    for write in (
+        lambda: file_folders.create_folder(factory, caller, "gone"),
+        lambda: file_folders.register_folder(factory, caller, "gone"),
+        lambda: files.move_file(factory, caller, saved["id"], ""),
+        lambda: file_comments.add_comment(
+            factory, caller, saved["id"], body="Gone", start_index=0, end_index=1
+        ),
+        lambda: file_comments.reply(factory, caller, saved["id"], first["id"], "Gone"),
+        lambda: file_comments.update_comment(
+            factory, caller, saved["id"], first["id"], status="addressed"
+        ),
+    ):
+        with pytest.raises(OmnigentError) as gone:
+            write()
+        assert gone.value.code == ErrorCode.NOT_FOUND
+    assert file_store.list(file_folders.folders_scope(project_id)).data == []
+    assert comments_store.list_for_conversation(files.files_scope(project_id)) == []
