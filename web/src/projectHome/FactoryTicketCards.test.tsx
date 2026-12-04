@@ -87,7 +87,7 @@ describe("TicketCards", () => {
           unread={[]}
           selectedTicketId={null}
           emptyLabel="Nothing new right now."
-          footer={<button type="button">New ticket</button>}
+          emptyAction={<button type="button">New ticket</button>}
         />
       </MemoryRouter>,
     );

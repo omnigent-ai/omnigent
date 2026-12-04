@@ -47,6 +47,7 @@ import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryProjectInsights } from "./FactoryProjectInsights";
+import { FactoryProjectActions } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
@@ -261,6 +262,7 @@ function FactoryProjectHome({
     );
   }
   const { stages } = settings.data.stages;
+  const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
   return (
     <div className="flex min-h-0 min-w-0 flex-1">
@@ -275,6 +277,7 @@ function FactoryProjectHome({
           projectId={projectId}
           projectName={projectName}
           stages={stages}
+          initialStageId={initialStageId}
           canEdit={canEditBoard(level)}
           groupings={ticketGroupings(settings.data)}
           groupingsReported={settings.data.ticket_filter_groups !== undefined}
@@ -363,6 +366,7 @@ function FactoryTicketBoard({
   projectId,
   projectName,
   stages,
+  initialStageId,
   canEdit,
   groupings,
   groupingsReported,
@@ -373,6 +377,7 @@ function FactoryTicketBoard({
   projectId: string;
   projectName: string;
   stages: FactoryStage[];
+  initialStageId: string;
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
   teamButton: ReactNode;
@@ -599,6 +604,7 @@ function FactoryTicketBoard({
                     stage={stage}
                     countLabel={undefined}
                     cancelled={stageOutcome(stages, stage) === "cancelled"}
+                    emptyLabel={emptyLaneLabel(stage, initialStageId)}
                     selectedTicketId={selectedTicketId}
                     overlayClearance={overlayClearance}
                   />
@@ -616,6 +622,12 @@ function FactoryTicketBoard({
                   stage={stage}
                   countLabel={count && formatTicketCount(count)}
                   cancelled={cancelled}
+                  emptyLabel={emptyLaneLabel(stage, initialStageId)}
+                  emptyAction={
+                    canEdit && stage.id === initialStageId ? (
+                      <FactoryProjectActions projectId={projectId} appearance="lane" />
+                    ) : undefined
+                  }
                   onFold={fold.foldControlFor(stage)}
                   collapsed={collapsed.has(stage.id)}
                   onCollapsedChange={(collapse) => toggleLane(stage.id, collapse)}
@@ -722,6 +734,8 @@ function TicketLane({
   stage,
   countLabel,
   cancelled,
+  emptyLabel,
+  emptyAction,
   onFold,
   collapsed = false,
   onCollapsedChange,
@@ -736,6 +750,8 @@ function TicketLane({
   stage: FactoryStage;
   countLabel: string | undefined;
   cancelled: boolean;
+  emptyLabel: string;
+  emptyAction?: ReactNode;
   /** Folds this and the other end lanes back into the Finished strip. */
   onFold?: () => void;
   /** Shown as a narrow strip, with its count and a way to open it. */
@@ -780,7 +796,8 @@ function TicketLane({
       dragHeld={dragHeld}
       suppressClick={suppressClick}
       selectedTicketId={selectedTicketId}
-      emptyLabel="No tickets"
+      emptyLabel={emptyLabel}
+      emptyAction={emptyAction}
     />
   );
   if (lane.isPending) {
@@ -836,6 +853,13 @@ function TicketLane({
       )}
     </LaneShell>
   );
+}
+
+/** A neutral empty line that keeps the configured stage's name. */
+export function emptyLaneLabel(stage: FactoryStage, initialStageId: string): string {
+  return stage.id === initialStageId
+    ? "Nothing new right now."
+    : `Nothing in ${stage.name} right now.`;
 }
 
 function LaneShell({

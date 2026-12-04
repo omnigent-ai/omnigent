@@ -591,7 +591,30 @@ describe("Factory project home gate", () => {
     renderHome(true);
     expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
     expect(screen.queryByTestId("sessions-board")).toBeNull();
-    expect(await screen.findByRole("region", { name: "Done" })).toHaveTextContent("No tickets");
+    expect(await screen.findByRole("region", { name: "Done" })).toHaveTextContent(
+      "Nothing in Done right now.",
+    );
+  });
+
+  it("offers filing with the first stage's clear empty state", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets`
+          ? [200, { object: "list", data: [], next_cursor: null }]
+          : undefined,
+    });
+    renderHome(true);
+
+    const open = await screen.findByRole("region", { name: "Open" });
+    expect(await within(open).findByText("Nothing new right now.")).toBeVisible();
+    expect(await within(open).findByRole("button", { name: "New ticket" })).toBeVisible();
+    expect(
+      within(await screen.findByRole("region", { name: "Done" })).queryByRole("button", {
+        name: "New ticket",
+      }),
+    ).toBeNull();
   });
 });
 
@@ -3752,7 +3775,7 @@ describe("Factory board controls", () => {
     await screen.findByRole("link", { name: /Fix the login redirect/ });
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Open1", "Done"]);
     fireEvent.mouseDown(screen.getByRole("tab", { name: /Done/ }));
-    expect(await screen.findByText("No tickets")).toBeInTheDocument();
+    expect(await screen.findByText("Nothing in Done right now.")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Fix the login redirect/ })).toBeNull();
     cleanup();
     serve({ owned: true, level: LEVEL_EDIT });

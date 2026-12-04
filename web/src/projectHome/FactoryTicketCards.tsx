@@ -20,8 +20,8 @@ export interface TicketCardsProps {
   suppressClick?: () => boolean;
   selectedTicketId: string | null;
   emptyLabel: string;
-  /** An action below this cell's cards, such as filing in the first stage. */
-  footer?: ReactNode;
+  /** An action shown with the empty state, such as filing in the first stage. */
+  emptyAction?: ReactNode;
 }
 
 /** A lane or grouped cell's cards, with presentation shared by every board view. */
@@ -34,7 +34,7 @@ export function TicketCards({
   suppressClick,
   selectedTicketId,
   emptyLabel,
-  footer,
+  emptyAction,
 }: TicketCardsProps) {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [focusedId, setFocusedId] = useState<string | null>(null);
@@ -46,36 +46,37 @@ export function TicketCards({
       if (ticket.related_ids?.includes(activeId)) relatedIds.add(ticket.id);
     }
   }
-  return (
-    <>
-      {tickets.length === 0 ? (
+  if (tickets.length === 0) {
+    return (
+      <div className="flex flex-col items-start gap-1">
         <p className="px-1.5 py-2 text-sm text-muted-foreground">{emptyLabel}</p>
-      ) : (
-        <ul className="flex flex-col gap-3">
-          {tickets.map((ticket) => {
-            const card = {
-              ticket,
-              unread: unread.includes(ticket.id),
-              cancelled,
-              selected: ticket.id === selectedTicketId,
-              related: relatedIds.has(ticket.id),
-              onHover: setHoveredId,
-              onFocus: setFocusedId,
-            };
-            return (
-              <li key={ticket.id}>
-                {draggable ? (
-                  <DraggableTicketCard {...card} held={dragHeld} suppressClick={suppressClick} />
-                ) : (
-                  <TicketCard {...card} />
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      {footer}
-    </>
+        {emptyAction}
+      </div>
+    );
+  }
+  return (
+    <ul className="flex flex-col gap-3">
+      {tickets.map((ticket) => {
+        const card = {
+          ticket,
+          unread: unread.includes(ticket.id),
+          cancelled,
+          selected: ticket.id === selectedTicketId,
+          related: relatedIds.has(ticket.id),
+          onHover: setHoveredId,
+          onFocus: setFocusedId,
+        };
+        return (
+          <li key={ticket.id}>
+            {draggable ? (
+              <DraggableTicketCard {...card} held={dragHeld} suppressClick={suppressClick} />
+            ) : (
+              <TicketCard {...card} />
+            )}
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 

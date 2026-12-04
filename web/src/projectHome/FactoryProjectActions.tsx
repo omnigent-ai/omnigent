@@ -27,9 +27,11 @@ import { PROJECT_PANEL_CHAT_PARAM, PROJECT_PANEL_TICKET_PARAM } from "./projectH
 export function FactoryProjectActions({
   projectId,
   onNewSession,
+  appearance = "primary",
 }: {
   projectId: string;
   onNewSession?: () => void;
+  appearance?: "primary" | "lane";
 }) {
   const openingSession = useRef(false);
   const formId = useId();
@@ -85,7 +87,11 @@ export function FactoryProjectActions({
       <DropdownMenu>
         <ButtonGroup aria-label="Create in this project">
           <DialogTrigger asChild>
-            <Button>
+            <Button
+              variant={appearance === "lane" ? "ghost" : "default"}
+              size={appearance === "lane" ? "sm" : "default"}
+              className={cn(appearance === "lane" && "justify-start text-muted-foreground")}
+            >
               <PlusIcon /> New ticket
             </Button>
           </DialogTrigger>
