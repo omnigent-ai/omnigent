@@ -33,7 +33,10 @@ import type { ChildSessionInfo } from "@/hooks/useChildSessions";
 import type * as FileViewerContextModule from "@/shell/FileViewerContext";
 import * as CodeMirrorModule from "@/components/composer/engine/CodeMirrorComposerInput";
 import { resetCodeMirrorComposerLoadForTests } from "@/components/composer/engine/codeMirrorComposerLoader";
-import { composerTargetOf } from "@/components/composer/engine/composerInput";
+import {
+  composerTargetOf,
+  type ComposerTextTarget,
+} from "@/components/composer/engine/composerInput";
 import { insertComposerText } from "@/lib/composerText";
 import { ApprovalCard } from "@/components/blocks/ApprovalCard";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
@@ -11834,6 +11837,27 @@ describe("Composer /model list in the CodeMirror editor", () => {
     expect(screen.queryByTestId("composer-agent-config-menu")).toBeNull();
   });
 
+  it.each([
+    ["a selected range", (target: ComposerTextTarget) => target.setSelectionRange(0, 8)],
+    ["a mid-draft caret", (target: ComposerTextTarget) => target.setSelectionRange(3, 3)],
+  ])("submitting a %s over /model opens the settings dialog", async (_kind, place) => {
+    const onSend = vi.fn();
+    const { editor } = await renderModelComposer({ onSend });
+    type(editor, "/model ");
+    await screen.findByTestId("slash-model-menu");
+    const target = composerTargetOf(editor);
+    if (target === null) throw new Error("composer input missing");
+    act(() => place(target));
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+
+    const form = editor.closest("form");
+    if (form === null) throw new Error("composer form missing");
+    fireEvent.submit(form);
+    expect(await screen.findByTestId("composer-agent-config-menu")).toBeTruthy();
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it("a Send click on bare /model refocuses the editor and emits no send telemetry", async () => {
     const analytics = vi.fn();
     setOmnigentHostConfig({ analytics });
@@ -11920,6 +11944,38 @@ describe("Composer /model list in the CodeMirror editor", () => {
       expect(onSend).not.toHaveBeenCalled();
     },
   );
+
+  it("omits the row whose choice would invoke a longer skill", async () => {
+    const { editor } = await renderModelComposer(
+      { onSendSlashCommand: vi.fn() },
+      {
+        skills: [{ name: "model sonnet", description: "Run the sonnet flow" }],
+      },
+    );
+    type(editor, "/model ");
+    const menu = await screen.findByTestId("slash-model-menu");
+    const rows = within(menu)
+      .getAllByRole("option")
+      .map((row) => row.getAttribute("data-testid"));
+    expect(rows).not.toContain("slash-model-option-sonnet");
+    expect(rows).toContain("slash-model-option-sonnet_5");
+  });
+
+  it("leaves a command token after /model to command completion", async () => {
+    const onSendSlashCommand = vi.fn();
+    const { editor } = await renderModelComposer(
+      {
+        onSendSlashCommand,
+        codexModelOptions: [{ id: "provider/sonnet", displayName: "Sonnet" }],
+      },
+      { skills: [{ name: "team", description: "Run a team" }] },
+    );
+    type(editor, "/model /");
+    await screen.findByTestId("slash-command-menu");
+    // The model list stays closed; the input is not the model combobox.
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    expect(editor).not.toHaveAttribute("role", "combobox");
+  });
 
   it("a skill matching the draft keeps the list closed", async () => {
     const { editor } = await renderModelComposer(

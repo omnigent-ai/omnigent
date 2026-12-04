@@ -4245,31 +4245,36 @@ function ComposerImpl(
   const sessionModelOverride = useChatStore((s) => s.sessionModelOverride);
   const sessionLlmModel = useChatStore((s) => s.llmModel);
   const costControlModeOverride = useChatStore((s) => s.costControlModeOverride);
-  const modelRows = useMemo(
-    () =>
-      showModel
-        ? modelArgumentRows(codexModelOptions, {
-            current: selectedModelForPicker(
-              modelPickerKind,
-              codexModelOptions,
-              sessionModelOverride,
-              sessionLlmModel,
-            ),
-            offersDefault: supportsModelReset,
-            routingOn: costRoutingEligible && costControlModeOverride === "on",
-          })
-        : NO_MODEL_ROWS,
-    [
-      showModel,
-      codexModelOptions,
-      modelPickerKind,
-      sessionModelOverride,
-      sessionLlmModel,
-      supportsModelReset,
-      costRoutingEligible,
-      costControlModeOverride,
-    ],
-  );
+  const modelRows = useMemo(() => {
+    if (!showModel) return NO_MODEL_ROWS;
+    const rows = modelArgumentRows(codexModelOptions, {
+      current: selectedModelForPicker(
+        modelPickerKind,
+        codexModelOptions,
+        sessionModelOverride,
+        sessionLlmModel,
+      ),
+      offersDefault: supportsModelReset,
+      routingOn: costRoutingEligible && costControlModeOverride === "on",
+    });
+    // A row whose choice would invoke a longer skill is left to command completion.
+    if (!onSendSlashCommand) return rows;
+    return rows.filter((row) => {
+      const skill = matchSlashCommandInvocation(`/model ${row.value}`, slashCommandNames);
+      return skill === null || skill.command.toLowerCase() === "/model";
+    });
+  }, [
+    showModel,
+    codexModelOptions,
+    modelPickerKind,
+    sessionModelOverride,
+    sessionLlmModel,
+    supportsModelReset,
+    costRoutingEligible,
+    costControlModeOverride,
+    onSendSlashCommand,
+    slashCommandNames,
+  ]);
   // The one gate for both opening the list and intercepting a bare "/model". Like the
   // submit path's slash branch, it stays off a draft carrying quotes, files or mentions.
   const modelListAvailable =
@@ -4551,8 +4556,9 @@ function ComposerImpl(
     )
       return;
 
-    // Bare "/model" opens the inline list; after Esc it falls through to the settings dialog.
-    if (cmd === "/model" && parts.length === 1 && modelListAvailable && !modelStage.dismissed) {
+    // Bare "/model" opens the inline list; a draft already reading "/model " (list open,
+    // Esc'd, caret moved or selected) falls through to the existing bare-command handling.
+    if (cmd === "/model" && parts.length === 1 && modelListAvailable && value !== "/model ") {
       dirtyRef.current = true;
       setValue("/model ");
       setCommandError(null);

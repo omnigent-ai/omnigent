@@ -16,6 +16,7 @@ const rows = modelArgumentRows(
     { id: "opus" },
     { id: "sonnet", displayName: "Sonnet 4.6" },
     { id: "claude-opus-x", displayName: "Opus" },
+    { id: "muted-fable", displayName: "Fable" },
   ],
   { current: "opus", offersDefault: false },
 );
@@ -65,6 +66,7 @@ it("opens on the command draft and filters the rows by the typed token", () => {
     "opus",
     "sonnet",
     "claude-opus-x",
+    "muted-fable",
   ]);
   view.rerender({ text: "/model s", draftKey: "a" });
   expect(view.result.current.rows.map((row) => row.value)).toEqual([
@@ -128,6 +130,9 @@ it("auto-highlights an exact id or label, case-insensitively", () => {
   expect(view.result.current.index).toBe(0);
   view.rerender({ text: "/model son", draftKey: "a" });
   expect(view.result.current.index).toBe(-1);
+  // An exact display label whose id differs also auto-highlights.
+  view.rerender({ text: "/model FABLE", draftKey: "a" });
+  expect(view.result.current.index).toBe(0);
 });
 
 it("arrows and Ctrl-N/P move the highlight with wrap; modified arrows fall through", () => {
@@ -135,11 +140,11 @@ it("arrows and Ctrl-N/P move the highlight with wrap; modified arrows fall throu
   act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
   expect(view.result.current.index).toBe(0);
   act(() => void view.result.current.handleKey(key("ArrowUp"), intent));
-  expect(view.result.current.index).toBe(2);
+  expect(view.result.current.index).toBe(3);
   act(() => void view.result.current.handleKey(key("n", { ctrlKey: true, code: "KeyN" }), intent));
   expect(view.result.current.index).toBe(0);
   act(() => void view.result.current.handleKey(key("p", { ctrlKey: true, code: "KeyP" }), intent));
-  expect(view.result.current.index).toBe(2);
+  expect(view.result.current.index).toBe(3);
   for (const mods of [{ shiftKey: true }, { metaKey: true }, { altKey: true }, { ctrlKey: true }]) {
     const event = key("ArrowDown", mods);
     expect(view.result.current.handleKey(event, intent)).toBe(false);
@@ -173,18 +178,26 @@ it("Tab falls through with nothing highlighted", () => {
 
 it("Esc dismisses the draft until it or the session changes", () => {
   const { view } = stage();
-  expect(view.result.current.dismissed).toBe(false);
   act(() => void view.result.current.handleKey(key("Escape"), intent));
   expect(view.result.current.open).toBe(false);
-  expect(view.result.current.dismissed).toBe(true);
   expect(view.result.current.handleKey(key("ArrowDown"), intent)).toBe(false);
   view.rerender({ text: "/model s", draftKey: "a" });
   expect(view.result.current.open).toBe(true);
-  expect(view.result.current.dismissed).toBe(false);
   act(() => void view.result.current.handleKey(key("Escape"), intent));
   view.rerender({ text: "/model s", draftKey: "b" });
   expect(view.result.current.open).toBe(true);
-  expect(view.result.current.dismissed).toBe(false);
+});
+
+it("a modified Esc never dismisses the list", () => {
+  const { view } = stage();
+  for (const mods of [{ shiftKey: true }, { metaKey: true }, { altKey: true }]) {
+    const event = key("Escape", mods);
+    expect(view.result.current.handleKey(event, intent)).toBe(false);
+    expect(event.preventDefault).not.toHaveBeenCalled();
+  }
+  const handled = key("Escape", { defaultPrevented: true });
+  expect(view.result.current.handleKey(handled, intent)).toBe(false);
+  expect(view.result.current.open).toBe(true);
 });
 
 it("the send chord falls through so the typed text sends", () => {

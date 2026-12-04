@@ -109,5 +109,8 @@ export function rankModelArgumentRows(
  */
 export function slashModelFilter(text: string, caret: number): string | null {
   if (caret !== text.length) return null;
-  return /^\/model (\S*)$/i.exec(text)?.[1] ?? null;
+  const token = /^\/model (\S*)$/i.exec(text)?.[1];
+  // A command or skill token belongs to command completion, not this list.
+  if (token === undefined || token.startsWith("/") || token.startsWith("$")) return null;
+  return token;
 }

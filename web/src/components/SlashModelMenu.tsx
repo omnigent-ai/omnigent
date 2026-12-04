@@ -45,7 +45,6 @@ export function SlashModelMenu({
       className={cn(COMPOSER_MENU_SURFACE_CLASS, "bottom-full mb-2 overflow-hidden")}
     >
       <MobileMenuGlassSurface />
-      {/* How many choices match, for screen readers. */}
       <span role="status" className="sr-only">
         {rows.length === 1 ? "1 model matches" : `${rows.length} models match`}
       </span>

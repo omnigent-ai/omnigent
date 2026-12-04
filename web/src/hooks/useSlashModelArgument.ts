@@ -42,8 +42,6 @@ export interface UseSlashModelArgumentOptions {
 
 export interface UseSlashModelArgumentResult {
   open: boolean;
-  /** Esc hid the list for this unchanged draft; a changed draft un-hides it. */
-  dismissed: boolean;
   rows: readonly ModelArgumentRow[];
   /** The highlighted row, or -1 with nothing highlighted. */
   index: number;
@@ -86,7 +84,7 @@ export function useSlashModelArgument({
       setDismissed(null);
     }
   }
-  // Esc hides the list for this exact draft; the submit intercept yields while it holds.
+  // The list stays closed while the dismissal still matches this draft.
   const isDismissed = dismissed?.text === text && dismissed.draftKey === draftKey;
   // No matching row closes the list, so arrows reach the editor and Enter sends as typed.
   const open = filter !== null && ranked.length > 0 && !isDismissed;
@@ -109,12 +107,12 @@ export function useSlashModelArgument({
   };
 
   const move = (by: number) => {
-    const count = ranked.length;
-    if (count === 0) return;
-    let next = (index + by + count) % count;
     // From no highlight, ↓ starts at the top and ↑ at the bottom.
-    if (index < 0) next = by > 0 ? 0 : count - 1;
-    setHighlight({ key: rowsKey, index: next });
+    if (index < 0) {
+      setHighlight({ key: rowsKey, index: by > 0 ? 0 : ranked.length - 1 });
+      return;
+    }
+    setHighlight({ key: rowsKey, index: (index + by + ranked.length) % ranked.length });
   };
 
   function handleKey(
@@ -122,12 +120,20 @@ export function useSlashModelArgument({
     { shouldPreferSendOverCompletion }: { shouldPreferSendOverCompletion: boolean },
   ): boolean {
     if (!open) return false;
+    // A key the editor or a chord already owns never dismisses or steps the list.
+    if (
+      event.defaultPrevented ||
+      event.metaKey === true ||
+      event.altKey === true ||
+      event.shiftKey === true
+    ) {
+      return false;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       setDismissed({ text, draftKey });
       return true;
     }
-    if (event.metaKey === true || event.altKey === true || event.shiftKey === true) return false;
     // Ctrl-N/Ctrl-P step the list; other chords, modified arrows included, reach the editor.
     const step = event.ctrlKey === true ? readlineListStep(event) : null;
     if (step !== null) {
@@ -169,7 +175,6 @@ export function useSlashModelArgument({
 
   return {
     open,
-    dismissed: isDismissed,
     rows: ranked,
     index,
     handleKey,

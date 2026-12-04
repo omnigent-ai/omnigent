@@ -34,6 +34,12 @@ describe("slashModelFilter", () => {
     expect(slashModelFilter("/effort high", 12)).toBeNull();
   });
 
+  it("leaves command and skill tokens to command completion", () => {
+    expect(slashModelFilter("/model /", 8)).toBeNull();
+    expect(slashModelFilter("/model /mcp", 11)).toBeNull();
+    expect(slashModelFilter("/model $review", 14)).toBeNull();
+  });
+
   it("stays closed when the caret is not collapsed at the end", () => {
     expect(slashModelFilter("/model op", 7)).toBeNull();
     expect(slashModelFilter("/model opus", 6)).toBeNull();
@@ -145,10 +151,6 @@ describe("rankModelArgumentRows", () => {
     ]);
   });
 
-  it("ranks exact id over exact label over id prefix over label prefix over substring", () => {
-    expect(values(rankModelArgumentRows(rows, "opus"))).toEqual(["opus", "claude-opus-4-8"]);
-  });
-
   it("ranks an id prefix ahead of a substring and stays stable within a tier", () => {
     expect(values(rankModelArgumentRows(rows, "s"))).toEqual([
       "sonnet",
@@ -159,16 +161,24 @@ describe("rankModelArgumentRows", () => {
     expect(values(rankModelArgumentRows(rows, "so"))).toEqual(["sonnet"]);
   });
 
-  it("ranks an id prefix over a label prefix over a substring when they compete", () => {
+  it("ranks all five tiers: exact id, exact label, id prefix, label prefix, substring", () => {
     const competing = modelArgumentRows(
       [
-        option("copilot", { displayName: "Copilot" }),
-        option("x-ray", { displayName: "Opal" }),
-        option("opus"),
+        option("copilot", { displayName: "Stop" }),
+        option("zed", { displayName: "Opal" }),
+        option("x-op", { displayName: "OP" }),
+        option("opal", { displayName: "Zed" }),
+        option("op"),
       ],
       { current: null, offersDefault: false },
     );
-    expect(values(rankModelArgumentRows(competing, "op"))).toEqual(["opus", "x-ray", "copilot"]);
+    expect(values(rankModelArgumentRows(competing, "op"))).toEqual([
+      "op",
+      "x-op",
+      "opal",
+      "zed",
+      "copilot",
+    ]);
   });
 
   it("matches case-insensitively", () => {
