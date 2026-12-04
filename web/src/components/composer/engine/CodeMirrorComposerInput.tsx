@@ -773,7 +773,8 @@ function CodeMirrorComposer({
     if (!host) return;
     const event = (): ComposerInputEvent => ({ currentTarget: surfaceRef.current! });
     // Returning false lets CodeMirror's own copy/cut still write the clipboard.
-    const recordCopy = (_event: Event, editor: EditorView) => {
+    const recordCopy = (copyEvent: Event, editor: EditorView) => {
+      if (!editor.contentDOM.contains(copyEvent.target as Node)) return false;
       const { main } = editor.state.selection;
       const single = !main.empty ? { from: main.from, to: main.to } : null;
       latest.current.mentionCopy?.recordCopy(editor.state.doc.toString(), single);
@@ -816,7 +817,8 @@ function CodeMirrorComposer({
               },
               copy: recordCopy,
               cut: recordCopy,
-              paste(pasteEvent) {
+              paste(pasteEvent, editor) {
+                if (!editor.contentDOM.contains(pasteEvent.target as Node)) return false;
                 if (!pasteEvent.clipboardData) return false;
                 // Returning true claims the paste, which keeps CodeMirror's own insert from running.
                 if (

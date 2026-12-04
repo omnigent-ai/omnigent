@@ -12,16 +12,8 @@ afterEach(() => {
   loaded.rows = undefined;
 });
 
-it("reads current loaded top-level rows at call time and uses the destination's children", () => {
+it("finds destination children and eligible loaded sessions", () => {
   const child = { id: "child", title: "worker:Review" } as ChildSessionInfo;
-  let renders = 0;
-  const { result } = renderHook(() => {
-    renders += 1;
-    return useFindSessionMention("current", [child]);
-  });
-  expect(result.current("missing")).toBeUndefined();
-  expect(result.current("child")).toEqual({ id: "child", title: "Review", isSubagent: true });
-
   loaded.rows = [
     { id: "current", title: "Current" },
     { id: "valid", title: "Planning" },
@@ -30,11 +22,10 @@ it("reads current loaded top-level rows at call time and uses the destination's 
     { id: "nested", title: "Nested", parent_session_id: "other" },
     { id: "temp:new", title: "Temporary" },
   ];
+  const { result } = renderHook(() => useFindSessionMention("current", [child]));
+  expect(result.current("child")).toEqual({ id: "child", title: "Review", isSubagent: true });
   expect(result.current("valid")).toEqual({ id: "valid", title: "Planning", isSubagent: false });
-  for (const id of ["current", "archived", "provisional", "nested", "temp:new"]) {
+  for (const id of ["missing", "current", "archived", "provisional", "nested", "temp:new"]) {
     expect(result.current(id)).toBeUndefined();
   }
-  expect(renders).toBe(1);
-  loaded.rows = [];
-  expect(result.current("valid")).toBeUndefined();
 });

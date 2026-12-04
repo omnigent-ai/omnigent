@@ -56,10 +56,7 @@ export interface ComposerPasteEvent {
 
 /** Mention chips across copy and paste, for an input whose engine can record a copy. */
 export interface MentionCopyCapability {
-  /**
-   * Remember the chips of `draft`'s range, or clear the record when the copy isn't a single
-   * non-empty range (null) or has nothing to restore.
-   */
+  /** Record eligible chips in the selected range; window copy/cut clears earlier records. */
   recordCopy: (draft: string, range: { from: number; to: number } | null) => void;
   /** Restore the remembered chips into `target` when the pasted text matches; false leaves the paste plain. */
   restorePaste: (clipboardData: DataTransfer, target: ComposerTextTarget) => boolean;

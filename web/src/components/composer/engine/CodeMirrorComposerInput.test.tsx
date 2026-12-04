@@ -200,6 +200,38 @@ describe("CodeMirrorComposerInput", () => {
   }
   const clipboard = () => ({ getData: () => "@readme.md", files: [], items: [], types: [] });
 
+  it("leaves find-field copy, cut and paste to the field", () => {
+    const mentionCopy = capability(true);
+    const onPaste = vi.fn();
+    const { content, container, target } = mount({
+      value: "Read @readme.md",
+      mentionCopy,
+      onPaste,
+    });
+    const editor = EditorView.findFromDOM(content)!;
+    act(() => target().setSelectionRange(5, 15));
+    fireEvent.keyDown(content, { key: "f", code: "KeyF", ctrlKey: true });
+    const field = container.querySelector<HTMLInputElement>(".cm-composer-find-field")!;
+    expect(editor.dom.contains(field)).toBe(true);
+    expect(editor.contentDOM.contains(field)).toBe(false);
+    const clipboardData = { ...clipboard(), setData: vi.fn(), clearData: vi.fn() };
+
+    fireEvent.copy(content, { clipboardData });
+    fireEvent.paste(content, { clipboardData });
+    expect(mentionCopy.recordCopy).toHaveBeenCalledOnce();
+    expect(mentionCopy.restorePaste).toHaveBeenCalledOnce();
+    mentionCopy.recordCopy.mockClear();
+    mentionCopy.restorePaste.mockClear();
+
+    expect(fireEvent.copy(field, { clipboardData })).toBe(true);
+    expect(fireEvent.cut(field, { clipboardData })).toBe(true);
+    expect(fireEvent.paste(field, { clipboardData })).toBe(true);
+    expect(mentionCopy.recordCopy).not.toHaveBeenCalled();
+    expect(mentionCopy.restorePaste).not.toHaveBeenCalled();
+    expect(onPaste).not.toHaveBeenCalled();
+    expect(target().value).toBe("Read @readme.md");
+  });
+
   it("records a copied slice, and leaves the editor's own copy to write the clipboard", () => {
     const mentionCopy = capability(false);
     const { content, target } = mount({ value: "Read @readme.md now", mentionCopy });
@@ -232,7 +264,7 @@ describe("CodeMirrorComposerInput", () => {
     expect(target().value).toBe("Read  now");
   });
 
-  it("clears the record for an empty selection, which copies the whole line", () => {
+  it("passes a null range when the selection is empty", () => {
     const mentionCopy = capability(false);
     const { content, target } = mount({ value: "Read @readme.md now", mentionCopy });
     act(() => target().focus());

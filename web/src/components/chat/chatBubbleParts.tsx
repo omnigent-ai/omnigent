@@ -1427,8 +1427,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
               <MessageContent
                 data-testid="user-message-content"
                 className={flashing ? "animate-message-highlight" : undefined}
-                // Copying a sent message's pills lets a paste into a composer bring them back.
-                // Another session's message is not the user's own, so it records nothing.
+                // Agent-sent messages don't record; pasted session chips must match the destination's @ menu.
                 onCopy={
                   origin ? undefined : (event) => recordTranscriptMentionCopy(event.currentTarget)
                 }
