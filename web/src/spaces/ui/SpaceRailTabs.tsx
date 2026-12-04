@@ -539,8 +539,10 @@ export function useSpaceRailTabState(
     if (!tabs.some((tab) => tab.key === requested.key)) return undefined;
     if (attemptsRef.current.request !== requested)
       attemptsRef.current = { request: requested, count: 0, maximized: false };
-    // Full screen is asked for once: leaving it afterwards is the viewer's choice.
-    if (maximized || chosen.fullScreen) attemptsRef.current.maximized = true;
+    // Full screen is asked for once: leaving it afterwards is the viewer's choice. A phone
+    // reads only its sheet, since the desktop panel's maximized state can outlive it.
+    if (mobile ? chosen.fullScreen : maximized || chosen.fullScreen)
+      attemptsRef.current.maximized = true;
     const onTab = chosen.conversationId === conversationId && chosen.key === requested.key;
     // A phone shows a requested space over the session, its only way to show one. Once the
     // sheet has covered the session for this request, closing it is the viewer's choice too.

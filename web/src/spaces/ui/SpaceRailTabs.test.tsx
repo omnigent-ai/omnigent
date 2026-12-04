@@ -644,6 +644,34 @@ describe("space tabs in a session's side panel", () => {
     expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/conv_1$/);
   });
 
+  it("opens the sheet again for a fresh request after the viewer closed it on a phone", async () => {
+    const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" />, {
+      path: "/c/conv_1",
+    });
+    await screen.findByRole("tab", { name: "Board" });
+    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+
+    rerender(<Rail conversationId="conv_1" mobile />);
+    const drawer = await screen.findByTestId("space-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
+    expect(drawer).toHaveAttribute("data-state", "closed");
+    // Closing the sheet does not reopen it, and the URL no longer names the space.
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/conv_1$/),
+    );
+    expect(drawer).toHaveAttribute("data-state", "closed");
+
+    // A fresh request for the same space opens the sheet again and names it in the URL.
+    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    expect(within(drawer).getByText("shows Board")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1"),
+    );
+  });
+
   it("reopens the session composer's sheet from a badge in the phone's space header", async () => {
     renderWithSpaces(<Rail conversationId="conv_1" mobile />);
     await screen.findByRole("tab", { name: "Board" });
