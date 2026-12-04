@@ -1216,6 +1216,12 @@ def register_events_routes(
         return {"admitted": admitted}
 
     @event_router.post(
+        "/sessions/{session_id}/native-user-receipts",
+        include_in_schema=False,
+        status_code=202,
+        response_model=None,
+    )
+    @event_router.post(
         "/sessions/{session_id}/events",
         # Internal event ingestion — hidden from the public API reference.
         include_in_schema=False,
@@ -1240,6 +1246,23 @@ def register_events_routes(
         entries. Messages count as in flight for the whole request, including
         runner launch.
         """
+        if request.url.path.endswith("/native-user-receipts"):
+            data = body.data if isinstance(body, SessionEventInput) else {}
+            item_data = data.get("item_data")
+            if (
+                not isinstance(body, SessionEventInput)
+                or body.type != _EXTERNAL_CONVERSATION_ITEM_TYPE
+                or data.get("item_type") != "message"
+                or not isinstance(item_data, dict)
+                or item_data.get("role") != "user"
+                or item_data.get("is_meta") is True
+                or not input_attributes(data).get("delivery_attempt_id")
+                or not data.get("source_id")
+            ):
+                raise OmnigentError(
+                    "A native user receipt needs its delivery identity",
+                    code=ErrorCode.INVALID_INPUT,
+                )
         if isinstance(body, list):
             if not body:
                 raise OmnigentError(

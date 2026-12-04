@@ -37,6 +37,7 @@ from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     ManagedStartupInputs,
     StartupInputContext,
+    native_receipt_id,
     wake_startup_worker,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -250,6 +251,8 @@ async def test_saved_input_survives_service_recreation_and_dispatches_once(
         )
         turns = [event for event in forwarded if event.get("type") == "message"]
         assert len(turns) == 1 and _TEXT in json.dumps(turns[0])
+        if native:
+            assert turns[0]["delivery_attempt_id"] == native_receipt_id(entry.id)
         await restarted._deliver(env.app, session_id, entry)
         assert len([event for event in forwarded if event.get("type") == "message"]) == 1
         sent = [
@@ -269,7 +272,20 @@ async def test_saved_input_survives_service_recreation_and_dispatches_once(
             assert not [item for item in snapshot["items"] if item["type"] == "message"]
             assert snapshot["pending_inputs"][0]["pending_id"] == pending_id
             pending_inputs.reset_for_tests()
-            await _simulate_transcript_forwarder_echo(env.client, session_id, _TEXT)
+            receipt = await env.client.post(
+                f"/v1/sessions/{session_id}/native-user-receipts",
+                json={
+                    "type": "external_conversation_item",
+                    "data": {
+                        "item_type": "message",
+                        "item_data": {"role": "user", "content": _INPUT["data"]["content"]},
+                        "response_id": "native_first_turn",
+                        "source_id": "native:first_turn:user",
+                        "delivery_attempt_id": turns[0]["delivery_attempt_id"],
+                    },
+                },
+            )
+            assert receipt.status_code == 202, receipt.text
         snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
         assert len([item for item in snapshot["items"] if item["type"] == "message"]) == 1
         assert snapshot["pending_inputs"] == []

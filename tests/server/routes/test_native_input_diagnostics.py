@@ -2,21 +2,139 @@
 
 import json
 import logging
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
+from uuid import UUID
 
 import pytest
 
 from omnigent.debug_logging import record_to_row
-from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.entities.conversation import MessageData, NewConversationItem, StartupInputOptions
 from omnigent.runtime import pending_inputs, session_stream
+from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._sessions.orchestration import (
     _persist_external_conversation_item,
     _record_native_input_lifecycle,
     _settle_undelivered_native_input,
 )
 from omnigent.server.schemas import SessionEventInput
+from omnigent.server.startup_inputs import (
+    ManagedStartupInputs,
+    native_receipt_id,
+    restore_pending_inputs,
+)
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_startup_options", [False, True])
+@pytest.mark.parametrize("dashed_session_alias", [False, True])
+async def test_native_receipt_keeps_its_identity_after_server_restart(
+    db_uri: str, has_startup_options: bool, dashed_session_alias: bool
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="Receipt", labels={"omnigent.wrapper": "codex-native"})
+    content = [{"type": "input_text", "text": "same input"}]
+    [queued] = store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                data=MessageData(
+                    role="user",
+                    content=content,
+                    startup_options=StartupInputOptions() if has_startup_options else None,
+                ),
+                stable_id="a" * 32,
+                status="in_progress",
+            )
+        ],
+    )
+    service = ManagedStartupInputs(store, HostRegistry())
+    identities: list[str] = []
+
+    async def dispatch(context, session_id, event):
+        assert await context.claim(store, session_id)
+        original = pending_inputs.record(
+            session_id,
+            event.data["content"],
+            stable_id=event.data["stable_id"],
+            delivery_attempt_id=context.delivery_attempt_id,
+        )
+        identities.append(
+            str(
+                pending_inputs.delivery_attributes_for(session_id, original)["delivery_attempt_id"]
+            )
+        )
+        return {"pending_id": original}
+
+    service.dispatch = dispatch
+    try:
+        await service._deliver_scoped(
+            Mock(), str(UUID(conv.id)) if dashed_session_alias else conv.id, queued
+        )
+    finally:
+        await service.shutdown()
+    assert identities == [native_receipt_id(queued.id)]
+    [attempt] = identities
+    pending_inputs.reset_for_tests()
+    await restore_pending_inputs(store, conv.id)
+    newer = pending_inputs.record(conv.id, content, stable_id="b" * 32)
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {"role": "user", "content": content},
+            "response_id": "codex_original",
+            "source_id": "native:original:user",
+            "delivery_attempt_id": attempt,
+        },
+    )
+    for _ in range(2):
+        await _persist_external_conversation_item(conv.id, conv, body, store)
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(conv.id)] == [newer]
+    assert not [item for item in store.list_items(conv.id).data if item.type == "error"]
+    assert store.list_pending_inputs(conv.id) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retired", [False, True])
+@pytest.mark.parametrize("intervening_input", [False, True])
+async def test_late_native_receipt_never_settles_newer_input(
+    db_uri: str, retired: bool, intervening_input: bool
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="Receipt", labels={"omnigent.wrapper": "codex-native"})
+    content = [{"type": "input_text", "text": "same input"}]
+    old = pending_inputs.record(conv.id, content, stable_id="a" * 32)
+    attempt = pending_inputs.delivery_attributes_for(conv.id, old)["delivery_attempt_id"]
+    pending_inputs.mark_interrupted(conv.id, [old])
+    if retired:
+        pending_inputs.resolve(conv.id, old)
+    remaining = []
+    if intervening_input:
+        remaining.append(pending_inputs.record(conv.id, [{"type": "input_text", "text": "other"}]))
+    remaining.append(pending_inputs.record(conv.id, content, stable_id="b" * 32))
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {"role": "user", "content": content},
+            "response_id": "codex_old_turn",
+            "source_id": "native:old_turn:user",
+            "delivery_attempt_id": attempt,
+        },
+    )
+    direct_input = AsyncMock()
+    for _ in range(2):
+        await _persist_external_conversation_item(
+            conv.id, conv, body, store, on_direct_input=direct_input
+        )
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(conv.id)] == remaining
+    [saved] = store.list_items(conv.id).data
+    assert saved.type == "message" and saved.data.content == content
+    direct_input.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,7 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from omnigent.harnesses.codex_native import forwarder as codex_native_forwarder
@@ -14,6 +15,7 @@ from omnigent.harnesses.codex_native.bridge import (
 )
 from omnigent.inner.codex_native_executor import CodexNativeExecutor
 from omnigent.inner.executor import TurnComplete
+from tests._helpers.polling import poll_until_async
 from tests.harnesses.codex_native.session._support import (
     _agent_message_delta_event,
     _agent_message_event,
@@ -562,6 +564,426 @@ def test_forwarder_recovers_missed_user_message_before_assistant(tmp_path: Path)
     assert items[1]["data"]["item_data"]["content"][0]["text"] == "hello from codex"
     # The recovery issued exactly one resume to fetch the user message.
     assert [method for method, _ in fake_client.requests] == ["thread/resume"]
+
+
+@pytest.mark.parametrize(("input_count", "seen_live"), [(1, False), (2, False), (2, True)])
+def test_forwarder_recovers_user_receipts_from_an_unloaded_completed_turn(
+    tmp_path: Path, input_count: int, seen_live: bool
+) -> None:
+    """An unloaded terminal notification must not lose the turn's native user records."""
+    posted: list[dict[str, Any]] = []
+    native_items = [
+        {
+            "type": "userMessage",
+            "id": f"native_user_{index}",
+            "clientId": str(index + 1) * 32,
+            "content": [{"type": "text", "text": f"input {index}"}],
+        }
+        for index in range(input_count)
+    ]
+    fake_client = _FakeCodexAppServerClient(
+        response={
+            "result": {
+                "data": [{"turnId": "turn_123", "item": item} for item in native_items],
+                "nextCursor": None,
+            }
+        }
+    )
+    forwarder_state = codex_native_forwarder._CodexForwarderState(
+        parent_session_id="conv_123",
+        codex_client=fake_client,  # type: ignore[arg-type]
+    )
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
+
+    async def run() -> None:
+        async with _recording_forwarder_client(posted) as client:
+            if seen_live:
+                await codex_native_forwarder._handle_event(
+                    client,
+                    **_forwarder_context(client, tmp_path),
+                    event={
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "thread_123",
+                            "turnId": "turn_123",
+                            "item": native_items[0],
+                        },
+                    },
+                    expected_thread_id="thread_123",
+                    forwarder_state=forwarder_state,
+                )
+            await codex_native_forwarder._handle_event(
+                client,
+                **_forwarder_context(client, tmp_path),
+                event={
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "thread_123",
+                        "turn": {
+                            "id": "turn_123",
+                            "status": "completed",
+                            "items": [],
+                            "itemsView": "notLoaded",
+                        },
+                    },
+                },
+                expected_thread_id="thread_123",
+                codex_client=fake_client,  # type: ignore[arg-type]
+                forwarder_state=forwarder_state,
+            )
+
+    asyncio.run(run())
+
+    receipts = [item for item in posted if item["type"] == "external_conversation_item"]
+    assert [item["data"]["item_data"]["content"][0]["text"] for item in receipts] == [
+        f"input {index}" for index in range(input_count)
+    ]
+    assert [item["data"]["delivery_attempt_id"] for item in receipts] == [
+        item["clientId"] for item in native_items
+    ]
+    assert all(item["data"]["response_id"] == "codex_turn_123" for item in receipts)
+    assert posted.index(receipts[-1]) < next(
+        index
+        for index, item in enumerate(posted)
+        if item["type"] == "external_session_status" and item["data"]["status"] == "idle"
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "complete",
+        "read_failed",
+        "read_timeout",
+        "binding_changed",
+        "page_limit",
+        "repeated_cursor",
+        "continued_snapshot",
+        "wrong_turn",
+    ],
+)
+def test_terminal_receipt_snapshot_finishes_before_posting(
+    tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(codex_native_forwarder, "_TERMINAL_RECEIPT_RECOVERY_TIMEOUT_SECONDS", 0.05)
+    posted: list[dict[str, Any]] = []
+    native_items = [
+        {
+            "type": "userMessage",
+            "id": f"native_{index}",
+            "clientId": str(index + 1) * 32,
+            "content": [{"type": "text", "text": f"input {index}"}],
+        }
+        for index in range(2)
+    ]
+
+    class PagedClient(_FakeCodexAppServerClient):
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            self.requests.append((method, params))
+            if method != "thread/items/list":
+                return {"result": {}}
+            assert not [
+                event for event in posted if event["type"] == "external_conversation_item"
+            ], "No receipt may escape an incomplete snapshot"
+            assert params["threadId"] == "thread_123" and params["turnId"] == "turn_123"
+            assert params["sortDirection"] == "asc"
+            page = sum(method == "thread/items/list" for method, _ in self.requests)
+            if page == 1:
+                return {
+                    "result": {
+                        "data": [{"turnId": "turn_123", "item": native_items[0]}],
+                        "nextCursor": "next",
+                    }
+                }
+            if case == "read_failed":
+                raise RuntimeError("history unavailable")
+            if case == "read_timeout":
+                await asyncio.Event().wait()
+            if case == "binding_changed":
+                _write_forwarder_bridge(tmp_path, active_turn_id=None, session_id="replacement")
+            if case == "wrong_turn":
+                return {"result": {"data": [{"turnId": "other", "item": native_items[1]}]}}
+            next_cursor = (
+                f"next-{page}"
+                if case == "page_limit" or (case == "continued_snapshot" and page < 5)
+                else "next"
+                if case == "repeated_cursor"
+                else None
+            )
+            return {
+                "result": {
+                    "data": [{"turnId": "turn_123", "item": item} for item in native_items],
+                    "nextCursor": next_cursor,
+                }
+            }
+
+    fake_client = PagedClient()
+    state = codex_native_forwarder._CodexForwarderState(
+        parent_session_id="conv_123", codex_client=fake_client
+    )  # type: ignore[arg-type]
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
+
+    async def run() -> None:
+        async with _recording_forwarder_client(posted) as client:
+            await codex_native_forwarder._handle_event(
+                client,
+                **_forwarder_context(client, tmp_path),
+                event={
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "thread_123",
+                        "turn": {
+                            "id": "turn_123",
+                            "status": "completed",
+                            "items": [],
+                            "itemsView": "notLoaded",
+                        },
+                    },
+                },
+                expected_thread_id="thread_123",
+                codex_client=fake_client,
+                forwarder_state=state,  # type: ignore[arg-type]
+            )
+            if case == "continued_snapshot":
+                assert not [
+                    item for item in posted if item["type"] == "external_conversation_item"
+                ]
+                worker = asyncio.create_task(
+                    codex_native_forwarder._continue_terminal_receipt_recovery(
+                        client, fake_client, bridge_dir=tmp_path, forwarder_state=state
+                    )
+                )
+                try:
+                    await poll_until_async(lambda: not state.pending_receipt_turns, timeout_s=1)
+                finally:
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(run())
+    receipts = [item for item in posted if item["type"] == "external_conversation_item"]
+    assert [item["data"]["item_data"]["content"][0]["text"] for item in receipts] == (
+        ["input 0", "input 1"] if case in {"complete", "continued_snapshot"} else []
+    )
+    assert sum(method == "thread/items/list" for method, _ in fake_client.requests) <= (
+        5 if case == "continued_snapshot" else 4
+    )
+    assert [
+        item["data"]["status"] for item in posted if item["type"] == "external_session_status"
+    ] == ["idle"]
+
+
+@pytest.mark.parametrize("native_status", ["completed", "failed", "interrupted"])
+@pytest.mark.parametrize("has_receipt", [False, True])
+def test_terminal_receipt_recovery_preserves_the_native_outcome(
+    tmp_path: Path, native_status: str, has_receipt: bool
+) -> None:
+    posted: list[dict[str, Any]] = []
+    item = {
+        "type": "userMessage",
+        "id": "native_user",
+        "clientId": "a" * 32,
+        "content": [{"type": "text", "text": "input"}],
+    }
+    fake_client = _FakeCodexAppServerClient(
+        response={
+            "result": {
+                "data": [{"turnId": "turn_123", "item": item}] if has_receipt else [],
+                "nextCursor": None,
+            }
+        }
+    )
+    state = codex_native_forwarder._CodexForwarderState(
+        parent_session_id="conv_123", codex_client=fake_client
+    )  # type: ignore[arg-type]
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
+
+    async def run() -> None:
+        async with _recording_forwarder_client(posted) as client:
+            await codex_native_forwarder._handle_event(
+                client,
+                **_forwarder_context(client, tmp_path),
+                event={
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "thread_123",
+                        "turn": {
+                            "id": "turn_123",
+                            "status": native_status,
+                            "items": [],
+                            "itemsView": "notLoaded",
+                        },
+                    },
+                },
+                expected_thread_id="thread_123",
+                codex_client=fake_client,
+                forwarder_state=state,  # type: ignore[arg-type]
+            )
+
+    asyncio.run(run())
+    receipts = [event for event in posted if event["type"] == "external_conversation_item"]
+    assert len(receipts) == int(has_receipt)
+    statuses = [
+        event["data"]["status"] for event in posted if event["type"] == "external_session_status"
+    ]
+    assert statuses == ["failed" if native_status == "failed" else "idle"]
+    assert any(event["type"] == "external_session_interrupted" for event in posted) == (
+        native_status == "interrupted"
+    )
+
+
+@pytest.mark.parametrize("later_receipt", ["live", "hydrated"])
+def test_older_unavailable_receipt_is_recovered_before_a_later_turn(
+    tmp_path: Path, later_receipt: str
+) -> None:
+    posted: list[dict[str, Any]] = []
+    native_items = {
+        turn: {
+            "type": "userMessage",
+            "id": f"native_{turn}",
+            "clientId": str(index + 1) * 32,
+            "content": [{"type": "text", "text": turn}],
+        }
+        for index, turn in enumerate(("turn_old", "turn_new"))
+    }
+
+    class HistoryClient(_FakeCodexAppServerClient):
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            self.requests.append((method, params))
+            if method != "thread/items/list":
+                return {"result": {}}
+            target = params["turnId"]
+            count = sum(m == method and p["turnId"] == target for m, p in self.requests)
+            if target == "turn_old" and count == 1:
+                raise RuntimeError("temporarily unreadable native history")
+            return {
+                "result": {
+                    "data": [{"turnId": target, "item": native_items[target]}],
+                    "nextCursor": None,
+                }
+            }
+
+    native = HistoryClient()
+    state = codex_native_forwarder._CodexForwarderState(
+        parent_session_id="conv_123", codex_client=native
+    )  # type: ignore[arg-type]
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_old")
+
+    async def run() -> None:
+        async with _recording_forwarder_client(posted) as client:
+
+            async def completed(turn_id: str) -> None:
+                await codex_native_forwarder._handle_event(
+                    client,
+                    **_forwarder_context(client, tmp_path),
+                    event={
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thread_123",
+                            "turn": {
+                                "id": turn_id,
+                                "status": "completed",
+                                "items": [],
+                                "itemsView": "notLoaded",
+                            },
+                        },
+                    },
+                    expected_thread_id="thread_123",
+                    codex_client=native,
+                    forwarder_state=state,  # type: ignore[arg-type]
+                )
+
+            await completed("turn_old")
+            assert not [event for event in posted if event["type"] == "external_conversation_item"]
+            assert list(state.pending_receipt_turns["thread_123"]) == ["turn_old"]
+            _write_forwarder_bridge(tmp_path, active_turn_id="turn_new")
+            if later_receipt == "hydrated":
+                await completed("turn_new")
+            else:
+                await codex_native_forwarder._handle_event(
+                    client,
+                    **_forwarder_context(client, tmp_path),
+                    event={
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "thread_123",
+                            "turnId": "turn_new",
+                            "item": native_items["turn_new"],
+                        },
+                    },
+                    expected_thread_id="thread_123",
+                    forwarder_state=state,
+                )
+
+    asyncio.run(run())
+    receipts = [event for event in posted if event["type"] == "external_conversation_item"]
+    assert [event["data"]["response_id"] for event in receipts] == [
+        "codex_turn_old",
+        "codex_turn_new",
+    ]
+    assert [event["data"]["delivery_attempt_id"] for event in receipts] == ["1" * 32, "2" * 32]
+    assert state.pending_receipt_turns == {}
+
+
+def test_recovered_receipt_requires_server_identity_support(tmp_path: Path) -> None:
+    posted: list[dict[str, Any]] = []
+    paths: list[str] = []
+    server_supports_identity = False
+    item = {
+        "type": "userMessage",
+        "id": "native_user",
+        "clientId": "a" * 32,
+        "content": [{"type": "text", "text": "input"}],
+    }
+    fake_client = _FakeCodexAppServerClient(
+        response={"result": {"data": [{"turnId": "turn_123", "item": item}], "nextCursor": None}}
+    )
+    state = codex_native_forwarder._CodexForwarderState(
+        parent_session_id="conv_123", codex_client=fake_client
+    )  # type: ignore[arg-type]
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        paths.append(request.url.path)
+        if request.url.path.endswith("/native-user-receipts") and not server_supports_identity:
+            return httpx.Response(404)
+        posted.append(json.loads(request.content))
+        return httpx.Response(202, json={"queued": False})
+
+    async def run() -> None:
+        nonlocal server_supports_identity
+        async with httpx.AsyncClient(
+            base_url="http://127.0.0.1", transport=httpx.MockTransport(handler)
+        ) as client:
+            event = {
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "thread_123",
+                    "turn": {
+                        "id": "turn_123",
+                        "status": "completed",
+                        "items": [],
+                        "itemsView": "notLoaded",
+                    },
+                },
+            }
+            for support in (False, True):
+                server_supports_identity = support
+                await codex_native_forwarder._handle_event(
+                    client,
+                    **_forwarder_context(client, tmp_path),
+                    event=event,
+                    expected_thread_id="thread_123",
+                    codex_client=fake_client,
+                    forwarder_state=state,  # type: ignore[arg-type]
+                )
+                assert len(
+                    [p for p in posted if p["type"] == "external_conversation_item"]
+                ) == int(support)
+
+    asyncio.run(run())
+    assert sum(path.endswith("/native-user-receipts") for path in paths) == 2
 
 
 def test_forwarder_skips_user_recovery_when_user_seen_live(tmp_path: Path) -> None:

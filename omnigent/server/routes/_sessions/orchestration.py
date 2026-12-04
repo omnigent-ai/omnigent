@@ -3679,6 +3679,14 @@ async def _persist_external_conversation_item_unlocked(
     skipped_pending: list[pending_inputs.DrainedInput] = []
     uncertain_pending: list[pending_inputs.DrainedInput] = []
     held_older: list[pending_inputs.DrainedInput] = []
+    delivery_attempt_id = body.data.get("delivery_attempt_id")
+    if delivery_attempt_id is not None:
+        if input_attributes({"delivery_attempt_id": delivery_attempt_id}).get(
+            "delivery_attempt_id"
+        ) != delivery_attempt_id or not isinstance(delivery_attempt_id, str):
+            raise OmnigentError(
+                "Invalid native input receipt identity", code=ErrorCode.INVALID_INPUT
+            )
     if drains_pending_inputs and item.type == "message" and isinstance(item.data, MessageData):
         # Match the mirror to its entry by text: a pasted message the TUI never
         # recorded leaves a stale head entry, and draining by position would
@@ -3693,6 +3701,7 @@ async def _persist_external_conversation_item_unlocked(
             text,
             hold=True,
             claude_commands=native_agent is not None and native_agent.harness == "claude-native",
+            delivery_attempt_id=delivery_attempt_id,
         )
         drained = matched.matched
         match_method = matched.match_method
@@ -3713,7 +3722,12 @@ async def _persist_external_conversation_item_unlocked(
             # message would brand everything queued in between undelivered.
             # Leave the older entries queued for a later mirror instead.
             held_older = [*matched.skipped, *matched.uncertain]
-        if drained is None and not agent_message_candidate and not _is_kiro_native_session(conv):
+        if (
+            drained is None
+            and delivery_attempt_id is None
+            and not agent_message_candidate
+            and not _is_kiro_native_session(conv)
+        ):
             drained = pending_inputs.resolve_oldest(session_id, hold=True)
             if drained is not None:
                 match_method = "fifo_fallback"
@@ -3836,6 +3850,7 @@ async def _persist_external_conversation_item_unlocked(
         on_direct_input is not None
         and drains_pending_inputs
         and drained is None
+        and delivery_attempt_id is None
         and body.data.get("agent_message_candidate") is not True
     ):
         try:
@@ -9735,6 +9750,9 @@ async def _dispatch_session_event_to_runner_impl(
                 stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
                 origin=message_origin,
+                delivery_attempt_id=(
+                    startup_input.delivery_attempt_id if startup_input is not None else None
+                ),
             )
             if queues_message
             else None

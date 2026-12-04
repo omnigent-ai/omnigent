@@ -355,6 +355,42 @@ def test_resolve_matching_text_skips_older_unmatched_entries() -> None:
     assert pending_inputs.snapshot_for("conv_a") == []
 
 
+@pytest.mark.parametrize("retired", [False, True])
+def test_native_receipt_identity_does_not_take_a_newer_identical_input(retired: bool) -> None:
+    old = pending_inputs.record("conv_a", [_text_block("same input")])
+    attempt = pending_inputs.delivery_attributes_for("conv_a", old)["delivery_attempt_id"]
+    pending_inputs.mark_interrupted("conv_a", [old])
+    if retired:
+        pending_inputs.resolve("conv_a", old)
+    newer = pending_inputs.record("conv_a", [_text_block("same input")])
+
+    matched = pending_inputs.resolve_matching_text(
+        "conv_a", "same input", delivery_attempt_id=str(attempt)
+    )
+
+    assert (matched.matched.pending_id if matched.matched else None) == (None if retired else old)
+    assert matched.skipped == []
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")] == [newer]
+
+
+def test_native_receipt_identity_keeps_real_older_missing_inputs_observable() -> None:
+    older = pending_inputs.record("conv_a", [_text_block("not delivered")])
+    target = pending_inputs.record("conv_a", [_text_block("original formatting")])
+    attempt = pending_inputs.delivery_attributes_for("conv_a", target)["delivery_attempt_id"]
+    matched = pending_inputs.resolve_matching_text(
+        "conv_a", "native formatting", hold=True, delivery_attempt_id=str(attempt)
+    )
+    assert matched.matched is not None and matched.matched.pending_id == target
+    assert [entry.pending_id for entry in matched.skipped] == [older]
+    assert matched.match_method == "delivery_attempt_id"
+    for entry in [*matched.skipped, matched.matched]:
+        pending_inputs.restore("conv_a", entry)
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")] == [
+        older,
+        target,
+    ]
+
+
 def test_resolve_matching_text_leaves_entries_when_no_text_matches() -> None:
     """A direct Kiro TUI prompt must not consume unrelated web pending entries."""
     first = pending_inputs.record("conv_a", [_text_block("web input")])
