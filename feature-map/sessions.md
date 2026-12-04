@@ -1067,6 +1067,9 @@ the header's Open sidebar button or, in the iOS app, a right swipe from the
 left edge. Swipe left on the drawer or the dimmed chat strip beside it; past a
 third of the drawer's width or after a quick flick it closes on the current
 chat, otherwise it springs back. Settings and desktop widths don't use it.
+On a wide phone (an unfolded foldable, or landscape), the sidebar docks beside
+the chat; drag its right edge by finger or mouse to resize it. Dragging the edge
+on past the minimum width closes it, and it reopens at its earlier width.
 
 **Databricks Sandbox and Arclet sessions:** Fork is enabled in the header,
 sidebar menus, and message actions, and offers the same destinations as any
