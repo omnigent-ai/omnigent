@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import shutil
@@ -10,6 +11,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
 import omnigent.inner.terminal as terminal_mod
@@ -119,63 +121,68 @@ def test_sweep_only_kills_real_tmux_with_proven_dead_owner(
         namespace = "local-ns" if ownership == "dead_local" else "foreign"
         record += f"pid_ns={namespace}\nboot=local-boot\n"
     (directory / "owner.pid").write_text(record)
+    socket = directory / "tmux.sock"
     if ownership == "dead_long_home":
         home = tmp_path / ("account-" + "a" * 80)
         home.mkdir(mode=0o700)
         monkeypatch.setattr("pwd.getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(home)))
-        # The creator exits with its directory FD; the reaper needs its own alias.
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import os, pwd, subprocess, sys; "
-                "from pathlib import Path; from types import SimpleNamespace; "
-                "from omnigent.inner.terminal import _terminal_socket_path; "
-                "from omnigent.native.owner_claim import write_owner_claim; "
-                "pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir=sys.argv[1]); "
-                "directory = Path(sys.argv[2]); write_owner_claim(directory); "
-                "socket = _terminal_socket_path(directory, reserve=True); "
-                "subprocess.run(['tmux', '-S', str(socket), '-f', os.devnull, "
-                "'new-session', '-d', '-s', 'main', 'sleep 60'], check=True, timeout=10)",
-                str(home),
-                str(directory),
-            ],
+        socket = terminal_mod._terminal_socket_path(directory, reserve=True)
+    base = ["tmux", "-S", str(socket), "-f", os.devnull]
+    server: psutil.Process | None = None
+    try:
+        if ownership == "dead_long_home":
+            # The creator exits with its directory FD; the reaper needs its own alias.
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, pwd, subprocess, sys; "
+                    "from pathlib import Path; from types import SimpleNamespace; "
+                    "from omnigent.inner.terminal import _terminal_socket_path; "
+                    "from omnigent.native.owner_claim import write_owner_claim; "
+                    "pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir=sys.argv[1]); "
+                    "directory = Path(sys.argv[2]); write_owner_claim(directory); "
+                    "socket = _terminal_socket_path(directory, reserve=True); "
+                    "subprocess.run(['tmux', '-S', str(socket), '-f', os.devnull, "
+                    "'new-session', '-d', '-s', 'main', 'sleep 60'], check=True, timeout=10)",
+                    str(home),
+                    str(directory),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=15,
+            )
+        else:
+            subprocess.run(
+                [*base, "new-session", "-d", "-s", "main", "sleep 60"],
+                check=True,
+                capture_output=True,
+                timeout=10,
+            )
+            monkeypatch.setattr(owner_claim, "current_pid_namespace", lambda: "local-ns")
+            monkeypatch.setattr(owner_claim, "current_boot_id", lambda: "local-boot")
+        pid = subprocess.run(
+            [*base, "display-message", "-p", "#{pid}"],
             check=True,
             capture_output=True,
-            timeout=15,
-        )
-        socket = terminal_mod._terminal_socket_path(directory)
-        assert socket.is_socket()
-        assert len(os.fsencode(socket.resolve())) > 107
-    else:
-        socket = directory / "tmux.sock"
-        subprocess.run(
-            [
-                "tmux",
-                "-S",
-                str(socket),
-                "-f",
-                os.devnull,
-                "new-session",
-                "-d",
-                "-s",
-                "main",
-                "sleep 60",
-            ],
-            check=True,
-            capture_output=True,
+            text=True,
             timeout=10,
         )
-        monkeypatch.setattr(owner_claim, "current_pid_namespace", lambda: "local-ns")
-        monkeypatch.setattr(owner_claim, "current_boot_id", lambda: "local-boot")
-    base = ["tmux", "-S", str(socket), "-f", os.devnull]
-    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: tmp_path)
-    monkeypatch.setattr(terminal_mod, "_process_alive", lambda pid: False)
-    should_reap = ownership in {"dead_local", "dead_long_home"}
-    try:
+        server = psutil.Process(int(pid.stdout.strip()))
+        if ownership == "dead_long_home":
+            assert socket.is_socket()
+            assert len(os.fsencode(socket.resolve())) > 107
+        monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: tmp_path)
+        monkeypatch.setattr(terminal_mod, "_process_alive", lambda pid: False)
+        should_reap = ownership in {"dead_local", "dead_long_home"}
         assert terminal_mod.reap_orphaned_terminals() == int(should_reap)
         assert socket.exists() is not should_reap
         assert directory.exists() is not should_reap
+        if should_reap:
+            # Socket deletion alone does not prove the detached server exited.
+            server.wait(timeout=5)
+        else:
+            assert server.is_running()
         result = subprocess.run(
             [*base, "has-session", "-t", "main"],
             check=False,
@@ -185,3 +192,7 @@ def test_sweep_only_kills_real_tmux_with_proven_dead_owner(
         assert (result.returncode == 0) is not should_reap
     finally:
         subprocess.run([*base, "kill-server"], check=False, capture_output=True, timeout=10)
+        if server is not None:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                server.kill()
+                server.wait(timeout=5)
