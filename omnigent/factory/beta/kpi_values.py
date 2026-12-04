@@ -6,7 +6,9 @@ is split by its ticket activity that day, then by links overlapping that day.
 Current session role labels attribute whole root trees; historical role changes,
 helper creators and side-chat ancestry are not reconstructed.
 Unreadable or unsupported beta records are skipped and counted. Source caps and
-cipher outages still fail the read.
+cipher outages still fail the read. Ticket calculations and nonempty attribution
+read lifetime histories, capped at 10,000 events across the project even for a
+one-day window. Exceeding that cap refuses the whole request without partial totals.
 """
 
 import asyncio
@@ -124,14 +126,22 @@ def _partial(skipped: Counter[str]) -> dict[str, Any]:
 
 
 def _tickets(
-    runtime: "FactoryRuntime", project: str, skipped: Counter[str]
+    runtime: "FactoryRuntime",
+    project: str,
+    skipped: Counter[str],
+    *,
+    tickets: list[Any] | None = None,
 ) -> tuple[list[Any], dict[str, list[Any]], list[Any]]:
-    tickets = _pages(
-        runtime.tickets.list_tickets,
-        SOURCE_MAX,
-        skipped=skipped,
-        source="tickets",
-        project_id=project,
+    tickets = (
+        tickets
+        if tickets is not None
+        else _pages(
+            runtime.tickets.list_tickets,
+            SOURCE_MAX,
+            skipped=skipped,
+            source="tickets",
+            project_id=project,
+        )
     )
     histories, links = {}, []
     remaining, remaining_links = EVENT_MAX, SOURCE_MAX
@@ -354,6 +364,8 @@ def values(
     first, last = today - days, today - 1
     earliest = min(first, today - TREND_DAYS)
     definitions = kpis.current(runtime, project, identity_id=identity_id)
+    if definitions.get("readable") is False:
+        skipped["role_kpi_rev" if identity_id is not None else "kpi_rev"] += 1
     parsed = [ProjectKpi.model_validate(item) for item in definitions["kpis"]]
     wanted = {kpi.metric for kpi in parsed}
     series: dict[str, list[tuple[int, str, float | None]]] = {}
@@ -361,6 +373,7 @@ def values(
     measurable = wanted - reasons.keys() - {"none"}
     role_tickets: set[str] | None = None
     role_sessions: set[str] | None = None
+    tickets = None
     if identity_id is not None:
         role = runtime.identities.get_identity(project, identity_id)
         if role is None:
@@ -382,7 +395,7 @@ def values(
             )
         }
     if measurable & TICKET_METRICS:
-        tickets, events, _ = _tickets(runtime, project, skipped)
+        tickets, events, _ = _tickets(runtime, project, skipped, tickets=tickets)
         if role_tickets is not None:
             tickets = [ticket for ticket in tickets if ticket.id in role_tickets]
         series.update(_ticket_series(runtime, project, tickets, events, skipped))
@@ -420,14 +433,23 @@ def values(
             ):
                 refresh = {**refresh, "complete": False}
                 reasons["merged_prs"] = "The merged PR snapshot changed while it was being read."
+            # Validate before collecting IDs: malformed persisted identifiers must
+            # never reach the conversation store's UUID binding.
+            validated = []
+            for doc in merged:
+                payload = pr_metrics._merged_pr(doc)
+                if payload is None:
+                    skipped["merged_prs"] += 1
+                else:
+                    validated.append((doc.key, payload))
             if identity_id is not None:
                 sessions = _sessions(
                     runtime,
                     project,
                     {
-                        doc.payload["session_id"]
-                        for doc in merged
-                        if isinstance(doc.payload.get("session_id"), str)
+                        payload["session_id"]
+                        for _, payload in validated
+                        if payload["session_id"] is not None
                     },
                 )
                 role_sessions = (role_sessions or set()) | {
@@ -435,26 +457,13 @@ def values(
                     for key, session in sessions.items()
                     if session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity_id
                 }
-            for doc in merged:
-                at = doc.payload.get("merged_at")
-                ticket_ids = doc.payload.get("ticket_ids", [])
-                session_id = doc.payload.get("session_id")
-                ticket_count = doc.payload.get(
-                    "ticket_count", len(ticket_ids) if isinstance(ticket_ids, list) else 0
-                )
-                if (
-                    (at is not None and type(at) is not int)
-                    or (session_id is not None and not isinstance(session_id, str))
-                    or not isinstance(ticket_ids, list)
-                    or not all(isinstance(key, str) for key in ticket_ids)
-                    or type(ticket_count) is not int
-                    or ticket_count < len(ticket_ids)
-                ):
-                    skipped["merged_prs"] += 1
-                    continue
+            for key, payload in validated:
+                at = payload["merged_at"]
+                ticket_ids = payload["ticket_ids"]
+                ticket_count = payload["ticket_count"]
                 if identity_id is not None and not (
                     set(ticket_ids) & (role_tickets or set())
-                    or doc.payload.get("session_id") in (role_sessions or set())
+                    or payload["session_id"] in (role_sessions or set())
                 ):
                     if (
                         ticket_count > len(ticket_ids)
@@ -466,7 +475,7 @@ def values(
                         )
                     continue
                 if at is not None:
-                    series["merged_prs"].append((day_of(at), doc.key, None))
+                    series["merged_prs"].append((day_of(at), key, None))
 
     # Daily points reuse one partition; window aggregates still deduplicate tickets
     # across days and compute percentiles from the full selected sample.

@@ -16,7 +16,7 @@ from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.factory import tickets as ticket_api
 from omnigent.factory.access import FactoryCaller
-from omnigent.factory.beta import cleanup, kinds, kpi_values, kpis
+from omnigent.factory.beta import cleanup, kinds, kpi_values, kpis, pr_metrics
 from omnigent.factory.beta.cost import total_key
 from omnigent.factory.beta.kpi_models import SetProjectKpis
 from omnigent.factory.beta.kpi_values import DAY, attribution, values
@@ -222,7 +222,20 @@ def test_merged_snapshot_excludes_undated_and_unfinished_refresh(
     runtime.beta.put_doc(project, "merged_prs_refresh", "refresh", {"v": 1, "complete": False})
     assert values(runtime, project, now=NOW)["kpis"][0]["value"] is None
     for index, at in enumerate((None, (TODAY - 1) * DAY, TODAY * DAY, (TODAY - 9) * DAY)):
-        runtime.beta.put_doc(project, "merged_prs", f"{index:032x}", {"v": 1, "merged_at": at})
+        url = f"https://github.com/example/repo/pull/{index + 1}"
+        runtime.beta.put_doc(
+            project,
+            "merged_prs",
+            pr_metrics.pr_key(url),
+            {
+                "v": 1,
+                "url": url,
+                "merged_at": at,
+                "session_id": None,
+                "ticket_ids": [],
+                "ticket_count": 0,
+            },
+        )
     marker = dict(REFRESH)
     if change == "legacy":
         marker.pop("generation")
@@ -245,7 +258,9 @@ def test_merged_snapshot_excludes_undated_and_unfinished_refresh(
                 "refresh",
                 {**REFRESH, "generation": "e" * 32, "complete": change == "replaced"},
             )
-            runtime.beta.delete_doc(project, "merged_prs", f"{1:032x}")
+            runtime.beta.delete_doc(
+                project, "merged_prs", pr_metrics.pr_key("https://github.com/example/repo/pull/2")
+            )
         return read(*args, **kwargs)
 
     monkeypatch.setattr(runtime.beta, "list_docs", interleaved)
@@ -275,6 +290,13 @@ def test_unavailable_metrics_and_unmeasured_definitions(
     assert [row["status"] for row in rows] == ["unavailable", "unavailable", "not_measured"]
     assert all(row["unavailable_reason"] for row in rows[:2])
     assert rows[2]["trend"] is None
+    revision = kpis.current(runtime, project)["revision"]
+    runtime.beta.delete_doc(project, "kpi_rev", str(revision))
+    assert kpis.current(runtime, project)["readable"] is False
+    result = values(runtime, project, now=NOW)
+    assert result["kpis"] == []
+    assert result["partial"] is True and result["skipped"] == 1
+    assert result["skipped_by_source"] == {"kpi_rev": 1}
 
 
 def product_assigned_ticket(
@@ -339,7 +361,17 @@ def test_role_values_use_assigned_tickets_and_role_roots(
         "spend_per_finished_ticket_usd",
         identity_id=role.id,
     )
-    result = values(runtime, project, identity_id=role.id, now=NOW)
+    read_tickets = runtime.tickets.list_tickets
+    scans = []
+
+    def counted_tickets(*args: Any, **kwargs: Any) -> Any:
+        scans.append(kwargs)
+        return read_tickets(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.tickets, "list_tickets", counted_tickets)
+        result = values(runtime, project, identity_id=role.id, now=NOW)
+    assert len(scans) == 1
     if lead:
         assert values(runtime, project, identity_id="orchestrator", now=NOW) == result
     assert [row["value"] for row in result["kpis"]] == [1, 1, 48, 48, 2, 2]
@@ -347,8 +379,15 @@ def test_role_values_use_assigned_tickets_and_role_roots(
     runtime.beta.put_doc(
         project,
         "merged_prs",
-        "a" * 32,
-        {"v": 1, "merged_at": (TODAY - 1) * DAY, "session_id": root.id},
+        pr_metrics.pr_key("https://github.com/example/repo/pull/1"),
+        {
+            "v": 1,
+            "url": "https://github.com/example/repo/pull/1",
+            "merged_at": (TODAY - 1) * DAY,
+            "session_id": root.id,
+            "ticket_ids": [],
+            "ticket_count": 0,
+        },
     )
     define(runtime, project, "merged_prs", identity_id=role.id)
     result = values(runtime, project, identity_id=role.id, now=NOW)
@@ -376,9 +415,10 @@ def test_role_values_do_not_treat_the_ticket_sample_as_exhaustive(
     runtime.beta.put_doc(
         project,
         "merged_prs",
-        "a" * 32,
+        pr_metrics.pr_key("https://github.com/example/repo/pull/1"),
         {
             "v": 1,
+            "url": "https://github.com/example/repo/pull/1",
             "merged_at": (TODAY - 1) * DAY,
             "ticket_ids": [assigned, *sample[:19]] if proven_by == "ticket" else sample,
             "ticket_count": 21,
@@ -414,23 +454,28 @@ def test_attribution_weights_activity_links_and_unknowns_exactly(
     )
     second = ticket(runtime, project, monkeypatch, [(day + 3, OPEN)], session=root.id)
     linked = conversations.create_conversation(project_id=project)
+    runtime.tickets.link_session(project, first, linked.id)
     runtime.tickets.link_session(project, second, linked.id)
     runtime.beta.add_to_totals(
         project,
         "cost_day",
         {
             total_key(TODAY, root.id): 10,
-            total_key(TODAY, linked.id): 3,
+            total_key(TODAY, linked.id): 5,
             total_key(TODAY, uuid.uuid4().hex): 7,
         },
         field="micros",
     )
     result = attribution(runtime, project, days=1, now=NOW)
-    assert result["total_micros"] == 20
+    assert result["total_micros"] == 22
     assert result["by_role"] == [{"identity_id": "a" * 32, "micros": 10}]
-    assert result["unattributed_role_micros"] == 10
+    assert result["unattributed_role_micros"] == 12
     amounts = {row["ticket_id"]: row["micros"] for row in result["by_ticket"]}
-    assert amounts == {first: 7, second: 6}
+    # Activity splits 10 as 7/3. Two equally weighted fallback links split 5
+    # as 2/3, with the remainder going to the lexicographically larger ID.
+    fallback = {first: 2, second: 2}
+    fallback[max(first, second)] += 1
+    assert amounts == {first: 7 + fallback[first], second: 3 + fallback[second]}
     assert result["unattributed_ticket_micros"] == 7
     assert sum(amounts.values()) + result["unattributed_ticket_micros"] == result["total_micros"]
     assert (
@@ -474,6 +519,18 @@ def test_source_paging_caps_and_corrupt_rows(
     assert result["partial"] is True
     assert result["skipped"] == 1
     assert result["skipped_by_source"] == {"cost_day": 1}
+
+    # The budget covers lifetime history, even when none falls in this window.
+    monkeypatch.setattr(kpi_values, "SOURCE_MAX", 2)
+    monkeypatch.setattr(kpi_values, "EVENT_MAX", 1)
+    define(runtime, project, "tickets_shipped")
+    with pytest.raises(BetaCapError, match="KPI source records"):
+        values(runtime, project, days=1, now=NOW)
+    runtime.beta.add_to_totals(
+        project, "cost_day", {total_key(TODAY, "a" * 32): 1}, field="micros"
+    )
+    with pytest.raises(BetaCapError, match="KPI source records"):
+        attribution(runtime, project, days=1, now=NOW)
 
 
 def test_cache_fallback_and_project_cleanup(
@@ -536,10 +593,29 @@ def test_missing_or_foreign_sessions_stay_unattributed(
     assert result["unattributed_role_micros"] == result["unattributed_ticket_micros"] == 11
 
 
-@pytest.mark.parametrize("kind", ["cost_day", "merged_prs", "stage_moves"])
+@pytest.mark.parametrize(
+    "kind,role_scope",
+    [("cost_day", False), ("merged_prs", False), ("merged_prs", True), ("stage_moves", False)],
+)
 def test_document_sources_skip_damage_and_new_versions(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, kind: str
+    runtime: FactoryRuntime,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    role_scope: bool,
 ) -> None:
+    role = (
+        runtime.identities.create_identity(project, actor_user_id=None, name="Builder")
+        if role_scope
+        else None
+    )
+    root = (
+        runtime.conversation_store.create_conversation(
+            project_id=project, labels={PROJECT_IDENTITY_LABEL_KEY: role.id}
+        )
+        if role
+        else None
+    )
     # One-row pages force the reader to advance even when a whole page is unreadable.
     monkeypatch.setattr(kpi_values, "PAGE_MAX", 1)
     if kind == "cost_day":
@@ -547,8 +623,16 @@ def test_document_sources_skip_damage_and_new_versions(
         payload = {"v": 1, "micros": 1_000_000}
         metric = "spend_usd"
     elif kind == "merged_prs":
-        keys = [character * 32 for character in ("1", "2", "3")]
-        payload = {"v": 1, "merged_at": (TODAY - 1) * DAY}
+        urls = [f"https://github.com/example/repo/pull/{index}" for index in (1, 2, 3)]
+        keys = [pr_metrics.pr_key(url) for url in urls]
+        payload = {
+            "v": 1,
+            "url": urls[2],
+            "merged_at": (TODAY - 1) * DAY,
+            "session_id": root.id if root else None,
+            "ticket_ids": [],
+            "ticket_count": 0,
+        }
         metric = "merged_prs"
         runtime.beta.put_doc(project, "merged_prs_refresh", "refresh", REFRESH)
     else:
@@ -573,10 +657,49 @@ def test_document_sources_skip_damage_and_new_versions(
             )
             .values(payload=sa.type_coerce(b"damaged envelope", sa.LargeBinary))
         )
-    result = values(runtime, project, now=NOW)
-    assert result["kpis"][0]["value"] == 1
-    assert result["partial"] is True and result["skipped"] == 2
-    assert result["skipped_by_source"] == {kind: 2}
+    malformed = []
+    if kind == "merged_prs":
+        malformed = [
+            {"session_id": "not-a-uuid"},
+            {"ticket_ids": ["not-a-uuid"], "ticket_count": 1},
+            {"url": "https://github.com/example/repo/pull/03"},
+            {"url": "https://github.com/example/repo/pull/3"},
+            {"ticket_count": True},
+            {"ticket_count": -1},
+            {"ticket_ids": ["a" * 32], "ticket_count": 0},
+        ]
+        for index, changes in enumerate(malformed, 10):
+            url = f"https://github.com/example/repo/pull/{index}"
+            runtime.beta.put_doc(
+                project, kind, pr_metrics.pr_key(url), {**payload, "url": url, **changes}
+            )
+        # A supported version with missing required fields must be rejected too.
+        runtime.beta.put_doc(project, kind, "f" * 32, {"v": 1, "merged_at": (TODAY - 1) * DAY})
+        malformed.append({})
+    expected_skips = 2 + len(malformed)
+    if role_scope:
+        assert role is not None and root is not None
+        define(runtime, project, metric, identity_id=role.id)
+        hydrate = runtime.conversation_store.get_conversations
+        hydrated = []
+
+        def checked_hydration(ids: Any, **kwargs: Any) -> Any:
+            hydrated.extend(ids)
+            assert all(
+                len(identifier) == 32 and uuid.UUID(identifier).hex == identifier
+                for identifier in ids
+            )
+            return hydrate(ids, **kwargs)
+
+        monkeypatch.setattr(runtime.conversation_store, "get_conversations", checked_hydration)
+        result = values(runtime, project, identity_id=role.id, now=NOW)
+        assert result["kpis"][0]["value"] == 1
+        assert hydrated == [root.id]
+    else:
+        result = values(runtime, project, now=NOW)
+        assert result["kpis"][0]["value"] == 1
+    assert result["partial"] is True and result["skipped"] == expected_skips
+    assert result["skipped_by_source"] == {kind: expected_skips}
     if kind == "cost_day":
         spend = attribution(runtime, project, days=2, now=NOW)
         assert spend["total_micros"] == spend["unattributed_ticket_micros"] == 1_000_000
