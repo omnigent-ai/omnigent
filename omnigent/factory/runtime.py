@@ -246,6 +246,8 @@ class FactoryRuntime:
         Without one, callbacks use ``may_be_enabled``.
     :param factory_tables_ready: Whether project deletion may use Factory tables.
         The server shares the project store's readiness snapshot. None means True.
+    :param sql_grants_ready: Whether deletion may clean up SQL grants and member markers.
+        None follows factory_tables_ready.
     """
 
     def __init__(
@@ -268,9 +270,11 @@ class FactoryRuntime:
         background_enabled: Callable[[], bool] | None = None,
         session_ids: Callable[[], SessionIdCodec] | None = None,
         factory_tables_ready: Callable[[], bool] | None = None,
+        sql_grants_ready: Callable[[], bool] | None = None,
     ) -> None:
         self._storage_location = storage_location
         self._tables_ready = factory_tables_ready or (lambda: True)
+        self._sql_grants_ready = sql_grants_ready or self.tables_ready
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.agent_store = agent_store
         self.agent_cache = agent_cache
@@ -1319,13 +1323,16 @@ class FactoryRuntime:
         try:
             if tables_ready:
                 self.identities.delete_project_identities(project.id)
-                self.seen.delete_project(
-                    project.id,
-                    self.project_cleanup_users(project) if user_ids is None else user_ids,
-                )
+                if self._sql_grants_ready():
+                    self.seen.delete_project(
+                        project.id,
+                        self.project_cleanup_users(project) if user_ids is None else user_ids,
+                    )
         finally:
             self._remember(project.id, None)
-            self._notify_project_deleted(project, tables_ready=tables_ready)
+            self._notify_project_deleted(
+                project, tables_ready=tables_ready and self._sql_grants_ready()
+            )
         return True
 
     def _notify_project_deleted(self, project: Project, *, tables_ready: bool) -> None:
@@ -1430,7 +1437,7 @@ class FactoryRuntime:
         """The project's owner and grantees, at most ``PROJECT_DELETE_MAX_BATCHES``
         pages of grants, whose read state goes with it."""
         users = [project.user_id or RESERVED_USER_LOCAL]
-        if not self.tables_ready():
+        if not self.tables_ready() or not self._sql_grants_ready():
             return users
         after: str | None = None
         for _ in range(PROJECT_DELETE_MAX_BATCHES):

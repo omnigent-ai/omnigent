@@ -115,13 +115,18 @@ def test_delete_factory_project_keeps_default_sql(store: SqlAlchemyProjectStore)
     ] == expected
 
 
-def test_delete_factory_project_keeps_sql_cleanup_with_an_external_provider(db_uri: str) -> None:
-    store = SqlAlchemyProjectStore(db_uri, access_provider=DefaultProjectAccessProvider())
+def test_delete_factory_project_skips_unavailable_sql_grants(db_uri: str) -> None:
+    store = SqlAlchemyProjectStore(
+        db_uri,
+        access_provider=DefaultProjectAccessProvider(),
+        sql_grants_ready=lambda: False,
+    )
     project_id = _factory_project(store)
     with recorded_statements(engines=[store._engine]) as statements:
         assert store.delete(project_id, user_id="owner@example.test")
     assert statements
-    assert any("project_shares" in sql for sql in statements)
+    assert not any("project_shares" in sql for sql in statements)
+    assert not any("preferences.user_id IN" in sql for sql in statements)
 
 
 def test_delete_skips_factory_tables_until_they_are_ready(db_uri: str) -> None:

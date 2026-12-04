@@ -175,29 +175,45 @@ async def test_default_project_delete_keeps_its_statements(client_for: Any, db_u
 @pytest.mark.asyncio
 @pytest.mark.parametrize("features", ["", "factory"], ids=["flag-off", "flag-on"])
 @pytest.mark.parametrize("initially_ready", [False, True])
+@pytest.mark.parametrize("initially_sql_ready", [False, True])
 async def test_project_delete_reads_table_readiness_once(
     client_for: Any,
     db_uri: str,
     features: str,
     initially_ready: bool,
+    initially_sql_ready: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     reads: list[bool] = []
+    sql_reads: list[bool] = []
 
     def ready() -> bool:
         value = initially_ready if not reads else not initially_ready
         reads.append(value)
         return value
 
-    projects = SqlAlchemyProjectStore(db_uri, factory_tables_ready=ready)
+    def sql_ready() -> bool:
+        value = initially_sql_ready if not sql_reads else not initially_sql_ready
+        sql_reads.append(value)
+        return value
+
+    projects = SqlAlchemyProjectStore(
+        db_uri, factory_tables_ready=ready, sql_grants_ready=sql_ready
+    )
     provider = DefaultProjectAccessProvider()
     notified: list[str] = []
+    cleaned: list[str] = []
+
+    def cleanup(project: Project, *, session: sa.orm.Session) -> bool:
+        cleaned.append(project.id)
+        return True
 
     def on_deleted(project: Project) -> None:
         assert projects.get(project.id, user_id=None) is None
         notified.append(project.id)
 
     monkeypatch.setattr(provider, "on_project_deleted", on_deleted)
+    monkeypatch.setattr(provider, "cleanup_project_grants", cleanup)
     app, client = client_for(features, project_store=projects, project_access_provider=provider)
     project_id = await _create_project(client)
     engine = get_or_create_engine(db_uri)
@@ -212,6 +228,8 @@ async def test_project_delete_reads_table_readiness_once(
     assert response.status_code == 200, response.text
     assert notified == [project_id]
     assert reads == [initially_ready]
+    assert sql_reads == [initially_sql_ready]
+    assert cleaned == ([project_id] if initially_ready else [])
     assert statements
     tables = {
         table
@@ -219,11 +237,15 @@ async def test_project_delete_reads_table_readiness_once(
         for table in re.findall(r"(?:FROM|JOIN|UPDATE|INTO) (\w+)", sql)
     }
     if initially_ready:
-        assert {"project_tickets", "project_shares", "project_identities"} <= tables
+        assert {"project_tickets", "project_identities"} <= tables
+        assert ("project_shares" in tables) is initially_sql_ready
+        if not initially_sql_ready:
+            assert not any("preferences.user_id IN" in sql for sql in statements)
     else:
         assert tables == {"projects"}
         assert app.state.factory._stores == {}
     assert projects.factory_tables_ready() is not initially_ready
+    assert projects.sql_grants_ready() is not initially_sql_ready
 
 
 @pytest.mark.parametrize("wrapped_provider", [False, True])

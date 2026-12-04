@@ -54,6 +54,10 @@ class ProjectStore(ABC):
         """Stores without a Factory-table gate keep their existing deletion behavior."""
         return True
 
+    def sql_grants_ready(self) -> bool:
+        """Whether deletion may clean up historical SQL grants and member markers."""
+        return self.factory_tables_ready()
+
     @contextmanager
     def project_deletion_scope(self) -> Iterator[None]:
         """Allow stores with a readiness gate to snapshot it for a project deletion."""

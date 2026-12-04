@@ -234,7 +234,7 @@ def test_create_app_caps_the_project_shares_provider_or_an_injected_one(
 def test_project_delete_uses_the_registered_provider_with_factory_off(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
-    projects = SqlAlchemyProjectStore(db_uri)
+    projects = SqlAlchemyProjectStore(db_uri, sql_grants_ready=lambda: False)
     provider = _RecordingProvider()
     app = _build_app(db_uri, tmp_path, provider, "-factory", project_store=projects)
     assert not app.state.factory_enabled_for(ALICE)
@@ -247,7 +247,7 @@ def test_project_delete_uses_the_registered_provider_with_factory_off(
         )
     with recorded_statements(engines=[projects._engine]) as statements:
         assert projects.delete(project.id, user_id=ALICE)
-    assert any("project_shares" in sql for sql in statements)
+    assert statements and not any("project_shares" in sql for sql in statements)
     assert provider.calls == ["cleanup_project_grants"]
 
 
@@ -259,7 +259,7 @@ async def test_structural_provider_without_cleanup_supports_project_delete(
     assert not hasattr(provider, "cleanup_project_grants")
     assert isinstance(provider, ProjectAccessProvider)
     assert not isinstance(provider, ProjectGrantCleanup)
-    projects = SqlAlchemyProjectStore(db_uri)
+    projects = SqlAlchemyProjectStore(db_uri, sql_grants_ready=lambda: False)
     app = _build_app(db_uri, tmp_path, provider, "-factory", project_store=projects)
     project = projects.create("c" * 32, "Delete", ALICE)
     with projects._engine.begin() as connection:
@@ -277,7 +277,8 @@ async def test_structural_provider_without_cleanup_supports_project_delete(
                 )
         assert response.status_code == 200, response.text
         assert projects.get(project.id, user_id=ALICE) is None
-        assert any("project_shares" in sql for sql in statements)
+        assert statements and not any("project_shares" in sql for sql in statements)
+        assert not any("preferences.user_id IN" in sql for sql in statements)
     finally:
         app.state.factory.close()
 

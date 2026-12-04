@@ -163,6 +163,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         *,
         access_provider: ProjectAccessProvider | None = None,
         factory_tables_ready: Callable[[], bool] | None = None,
+        sql_grants_ready: Callable[[], bool] | None = None,
     ) -> None:
         """
         Initialize the SQLAlchemy project store.
@@ -176,12 +177,16 @@ class SqlAlchemyProjectStore(ProjectStore):
             Server registration replaces this with its registered provider.
         :param factory_tables_ready: Whether deletion may touch Factory tables, read
             on each delete. None always permits them.
+        :param sql_grants_ready: Whether historical SQL grants and member markers
+            may be cleaned up. None follows factory_tables_ready. A deployment
+            without SQL share tables must supply a predicate that returns False.
         """
         super().__init__(storage_location)
         self._access_provider = access_provider
         self._factory_tables_ready = factory_tables_ready or (lambda: True)
-        self._deletion_tables_ready: ContextVar[bool | None] = ContextVar(
-            "project_deletion_tables_ready", default=None
+        self._sql_grants_ready = sql_grants_ready
+        self._deletion_readiness: ContextVar[tuple[bool, bool] | None] = ContextVar(
+            "project_deletion_readiness", default=None
         )
         self._engine = get_or_create_engine(storage_location)
         self._session = make_named_managed_session_maker(
@@ -199,17 +204,30 @@ class SqlAlchemyProjectStore(ProjectStore):
 
     def factory_tables_ready(self) -> bool:
         """Return the current readiness, or this deletion's saved decision."""
-        ready = self._deletion_tables_ready.get()
-        return self._factory_tables_ready() if ready is None else ready
+        ready = self._deletion_readiness.get()
+        return self._factory_tables_ready() if ready is None else ready[0]
+
+    def sql_grants_ready(self) -> bool:
+        """Return SQL-grant readiness, or this deletion's saved decision."""
+        ready = self._deletion_readiness.get()
+        if ready is not None:
+            return ready[1]
+        return (
+            self.factory_tables_ready()
+            if self._sql_grants_ready is None
+            else self._sql_grants_ready()
+        )
 
     @contextmanager
     def project_deletion_scope(self) -> Iterator[None]:
-        """Share one readiness decision across the route and its worker-thread calls."""
-        token = self._deletion_tables_ready.set(self.factory_tables_ready())
+        """Share both readiness decisions across the route and its worker-thread calls."""
+        tables_ready = self.factory_tables_ready()
+        grants_ready = tables_ready if self._sql_grants_ready is None else self.sql_grants_ready()
+        token = self._deletion_readiness.set((tables_ready, grants_ready))
         try:
             yield
         finally:
-            self._deletion_tables_ready.reset(token)
+            self._deletion_readiness.reset(token)
 
     def _name_taken(
         self,
@@ -423,7 +441,10 @@ class SqlAlchemyProjectStore(ProjectStore):
                         code=ErrorCode.CONFLICT,
                     )
                 # Grants may remain from before the registered provider changed.
-                if delete_project_shares_batch(session, project_id) == SHARE_DELETE_BATCH:
+                if (
+                    self.sql_grants_ready()
+                    and delete_project_shares_batch(session, project_id) == SHARE_DELETE_BATCH
+                ):
                     return None
                 cleanup = getattr(self._access_provider, "cleanup_project_grants", None)
                 if cleanup is not None and not cleanup(project_entity(row), session=session):
@@ -439,7 +460,8 @@ class SqlAlchemyProjectStore(ProjectStore):
             session.delete(row)
             return True
 
-        deleted = run_write_transaction(self._session_immediate, "delete_project", write)
+        with self.project_deletion_scope():
+            deleted = run_write_transaction(self._session_immediate, "delete_project", write)
         if deleted is None:
             raise OmnigentError(
                 "Project share cleanup is incomplete; try deleting it again",
