@@ -297,38 +297,46 @@ def create_projects_router(
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
-        factory = getattr(request.app.state, "factory", None)
-        project = None
-        cleanup_users = None
-        if factory is not None:
-            project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
-            if project is not None and "factory" in project.config:
-                remaining = await asyncio.to_thread(
-                    factory.tickets.count_project_tickets, project.id, limit=1
-                )
-                if remaining:
-                    raise OmnigentError(
-                        "Delete this project's tickets first",
-                        code=ErrorCode.CONFLICT,
+        with project_store.project_deletion_scope():
+            factory = getattr(request.app.state, "factory", None)
+            project = None
+            cleanup_users = None
+            if factory is not None:
+                project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+                if factory.tables_ready() and project is not None and "factory" in project.config:
+                    remaining = await asyncio.to_thread(
+                        factory.tickets.count_project_tickets, project.id, limit=1
                     )
-                cleanup_users = await asyncio.to_thread(factory.project_cleanup_users, project)
-        deleted = await asyncio.to_thread(project_store.delete, project_id, user_id=user_id)
-        if not deleted:
-            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        if factory is not None and project is not None:
-            # The project is committed; collect cleanup failures without leaking their content.
-            (cleanup,) = await asyncio.gather(
-                asyncio.to_thread(factory.delete_project_data, project, user_ids=cleanup_users),
-                return_exceptions=True,
-            )
-            if isinstance(cleanup, Exception):
-                _logger.warning(
-                    "Post-delete Factory cleanup failed for project %s (%s)",
-                    project_id,
-                    type(cleanup).__name__,
+                    if remaining:
+                        raise OmnigentError(
+                            "Delete this project's tickets first",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    cleanup_users = await asyncio.to_thread(factory.project_cleanup_users, project)
+                    if not await asyncio.to_thread(factory.prepare_project_deletion, project):
+                        raise OmnigentError(
+                            "Project cleanup is incomplete; retry deletion",
+                            code=ErrorCode.CONFLICT,
+                        )
+            deleted = await asyncio.to_thread(project_store.delete, project_id, user_id=user_id)
+            if not deleted:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            if factory is not None and project is not None:
+                # The project is committed; collect cleanup failures without leaking their content.
+                (cleanup,) = await asyncio.gather(
+                    asyncio.to_thread(
+                        factory.delete_project_data, project, user_ids=cleanup_users
+                    ),
+                    return_exceptions=True,
                 )
-        # Drop the folder from the owner's other connected clients live.
-        announce_projects_changed(user_id)
-        return {"id": project_id, "object": "project.deleted", "deleted": True}
+                if isinstance(cleanup, Exception):
+                    _logger.warning(
+                        "Post-delete Factory cleanup failed for project %s (%s)",
+                        project_id,
+                        type(cleanup).__name__,
+                    )
+            # Drop the folder from the owner's other connected clients live.
+            announce_projects_changed(user_id)
+            return {"id": project_id, "object": "project.deleted", "deleted": True}
 
     return router

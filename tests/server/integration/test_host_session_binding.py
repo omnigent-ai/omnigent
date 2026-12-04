@@ -858,7 +858,7 @@ async def test_managed_session_create_rejects_a_taken_host_id(
         token="tok-taken",
         provider="modal",
         sandbox_id="sb-taken",
-        token_expires_at=9_999_999_999,
+        token_expires_at=2**31 - 1,
     )
     if pending_cleanup:
         env.host_store.delete_host("0123456789abcdef0123456789abcdef")
@@ -2972,7 +2972,7 @@ async def test_sandbox_move_refuses_without_touching_the_session(
             token="tok-taken",
             provider="modal",
             sandbox_id="sb-taken",
-            token_expires_at=9_999_999_999,
+            token_expires_at=2**31 - 1,
         )
         request = {"host_id": _MOVED_SANDBOX_HOST_ID}
     elif reason == "nested agent limited to its host":
@@ -2999,7 +2999,7 @@ async def test_sandbox_move_refuses_without_touching_the_session(
             token="tok-current",
             provider="modal",
             sandbox_id="sb-current",
-            token_expires_at=9_999_999_999,
+            token_expires_at=2**31 - 1,
         )
         env.conv_store.set_host_id(session_id, _MOVED_SANDBOX_HOST_ID, "/root/workspace")
     before = env.conv_store.get_conversation(session_id)
@@ -3732,7 +3732,7 @@ async def test_resumable_managed_wake_ignores_stale_db_liveness(
         token="tok-stale-live-islo",
         provider="islo",
         sandbox_id="sb-stale-live-islo",
-        token_expires_at=9_999_999_999,
+        token_expires_at=2**31 - 1,
     )
     host_store.upsert_on_connect(
         host_id="40bb7200abc8ed27d5b2fcbfad8e89d2",
@@ -3799,7 +3799,7 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
         token="tok-stale-tunnel-islo",
         provider="islo",
         sandbox_id="sb-stale-tunnel-islo",
-        token_expires_at=9_999_999_999,
+        token_expires_at=2**31 - 1,
     )
     host_store.upsert_on_connect(
         host_id="055e31f38d07908f171ebad4ff5cbe9c",
@@ -3891,7 +3891,7 @@ def _register_managed_wake_host(host_store: HostStore, host_id: str, *, connecte
         token=f"tok-{host_id[:8]}",
         provider="islo",
         sandbox_id=f"sb-{host_id[:8]}",
-        token_expires_at=9_999_999_999,
+        token_expires_at=2**31 - 1,
     )
     if connected:
         host_store.upsert_on_connect(host_id=host_id, name=name, user_id=RESERVED_USER_LOCAL)

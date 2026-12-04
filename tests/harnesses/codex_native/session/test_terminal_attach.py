@@ -510,6 +510,73 @@ def test_attach_with_forwarder_closes_active_rotated_session_terminal(
     assert app_server_closed
 
 
+def test_attach_terminal_resource_remote_host_attaches_over_websocket(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A terminal on another host is attached over the terminal WebSocket.
+
+    Its tmux socket path is on that host, so even a same-named socket here
+    belongs to some other session and must not be attached.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Temporary directory used for the fake socket path.
+    :returns: None.
+    """
+    socket = tmp_path / "tmux.sock"
+    socket.touch()
+    attached: list[dict[str, object]] = []
+
+    async def record_attach_with_reconnect(**kwargs: object) -> None:
+        """
+        Record the WebSocket attach.
+
+        :param kwargs: Attach kwargs.
+        :returns: None.
+        """
+        attached.append(kwargs)
+
+    async def fail_attach_direct_tmux(*_args: object) -> None:
+        """
+        Fail if the local tmux path is used.
+
+        :returns: None.
+        """
+        raise AssertionError("a remote host's terminal must not use local tmux")
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.main.shutil.which", lambda _name: "/usr/bin/tmux"
+    )
+    monkeypatch.setattr(codex_native, "_attach_with_reconnect", record_attach_with_reconnect)
+    monkeypatch.setattr(codex_native, "_attach_direct_tmux", fail_attach_direct_tmux)
+
+    asyncio.run(
+        codex_native._attach_terminal_resource(
+            base_url="https://example.com",
+            headers={},
+            prepared=codex_native.PreparedCodexTerminal(
+                session_id="conv_abc",
+                terminal_id="terminal_codex_main",
+                tmux_socket=socket,
+                tmux_target="main",
+                bridge_dir=tmp_path / "bridge",
+                thread_id="thread_123",
+                app_server_url=None,
+                app_server=None,
+                event_client=None,
+                reattached=True,
+                remote_host_id="host_remote",
+            ),
+            recover=None,
+        )
+    )
+
+    assert [call["attach_url"] for call in attached] == [
+        "wss://example.com/v1/sessions/conv_abc/resources/terminals/terminal_codex_main/attach"
+    ]
+
+
 def test_attach_terminal_resource_runner_owned_missing_socket_fails_loud(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -31,6 +31,7 @@ from omnigent.onboarding.harness_readiness import (
     configured_harness_map,
     harness_is_configured,
 )
+from tests.budgets import budget
 
 
 @pytest.fixture(autouse=True)
@@ -858,7 +859,7 @@ def test_configured_harness_map_runs_independent_probes_concurrently(
             max_active = max(max_active, active)
             if active >= _READINESS_PROBE_MAX_WORKERS:
                 release.set()
-        if not release.wait(timeout=1.0):
+        if not release.wait(timeout=budget(5.0)):
             raise AssertionError("readiness probes did not overlap")
         with lock:
             active -= 1
@@ -869,6 +870,10 @@ def test_configured_harness_map_runs_independent_probes_concurrently(
     monkeypatch.setattr(
         "omnigent.onboarding.harness_readiness._harness_availability",
         _availability,
+    )
+    # tmux shares the pool; its subprocess latency must not hold a probe slot.
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_readiness.tmux_unavailable_reason", lambda: None
     )
 
     result = configured_harness_map()

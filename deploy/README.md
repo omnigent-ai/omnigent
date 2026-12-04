@@ -76,10 +76,8 @@ deploy/
 ├── tailscale/         ← Tailscale (private access from phone/tablet/laptop
 │   └── README.md         via tailnet; Funnel for cloud sandbox dial-back)
 │
-├── daytona/           ← Daytona sandbox-provider guide + the Cloudflare
-│   ├── wrangler.toml     Worker egress relay for its free tier; NOT a
-│   ├── src/index.js      server deploy target. See its README.md.
-│   └── README.md
+├── daytona/           ← Daytona sandbox-provider guide (CLI-launched and
+│   └── README.md         managed hosts); NOT a server deploy target.
 │
 ├── blaxel/            ← Blaxel sandbox-provider guide + managed-host config;
 │   └── README.md         NOT a server deploy target.
@@ -372,8 +370,8 @@ omnigent sandbox connect --provider modal --sandbox-id <id> --server https://you
 > [!NOTE]
 > Modal caps sandbox lifetime at 24 hours. Re-run `create` + `connect` to
 > roll the host onto a fresh sandbox. Daytona and Islo have no Omnigent-imposed
-> lifetime cap; Daytona free-tier orgs restrict egress to an allowlist; see
-> [`daytona/README.md`](daytona/README.md) for the relay workaround. E2B
+> lifetime cap; Daytona Tier 1/2 orgs restrict egress to an allowlist; see
+> [`daytona/README.md`](daytona/README.md#prerequisites) for your options. E2B
 > shares Modal's 24-hour cap **and** boots from a pre-built E2B *template*
 > rather than a registry image — build it once first; see
 > [`e2b/README.md`](e2b/README.md).
