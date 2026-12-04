@@ -1122,17 +1122,19 @@ describe("Custom order", () => {
       customSortOrder(order),
     );
     expect(ids(cutoffList)).toEqual(["s1", "s2", "fork", "h1"]);
-    expect(
+    const placeCutoff = (sourceId: string) =>
       placeForksBelowSources(
         order,
         cutoffRows,
         [cutoffList],
         null,
-        new Map([["fork", "s1"]]),
+        new Map([["fork", sourceId]]),
         null,
         null,
-      )?.ids,
-    ).toEqual(["s1", "fork", "s2"]);
+      )?.ids;
+    expect(placeCutoff("s1")).toEqual(["s1", "fork", "s2"]);
+    // Already right below the last saved row, but unsaved there: its slot is saved as is.
+    expect(placeCutoff("s2")).toEqual(["s1", "s2", "fork"]);
 
     // A nested source puts the fork below its whole nest.
     const family = { id: "origin", representative_id: "n1", pinned: false };

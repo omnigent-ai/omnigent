@@ -3599,7 +3599,10 @@ describe("Sidebar project Show more", () => {
     expect(takeListedForkSources(() => true).size).toBe(0);
   });
 
-  it("saves a fork made in Custom's cutoff second right below its source", () => {
+  it.each([
+    ["the first saved row", "conv_filed_0", ["conv_filed_0", "conv_fork", "conv_filed_1"]],
+    ["the last saved row", "conv_filed_1", ["conv_filed_0", "conv_filed_1", "conv_fork"]],
+  ])("saves a fork made in Custom's cutoff second right below %s", (_row, sourceId, placed) => {
     localStorage.setItem(
       "omnigent:sidebar-view",
       JSON.stringify({
@@ -3621,11 +3624,10 @@ describe("Sidebar project Show more", () => {
     });
     markRecentlyCreated(fork);
     onTestFinished(clearRecentlyCreated);
-    rememberForkSource("conv_fork", "conv_filed_0");
+    rememberForkSource("conv_fork", sourceId);
     mockConversations([conv("conv_unfiled", "Claude Code"), fork]);
     refresh();
 
-    const placed = ["conv_filed_0", "conv_fork", "conv_filed_1"];
     expect(folderRowIds()).toEqual(placed);
     expect(JSON.parse(localStorage.getItem("omnigent:sidebar-view")!).custom.ids).toEqual(placed);
     cleanup();

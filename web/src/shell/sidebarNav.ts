@@ -414,7 +414,7 @@ function customOrderSequence(
     ...unsaved.filter((row) => row.created_at <= order.since).map(customOrderId),
   ];
   const indexOf = (rowId: string) => sequence.indexOf(orderIds.get(rowId) ?? rowId);
-  return { sequence, indexOf, savedCount: newIds.length + savedIds.length };
+  return { sequence, indexOf, newCount: newIds.length, savedCount: savedIds.length };
 }
 
 /**
@@ -430,7 +430,7 @@ export function moveCustomOrder(
   activeOverride: ActiveChatOverride | null,
   frozenKeys: Map<string, number> | null,
 ): SidebarCustomOrder | null {
-  const { sequence, indexOf, savedCount } = customOrderSequence(
+  const { sequence, indexOf, newCount, savedCount } = customOrderSequence(
     order,
     rows,
     activeOverride,
@@ -439,14 +439,14 @@ export function moveCustomOrder(
   const from = indexOf(fromId);
   const to = indexOf(toId);
   if (from < 0 || to < 0 || from === to) return null;
-  const savedEnd = Math.max(savedCount, from + 1, to + 1);
+  const savedEnd = Math.max(newCount + savedCount, from + 1, to + 1);
   return { ...order, ids: arrayMove(sequence, from, to).slice(0, savedEnd) };
 }
 
 /**
  * Save each fork directly below its source when one list and group hold both,
  * saving positions as a move would. Other forks keep the new-session slot.
- * Null when no fork moves.
+ * Null when no saved position changes.
  */
 export function placeForksBelowSources(
   order: SidebarCustomOrder,
@@ -463,7 +463,7 @@ export function placeForksBelowSources(
       (list) => list.some((row) => row.id === forkId) && list.some((row) => row.id === sourceId),
     );
     if (!sameList || groupTitles?.get(forkId) !== groupTitles?.get(sourceId)) continue;
-    const { sequence, indexOf, savedCount } = customOrderSequence(
+    const { sequence, indexOf, newCount, savedCount } = customOrderSequence(
       placed,
       rows,
       activeOverride,
@@ -471,10 +471,13 @@ export function placeForksBelowSources(
     );
     const from = indexOf(forkId);
     const source = indexOf(sourceId);
-    if (from < 0 || source < 0 || from === source || from === source + 1) continue;
-    // A fork made in the cutoff second sorts with history, below its source.
+    if (from < 0 || source < 0 || from === source) continue;
+    const savedSlot = from >= newCount && from < newCount + savedCount;
+    if (from === source + 1 && savedSlot) continue;
+    // A fork made in the cutoff second sorts with history: it can start below
+    // its source, or right below it with no saved slot yet.
     const to = from < source ? source : source + 1;
-    const savedEnd = Math.max(savedCount, from + 1, to + 1);
+    const savedEnd = Math.max(newCount + savedCount, from + 1, to + 1);
     placed = { ...placed, ids: arrayMove(sequence, from, to).slice(0, savedEnd) };
   }
   return placed === order ? null : placed;
