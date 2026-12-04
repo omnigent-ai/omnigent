@@ -119,6 +119,7 @@ function serve(
     if (path === `${TICKET}/pull-requests`) return [200, list([])];
     if (path === `${TICKET}/pull-requests/status`) return [200, list([])];
     if (path === `${TICKET}/sessions`) return [200, list([])];
+    if (path === `${TICKET}/attachments`) return [200, list([])];
     if (path === `${TICKET}/seen`) return [200, { ticket_id: TICKET_ID, seen_position: 0 }];
     if (path === `${TICKET}/comments`) return [200, { ticket: ticket(shown), comment: {} }];
     if (path === `${PROJECT}/identities`) return [200, IDENTITIES];
