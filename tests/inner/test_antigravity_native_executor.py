@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import httpx
 import pytest
 
 import omnigent.inner.antigravity_native_executor as executor_mod
@@ -416,7 +417,7 @@ def test_enqueue_session_message_inject_failure_returns_false(
 
 
 # ---------------------------------------------------------------------------
-# interrupt_session (real interrupt via CancelCascadeSteps)
+# interrupt_session (native foreground invocation)
 # ---------------------------------------------------------------------------
 
 
@@ -486,6 +487,29 @@ def test_interrupt_rejects_another_sessions_shared_bridge(
         lambda _id: pytest.fail("looked up another session's cascade"),
     )
     assert executor_mod.interrupt_active_cascade(tmp_path, "inactive-session") is False
+
+
+@pytest.mark.parametrize(
+    "observation", [httpx.ReadTimeout("timeout"), ValueError("invalid"), [{}]]
+)
+def test_interrupt_rejects_unreadable_native_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observation: object
+) -> None:
+    _seed_state(tmp_path)
+    monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda _id: _PORT)
+
+    def steps(_port: int, _id: str) -> object:
+        if isinstance(observation, Exception):
+            raise observation
+        return observation
+
+    monkeypatch.setattr(executor_mod, "get_trajectory_steps", steps)
+    monkeypatch.setattr(
+        executor_mod,
+        "cancel_cascade_invocation",
+        lambda *_: pytest.fail("cancelled without steps"),
+    )
+    assert executor_mod.interrupt_active_cascade(tmp_path, None) is False
 
 
 def test_interrupt_session_rpc_failure_returns_false(

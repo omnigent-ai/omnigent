@@ -41,7 +41,7 @@ from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runner.native.orchestration import (
     _cancel_auto_forwarder_task,
     _claude_native_bridge_id_for_session,
-    _session_labels_for_runner_spawn,
+    _fetch_session_labels,
 )
 from omnigent.runner.resource_registry import (
     _STATUS_EMITTING_TERMINAL_ROLES,
@@ -890,9 +890,15 @@ class NativeInterruptRunner:
         )
         from omnigent.inner.antigravity_native_executor import interrupt_active_cascade
 
-        labels = await _session_labels_for_runner_spawn(
-            server_client=self._server_client, session_id=conv_id
-        )
+        labels = await _fetch_session_labels(server_client=self._server_client, session_id=conv_id)
+        if labels is None:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "antigravity_native_interrupt_unconfirmed",
+                    "detail": "Could not resolve the Antigravity session's native bridge.",
+                },
+            )
         bridge_dir = bridge_dir_for_bridge_id(
             labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or conv_id
         )
@@ -907,6 +913,7 @@ class NativeInterruptRunner:
                     "detail": "Could not interrupt a running Antigravity turn for this session.",
                 },
             )
+        self._defer_parent_wake_after_native_interrupt(conv_id)
         return Response(status_code=204)
 
     async def _opencode_interrupt(self, conv_id: str) -> Response | None:

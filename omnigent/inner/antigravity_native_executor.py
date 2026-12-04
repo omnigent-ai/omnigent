@@ -288,12 +288,15 @@ def interrupt_active_cascade(bridge_dir: Path, request_session_id: str | None) -
     cascade_id = state.conversation_id
     port = resolve_language_server_port(cascade_id)
     if port is None:
+        _logger.warning("No native Antigravity interrupt port for cascade=%s", cascade_id)
         return False
     try:
         steps = get_trajectory_steps(port, cascade_id)
         # Pending native approvals are answered by the interaction bridge.
         if not steps or any(
-            not isinstance(step, dict) or step.get("status") == "CORTEX_STEP_STATUS_WAITING"
+            not isinstance(step, dict)
+            or not isinstance(step.get("status"), str)
+            or step["status"] == "CORTEX_STEP_STATUS_WAITING"
             for step in steps
         ):
             return False

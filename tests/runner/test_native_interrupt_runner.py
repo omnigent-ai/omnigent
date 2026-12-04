@@ -158,11 +158,10 @@ async def test_antigravity_interrupt_routes_through_the_owned_bridge(
 ) -> None:
     from omnigent.harnesses.antigravity_native import bridge
     from omnigent.inner import antigravity_native_executor
-    from omnigent.runner.native import interrupt as interrupt_mod
 
     labels = {bridge.ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY: "shared-bridge"}
-    monkeypatch.setattr(
-        interrupt_mod, "_session_labels_for_runner_spawn", AsyncMock(return_value=labels)
+    client = SimpleNamespace(
+        get=AsyncMock(return_value=httpx.Response(200, json={"labels": labels}))
     )
     observed = []
 
@@ -171,11 +170,38 @@ async def test_antigravity_interrupt_routes_through_the_owned_bridge(
         return accepted
 
     monkeypatch.setattr(antigravity_native_executor, "interrupt_active_cascade", _cancel)
-    runner, _ = _make_runner()
+    runner, captured = _make_runner(server_client=client)
+    captured["current_work_id"] = "work-1"
     response = await runner.interrupt("antigravity-native", "active-session")
     assert (response.status_code if response is not None else None) == status
     assert observed == [(bridge.bridge_dir_for_bridge_id("shared-bridge"), "active-session")]
+    assert runner.take_pending_interrupt("active-session") == (
+        (True, "work-1") if accepted else (False, None)
+    )
     assert await runner.stop("antigravity-native", "active-session") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply", [httpx.ReadTimeout("timeout"), httpx.Response(503), httpx.Response(200, json=[])]
+)
+async def test_antigravity_interrupt_needs_labels_to_identify_an_inherited_bridge(
+    monkeypatch: pytest.MonkeyPatch, reply: httpx.Response | Exception
+) -> None:
+    from omnigent.inner import antigravity_native_executor
+
+    client = SimpleNamespace(
+        get=AsyncMock(side_effect=[reply]),
+    )
+    runner, _ = _make_runner(server_client=client)
+    monkeypatch.setattr(
+        antigravity_native_executor,
+        "interrupt_active_cascade",
+        lambda *_: pytest.fail("looked up a session-ID bridge without resolving its labels"),
+    )
+    response = await runner.interrupt("antigravity-native", "replacement-session")
+    assert response is not None and response.status_code == 503
+    assert runner.take_pending_interrupt("replacement-session") == (False, None)
 
 
 _OPENCODE_STATE = SimpleNamespace(
