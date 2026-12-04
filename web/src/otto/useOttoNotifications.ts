@@ -31,10 +31,29 @@ import {
   useOttoStatus,
   useSaveOttoNotificationPrefs,
 } from "./ottoQueries";
-import { readSeenRecord, withNotifyLock, writeSeenRecord } from "./ottoSeenStore";
+import {
+  anotherWindowViewing,
+  markThisWindowViewing,
+  readSeenRecord,
+  readSnoozes,
+  withNotifyLock,
+  writeSeenRecord,
+  writeSnoozes,
+} from "./ottoSeenStore";
 
 /** How often held notifications are rechecked, so they go out when quiet hours end. */
 const QUIET_RECHECK_MS = 60_000;
+/** How often a window looking at Otto says so, well inside `VIEWING_STALE_MS`. */
+const VIEWING_BEAT_MS = 15_000;
+
+/** One channel failing doesn't stop the others; it's logged rather than swallowed. */
+function attempt(channel: string, send: () => void): void {
+  try {
+    send();
+  } catch (error) {
+    console.warn(`[otto] ${channel} notification failed:`, error);
+  }
+}
 
 export function deliverOttoNotification(
   notification: OttoNotification,
@@ -43,22 +62,26 @@ export function deliverOttoNotification(
 ): void {
   const channels = notificationChannels(notification, prefs);
   if (channels.toast) {
-    toast(notification.title, {
-      id: `otto:${notification.key}`,
-      description: notification.body,
-      action: { label: "Open", onClick: () => navigate(notification.href) },
-    });
+    attempt("toast", () =>
+      toast(notification.title, {
+        id: `otto:${notification.key}`,
+        description: notification.body,
+        action: { label: "Open", onClick: () => navigate(notification.href) },
+      }),
+    );
   }
   if (channels.desktop) {
-    showNotification({
-      title: notification.title,
-      body: notification.body,
-      tag: `omnigent:otto:${notification.key}`,
-      onClick: () => navigate(notification.href),
-      navigatePath: notification.href,
-    });
+    attempt("desktop", () =>
+      showNotification({
+        title: notification.title,
+        body: notification.body,
+        tag: notification.tag,
+        onClick: () => navigate(notification.href),
+        navigatePath: notification.href,
+      }),
+    );
   }
-  if (channels.sound) playOttoChime();
+  if (channels.sound) attempt("sound", playOttoChime);
 }
 
 export function useOttoNotifications(): void {
@@ -95,6 +118,18 @@ export function useOttoNotifications(): void {
   const viewingOtto = focused && pathname === rebasePath(OTTO_PAGE_PATH);
   const items = needsYou.isError ? null : (needsYou.data?.items ?? null);
 
+  // Tell other windows while this one is looking at Otto, so they hold their alerts.
+  useEffect(() => {
+    if (!enabled) return;
+    markThisWindowViewing(viewingOtto, Date.now());
+    if (!viewingOtto) return;
+    const beat = window.setInterval(() => markThisWindowViewing(true, Date.now()), VIEWING_BEAT_MS);
+    return () => {
+      window.clearInterval(beat);
+      markThisWindowViewing(false, Date.now());
+    };
+  }, [enabled, viewingOtto]);
+
   useEffect(() => {
     if (!enabled || !status.data) return;
     // A first visit counts what's already there as seen, so it waits for the list to load.
@@ -104,16 +139,19 @@ export function useOttoNotifications(): void {
       unreadKey: unreadKeyOf(status.data),
       unreadPreview: status.data.unreadPreview,
     };
-    void withNotifyLock(() => {
+    withNotifyLock(() => {
+      const nowMs = Date.now();
       const planned = planOttoNotifications(readSeenRecord(), snapshot, {
-        quiet: isQuietTime(prefs.quietHours, new Date()),
-        viewingOtto,
-        nowMs: Date.now(),
+        quiet: isQuietTime(prefs.quietHours, new Date(nowMs)),
+        viewingOtto: viewingOtto || anotherWindowViewing(nowMs),
+        nowMs,
+        snoozed: readSnoozes(),
       });
-      writeSeenRecord(planned.record);
       for (const notification of planned.notifications) {
         deliverOttoNotification(notification, prefs, (path) => navigate(path));
       }
-    });
+      writeSeenRecord(planned.record);
+      writeSnoozes(planned.snoozed);
+    }).catch((error: unknown) => console.warn("[otto] notifications failed:", error));
   }, [enabled, status.data, items, prefs, viewingOtto, navigate, tick]);
 }

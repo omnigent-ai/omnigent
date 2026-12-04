@@ -187,24 +187,27 @@ export function isQuietTime(quietHours: QuietHours, now: Date): boolean {
   return !working;
 }
 
-export type OttoNotification =
-  | { kind: "needs_you"; key: string; title: string; body: string; href: string }
-  | { kind: "from_otto"; key: string; title: string; body: string; href: string };
-
-/**
- * What this person has already been told, kept in the browser so every tab and window and every
- * reload shares it. It stays small: entries expire and are capped.
- */
-export interface OttoSeenRecord {
-  /** Needs-you items already notified or seen, by `itemKey`, with when each was last listed. */
-  notified: Readonly<Record<string, number>>;
-  /** `unreadKey` of Otto's newest message already told or seen, if any. */
-  fromOtto: string | null;
-  /** Items snoozed from this device, by id, with when the snooze ends (epoch ms). */
-  snoozed: Readonly<Record<string, number>>;
+export interface OttoNotification {
+  kind: "needs_you" | "from_otto";
+  key: string;
+  /** Notification tag. A session's approval shares the session's own tag, so the browser shows
+   * one banner for it whichever path alerts first. */
+  tag: string;
+  title: string;
+  body: string;
+  href: string;
 }
 
-export const EMPTY_SEEN_RECORD: OttoSeenRecord = { notified: {}, fromOtto: null, snoozed: {} };
+/**
+ * What this person has already been told, shared by every tab, window and reload. Items and
+ * Otto's messages are kept by key with when each was last listed, so a window planning from an
+ * older fetch can't bring back something already told. Entries expire and are capped.
+ */
+export interface OttoSeenRecord {
+  notified: Readonly<Record<string, number>>;
+}
+
+export const EMPTY_SEEN_RECORD: OttoSeenRecord = { notified: {} };
 
 export interface OttoSnapshot {
   /** Null when the Needs-you list couldn't be read; Otto's own messages still notify. */
@@ -215,9 +218,9 @@ export interface OttoSnapshot {
   unreadPreview: string | null;
 }
 
-/** An item listed again within this long counts as already notified. */
-export const NOTIFIED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-/** Most items remembered; the oldest are forgotten first. */
+/** Something listed again within this long counts as already notified. */
+export const NOTIFIED_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** Most keys remembered; the least recently listed are forgotten first. */
 export const NOTIFIED_CAP = 500;
 /** More new items than this at once become one summary instead of a burst. */
 export const BURST_LIMIT = 3;
@@ -233,12 +236,17 @@ function shortHash(text: string): string {
 
 /** A changed title means a changed ask, so it notifies again. */
 function itemKey(item: NeedsYouItem): string {
-  return `${item.id}:${shortHash(item.title)}`;
+  return `item:${item.id}:${shortHash(item.title)}`;
 }
 
-/** A session's approval prompt already alerts through the session's own notifications. */
-function notifiedElsewhere(item: NeedsYouItem): boolean {
-  return item.kind === "approval" && item.refs.sessionId !== null;
+function fromOttoKey(unreadKey: string): string {
+  return `otto:${shortHash(unreadKey)}`;
+}
+
+function itemTag(item: NeedsYouItem, key: string): string {
+  return item.kind === "approval" && item.refs.sessionId !== null
+    ? `omnigent:session:${item.refs.sessionId}`
+    : `omnigent:otto:${key}`;
 }
 
 export const OTTO_PAGE_PATH = "/otto";
@@ -264,33 +272,46 @@ function pruneNotified(notified: Record<string, number>, nowMs: number): Record<
   return Object.fromEntries(kept);
 }
 
+export interface OttoPlan {
+  record: OttoSeenRecord;
+  /** Snoozes still pending; ended ones that came back are dropped. */
+  snoozed: Record<string, number>;
+  notifications: OttoNotification[];
+}
+
 /**
- * What to notify for one new snapshot, and the record to keep.
+ * What to notify for one new snapshot, and what to keep.
  *
  * With no record yet (a first visit), everything already there counts as seen. `viewingOtto`
- * means the person is looking at Otto's page: new things count as seen and nothing fires.
+ * means the person is looking at Otto's page in some window: new things count as seen and
+ * nothing fires. `snoozed` holds the snoozes made on this device, by item id, ending at ms.
  */
 export function planOttoNotifications(
   record: OttoSeenRecord | null,
   snapshot: OttoSnapshot,
-  { quiet, viewingOtto, nowMs }: { quiet: boolean; viewingOtto: boolean; nowMs: number },
-): { record: OttoSeenRecord; notifications: OttoNotification[] } {
+  {
+    quiet,
+    viewingOtto,
+    nowMs,
+    snoozed: snoozedIn = {},
+  }: { quiet: boolean; viewingOtto: boolean; nowMs: number; snoozed?: Record<string, number> },
+): OttoPlan {
+  const snoozed = new Map(Object.entries(snoozedIn));
   if (record === null) {
-    const notified = Object.fromEntries(
-      (snapshot.items ?? []).map((item) => [itemKey(item), nowMs]),
-    );
-    return { record: { notified, fromOtto: snapshot.unreadKey, snoozed: {} }, notifications: [] };
+    const notified: Record<string, number> = {};
+    for (const item of snapshot.items ?? []) notified[itemKey(item)] = nowMs;
+    if (snapshot.unreadKey !== null) notified[fromOttoKey(snapshot.unreadKey)] = nowMs;
+    return { record: { notified }, snoozed: Object.fromEntries(snoozed), notifications: [] };
   }
 
   const notified: Record<string, number> = { ...record.notified };
-  const snoozed = new Map(Object.entries(record.snoozed));
-  const ready: NeedsYouItem[] = [];
+  const ready: { item: NeedsYouItem; key: string }[] = [];
   for (const item of snapshot.items ?? []) {
     const key = itemKey(item);
     const snoozeEndsMs = snoozed.get(item.id);
     const snoozeEnded = snoozeEndsMs !== undefined && snoozeEndsMs <= nowMs;
     const isNew = notified[key] === undefined || snoozeEnded;
-    if (!isNew || notifiedElsewhere(item) || viewingOtto) {
+    if (!isNew || viewingOtto) {
       notified[key] = nowMs;
       if (snoozeEnded) snoozed.delete(item.id);
       continue;
@@ -299,7 +320,7 @@ export function planOttoNotifications(
     if (quiet && item.kind !== "reminder" && !snoozeEnded) continue;
     notified[key] = nowMs;
     if (snoozeEnded) snoozed.delete(item.id);
-    ready.push(item);
+    ready.push({ item, key });
   }
 
   const notifications: OttoNotification[] =
@@ -307,30 +328,33 @@ export function planOttoNotifications(
       ? [
           {
             kind: "needs_you",
-            key: `needs-you-summary:${nowMs}`,
+            key: `summary:${nowMs}`,
+            tag: `omnigent:otto:summary:${nowMs}`,
             title: `Otto · ${ready.length} things need you`,
-            body: `${ready[0].title}; ${ready[1].title} and more`,
+            body: `${ready[0].item.title}; ${ready[1].item.title} and more`,
             href: OTTO_PAGE_PATH,
           },
         ]
-      : ready.map((item) => ({
+      : ready.map(({ item, key }) => ({
           kind: "needs_you",
-          key: `needs-you:${itemKey(item)}`,
+          key,
+          tag: itemTag(item, key),
           title: `Otto · ${item.title}`,
           body: item.where ?? "Needs you",
           href: item.href ?? OTTO_PAGE_PATH,
         }));
 
   // A new unread message from Otto waits through quiet hours, since it stays unseen until then.
-  let fromOtto = record.fromOtto;
-  if (snapshot.unreadKey !== null && snapshot.unreadKey !== record.fromOtto) {
-    if (viewingOtto) {
-      fromOtto = snapshot.unreadKey;
+  if (snapshot.unreadKey !== null) {
+    const key = fromOttoKey(snapshot.unreadKey);
+    if (notified[key] !== undefined || viewingOtto) {
+      notified[key] = nowMs;
     } else if (!quiet) {
-      fromOtto = snapshot.unreadKey;
+      notified[key] = nowMs;
       notifications.push({
         kind: "from_otto",
-        key: `from-otto:${shortHash(snapshot.unreadKey)}`,
+        key,
+        tag: `omnigent:otto:${key}`,
         title: "Otto",
         body: snapshot.unreadPreview ?? FROM_OTTO_FALLBACK,
         href: OTTO_PAGE_PATH,
@@ -342,7 +366,8 @@ export function planOttoNotifications(
     [...snoozed].filter(([, untilMs]) => nowMs - untilMs < NOTIFIED_TTL_MS),
   );
   return {
-    record: { notified: pruneNotified(notified, nowMs), fromOtto, snoozed: liveSnoozes },
+    record: { notified: pruneNotified(notified, nowMs) },
+    snoozed: liveSnoozes,
     notifications,
   };
 }

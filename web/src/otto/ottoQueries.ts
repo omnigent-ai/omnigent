@@ -114,7 +114,7 @@ export function useSnoozeNeedsYou() {
     mutationFn: async ({ itemId, choice }: { itemId: string; choice: SnoozeChoice }) => {
       const until = snoozeUntil(choice);
       await snoozeNeedsYou(itemId, until, choice);
-      recordSnooze(itemId, until.getTime());
+      await recordSnooze(itemId, until.getTime());
     },
     onSuccess: async () => {
       await Promise.all([

@@ -24,7 +24,7 @@ import {
   deviceTimeZone,
 } from "./ottoNotifications";
 import { OTTO_QUERY_KEYS } from "./ottoQueries";
-import { writeSeenRecord } from "./ottoSeenStore";
+import { VIEWING_STORAGE_KEY, resetSeenStoreForTests, writeSeenRecord } from "./ottoSeenStore";
 import { OTTO_INFO } from "./testUtils";
 import { useOttoNotifications } from "./useOttoNotifications";
 import type * as OttoApiModule from "./ottoApi";
@@ -86,6 +86,7 @@ const WORKDAY = new Date(Date.UTC(2026, 11, 2, 14, 0));
 
 beforeEach(() => {
   window.localStorage.clear();
+  resetSeenStoreForTests();
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(WORKDAY);
   vi.mocked(getOttoStatus).mockResolvedValue(STATUS);
@@ -115,14 +116,14 @@ describe("Otto's notifications in the app", () => {
     queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, { items: [decision], hasMore: false });
     await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
     expect(toast).toHaveBeenCalledWith("Otto · Choose a branch base", {
-      id: expect.stringMatching(/^otto:needs-you:T-14:/),
+      id: expect.stringMatching(/^otto:item:T-14:/),
       description: "web-app · T-14",
       action: { label: "Open", onClick: expect.any(Function) },
     });
     expect(showNotification).toHaveBeenCalledWith(
       expect.objectContaining({
         title: "Otto · Choose a branch base",
-        tag: expect.stringMatching(/^omnigent:otto:needs-you:T-14:/),
+        tag: expect.stringMatching(/^omnigent:otto:item:T-14:/),
         navigatePath: "/tickets/T-14",
       }),
     );
@@ -231,6 +232,37 @@ describe("Otto's notifications in the app", () => {
     );
     await Promise.resolve();
     expect(saveOttoNotificationPrefs).not.toHaveBeenCalled();
+  });
+
+  it("holds alerts while another window is looking at Otto", async () => {
+    window.localStorage.setItem(VIEWING_STORAGE_KEY, JSON.stringify({ other: WORKDAY.getTime() }));
+    const { queryClient } = setup();
+    await loaded(queryClient);
+    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, { items: [decision], hasMore: false });
+    await Promise.resolve();
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it("keeps notifying from memory when this browser blocks storage", async () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+    const { queryClient } = setup();
+    await loaded(queryClient);
+    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, { items: [decision], hasMore: false });
+    await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
+    vi.restoreAllMocks();
+  });
+
+  it("keeps going when one channel fails", async () => {
+    vi.mocked(toast).mockImplementationOnce(() => {
+      throw new Error("toaster gone");
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { queryClient } = setup();
+    await loaded(queryClient);
+    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, { items: [decision], hasMore: false });
+    await waitFor(() => expect(showNotification).toHaveBeenCalledTimes(1));
   });
 
   it("doesn't notify on Otto's page while the person is looking at it", async () => {

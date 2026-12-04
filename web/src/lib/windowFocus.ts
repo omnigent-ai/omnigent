@@ -4,11 +4,16 @@
 // desktop app's focused window as unfocused.
 import { useSyncExternalStore } from "react";
 
+import { isNativeShell } from "@/lib/nativeBridge";
+
 let focused: boolean | null = null;
 let attached = false;
 const listeners = new Set<() => void>();
 
-function polledFocus(): boolean {
+/** The starting guess. The desktop app's `document.hasFocus()` can say a focused window
+ * isn't, so there a visible window starts focused until a blur says otherwise. */
+function initialFocus(): boolean {
+  if (isNativeShell()) return document.visibilityState !== "hidden";
   return typeof document.hasFocus === "function" ? document.hasFocus() : true;
 }
 
@@ -21,7 +26,7 @@ function setFocused(next: boolean): void {
 function attach(): void {
   if (attached || typeof window === "undefined") return;
   attached = true;
-  focused = polledFocus();
+  focused = initialFocus();
   window.addEventListener("focus", () => setFocused(true));
   window.addEventListener("blur", () => setFocused(false));
   // Interacting with the page means this window is focused, even if no focus event fired.

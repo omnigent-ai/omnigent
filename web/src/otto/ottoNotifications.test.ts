@@ -44,15 +44,26 @@ interface Step {
   at?: number;
 }
 
-/** Feeds snapshots in order, as one tab would, and returns each step's notification kinds and titles. */
-function run(steps: Step[], start: OttoSeenRecord | null = null) {
+/** Feeds snapshots in order, as one tab would, and returns each step's notification titles. */
+function run(
+  steps: Step[],
+  start: OttoSeenRecord | null = null,
+  startSnoozes: Record<string, number> = {},
+) {
   let record = start;
+  let snoozed = startSnoozes;
   const out = steps.map(({ snap, quiet = false, viewingOtto = false, at = 0 }) => {
-    const planned = planOttoNotifications(record, snap, { quiet, viewingOtto, nowMs: at * 60_000 });
+    const planned = planOttoNotifications(record, snap, {
+      quiet,
+      viewingOtto,
+      nowMs: at * 60_000,
+      snoozed,
+    });
     record = planned.record;
+    snoozed = planned.snoozed;
     return planned.notifications.map((notification) => notification.title);
   });
-  return { out, record };
+  return { out, record, snoozed };
 }
 
 /** The record a first visit leaves, with `items` already there. */
@@ -116,18 +127,17 @@ describe("Otto's notifications", () => {
   });
 
   it("notifies a snoozed item when it comes back, even in quiet hours", () => {
-    const seeded = firstVisit([item("T-1")]);
-    const snoozed = { ...seeded, snoozed: { "T-1": 30 * 60_000 } };
-    expect(
-      run(
-        [
-          { snap: snapshot([]), at: 10 },
-          { snap: snapshot([item("T-1")]), quiet: true, at: 31 },
-          { snap: snapshot([item("T-1")]), at: 32 },
-        ],
-        snoozed,
-      ).out,
-    ).toEqual([[], ["Otto · Choose T-1"], []]);
+    const result = run(
+      [
+        { snap: snapshot([]), at: 10 },
+        { snap: snapshot([item("T-1")]), quiet: true, at: 31 },
+        { snap: snapshot([item("T-1")]), at: 32 },
+      ],
+      firstVisit([item("T-1")]),
+      { "T-1": 30 * 60_000 },
+    );
+    expect(result.out).toEqual([[], ["Otto · Choose T-1"], []]);
+    expect(result.snoozed).toEqual({});
   });
 
   it("holds new items in quiet hours and sends them when the hours end, but not reminders", () => {
@@ -148,13 +158,34 @@ describe("Otto's notifications", () => {
     expect(out[1]).toEqual([`Otto · ${many.length} things need you`]);
   });
 
-  it("leaves a session's approval prompt to the session's own notification", () => {
+  it("alerts for a session's approval under the session's own tag, so the browser shows one", () => {
     const approval = item("A-1", {
       kind: "approval",
       title: "Approve: run the build",
       refs: { ticketId: null, sessionId: "s1", elicitationId: "e1" },
     });
-    expect(run([{ snap: snapshot([]) }, { snap: snapshot([approval]) }]).out).toEqual([[], []]);
+    const { notifications } = planOttoNotifications(firstVisit([]), snapshot([approval]), {
+      quiet: false,
+      viewingOtto: false,
+      nowMs: 0,
+    });
+    expect(notifications).toEqual([
+      expect.objectContaining({
+        title: "Otto · Approve: run the build",
+        tag: "omnigent:session:s1",
+      }),
+    ]);
+  });
+
+  it("doesn't tell an older message again when a window plans from an older fetch", () => {
+    const { out } = run([
+      { snap: snapshot([]) },
+      { snap: snapshot([], "item:m1") },
+      { snap: snapshot([], "item:m2") },
+      // A second window, still holding the first fetch, plans with m1.
+      { snap: snapshot([], "item:m1") },
+    ]);
+    expect(out).toEqual([[], ["Otto"], ["Otto"], []]);
   });
 
   it("tells the person about each new message from Otto, even while an earlier one is unread", () => {
@@ -177,8 +208,8 @@ describe("Otto's notifications", () => {
     const seeded = run([{ snap: snapshot([item("T-1")]) }]).record;
     const { out, record } = run([{ snap: snapshot(null, "item:m1") }], seeded);
     expect(out).toEqual([["Otto"]]);
-    // Nothing about the list is forgotten while it can't load.
-    expect(Object.keys(record?.notified ?? {})).toHaveLength(1);
+    // Nothing about the list is forgotten while it can't load; Otto's message joins it.
+    expect(Object.keys(record?.notified ?? {})).toHaveLength(2);
   });
 
   it("stays silent while the person is looking at Otto, and doesn't catch up afterwards", () => {
@@ -285,7 +316,14 @@ describe("preferences", () => {
   });
 
   it("send desktop alerts for Needs you by default, and Otto's messages only when chosen", () => {
-    const needsYou = { kind: "needs_you", key: "k", title: "t", body: "b", href: "/" } as const;
+    const needsYou = {
+      kind: "needs_you",
+      key: "k",
+      tag: "g",
+      title: "t",
+      body: "b",
+      href: "/",
+    } as const;
     const fromOtto = { ...needsYou, kind: "from_otto" } as const;
     const prefs = DEFAULT_OTTO_NOTIFICATION_PREFS;
     expect(notificationChannels(needsYou, prefs)).toEqual({
