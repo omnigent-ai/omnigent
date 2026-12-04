@@ -1,5 +1,5 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { HighlightedText, occurrenceRanges } from "@/components/ui/quick-pick";
+import { HighlightedText } from "@/components/ui/quick-pick";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import {
@@ -12,6 +12,7 @@ import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { StageBadge } from "./FactoryStageAppearance";
+import { factorySearchRanges } from "./factorySearchMatch";
 import { projectTicketPanelSearch } from "./projectHomeNavigation";
 
 function searchStatus(pending: boolean, failed: boolean, count: number, more: boolean): string {
@@ -22,9 +23,11 @@ function searchStatus(pending: boolean, failed: boolean, count: number, more: bo
   return `${count}${suffix} matching ${noun}`;
 }
 
-/** Plain text with every case-insensitive search term highlighted. */
+/** Plain text with every Factory search term highlighted. */
 function SearchMatch({ text, query }: { text: string; query: string }) {
-  return <HighlightedText text={text} ranges={occurrenceRanges(query, text)} highlight="strong" />;
+  return (
+    <HighlightedText text={text} ranges={factorySearchRanges(query, text)} highlight="strong" />
+  );
 }
 
 function SearchResult({
