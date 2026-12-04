@@ -16,8 +16,9 @@
 # `up` prints KEY=VALUE lines (URL, RUN_DIR, PORT, SERVER_PID, HOST_PID); the
 # last line is the URL. `--auth-header` signs requests in by their
 # X-Forwarded-Email header, so owner/member checks can act as different users;
-# it also prints AUTH=header. `down` stops the instance's process groups and deletes
-# its run dir (--keep leaves the dir for post-mortem). `--all` stops every
+# it also prints AUTH=header. `down` stops the instance's process groups and any
+# process still running from its run dir, such as an agent's tmux server, then deletes
+# the run dir (--keep leaves it for post-mortem). `--all` stops every
 # instance started from the current worktree. See dev/branch-server.md for the e2e recipe.
 #
 # Every inherited OMNIGENT_* variable is cleared before launch. To test a change
@@ -60,6 +61,40 @@ stop_group() {
   kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
   for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.5; done
   kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+}
+
+# PIDs of processes still running from RUN: its data dir is in their environment.
+# Agents' tmux servers daemonize out of the server's and host's process groups, so
+# down finds them here; matching the exact run dir never touches another run.
+run_pids() {
+  local run=$1 pattern
+  if [[ -d /proc/self ]]; then
+    # One pass over every environment, each variable a NUL-separated record.
+    pattern=$(printf '%s' "OMNIGENT_DATA_DIR=$run/" | sed 's/[][\\.*^$+?(){}|]/\\&/g')
+    grep -lzE -- "^$pattern" /proc/[0-9]*/environ 2>/dev/null |
+      sed -n 's#^/proc/\([0-9]*\)/environ$#\1#p' | grep -vxF -e "$$" -e "$BASHPID" || true
+  else
+    # No /proc (macOS): ps -E prints each process's environment after its command.
+    ps -E -ww -o pid= -o command= 2>/dev/null |
+      awk -v want=" OMNIGENT_DATA_DIR=$run/" -v self="$$" '$1 != self && index($0, want) { print $1 }'
+  fi
+  return 0
+}
+
+stop_run_leftovers() {
+  local run=$1 pids
+  pids=$(run_pids "$run" | tr '\n' ' ')
+  [[ -n ${pids// /} ]] || return 0
+  echo "stopping $(wc -w <<< "$pids") leftover process(es) from $run" >&2
+  # shellcheck disable=SC2086
+  kill -TERM $pids 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    [[ -n $(run_pids "$run") ]] || return 0
+    sleep 0.5
+  done
+  pids=$(run_pids "$run" | tr '\n' ' ')
+  # shellcheck disable=SC2086
+  [[ -z ${pids// /} ]] || kill -KILL $pids 2>/dev/null || true
 }
 
 # Refuse anything that isn't a run dir this script created.
@@ -229,6 +264,7 @@ down_one() {
   source "$run/state"
   stop_group "$HOST_PID"
   stop_group "$SERVER_PID"
+  stop_run_leftovers "$run"
   if ((keep)); then echo "stopped; kept $run"; else rm -rf -- "$run"; echo "stopped; removed $run"; fi
 }
 
