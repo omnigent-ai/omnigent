@@ -219,9 +219,9 @@ function KpiEditor({
       </p>
       {save.error && (
         <p role="alert" className="text-sm text-destructive">
-          {conflict
-            ? "Definitions changed while you were editing. Discard this draft and reload before editing again."
-            : writeErrorMessage(save.error)}
+          {writeErrorMessage(save.error)}
+          {conflict &&
+            " If definitions changed, discard this draft and reload before editing again."}
         </p>
       )}
       {reload.error && (
