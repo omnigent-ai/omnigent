@@ -10,8 +10,10 @@ import pytest
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlAssistantProfile
-from omnigent.db.utils import get_or_create_engine
+from omnigent.db.utils import generate_task_id, get_or_create_engine
+from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.server import assistant_metrics as metrics_module
+from omnigent.server.assistant_mailbox import DOORBELL_TEXT
 from omnigent.server.assistant_metrics import (
     FLAG_DISMISSED,
     FLAG_RAISED,
@@ -21,12 +23,14 @@ from omnigent.server.assistant_metrics import (
     NOTIFICATIONS_LOUDER,
     NOTIFICATIONS_QUIETER,
     OPENED,
+    TOLD_UNASKED,
     AssistantMetrics,
     item_key,
     item_kind,
     metrics_report,
     notification_change,
     record_assistant_event,
+    turn_started_unasked,
 )
 from omnigent.server.assistant_settings import DEFAULT_NOTIFICATIONS
 from omnigent.server.needs_you import GROUP_OF_KIND, NeedsYouItem, NeedsYouPage
@@ -237,6 +241,50 @@ def test_opening_the_page_counts_once_a_day(db_uri: str) -> None:
     ]
 
 
+def _say(
+    conversations: Any, session_id: str, role: str, text: str, *, hidden: bool = False
+) -> None:
+    content_type = "input_text" if role == "user" else "output_text"
+    conversations.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=generate_task_id(),
+                data=MessageData(
+                    role=role,
+                    agent=None if role == "user" else "assistant",
+                    is_meta=hidden,
+                    content=[{"type": content_type, "text": text}],
+                ),
+            )
+        ],
+    )
+
+
+def test_a_turn_the_doorbell_started_is_unasked_and_the_persons_turn_is_not(db_uri: str) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    otto = conversations.create_conversation(title="Otto").id
+    assert turn_started_unasked(conversations, otto) is False
+
+    _say(conversations, otto, "user", "What needs me?")
+    _say(conversations, otto, "assistant", "Two asks.")
+    assert turn_started_unasked(conversations, otto) is False
+
+    _say(conversations, otto, "user", DOORBELL_TEXT, hidden=True)
+    # Hidden context loaded after the ring, and Otto's own words, don't change who started it.
+    _say(conversations, otto, "user", "Skill: how to read mail", hidden=True)
+    _say(conversations, otto, "assistant", "Reading mail.")
+    assert turn_started_unasked(conversations, otto) is True
+
+    _say(conversations, otto, "user", "Anything else?")
+    assert turn_started_unasked(conversations, otto) is False
+
+    # A harness that echoes the doorbell as plain text still counts as the doorbell.
+    _say(conversations, otto, "user", DOORBELL_TEXT)
+    assert turn_started_unasked(conversations, otto) is True
+
+
 def _profile(db_uri: str, owner: str, created_at: int, settings: dict[str, Any] | None) -> None:
     with Session(get_or_create_engine(db_uri)) as session:
         session.add(
@@ -287,6 +335,8 @@ def test_the_report_aggregates_across_people_and_names_no_one(
         surface="agent",
         props={"changed": ["desktop"], "desktop": "off"},
     )
+    for minute in range(4):
+        _record(app, TOLD_UNASKED, ALICE, NOW - 3_600 + 60 * minute, surface="agent")
     conversations = SqlAlchemyConversationStore(db_uri)
     otto = conversations.create_conversation(title="Otto").id
     other = conversations.create_conversation(title="Alice's chat").id
@@ -340,7 +390,11 @@ def test_the_report_aggregates_across_people_and_names_no_one(
     cost = report["cost"]
     assert (cost["people_with_spend"], cost["person_days"], cost["total_usd"]) == (1, 2, 3.0)
     assert cost["person_days_over_budget"] == 1
-    assert report["unasked_messages"] is None
+    unasked = report["unasked_messages"]
+    assert (unasked["messages"], unasked["person_days_with_any"]) == (4, 1)
+    assert unasked["person_days_over_normal_cap"] == 1
+    assert unasked["per_person_day"] == round(4 / (2 * 7), 2)
+    assert withheld["unasked_messages"] == {"people_described": 2, "withheld": True}
     assert ALICE not in json.dumps(report) and BOB not in json.dumps(report)
 
 

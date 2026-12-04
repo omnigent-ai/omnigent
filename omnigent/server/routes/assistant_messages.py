@@ -16,6 +16,7 @@ from fastapi import APIRouter, Body, Depends, Request
 from omnigent.entities.conversation import ConversationItem
 from omnigent.runtime import session_stream
 from omnigent.server.assistant_messages import TellRef, tell_item, validate_card, validate_tell
+from omnigent.server.assistant_metrics import record_told
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._assistant_authority import (
     agent_assistant,
@@ -70,6 +71,7 @@ def create_assistant_messages_router(
         text, refs = validate_tell(body)
         item = await asyncio.to_thread(_write_message, conversations, source, text, refs)
         marked = await _mark_told(request, owner, refs)
+        await asyncio.to_thread(record_told, request.app, conversations, owner, source)
         return {"object": "assistant.told", "item_id": item.id, "marked": marked}
 
     @router.post("/assistant/agent/propose")

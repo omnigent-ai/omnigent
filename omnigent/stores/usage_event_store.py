@@ -40,6 +40,7 @@ EVENT_PROPERTIES: dict[str, frozenset[str]] = {
     "assistant.flag.raised": frozenset(),
     "assistant.flag.resolved": frozenset(),
     "assistant.flag.dismissed": frozenset(),
+    "assistant.told.unasked": frozenset(),
     "assistant.notifications.quieter": frozenset(
         {"changed", "toasts", "sound", "desktop", "quiet_hours"}
     ),

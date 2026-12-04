@@ -11,7 +11,10 @@ from typing import Any
 
 import pytest
 
-from omnigent.server.assistant_metrics import MESSAGE_SENT, OPENED
+from omnigent.db.utils import generate_task_id
+from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.server.assistant_mailbox import DOORBELL_TEXT
+from omnigent.server.assistant_metrics import MESSAGE_SENT, OPENED, TOLD_UNASKED
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.server.routes.test_assistant_workspace_routes import (  # noqa: F401 - pytest fixture
     ALICE,
@@ -69,6 +72,46 @@ async def test_a_persons_message_to_otto_is_counted_and_nothing_else_is(
         ALICE,
         workspace.otto.replace("-", ""),
         "desktop",
+    )
+
+
+async def test_otto_telling_the_person_counts_as_unasked_only_after_the_doorbell(
+    workspace: Workspace,  # noqa: F811 - imported fixture
+) -> None:
+    client, conversations = workspace.client, workspace.app.state.test_conversations
+
+    async def tell() -> None:
+        told = await client.post(
+            "/v1/assistant/agent/tell",
+            json={"text": "The nightly sync is back."},
+            headers=_as(ALICE, workspace.otto),
+        )
+        assert told.status_code == 200, told.text
+
+    await client.post(f"/v1/sessions/{workspace.otto}/events", json=MESSAGE, headers=_as(ALICE))
+    await tell()
+    assert _otto_events(workspace, TOLD_UNASKED) == []
+
+    conversations.append(
+        workspace.otto,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=generate_task_id(),
+                data=MessageData(
+                    role="user",
+                    is_meta=True,
+                    content=[{"type": "input_text", "text": DOORBELL_TEXT}],
+                ),
+            )
+        ],
+    )
+    await tell()
+    [unasked] = _otto_events(workspace, TOLD_UNASKED)
+    assert (unasked.user_id, unasked.session_id, unasked.surface) == (
+        ALICE,
+        workspace.otto.replace("-", ""),
+        "agent",
     )
 
 

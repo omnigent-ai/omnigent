@@ -19,9 +19,11 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.server.assistant_mailbox import DOORBELL_TEXT
 from omnigent.server.assistant_settings import notifications_settings
 from omnigent.server.needs_you import NeedsYouPage
 from omnigent.server.project_status import status_period
@@ -41,6 +43,7 @@ FLAG_RESOLVED = "assistant.flag.resolved"
 FLAG_DISMISSED = "assistant.flag.dismissed"
 NOTIFICATIONS_QUIETER = "assistant.notifications.quieter"
 NOTIFICATIONS_LOUDER = "assistant.notifications.louder"
+TOLD_UNASKED = "assistant.told.unasked"
 FLAG_OUTCOME_EVENTS = {"resolved": FLAG_RESOLVED, "dismissed": FLAG_DISMISSED}
 
 #: Hex characters an item id is hashed to, so events can join on it. Not for secrecy.
@@ -52,6 +55,11 @@ SMALL_COHORT_PEOPLE = 5
 #: The design's proposed daily background budget for each person's Otto, in USD.
 DAILY_BUDGET_USD = 2.0
 WEEK_SECONDS = 7 * 86_400
+#: Unasked messages a day the "Normal" setting allows.
+NORMAL_DAILY_UNASKED_CAP = 3
+#: Recent chat messages a ``tell_person`` call looks back through for what started its turn.
+_TURN_SCAN = 50
+_WINDOW_DAYS = {"7d": 7, "30d": 30}
 _LABEL_BATCH = 500
 #: How loud each desktop-alert mode is; a lower rank is quieter.
 _DESKTOP_RANK = {"off": 0, "needs_you": 1, "all": 2}
@@ -221,6 +229,45 @@ class AssistantMetrics:
             return
         self._opened[owner] = day_utc
         record_assistant_event(self.app, OPENED, owner, surface=surface)
+
+
+def _message_text(data: Any) -> str:
+    return "".join(
+        str(block.get("text") or "")
+        for block in getattr(data, "content", None) or []
+        if isinstance(block, dict)
+    )
+
+
+def turn_started_unasked(conversations: ConversationStore, session_id: str) -> bool:
+    """Whether Otto's current turn in *session_id* was started by the doorbell, not the person.
+
+    The latest user message decides. The doorbell's line, hidden or echoed as plain text, means
+    Otto is speaking unasked; other hidden context, such as loaded skill text, is passed over.
+    """
+    page = conversations.list_items(session_id, limit=_TURN_SCAN, order="desc", type="message")
+    for item in page.data:
+        data = item.data
+        if getattr(data, "role", None) != "user":
+            continue
+        if _message_text(data).strip() == DOORBELL_TEXT:
+            return True
+        if not getattr(data, "is_meta", False):
+            return False
+    return False
+
+
+def record_told(app: Any, conversations: ConversationStore, owner: str, session_id: str) -> None:
+    """Record a ``tell_person`` message Otto sent unasked. Never raises."""
+    if usage_event_store(app) is None:
+        return
+    try:
+        unasked = turn_started_unasked(conversations, session_id)
+    except Exception:
+        logger.warning("Couldn't tell whether Otto's message was asked for", exc_info=True)
+        return
+    if unasked:
+        record_assistant_event(app, TOLD_UNASKED, owner, session_id=session_id, surface="agent")
 
 
 def assistant_metrics(app: Any) -> AssistantMetrics | None:
@@ -410,6 +457,26 @@ def _cost(
     return section, people
 
 
+def _unasked(
+    events: Sequence[UsageEvent], since: int, window_days: int, people: int
+) -> dict[str, Any]:
+    per_person_day: Counter[tuple[str | None, str]] = Counter(
+        (event.user_id, datetime.fromtimestamp(event.created_at, tz=UTC).date().isoformat())
+        for event in events
+        if event.name == TOLD_UNASKED and event.created_at >= since
+    )
+    counts = list(per_person_day.values())
+    person_days = people * window_days
+    return {
+        "messages": sum(counts),
+        "per_person_day": round(sum(counts) / person_days, 2) if person_days else None,
+        "person_days_with_any": len(counts),
+        "per_person_day_when_any": _spread(counts),
+        "normal_daily_cap": NORMAL_DAILY_UNASKED_CAP,
+        "person_days_over_normal_cap": sum(count > NORMAL_DAILY_UNASKED_CAP for count in counts),
+    }
+
+
 def _cohort(section: dict[str, Any], people: int, show_small_cohort: bool) -> dict[str, Any]:
     """*section* with how many people it describes, its figures withheld below the threshold.
 
@@ -432,7 +499,7 @@ def metrics_report(
 
     Each section says how many people it describes. Below :data:`SMALL_COHORT_PEOPLE` its
     figures are withheld unless *show_small_cohort* asks for them. "Weekly active" always
-    covers the trailing 7 days. Unasked messages aren't measured yet.
+    covers the trailing 7 days. Days are UTC days, while the unasked cap is per local day.
     """
     usage = usage_event_store(metrics.app)
     period = status_period(window, now)
@@ -453,6 +520,7 @@ def metrics_report(
                 FLAG_DISMISSED,
                 NOTIFICATIONS_QUIETER,
                 NOTIFICATIONS_LOUDER,
+                TOLD_UNASKED,
             ),
         )
     )
@@ -464,6 +532,10 @@ def metrics_report(
         "needs_you": _needs_you(in_window, metrics.store.open_counts(), now),
         "flags": _flags(events, since),
         "notifications": (_notifications(events, since, profiles), people_with_otto),
+        "unasked_messages": (
+            _unasked(events, since, _WINDOW_DAYS[window], people_with_otto),
+            people_with_otto,
+        ),
         "cost": _cost(metrics.store, conversations, period.since_day_utc or "", period.today_utc),
     }
     return {
@@ -480,5 +552,4 @@ def metrics_report(
             name: _cohort(section, people, show_small_cohort)
             for name, (section, people) in sections.items()
         },
-        "unasked_messages": None,
     }
