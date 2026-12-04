@@ -5157,8 +5157,10 @@ def _child_transcript() -> list[dict[str, Any]]:
     ]
 
 
+@pytest.mark.parametrize("parent_message", [False, True], ids=["user-input", "parent-assignment"])
 async def test_mirror_posts_the_child_cascade_into_the_child_session(
     monkeypatch: pytest.MonkeyPatch,
+    parent_message: bool,
 ) -> None:
     """
     A sub-agent's own steps reach its child session, and the mirror then stops.
@@ -5169,7 +5171,30 @@ async def test_mirror_posts_the_child_cascade_into_the_child_session(
     closing its turn before the poll returns — so the turn-open check has to run
     per step, not per poll, or the mirror never notices it ended.
     """
-    monkeypatch.setattr(reader, "get_trajectory_steps", lambda _p, _c: _child_transcript())
+    transcript = _child_transcript()
+    if parent_message:
+        # agy 1.5 sends the child its task as a message from the parent cascade.
+        transcript[0] = {
+            "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": transcript[0]["metadata"],
+            "systemMessage": {
+                "eventType": "agent_message",
+                "agentMessage": {"sender": "parent", "content": "Read the file."},
+            },
+        }
+        transcript.insert(
+            0,
+            {
+                "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "systemMessage": {
+                    "eventType": "agent_message",
+                    "agentMessage": {"sender": "other", "content": "Unrelated notice."},
+                },
+            },
+        )
+    monkeypatch.setattr(reader, "get_trajectory_steps", lambda _p, _c: transcript)
     sink = _PostSink()
     monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
 
@@ -5178,6 +5203,7 @@ async def test_mirror_posts_the_child_cascade_into_the_child_session(
         await asyncio.wait_for(
             reader._mirror_subagent_cascade(
                 port=4242,
+                parent_cascade_id="parent",
                 child_cascade_id="child-aaa",
                 client=client,
                 child_session_id="conv_child_a",
@@ -5191,6 +5217,14 @@ async def test_mirror_posts_the_child_cascade_into_the_child_session(
     assert set(sink.urls) == {"/v1/sessions/conv_child_a/events"}, (
         f"the child's work must post to the CHILD session; got {set(sink.urls)}"
     )
+    if parent_message:
+        first_message = next(
+            data["item_data"] for typ, data in sink.posts if typ == "external_conversation_item"
+        )
+        assert first_message == {
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Read the file."}],
+        }
     # The closing step fires the child's own IDLE edge, clearing the rail badge.
     assert sink.statuses() == ["running", "idle"], (
         f"Expected the child's turn to open then close; got {sink.statuses()}"
@@ -5228,6 +5262,7 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
         await asyncio.wait_for(
             reader._mirror_subagent_cascade(
                 port=4242,
+                parent_cascade_id="parent",
                 child_cascade_id="child-aaa",
                 client=client,
                 child_session_id="conv_child_a",
@@ -5270,6 +5305,7 @@ async def test_a_child_that_goes_quiet_without_closing_is_closed_from_agy_status
         await asyncio.wait_for(
             reader._mirror_subagent_cascade(
                 port=4242,
+                parent_cascade_id="parent",
                 child_cascade_id="child-aaa",
                 client=client,
                 child_session_id="conv_child_a",
@@ -5319,6 +5355,7 @@ async def test_a_quiet_child_agy_still_reports_running_is_not_closed(
         await asyncio.wait_for(
             reader._mirror_subagent_cascade(
                 port=4242,
+                parent_cascade_id="parent",
                 child_cascade_id="child-aaa",
                 client=client,
                 child_session_id="conv_child_a",
@@ -5375,6 +5412,7 @@ async def test_the_quiescence_recheck_backs_off_after_agy_vetoes_a_close(
         mirror = asyncio.create_task(
             reader._mirror_subagent_cascade(
                 port=4242,
+                parent_cascade_id="parent",
                 child_cascade_id="child-aaa",
                 client=client,
                 child_session_id="conv_child_a",
@@ -5443,6 +5481,7 @@ async def test_a_finished_child_takes_its_own_grandchild_mirrors_down(
         await asyncio.wait_for(
             reader._mirror_subagent_cascade(
                 port=4242,
+                parent_cascade_id="parent",
                 child_cascade_id="child-aaa",
                 client=client,
                 child_session_id="conv_child_a",

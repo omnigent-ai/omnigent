@@ -1877,9 +1877,24 @@ async def _subagent_cascade_is_idle(port: int, child_cascade_id: str) -> bool:
     return _cascade_is_idle(summaries, child_cascade_id)
 
 
+def _subagent_turn_step(step: dict[str, object], parent_cascade_id: str) -> dict[str, object]:
+    """Treat a parent's structured assignment as the input to its child's turn."""
+    message = step.get("systemMessage")
+    if not isinstance(message, dict) or message.get("eventType") != "agent_message":
+        return step
+    assignment = message.get("agentMessage")
+    if not isinstance(assignment, dict) or assignment.get("sender") != parent_cascade_id:
+        return step
+    content = assignment.get("content")
+    if not isinstance(content, str) or not content.strip() or step.get("status") != _STATUS_DONE:
+        return step
+    return {**step, "type": _TYPE_USER_INPUT, "userInput": {"userResponse": content}}
+
+
 async def _mirror_subagent_cascade(
     *,
     port: int,
+    parent_cascade_id: str,
     child_cascade_id: str,
     client: httpx.AsyncClient,
     child_session_id: str,
@@ -1910,13 +1925,13 @@ async def _mirror_subagent_cascade(
       :data:`_SUBAGENT_QUIESCENT_POLLS_MAX` rather than re-asking at the same
       cadence forever.
 
-    Sub-agents are headless (they never raise an interaction), so the pending
-    handler is a no-op rather than the parent's bridge.
+    This mirror records the transcript and status. It does not bridge child interactions.
 
     Runs until one of those two ends; the caller cancels it on reader teardown.
     Whichever way it ends, it takes its own nested mirrors down with it.
 
     :param port: agy connect-RPC port (shared with the parent).
+    :param parent_cascade_id: The cascade assigning work to this child.
     :param child_cascade_id: The sub-agent's agy conversation id.
     :param client: HTTP client for Omnigent event posts.
     :param child_session_id: The Omnigent child conversation to mirror into.
@@ -1924,7 +1939,7 @@ async def _mirror_subagent_cascade(
     """
 
     async def _no_interaction(_cascade: str, _port: int, _pending: PendingInteraction) -> None:
-        """A sub-agent has no terminal to prompt in; nothing to bridge."""
+        """Only the parent session has an interaction bridge."""
         return
 
     child_state = _ReaderState(seen=set(), interacted=set(), port=port)
@@ -1948,7 +1963,7 @@ async def _mirror_subagent_cascade(
                 if not isinstance(step, dict):
                     continue
                 await _process_committed_step(
-                    step,
+                    _subagent_turn_step(step, parent_cascade_id),
                     client=client,
                     session_id=child_session_id,
                     cascade_id=child_cascade_id,
@@ -2057,6 +2072,7 @@ async def _maybe_mirror_subagents(
         task = asyncio.create_task(
             _mirror_subagent_cascade(
                 port=state.port,
+                parent_cascade_id=cascade_id,
                 child_cascade_id=child_cascade_id,
                 client=client,
                 child_session_id=child_session_id,
