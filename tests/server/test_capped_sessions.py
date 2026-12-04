@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from starlette.datastructures import Headers
 from starlette.requests import Request
 
 from omnigent.db.db_models import (
+    SqlAgent,
     SqlConversation,
     SqlSessionPermission,
     SqlUser,
@@ -185,6 +187,7 @@ async def test_a_capped_session_starts_and_copies_no_other_session(
     client_for: Any,  # noqa: F811
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     path: str,
     cap: str,
 ) -> None:
@@ -197,6 +200,14 @@ async def test_a_capped_session_starts_and_copies_no_other_session(
     else:
         agent = await _created_session(client, db_uri, project_id, int(cap))
     before = _all_session_ids(db_uri)
+    if path == "uploaded-child":
+        with get_or_create_engine(db_uri).connect() as connection:
+            agents_before = set(connection.execute(select(SqlAgent.id)).scalars())
+        artifacts_before = {
+            path.relative_to(tmp_path): path.read_bytes()
+            for path in (tmp_path / "artifacts").rglob("*")
+            if path.is_file()
+        }
 
     refused = await _create_from(client, db_uri, agent, path, monkeypatch)
 
@@ -204,6 +215,14 @@ async def test_a_capped_session_starts_and_copies_no_other_session(
     assert REFUSED in refused.text, refused.text
     assert _all_session_ids(db_uri) == before
     assert _cap_label(db_uri, _session_of(agent)[0]) == cap
+    if path == "uploaded-child":
+        with get_or_create_engine(db_uri).connect() as connection:
+            assert set(connection.execute(select(SqlAgent.id)).scalars()) == agents_before
+        assert {
+            path.relative_to(tmp_path): path.read_bytes()
+            for path in (tmp_path / "artifacts").rglob("*")
+            if path.is_file()
+        } == artifacts_before
 
 
 @pytest.mark.parametrize(
@@ -1605,3 +1624,87 @@ async def test_capped_owner_resolution_uses_root_grants_and_account_state(
     assert "deleted_at" not in statements[0], statements
     if expected_owner is not None:
         assert "EXISTS" in statements[1] and "deleted_at" in statements[1], statements
+
+
+@pytest.mark.parametrize("off", ["server", "owner"])
+async def test_a_token_only_child_message_checks_its_parent_only_while_factory_may_be_on(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, object], None],
+    off: str,
+) -> None:
+    from tests.server.test_factory_feature_gate import _AllowlistFlags
+
+    client = client_for("factory")
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    parent = await _created_session(
+        client, db_uri, project_id, LEVEL_EDIT, agent_id=SDK_PARENT_AGENT_ID
+    )
+    parent_id, _token = _session_of(parent)
+    store = SqlAlchemyConversationStore(db_uri)
+    children = [
+        store.create_conversation(
+            kind="sub_agent",
+            parent_conversation_id=parent_id,
+            agent_id=SDK_PARENT_AGENT_ID,
+            project_id=project_id,
+            runner_id=store.get_conversation(parent_id).runner_id,
+        )
+        for _ in range(2)
+    ]
+    app, forwarded, runner = _deliveries(client, parent, monkeypatch)
+    if off == "owner":
+        app.state.feature_flags = _AllowlistFlags()
+        assert app.state.factory.may_be_enabled()
+        assert not app.state.factory.enabled_for(ALICE)
+    else:
+        _set_features(client, "")
+        assert not app.state.factory.may_be_enabled()
+    assert all(_TURN_LEVEL_CAP_LABEL not in child.labels for child in children)
+    try:
+        with recorded_statements(db_uri) as statements:
+            response = await client.post(
+                f"/v1/sessions/{children[0].id}/events",
+                json=_message("Do the child's work"),
+                headers=_runner_of(parent),
+            )
+        record_property("child_message_status", response.status_code)
+        record_property("child_message_statements", json.dumps(statements))
+        parent_reads = [
+            sql
+            for sql in statements
+            if "conversation_labels.key IN (" in sql.replace('"', "").replace("`", "")
+            and "," not in sql.rsplit(" IN (", 1)[1]
+        ]
+        assert len(parent_reads) == (1 if off == "owner" else 0), statements
+        if off == "owner":
+            assert response.status_code == 403, response.text
+            assert f"{REFUSED} send messages to other sessions" in response.text
+            assert store.list_items(children[0].id).data == []
+            assert not forwarded
+        else:
+            assert response.status_code == 202, response.text
+            await poll_until_async(
+                lambda: "Do the child's work" in json.dumps(forwarded), timeout_s=5
+            )
+            # With Factory off, main ignores source attribution. Naming the source
+            # also bypasses the added token-only parent check, giving its SQL baseline.
+            with recorded_statements(db_uri) as control_statements:
+                control = await client.post(
+                    f"/v1/sessions/{children[1].id}/events",
+                    json=_message("The control child's work"),
+                    headers={**_runner_of(parent), ORCHESTRATION_SOURCE_HEADER: parent_id},
+                )
+            assert control.status_code == 202, control.text
+            record_property("main_path_statements", json.dumps(control_statements))
+            # Background dispatch may interleave statements in a different order.
+            assert Counter(sql for sql in statements if not sql.startswith("PRAGMA")) == Counter(
+                sql for sql in control_statements if not sql.startswith("PRAGMA")
+            )
+            await poll_until_async(
+                lambda: "The control child's work" in json.dumps(forwarded), timeout_s=5
+            )
+    finally:
+        await app.state.session_inputs.shutdown()
+        await runner.aclose()
