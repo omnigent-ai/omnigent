@@ -1219,8 +1219,8 @@ def test_build_issues_one_read_and_one_tree_scan(
     assert engine._subtree_usage is not None
     assert engine._subtree_usage["total_cost_usd"] == pytest.approx(0.05)
 
-    # The tree scan is one paged listing; the conversation read is a triplet
-    # (row + metadata + labels) and disappears entirely with a preload.
+    # The tree scan is one paged listing; the conversation read (its row joined with
+    # its metadata, then its labels) disappears entirely with a preload.
     # Shape first, then the total. SQLite's connection PRAGMAs are setup, not
     # work the builder asked for.
     executed = [" ".join(q.split()) for q in statements if not q.startswith("PRAGMA")]
@@ -1228,9 +1228,9 @@ def test_build_issues_one_read_and_one_tree_scan(
     point_reads = [q for q in executed if "FROM conversations" in q and "conversations.id = " in q]
     assert len(tree_scans) == 1, executed
     assert len(point_reads) == (0 if preloaded else 1), executed
-    # A conversation read is a triplet (row + metadata + labels), and so is the
-    # tree scan; the preload removes one whole triplet.
-    assert len(executed) == (3 if preloaded else 6), [q[:80] for q in executed]
+    # A conversation read is a pair (row joined with metadata, then labels); the tree
+    # scan is a triplet (rows, labels, metadata). The preload removes the pair.
+    assert len(executed) == (3 if preloaded else 5), [q[:80] for q in executed]
 
 
 def test_build_counts_archived_spend_and_inherits_approval(
@@ -1621,9 +1621,10 @@ def test_supplied_root_is_a_hint_that_gets_verified(
     with _count_sql(conversation_store) as supplied_sql:
         supplied = load_session_usage(child.id, conversation_store, root_conversation_id=parent.id)
     assert supplied == resolved
-    # The saved read is the point of the argument: a triplet fewer.
+    # The saved read is the point of the argument: one conversation read fewer, a
+    # pair (row joined with metadata, then labels).
     executed = lambda caught: [q for q in caught if not q.startswith("PRAGMA")]  # noqa: E731
-    assert len(executed(supplied_sql)) == len(executed(self_resolved_sql)) - 3, (
+    assert len(executed(supplied_sql)) == len(executed(self_resolved_sql)) - 2, (
         executed(supplied_sql),
         executed(self_resolved_sql),
     )

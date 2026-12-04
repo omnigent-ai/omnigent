@@ -684,10 +684,17 @@ async def test_flush_with_supplied_row_skips_tree_root_rereads(db_uri: str) -> N
         sa_event.remove(engine, "before_cursor_execute", _on_exec)
 
     point_reads = _conversation_point_reads(statements)
-    assert len(point_reads) == 1, (
-        f"flush issued {len(point_reads)} conversation point reads (expected "
-        f"1: the persist's fresh clamp baseline); statements={point_reads}"
+    # Recording the day's cost also looks up the projects its spend counts for (the
+    # per-project daily rollup): a narrow root-and-project read, not a row re-read.
+    rollup_reads = [
+        q for q in point_reads if q.startswith("SELECT conversations.root_conversation_id, ")
+    ]
+    row_reads = [q for q in point_reads if q not in rollup_reads]
+    assert len(row_reads) == 1, (
+        f"flush issued {len(row_reads)} conversation point reads (expected "
+        f"1: the persist's fresh clamp baseline); statements={row_reads}"
     )
+    assert len(rollup_reads) == 1, rollup_reads
     # The subtree roll-up and the ancestor publish share one tree load; on a
     # large spawn tree each load pages the whole tree.
     tree_scans = _conversation_tree_scans(statements)
