@@ -3825,10 +3825,7 @@ async function signOutOfServer(win) {
   floatingComposerController?.closePanels((serverUrl) => originOf(serverUrl) === origin);
   // Sent while the pages are still loaded; awaited before any window leaves them.
   const announced = announceServerSignOut(origin);
-  if (usesOidcBrowserAuth(win)) {
-    await announced;
-    return getOidcAuth().signOutWindow(win);
-  }
+  if (usesOidcBrowserAuth(win)) return getOidcAuth().signOutWindow(win, announced);
   const existing = databricksSignOuts.get(origin);
   if (existing) return existing;
   // Registered before anything awaits, so a window that starts connecting to
@@ -3893,6 +3890,9 @@ async function signOutOfDatabricks(origin, announced) {
   else databricksBrowserSignInRequired.add(origin);
   for (const { w, serverUrl, ephemeral } of affected) {
     if (w.isDestroyed()) continue;
+    // A window switched to another server while sign-out waited stays there.
+    const now = windows.get(w)?.origin ?? originOf(reconnectTarget(w) ?? "");
+    if (now && now !== origin) continue;
     // A reconnect may have re-pinned the window while sign-out waited.
     pinWindow(w, null);
     setWindowServerUrl(w, null);
