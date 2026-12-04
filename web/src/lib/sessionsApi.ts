@@ -35,6 +35,7 @@ import type {
   SessionFamily,
   SessionItem,
   SessionStatus,
+  UtilizationState,
 } from "./types";
 
 /** Returns the client surface label for the X-Omnigent-Client telemetry header. */
@@ -246,6 +247,12 @@ interface SessionResponseWire {
    * ``pending_inputs``. Absent on servers that predate it.
    */
   failed_inputs?: PendingInputWire[];
+  /** How busy the session's agent has been lately; absent on older servers. */
+  queue_stats?: {
+    busy_5m_s?: number | null;
+    queued_while_busy_5m_s?: number | null;
+    utilization_state?: UtilizationState | null;
+  } | null;
   /**
    * Numeric permission level (1=read, 2=edit, 3=manage, 4=owner) the
    * authenticated user holds on this session. Optional on the wire
@@ -411,6 +418,16 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     pendingElicitations: wire.pending_elicitations ?? [],
     pendingInputs: pendingInputsFromWire(wire.pending_inputs),
     failedInputs: pendingInputsFromWire(wire.failed_inputs),
+    // Only servers that report it set it, so older snapshots keep their exact shape.
+    ...(wire.queue_stats
+      ? {
+          queueStats: {
+            busy5mS: wire.queue_stats.busy_5m_s ?? null,
+            queuedWhileBusy5mS: wire.queue_stats.queued_while_busy_5m_s ?? null,
+            utilizationState: wire.queue_stats.utilization_state ?? null,
+          },
+        }
+      : {}),
     permissionLevel: wire.permission_level ?? null,
     parentSessionId: wire.parent_session_id ?? null,
     subAgentName: wire.sub_agent_name ?? null,

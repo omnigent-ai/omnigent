@@ -1,3 +1,4 @@
+import { SessionUtilizationRing } from "@/components/SessionUtilizationRing";
 import { OutdatedHostBanner } from "./OutdatedHostBanner";
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -124,6 +125,7 @@ export function ProjectOrchestrator({
     >
       <header className="flex h-11 shrink-0 items-center gap-1 border-b border-border/60 pr-1.5 pl-4">
         <h2 className="min-w-0 flex-1 truncate text-ui font-medium">Lead</h2>
+        {sessionId && <SessionUtilizationRing sessionId={sessionId} />}
         {sessionId && !canReplace && (
           <Button
             variant="ghost"
@@ -192,6 +194,7 @@ export function ProjectPersonaChat({
     >
       <header className="flex h-11 shrink-0 items-center gap-1 border-b border-border/60 pr-1.5 pl-4">
         <h2 className="min-w-0 flex-1 truncate text-ui font-medium">{name}</h2>
+        <SessionUtilizationRing sessionId={sessionId} />
         <Button variant="ghost" size="icon-sm" asChild>
           <Link
             to={`/c/${encodeURIComponent(sessionId)}`}

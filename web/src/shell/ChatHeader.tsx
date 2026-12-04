@@ -1,3 +1,4 @@
+import { SessionUtilizationRing } from "@/components/SessionUtilizationRing";
 import type { ReactNode } from "react";
 import { isIndentedSibling } from "@/lib/sessionFamilies";
 import {
@@ -698,6 +699,10 @@ export function ChatHeader({
             Self-contained — reads the chat store directly, renders
             nothing when the user is alone. */}
         {conversationId && !isMobile && <PresenceAvatars />}
+        {/* How busy the agent has been lately; self-hides without a server record. */}
+        {conversationId && !pending && !isMobile && (
+          <SessionUtilizationRing sessionId={conversationId} />
+        )}
         {/* Desktop (md+) action buttons. On mobile these collapse into
             the three-dot "Session actions" menu below. Fork is also
             available from the session menus and assistant messages. */}

@@ -290,6 +290,18 @@ export interface SessionFamily {
   pinned_at?: string | null;
 }
 
+/** `idle`, `ok` (busy under 75%), `busy` (75% or more) or `over` (messages waited while it worked). */
+export type UtilizationState = "idle" | "ok" | "busy" | "over";
+
+/** How busy a session's agent was over the last 5 minutes. */
+export interface SessionQueueStats {
+  /** Seconds spent in a turn. */
+  busy5mS: number | null;
+  /** Seconds of that with messages waiting. */
+  queuedWhileBusy5mS: number | null;
+  utilizationState: UtilizationState | null;
+}
+
 export interface Session {
   family?: SessionFamily | null;
   sandboxProfile?: SandboxProfile | null;
@@ -498,6 +510,8 @@ export interface Session {
    * under this session. Empty when nothing failed or on older servers.
    */
   failedInputs?: PendingInput[];
+  /** How busy the session's agent has been lately, from the server's memory; null when it holds no record. */
+  queueStats?: SessionQueueStats | null;
   /**
    * Requesting user's numeric permission level on this session
    * (1=read, 2=edit, 3=manage, 4=owner). ``null`` when permissions

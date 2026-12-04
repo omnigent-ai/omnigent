@@ -299,6 +299,11 @@ export interface Conversation {
    */
   viewer_last_seen?: number | null;
   /**
+   * How busy the session's agent has been over the last 5 minutes, from this server's memory:
+   * `over` means messages waited while it worked. Null or absent when it holds no record.
+   */
+  utilization_state?: "idle" | "ok" | "busy" | "over" | null;
+  /**
    * Whether the requesting user explicitly marked this session unread.
    * Per-viewer; lifts the active-row dot suppression on the client.
    */

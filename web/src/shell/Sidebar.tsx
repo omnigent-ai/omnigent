@@ -6910,7 +6910,11 @@ function ConversationRowImpl({
           )}
         >
           {sessionState !== null ? (
-            <SessionStateBadge state={sessionState} inSidebar />
+            <SessionStateBadge
+              state={sessionState}
+              inSidebar
+              behind={conversation.utilization_state === "over"}
+            />
           ) : (
             <span
               role="img"

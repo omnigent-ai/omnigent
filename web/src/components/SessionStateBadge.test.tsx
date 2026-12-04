@@ -120,3 +120,25 @@ describe("SessionStateBadge — per-state rendering", () => {
     );
   });
 });
+
+describe("SessionStateBadge — an agent running behind", () => {
+  it("turns a running spinner into the warning mark", () => {
+    render(
+      <TooltipProvider>
+        <SessionStateBadge state={{ kind: "running" }} behind />
+      </TooltipProvider>,
+    );
+    const badge = screen.getByTestId("session-state-badge");
+    expect(badge).toHaveAttribute("data-state", "behind");
+    expect(badge).toHaveAttribute("aria-label", "Agent running behind");
+  });
+
+  it("keeps an approval prompt in front of the backlog", () => {
+    render(
+      <TooltipProvider>
+        <SessionStateBadge state={{ kind: "awaiting", count: 1 }} behind />
+      </TooltipProvider>,
+    );
+    expect(screen.getByTestId("session-state-badge")).toHaveAttribute("data-state", "awaiting");
+  });
+});

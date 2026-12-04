@@ -9,13 +9,17 @@ import type { SessionState } from "@/hooks/useSessionState";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 import { cn } from "@/lib/utils";
 import type { ReactElement } from "react";
-import { CircleAlertIcon } from "lucide-react";
+import { CircleAlertIcon, TriangleAlertIcon } from "lucide-react";
 
 export interface SessionStateBadgeProps {
   state: SessionState;
   /** In the sidebar, the tag takes the row highlight's color instead of clashing with it. */
   inSidebar?: boolean;
+  /** The agent is running with messages waiting on it, so its spinner becomes a warning. */
+  behind?: boolean;
 }
+
+const BEHIND_TOOLTIP = "Agent running behind";
 
 interface Visual {
   kind: SessionState["kind"];
@@ -109,14 +113,29 @@ function Dot({ tone }: { tone: string }) {
   return <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", tone)} />;
 }
 
-export function SessionStateBadge({ state, inSidebar = false }: SessionStateBadgeProps) {
-  const visual = describe(state, inSidebar);
+export function SessionStateBadge({
+  state,
+  inSidebar = false,
+  behind = false,
+}: SessionStateBadgeProps) {
+  // An approval prompt still leads; otherwise a backlog outranks the plain running spinner.
+  const visual: Visual =
+    behind && state.kind === "running"
+      ? {
+          kind: state.kind,
+          ariaLabel: BEHIND_TOOLTIP,
+          tooltip: BEHIND_TOOLTIP,
+          render: () => (
+            <TriangleAlertIcon aria-hidden className="size-3.5 shrink-0 text-warning" />
+          ),
+        }
+      : describe(state, inSidebar);
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <span
           data-testid="session-state-badge"
-          data-state={visual.kind}
+          data-state={behind && state.kind === "running" ? "behind" : visual.kind}
           role="img"
           aria-label={visual.ariaLabel}
           className="inline-flex h-5 shrink-0 items-center justify-center"
