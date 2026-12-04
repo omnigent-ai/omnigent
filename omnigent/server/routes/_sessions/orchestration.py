@@ -6955,6 +6955,7 @@ async def _recover_side_chat_runner_via_source(
                 conversation_store.set_labels,
                 side_chat.id,
                 {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
+                server_owned=True,
             )
         if source.runner_id != side_chat.runner_id:
             try:

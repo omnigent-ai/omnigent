@@ -956,7 +956,7 @@ async def test_update_archives_and_closes_a_sub_agent_on_the_callers_runner(titl
     (patch,) = [r for r in requests if r.method == "PATCH"]
     assert patch.url.path == f"/v1/sessions/{SUB_AGENT}"
     assert patch.headers[ORCHESTRATION_SOURCE_HEADER] == SOURCE
-    expected = {"archived": True, "labels": {"omnigent.closed": "true"}}
+    expected = {"archived": True, "closed": True}
     if stored_title is not None:
         expected["title"] = stored_title
         assert len(stored_title) <= 200
@@ -1016,7 +1016,7 @@ async def test_update_tombstones_a_label_only_closed_sub_agent(archived):
     expected = {
         "archived": True,
         "title": f"researcher:auth:closed:{SUB_AGENT}",
-        "labels": {"omnigent.closed": "true"},
+        "closed": True,
     }
     assert json.loads(patch.content) == expected
 

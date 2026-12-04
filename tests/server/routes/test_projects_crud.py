@@ -1279,7 +1279,7 @@ async def test_a_persons_copy_of_the_lead_or_a_role_never_takes_comments_meant_f
     conversations = SqlAlchemyConversationStore(db_uri)
     copy = conversations.create_conversation(title="Fork of a role")
     conversations.set_conversation_project(copy.id, created["id"])
-    conversations.set_labels(copy.id, {copy_label: source})
+    conversations.set_labels(copy.id, {copy_label: source}, server_owned=True)
     tickets = f"/v1/projects/{created['id']}/tickets"
     ticket = (await project_client.post(tickets, json={"title": "Fix it"})).json()
     path = f"{tickets}/{ticket['id']}"

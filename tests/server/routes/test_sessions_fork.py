@@ -742,7 +742,7 @@ async def test_side_chats_are_listed_for_their_parent_on_every_device(
     )
     await codex_child({"thread_id": "thread_worker", "agent_nickname": "Worker"})
     # A Codex side chat that ended stays listed, so its transcript stays readable.
-    store.set_labels(codex_side_chat, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    store.set_labels(codex_side_chat, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}, server_owned=True)
 
     expected = {side_chat["id"], another_side_chat["id"], codex_side_chat}
     assert await _side_chat_ids(client, parent.id) == expected

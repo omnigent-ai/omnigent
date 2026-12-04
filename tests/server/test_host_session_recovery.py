@@ -692,8 +692,8 @@ async def test_terminal_intent_prevents_resurrection_even_offline(
     elif terminal == "stop":
         recovery.service.stop_recovery(conv)
     elif terminal == "closed":
-        store.set_labels(conv.id, {"omnigent.closed": "true"})
-        store.set_labels(conv.id, {"omnigent.closed": "false"})
+        store.set_labels(conv.id, {"omnigent.closed": "true"}, server_owned=True)
+        store.set_labels(conv.id, {"omnigent.closed": "false"}, server_owned=True)
     else:
         store.update_conversation(conv.id, archived=True)
         store.update_conversation(conv.id, archived=False)

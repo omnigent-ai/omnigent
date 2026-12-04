@@ -2588,7 +2588,7 @@ async def test_side_chat_recovers_on_parent_runner(
     }
     if closed:
         labels[CLOSED_LABEL_KEY] = CLOSED_LABEL_VALUE
-    store.set_labels(child["id"], labels)
+    store.set_labels(child["id"], labels, server_owned=True)
     store.replace_runner_id(child["id"], "runner_old")
     store.replace_runner_id(child["parent_session_id"], "runner_live")
     register_test_runner(app, "runner_live", capabilities=[CAP_CODEX_SIDE_CHAT_RESUME])
@@ -2673,6 +2673,7 @@ async def test_side_chat_recovery_failure_preserves_closed_history(
             "omnigent.codex_native.subagent_thread_id": "thread_side",
             CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE,
         },
+        server_owned=True,
     )
     conv = store.get_conversation(child["id"])
     monkeypatch.setattr(

@@ -126,7 +126,7 @@ async def test_do_not_restore_excluded_children(
     store, parent, child, relay, _, initializer = recovery_tree
     row = child()
     if exclusion == "closed":
-        store.set_labels(row.id, {"omnigent.closed": "true"})
+        store.set_labels(row.id, {"omnigent.closed": "true"}, server_owned=True)
     elif exclusion == "archived":
         store.update_conversation(row.id, archived=True)
     elif exclusion == "stopped":
@@ -668,7 +668,7 @@ async def test_mirror_changed_while_recovery_waits_is_not_attached(
             store.replace_runner_id(mirror.id, "elsewhere")
             bindings[mirror.id] = "elsewhere"
         elif change == "closed":
-            store.set_labels(mirror.id, {"omnigent.closed": "true"})
+            store.set_labels(mirror.id, {"omnigent.closed": "true"}, server_owned=True)
         elif change == "archived":
             store.update_conversation(mirror.id, archived=True)
         else:

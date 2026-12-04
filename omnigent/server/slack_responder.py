@@ -457,6 +457,7 @@ async def ensure_responder(
                 conversations.set_labels,
                 session_id,
                 {SLACK_RESPONDER_LABEL_KEY: label, SLACK_RESPONDER_ROLE_LABEL_KEY: role.role_id},
+                server_owned=True,
             )
 
         try:

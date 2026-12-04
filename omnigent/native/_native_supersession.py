@@ -16,6 +16,7 @@ from collections.abc import Mapping
 import httpx
 
 from omnigent.entities.conversation import USER_SESSION_TITLE_MAX_CHARS
+from omnigent.stores.conversation_store import carries_to_clear_replacement
 
 _logger = logging.getLogger(__name__)
 
@@ -43,10 +44,14 @@ def clear_replacement_create_body(
     :param old_session: ``GET /v1/sessions/{id}`` snapshot of the session
         being cleared, e.g. ``{"title": "Fix login", "project_id": "proj_1"}``.
     :param agent_id: Agent for the replacement, e.g. ``"agent_claude"``.
-    :param labels: Labels for the replacement, including its bridge id.
+    :param labels: Labels for the replacement, including its bridge id. Server-owned
+        ``omnigent.*`` labels are dropped; the server stamps them on create.
     :returns: JSON body for the create request.
     """
-    body: dict[str, object] = {"agent_id": agent_id, "labels": labels}
+    client_labels = {
+        key: value for key, value in labels.items() if carries_to_clear_replacement(key)
+    }
+    body: dict[str, object] = {"agent_id": agent_id, "labels": client_labels}
     title = old_session.get("title")
     if isinstance(title, str) and title:
         body["title"] = title[:USER_SESSION_TITLE_MAX_CHARS]

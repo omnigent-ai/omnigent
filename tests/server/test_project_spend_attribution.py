@@ -492,7 +492,9 @@ async def test_telemetry_credits_a_slack_responder_and_its_sub_agent_to_the_lead
         project_id=created["id"], title=responder_title("1700000000.000100")
     ).id
     conversations.set_labels(
-        responder, {SLACK_RESPONDER_LABEL_KEY: responder_label(uuid4().hex, "1700000000.000100")}
+        responder,
+        {SLACK_RESPONDER_LABEL_KEY: responder_label(uuid4().hex, "1700000000.000100")},
+        server_owned=True,
     )
     sub_agent = conversations.create_conversation(
         kind="sub_agent", parent_conversation_id=responder

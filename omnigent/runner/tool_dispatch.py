@@ -168,8 +168,6 @@ from omnigent.tools.builtins.upload_file import (
 )
 from omnigent.util.reasoning_effort import validate_effort_for_harness
 from omnigent.util.session_lifecycle import (
-    CLOSED_LABEL_KEY,
-    CLOSED_LABEL_VALUE,
     is_session_closed,
     title_without_closed_marker,
 )
@@ -8532,7 +8530,8 @@ async def _session_close_via_rest(
             f"{_session_url(target_id)}",
             json={
                 "title": new_title,
-                "labels": {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
+                # The server writes the closed marker when it sees this flag.
+                "closed": True,
                 # archived=True triggers the server's _spawn_archive_stop reaper,
                 # which stops the child's harness / tmux / bridge cluster.
                 # Without this the child's OS-process cluster is never reaped.

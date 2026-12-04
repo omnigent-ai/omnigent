@@ -308,14 +308,16 @@ async def test_archived_or_closed_session_refusal_says_why(
         if state == "archived_parent":
             store.update_conversation(receiver["id"], archived=True)
         else:
-            store.set_labels(receiver["id"], {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+            store.set_labels(
+                receiver["id"], {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}, server_owned=True
+            )
         receiver = response.json()
     elif state == "archived_other_owner":
         receiver = await _create_session_as(auth_client, "", "bob")
         SqlAlchemyPermissionStore(db_uri).grant("alice", receiver["id"], LEVEL_EDIT)
         store.update_conversation(receiver["id"], archived=True)
     elif state == "closed":
-        store.set_labels(receiver["id"], {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+        store.set_labels(receiver["id"], {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}, server_owned=True)
     else:
         archived = source if state == "archived_sender" else receiver
         store.update_conversation(archived["id"], archived=True)
@@ -506,12 +508,12 @@ async def test_side_chat_requires_resolvable_source(
             linked = (await _create_session_as(auth_client, "", "bob"))["id"]
         else:
             linked = side["id"] if source_link == "cycle" else uuid4().hex
-        store.set_labels(side["id"], {SIDE_CHAT_SOURCE_LABEL_KEY: linked})
+        store.set_labels(side["id"], {SIDE_CHAT_SOURCE_LABEL_KEY: linked}, server_owned=True)
     # Unarchiving wouldn't make the side chat usable, so its state isn't reported.
     if side_state == "archived":
         store.update_conversation(side["id"], archived=True)
     elif side_state == "closed":
-        store.set_labels(side["id"], {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+        store.set_labels(side["id"], {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}, server_owned=True)
     captured.clear()
     assert (
         "Session is not owned or available" in (await _send(auth_client, side, target))["detail"]
@@ -3048,7 +3050,9 @@ async def test_peer_message_readdresses_across_replicas(
         side = await _create_session_as(stack.tunnel_client, "", "alice")
         _bind_runner(db_uri, side["id"])
         stack.conv_store.set_labels(
-            side["id"], {"omnigent.side_chat": "1", "omnigent.side_chat.source_id": target["id"]}
+            side["id"],
+            {"omnigent.side_chat": "1", "omnigent.side_chat.source_id": target["id"]},
+            server_owned=True,
         )
         target = side
     captured.clear()

@@ -14459,9 +14459,10 @@ async def test_native_message_to_gone_runner_still_persisted_when_recoverable(
             labels=labels,
         ).id
     else:
-        if case == "side_chat":
-            labels = {**labels, "omnigent.side_chat": "1"}
         sid = (await _create_session(client, agent["id"], labels=labels))["id"]
+        if case == "side_chat":
+            # Side chats are marked by the server's fork path, not a client create.
+            store.set_labels(sid, {"omnigent.side_chat": "1"}, server_owned=True)
     assert store.set_runner_id(sid, "runner_local_terminal")
     if case == "exit_report":
         monkeypatch.setattr(

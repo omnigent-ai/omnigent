@@ -39,10 +39,14 @@ from omnigent.session_import import (
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import (
+    ASSISTANT_LABEL_KEY,
+    CLEAR_CARRIED_CONTINUATION_LABEL_KEYS,
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    SLACK_RESPONDER_LABEL_KEY,
     ConversationUpdateResult,
+    is_client_settable_label_key,
 )
 from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
@@ -389,7 +393,9 @@ def test_fork_of_a_closed_child_is_open(
         kind="sub_agent", parent_conversation_id=parent.id, title="researcher:auth"
     )
     if closed_by == "label":
-        conversation_store.set_labels(child.id, {CLOSED_LABEL_KEY: "true", "kept": "yes"})
+        conversation_store.set_labels(
+            child.id, {CLOSED_LABEL_KEY: "true", "kept": "yes"}, server_owned=True
+        )
     else:
         conversation_store.set_labels(child.id, {"kept": "yes"})
         conversation_store.update_conversation(
@@ -480,7 +486,7 @@ def test_side_chats_page_by_parent_in_id_order(tmp_path: Path) -> None:
     )
     store.create_conversation(side_chat_parent_id=store.create_conversation().id)
     store.create_conversation(kind="sub_agent", parent_conversation_id=parent.id)
-    store.set_labels(codex.id, {"omnigent.closed": "true"})
+    store.set_labels(codex.id, {"omnigent.closed": "true"}, server_owned=True)
 
     queries = []
 
@@ -11062,6 +11068,89 @@ def test_generic_label_writes_cannot_change_family_pins(conversation_store) -> N
     ):
         with pytest.raises(OmnigentError, match="server-owned"):
             operation()
+
+
+@pytest.mark.parametrize(
+    "label_key",
+    [
+        ASSISTANT_LABEL_KEY,
+        SLACK_RESPONDER_LABEL_KEY,
+        "omnigent.closed",
+        "omnigent.side_chat",
+    ],
+)
+def test_client_label_upsert_refuses_server_only_families(conversation_store, label_key) -> None:
+    from omnigent.errors import OmnigentError
+
+    store = conversation_store
+    session = store.create_conversation()
+    with pytest.raises(OmnigentError, match="server-internal"):
+        store.set_labels(session.id, {label_key: "forged"})
+    assert label_key not in store.get_conversation(session.id).labels
+
+
+def test_refused_label_upsert_writes_none_of_its_keys(conversation_store) -> None:
+    from omnigent.errors import OmnigentError
+
+    store = conversation_store
+    session = store.create_conversation()
+    with pytest.raises(OmnigentError):
+        store.set_labels(session.id, {"team": "ml", "omnigent.closed": "true"})
+    assert "team" not in store.get_conversation(session.id).labels
+
+
+def test_server_owned_label_upsert_writes_server_only_families(conversation_store) -> None:
+    store = conversation_store
+    session = store.create_conversation()
+    store.set_labels(
+        session.id,
+        {
+            ASSISTANT_LABEL_KEY: "1",
+            SLACK_RESPONDER_LABEL_KEY: "link:1790000000.000100",
+            "omnigent.closed": "true",
+        },
+        server_owned=True,
+    )
+    labels = store.get_conversation(session.id).labels
+    assert labels[ASSISTANT_LABEL_KEY] == "1"
+    assert labels[SLACK_RESPONDER_LABEL_KEY] == "link:1790000000.000100"
+    assert labels["omnigent.closed"] == "true"
+
+
+def test_client_settable_label_keys_match_harness_constants() -> None:
+    """
+    The client allow-list names the keys each harness bridge and runner writes.
+
+    Importing the real constants makes a rename fail loudly here instead of
+    refusing the harness's own create or PATCH at runtime.
+    """
+    from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
+    from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
+    from omnigent.harnesses.antigravity_native.bridge import (
+        ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+    )
+    from omnigent.harnesses.claude_native.bridge import BRIDGE_ID_LABEL_KEY
+    from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
+    from omnigent.harnesses.opencode_native.bridge import OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY
+    from omnigent.runner.subagent_work import (
+        SUBAGENT_DELIVERED_ID_LABEL_KEY,
+        SUBAGENT_DISPATCH_ID_LABEL_KEY,
+    )
+    from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY
+
+    for key in (
+        ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+        BRIDGE_ID_LABEL_KEY,
+        CLIENT_SURFACE_LABEL_KEY,
+        CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
+        OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY,
+        SUBAGENT_DELIVERED_ID_LABEL_KEY,
+        SUBAGENT_DISPATCH_ID_LABEL_KEY,
+        UI_MODE_LABEL_KEY,
+        WRAPPER_LABEL_KEY,
+    ):
+        assert is_client_settable_label_key(key), key
+    assert ROLE_CONTINUATION_SOURCE_LABEL_KEY in CLEAR_CARRIED_CONTINUATION_LABEL_KEYS
 
 
 def test_family_membership_is_independent_of_labels(conversation_store) -> None:

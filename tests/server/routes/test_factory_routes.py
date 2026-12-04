@@ -292,7 +292,7 @@ async def test_an_editor_edits_stages_and_their_tickets_move_with_them(
         side_chat = _from_agent(db_uri, BOB)
         side_chats.append(side_chat)
         source_id = side_chat[ORCHESTRATION_SOURCE_HEADER]
-        sessions.set_labels(source_id, {SIDE_CHAT_SOURCE_LABEL_KEY: ancestor})
+        sessions.set_labels(source_id, {SIDE_CHAT_SOURCE_LABEL_KEY: ancestor}, server_owned=True)
         refused = await client.put(url, json=edit, headers=side_chat)
         assert refused.status_code == 403, refused.text
         assert tickets.get_ticket(project_id, ticket.id) == ticket

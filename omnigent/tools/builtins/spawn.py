@@ -1976,6 +1976,7 @@ class SysSessionCloseTool(Tool):
         resolution.conv_store.set_labels(
             resolution.child.id,
             {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
+            server_owned=True,
         )
         return json.dumps(
             {

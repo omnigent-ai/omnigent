@@ -2935,6 +2935,9 @@ class UpdateSessionRequest(BaseModel):
         session from the default sidebar listing), ``False`` unarchives,
         ``None`` leaves unchanged. Owner-only (unlike ``title``, which
         needs only edit access).
+    :param closed: ``True`` seals a sub-agent or side chat as closed; the
+        server writes the closed marker. Rejected (400) without
+        ``archived=True``.
     :param delete_worktree: With ``archived=True``, also remove the
         session's server-created git worktree directory once the archive
         teardown runs (after the Undo grace). The branch is kept. Ignored
@@ -2966,6 +2969,7 @@ class UpdateSessionRequest(BaseModel):
     external_session_id: str | None = None
     terminal_launch_args: list[str] | None = None
     archived: bool | None = None
+    closed: Literal[True] | None = None
     delete_worktree: bool = False
     project_id: str | None = None
     silent: bool = False

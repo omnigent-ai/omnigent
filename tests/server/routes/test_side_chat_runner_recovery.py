@@ -178,6 +178,7 @@ async def test_native_side_chat_resume_revalidates_runner_after_parent_initializ
             "omnigent.codex_native.subagent_thread_id": "thread-side",
             **({"omnigent.closed": "true"} if closed else {}),
         },
+        server_owned=True,
     )
     side = store.get_conversation(side.id)
     assert side is not None
@@ -542,7 +543,7 @@ async def test_side_chat_recovery_gates_on_source_edit_access_at_the_routes(
         monkeypatch.setattr(routes_events, "_recover_retry_session", AsyncMock())
         runner.post.return_value = httpx.Response(200, json={"resumed": True})
         for event in (message, {"type": "retry_session", "data": {}}):
-            store.set_labels(side.id, {"omnigent.closed": "true"})
+            store.set_labels(side.id, {"omnigent.closed": "true"}, server_owned=True)
             runner.post.reset_mock()
 
             reopened = await auth_client.post(

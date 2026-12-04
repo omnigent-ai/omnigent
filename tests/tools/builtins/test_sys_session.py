@@ -1360,6 +1360,7 @@ def test_session_list_skips_label_closed_child_with_original_title(
     session_fixture.conv_store.set_labels(
         session_fixture.child_conv_id,
         {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
+        server_owned=True,
     )
 
     raw = SysSessionListTool().invoke("{}", session_fixture.ctx)
@@ -1389,6 +1390,7 @@ def test_session_list_returns_open_children_and_filters_non_resumable_rows(
     session_fixture.conv_store.set_labels(
         labelled_closed.id,
         {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
+        server_owned=True,
     )
 
     payload = json.loads(SysSessionListTool().invoke("{}", session_fixture.ctx))

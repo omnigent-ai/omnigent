@@ -11995,6 +11995,7 @@ def _reject_server_reserved_label_seed(
         SIDE_CHAT_SOURCE_LABEL_KEY,
         SLACK_RESPONDER_LABEL_KEY,
         SLACK_RESPONDER_ROLE_LABEL_KEY,
+        unlisted_omnigent_label_keys,
     )
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
@@ -12141,6 +12142,13 @@ def _reject_server_reserved_label_seed(
         raise OmnigentError(
             f"label {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY!r} is server-internal "
             f"and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # Clients set only the allow-listed omnigent.* keys. Otto's identity, Slack routing,
+    # the closed and side-chat markers and every other key there are server-written.
+    if unlisted := unlisted_omnigent_label_keys(labels):
+        raise OmnigentError(
+            f"label {unlisted[0]!r} is server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
 

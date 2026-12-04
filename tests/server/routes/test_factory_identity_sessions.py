@@ -611,6 +611,7 @@ async def test_the_owners_agents_in_the_project_start_identities_but_never_the_l
     SqlAlchemyConversationStore(db_uri).set_labels(
         side_chat[ORCHESTRATION_SOURCE_HEADER],
         {SIDE_CHAT_SOURCE_LABEL_KEY: started.json()["session_id"]},
+        server_owned=True,
     )
     refused = await _start(client, project_id, identity_id, side_chat)
     assert refused.status_code == 403 and "role's own session" in refused.text, refused.text
@@ -705,7 +706,9 @@ async def test_a_closed_session_is_replaced_like_an_archived_one(
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     first = (await _start(client, project_id, identity_id)).json()["session_id"]
-    SqlAlchemyConversationStore(db_uri).set_labels(first, {"omnigent.closed": "true"})
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        first, {"omnigent.closed": "true"}, server_owned=True
+    )
     replaced = (await _start(client, project_id, identity_id)).json()
     assert replaced["created"] is True and replaced["session_id"] != first
     identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)

@@ -156,6 +156,7 @@ from omnigent.stores.conversation_store import (
     family_pinned_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
+    server_only_label_keys,
 )
 from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
@@ -2016,6 +2017,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         conversation_id: str,
         updates: dict[str, str],
         updated_at: int | None = None,
+        *,
+        server_owned: bool = False,
     ) -> None:
         """
         Upsert guardrails labels on a conversation.
@@ -2036,9 +2039,17 @@ class SqlAlchemyConversationStore(ConversationStore):
             (``None`` → current wall-clock). See the abstract
             method docstring for why callers may want to
             pass their own.
+        :param server_owned: ``True`` only for writes the server makes
+            itself; otherwise the server-only label families are refused.
+        :raises OmnigentError: 400 when a client write names a server-only key.
         """
         if not updates:
             return
+        if not server_owned and (reserved := server_only_label_keys(updates)):
+            raise OmnigentError(
+                f"label {reserved[0]!r} is server-internal and cannot be set by clients",
+                code=ErrorCode.INVALID_INPUT,
+            )
         stamp = updated_at if updated_at is not None else now_epoch()
         stable_updates = dict(updates)
 

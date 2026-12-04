@@ -1854,6 +1854,14 @@ async def test_a_new_session_cannot_claim_to_be_a_rolled_over_lead(
         # A rolled-over Lead's links: the web locks a session with a successor.
         "omnigent.project.successor_session",
         "omnigent.project.predecessor_session",
+        # Otto's identity, Slack routing, the closed marker and side-chat markers.
+        "omnigent.assistant",
+        "omnigent.slack_responder",
+        "omnigent.slack_responder.role",
+        "omnigent.closed",
+        "omnigent.side_chat",
+        # Unlisted keys under the omnigent.* prefix are server-owned too.
+        "omnigent.unlisted_future_key",
     ],
 )
 async def test_patch_rejects_forged_server_owned_labels(
@@ -1868,3 +1876,68 @@ async def test_patch_rejects_forged_server_owned_labels(
     conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert conv is not None
     assert label_key not in conv.labels
+
+
+@pytest.mark.parametrize(
+    "label_key",
+    [
+        "omnigent.assistant",
+        "omnigent.slack_responder",
+        "omnigent.slack_responder.role",
+        "omnigent.closed",
+        "omnigent.side_chat",
+        "omnigent.unlisted_future_key",
+    ],
+)
+async def test_a_new_session_cannot_claim_server_owned_labels(
+    client: httpx.AsyncClient, label_key: str
+) -> None:
+    """Create refuses every server-only family and unlisted omnigent.* key."""
+    agent = await create_test_agent(client, name="forged-labels")
+    response = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "labels": {label_key: "forged"}},
+    )
+    assert response.status_code == 400, response.text
+    assert "server-internal" in response.text
+
+
+async def test_patch_accepts_client_settable_omnigent_labels(
+    client: httpx.AsyncClient, session_id: str, db_uri: str
+) -> None:
+    """Keys on the client allow-list (runner UI mode, bridge id, web context) still persist."""
+    labels = {
+        "omnigent.ui": "terminal",
+        "omnigent.claude_native.bridge_id": "bridge_abc123",
+        "omnigent.composer_context.v1.0": "{}",
+    }
+    response = await client.patch(f"/v1/sessions/{session_id}", json={"labels": labels})
+    assert response.status_code == 200, response.text
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert conv is not None
+    assert {key: conv.labels[key] for key in labels} == labels
+
+
+async def test_patch_closed_seals_a_session_through_the_server_write(
+    client: httpx.AsyncClient, session_id: str, db_uri: str
+) -> None:
+    """``closed`` with ``archived`` makes the server write the closed marker itself."""
+    response = await client.patch(
+        f"/v1/sessions/{session_id}", json={"archived": True, "closed": True}
+    )
+    assert response.status_code == 200, response.text
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert conv is not None
+    assert conv.archived is True
+    assert conv.labels["omnigent.closed"] == "true"
+
+
+async def test_patch_closed_requires_archived(
+    client: httpx.AsyncClient, session_id: str, db_uri: str
+) -> None:
+    """A close that doesn't archive is refused and writes nothing."""
+    response = await client.patch(f"/v1/sessions/{session_id}", json={"closed": True})
+    assert response.status_code == 400, response.text
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert conv is not None
+    assert "omnigent.closed" not in conv.labels

@@ -21944,6 +21944,19 @@
             "description": "New archived state. `True` archives (hides the session from the default sidebar listing), `False` unarchives, `None` leaves unchanged. Owner-only (unlike `title`, which needs only edit access).",
             "title": "Archived"
           },
+          "closed": {
+            "anyOf": [
+              {
+                "const": true,
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`True` seals a sub-agent or side chat as closed; the server writes the closed marker. Rejected (400) without `archived=True`.",
+            "title": "Closed"
+          },
           "collaboration_mode": {
             "anyOf": [
               {

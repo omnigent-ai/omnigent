@@ -52,3 +52,28 @@ def test_clear_replacement_retries_unfiled_only_after_project_not_found(
         assert retry_body == {"agent_id": "ag", "labels": {"k": "v"}, "title": "Fix login flow"}
     else:
         assert retry_body is None
+
+
+def test_clear_replacement_keeps_client_and_continuation_labels_only() -> None:
+    """Server-owned labels, Otto's identity included, never ride a /clear create."""
+    labels = {
+        "omnigent.claude_native.bridge_id": "bridge_abc",
+        "omnigent.client_surface": "desktop",
+        "omnigent.role_continuation_source": "conv_role",
+        "omnigent.project_identity_id": "identity_1",
+        "omnigent.last_context_tokens": "1200",
+        "omnigent.last_task_error_code": "boom",
+        "omnigent.assistant": "1",
+        "omnigent.closed": "true",
+        "team": "ml",
+    }
+
+    body = clear_replacement_create_body({}, agent_id="ag", labels=labels)
+
+    assert body["labels"] == {
+        "omnigent.claude_native.bridge_id": "bridge_abc",
+        "omnigent.client_surface": "desktop",
+        "omnigent.role_continuation_source": "conv_role",
+        "omnigent.project_identity_id": "identity_1",
+        "team": "ml",
+    }

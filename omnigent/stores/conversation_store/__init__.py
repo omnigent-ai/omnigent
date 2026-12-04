@@ -4,7 +4,7 @@ import hashlib
 import math
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -155,6 +155,95 @@ SLACK_RESPONDER_LABEL_KEY = "omnigent.slack_responder"
 # Server-owned: the role whose setup the responder answers with, an identity id or
 # "orchestrator" for the Lead. It scopes which role's memory the responder may read.
 SLACK_RESPONDER_ROLE_LABEL_KEY = "omnigent.slack_responder.role"
+# Otto's identity: the one hidden session each person has. Only server provisioning
+# sets it; a client can never create, PATCH or upsert it.
+ASSISTANT_LABEL_KEY = "omnigent.assistant"
+
+# Every ``omnigent.*`` label key is server-owned unless it is listed here. Clients set
+# these on create and PATCH (the web app, the CLI and the runner's own writes), and
+# the route layer refuses any other key under the prefix. Markers that grant identity,
+# routing or a closed or side-chat state never belong here.
+OMNIGENT_LABEL_PREFIX = "omnigent."
+CLIENT_SETTABLE_OMNIGENT_LABEL_KEYS = frozenset(
+    {
+        PINNED_LABEL_KEY,
+        MUTED_LABEL_KEY,
+        CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+        CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY,
+        # The session-import CLI sends it on create; it names no source session.
+        FORK_CARRY_HISTORY_LABEL_KEY,
+        "omnigent.antigravity_native.bridge_id",
+        "omnigent.browser_agent_tools",
+        "omnigent.claude_native.bridge_id",
+        "omnigent.claude_native.permission_mode",
+        "omnigent.client_create_token",
+        # The create route derives the surface from the caller and ignores a body value.
+        "omnigent.client_surface",
+        "omnigent.codex_native.approval_mode",
+        "omnigent.codex_native.bridge_id",
+        "omnigent.composer_context.v1",
+        "omnigent.import.source",
+        "omnigent.opencode_native.bridge_id",
+        # Sent by the smart-routing CLI on create.
+        "omnigent.smart_routing",
+        "omnigent.subagent.delivered_id",
+        "omnigent.subagent.dispatch_id",
+        "omnigent.ui",
+        "omnigent.wrapper",
+    }
+)
+# Indexed client families, e.g. ``omnigent.composer_context.v1.0``.
+CLIENT_SETTABLE_OMNIGENT_LABEL_PREFIXES = ("omnigent.composer_context.v1.",)
+# Roots whose forgery would impersonate Otto, route a Slack thread or mark a side chat.
+_SERVER_ONLY_LABEL_ROOTS = (ASSISTANT_LABEL_KEY, SLACK_RESPONDER_LABEL_KEY, SIDE_CHAT_LABEL_KEY)
+
+
+def is_client_settable_label_key(key: str) -> bool:
+    """
+    Return whether a client may set *key* on session create or PATCH.
+
+    :param key: A label key, e.g. ``"omnigent.pinned"``.
+    :returns: ``False`` only for an ``omnigent.*`` key missing from the allow-list.
+    """
+    if not key.startswith(OMNIGENT_LABEL_PREFIX):
+        return True
+    return key in CLIENT_SETTABLE_OMNIGENT_LABEL_KEYS or key.startswith(
+        CLIENT_SETTABLE_OMNIGENT_LABEL_PREFIXES
+    )
+
+
+def carries_to_clear_replacement(key: str) -> bool:
+    """
+    Return whether a native /clear replacement may copy the label *key*.
+
+    :param key: A label key from the predecessor session, e.g. ``"omnigent.pinned"``.
+    :returns: ``True`` for client-settable keys and for the carried continuation keys.
+    """
+    return is_client_settable_label_key(key) or key in CLEAR_CARRIED_CONTINUATION_LABEL_KEYS
+
+
+def unlisted_omnigent_label_keys(keys: Iterable[str]) -> list[str]:
+    """
+    Return the ``omnigent.*`` keys a client may not set, sorted.
+
+    :param keys: Label keys from a client request, e.g.
+        ``["omnigent.pinned", "omnigent.assistant"]``.
+    :returns: e.g. ``["omnigent.assistant"]``.
+    """
+    return sorted(key for key in keys if not is_client_settable_label_key(key))
+
+
+def server_only_label_keys(keys: Iterable[str]) -> list[str]:
+    """
+    Return the keys only the server may upsert: Otto, Slack responder, closed and side chat.
+
+    :param keys: Label keys of one store upsert.
+    :returns: Sorted keys from those families, e.g. ``["omnigent.closed"]``.
+    """
+    return sorted(
+        key for key in keys if key == CLOSED_LABEL_KEY or key.startswith(_SERVER_ONLY_LABEL_ROOTS)
+    )
+
 
 # Items a generic side chat copies from its parent get ids starting with the side
 # chat's own first 12 id characters, so any device can hide exactly that history.
@@ -260,6 +349,17 @@ PROJECT_IDENTITY_LABEL_KEY = "omnigent.project_identity_id"
 PROJECT_IDENTITY_PENDING_LABEL_KEY = "omnigent.project_identity_pending"
 # Server-owned approval provenance, inherited independently of identity binding.
 ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
+# A native /clear copies these from its predecessor. The create route validates them
+# against the source (role continuation) and consumes or refuses them, so they carry over.
+CLEAR_CARRIED_CONTINUATION_LABEL_KEYS = frozenset(
+    {
+        "omnigent.role_continuation_source",
+        CREATED_BY_SESSION_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    }
+)
 # Agent-created sessions carrying any of these stay in default lists: automation
 # runs and project identities are what the user reads, not background workers.
 AGENT_CREATED_VISIBLE_LABEL_KEYS = (
@@ -1556,9 +1656,14 @@ class ConversationStore(ABC):
         conversation_id: str,
         updates: dict[str, str],
         updated_at: int | None = None,
+        *,
+        server_owned: bool = False,
     ) -> None:
         """
         Upsert guardrails labels on a conversation.
+
+        Unless *server_owned* is set, the server-only families (Otto, Slack
+        responder, closed, side chat) are refused.
 
         Atomic batched UPSERT: either every key in *updates*
         lands, or none of them do (matches POLICIES.md §6.3).
@@ -1592,6 +1697,9 @@ class ConversationStore(ABC):
             audit trails aligned with the enforcement site
             rather than wall-clock drift between evaluate()
             and the actual DB write.
+        :param server_owned: ``True`` when the server itself writes these
+            labels. Clients' writes pass ``False``, so a server-only key
+            is refused.
         """
         ...
 

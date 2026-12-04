@@ -19,11 +19,7 @@ from omnigent.tools.builtins.session_projects import (
     MAX_PROJECT_NAME_LENGTH,
     MAX_SEARCH_LENGTH,
 )
-from omnigent.util.session_lifecycle import (
-    CLOSED_LABEL_KEY,
-    CLOSED_LABEL_VALUE,
-    closed_title,
-)
+from omnigent.util.session_lifecycle import closed_title
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _DEFAULT_LISTED_SESSIONS = 50
@@ -430,7 +426,8 @@ def _close_sub_agent(current: dict[str, Any], payload: dict[str, Any]) -> dict[s
         **payload,
         # Repeated closes still need the server's archive guards and teardown.
         "archived": True,
-        "labels": {**payload.get("labels", {}), CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
+        # The server writes the closed marker when it sees this flag.
+        "closed": True,
     }
     title = current.get("title")
     session_id = current.get("id")

@@ -2963,7 +2963,7 @@ async def test_sandbox_move_refuses_without_touching_the_session(
         env.conv_store.replace_runner_id(session_id, new_move_claim())
         env.conv_store.clear_host_binding(session_id, keep_runner=True)
     elif reason == "side chat":
-        env.conv_store.set_labels(session_id, {SIDE_CHAT_LABEL_KEY: "1"})
+        env.conv_store.set_labels(session_id, {SIDE_CHAT_LABEL_KEY: "1"}, server_owned=True)
     elif reason == "requested host id taken":
         env.host_store.register_managed_host(
             host_id=_MOVED_SANDBOX_HOST_ID,

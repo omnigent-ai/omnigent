@@ -368,6 +368,8 @@ from omnigent.util.reasoning_effort import (
     validate_effort,
 )
 from omnigent.util.session_lifecycle import (
+    CLOSED_LABEL_KEY,
+    CLOSED_LABEL_VALUE,
     labels_with_closed_status,
 )
 from omnigent.util.uuid import normalize_uuid, uuid_to_bytes
@@ -4815,6 +4817,10 @@ def register_core_routes(
                     f"To fork this session instead, run: omnigent run --fork {session_id}",
                     code=ErrorCode.FORBIDDEN,
                 )
+        if body.closed and body.archived is not True:
+            raise OmnigentError(
+                "closed is set together with archived=true", code=ErrorCode.INVALID_INPUT
+            )
         if body.labels:
             _reject_server_reserved_label_seed(body.labels)
             # Advisor-owned cost_control.* labels are written only by the
@@ -5874,6 +5880,14 @@ def register_core_routes(
                 await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
         if labels_to_set:
             await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
+        if body.closed:
+            # Sealing a sub-agent is the server's write, so clients can't send the marker.
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
+                server_owned=True,
+            )
         # Only when the switch was forwarded: a silent PATCH writes no label,
         # and an unconfirmed mode must not reach the picker.
         if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels_to_set:

@@ -8829,11 +8829,11 @@ async def test_session_close_patches_tombstoned_title() -> None:
                 server_client=client,
             )
         )
-    # Tombstone embeds the conv id so repeated closes stay unique, and
-    # the explicit label makes the closed state observable without
-    # exposing the suffix as UI text.
+    # Tombstone embeds the conv id so repeated closes stay unique. The
+    # closed flag asks the server to write the closed label itself.
     assert patched["title"] == "researcher:auth:closed:conv_target"
-    assert patched["labels"] == {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}
+    assert patched["closed"] is True
+    assert patched["archived"] is True
     assert out == {
         "closed": True,
         "conversation_id": "conv_target",
