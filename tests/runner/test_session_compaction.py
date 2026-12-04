@@ -96,6 +96,34 @@ async def test_rechecks_harness_when_the_turn_ends() -> None:
         await queue.cancel_all()
 
 
+@pytest.mark.parametrize("busy", [True, False], ids=["missing-idle", "ingest-contention"])
+async def test_expired_request_releases_its_active_work_hold(busy: bool) -> None:
+    compact = AsyncMock(side_effect=SessionCompactionBusy)
+    on_error = Mock()
+    queue = SessionCompactionQueue(
+        compact=compact,
+        busy=lambda _session_id: busy,
+        harness=lambda _session_id: "codex-native",
+        supported_harnesses=_SUPPORTED_HARNESSES,
+        on_error=on_error,
+        poll_interval_s=0.001,
+        turn_wait_timeout_s=0.01,
+    )
+    try:
+        queue.request("session-one")
+        await poll_until_async(lambda: not queue.has_pending, timeout_s=1, interval_s=0.001)
+        on_error.assert_called_once()
+        session_id, error = on_error.call_args.args
+        assert session_id == "session-one"
+        assert isinstance(error, TimeoutError)
+        if busy:
+            compact.assert_not_awaited()
+        else:
+            compact.assert_awaited()
+    finally:
+        await queue.cancel_all()
+
+
 async def test_retries_if_a_new_turn_wins_the_ingest_gate() -> None:
     busy = False
     attempted = asyncio.Event()

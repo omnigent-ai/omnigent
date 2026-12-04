@@ -9418,6 +9418,7 @@ def create_runner_app(
         if session_id in _active_turns or _session_message_buffers.get(session_id):
             return True
         if is_native_harness(_session_harness_name(session_id)):
+            # Require confirmed settlement; lost status edges expire in the queue.
             return (
                 _native_pane_status.get(session_id) not in {"idle", "failed"}
                 or resource_registry.session_turn_is_active(session_id)
@@ -9451,9 +9452,17 @@ def create_runner_app(
                     await dispatch
                 raise
         finally:
-            async with cond:
-                _ingest_now_serving[session_id] = seq + 1
-                cond.notify_all()
+
+            async def release_ingest() -> None:
+                async with cond:
+                    if _ingest_cond.get(session_id) is cond:
+                        _ingest_now_serving[session_id] = seq + 1
+                        cond.notify_all()
+
+            release = asyncio.create_task(release_ingest(), name=f"compact-release-{session_id}")
+            _background_tasks.add(release)
+            release.add_done_callback(_background_tasks.discard)
+            await asyncio.shield(release)
 
     def _compaction_request_failed(session_id: str, failure: Response | Exception) -> None:
         _logger.warning(

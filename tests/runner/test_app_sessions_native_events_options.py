@@ -4931,8 +4931,10 @@ async def test_cancelling_dispatched_sdk_compaction_keeps_ingest_gate(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_phase", ["dispatch", "release"])
 async def test_cancelling_dispatched_native_compaction_keeps_ingest_gate(
     monkeypatch: pytest.MonkeyPatch,
+    cancel_phase: str,
 ) -> None:
     """Cancellation waits for native typing before a new message can start."""
     from dataclasses import replace
@@ -4945,6 +4947,8 @@ async def test_cancelling_dispatched_native_compaction_keeps_ingest_gate(
     started = asyncio.Event()
     finish = asyncio.Event()
     message_ingesting = asyncio.Event()
+    releasing = asyncio.Event()
+    ingest_conditions: dict[str, asyncio.Condition] = {}
     build_controls = runner_app.build_native_controls
 
     async def compact(_session_id: str) -> Response:
@@ -4953,6 +4957,8 @@ async def test_cancelling_dispatched_native_compaction_keeps_ingest_gate(
         return Response(status_code=200)
 
     def controls_with_compact(**kwargs: Any) -> native_controls.NativeControls:
+        nonlocal ingest_conditions
+        ingest_conditions = kwargs["_ingest_cond"]
         return replace(build_controls(**kwargs), handle_claude_native_compact=compact)
 
     async def terminal_ready(*_args: Any, **_kwargs: Any) -> bool:
@@ -4972,6 +4978,7 @@ async def test_cancelling_dispatched_native_compaction_keeps_ingest_gate(
     session_id = uuid.uuid4().hex
     cancel_task = None
     message_task = None
+    held_cond: asyncio.Condition | None = None
     async with _runner_client(app) as client:
         created = await client.post(
             "/v1/sessions",
@@ -4983,9 +4990,24 @@ async def test_cancelling_dispatched_native_compaction_keeps_ingest_gate(
         try:
             app.state.session_compaction.request(session_id)
             await asyncio.wait_for(started.wait(), timeout=2)
+            if cancel_phase == "release":
+                held_cond = ingest_conditions[session_id]
+                await held_cond.acquire()
+                acquire = held_cond.acquire
+
+                async def observe_release() -> bool:
+                    releasing.set()
+                    return await acquire()
+
+                monkeypatch.setattr(held_cond, "acquire", observe_release)
+                finish.set()
+                await asyncio.wait_for(releasing.wait(), timeout=2)
             cancel_task = asyncio.create_task(app.state.session_compaction.cancel(session_id))
-            with pytest.raises(TimeoutError):
-                await asyncio.wait_for(asyncio.shield(cancel_task), timeout=0.05)
+            if cancel_phase == "dispatch":
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(cancel_task), timeout=0.05)
+            else:
+                await asyncio.wait_for(asyncio.shield(cancel_task), timeout=2)
 
             message_task = asyncio.create_task(
                 client.post(
@@ -5000,12 +5022,17 @@ async def test_cancelling_dispatched_native_compaction_keeps_ingest_gate(
             assert not message_task.done()
             assert session_id not in app.state.active_turns
             finish.set()
+            if held_cond is not None:
+                held_cond.release()
+                held_cond = None
             await asyncio.wait_for(cancel_task, timeout=2)
             delivered = await asyncio.wait_for(message_task, timeout=2)
             assert delivered.status_code == 202, delivered.text
             await poll_until_async(lambda: session_id not in app.state.active_turns, timeout_s=3)
         finally:
             finish.set()
+            if held_cond is not None:
+                held_cond.release()
             await asyncio.gather(
                 *(task for task in (cancel_task, message_task) if task is not None),
                 return_exceptions=True,
