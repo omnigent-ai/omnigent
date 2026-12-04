@@ -402,10 +402,13 @@ export interface PushPrefix {
   tickets?: { ticket_id: string; verified: boolean }[];
 }
 
-/** The project's push-prefix report, or null where the server doesn't provide one. */
+/**
+ * The project's push-prefix report, or null where the server doesn't provide one:
+ * 404 without the feature, 409 where landing isn't set up on this server.
+ */
 export async function getPushPrefix(projectId: string): Promise<PushPrefix | null> {
   const response = await authenticatedFetch(`${path(projectId)}/push-prefix`);
-  if (response.status === 404) return null;
+  if (response.status === 404 || response.status === 409) return null;
   if (!response.ok) throw await apiErrorFromResponse(response);
   return (await response.json()) as PushPrefix;
 }

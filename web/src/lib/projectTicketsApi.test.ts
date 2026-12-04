@@ -5,6 +5,7 @@ import {
   createTicket,
   getTicket,
   getTicketSummary,
+  getPushPrefix,
   getTicketCreationSummary,
   getTicketStages,
   labelChanges,
@@ -320,3 +321,14 @@ it("reads ticket numbers in every written form and writes them as T-412", () => 
   ])
     expect(parseTicketNumber(other)).toBeNull();
 });
+
+it.each([404, 409])(
+  "reads no push-prefix report where the server has none (%i)",
+  async (status) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response('{"error": {}}', { status })),
+    );
+    expect(await getPushPrefix("p")).toBeNull();
+  },
+);

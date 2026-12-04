@@ -10,7 +10,8 @@ export function usePushPrefix(projectId: string) {
   return useQuery({
     queryKey: ["project-tickets", projectId, "push-prefix"],
     queryFn: () => getPushPrefix(projectId),
-    staleTime: PUSH_PREFIX_STALE_MS,
+    // A server with no report (landing isn't set up) won't have one on the next refresh.
+    staleTime: (query) => (query.state.data === null ? "static" : PUSH_PREFIX_STALE_MS),
     retry: false,
   }).data;
 }

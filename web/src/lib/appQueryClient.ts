@@ -115,7 +115,10 @@ export class AppQueryClient extends QueryClient {
   ): Promise<void> {
     if (options?.cancelRefetch !== undefined) return super.refetchQueries(filters, options);
     for (const query of this.getQueryCache().findAll(filters)) {
-      if (query.state.fetchStatus === "fetching") this.#owed.add(query as AnyQuery);
+      // The same queries the refetch itself skips are owed nothing.
+      if (query.state.fetchStatus === "fetching" && !query.isDisabled() && !query.isStatic()) {
+        this.#owed.add(query as AnyQuery);
+      }
     }
     return super.refetchQueries(filters, { ...options, cancelRefetch: false });
   }
