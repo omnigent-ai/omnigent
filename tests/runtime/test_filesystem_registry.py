@@ -1933,6 +1933,91 @@ def test_multi_repo_out_of_budget_skips_without_marking_the_repository_slow(
     assert fresh.skipped_repositories == []
 
 
+def _repositories(tmp_path: Path, names: tuple[str, ...]) -> None:
+    """Repositories with one modified file each."""
+    for name in names:
+        repo = tmp_path / name
+        repo.mkdir()
+        _init_git_with_commit(repo, "file.txt", "original\n")
+        (repo / "file.txt").write_text("changed\n")
+
+
+def test_multi_repo_scans_first_the_repositories_the_last_scan_ran_out_of_time_for(
+    tmp_path: Path,
+) -> None:
+    """Each repository gets its turn, not only the ones early in name order."""
+    _repositories(tmp_path, ("a", "b", "c"))
+    registry = MultiRepositoryFilesystemRegistry(tmp_path)
+    calls: list[str] = []
+
+    def out_of_time_after_a(
+        argv: list[str], cwd: Path, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        calls.append(cwd.name)
+        if cwd.name == "a":
+            reader._scan_deadline = time.monotonic() - 1
+        return _trusted_test_git(argv, cwd, timeout)
+
+    reader = registry.with_git_runner(out_of_time_after_a)
+    assert {record["path"] for record in reader.list_changed_files("session", limit=100)} == {
+        "a/file.txt"
+    }
+    assert [repository.name for repository in reader.skipped_repositories] == ["b", "c"]
+
+    calls.clear()
+
+    def recording(
+        argv: list[str], cwd: Path, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        calls.append(cwd.name)
+        return _trusted_test_git(argv, cwd, timeout)
+
+    again = registry.with_git_runner(recording)
+    assert len(again.list_changed_files("session", limit=100)) == 3
+    assert list(dict.fromkeys(calls)) == ["b", "c", "a"]
+
+
+def test_multi_repo_retries_one_repository_back_from_its_cool_off_per_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When cool-offs end together, a request pays for one slow scan, not all of them."""
+    _repositories(tmp_path, ("fast", "slow-1", "slow-2"))
+    registry = MultiRepositoryFilesystemRegistry(tmp_path)
+    still_slow = {"slow-1", "slow-2"}
+    calls: list[str] = []
+
+    def run_git(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        calls.append(cwd.name)
+        if cwd.name in still_slow:
+            raise subprocess.TimeoutExpired(["git", *argv], timeout)
+        return _trusted_test_git(argv, cwd, timeout)
+
+    registry.with_git_runner(run_git).list_changed_files("session", limit=100)
+    assert {"slow-1", "slow-2"} <= set(calls)
+
+    now = time.monotonic() + SLOW_REPOSITORY_COOLOFF_S + 1
+    monkeypatch.setattr("omnigent.runtime.filesystem_registry.time.monotonic", lambda: now)
+    calls.clear()
+    reader = registry.with_git_runner(run_git)
+    reader.list_changed_files("session", limit=100)
+    assert "slow-1" in calls and "slow-2" not in calls
+    assert reader.skipped_repositories == [
+        SkippedRepository("slow-1", "Took over 2 s to scan; skipped for a while"),
+        SkippedRepository("slow-2", "Too slow to scan; skipped for a while"),
+    ]
+
+    # The next request tries the other one; answering in time makes it an ordinary one again.
+    still_slow.discard("slow-2")
+    calls.clear()
+    reader = registry.with_git_runner(run_git)
+    paths = {record["path"] for record in reader.list_changed_files("session", limit=100)}
+    assert "slow-2" in calls and "slow-1" not in calls
+    assert paths == {"fast/file.txt", "slow-2/file.txt"}
+    calls.clear()
+    registry.with_git_runner(run_git).list_changed_files("session", limit=100)
+    assert "slow-2" in calls and "slow-1" not in calls
+
+
 def test_multi_repo_fast_repositories_report_no_skips(tmp_path: Path) -> None:
     _two_repositories(tmp_path)
     reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)

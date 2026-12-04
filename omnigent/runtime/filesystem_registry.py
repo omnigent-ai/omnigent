@@ -1705,6 +1705,8 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
     directly in the host process. Results are read afresh, including after restart.
     A repository whose Git reads run past :data:`REPOSITORY_SCAN_LIMIT_S` is left out
     of change scans for :data:`SLOW_REPOSITORY_COOLOFF_S`, so the others still answer.
+    Repositories a scan ran out of time for go first in the next one, and a request
+    tries at most one repository back from its cool-off, so it pays for one slow scan.
     """
 
     _run_repository_git: GitCommandRunner | None = None
@@ -1715,6 +1717,9 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         # Repository root -> monotonic time until which change scans leave it out.
         # Shared by every per-request copy from with_git_runner.
         self._slow_repositories: dict[str, float] = {}
+        # Repositories the last scan ran out of time for, scanned first next time.
+        # Updated in place, so per-request copies share it too.
+        self._resume_first: list[str] = []
         # The repositories this reader's last list_changed_files left out.
         self.skipped_repositories: list[SkippedRepository] = []
 
@@ -1809,22 +1814,35 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
             else record
         )
 
+    def _scan_order(self, roots: dict[str, Path]) -> list[str]:
+        """Repositories the last scan ran out of time for, then the rest by name."""
+        first = [prefix for prefix in self._resume_first if prefix in roots]
+        return first + [prefix for prefix in sorted(roots) if prefix not in first]
+
     def list_changed_files(self, conversation_id: str, *, limit: int) -> list[dict[str, Any]]:
         roots = self._repository_roots()
         scanned: dict[str, Path] = {}
         skipped: list[SkippedRepository] = []
+        cut_off: list[str] = []
         git_records: list[dict[str, Any]] = []
         untracked: set[str] = set()
-        for prefix, root in sorted(roots.items()):
+        retried_slow = False
+        for prefix in self._scan_order(roots):
+            root = roots[prefix]
             name = prefix or root.name
-            if self._slow_repositories.get(str(root), 0.0) > time.monotonic():
-                skipped.append(SkippedRepository(name, _SLOW_REPOSITORY_REASON))
-                continue
+            slow_until = self._slow_repositories.get(str(root))
+            if slow_until is not None:
+                if slow_until > time.monotonic() or retried_slow:
+                    skipped.append(SkippedRepository(name, _SLOW_REPOSITORY_REASON))
+                    continue
+                retried_slow = True
             try:
                 reader = self._reader(root, limit_s=REPOSITORY_SCAN_LIMIT_S)
                 repository_records, repository_untracked = reader._list_git_changes()
             except RepositoryScanTimedOut as exc:
-                if not exc.budget_exhausted:
+                if exc.budget_exhausted:
+                    cut_off.append(prefix)
+                else:
                     self._slow_repositories[str(root)] = (
                         time.monotonic() + SLOW_REPOSITORY_COOLOFF_S
                     )
@@ -1838,6 +1856,8 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
                 continue
             except GitStatusUnavailable as exc:
                 raise GitStatusUnavailable(f"Repository {name!r}: {exc.reason}") from exc
+            if slow_until is not None:
+                self._slow_repositories.pop(str(root), None)
             scanned[prefix] = root
             git_records.extend(self._prefix(record, prefix) for record in repository_records)
             untracked.update(
@@ -1850,7 +1870,8 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         records.extend(git_records)
         if len(records) > 10_000:
             raise GitStatusUnavailable("Workspace exceeds 10000 changed files")
-        self.skipped_repositories = skipped
+        self._resume_first[:] = cut_off
+        self.skipped_repositories = sorted(skipped, key=lambda repository: repository.name)
         records.sort(key=lambda record: (record["modified_at"] or 0, record["path"]), reverse=True)
         records = records[:limit]
         _count_untracked_lines(self._cwd, records, untracked)
