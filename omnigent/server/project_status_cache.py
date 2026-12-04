@@ -131,6 +131,12 @@ class ProjectStatusCache:
         done.set()
         return value
 
+    def generation(self, project_id: str, status_input: StatusInput) -> int:
+        """How many times the project's *status_input* was cleared, so callers can key on it."""
+        key = (current_workspace_id(), _project_key(project_id), status_input)
+        with self._lock:
+            return self._generations.get(key, 0)
+
     def has_entries(self) -> bool:
         """Whether anything is cached, so hot write paths can skip resolving a project."""
         return bool(self._entries) or bool(self._inflight)

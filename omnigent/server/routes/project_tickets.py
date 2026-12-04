@@ -301,15 +301,20 @@ class _CardActivity:
     identities: dict[str, tuple[str, str | None, str | None]]
 
 
-# One build of card activity serves every viewer of the same tickets until a ticket write;
-# the time limit bounds staleness from other server processes and session-only changes.
+# One build of card activity serves every viewer of the same tickets until a ticket write
+# or a role change; the time limit bounds staleness from other server processes and
+# session-only changes.
 _CARD_ACTIVITY_MAX = 512
 _CARD_ACTIVITY_TTL_S = 3.0
-_card_activity: OrderedDict[tuple[Any, ...], tuple[int, float, _CardActivity]] = OrderedDict()
+# A version is (ticket writes, role changes) for the project.
+_CardVersion = tuple[int, int]
+_card_activity: OrderedDict[tuple[Any, ...], tuple[_CardVersion, float, _CardActivity]] = (
+    OrderedDict()
+)
 _card_activity_lock = threading.Lock()
 
 
-def _kept_card_activity(key: tuple[Any, ...], version: int) -> _CardActivity | None:
+def _kept_card_activity(key: tuple[Any, ...], version: _CardVersion) -> _CardActivity | None:
     with _card_activity_lock:
         kept = _card_activity.get(key)
         if kept is None or kept[0] != version or kept[1] <= time.monotonic():
@@ -324,7 +329,9 @@ def _kept_card_activity(key: tuple[Any, ...], version: int) -> _CardActivity | N
 _card_activity_builds: AsyncSharedBuilds[_CardActivity] = AsyncSharedBuilds()
 
 
-def _keep_card_activity(key: tuple[Any, ...], version: int, activity: _CardActivity) -> None:
+def _keep_card_activity(
+    key: tuple[Any, ...], version: _CardVersion, activity: _CardActivity
+) -> None:
     with _card_activity_lock:
         _card_activity[key] = (version, time.monotonic() + _CARD_ACTIVITY_TTL_S, activity)
         _card_activity.move_to_end(key)
@@ -1044,16 +1051,25 @@ def create_project_tickets_router(
                 levels[sid] = level
         return levels
 
+    def card_version(project_id: str) -> _CardVersion:
+        # Role names come from the "roles" input, which a role or Lead change clears
+        # without any ticket write.
+        return (
+            store.ticket_version(project_id),
+            project_status_cache.generation(project_id, "roles"),
+        )
+
     async def card_activity(
         project_id: str, ticket_ids: list[str], who: TicketActor
     ) -> _CardActivity:
         """
         Every linked session of these tickets, with its activity and agent, for any viewer.
 
-        Kept until the project's next ticket write, and for a few seconds at most. Callers
-        have already checked *who*'s access to the project, and filter by session access.
+        Kept until the project's next ticket write or role change, and for a few seconds at
+        most. Callers have already checked *who*'s access to the project, and filter by
+        session access.
         """
-        version = store.ticket_version(project_id)
+        version = card_version(project_id)
         key = (current_workspace_id(), uuid_to_bytes(project_id).hex(), tuple(sorted(ticket_ids)))
         kept = _kept_card_activity(key, version)
         if kept is not None:
@@ -1069,7 +1085,7 @@ def create_project_tickets_router(
         ticket_ids: list[str],
         who: TicketActor,
         key: tuple[Any, ...],
-        version: int,
+        version: _CardVersion,
     ) -> _CardActivity:
         links = await asyncio.to_thread(
             store.activity_sessions, project_id, ticket_ids, user_id=who.user_id
@@ -1122,8 +1138,8 @@ def create_project_tickets_router(
             return names
 
         activity = _CardActivity(links, sessions, await asyncio.to_thread(identities))
-        # A build that spans a ticket write may predate it, so it isn't kept.
-        if store.ticket_version(project_id) == version:
+        # A build that spans a ticket write or role change may predate it, so it isn't kept.
+        if card_version(project_id) == version:
             _keep_card_activity(key, version, activity)
         return activity
 

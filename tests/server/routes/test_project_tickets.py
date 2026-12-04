@@ -1485,12 +1485,14 @@ async def test_viewers_share_one_card_activity_build_but_see_only_their_own_sess
 def test_card_activity_is_kept_for_its_version_and_a_few_seconds(monkeypatch):
     key = (0, uuid4().hex, ("ticket",))
     activity = ticket_routes._CardActivity({}, {}, {})
-    ticket_routes._keep_card_activity(key, 3, activity)
-    assert ticket_routes._kept_card_activity(key, 3) is activity
-    assert ticket_routes._kept_card_activity(key, 4) is None
+    ticket_routes._keep_card_activity(key, (3, 0), activity)
+    assert ticket_routes._kept_card_activity(key, (3, 0)) is activity
+    # A ticket write or a role change each make a new version.
+    assert ticket_routes._kept_card_activity(key, (4, 0)) is None
+    assert ticket_routes._kept_card_activity(key, (3, 1)) is None
     later = time.monotonic() + ticket_routes._CARD_ACTIVITY_TTL_S + 0.1
     monkeypatch.setattr(ticket_routes.time, "monotonic", lambda: later)
-    assert ticket_routes._kept_card_activity(key, 3) is None
+    assert ticket_routes._kept_card_activity(key, (3, 0)) is None
 
 
 async def test_board_cards_carry_a_stall_clock_and_who_is_working(
