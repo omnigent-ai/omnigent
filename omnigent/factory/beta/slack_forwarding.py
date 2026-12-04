@@ -108,7 +108,7 @@ def forwarding_destination(
         task,
         project.id,
         {**binding, "id": binding_id},
-        allow_channel_name=marked is not None
+        manual_association=marked is not None
         and binding.get("created_manager_task_id") != task.id,
     ):
         refuse()

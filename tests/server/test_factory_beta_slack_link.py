@@ -495,9 +495,12 @@ async def test_link_provisions_one_private_continuing_manager(make: Any, durable
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "drift", ["paused", "scope", "deleted", "completed", "new-mode", "missing-session"]
+    "drift",
+    ["paused", "scope", "deleted", "completed", "new-mode", "missing-session", "offline-host"],
 )
-async def test_manager_drift_is_visible_and_repairable(make: Any, drift: str) -> None:
+async def test_manager_drift_is_visible_and_repairable(
+    make: Any, drift: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from omnigent.factory.beta.slack_forwarding import factory_target
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
@@ -515,8 +518,11 @@ async def test_manager_drift_is_visible_and_repairable(make: Any, drift: str) ->
         tasks.update(task_id, prompt=task.prompt.replace(CHANNEL, "C0OTHER"))
     elif drift == "new-mode":
         tasks.update(task_id, session_mode="new")
-    elif drift == "missing-session":
+    elif drift in ("missing-session", "offline-host"):
         tasks.update(task_id, session_id=uuid.uuid4().hex)
+        if drift == "offline-host":
+            offline_host, online_host = uuid.uuid4().hex, uuid.uuid4().hex
+            tasks.update(task_id, host_id=offline_host, workspace="/old/home", base_branch="HEAD")
     else:
         from omnigent.server.auth import LEVEL_OWNER
         from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
@@ -526,7 +532,14 @@ async def test_manager_drift_is_visible_and_repairable(make: Any, drift: str) ->
             labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: task_id},
         ).id
         app.state.permission_store.grant(ALICE, source_id, LEVEL_OWNER)
-        tasks.update(task_id, state="paused", session_id=source_id)
+        kept_host = uuid.uuid4().hex
+        tasks.update(
+            task_id,
+            state="paused",
+            session_id=source_id,
+            host_id=kept_host,
+            workspace="/kept/home",
+        )
     visible = (await client.get(_links(project))).json()["data"][0]
     assert visible["manager_state"] == ("paused" if drift == "paused" else "needs_repair")
     repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
@@ -539,10 +552,55 @@ async def test_manager_drift_is_visible_and_repairable(make: Any, drift: str) ->
     assert task.session_mode == "continue"
     if drift == "paused":
         assert task.session_id == source_id
+        assert (task.host_id, task.workspace) == (kept_host, "/kept/home")
     assert factory_target(task.prompt) == (project, binding["id"])
     assert CHANNEL in task.prompt
     if drift == "completed":
         assert task.rrule == "FREQ=MINUTELY;INTERVAL=60"
+    if drift == "offline-host":
+        from omnigent.server.scheduled import fire
+        from tests.server.scheduled.test_fire import (
+            FakeAgentStore,
+            FakeHostRegistry,
+            FakeHostStore,
+            FakeScheduledTaskStore,
+            _deps,
+            _drain,
+            _FakeAgent,
+            _FakeHost,
+        )
+
+        assert (task.host_id, task.workspace, task.base_branch) == (None, None, None)
+        fired = FakeScheduledTaskStore(rows={task.id: task})
+        launched: list[Any] = []
+
+        async def home(deps: Any, host_id: str) -> str:
+            assert host_id == online_host
+            return "/home/owner"
+
+        async def launch(conv: Any, effective: Any) -> None:
+            launched.append((conv, effective))
+
+        monkeypatch.setattr(fire, "_resolve_default_workspace", home)
+        deps = _deps(
+            fired,
+            conversation_store=app.state.factory.conversation_store,
+            permission_store=app.state.permission_store,
+            agent_store=FakeAgentStore({task.agent_id: _FakeAgent(task.agent_id)}),
+            host_store=FakeHostStore(
+                {
+                    offline_host: _FakeHost(offline_host, ALICE),
+                    online_host: _FakeHost(online_host, ALICE),
+                }
+            ),
+            host_registry=FakeHostRegistry({online_host}),
+        )
+        await fire.build_on_fire(deps, launch_dispatch=launch)(task.workspace_id, task.id)
+        await _drain()
+        assert len(launched) == 1
+        assert launched[0][1].host_id == online_host
+        assert launched[0][1].workspace == "/home/owner"
+        assert fired.runs[0]["status"] == "running"
 
 
 @pytest.mark.asyncio

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.exc import IntegrityError
@@ -101,23 +100,21 @@ def matches(
     project_id: str,
     binding: dict[str, Any],
     *,
-    allow_channel_name: bool = False,
+    manual_association: bool = False,
 ) -> bool:
-    """Check the binding's channel, allowing names only for older manual associations."""
+    """Keep older manual trigger formats; automatic managers must name the exact channel."""
     config = trigger_config(task.prompt)
     return (
         factory_target(task.prompt) == (project_id, binding["id"])
         and config is not None
         and (
-            config.get("scope") == binding["channel_id"]
+            manual_association
             or (
-                allow_channel_name
-                and isinstance(config.get("scope"), str)
-                and re.fullmatch(r"#?[a-z0-9][a-z0-9_-]{0,79}", config["scope"]) is not None
+                config.get("scope") == binding["channel_id"]
+                and config.get("scopeOperator") in (None, "is", "in")
+                and config.get("event") == "posted"
             )
         )
-        and config.get("scopeOperator") in (None, "is", "in")
-        and config.get("event") == "posted"
         and task.kind == "automation"
         and task.session_mode == "continue"
         and task.project_id is None
@@ -137,12 +134,13 @@ def manager_state(factory: FactoryRuntime, project: Project, binding: dict[str, 
         return "needs_repair"
     scope_matches = matches(task, project.id, binding)
     if not scope_matches:
-        # Only an existing manual association may retain a channel name.
+        # Only an existing manual association may retain its older trigger format.
         saved = factory.beta.get_doc(project.id, BINDING_KIND, binding["id"])
         scope_matches = (
             saved is not None
+            and saved.payload.get("manager_task_id") == task.id
             and saved.payload.get("created_manager_task_id") != task.id
-            and matches(task, project.id, binding, allow_channel_name=True)
+            and matches(task, project.id, binding, manual_association=True)
         )
     if not scope_matches or has_scheduled_task_grants(factory.slack_manager_permissions, task.id):
         return "needs_repair"
@@ -239,6 +237,13 @@ def _ensure_manager(
     task_id = payload.get("manager_task_id")
     task = tasks.get(task_id) if task_id else None
     session_id = _usable_manager_session(factory, task) if task is not None else None
+    reserved = (
+        task is None and task_id is not None and payload.get("created_manager_task_id") == task_id
+    )
+    state = "paused" if task is not None and task.state == "paused" else "active"
+    if reserved and payload.get("manager_creation_state") == "paused":
+        state = "paused"
+    discard_routing = task is not None and task.session_id is not None and session_id is None
     if task and task.state != "deleted":
         stop_manager(
             tasks, project.id, {**payload, "created_manager_task_id": None}, actor=project.user_id
@@ -258,13 +263,17 @@ def _ensure_manager(
         ):
             task = None
             task_id = None
-    if not task_id or (task is not None and task.state == "deleted"):
+    if not reserved and (task is None or task.state == "deleted"):
         allocated = tasks.allocate_scheduled_task_id(user_id=project.user_id, name="Slack manager")
         if not store.update_claim_metadata(
             project.id,
             BINDING_KIND,
             binding_id,
-            {"manager_task_id": allocated, "created_manager_task_id": allocated},
+            {
+                "manager_task_id": allocated,
+                "created_manager_task_id": allocated,
+                "manager_creation_state": state,
+            },
             claim_kind=CLAIM_KIND,
             expected_metadata={"manager_task_id": payload.get("manager_task_id")},
         ):
@@ -285,6 +294,7 @@ def _ensure_manager(
                 "UTC",
                 session_mode=configuration["session_mode"],
                 kind=configuration["kind"],
+                state=state,
             )
         except IntegrityError:
             # Concurrent retries use the task id already reserved on the binding.
@@ -302,9 +312,13 @@ def _ensure_manager(
             prompt=configuration["prompt"],
             rrule=configuration["rrule"] if task.state == "completed" else task.rrule,
             agent_id=task.agent_id if session_id is not None else agent_id,
-            state="paused" if task.state == "paused" else "active",
+            state=state,
             session_mode=configuration["session_mode"],
             session_id=session_id,
+            # Omitted placement uses the scheduler's existing owner-host and home resolver.
+            host_id=None if discard_routing else task.host_id,
+            workspace=None if discard_routing else task.workspace,
+            base_branch=None if discard_routing else task.base_branch,
             project_id=None,
             guard=lambda current: _require_owner(current, project.user_id),
         )
