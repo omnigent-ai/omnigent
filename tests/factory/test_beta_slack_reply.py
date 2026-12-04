@@ -55,6 +55,18 @@ def _reserve(
     )
 
 
+def test_maximum_length_reply_destination_fits_the_document_key(
+    store: SqlAlchemyBetaFactoryStore, project: str
+) -> None:
+    channel, thread, reply = "C" * 32, "9" * 12 + "." + "9" * 8, "a" * 64
+    assert _reserve(store, project, reply, channel=channel, thread=thread) == ReplyReservation(
+        "reserved"
+    )
+    marker = f"h{int(store.now()) // 3600:07d}:{channel}:{thread}:{reply}"
+    assert len(marker.encode()) == 128
+    assert store.get_doc(project, KIND, marker) is not None
+
+
 @pytest.mark.parametrize("outcome", ["posted", "failed", "unconfirmed"])
 def test_repeats_return_the_outcome_and_never_reserve_again(
     store: SqlAlchemyBetaFactoryStore, project: str, db_uri: str, outcome: Any
@@ -153,6 +165,13 @@ def test_hourly_limits_count_attempts_but_not_repeats_and_open_next_hour(
     assert _reserve(store, project, "too-many", thread=refused_thread) == ReplyReservation(
         "rate_limited", retry_after=3600 - int(clock.now) % 3600
     )
+    if limit == "thread":
+        assert _reserve(store, project, "other-channel", channel="COTHER", thread=THREAD) == (
+            ReplyReservation("reserved")
+        )
+        assert _reserve(store, project, "same-channel", thread=THREAD) == ReplyReservation(
+            "rate_limited", retry_after=3600 - int(clock.now) % 3600
+        )
     # A duplicate still returns its outcome when every hourly slot is full.
     first_thread = "1700000000.000000" if limit == "project" else THREAD
     assert _reserve(store, project, "reply-0", thread=first_thread) == ReplyReservation(
@@ -225,7 +244,8 @@ def test_limits_read_only_bounded_key_ranges_and_use_the_factory_cipher(
             .where(
                 docs.project_id == project,
                 docs.kind == 107,
-                docs.doc_key == f"h:{int(store.now()) // 3600:07d}:{THREAD}:seed".encode(),
+                docs.doc_key
+                == f"h{int(store.now()) // 3600:07d}:{CHANNEL}:{THREAD}:seed".encode(),
             )
             .values(payload=sa.literal(b"damaged", sa.LargeBinary))
         )

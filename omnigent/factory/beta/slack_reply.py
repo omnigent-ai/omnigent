@@ -62,15 +62,18 @@ def reserve_reply(
         raise BetaStoreError("a reply destination needs a Slack channel id and thread timestamp")
     now = int(store.now())
     hour = now // 3600
-    prefix = f"h:{hour:07d}:"
+    prefix = f"h{hour:07d}:"
     fingerprint = {"digest": digest, "channel_id": channel_id, "thread_ts": thread_ts}
     reservation = store.reserve_doc(
         project_id,
         KIND,
         f"r:{reply_id}",
         {"v": 1, **fingerprint, "status": "pending", "reserved_at": now},
-        marker=f"{prefix}{thread_ts}:{reply_id}",
-        limits=((prefix, PROJECT_HOURLY_LIMIT), (f"{prefix}{thread_ts}:", THREAD_HOURLY_LIMIT)),
+        marker=f"{prefix}{channel_id}:{thread_ts}:{reply_id}",
+        limits=(
+            (prefix, PROJECT_HOURLY_LIMIT),
+            (f"{prefix}{channel_id}:{thread_ts}:", THREAD_HOURLY_LIMIT),
+        ),
     )
     if reservation is None:
         return None

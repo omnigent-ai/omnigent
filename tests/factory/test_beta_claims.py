@@ -705,6 +705,10 @@ def test_plain_writes_refuse_a_claim_and_the_kind_that_holds_it(
             store.delete_doc(scope, name, key)
         with pytest.raises(BetaStoreError):
             store.add_to_totals(scope, name, {key: 1}, field="n")
+        with pytest.raises(BetaStoreError, match=f"^{name} documents are written and deleted"):
+            store.reserve_doc(scope, name, key, {"v": 1}, marker=key, limits=())
+        with pytest.raises(BetaStoreError, match=f"^{name} documents are written and deleted"):
+            store.update_doc(scope, name, key, lambda payload: {**payload, "v": 1})
 
     # The paired writes still change them.
     payload = {"v": 1, "target": "k"}

@@ -69,8 +69,8 @@ SESSION_ID = external_id("session_id", "[0-9A-Za-z_-]{1,64}", "0e5d2c9a7b8f4e3d9
 
 #: An opaque id for one reply from a deployment's reply tool.
 REPLY_ID = external_id("reply_id", "[0-9a-z-]{1,64}", "reply-0e5d2c9a7b8f")
-#: Whole UTC hours since the epoch, padded so that keys sort by hour.
-HOUR = KeyPart("hour", "[0-9]{7}", "0500000")
+#: An hourly marker prefix, padded so that keys sort by UTC hour.
+HOUR = KeyPart("hour", "h[0-9]{7}", "h0500000")
 
 
 @dataclass(frozen=True)
@@ -240,7 +240,7 @@ DOC_KINDS: dict[str, DocKind] = {
         cap=30_000,
         key=one_of(
             key_format(literal("r"), REPLY_ID),
-            key_format(literal("h"), HOUR, SLACK_TS, REPLY_ID),
+            key_format(HOUR, SLACK_ID, SLACK_TS, REPLY_ID),
         ),
         ttl_days=30,
     ),
