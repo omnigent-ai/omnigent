@@ -2993,6 +2993,7 @@ def create_app(
         conversation_store,
         permission_store=permission_store,
         auth_provider=auth_provider,
+        project_store=project_store,
     )
     # This runs on every route that names a session: while Factory is on, an agent can't
     # reach sessions in another project.
@@ -3002,6 +3003,10 @@ def create_app(
         dependencies=[Depends(agent_scope.dependency())],
     )
     app.state.agent_session_scope = agent_scope
+    # The stores a verified Otto request is checked against, for routes with only the request.
+    app.state.conversation_store = conversation_store
+    app.state.auth_provider = auth_provider
+    app.state.project_store = project_store
     from omnigent.runtime import telemetry
 
     telemetry.instrument_fastapi_app(app)
@@ -3241,6 +3246,8 @@ def create_app(
             beta_ready=lambda: deployment_gate_enabled(
                 app.state.factory_beta_ready, "factory_beta_ready"
             ),
+            # Set further down in create_app, so resolved at call time.
+            assistant_sessions=lambda: app.state.assistant_sessions,
         )
         if project_store is not None
         else None

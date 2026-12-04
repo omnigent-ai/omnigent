@@ -8,6 +8,9 @@ didn't start it, gets the same 404 as a session the person can't see. Sessions o
 any project, agents outside any project, and session messages (which keep their own
 same-owner rule) are unaffected. The scope only removes reach; each route still enforces
 its ordinary permissions.
+
+A verified Otto request (see ``assistant_source``) reaches only the projects its owner
+owns, and unfiled sessions as any unfiled agent does.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
+from omnigent.server.assistant_source import assistant_source, project_owner
 from omnigent.server.auth import LEVEL_READ, AuthProvider
 from omnigent.server.feature_flags import factory_enabled
 from omnigent.server.permissions import check_session_access
@@ -40,6 +44,7 @@ from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
+from omnigent.stores.project_store import ProjectStore
 from omnigent.util.uuid import normalize_uuid
 
 _MAX_LINEAGE = 32
@@ -50,10 +55,15 @@ SessionOperation = Literal["read", "change", "own"]
 
 @dataclass(frozen=True)
 class AgentSource:
-    """Verified origins and their effective projects; empty means unverified."""
+    """Verified origins and their effective projects; empty means unverified.
+
+    ``assistant_owner`` marks a verified Otto request. It has no filed origins, and
+    reaches only the projects that owner owns.
+    """
 
     sessions: tuple[tuple[str, str | None], ...]
     unresolved: bool = False
+    assistant_owner: str | None = None
 
 
 def agent_scope_enabled(connection: HTTPConnection) -> bool:
@@ -169,10 +179,19 @@ class AgentSessionScope:
         *,
         permission_store: PermissionStore | None,
         auth_provider: AuthProvider | None,
+        project_store: ProjectStore | None = None,
     ) -> None:
         self._conversations = conversations
         self._permission_store = permission_store
         self._auth_provider = auth_provider
+        self._projects = project_store
+
+    def _project_owner(self, project_id: str, cache: dict[str, Any]) -> str | None:
+        """The owner of *project_id*, looked up once per request."""
+        key = f"project_owner:{normalize_uuid(project_id)}"
+        if key not in cache:
+            cache[key] = project_owner(self._projects, project_id)
+        return cache[key]
 
     def _owner(self, connection: HTTPConnection) -> str | None:
         if "agent_scope_owner" in connection.scope:
@@ -224,9 +243,15 @@ class AgentSessionScope:
     def source(
         self, connection: HTTPConnection, cache: dict[str, Any] | None = None
     ) -> AgentSource | None:
-        """Return origins; None means a human, Factory off, or verified unfiled origins."""
+        """Return origins; None means a human, Factory off, or verified unfiled origins.
+
+        A verified Otto request returns an :class:`AgentSource` with ``assistant_owner``.
+        """
         if not agent_scope_enabled(connection):
             return None
+        owner = assistant_source(connection)
+        if owner is not None:
+            return AgentSource((), assistant_owner=owner)
         cache = {} if cache is None else cache
         sessions = self._calling_sessions(connection, cache)
         filed: list[tuple[str, str | None]] = []
@@ -274,6 +299,8 @@ class AgentSessionScope:
         project = next((item.project_id for item in lineage if item.project_id), None)
         if project is None:
             return False
+        if source.assistant_owner is not None:
+            return self._project_owner(project, cache) != source.assistant_owner
         started_by = {item.id for item in lineage} | {
             (item.labels or {}).get(CREATED_BY_SESSION_LABEL_KEY) for item in lineage
         }
@@ -310,6 +337,13 @@ class AgentSessionScope:
         ):
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
         if operation == "read":
+            return
+        if source.assistant_owner is not None:
+            # hidden() already kept Otto to its owner's projects and to unfiled sessions.
+            if operation == "own":
+                raise OmnigentError(
+                    "This agent cannot change that session", code=ErrorCode.FORBIDDEN
+                )
             return
         lineage = self._lineage(target, cache)
         project = next((item.project_id for item in lineage or [] if item.project_id), None)
@@ -355,7 +389,9 @@ class AgentSessionScope:
         rrule: str | None = None,
     ) -> bool:
         """Scoped agents may schedule only a session whose scope can be checked."""
-        restricted = self.source(connection) is not None
+        source = self.source(connection)
+        # Otto's unfiled automations are its owner's, so only filed agents are restricted.
+        restricted = source is not None and source.assistant_owner is None
         if session_id is not None:
             self.require(connection, session_id)
         elif restricted:
@@ -365,7 +401,7 @@ class AgentSessionScope:
                 code=ErrorCode.FORBIDDEN,
             )
 
-        if restricted and project_id is not None:
+        if source is not None and project_id is not None:
             self.project_for_create(connection, None, project_id, True)
         if restricted and rrule is not None:
             from omnigent.server.scheduled.rrule import is_one_time_rule
@@ -426,6 +462,14 @@ class AgentSessionScope:
             source = self.source(connection, cache)
             if source is None:
                 return project_id
+            if source.assistant_owner is not None:
+                if project_id is None or self._project_owner(project_id, cache) == (
+                    source.assistant_owner
+                ):
+                    return project_id
+                raise OmnigentError(
+                    "An agent can only use a project its owner owns", code=ErrorCode.FORBIDDEN
+                )
             projects = {project for _, project in source.sessions if project is not None}
             if source.unresolved or len(projects) != 1:
                 raise OmnigentError(

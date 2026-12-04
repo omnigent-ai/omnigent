@@ -56,6 +56,7 @@ from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
+from omnigent.server.assistant_source import owner_of_project, project_owner
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.conversation_store import (
@@ -85,6 +86,7 @@ if TYPE_CHECKING:
     from omnigent.factory.file_lifecycle import FactoryFileLifecycle
     from omnigent.factory.identity_store import ProjectIdentity
     from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.assistant_sessions import AssistantSessions
     from omnigent.server.auth import AuthProvider
     from omnigent.stores import AgentStore
     from omnigent.stores.artifact_store import ArtifactStore
@@ -244,6 +246,8 @@ class FactoryRuntime:
         path on top of the flag and the project's opt-in; ``None`` is always ready.
     :param background_enabled: Query-free deployment-wide gate for usage callbacks.
         Without one, callbacks use ``may_be_enabled``.
+    :param assistant_sessions: Resolves Otto's sessions, asked at call time. Without one,
+        no session is an Otto, so the assistant rule never passes.
     """
 
     def __init__(
@@ -265,9 +269,11 @@ class FactoryRuntime:
         beta_ready: Callable[[], bool] | None = None,
         background_enabled: Callable[[], bool] | None = None,
         session_ids: Callable[[], SessionIdCodec] | None = None,
+        assistant_sessions: Callable[[], AssistantSessions] | None = None,
     ) -> None:
         self._storage_location = storage_location
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
+        self._assistant_sessions = assistant_sessions
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store
@@ -805,6 +811,16 @@ class FactoryRuntime:
         if source is not None:
             visit(source)
 
+    def _assistant_of_project(self, source_session_id: str | None, owner: str | None) -> bool:
+        """Whether the verified source session is the current Otto of *owner*.
+
+        Callers pass the owner of the project they check, so the answer holds only for a
+        project that owner owns. The source came from the Factory gate, already verified.
+        """
+        if source_session_id is None or owner is None or self._assistant_sessions is None:
+            return False
+        return self._assistant_sessions().owner_of(source_session_id) == owner
+
     def check_identity_start(
         self,
         project: Project,
@@ -847,7 +863,10 @@ class FactoryRuntime:
                 code=ErrorCode.FORBIDDEN,
             )
         source = self._sessions.get_conversation(source_session_id) if self._sessions else None
-        if source is None or source.project_id != project.id:
+        if source is None or (
+            source.project_id != project.id
+            and not self._assistant_of_project(source_session_id, owner_of_project(project))
+        ):
             raise OmnigentError(
                 "Only an agent working in this project can start its identities' sessions",
                 code=ErrorCode.FORBIDDEN,
@@ -1100,7 +1119,12 @@ class FactoryRuntime:
         if self._sessions is None:
             return None
         conversation = self._sessions.get_conversation(session_id)
-        if conversation is None or parse_id(conversation.project_id) != parse_id(project_id):
+        if conversation is None or (
+            parse_id(conversation.project_id) != parse_id(project_id)
+            and not self._assistant_of_project(
+                session_id, project_owner(self._project_store, project_id)
+            )
+        ):
             return None
         identity_id = identity_key(conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY))
         if (

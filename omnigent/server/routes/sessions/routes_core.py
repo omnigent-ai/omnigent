@@ -3185,8 +3185,11 @@ def register_core_routes(
                 if agent_scope_enabled(request)
                 else None
             )
+            # Otto lists its owner's projects as the owner does; only filed agents are filtered.
             project_ids = (
-                {project_id for _, project_id in source.sessions} if source is not None else None
+                {project_id for _, project_id in source.sessions}
+                if source is not None and source.assistant_owner is None
+                else None
             )
             summaries: list[SessionProjectSummary] = []
             if project_store is not None:
