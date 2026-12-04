@@ -874,7 +874,7 @@ describe("Switch app from a tab's menu", () => {
         .closest("[data-tab-strip-entry]")!,
     );
 
-  it("selects the tab and shows the New tab page there, and Back returns to its place", async () => {
+  it("closes the tab and shows a New tab in its spot, and Reopen brings the tab back", async () => {
     renderPanels([{ conversationId: "s-switch-app" }]);
     const { store } = workspaceTabsSession("s-switch-app");
     const ids: Record<string, string> = {};
@@ -888,24 +888,45 @@ describe("Switch app from a tab's menu", () => {
         if (opened.ok) ids[kind] = opened.tabId;
       }
     });
+    const order = () => store.tabs().map((each) => each.id);
+    const changesAt = order().indexOf(ids.changes);
     expect(store.selectedTabId()).toBe(ids.files);
 
     menuOf(ids.changes);
     fireEvent.click(await screen.findByRole("menuitem", { name: SWITCH_APP_LABEL }));
-    await waitFor(() => expect(store.findTab(ids.changes)?.place).toEqual({ kind: "new" }));
-    expect(store.selectedTabId()).toBe(ids.changes);
-    expect(store.tabs()).toHaveLength(2);
+    await waitFor(() => expect(store.findTab(ids.changes)).toBeUndefined());
+    const newTab = order()[changesAt];
+    expect(store.findTab(newTab)?.place).toEqual({ kind: "new" });
+    expect(store.selectedTabId()).toBe(newTab);
+    expect(order()).toHaveLength(2);
 
-    // Already on the New tab page, its menu has no Switch app.
-    menuOf(ids.changes);
+    // A New tab has no Switch app of its own.
+    menuOf(newTab);
     expect(await screen.findByRole("menuitem", { name: /^Close other tabs/ })).toBeVisible();
     expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
 
-    await act(async () => {
-      await store.go("back");
+    let reopened: string | null = null;
+    act(() => {
+      reopened = store.reopenClosed();
     });
-    expect(store.findTab(ids.changes)?.place).toEqual({ kind: "changes" });
+    expect(store.findTab(reopened!)?.place).toEqual({ kind: "changes" });
+    expect(order()[changesAt]).toBe(reopened);
+  });
+
+  it("offers no Switch app on a pinned tab", async () => {
+    renderPanels([{ conversationId: "s-switch-app-pinned" }]);
+    const { store } = workspaceTabsSession("s-switch-app-pinned");
+    let pinnedTab = "";
+    await act(async () => {
+      const opened = await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      if (opened.ok) pinnedTab = opened.tabId;
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    act(() => store.setPinned([pinnedTab], true));
+    menuOf(pinnedTab);
+    expect(await screen.findByRole("menuitem", { name: /^Unpin tab/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
   });
 
   it("offers no Switch app on a shell's tab, which can't show another app", async () => {

@@ -97,16 +97,16 @@ export function isBatchClosable(tab: WorkspaceTabRecord): boolean {
   return !isPinnedTab(tab) && (isUnknownTab(tab) || tab.binding?.kind !== "terminal");
 }
 
-/** The New tab page's apps, where Switch app takes a tab. */
+/** The New tab page's apps, which Switch app opens in a closed tab's place. */
 export const NEW_TAB_PAGE: WorkspacePlace = { kind: "new" };
 export const SHOWS_NEW_TAB_PAGE_REASON = "This tab already shows the New tab page.";
 
 /**
- * Why `tab` can't step back to the New tab page in place: it already shows it, or it's bound to
- * a shell, web page, side chat or agent. Undefined when it can; its shells page can.
+ * Why `tab` can't give its place to a New tab: it already is one, even on its shells page, or
+ * it's bound to a shell, web page, side chat or agent. Undefined when it can.
  */
 export function newTabPageRefusal(tab: WorkspaceTab): string | undefined {
-  if (samePlace(tab.place, NEW_TAB_PAGE)) return SHOWS_NEW_TAB_PAGE_REASON;
+  if (tab.place.kind === "new") return SHOWS_NEW_TAB_PAGE_REASON;
   const planned = { id: tab.id, place: tab.place, binding: tab.binding, dirty: false };
   return canShow(planned, NEW_TAB_PAGE) ? undefined : refusalForTab(tab);
 }
@@ -367,20 +367,12 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   }
 
   /**
-   * `list` is only the sidebar's placeholder: an empty New tab that never showed anything else.
-   * A tab switched back to the apps keeps what Back returns to, so nothing takes its place.
-   */
-  function isPlaceholderNewTab(list: readonly WorkspaceTabRecord[]): boolean {
-    return isOnlyEmptyNewTab(list) && !history.showedPlaces(list[0].id);
-  }
-
-  /**
    * Remove an only empty New tab, the empty sidebar, before another tab arrives in its place;
    * no history is left. With nothing selected, the commit shows the tab that arrived.
    */
   function takeEmptyNewTabsPlace() {
     const shown = sidebarTabs();
-    if (!isPlaceholderNewTab(shown)) return;
+    if (!isOnlyEmptyNewTab(shown)) return;
     const [placeholder] = shown;
     tabs = tabs.filter((tab) => tab.id !== placeholder.id);
     recentlySelected = recentlySelected.filter((id) => id !== placeholder.id);
@@ -798,6 +790,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       teardown?: () => Promise<boolean>;
       /** Releases the resource after the tab went, such as a browser view; never blocks it. */
       release?: () => Promise<boolean>;
+      /** A New tab takes the closed tab's spot in the strip and shows, as Switch app does. */
+      newTabInPlace?: boolean;
     } = {},
   ): Promise<GuardedResult> {
     if (!tabs.some((tab) => tab.id === tabId)) return { ok: false, reason: MISSING_TAB_REASON };
@@ -817,11 +811,24 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     // The resource is gone now, so its tab goes even if something moved during teardown.
     if (!tabs.some((tab) => tab.id === tabId)) return { ok: true };
     transact(() => {
+      if (closeOptions.newTabInPlace) showNewTabInPlaceOf(tabId);
       removeTab(tabId, true);
       commit();
     });
     releaseDetached(closeOptions.release, tabId);
     return { ok: true };
+  }
+
+  /**
+   * Put a selected New tab right after `tabId`, so removing it next lands nowhere else and the
+   * New tab ends up in its spot; Reopen closed tab brings the old tab back before it.
+   */
+  function showNewTabInPlaceOf(tabId: TabId) {
+    const index = indexOf(tabId);
+    const tab: WorkspaceTab = { id: newTabId(), place: NEW_TAB_PAGE, openedBy: "user" };
+    tabs = [...tabs.slice(0, index + 1), tab, ...tabs.slice(index + 1)];
+    markSelected(tab.id);
+    history.recordStep(visitOf(tab));
   }
 
   /**
@@ -1161,7 +1168,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   ): boolean {
     // Only pages the strip will add take room under the cap, in Settings order: not ones
     // already open, already taken (a closed pin stays closed), or the session can't show.
-    const empty = isPlaceholderNewTab(tabs);
+    const empty = isOnlyEmptyNewTab(tabs);
     // Only a strip opening on the settings gives its New tab's place to the pins. A pin that
     // arrives later, as the session can show it or a setting changes, joins the strip as is.
     const opening = tabSettings === undefined;
@@ -1401,10 +1408,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       if (shown !== null) onTabReplaced?.(tabId, shown);
       return shown;
     }
-    // A Files tab switched back to the apps keeps its role when Files is picked again.
-    const filesTab = knownTabs().some(
-      (candidate) => candidate.id !== tabId && candidate.role === "files",
-    );
+    const filesTab = knownTabs().some((candidate) => candidate.role === "files");
     const next: WorkspaceTab = {
       id: binding ? newTabId() : tabId,
       place,
@@ -1419,8 +1423,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     tabs = tabs.map((candidate) => (candidate.id === tabId ? next : candidate));
     if (selectedTabId === tabId) markSelected(next.id);
     recentlySelected = recentlySelected.filter((id) => id !== tabId || next.id === tabId);
-    // A tab that stays itself keeps what it showed before it switched back to the apps.
-    history.replaceNewTab(tabId, { tabId: next.id, place }, { keepPlaces: next.id === tabId });
+    history.replaceNewTab(tabId, { tabId: next.id, place });
     commit();
     noteFileOpened(next.id);
     if (next.id !== tabId) onTabReplaced?.(tabId, next.id);

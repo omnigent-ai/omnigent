@@ -92,14 +92,12 @@ export function swapCurrent(state: WorkspaceHistoryState, visit: Visit): Workspa
 /**
  * The new-tab page became an app: `oldTabId`'s visit is replaced by `visit`, in
  * the same tab (an unbound app) or a bound tab created in its slot. It is not a
- * step, so the new-tab page is never a place Back returns to. With `keepPlaces`,
- * the tab's visits to other places stay, as for a tab switched back to the apps.
+ * step, so the new-tab page is never a place Back returns to.
  */
 export function replaceNewTab(
   state: WorkspaceHistoryState,
   oldTabId: TabId,
   visit: Visit,
-  { keepPlaces = false }: { keepPlaces?: boolean } = {},
   limit = WORKSPACE_HISTORY_LIMIT,
 ): WorkspaceHistoryState {
   const current = currentVisit(state);
@@ -113,7 +111,6 @@ export function replaceNewTab(
   state.visits.forEach((existing, index) => {
     if (index === slot) visits.push(visit);
     else if (existing.tabId !== oldTabId) visits.push(existing);
-    else if (keepPlaces && existing.place.kind !== "new") visits.push(existing);
     else return;
     if (index <= state.cursor) cursor = visits.length - 1;
   });
@@ -325,13 +322,8 @@ export class WorkspaceHistory {
     this.current = swapCurrent(this.current, visit);
   }
 
-  replaceNewTab(oldTabId: TabId, visit: Visit, options?: { keepPlaces?: boolean }): void {
-    this.current = replaceNewTab(this.current, oldTabId, visit, options);
-  }
-
-  /** Whether `tabId` showed a place other than the New tab page, which Back can return to. */
-  showedPlaces(tabId: TabId): boolean {
-    return this.current.visits.some((visit) => visit.tabId === tabId && visit.place.kind !== "new");
+  replaceNewTab(oldTabId: TabId, visit: Visit): void {
+    this.current = replaceNewTab(this.current, oldTabId, visit);
   }
 
   removeTab(tabId: TabId): Visit | null {

@@ -9,6 +9,7 @@ import { matchesShortcut, type ShortcutId } from "@/lib/shortcuts/registry";
 import { type CommandAvailability, isCommandAvailable } from "@/store/paletteCommands";
 
 import {
+  PINNED_SWITCH_APP_REASON,
   tabActionCommandFor,
   type WorkspaceTabAction,
   type WorkspaceTabActionCommand,
@@ -34,7 +35,6 @@ import { isUnknownTab, type WorkspaceTab } from "../workspaceTabs/workspaceTab";
 import {
   isBatchClosable,
   isOnlyEmptyNewTab,
-  NEW_TAB_PAGE,
   newTabPageRefusal,
   type WorkspaceTabsStore,
 } from "../workspaceTabs/workspaceTabsStore";
@@ -210,12 +210,17 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       focusStripTab(tabId);
     });
   };
-  // Select first: navigate records a Back step only for the selected tab.
+  // Why `tab` can't give its place to a New tab: it can't, it's pinned, or it can't close.
+  const switchAppRefusalFor = (tab: WorkspaceTab): string | undefined =>
+    newTabPageRefusal(tab) ??
+    (isPinnedTab(tab) ? PINNED_SWITCH_APP_REASON : undefined) ??
+    closeRefusalFor?.(tab.id);
+  // Closes the tab as Close does, so Reopen closed tab brings it back, with a New tab in its spot.
   const switchApp = (tabId: TabId) => {
     const tab = store.findTab(tabId);
-    if (!tab || isHidden(tabId) || newTabPageRefusal(tab) !== undefined) return;
-    store.select(tabId);
-    void store.navigate(tabId, NEW_TAB_PAGE);
+    if (!tab || isHidden(tabId) || !canClose(tab) || switchAppRefusalFor(tab) !== undefined) return;
+    const steps = closeStepsFor ? closeStepsFor(tab) : {};
+    void store.close(tabId, { ...steps, newTabInPlace: true });
   };
   const reopenClosedTab = () => {
     if (store.reopenClosed() !== null) onReveal?.();
@@ -267,7 +272,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       : {}),
     selectedPaneRefusal:
       selectedTabId === null ? undefined : offers.openAsPane?.refusalFor(selectedTabId),
-    selectedSwitchAppRefusal: selectedTab ? newTabPageRefusal(selectedTab) : undefined,
+    selectedSwitchAppRefusal: selectedTab ? switchAppRefusalFor(selectedTab) : undefined,
   };
   const commands = workspaceTabActionCommands(facts).filter(
     (command) =>
@@ -362,7 +367,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       selectedPinned: rowTab !== undefined && isPinnedTab(rowTab),
       selectedPinRefusal: pinning?.refusalFor?.(tabId),
       selectedPaneRefusal: offers.openAsPane?.refusalFor(tabId),
-      selectedSwitchAppRefusal: rowTab ? newTabPageRefusal(rowTab) : undefined,
+      selectedSwitchAppRefusal: rowTab ? switchAppRefusalFor(rowTab) : undefined,
     });
     const rowCommand = (action: WorkspaceTabAction) => tabActionCommandFor(rowCommands, action);
     const menuLabel = (action: WorkspaceTabAction) =>

@@ -14,6 +14,7 @@ import {
   type WorkspaceTabAction,
   NO_CLOSED_TAB_REASON,
   NO_OTHER_TABS_REASON,
+  PINNED_SWITCH_APP_REASON,
   SIDEBAR_CLOSED_REASON,
   SWITCH_APP_LABEL,
   NO_TAB_REASON,
@@ -404,6 +405,9 @@ describe("workspaceTabActionCommands", () => {
     expect(switchApp({}).availability).toEqual(AVAILABLE);
     expect(switchApp({ selectedSwitchAppRefusal: "That tab shows a shell." }).availability).toEqual(
       unavailableBecause("That tab shows a shell."),
+    );
+    expect(switchApp({ selectedSwitchAppRefusal: PINNED_SWITCH_APP_REASON }).availability).toEqual(
+      unavailableBecause(PINNED_SWITCH_APP_REASON),
     );
     expect(switchApp({ selectedIndex: -1 }).availability).toEqual(
       unavailableBecause(NO_TAB_REASON),
