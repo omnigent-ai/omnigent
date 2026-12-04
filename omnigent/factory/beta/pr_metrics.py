@@ -23,6 +23,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -76,7 +77,8 @@ TICKET_SAMPLE_MAX = 20
 #: Reserve room for envelope framing and cipher metadata.
 MERGED_PR_PAYLOAD_MAX_BYTES = 8_192
 _PR_PATH = re.compile(
-    r"^/[^/]+/[^/]+(?:/[^/]+)*?/(?:pull|pulls|merge_requests|-/merge_requests)/[0-9]+"
+    r"^/[^/]+/[^/]+(?:/[^/]+)*?/(?:pull|pulls|pullrequest|merge_requests|-/merge_requests)/"
+    r"([0-9][^/]*)(?=/|$)"
 )
 
 
@@ -136,8 +138,18 @@ def canonical_pr_url(url: str) -> str:
     match = re.fullmatch(r"(https?)://([^/?#]+)([^?#]*)(?:[?#].*)?", url.strip(), re.I)
     if match is None:
         raise BetaStoreError("A PR output must have an HTTP or HTTPS URL")
+    try:
+        authority = urlsplit(url.strip())
+        if not authority.hostname:
+            raise ValueError("A PR URL needs a hostname")
+        # Accessing port validates both its numeric form and range.
+        _ = authority.port
+    except ValueError as exc:
+        raise BetaStoreError("A PR URL must have a valid hostname and port") from exc
     path = match[3]
     pr = _PR_PATH.match(path)
+    if pr is not None and re.fullmatch(r"[0-9]+", pr[1]) is None:
+        raise BetaStoreError("A PR number must occupy a whole path segment")
     canonical = f"{match[1].lower()}://{match[2].lower()}{(pr[0] if pr else path).rstrip('/')}"
     instances = EnvInstances()
     parsed = resolve_pr_url(canonical, instances)
@@ -455,16 +467,20 @@ def record(runtime: "FactoryRuntime", project_id: str, arguments: dict[str, Any]
             "and non-negative integer counts"
         ) from exc
     with _writer(runtime, project_id) as (check, lease):
+        check()
+        keys = list(dict.fromkeys(stats.sha for stats in batch.stats))
+        existing = set(runtime.beta.get_docs(project_id, "line_stats", keys))
         recorded = 0
         for stats in batch.stats:
             check()
-            if runtime.beta.get_doc(project_id, "line_stats", stats.sha) is not None:
+            if stats.sha in existing:
                 continue
             payload = {"v": 1, **stats.model_dump(exclude={"sha"})}
             inserted = runtime.beta.put_doc(
                 project_id, "line_stats", stats.sha, payload, insert_only=True, lease=lease
             )
             recorded += int(inserted)
+            existing.add(stats.sha)
         return recorded
 
 

@@ -351,6 +351,19 @@ def test_refresh_refuses_unreadable_session_sources_without_deleting_cached_prs(
     "invalid",
     [
         pytest.param("https://#x", id="malformed"),
+        pytest.param("https://[::1/team/repo/pull/7", id="authority-bracket"),
+        pytest.param("https://example.com:bad/team/repo/pull/7", id="authority-port"),
+        pytest.param("https://example.com:65536/team/repo/pull/7", id="authority-port-range"),
+        pytest.param(URL + "oops", id="numeric-suffix"),
+        pytest.param(URL + "oops/files?view=diff", id="numeric-suffix-subpath"),
+        pytest.param("https://github.com/team/repo/pull/7oops", id="github-numeric-suffix"),
+        pytest.param(
+            "https://gitlab.com/team/repo/-/merge_requests/7oops", id="gitlab-numeric-suffix"
+        ),
+        pytest.param(
+            "https://dev.azure.com/team/project/_git/repo/pullrequest/7oops",
+            id="azure-numeric-suffix",
+        ),
         pytest.param("https://code.example.com/" + "\U0001f600" * 2_010 + "/pull/1", id="unicode"),
         pytest.param("https://code.example.com/" + "\x01" * 2_010 + "/pull/1", id="control"),
     ],
@@ -360,6 +373,9 @@ def test_refresh_skips_invalid_source_urls_accepted_by_host_reports(
 ) -> None:
     session = _session(runtime, project)
     ticket = _ticket(runtime, project)
+    entity = _project(runtime, project)
+    assert refresh(runtime, entity)["count"] == 1
+    genuine = runtime.beta.list_docs(project, "merged_prs").items
     reports = parse_reports(
         [
             {
@@ -378,24 +394,27 @@ def test_refresh_skips_invalid_source_urls_accepted_by_host_reports(
     if source == "session":
         conversations = runtime.conversation_store
         assert conversations is not None
+        invalid_session = conversations.create_conversation(project_id=project)
         SessionPullRequestStore(conversations.storage_location).apply_report(
-            session,
+            invalid_session.id,
             reports,
             fetched=FetchedState(invalid, 8, "MERGED", False),
             requested_at=20,
         )
     else:
+        invalid_ticket = _ticket(runtime, project, None)
         runtime.tickets.append_event(
             project,
-            ticket,
+            invalid_ticket,
             kind="output",
             actor=EventActor(),
             payload={"type": "pull_request", "url": invalid},
         )
-    result = refresh(runtime, _project(runtime, project))
+    result = refresh(runtime, entity)
     assert result["complete"] is True and result["count"] == 1
     assert result["skipped_invalid_urls"] == 1
     docs = runtime.beta.list_docs(project, "merged_prs").items
+    assert docs == genuine
     assert len(docs) == 1 and docs[0].key == pr_key(URL)
     assert docs[0].payload["session_id"] == session
     assert docs[0].payload["ticket_ids"] == [ticket]
@@ -672,9 +691,29 @@ def test_a_maximum_merged_pr_payload_leaves_envelope_headroom(
 def test_record_keeps_existing_counts_and_validates_the_whole_batch(
     runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert record(runtime, project, {"stats": [COUNTS, COUNTS]}) == 1
+    get_docs = runtime.beta.get_docs
+    read_keys: list[list[str]] = []
+
+    def read_batch(project_id: str, kind: str, keys: list[str]) -> Any:
+        read_keys.append(keys)
+        return get_docs(project_id, kind, keys)
+
+    second = {**COUNTS, "sha": "d" * 40}
     with monkeypatch.context() as patch:
-        patch.setattr(runtime.beta, "get_doc", lambda *_args, **_kwargs: None)
+        patch.setattr(runtime.beta, "get_docs", read_batch)
+        with recorded_statements(engines=[runtime.beta._engine]) as statements:
+            assert (
+                record(runtime, project, {"stats": [COUNTS, {**COUNTS, "added": 4}, second]}) == 2
+            )
+    assert read_keys == [[SHA, second["sha"]]]
+    reads = [
+        sql for sql in statements if "FROM beta_factory_docs" in sql and "doc_key IN (" in sql
+    ]
+    assert len(reads) == 1
+    assert "workspace_id =" in reads[0] and "project_id =" in reads[0]
+    assert "kind =" in reads[0] and "LIMIT" in reads[0]
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.beta, "get_docs", lambda *_args, **_kwargs: {})
         assert record(runtime, project, {"stats": [{**COUNTS, "added": 4}]}) == 0
     assert runtime.beta.get_doc(project, "line_stats", SHA).payload["added"] == 3
     before = runtime.beta.list_docs(project, "line_stats").items
@@ -832,27 +871,27 @@ def test_expired_writers_are_fenced_at_each_mutation(
 ) -> None:
     entity = _project(runtime, project)
     if takeover == "record":
-        original_get = runtime.beta.get_doc
+        original_get = runtime.beta.get_docs
         interrupted = False
         winner = {**COUNTS, "added": 4}
 
-        def get_doc(*args: Any, **kwargs: Any) -> Any:
+        def get_docs(*args: Any, **kwargs: Any) -> Any:
             nonlocal interrupted
             found = original_get(*args, **kwargs)
-            if args[1:] == ("line_stats", SHA) and not interrupted:
+            if args[1:] == ("line_stats", [SHA]) and not interrupted:
                 interrupted = True
                 clock.now += 301
                 assert record(runtime, project, {"stats": [winner]}) == 1
             return found
 
-        monkeypatch.setattr(runtime.beta, "get_doc", get_doc)
+        monkeypatch.setattr(runtime.beta, "get_docs", get_docs)
         try:
             result = record(runtime, project, {"stats": [COUNTS]})
         except BetaRateLimitError as exc:
             assert "lease" in str(exc).lower()
         else:
             assert result == 0
-        assert original_get(project, "line_stats", SHA).payload["added"] == winner["added"]
+        assert runtime.beta.get_doc(project, "line_stats", SHA).payload["added"] == winner["added"]
         return
 
     def payload(url: str) -> dict[str, Any]:

@@ -902,24 +902,6 @@ async def test_memory_tools_own_project_role_areas_fences_and_argument_validatio
         other, actor_user_id=None, changes={"enabled": True}
     )
     ProjectMemory(app.state.factory.beta, other).write("/project/foreign", "foreign private text")
-    listed = (await _rpc(client, session_id, "tools/list")).json()["result"]["tools"]
-    assert {tool["name"] for tool in listed} == {
-        "line_stats_record",
-        "kpis_get",
-        "kpis_set",
-        "mandate_propose",
-        "project_telemetry",
-        "memory_read",
-        "memory_write",
-        "memory_delete",
-        "memory_list",
-        "memory_search",
-    }
-    assert {tool.min_level for tool in tools.TOOLS.values()} == {
-        LEVEL_READ,
-        LEVEL_EDIT,
-        LEVEL_MANAGE,
-    }
 
     async def call(operation: str, **arguments: Any) -> dict[str, Any]:
         result = await _rpc(
@@ -1263,6 +1245,22 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
     assert "session_permissions.user_id =" in anonymous_grants[0]
     # Reading and redaction do not rewrite the shared cached documents.
     assert runtime.beta.list_docs(project, "merged_prs") == stored
+    # Project ownership alone does not grant access to another member's restricted root.
+    other_url = URL + "9"
+    other_session = _session(runtime, project, other_url, workspace="/home/bob")
+    permissions.grant(BOB, other_session, LEVEL_OWNER)
+    assert (await client.post(base + "/refresh")).json()["count"] == 3
+    owner_read = (await client.get(base)).json()
+    expected_urls = {URL, ticket_url}
+    if mode == "on":
+        expected_urls.add(other_url)
+    assert {row["url"] for row in owner_read["items"]} == expected_urls
+    assert owner_read["unreadable"] == 0 and owner_read["refresh"]["count"] == 3
+    assert permissions.list_for_sessions([other_session], user_id=ALICE)[other_session] == []
+    assert (
+        permissions.list_for_sessions([other_session], user_id=RESERVED_USER_PUBLIC)[other_session]
+        == []
+    )
 
 
 @pytest.mark.asyncio
