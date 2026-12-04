@@ -1,7 +1,8 @@
-import { useRef, type ReactNode } from "react";
-import { ChevronRightIcon, Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { ArrowLeftIcon, ChevronRightIcon, Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useElementWidth } from "@/hooks/useElementWidth";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 
@@ -31,48 +32,82 @@ export function FactoryTicketLayout({
   children: (twoColumns: boolean) => ReactNode;
 }) {
   const panelRef = useRef<HTMLElement>(null);
+  const phone = useIsMobileViewport();
   const width = useElementWidth(panelRef);
-  const twoColumns = expanded && properties !== undefined && width >= TWO_COLUMN_MIN_WIDTH_PX;
+  const twoColumns =
+    !phone && expanded && properties !== undefined && width >= TWO_COLUMN_MIN_WIDTH_PX;
+  useLayoutEffect(() => {
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      panelRef.current?.contains(active) &&
+      active.closest("[hidden]")
+    ) {
+      panelRef.current.focus();
+    }
+  }, [phone, expanded]);
   return (
     <section
       ref={panelRef}
       aria-label={title}
       tabIndex={-1}
       data-testid="factory-ticket-panel"
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[16px] border bg-background outline-none"
+      className={cn(
+        "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background outline-none",
+        !phone && "rounded-[16px] border",
+      )}
     >
-      <header className="flex shrink-0 items-center gap-2 border-b px-4 py-3">
-        {expanded && (
-          <>
-            <Link to={boardHref} className="shrink-0 text-sm text-muted-foreground hover:underline">
-              Board
-            </Link>
-            <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-          </>
-        )}
-        {titleContent ?? (
-          <h2 className="min-w-0 flex-1 truncate font-medium" title={title}>
-            {title}
-          </h2>
-        )}
-        {actions}
+      <header className="flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-3">
+        <div hidden={!phone && !expanded} className={cn((phone || expanded) && "contents")}>
+          <Link
+            to={boardHref}
+            className={cn(
+              "shrink-0 text-sm text-muted-foreground hover:underline",
+              phone && "flex min-h-10 items-center gap-2",
+            )}
+          >
+            {phone && <ArrowLeftIcon aria-hidden className="size-4" />}
+            {phone ? "Back to board" : "Board"}
+          </Link>
+          <ChevronRightIcon
+            aria-hidden
+            className={cn("size-4 shrink-0 text-muted-foreground", phone && "hidden")}
+          />
+        </div>
+        <div className={cn("min-w-0 flex-1", phone && "order-last basis-full")}>
+          {titleContent ?? (
+            <h2
+              className={cn("min-w-0 font-medium", phone ? "break-words" : "truncate")}
+              title={title}
+            >
+              {title}
+            </h2>
+          )}
+        </div>
+        <div
+          className={cn("flex shrink-0 items-center gap-1", phone && "ml-auto [&>button]:size-10")}
+        >
+          {actions}
+        </div>
         <Button
+          hidden={phone}
           type="button"
           variant="ghost"
           size="icon-sm"
           aria-label={expanded ? "Restore ticket panel" : "Expand ticket"}
           title={expanded ? "Restore ticket panel" : "Expand ticket"}
-          className="shrink-0 text-muted-foreground"
+          className={cn("shrink-0 text-muted-foreground", phone && "hidden")}
           onClick={() => onExpandedChange(!expanded)}
         >
           {expanded ? <Minimize2Icon /> : <Maximize2Icon />}
         </Button>
         <Button
+          hidden={phone}
           type="button"
           variant="ghost"
           size="icon-sm"
           aria-label="Close ticket"
-          className="shrink-0 text-muted-foreground"
+          className={cn("shrink-0 text-muted-foreground", phone && "hidden")}
           onClick={onClose}
         >
           <XIcon />
