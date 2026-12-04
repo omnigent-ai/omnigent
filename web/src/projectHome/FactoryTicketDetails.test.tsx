@@ -322,53 +322,58 @@ describe("Factory ticket details", () => {
     expect(tools).toHaveFocus();
   });
 
-  it("preserves a pending save and its refusal after remount, posts once, and retries without taking tool focus", async () => {
-    let finish!: (reply: Reply) => void;
-    let fail = true;
-    const recorded = serve({}, (method, path) =>
-      method === "PATCH" && path === TICKET && fail
-        ? new Promise<Reply>((resolve) => {
-            finish = resolve;
-          })
-        : undefined,
-    );
-    const client = await renderPanel(true);
-    fireEvent.click(screen.getByRole("button", { name: "Edit title" }));
-    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
-      target: { value: "  Updated title  " },
-    });
-    const description = screen.getByRole("textbox", { name: "Description" });
-    fireEvent.change(description, { target: { value: "Keep **all** input" } });
-    fireEvent.submit(description.closest("form")!);
-    await waitFor(() => expect(writes(recorded, "PATCH", TICKET)).toHaveLength(1));
-    cleanup();
-    await renderPanel(true, client);
-    const resumed = screen.getByRole("textbox", { name: "Description" });
-    expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
-    fireEvent.submit(resumed.closest("form")!);
-    await act(async () => {});
-    expect(writes(recorded, "PATCH", TICKET)).toHaveLength(1);
-    await act(async () => {
-      finish([403, { error: { message: "Editor access required" } }]);
-    });
-    expect(await screen.findByRole("alert")).toHaveTextContent("Editor access required");
-    expect(resumed).toHaveValue("Keep **all** input");
-    cleanup();
-    await renderPanel(true, client);
-    expect(await screen.findByRole("alert")).toHaveTextContent("Editor access required");
-    render(<button type="button">Tools</button>);
-    const tools = screen.getByRole("button", { name: "Tools" });
-    tools.focus();
-    fail = false;
-    fireEvent.submit(screen.getByRole("textbox", { name: "Description" }).closest("form")!);
-    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull());
-    expect(writes(recorded, "PATCH", TICKET)).toEqual([
-      { title: "Updated title", description: "Keep **all** input" },
-      { title: "Updated title", description: "Keep **all** input" },
-    ]);
-    expect(tools).toHaveFocus();
-  });
+  it.each([
+    { name: "nonempty", title: "  Updated title  ", description: "Keep **all** input" },
+    { name: "cleared description", title: null, description: "" },
+  ])(
+    "preserves a pending $name save and its refusal after remount, posts once, and retries without taking tool focus",
+    async ({ title, description: text }) => {
+      let finish!: (reply: Reply) => void;
+      let fail = true;
+      const recorded = serve({}, (method, path) =>
+        method === "PATCH" && path === TICKET && fail
+          ? new Promise<Reply>((resolve) => {
+              finish = resolve;
+            })
+          : undefined,
+      );
+      const client = await renderPanel(true);
+      fireEvent.click(screen.getByRole("button", { name: "Edit title" }));
+      if (title !== null)
+        fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+          target: { value: title },
+        });
+      const description = screen.getByRole("textbox", { name: "Description" });
+      fireEvent.change(description, { target: { value: text } });
+      fireEvent.submit(description.closest("form")!);
+      await waitFor(() => expect(writes(recorded, "PATCH", TICKET)).toHaveLength(1));
+      cleanup();
+      await renderPanel(true, client);
+      const resumed = screen.getByRole("textbox", { name: "Description" });
+      expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+      fireEvent.submit(resumed.closest("form")!);
+      await act(async () => {});
+      expect(writes(recorded, "PATCH", TICKET)).toHaveLength(1);
+      await act(async () => {
+        finish([403, { error: { message: "Editor access required" } }]);
+      });
+      expect(await screen.findByRole("alert")).toHaveTextContent("Editor access required");
+      expect(resumed).toHaveValue(text);
+      cleanup();
+      await renderPanel(true, client);
+      expect(await screen.findByRole("alert")).toHaveTextContent("Editor access required");
+      render(<button type="button">Tools</button>);
+      const tools = screen.getByRole("button", { name: "Tools" });
+      tools.focus();
+      fail = false;
+      fireEvent.submit(screen.getByRole("textbox", { name: "Description" }).closest("form")!);
+      await waitFor(() => expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull());
+      const sent = { ...(title !== null ? { title: title.trim() } : {}), description: text };
+      expect(writes(recorded, "PATCH", TICKET)).toEqual([sent, sent]);
+      expect(tools).toHaveFocus();
+    },
+  );
 
   it("does not let a detached save clear newer edits or another account's draft", async () => {
     let finish!: (reply: Reply) => void;
@@ -558,17 +563,37 @@ describe("Factory ticket details", () => {
     },
   );
 
-  it("can clear a description in the open form without patching its untouched title", async () => {
-    const recorded = serve({});
-    await renderPanel(true);
-    fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
-    fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
-      target: { value: "" },
-    });
-    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(writes(recorded, "PATCH", TICKET)).toEqual([{ description: "" }]));
-  });
+  it.each([
+    { name: "the open form", remount: false, title: null },
+    { name: "a remounted form", remount: true, title: null },
+    { name: "a remounted title edit", remount: true, title: "Renamed ticket" },
+  ])(
+    "can clear a description in $name without patching untouched fields",
+    async ({ remount, title }) => {
+      const recorded = serve({});
+      const client = await renderPanel(true);
+      fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+      if (title !== null)
+        fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+          target: { value: title },
+        });
+      fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+        target: { value: "" },
+      });
+      if (remount) {
+        cleanup();
+        await renderPanel(true, client);
+      }
+      expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue("");
+      expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() =>
+        expect(writes(recorded, "PATCH", TICKET)).toEqual([
+          { ...(title !== null ? { title } : {}), description: "" },
+        ]),
+      );
+    },
+  );
 
   it("keeps different projects' inline edits apart", async () => {
     const otherProject = "a".repeat(32);

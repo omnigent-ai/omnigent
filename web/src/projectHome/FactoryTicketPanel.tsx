@@ -77,6 +77,7 @@ import {
   dropFactoryDrafts,
   factoryDraftSender,
   useFactoryDraft,
+  useFactoryDraftValue,
   type FactoryDraftSender,
 } from "./factoryTicketDrafts";
 
@@ -159,8 +160,8 @@ export function FactoryTicketPanel({
         flushSync(() => setRemovedKey(`${projectId}:${ticketId}`));
         dropFactoryDrafts(projectId, ticketId);
         setEditing(false);
-        setTitle("");
-        setDescription("");
+        setTitle(null);
+        setDescription(null);
         // Details can still be loading before activity subscribes.
         client.removeQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
       }
@@ -471,9 +472,13 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
       })
     | null
   >(null);
-  const [draftTitle, setTitle] = useFactoryDraft(projectId, ticketId, "title");
-  const [draftDescription, setDescription] = useFactoryDraft(projectId, ticketId, "description");
-  const hasDraft = draftTitle !== "" || draftDescription !== "";
+  const [draftTitle, setTitle] = useFactoryDraftValue(projectId, ticketId, "title");
+  const [draftDescription, setDescription] = useFactoryDraftValue(
+    projectId,
+    ticketId,
+    "description",
+  );
+  const hasDraft = draftTitle !== null || draftDescription !== null;
   const local =
     localEdit?.scope === scope &&
     (hasDraft || (!localEdit.draftBacked.title && !localEdit.draftBacked.description))
@@ -486,9 +491,9 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
   function fields(ticket: Ticket): TicketEditFields {
     return {
       title:
-        draftTitle || (local?.draftBacked.title ? ticket.title : (local?.title ?? ticket.title)),
+        draftTitle ?? (local?.draftBacked.title ? ticket.title : (local?.title ?? ticket.title)),
       description:
-        draftDescription ||
+        draftDescription ??
         (local?.draftBacked.description
           ? ticket.description
           : (local?.description ?? ticket.description)),
@@ -507,7 +512,7 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
     for (const field of ["title", "description"] as const) {
       const localOnly =
         local && !local.draftBacked[field] && differs(field, local[field], baseline);
-      if ((drafted[field] !== "" || localOnly) && differs(field, current[field], baseline)) {
+      if ((drafted[field] !== null || localOnly) && differs(field, current[field], baseline)) {
         sent[field] = field === "title" ? current[field].trim() : current[field];
       }
     }
@@ -602,17 +607,17 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
       const next = { ...fields(ticket), [field]: value };
       const changed = differs(field, value, baseline);
       const draftBacked = {
-        title: (local?.draftBacked.title ?? false) || draftTitle !== "",
-        description: (local?.draftBacked.description ?? false) || draftDescription !== "",
+        title: (local?.draftBacked.title ?? false) || draftTitle !== null,
+        description: (local?.draftBacked.description ?? false) || draftDescription !== null,
       };
-      draftBacked[field] = changed && value !== "";
+      draftBacked[field] = changed;
       setLocalEdit({ scope, ...next, baseline, draftBacked });
-      (field === "title" ? setTitle : setDescription)(changed ? value : "");
+      (field === "title" ? setTitle : setDescription)(changed ? value : null);
     },
     cancel: () => {
       if (writePending) return;
-      setTitle("");
-      setDescription("");
+      setTitle(null);
+      setDescription(null);
       setEditing(false);
       if (status.kind === "failed") status.dismiss();
     },
