@@ -1897,7 +1897,7 @@ def _subagent_turn_step(step: dict[str, object], parent_cascade_id: str) -> dict
 def _subagent_schedule_state(
     steps: list[dict[str, object]],
 ) -> Literal["running", "awaiting_notification"] | None:
-    """Find active schedules and fired timers whose own notification has yet to arrive."""
+    """Find one-shot timers still running or waiting for their own wake notification."""
     fired: set[str] = set()
     notified: set[str] = set()
     for step in steps:
@@ -1912,24 +1912,19 @@ def _subagent_schedule_state(
                 notified.add(sender)
         if (_tool_call_block(step) or {}).get("name") != "schedule":
             continue
+        generic = step.get("generic")
+        result = generic.get("result") if isinstance(generic, dict) else None
+        payload = result.get("payload") if isinstance(result, dict) else None
+        if not isinstance(payload, dict) or payload.get("mode") != "timer":
+            continue
         if step.get("status") == "CORTEX_STEP_STATUS_RUNNING":
             return "running"
-        generic = step.get("generic")
         details = step.get("taskDetails")
+        task_id = details.get("id") if isinstance(details, dict) else None
         if (
-            step.get("status") != _STATUS_DONE
-            or not isinstance(generic, dict)
-            or not isinstance(details, dict)
-        ):
-            continue
-        result = generic.get("result")
-        payload = result.get("payload") if isinstance(result, dict) else None
-        task_id = details.get("id")
-        if (
-            isinstance(task_id, str)
-            and isinstance(payload, dict)
-            and payload.get("mode") == "timer"
+            step.get("status") == _STATUS_DONE
             and payload.get("outcome") == "fired"
+            and isinstance(task_id, str)
         ):
             fired.add(task_id)
     return "awaiting_notification" if fired - notified else None

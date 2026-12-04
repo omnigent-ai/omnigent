@@ -5286,7 +5286,10 @@ def test_subagent_schedule_matches_each_fired_timer_to_its_notification(
     assert reader._subagent_schedule_state([first, second, notification]) == expected
 
 
-@pytest.mark.parametrize("scenario", ["scheduled-wake", "late-mirror", "planner-failure"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["scheduled-wake", "late-mirror", "missing-notification", "daemon-cron", "planner-failure"],
+)
 async def test_mirror_keeps_polling_while_the_child_is_still_working(
     monkeypatch: pytest.MonkeyPatch,
     scenario: str,
@@ -5297,6 +5300,7 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
     timer = {
         "type": "CORTEX_STEP_TYPE_GENERIC",
         "status": "CORTEX_STEP_STATUS_RUNNING",
+        "generic": {"result": {"payload": {"mode": "timer"}}},
         "metadata": {
             "toolCall": {"name": "schedule"},
             "sourceTrajectoryStepInfo": {"stepIndex": 2},
@@ -5328,6 +5332,14 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
     final = _done_planner("Task complete.", step_index=9)
     if scenario == "late-mirror":
         snapshots = [fired, fired, [*waking, final]]
+    elif scenario == "missing-notification":
+        snapshots = [fired]
+    elif scenario == "daemon-cron":
+        daemon = {
+            **timer,
+            "generic": {"args": {"IsDaemon": "true"}, "result": {"payload": {"mode": "cron"}}},
+        }
+        snapshots = [[prompt, daemon, final]]
     elif scenario == "planner-failure":
         error = {**final, "status": "CORTEX_STEP_STATUS_ERROR"}
         snapshots = [sleeping] * 4 + [[*sleeping, error]]
@@ -5337,7 +5349,7 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
     script = _StepScript(snapshots)
 
     def _steps(port: int, cascade_id: str) -> list[dict[str, object]]:
-        if scenario != "late-mirror" and script.calls == 3:
+        if scenario in ("scheduled-wake", "planner-failure") and script.calls == 3:
             assert sink.statuses() == ["running"]
             assert sink.message_roles() == ["user", "assistant"]
         return script(port, cascade_id)
@@ -5350,7 +5362,9 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
     monkeypatch.setattr(reader, "get_trajectory_steps", _steps)
     monkeypatch.setattr(reader, "get_all_cascade_trajectories", _status)
     monkeypatch.setattr(reader, "_sleep", _no_sleep)
-    monkeypatch.setattr(reader, "_SUBAGENT_QUIESCENT_POLLS", 1)
+    monkeypatch.setattr(
+        reader, "_SUBAGENT_QUIESCENT_POLLS", 3 if scenario == "missing-notification" else 1
+    )
     monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
 
     client, _captured = _subagent_client()
@@ -5369,6 +5383,12 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
     if scenario == "planner-failure":
         assert script.calls == 5
         assert sink.statuses() == ["running", "failed"]
+        return
+
+    if scenario in ("missing-notification", "daemon-cron"):
+        # An unmatched fired timer gets the quiet backstop. A daemon can outlive its caller.
+        assert script.calls == (5 if scenario == "missing-notification" else 2)
+        assert sink.statuses() == ["running", "idle"]
         return
 
     assert script.calls > len(snapshots)
