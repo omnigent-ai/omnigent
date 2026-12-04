@@ -206,21 +206,6 @@ def pin_local_https_choice() -> None:
     os.environ[LOCAL_HTTPS_ENV_VAR] = "1" if _resolve_effective_https() else "0"
 
 
-def ensure_local_https_certificate() -> bool:
-    """Create or renew the HTTPS certificate when the local server serves HTTPS.
-
-    Call before :func:`server_config_signature`, which covers the certificate.
-
-    :returns: Whether the local server serves HTTPS.
-    """
-    if not _resolve_effective_https():
-        return False
-    from omnigent.host.local_https import ensure_local_certificate
-
-    ensure_local_certificate()
-    return True
-
-
 def server_config_signature(*, include_features: bool = True) -> str:
     """
     Compute a signature of the server-affecting config for one invocation.
@@ -258,7 +243,9 @@ def server_config_signature(*, include_features: bool = True) -> str:
       resolved the same sticky way by :func:`_resolve_effective_https`. Only
       an enabled listener adds a key, so plain-HTTP signatures are unchanged.
       The key carries the server certificate's fingerprint, since the listener
-      loads it at boot: a reissued certificate respawns the server.
+      loads it at boot: a reissued certificate respawns the server. The
+      certificate is created or renewed first, so every recorded signature
+      names the certificate a server started now would load.
 
     Deliberately narrow otherwise, so unrelated env churn does not force
     needless restarts.
@@ -298,8 +285,9 @@ def server_config_signature(*, include_features: bool = True) -> str:
         "version": version,
     }
     if include_features and _resolve_effective_https():
-        from omnigent.host.local_https import leaf_fingerprint
+        from omnigent.host.local_https import ensure_local_certificate, leaf_fingerprint
 
+        ensure_local_certificate()
         fields["https"] = leaf_fingerprint()
     payload = json.dumps(fields, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
@@ -768,7 +756,7 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
     """
     desired_base_path = _resolve_effective_base_path()
     # Resolved before a drift stop clears the sidecars this falls back to.
-    desired_https = ensure_local_https_certificate()
+    desired_https = _resolve_effective_https()
     desired_sig = server_config_signature()
     reused = local_server_url_if_healthy()
     if reused is not None:

@@ -1927,12 +1927,18 @@ def test_server_config_signature_tracks_https_stickily(
 ) -> None:
     """Only an explicit opinion changes the HTTPS part of the signature;
     commands without one keep what the running server has."""
+    from omnigent.host import local_https
+
     sidecar = _patch_https_sidecar(monkeypatch, tmp_path)
     plain = local_server.server_config_signature()
 
     monkeypatch.setenv("OMNIGENT_LOCAL_HTTPS", "1")
     with_https = local_server.server_config_signature()
     assert with_https != plain
+    # Signed from a cold start, it already covers the certificate the new
+    # server prepares at boot, so the next command reuses that server.
+    local_https.ensure_local_certificate()
+    assert local_server.server_config_signature() == with_https
 
     # No opinion: follows the running server's sidecar.
     monkeypatch.delenv("OMNIGENT_LOCAL_HTTPS")

@@ -111,7 +111,6 @@ from omnigent.host.local_server import (
     LocalServerStartupError,
     _pid_alive,
     consume_failed_server_log_tail,
-    ensure_local_https_certificate,
     ensure_local_omnigent_server,
     local_server_status,
     local_server_still_serves,
@@ -3284,7 +3283,6 @@ def _reuse_existing_daemon_record(target: str) -> _DaemonReuseDecision:
 
     # Config drift → the running server has the wrong auth source. A renewed
     # HTTPS certificate also drifts, so a long-running server picks it up.
-    ensure_local_https_certificate()
     desired_sig = server_config_signature()
     if existing.config_sig is not None and existing.config_sig != desired_sig:
         _terminate_host_unit(existing, reason="config changed (auth)")
