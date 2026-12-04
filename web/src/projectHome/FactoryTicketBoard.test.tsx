@@ -1310,6 +1310,7 @@ describe("Factory project KPI definitions", () => {
   it.each([
     { revision: 4, kpis: [], readable: false },
     { revision: null, kpis: [], readable: false, unreadable_reason: "unsupported_head" },
+    { revision: null, kpis: [] },
   ])(
     "retries an unavailable read and preserves unreadable definitions without offering replacement ($revision)",
     async (definitions) => {
@@ -1327,9 +1328,12 @@ describe("Factory project KPI definitions", () => {
       failed = false;
       fireEvent.click(screen.getByRole("button", { name: "Retry KPIs" }));
       await screen.findByText(
-        "These saved KPI definitions cannot be read. They have been preserved.",
+        definitions.readable === false
+          ? "These saved KPI definitions cannot be read. They have been preserved."
+          : "No KPI definitions yet.",
       );
       expect(screen.queryByRole("button", { name: "Add KPIs" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Edit KPIs" })).toBeNull();
       expect(recorded.some(({ method }) => method === "PUT")).toBe(false);
     },
   );
