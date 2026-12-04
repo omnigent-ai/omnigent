@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 import sqlalchemy as sa
@@ -13,7 +15,14 @@ import sqlalchemy as sa
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.compression import decode
 from omnigent.db.utils import get_or_create_engine
+from omnigent.entities import Project
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.stores.session_pull_request_store import (
+    FetchedState,
+    PullRequestReport,
+    SessionPullRequestStore,
+)
 
 
 class FakeClock:
@@ -102,3 +111,45 @@ def _cipher_down(patch: pytest.MonkeyPatch, cipher: Any, what: str) -> None:
         patch.setattr(cipher, "encrypt", refuse)
     else:
         patch.setattr(cipher, "decrypt", refuse if what == "decrypt" else refuse_counters)
+
+
+URL = "https://example.com/team/repo/pull/7"
+COUNTS = {"sha": "a" * 40, "added": 3, "removed": 1, "raw_added": 5, "raw_removed": 2, "files": 2}
+
+
+def _project(runtime: FactoryRuntime, project: str) -> Project:
+    result = runtime.project(project)
+    assert result is not None
+    return result
+
+
+def _session(
+    runtime: FactoryRuntime,
+    project: str,
+    url: str = URL,
+    *,
+    relationship: str = "created",
+    state: str = "MERGED",
+    workspace: str | None = None,
+    parent_conversation_id: str | None = None,
+) -> str:
+    conversations = runtime.conversation_store
+    assert conversations is not None
+    session = conversations.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        workspace=workspace,
+        parent_conversation_id=parent_conversation_id,
+    )
+    conversations.set_conversation_project(session.id, project)
+    prs = SessionPullRequestStore(conversations.storage_location)
+    host = urlsplit(url).hostname
+    assert host is not None
+    report = PullRequestReport(url, "github", host, "team/repo", 7, relationship, 1, 2)
+    prs.apply_report(
+        session.id,
+        [report],
+        fetched=FetchedState(url, 7, state, False),
+        requested_at=10,
+        complete=True,
+    )
+    return session.id

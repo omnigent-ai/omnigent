@@ -1257,8 +1257,14 @@ def test_a_closed_gate_drops_every_call_without_a_query(
         assert store.put_doc(user, "user_note", "k", {"v": 1}) is False
         assert store.get_doc(project, "note", "k") is None
         assert store.list_docs(project, "note").items == []
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            store.list_docs(project, "note", require_enabled=True)
         assert store.delete_doc(project, "note", "k") is False
         assert store.delete_doc_by_raw_key(project, "note", b"k") is False
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            store.delete_doc_by_raw_key(
+                project, "note", b"k", lease=WorkerLease("test-writer", "test-holder")
+            )
         assert store.append_events(project, "usage", [{"v": 1}]) == 0
         assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
     assert statements == []
