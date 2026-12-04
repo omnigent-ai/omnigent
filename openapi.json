@@ -28859,6 +28859,47 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/resources/ports": {
+      "get": {
+        "description": "List loopback TCP ports listening in a session's sandbox.\n\nSame authorization as the relay (owner or direct EDIT /\nMANAGE, Bearer only, no browser Origin, no runner-minted\ntoken). Proxies the runner's list over the tunnel; with no\nrunner router configured (in-process / local setups) it\nlists this host's own listeners instead.",
+        "operationId": "list_listening_ports_by_session_v1_sessions__session_id__resources_ports_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Listening Ports By Session",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
     "/v1/sessions/{session_id}/resources/repository-branches": {
       "get": {
         "description": "Suggest fork branches without waking or modifying the source sandbox.",
