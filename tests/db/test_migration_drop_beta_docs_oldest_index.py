@@ -16,7 +16,7 @@ from omnigent.db.utils import _build_alembic_config, _get_current_db_revision
 from tests.db.test_migration_beta_events_purge_index import _migrate
 from tests.db.test_migration_beta_events_purge_index import engine as engine
 
-_PREVIOUS = "7a1d9c4e82b6"
+_PREVIOUS = "2f989bb985f7"
 _REVISION = "d8f2a6c913b0"
 _INDEX = "ix_beta_factory_docs_oldest"
 _COLUMNS = ["workspace_id", "project_id", "kind", "updated_at", "doc_key"]
