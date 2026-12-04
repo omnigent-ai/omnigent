@@ -1697,6 +1697,7 @@ describe("Factory board groups", () => {
     filters = () => true,
     groups = () => ["assignee", "kind"],
     stages,
+    level = LEVEL_READ,
     override,
   }: {
     lanePages: TicketGroupLane[][];
@@ -1707,6 +1708,7 @@ describe("Factory board groups", () => {
     groups?: () => string[] | undefined;
     /** Stages in place of the default Open and Done. */
     stages?: { id: string; name: string; is_complete: boolean; outcome?: string | null }[];
+    level?: number;
     override?: (
       method: string,
       path: string,
@@ -1715,7 +1717,7 @@ describe("Factory board groups", () => {
   }): Recorded[] {
     return serve({
       owned: true,
-      level: LEVEL_READ,
+      level,
       extraSettings: () => ({
         ticket_filters: filters() ?? undefined,
         ticket_filter_groups: groups(),
@@ -2448,6 +2450,7 @@ describe("Factory board groups", () => {
         "|open": [[ticket({ id: hexId(11), title: "Filed for no one" })]],
       },
       groups: () => ["kind", "owner", "assignee"],
+      level: LEVEL_MANAGE,
     });
     renderHome(true);
     fireEvent.keyDown(await screen.findByRole("button", { name: "Group tickets into lanes" }), {
@@ -2471,6 +2474,9 @@ describe("Factory board groups", () => {
     expect(within(upper).queryByRole("link", { name: /Lower-case owner/ })).toBeNull();
     expect(laneLabels()).toHaveLength(3);
     expect(laneLabels().at(-1)).toBe("No owner lane");
+    // The grouped board keeps the stage columns' toolbar.
+    expect(screen.getAllByRole("button", { name: "Team" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Share" })).toHaveLength(1);
     const paths = recorded.map(({ path }) => path);
     for (const owner of ["BuildBot", "buildbot", ""])
       expect(paths).toContain(`${PROJECT}/tickets?stage_id=open&owner=${owner}&limit=10`);
