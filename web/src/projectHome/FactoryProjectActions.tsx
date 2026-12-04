@@ -22,7 +22,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { createTicket, factoryKeys, writeErrorMessage } from "@/lib/factoryApi";
 import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
-import { PROJECT_PANEL_TICKET_PARAM } from "./projectHomeNavigation";
+import { PROJECT_PANEL_CHAT_PARAM, PROJECT_PANEL_TICKET_PARAM } from "./projectHomeNavigation";
 
 export function FactoryProjectActions({
   projectId,
@@ -67,6 +67,7 @@ export function FactoryProjectActions({
           setOpen(false);
           const next = new URLSearchParams(searchParams);
           next.set(PROJECT_PANEL_TICKET_PARAM, ticket.id);
+          next.delete(PROJECT_PANEL_CHAT_PARAM);
           replaceSearchParams(next);
         },
       },
