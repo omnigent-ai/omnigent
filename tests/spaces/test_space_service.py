@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -151,6 +152,27 @@ def test_revision_publication_preserves_data_and_requires_latest_publication_ver
     competing = make_revision(service, app, {})
     with pytest.raises(Conflict):
         service.publish(app["id"], {"revision_id": competing["id"], "if_version": app["version"]})
+
+
+def test_publishing_a_new_revision_of_a_live_space_without_its_version_says_so(
+    spaces: Fixture,
+) -> None:
+    service = spaces.service()
+    app = publish_board(service)
+    revision = make_revision(service, app, CARDS)
+
+    with pytest.raises(Conflict) as refused:
+        service.publish(app["id"], {"revision_id": revision["id"], "if_version": None})
+
+    assert "already published" in str(refused.value)
+    assert "sys_space_get" in str(refused.value)
+    assert refused.value.reason == "already_exists"  # type: ignore[attr-defined]
+    assert refused.value.current_version == app["version"]  # type: ignore[attr-defined]
+    # Publishing the revision that is already live again with no version is a retry: it succeeds.
+    published = service.get(app["id"])
+    service.publish(
+        app["id"], {"revision_id": published["published_revision"], "if_version": None}
+    )
 
 
 def test_publication_retries_and_rollback_preserve_data_and_schema_identity(
@@ -3923,18 +3945,24 @@ def test_each_viewer_keeps_their_own_space_session(spaces: Fixture) -> None:
 
 
 @pytest.mark.parametrize(
-    "actions",
+    ("actions", "message"),
     [
-        [RUN_CARD_ACTION, RUN_CARD_ACTION],
-        [{"name": "run_card"}],
-        [{**RUN_CARD_ACTION, "handler": "x"}],
-        [{**RUN_CARD_ACTION, "params": {"$ref": "https://example.com/schema"}}],
+        ([RUN_CARD_ACTION, RUN_CARD_ACTION], "Action name run_card is declared twice"),
+        ([{"name": "run_card"}], "Action run_card needs a description"),
+        ([{**RUN_CARD_ACTION, "handler": "x"}], "Each action has a name, a description"),
+        ([{**RUN_CARD_ACTION, "params": {"$ref": "https://example.com/schema"}}], None),
+        (
+            [{"name": "Suggest Next!", "description": "Synthetic"}],
+            "is not allowed: use up to 64 lowercase letters",
+        ),
     ],
 )
-def test_declared_actions_are_checked_at_upload(spaces: Fixture, actions: list) -> None:
+def test_declared_actions_are_checked_at_upload(
+    spaces: Fixture, actions: list, message: str | None
+) -> None:
     service = spaces.service()
     app = service.create("Synthetic action board")
-    with pytest.raises(InvalidInput):
+    with pytest.raises(InvalidInput, match=re.escape(message) if message else None):
         service.create_revision(
             app["id"],
             {
@@ -4326,6 +4354,36 @@ def test_a_revision_derived_by_edits_keeps_the_rest_of_its_base(spaces: Fixture)
     assert service.get_revision(app["id"], renamed["id"])["guide"] == "New"
 
 
+def test_a_revision_derived_without_html_or_edits_carries_the_base_page(spaces: Fixture) -> None:
+    service = spaces.service()
+    app = service.create("Synthetic metadata change")
+    base = service.create_revision(
+        app["id"],
+        {
+            "html": "<main><p>synthetic page</p></main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read"],
+            "collections": CARDS,
+            "guide": "Synthetic guide",
+        },
+    )
+
+    derived = service.create_revision(
+        app["id"],
+        {
+            "base_revision_id": base["id"],
+            "guide": "Changed guide",
+            "actions": [{"name": "scan", "description": "Synthetic scan"}],
+        },
+    )
+
+    got = service.get_revision(app["id"], derived["id"])
+    assert got["html"] == "<main><p>synthetic page</p></main>"
+    assert got["guide"] == "Changed guide"
+    assert got["actions"] == [{"name": "scan", "description": "Synthetic scan"}]
+    assert got["collections"] == service.get_revision(app["id"], base["id"])["collections"]
+
+
 @pytest.mark.parametrize(
     ("edits", "reason", "message"),
     [
@@ -4363,6 +4421,32 @@ def test_a_failed_edit_names_itself_and_creates_nothing(
     if reason is not None:
         assert refused.value.details["reason"] == reason
     assert spaces.snapshot() == before
+
+
+def test_a_revision_without_html_says_html_is_required(spaces: Fixture) -> None:
+    service = spaces.service()
+    app = service.create("Synthetic page")
+    with pytest.raises(InvalidInput, match=r"^html is required"):
+        service.create_revision(
+            app["id"], {"sdk_version": 1, "capabilities": [], "collections": CARDS}
+        )
+
+
+def test_an_undeclared_collection_names_the_declared_ones(spaces: Fixture) -> None:
+    service = spaces.service()
+    app = publish_board(service)
+    with pytest.raises(InvalidInput, match="Collection missing is not declared") as refused:
+        rpc(service, app, "list", collection="missing")
+    assert str(refused.value).endswith("its collections are: cards")
+
+
+def test_updating_a_missing_action_is_not_found_whatever_version_it_sent(spaces: Fixture) -> None:
+    service = spaces.service()
+    app = publish_actions_board(service)
+    with pytest.raises(NotFound, match="does not exist or was deleted"):
+        service.update_action(
+            app["id"], {"id": "no-such-action", "if_version": "not-a-token", "state": "running"}
+        )
 
 
 def test_derived_revisions_need_their_base_and_keep_the_size_limit(spaces: Fixture) -> None:
