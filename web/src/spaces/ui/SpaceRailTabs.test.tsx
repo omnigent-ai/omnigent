@@ -139,6 +139,9 @@ function Rail({
       <p aria-label="full screen">
         {maximized ? (keptSidebar ? "yes, with the sidebar" : "yes") : "no"}
       </p>
+      <button type="button" onClick={() => setMaximized((current) => !current)}>
+        Toggle panel full screen
+      </button>
       <div aria-label="bar" ref={setToolbar} />
       <SpaceRailTabStrip state={state} active />
       <ul aria-label="new items">
@@ -670,6 +673,43 @@ describe("space tabs in a session's side panel", () => {
     await waitFor(() =>
       expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1"),
     );
+  });
+
+  it("keeps the sidebar when a phone's full screen request that keeps it carries to the desktop", async () => {
+    const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" mobile />, {
+      path: "/c/conv_1",
+    });
+    await screen.findByRole("tab", { name: "Board" });
+    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true, keepSidebar: true }));
+    const drawer = await screen.findByTestId("space-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+
+    rerender(<Rail conversationId="conv_1" />);
+    await waitFor(() =>
+      expect(screen.getByLabelText("full screen")).toHaveTextContent("yes, with the sidebar"),
+    );
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1");
+  });
+
+  it("carries a full screen the panel's own control started across a layout change", async () => {
+    const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" />, {
+      path: "/c/conv_1",
+    });
+    await screen.findByRole("tab", { name: "Board" });
+    fireEvent.click(screen.getByRole("tab", { name: "Board" }));
+    fireEvent.click(screen.getByRole("button", { name: "Toggle panel full screen" }));
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1"),
+    );
+
+    rerender(<Rail conversationId="conv_1" mobile />);
+    const drawer = await screen.findByTestId("space-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1");
+
+    rerender(<Rail conversationId="conv_1" />);
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1");
   });
 
   it("reopens the session composer's sheet from a badge in the phone's space header", async () => {

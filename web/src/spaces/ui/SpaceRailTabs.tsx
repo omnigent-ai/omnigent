@@ -477,6 +477,8 @@ export function useSpaceRailTabState(
   const onMaximizedChangeRef = useRef(onMaximizedChange);
   onMaximizedChangeRef.current = onMaximizedChange;
   const fullScreenRef = useRef(fullScreen);
+  // Whether the full screen a request asked for keeps the sidebar, so a layout change keeps it too.
+  const fullScreenKeepsSidebarRef = useRef(false);
   fullScreenRef.current = fullScreen;
   // Whether the panel fills the screen for its space tabs, even once the selected one is gone.
   const panelFullScreenRef = useRef(false);
@@ -496,6 +498,7 @@ export function useSpaceRailTabState(
       closeMobile();
     } else if (!leftFullScreenRef.current) {
       leftFullScreenRef.current = true;
+      fullScreenKeepsSidebarRef.current = false;
       setChosen((current) => ({ ...current, fullScreen: false }));
       onMaximizedChangeRef.current?.(false);
     }
@@ -510,7 +513,8 @@ export function useSpaceRailTabState(
     if (switched) {
       if (fullScreenRef.current) {
         if (!showing) onShowRef.current();
-        if (!maximized) onMaximizedChangeRef.current?.(true);
+        if (!maximized)
+          onMaximizedChangeRef.current?.(true, { keepSidebar: fullScreenKeepsSidebarRef.current });
       } else if (maximized && showing) {
         onMaximizedChangeRef.current?.(false);
       }
@@ -518,6 +522,7 @@ export function useSpaceRailTabState(
     }
     // The viewer toggled the panel's full screen, or showed another tab.
     const desktopFullScreen = maximized && showing;
+    if (!desktopFullScreen) fullScreenKeepsSidebarRef.current = false;
     setChosen((current) =>
       current.fullScreen === desktopFullScreen
         ? current
@@ -556,6 +561,7 @@ export function useSpaceRailTabState(
     }
     attemptsRef.current.count += 1;
     if (mobile) {
+      fullScreenKeepsSidebarRef.current = requested.keepSidebar;
       choose(requested.key, true);
       return undefined;
     }
@@ -563,6 +569,7 @@ export function useSpaceRailTabState(
     onShowRef.current();
     onRevealRef.current?.();
     if (requested.maximize && !attemptsRef.current.maximized) {
+      fullScreenKeepsSidebarRef.current = requested.keepSidebar;
       choose(requested.key, true);
       onMaximizedChangeRef.current?.(true, { keepSidebar: requested.keepSidebar });
     }
