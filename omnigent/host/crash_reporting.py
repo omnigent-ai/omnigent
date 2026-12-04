@@ -79,6 +79,9 @@ _signal_exit_started = threading.Event()
 _signal_exit_thread: threading.Thread | None = None
 # The stop signal that owns the exit, once one does.
 _owning_signal: int | None = None
+_hangup_handoff_complete = threading.Event()
+_hangup_handoff_deadline = 0.0
+_coalesced_hangups = 0
 # Called before a SIGHUP exit so runners can finish in-flight work; see
 # set_hangup_callback().
 _hangup_callback: Callable[[], None] | None = None
@@ -319,7 +322,7 @@ def install_host_signal_handlers() -> Callable[[], None]:
 def set_hangup_callback(callback: Callable[[], None] | None) -> None:
     """Register what to run, non-blocking, before a SIGHUP ends the host.
 
-    :param callback: Called once from the signal-exit thread; ``None`` clears it.
+    :param callback: Called once during signal exit; ``None`` clears it.
     """
     global _hangup_callback
     _hangup_callback = callback
@@ -343,6 +346,14 @@ def _run_hangup_callback(signum: int, *, log_failures: bool = True) -> None:
         if log_failures:
             with contextlib.suppress(Exception):
                 _logger.debug("hangup callback failed", exc_info=True)
+
+
+def _finish_hangup_handoff(signum: int, *, log_failures: bool = True) -> None:
+    """Release the main-thread disposition barrier even if the callback fails."""
+    try:
+        _run_hangup_callback(signum, log_failures=log_failures)
+    finally:
+        _hangup_handoff_complete.set()
 
 
 def drain_debug_sink() -> None:
@@ -370,29 +381,61 @@ def await_signal_exit() -> None:
 
 
 def _on_stop_signal(signum: int, frame: FrameType | None) -> None:  # noqa: ARG001
-    """Hand the stop off to a thread; signal handlers must stay minimal."""
-    global _signal_exit_thread, _owning_signal
+    """Coalesce duplicate HUP only until the bounded finish-work handoff ends."""
+    global _signal_exit_thread, _owning_signal, _hangup_handoff_deadline, _coalesced_hangups
     if _signal_exit_started.is_set():
+        if _owning_signal == getattr(signal, "SIGHUP", None):
+            if (
+                signum == _owning_signal
+                and not _hangup_handoff_complete.is_set()
+                and time.monotonic() < _hangup_handoff_deadline
+            ):
+                _coalesced_hangups += 1
+            elif signum in (_owning_signal, signal.SIGTERM):
+                with contextlib.suppress(OSError, ValueError):
+                    signal.signal(signum, signal.SIG_DFL)
+                _die_by_signal(signum)
         return
     _owning_signal = signum
-    _signal_exit_started.set()
-    # Restore the default action now (only the main thread may): the exit
-    # thread re-raises the signal, and a second signal kills immediately.
-    with contextlib.suppress(OSError, ValueError):
-        signal.signal(signum, signal.SIG_DFL)
-    thread = threading.Thread(
-        target=_exit_on_signal, args=(signum,), name="host-signal-exit", daemon=True
+    handoff_pending = signum == getattr(signal, "SIGHUP", None) and _hangup_callback is not None
+    _hangup_handoff_deadline = (
+        time.monotonic() + _SIGNAL_EXIT_DEADLINE_S if handoff_pending else 0.0
     )
-    try:
-        thread.start()
-    except RuntimeError:
-        # No thread available (exhaustion, interpreter shutdown): skip the report
-        # rather than risk logging from a signal handler, and still die by the
-        # signal. The non-blocking hangup callback still lets work finish.
-        _run_hangup_callback(signum, log_failures=False)
+    _signal_exit_started.set()
+    worker_started = False
+    handoff_complete = False
+    # The worker cannot re-raise until the main thread restores SIG_DFL.
+    with _disposition_lock:
+        try:
+            if not handoff_pending:
+                with contextlib.suppress(OSError, ValueError):
+                    signal.signal(signum, signal.SIG_DFL)
+            thread = threading.Thread(
+                target=_exit_on_signal, args=(signum,), name="host-signal-exit", daemon=True
+            )
+            try:
+                thread.start()
+            except RuntimeError:
+                # Without a worker, retain immediate signal escalation rather
+                # than extending protection over the synchronous fallback.
+                with contextlib.suppress(OSError, ValueError):
+                    signal.signal(signum, signal.SIG_DFL)
+                if _coalesced_hangups:
+                    _die_by_signal(signum)
+                _finish_hangup_handoff(signum, log_failures=False)
+            else:
+                worker_started = True
+                _signal_exit_thread = thread
+                if handoff_pending:
+                    handoff_complete = _hangup_handoff_complete.wait(
+                        max(0.0, _hangup_handoff_deadline - time.monotonic())
+                    )
+        finally:
+            if handoff_pending:
+                with contextlib.suppress(OSError, ValueError):
+                    signal.signal(signum, signal.SIG_DFL)
+    if not worker_started or (handoff_pending and not handoff_complete):
         _die_by_signal(signum)
-        return
-    _signal_exit_thread = thread
 
 
 def _exit_on_signal(signum: int) -> None:
@@ -406,11 +449,18 @@ def _exit_on_signal(signum: int) -> None:
     except RuntimeError:
         # No deadline without a watchdog: don't risk wedging in logging. The
         # non-blocking hangup callback still runs so a hangup finishes work.
-        _run_hangup_callback(signum, log_failures=False)
+        _finish_hangup_handoff(signum, log_failures=False)
         _die_by_signal(signum)
     try:
-        _run_hangup_callback(signum)
-        report_host_exit("signal", exit_code=exit_code, signal=signal.Signals(signum).name)
+        _finish_hangup_handoff(signum)
+        report_host_exit(
+            "signal",
+            exit_code=exit_code,
+            signal=signal.Signals(signum).name,
+            coalesced_hangups=(
+                _coalesced_hangups if signum == getattr(signal, "SIGHUP", None) else None
+            ),
+        )
         drain_debug_sink()
         for handler in logging.getLogger().handlers:
             with contextlib.suppress(Exception):

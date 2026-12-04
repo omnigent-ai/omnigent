@@ -19,6 +19,7 @@ import pytest
 
 from omnigent.host import crash_reporting as cr
 from omnigent.process_logging import LOG_TTY_FD_ENV_VAR
+from tests._helpers.polling import poll_until
 
 
 def _events(caplog: pytest.LogCaptureFixture, name: str) -> list[logging.LogRecord]:
@@ -287,6 +288,208 @@ def test_stop_signal_reaches_sink_then_dies_by_signal(tmp_path: Path, signum: in
     assert attrs["reason"] == "signal"
     assert attrs["signal"] == signal.Signals(signum).name
     assert attrs["exit_code"] == str(128 + signum)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("thread_failure", [None, "watchdog"])
+def test_repeated_hangup_waits_for_finish_work_handoff(
+    tmp_path: Path, thread_failure: str | None
+) -> None:
+    entered, release, completed = (tmp_path / name for name in ("entered", "release", "completed"))
+    proc = _run_child(
+        f"""
+        import threading
+        from pathlib import Path
+
+        real_start = threading.Thread.start
+        def start_unless_selected(self):
+            if {thread_failure!r} == "watchdog" and isinstance(self, threading.Timer):
+                raise RuntimeError("can't start new thread")
+            real_start(self)
+        threading.Thread.start = start_unless_selected
+
+        def handoff():
+            Path({str(entered)!r}).touch()
+            while not Path({str(release)!r}).exists():
+                time.sleep(0.005)
+            Path({str(completed)!r}).touch()
+
+        cr.set_hangup_callback(handoff)
+        cr.install_host_signal_handlers()
+        print("ready", flush=True)
+        while True:
+            time.sleep(0.05)
+        """,
+        tmp_path / "rows.jsonl",
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "ready"
+        proc.send_signal(signal.SIGHUP)
+        poll_until(entered.exists, timeout_s=5, interval_s=0.005)
+        proc.send_signal(signal.SIGHUP)
+        with pytest.raises(subprocess.TimeoutExpired):
+            proc.wait(timeout=0.1)
+        release.touch()
+        proc.wait(timeout=5)
+        assert completed.exists(), "repeated HUP killed the host before finish-work handoff"
+        assert proc.returncode == -signal.SIGHUP
+        if thread_failure is None:
+            (row,) = _exit_rows(tmp_path / "rows.jsonl")
+            attrs = row["attributes"]
+            assert isinstance(attrs, dict)
+            assert attrs["coalesced_hangups"] == "1"
+    finally:
+        release.touch()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("second_hup_during_start", [False, True])
+def test_repeated_hangup_forces_exit_without_an_exit_worker(
+    tmp_path: Path, second_hup_during_start: bool
+) -> None:
+    entered = tmp_path / "entered"
+    proc = _run_child(
+        f"""
+        import os, signal, threading
+        from pathlib import Path
+
+        real_start = threading.Thread.start
+        def start_unless_exit_thread(self):
+            if self.name == "host-signal-exit":
+                if {second_hup_during_start!r}:
+                    os.kill(os.getpid(), signal.SIGHUP)
+                raise RuntimeError("can't start new thread")
+            real_start(self)
+        threading.Thread.start = start_unless_exit_thread
+
+        def handoff():
+            Path({str(entered)!r}).touch()
+            threading.Event().wait()
+
+        cr.set_hangup_callback(handoff)
+        cr.install_host_signal_handlers()
+        print("ready", flush=True)
+        while True:
+            time.sleep(0.05)
+        """,
+        tmp_path / "rows.jsonl",
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "ready"
+        proc.send_signal(signal.SIGHUP)
+        if not second_hup_during_start:
+            poll_until(entered.exists, timeout_s=5, interval_s=0.005)
+            proc.send_signal(signal.SIGHUP)
+        proc.wait(timeout=1)
+        assert proc.returncode == -signal.SIGHUP
+        assert entered.exists() is not second_hup_during_start
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize(
+    ("phase", "second_signal"), [("handoff", signal.SIGTERM), ("drain", signal.SIGHUP)]
+)
+def test_signal_escalation_still_forces_host_exit(
+    tmp_path: Path, phase: str, second_signal: int
+) -> None:
+    entered = tmp_path / "entered"
+    proc = _run_child(
+        f"""
+        import threading
+        from pathlib import Path
+
+        def hold(phase):
+            if phase == {phase!r}:
+                Path({str(entered)!r}).touch()
+                threading.Event().wait()
+
+        cr.set_hangup_callback(lambda: hold("handoff"))
+        cr.drain_debug_sink = lambda: hold("drain")
+        cr.install_host_signal_handlers()
+        print("ready", flush=True)
+        while True:
+            time.sleep(0.05)
+        """,
+        tmp_path / "rows.jsonl",
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "ready"
+        proc.send_signal(signal.SIGHUP)
+        poll_until(entered.exists, timeout_s=5, interval_s=0.005)
+        proc.send_signal(second_signal)
+        proc.wait(timeout=1)
+        assert proc.returncode == -second_signal
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize(
+    ("watchdog_start_fails", "blocker"),
+    [(False, "callback"), (True, "callback"), (False, "logging_lock")],
+)
+def test_repeated_hangup_cannot_extend_a_wedged_handoff(
+    tmp_path: Path, watchdog_start_fails: bool, blocker: str
+) -> None:
+    entered = tmp_path / "entered"
+    proc = _run_child(
+        f"""
+        import threading
+        from pathlib import Path
+
+        if {watchdog_start_fails!r}:
+            def refuse_start(self):
+                raise RuntimeError("can't start new thread")
+            threading.Timer.start = refuse_start
+        if {blocker!r} == "logging_lock":
+            handler = logging.StreamHandler()
+            cr._logger.addHandler(handler)
+            cr._logger.setLevel(logging.DEBUG)
+            handler.acquire()
+        def handoff():
+            Path({str(entered)!r}).touch()
+            if {blocker!r} == "logging_lock":
+                raise RuntimeError("handoff failed while the main thread holds a log lock")
+            threading.Event().wait()
+
+        cr._SIGNAL_EXIT_DEADLINE_S = 0.4
+        cr.set_hangup_callback(handoff)
+        cr.install_host_signal_handlers()
+        print("ready", flush=True)
+        while True:
+            time.sleep(0.05)
+        """,
+        tmp_path / "rows.jsonl",
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "ready"
+        started = time.monotonic()
+        proc.send_signal(signal.SIGHUP)
+        poll_until(entered.exists, timeout_s=5, interval_s=0.005)
+        proc.send_signal(signal.SIGHUP)
+        with pytest.raises(subprocess.TimeoutExpired):
+            proc.wait(timeout=0.05)
+        proc.send_signal(signal.SIGHUP)
+        proc.wait(timeout=2)
+        assert proc.returncode == -signal.SIGHUP
+        assert time.monotonic() - started < 2
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
