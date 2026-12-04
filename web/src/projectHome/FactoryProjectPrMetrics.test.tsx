@@ -80,9 +80,11 @@ afterEach(() => {
 });
 
 it("loads lazily for a Viewer, keeps an empty page's cursor, and separates commit counts", async () => {
+  const hiddenSessionPage = page([FIRST]);
+  hiddenSessionPage.items[0].session_id = "hidden-session";
   const { requested } = setup((url) =>
     url.pathname === PR
-      ? [200, url.searchParams.has("after") ? page([FIRST]) : page([], "A", "next+page")]
+      ? [200, url.searchParams.has("after") ? hiddenSessionPage : page([], "A", "next+page")]
       : [
           200,
           {
@@ -106,6 +108,9 @@ it("loads lazily for a Viewer, keeps an empty page's cursor, and separates commi
   expect(dialog).not.toHaveTextContent("999");
   expect(dialog).toHaveTextContent("Recorded merge: Date unavailable · 25 linked tickets");
   expect(dialog).not.toHaveTextContent("1970");
+  expect([...dialog.querySelectorAll("a")].map((link) => link.getAttribute("href"))).toEqual([
+    FIRST,
+  ]);
   expect(within(dialog).queryByRole("button", { name: "Rebuild PR list" })).toBeNull();
   const table = within(dialog).getByRole("table", { name: "Commit line counts" });
   expect(table).toHaveTextContent("Raw added");
@@ -222,7 +227,12 @@ it.each([
 ] as const)(
   "hides cached content and the trigger after a %i refusal from %s",
   async (status, source) => {
-    const { client } = setup(
+    let rebuilding = false;
+    let finishMarker: (reply: Reply) => void = () => {};
+    const marker = new Promise<Reply>((resolve) => {
+      finishMarker = resolve;
+    });
+    const { client, requested } = setup(
       (url, method) => {
         const refused =
           method === "POST"
@@ -230,14 +240,31 @@ it.each([
             : source === "prs"
               ? url.pathname === PR
               : source === "stats" && url.pathname === STATS;
-        if (refused) return [status, { error: { code: "forbidden", message: "Unavailable" } }];
+        if (refused) {
+          if (source === "rebuild") rebuilding = true;
+          return [status, { error: { code: "forbidden", message: "Unavailable" } }];
+        }
+        if (rebuilding && url.pathname === PR) return marker;
         return url.pathname === PR ? [200, page([FIRST])] : emptyStats;
       },
       source === "rebuild" ? LEVEL_EDIT : LEVEL_READ,
       true,
     );
+    client.setQueryData(factoryKeys.lineStats(PROJECT), {
+      pages: [
+        {
+          items: [
+            { v: 1, sha: SHA, added: 3, removed: 2, raw_added: 13, raw_removed: 12, files: 4 },
+          ],
+          next_cursor: null,
+          unreadable: 0,
+        },
+      ],
+      pageParams: [null],
+    });
     fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
     expect(await screen.findByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /aaaaaaaaaaaa 3 2 13 12 4/ })).toBeInTheDocument();
     if (source === "rebuild") {
       fireEvent.click(screen.getByRole("button", { name: "Rebuild PR list" }));
     } else {
@@ -249,9 +276,20 @@ it.each([
         });
       });
     }
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    try {
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(screen.queryByRole("button", { name: "PR metrics · Beta" })).toBeNull();
+      expect(screen.queryByRole("link")).toBeNull();
+      expect(screen.queryByRole("table", { name: "Commit line counts" })).toBeNull();
+      if (source === "rebuild") {
+        expect(
+          requested.filter(({ path, method }) => path.startsWith(PR) && method === "GET"),
+        ).toEqual([{ path: `${PR}?limit=50`, method: "GET" }]);
+      }
+    } finally {
+      await act(async () => finishMarker([200, page([FIRST])]));
+    }
     expect(screen.queryByRole("button", { name: "PR metrics · Beta" })).toBeNull();
-    expect(screen.queryByRole("link")).toBeNull();
   },
 );
 
