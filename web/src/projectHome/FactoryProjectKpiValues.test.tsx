@@ -50,14 +50,17 @@ function values(kpis = [metric()]): FactoryKpiValues {
   };
 }
 
-function setup(reply: (url: URL) => Reply | Promise<Reply>, cached?: FactoryKpiValues) {
+function setup(
+  reply: (url: URL, signal?: AbortSignal | null) => Reply | Promise<Reply>,
+  cached?: FactoryKpiValues,
+) {
   const requests: string[] = [];
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL) => {
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "https://example.test");
       requests.push(`${url.pathname}${url.search}`);
-      const [status, body] = await reply(url);
+      const [status, body] = await reply(url, init?.signal);
       return new Response(JSON.stringify(body), {
         status,
         headers: { "Content-Type": "application/json" },
@@ -108,7 +111,7 @@ it("reads lazily and displays server target results, UTC daily values and collec
   expect(requests).toEqual([]);
   fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
   const shipped = await screen.findByRole("region", { name: "Shipped" });
-  expect(shipped).toHaveTextContent("20");
+  expect(within(shipped).getByText("20", { exact: true })).toBeInTheDocument();
   expect(shipped).toHaveTextContent("Target missed");
   expect(shipped).toHaveTextContent("2024-10-04 to 2024-10-10 UTC");
   fireEvent.click(within(shipped).getByText("Daily values"));
@@ -194,22 +197,44 @@ it.each([401, 403, 404])(
   "hides cached values and the trigger after a %i refusal",
   async (status) => {
     let failed = true;
-    const { client, requests, unmount, mount } = setup(
-      () => (failed ? [status, { error: { message: "Unavailable" } }] : [200, values()]),
-      values(),
-    );
+    let finishOlder: (reply: Reply) => void = () => {};
+    const older = new Promise<Reply>((resolve) => {
+      finishOlder = resolve;
+    });
+    let olderSignal: AbortSignal | null | undefined;
+    const { client, requests, unmount, mount } = setup((url, signal) => {
+      if (failed && url.searchParams.get("days") === "7" && !olderSignal) {
+        olderSignal = signal;
+        return older;
+      }
+      return failed ? [status, { error: { message: "Unavailable" } }] : [200, values()];
+    }, values());
     fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
     await screen.findByRole("region", { name: "Shipped" });
+    let olderRead = Promise.resolve();
+    act(() => {
+      olderRead = client.invalidateQueries({
+        queryKey: factoryKeys.kpiValues(PROJECT, 7),
+        exact: true,
+      });
+    });
+    await waitFor(() => expect(olderSignal).toBeDefined());
     fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(olderSignal?.aborted).toBe(true);
+    await act(async () => {
+      finishOlder([200, values([metric({ name: "Late value" })])]);
+      await olderRead;
+    });
     expect(screen.queryByRole("button", { name: "KPI values · Beta" })).toBeNull();
     expect(screen.queryByText("Shipped")).toBeNull();
+    expect(screen.queryByText("Late value")).toBeNull();
     unmount();
     mount();
     await act(async () => {});
     expect(screen.queryByRole("button", { name: "KPI values · Beta" })).toBeNull();
     expect(screen.queryByText("Shipped")).toBeNull();
-    expect(requests).toEqual([`${PATH}?days=30`]);
+    expect(requests).toEqual([`${PATH}?days=7`, `${PATH}?days=30`]);
     failed = false;
     await act(async () => {
       await client.fetchQuery({ queryKey: factoryKeys.kpiValues(PROJECT, 7), staleTime: 0 });
@@ -221,33 +246,56 @@ it.each([401, 403, 404])(
 
 it("shows a lifetime-history refusal distinctly and hides cached metrics", async () => {
   let failed = true;
-  setup(
-    () =>
-      failed
-        ? [
-            409,
-            {
-              error: {
-                code: "kpi_history_limit",
-                message: "Project history exceeds the KPI lifetime event budget",
-              },
+  let finishOlder: (reply: Reply) => void = () => {};
+  const older = new Promise<Reply>((resolve) => {
+    finishOlder = resolve;
+  });
+  let olderSignal: AbortSignal | null | undefined;
+  const { client } = setup((url, signal) => {
+    if (failed && url.searchParams.get("days") === "7" && !olderSignal) {
+      olderSignal = signal;
+      return older;
+    }
+    return failed
+      ? [
+          409,
+          {
+            error: {
+              code: "kpi_history_limit",
+              message: "Project history exceeds the KPI lifetime event budget",
             },
-          ]
-        : [200, values([metric({ name: "Recovered" })])],
-    values(),
-  );
+          },
+        ]
+      : [200, values([metric({ name: "Recovered" })])];
+  }, values());
   fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
   await screen.findByRole("region", { name: "Shipped" });
+  let olderRead = Promise.resolve();
+  act(() => {
+    olderRead = client.invalidateQueries({
+      queryKey: factoryKeys.kpiValues(PROJECT, 7),
+      exact: true,
+    });
+  });
+  await waitFor(() => expect(olderSignal).toBeDefined());
   fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "history is too large to calculate KPI values yet",
   );
   expect(screen.getByRole("alert")).toHaveTextContent("a shorter window will not resolve it");
+  expect(olderSignal?.aborted).toBe(true);
+  await act(async () => {
+    finishOlder([200, values([metric({ name: "Late value" })])]);
+    await olderRead;
+  });
+  expect(screen.getByRole("alert")).toHaveTextContent("a shorter window will not resolve it");
   expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Late value" })).toBeNull();
   expect(screen.queryByText("No KPI values returned for this project.")).toBeNull();
   fireEvent.change(screen.getByLabelText("Window"), { target: { value: "7" } });
   expect(screen.getByRole("alert")).toHaveTextContent("a shorter window will not resolve it");
   expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Refresh values" })).toBeEnabled());
   failed = false;
   fireEvent.click(screen.getByRole("button", { name: "Refresh values" }));
   expect(await screen.findByRole("region", { name: "Recovered" })).toBeInTheDocument();
