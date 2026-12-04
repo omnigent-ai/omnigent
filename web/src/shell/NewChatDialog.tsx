@@ -3532,7 +3532,7 @@ function NewChatLandingContent({
       return;
     }
     const online = (hosts ?? []).filter((h) => h.status === "online");
-    // The panel starts on this Mac first.
+    // Prefer this Mac so the panel's default matches the shell's identity.
     const firstOnline =
       (floating ? online.find((h) => h.host_id === panelHostId) : undefined) ?? online[0];
     if (firstOnline) setSelectedHostId(firstOnline.host_id);
@@ -7131,7 +7131,9 @@ function NewChatLandingContent({
   const isReconnectRow = (host: Host) =>
     host.status === "offline" && host.host_id === thisMachineHostId && canConnectThisMachine;
   // The panel hides offline hosts other than this Mac; the main window offers them.
-  const pickable = (host: Host) => !floating || panelAllowsHost(panelHostId, host);
+  // The selected host stays listed (disabled while offline) so the chip's choice is visible.
+  const pickable = (host: Host) =>
+    !floating || host.host_id === selectedHostId || panelAllowsHost(panelHostId, host);
   const hidesOfflineHosts = offlineHosts.some((host) => !pickable(host));
   // Keep the selected host and this machine's reconnect action above the fold.
   const listedHosts = [

@@ -39,8 +39,9 @@ off by default.
 - `locations`: the panel offers the same online hosts as the main window's
   composer, plus This Mac and a new sandbox; when it picks a host itself, This
   Mac comes first. Offline hosts other than This Mac are hidden, with a line
-  saying the main window has them. The import prompt and the page heading are
-  hidden.
+  saying the main window has them. A selected host that goes offline stays
+  listed, disabled, and the panel won't start there. The import prompt and the
+  page heading are hidden.
 - `links`: links in the panel to Settings pages open in an Omnigent window, which
   comes forward.
 - `sign-out`: signing out of the server closes its panel.

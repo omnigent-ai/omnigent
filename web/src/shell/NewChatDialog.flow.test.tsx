@@ -1064,7 +1064,19 @@ describe("NewChatLandingScreen in the floating panel", () => {
     expect(screen.getByTestId("new-chat-landing-host-chip")).toHaveAccessibleName(
       "Host: build-box, Offline",
     );
+    // Still listed so the choice is visible, but not a launch target.
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+    expect(screen.getByTestId("new-chat-landing-host-host_2")).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(screen.getByTestId("new-chat-landing-host-host_1")).not.toHaveAttribute("aria-disabled");
+    fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled();
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-submit").parentElement!);
+    expect(screen.getByTestId("new-chat-landing-submit-error-tooltip")).toHaveTextContent(
+      "Selected host is unavailable. Reconnect it or choose another host.",
+    );
     fireEvent.keyDown(screen.getByTestId("new-chat-landing-input"), {
       key: "Enter",
       metaKey: true,
