@@ -266,8 +266,7 @@ def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
 
 check_doc_kinds(DOC_KINDS)
 
-#: Feature event streams by name. Code 101 stays reserved: it held cost deltas, before
-#: ``cost_day`` documents kept the totals in place. Never give it to another stream.
+#: Feature event streams by name. Code 101 is retired; never reuse it.
 EVENT_STREAMS: dict[str, EventStream] = {
     "usage": EventStream(code=100, ttl_days=30),
     "slack_audit": EventStream(code=102, ttl_days=90),

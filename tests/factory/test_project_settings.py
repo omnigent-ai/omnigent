@@ -818,8 +818,9 @@ def test_factory_opt_in_requires_the_lead_and_checks_it_once_per_snapshot(
     )
 
 
+@pytest.mark.parametrize("enable_only", [False, True])
 def test_first_owner_enable_replaces_keys_left_by_an_older_server(
-    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore, enable_only: bool
 ) -> None:
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Board", OWNER, config={"model": "m1"})
@@ -871,14 +872,12 @@ def test_first_owner_enable_replaces_keys_left_by_an_older_server(
     assert unchanged == before
     assert not factory_turned_on(settings.snapshot(unchanged))
 
-    enabled = settings.update(
-        project_id, actor_user_id=OWNER, changes={"enabled": True, "mandate": "Owner's choice"}
-    )
+    enable_changes: dict[str, Any] = {"enabled": True}
+    if not enable_only:
+        enable_changes["mandate"] = "Owner's choice"
+    enabled = settings.update(project_id, actor_user_id=OWNER, changes=enable_changes)
     assert enabled is not None
-    assert enabled.config == {
-        "model": "m1",
-        "factory": {"enabled": True, "mandate": "Owner's choice"},
-    }
+    assert enabled.config == {"model": "m1", "factory": enable_changes}
     assert settings._identities.get_identity(project_id, LEAD_IDENTITY_UUID) is not None
     assert factory_turned_on(settings.snapshot(enabled))
 

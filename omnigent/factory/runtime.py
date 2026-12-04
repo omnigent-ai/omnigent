@@ -368,12 +368,13 @@ class FactoryRuntime:
         try:
             if not self.may_be_enabled() or not self.beta_ready():
                 return
-            from omnigent.factory.beta.usage import EVENT_PROPERTIES, UsageDelivery
+            from omnigent.factory.beta.usage import EVENT_PROPERTIES, UsageDelivery, count_dropped
 
             if name not in EVENT_PROPERTIES:
                 return
             created_at = int(time.time())
             if not self._lock.acquire(blocking=False):
+                count_dropped("busy_lock")
                 return
             try:
                 if self._cost_buffer_closed:

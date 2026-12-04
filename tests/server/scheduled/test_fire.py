@@ -3074,7 +3074,9 @@ async def test_continue_sends_the_prompt_into_the_session(
         worktree_root_fingerprint,
     )
 
-    session = _continued_session()
+    session = _continued_session(
+        terminal_launch_args=["--append-system-prompt=--dangerously-skip-permissions"]
+    )
     if worktree:
         session.workspace = "/repo-worktrees/previous"
         session.git_branch = "previous"
@@ -3091,7 +3093,9 @@ async def test_continue_sends_the_prompt_into_the_session(
     store = FakeScheduledTaskStore(
         rows={
             "task_1": _continuing_task(
-                base_branch="HEAD" if worktree else None, notifications=notifications
+                base_branch="HEAD" if worktree else None,
+                notifications=notifications,
+                permission_mode="auto",
             )
         }
     )
@@ -3110,20 +3114,6 @@ async def test_continue_sends_the_prompt_into_the_session(
         *(u.get("labels") or {} for u in conv_store.updated),
     ]
     assert not any(key.startswith(MUTED_LABEL_KEY) for labels in written for key in labels)
-
-
-@pytest.mark.asyncio
-async def test_continue_accepts_prompt_text_that_looks_like_a_bypass_flag() -> None:
-    session = _continued_session(
-        terminal_launch_args=["--append-system-prompt=--dangerously-skip-permissions"]
-    )
-    conv_store = _ExistingConversationStore(session)
-    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(permission_mode="auto")})
-
-    launched = await _fire_once(_deps(store, conversation_store=conv_store))
-
-    assert [conv.id for conv in launched] == ["conv_prev"]
-    assert [run["status"] for run in store.runs] == ["succeeded"]
 
 
 @pytest.mark.asyncio
@@ -3494,7 +3484,6 @@ async def test_continue_never_replaces_an_unusable_session(
                 terminal_launch_args=["--dangerously-bypass-approvals-and-sandbox"]
             ),
         ),
-        (None, _continued_session(terminal_launch_args=["--permission-mode=bypassPermissions"])),
     ],
 )
 async def test_continue_accepts_a_session_whose_mode_skips_approval(
@@ -4912,6 +4901,24 @@ def test_session_approval_skipping_mode(
     conv = SimpleNamespace(labels=labels, terminal_launch_args=launch_args)
 
     assert fire_mod.session_approval_skipping_mode(conv) == expected
+
+
+@pytest.mark.parametrize(
+    ("launch_args", "expected"),
+    [
+        (["--permission-mode=bypassPermissions"], True),
+        (["--permission-mode=dontAsk"], True),
+        (["--ask-for-approval=never"], True),
+        (["-a", "never"], False),
+        (["--ask-for-approval", "never", "--ask-for-approval", "on-request", "-a", "never"], True),
+        (["--permission-mode=auto"], False),
+        (["--append-system-prompt=--dangerously-skip-permissions"], False),
+    ],
+)
+def test_launch_args_skip_approval_reads_permission_spellings(
+    launch_args: list[str], expected: bool
+) -> None:
+    assert fire_mod.launch_args_skip_approval(launch_args) is expected
 
 
 def test_session_approval_skipping_mode_never_misses_main() -> None:
