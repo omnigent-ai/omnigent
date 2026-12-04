@@ -53,6 +53,7 @@ function serve({
   failRefresh = false,
   unlinkMissing = false,
   unlinkFails = false,
+  repairFails = false,
   settingsFails = false,
   pages,
   holdLink,
@@ -67,6 +68,7 @@ function serve({
   failRefresh?: boolean;
   unlinkMissing?: boolean;
   unlinkFails?: boolean;
+  repairFails?: boolean;
   settingsFails?: boolean;
   pages?: Link[][];
   holdLink?: Promise<void>;
@@ -145,9 +147,16 @@ function serve({
         return json(created, 201);
       }
       if (url.pathname.endsWith("/repair") && method === "POST") {
+        if (repairFails)
+          return json({ error: { code: "conflict", message: "Repair unavailable" } }, 409);
         const id = url.pathname.slice(LINKS.length + 1, -"/repair".length);
         links = links.map((link) =>
-          link.id === id ? { ...link, manager_state: "lead_not_started" } : link,
+          link.id === id
+            ? {
+                ...link,
+                manager_state: link.manager_state === "paused" ? "paused" : "lead_not_started",
+              }
+            : link,
         );
         return json(links.find((link) => link.id === id));
       }
@@ -511,7 +520,14 @@ describe("Slack manager states", () => {
     expect(await screen.findByText(label)).toBeInTheDocument();
     if (state === "paused" || state === "needs_repair") {
       fireEvent.click(screen.getByRole("button", { name: "Repair #demo" }));
-      expect(await screen.findByText("Lead not started")).toBeInTheDocument();
+      await waitFor(() =>
+        expect(
+          requests.filter((request) => request.method === "GET" && request.path.startsWith(LINKS)),
+        ).toHaveLength(2),
+      );
+      expect(
+        await screen.findByText(state === "paused" ? "Paused" : "Lead not started"),
+      ).toBeInTheDocument();
       expect(requests.filter((r) => r.method === "POST")).toEqual([
         { method: "POST", path: `${LINKS}/link_state/repair`, body: {} },
       ]);
@@ -532,4 +548,20 @@ it("keeps link and unlink without offering repair on an older server", async () 
   await screen.findByText("No Slack channels linked.");
   expect(requests.filter((request) => request.method === "DELETE")).toHaveLength(1);
   expect(requests.some((request) => request.path.endsWith("/repair"))).toBe(false);
+});
+
+it("shows a failed repair and preserves the linked row", async () => {
+  const current = {
+    ...slackLink("link_failed", "C0FAILED", "repair-failed"),
+    manager_state: "needs_repair" as const,
+  };
+  const requests = serve({ initial: [current], repairFails: true });
+  renderSettings();
+  await screen.findByText("#repair-failed");
+  fireEvent.click(screen.getByRole("button", { name: "Repair #repair-failed" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Repair unavailable");
+  expect(screen.getByText("#repair-failed")).toBeInTheDocument();
+  expect(screen.getByText("Needs repair")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Repair #repair-failed" })).toBeEnabled();
+  expect(requests.filter((request) => request.method === "DELETE")).toHaveLength(0);
 });

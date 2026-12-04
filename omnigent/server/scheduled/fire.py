@@ -2631,8 +2631,12 @@ async def _grant_default_public(deps: FireDeps, task: ScheduledTask, conversatio
     """
     if deps.permission_store is None or deps.app_state is None:
         return
+    from omnigent.factory.slack_trigger import factory_target
     from omnigent.server.sharing_settings import new_session_starts_public
 
+    # Slack managers may read private channels before their first delivery.
+    if factory_target(task.prompt) is not None:
+        return
     managed = is_managed_run_session(task, task.host_id, deps.host_registry)
     if not new_session_starts_public(deps.app_state, managed=managed, workspace=task.workspace):
         return

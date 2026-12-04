@@ -6,8 +6,6 @@ side of the association stops delivery until the owner associates it again.
 
 from __future__ import annotations
 
-import json
-import re
 from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError
@@ -18,43 +16,14 @@ from omnigent.factory.session_messaging import (
     MANAGER_TARGET_LABEL,
     ForwardingDestination,
 )
-from omnigent.factory.ticket_store import parse_id
+from omnigent.factory.slack_trigger import factory_target
+from omnigent.factory.slack_trigger import trigger_config as trigger_config
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
-
-_HEADER = re.compile(r"^<!-- omnigent-trigger v1 ([^\n]*) -->\n")
-
-
-def trigger_config(prompt: str) -> dict | None:
-    """Read a Slack trigger header without trusting any of its fields."""
-    match = _HEADER.match(prompt)
-    if match is None:
-        return None
-    try:
-        config = json.loads(match[1])
-    except (ValueError, TypeError):
-        return None
-    return config if isinstance(config, dict) and config.get("source") == "slack" else None
-
-
-def factory_target(prompt: str) -> tuple[str, str] | None:
-    """Read the project and binding ids from the persisted trigger configuration."""
-    config = trigger_config(prompt)
-    if config is None:
-        return None
-    target = config.get("factoryTarget")
-    if not isinstance(target, dict):
-        return None
-    project, binding = target.get("projectId"), target.get("bindingId")
-    if not isinstance(project, str) or not isinstance(binding, str):
-        return None
-    if parse_id(project) != project or parse_id(binding) != binding:
-        return None
-    return project, binding
 
 
 def project_router(factory: FactoryRuntime, project: Project) -> ProjectIdentity | None:
@@ -135,7 +104,13 @@ def forwarding_destination(
     from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
     from omnigent.server.session_orchestration import require_owned_session
 
-    if not matches(task, project.id, {**binding, "id": binding_id}):
+    if not matches(
+        task,
+        project.id,
+        {**binding, "id": binding_id},
+        allow_channel_name=marked is not None
+        and binding.get("created_manager_task_id") != task.id,
+    ):
         refuse()
     conversations = factory.conversation_store
     if conversations is None:

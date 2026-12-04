@@ -413,7 +413,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             actor=caller.user_id,
         )
         # Repeating a successful link never overwrites edits in Automations.
-        if not found.get("manager_task_id"):
+        tasks = request.app.state.factory.slack_manager_tasks()
+        saved_task = (
+            await asyncio.to_thread(tasks.get, found["manager_task_id"])
+            if tasks is not None and found.get("manager_task_id")
+            else None
+        )
+        if saved_task is None:
             found = await asyncio.to_thread(
                 ensure_manager, request.app.state.factory, caller.project, found["id"], agent_id
             )

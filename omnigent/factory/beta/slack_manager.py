@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.exc import IntegrityError
@@ -95,19 +96,32 @@ def manager_configuration(project_id: str, binding_id: str, channel_id: str) -> 
     }
 
 
-def matches(task: ScheduledTask, project_id: str, binding: dict[str, Any]) -> bool:
-    """Whether a saved task still watches exactly the channel this binding holds."""
+def matches(
+    task: ScheduledTask,
+    project_id: str,
+    binding: dict[str, Any],
+    *,
+    allow_channel_name: bool = False,
+) -> bool:
+    """Check the binding's channel, allowing names only for older manual associations."""
     config = trigger_config(task.prompt)
     return (
         factory_target(task.prompt) == (project_id, binding["id"])
         and config is not None
-        and config.get("scope") == binding["channel_id"]
+        and (
+            config.get("scope") == binding["channel_id"]
+            or (
+                allow_channel_name
+                and isinstance(config.get("scope"), str)
+                and re.fullmatch(r"#?[a-z0-9][a-z0-9_-]{0,79}", config["scope"]) is not None
+            )
+        )
         and config.get("scopeOperator") in (None, "is", "in")
         and config.get("event") == "posted"
         and task.kind == "automation"
         and task.session_mode == "continue"
         and task.project_id is None
-        and task.state != "deleted"
+        and task.state not in ("deleted", "completed")
     )
 
 
@@ -119,31 +133,62 @@ def manager_state(factory: FactoryRuntime, project: Project, binding: dict[str, 
         if tasks and binding.get("manager_task_id")
         else None
     )
-    if (
-        task is None
-        or task.user_id != project.user_id
-        or not matches(task, project.id, binding)
-        or has_scheduled_task_grants(factory.slack_manager_permissions, task.id)
-    ):
+    if task is None or task.user_id != project.user_id:
+        return "needs_repair"
+    scope_matches = matches(task, project.id, binding)
+    if not scope_matches:
+        # Only an existing manual association may retain a channel name.
+        saved = factory.beta.get_doc(project.id, BINDING_KIND, binding["id"])
+        scope_matches = (
+            saved is not None
+            and saved.payload.get("created_manager_task_id") != task.id
+            and matches(task, project.id, binding, allow_channel_name=True)
+        )
+    if not scope_matches or has_scheduled_task_grants(factory.slack_manager_permissions, task.id):
         return "needs_repair"
     if task.state == "paused":
         return "paused"
-    if task.session_id is not None:
-        from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
-
-        conversations = factory.conversation_store
-        source = conversations.get_conversation(task.session_id) if conversations else None
-        if (
-            source is None
-            or source.archived
-            or source.project_id is not None
-            or source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) != task.id
-        ):
-            return "needs_repair"
+    if task.session_id is not None and _usable_manager_session(factory, task) is None:
+        return "needs_repair"
     router = project_router(factory, project)
     if router is None or factory.live_identity_session(project, router) is None:
         return "lead_not_started"
     return "active"
+
+
+def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
+    """Keep only an owner's unshared continuation session with the expected agent and origin."""
+    from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
+
+    conversations = factory.conversation_store
+    source = (
+        conversations.get_conversation(task.session_id)
+        if conversations and task.session_id
+        else None
+    )
+    if (
+        source is None
+        or source.archived
+        or source.project_id is not None
+        or source.parent_conversation_id is not None
+        or source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) != task.id
+        or source.agent_id != task.agent_id
+    ):
+        return None
+    permissions = factory.slack_manager_permissions
+    if permissions is None:
+        return source.id if task.user_id is None else None
+    owner = task.user_id or RESERVED_USER_LOCAL
+    grants, after = permissions.list_direct_for_session(source.id, limit=2)
+    if (
+        after is not None
+        or len(grants) != 1
+        or grants[0].user_id != owner
+        or grants[0].level != LEVEL_OWNER
+    ):
+        return None
+    return source.id
 
 
 def stop_manager(
@@ -193,6 +238,7 @@ def _ensure_manager(
     binding = _link_json(binding_id, payload)
     task_id = payload.get("manager_task_id")
     task = tasks.get(task_id) if task_id else None
+    session_id = _usable_manager_session(factory, task) if task is not None else None
     if task and task.state != "deleted":
         stop_manager(
             tasks, project.id, {**payload, "created_manager_task_id": None}, actor=project.user_id
@@ -254,10 +300,11 @@ def _ensure_manager(
         tasks.update(
             task_id,
             prompt=configuration["prompt"],
-            agent_id=agent_id,
-            state="active",
+            rrule=configuration["rrule"] if task.state == "completed" else task.rrule,
+            agent_id=task.agent_id if session_id is not None else agent_id,
+            state="paused" if task.state == "paused" else "active",
             session_mode=configuration["session_mode"],
-            session_id=None,
+            session_id=session_id,
             project_id=None,
             guard=lambda current: _require_owner(current, project.user_id),
         )

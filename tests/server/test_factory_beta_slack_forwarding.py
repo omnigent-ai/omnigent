@@ -693,3 +693,16 @@ async def test_manual_association_stops_displaced_automatic_manager(
         task = env.tasks.get(automatic_id)
         assert task is None or task.state == "deleted"
         assert env.tasks.get(env.task_id).state == "paused"
+
+
+@pytest.mark.asyncio
+async def test_an_existing_name_scoped_manager_keeps_forwarding(manager: Any) -> None:
+    env = manager
+    task = env.tasks.get(env.task_id)
+    env.tasks.update(
+        env.task_id,
+        prompt=task.prompt.replace('"scope": "C0FORWARD"', '"scope": "#project-updates"'),
+    )
+    source = env.conversations.get_conversation(env.source)
+    assert source.labels[forwarding.MANAGER_TARGET_LABEL] == f"{env.project}:{env.binding}"
+    assert _context(env) is not None

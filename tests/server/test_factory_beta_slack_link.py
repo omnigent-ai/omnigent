@@ -494,7 +494,9 @@ async def test_link_provisions_one_private_continuing_manager(make: Any, durable
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("drift", ["paused", "scope", "deleted", "new-mode", "missing-session"])
+@pytest.mark.parametrize(
+    "drift", ["paused", "scope", "deleted", "completed", "new-mode", "missing-session"]
+)
 async def test_manager_drift_is_visible_and_repairable(make: Any, drift: str) -> None:
     from omnigent.factory.beta.slack_forwarding import factory_target
 
@@ -504,6 +506,10 @@ async def test_manager_drift_is_visible_and_repairable(make: Any, drift: str) ->
     task_id = binding["manager_task_id"]
     if drift == "deleted":
         tasks.delete(task_id)
+    elif drift == "completed":
+        tasks.update(task_id, rrule="FREQ=HOURLY;UNTIL=20000101T000000Z")
+        assert tasks.complete_schedule(tasks.get(task_id))
+        assert tasks.get(task_id).state == "completed"
     elif drift == "scope":
         task = tasks.get(task_id)
         tasks.update(task_id, prompt=task.prompt.replace(CHANNEL, "C0OTHER"))
@@ -512,16 +518,31 @@ async def test_manager_drift_is_visible_and_repairable(make: Any, drift: str) ->
     elif drift == "missing-session":
         tasks.update(task_id, session_id=uuid.uuid4().hex)
     else:
-        tasks.update(task_id, state="paused")
+        from omnigent.server.auth import LEVEL_OWNER
+        from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
+
+        source_id = app.state.factory.conversation_store.create_conversation(
+            agent_id=tasks.get(task_id).agent_id,
+            labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: task_id},
+        ).id
+        app.state.permission_store.grant(ALICE, source_id, LEVEL_OWNER)
+        tasks.update(task_id, state="paused", session_id=source_id)
     visible = (await client.get(_links(project))).json()["data"][0]
     assert visible["manager_state"] == ("paused" if drift == "paused" else "needs_repair")
     repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
     assert repaired.status_code == 200, repaired.text
-    assert repaired.json()["manager_state"] == "lead_not_started"
+    assert repaired.json()["manager_state"] == (
+        "paused" if drift == "paused" else "lead_not_started"
+    )
     task = tasks.get(repaired.json()["manager_task_id"])
-    assert task.state == "active" and task.session_mode == "continue"
+    assert task.state == ("paused" if drift == "paused" else "active")
+    assert task.session_mode == "continue"
+    if drift == "paused":
+        assert task.session_id == source_id
     assert factory_target(task.prompt) == (project, binding["id"])
     assert CHANNEL in task.prompt
+    if drift == "completed":
+        assert task.rrule == "FREQ=MINUTELY;INTERVAL=60"
 
 
 @pytest.mark.asyncio
@@ -555,7 +576,7 @@ async def test_unlink_stops_before_removing_and_failed_stop_keeps_both(
 
 @pytest.mark.asyncio
 async def test_deleted_project_sweep_stops_manager_before_discarding_link(
-    make: Any, db_uri: str
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.factory.beta.slack_manager import stop_deleted_project_managers
     from omnigent.factory.beta.workers import run_sweep
@@ -563,6 +584,21 @@ async def test_deleted_project_sweep_stops_manager_before_discarding_link(
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
     assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=ALICE)
+    tasks = app.state.scheduled_task_store
+    delete = tasks.delete
+    stopped: list[str] = []
+
+    def stop_while_bound(task_id: str, **kwargs: Any) -> bool:
+        assert (
+            app.state.factory.beta.get_doc_after_gate(
+                project, slack_link.BINDING_KIND, binding["id"]
+            )
+            is not None
+        )
+        stopped.append(task_id)
+        return delete(task_id, **kwargs)
+
+    monkeypatch.setattr(tasks, "delete", stop_while_bound)
     run_sweep(
         app.state.factory.beta,
         holder="slack-manager-test",
@@ -570,6 +606,7 @@ async def test_deleted_project_sweep_stops_manager_before_discarding_link(
             app.state.factory, project_id
         ),
     )
+    assert stopped == [binding["manager_task_id"]]
     task = app.state.scheduled_task_store.get(binding["manager_task_id"])
     assert task is None or task.state == "deleted"
     assert (
@@ -683,3 +720,28 @@ async def test_unlink_recovers_an_abandoned_manager_operation_after_ten_minutes(
     assert store.get_doc(project, slack_link.BINDING_KIND, binding["id"]) is None
     task = tasks.get(binding["manager_task_id"])
     assert task is None or task.state == "deleted"
+
+
+@pytest.mark.asyncio
+async def test_link_retries_a_failed_initial_manager_creation(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    tasks = app.state.scheduled_task_store
+    create = tasks.create
+    attempted: list[str] = []
+
+    def fail_once(task_id: str, *args: Any, **kwargs: Any) -> Any:
+        attempted.append(task_id)
+        if len(attempted) == 1:
+            raise OmnigentError("Try linking again", code=ErrorCode.CONFLICT)
+        return create(task_id, *args, **kwargs)
+
+    monkeypatch.setattr(tasks, "create", fail_once)
+    assert (await _link(client, project)).status_code == 409
+    retried = await _link(client, project)
+    assert retried.status_code == 200, retried.text
+    assert attempted == [retried.json()["manager_task_id"]] * 2
+    assert retried.json()["manager_state"] == "lead_not_started"
+    assert len(tasks.list(owner_user_id=ALICE)) == 1
+    assert len((await client.get(_links(project))).json()["data"]) == 1

@@ -1,0 +1,38 @@
+"""Parse the saved Slack trigger without loading Factory's beta stores."""
+
+from __future__ import annotations
+
+import json
+import re
+
+from omnigent.factory.ticket_store import parse_id
+
+_HEADER = re.compile(r"^<!-- omnigent-trigger v1 ([^\n]*) -->\n")
+
+
+def trigger_config(prompt: str) -> dict | None:
+    """Read a Slack trigger header without trusting any of its fields."""
+    match = _HEADER.match(prompt)
+    if match is None:
+        return None
+    try:
+        config = json.loads(match[1])
+    except (ValueError, TypeError):
+        return None
+    return config if isinstance(config, dict) and config.get("source") == "slack" else None
+
+
+def factory_target(prompt: str) -> tuple[str, str] | None:
+    """Read the project and binding ids from the persisted trigger configuration."""
+    config = trigger_config(prompt)
+    if config is None:
+        return None
+    target = config.get("factoryTarget")
+    if not isinstance(target, dict):
+        return None
+    project, binding = target.get("projectId"), target.get("bindingId")
+    if not isinstance(project, str) or not isinstance(binding, str):
+        return None
+    if parse_id(project) != project or parse_id(binding) != binding:
+        return None
+    return project, binding
