@@ -36,6 +36,8 @@ export interface StageEdit {
 /** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
 export interface FactorySettings {
   enabled: boolean;
+  /** Older servers omit this: beta views must wait for explicit availability. */
+  beta_available?: boolean;
   mandate: string;
   stages: { stages: FactoryStage[] };
   /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
@@ -64,6 +66,17 @@ export function ticketGroupings(settings: FactorySettings): TicketGroup[] {
   if (settings.ticket_filters !== true) return [];
   const exact = settings.ticket_filter_groups ?? [];
   return TICKET_GROUPS.filter((group) => exact.includes(group));
+}
+
+/** Approximate project spend, in integer millionths of a US dollar, by UTC epoch day. */
+export interface FactorySpend {
+  unit: "micro_usd";
+  first_day: number;
+  last_day: number;
+  by_day: { day: number; micros: number }[];
+  total_micros: number;
+  approximate: boolean;
+  approximation_reasons: string[];
 }
 
 export interface TicketLabel {
@@ -191,6 +204,7 @@ export interface TicketEdit {
 export const factoryKeys = {
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
+  spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
@@ -248,6 +262,10 @@ function send<T>(path: string, method: string, body: unknown): Promise<T> {
 
 export function getFactorySettings(projectId: string): Promise<FactorySettings> {
   return request(projectPath(projectId, "/factory"));
+}
+
+export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
+  return request(projectPath(projectId, `/factory/beta/spend${query({ days })}`));
 }
 
 export function getTicketSummary(projectId: string): Promise<{ stages: StageCount[] }> {
