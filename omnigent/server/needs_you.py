@@ -306,11 +306,17 @@ def _params(event: Mapping[str, Any]) -> Mapping[str, Any]:
     return params if isinstance(params, dict) else {}
 
 
-def _holding_session(session_id: str, event: Mapping[str, Any]) -> str:
-    """The session that parks a prompt. A mirror on an ancestor names its child."""
+def _is_own_entry(session_id: str, event: Mapping[str, Any]) -> bool:
+    """Whether *session_id* holds this prompt itself, rather than mirroring another's.
+
+    A runner sets ``target_session_id``, so it is never trusted to name another
+    session: an entry naming one is a mirror or a forgery and is skipped. The
+    server mirrors a child's prompt only while the child's own entry exists, so the
+    child is still listed once.
+    """
     params = event.get("params")
     target = params.get("target_session_id") if isinstance(params, dict) else None
-    return target if isinstance(target, str) and target else session_id
+    return target is None or target == "" or target == session_id
 
 
 def _chunks(ids: Sequence[str]) -> Iterator[list[str]]:
@@ -340,7 +346,8 @@ def read_session_prompts(inputs: NeedsYouInputs) -> SourceRead:
     prompts = outstanding_for(pending[:PENDING_SESSIONS_MAX])
     if not prompts:
         return SourceRead(complete=complete)
-    holders = sorted({_holding_session(session_id, event) for session_id, _, event, _ in prompts})
+    prompts = [prompt for prompt in prompts if _is_own_entry(prompt[0], prompt[2])]
+    holders = sorted({session_id for session_id, _, _, _ in prompts})
     owners = _looked_up(
         holders,
         lambda ids: inputs.conversation_store.get_session_owners(ids, owner_only=True),
@@ -352,7 +359,7 @@ def read_session_prompts(inputs: NeedsYouInputs) -> SourceRead:
     )
     earliest: dict[tuple[str, str], tuple[Mapping[str, Any], int]] = {}
     for session_id, elicitation_id, event, raised_at in prompts:
-        holder = _holding_session(session_id, event)
+        holder = session_id
         conversation = conversations.get(holder)
         if conversation is None or conversation.archived:
             continue
