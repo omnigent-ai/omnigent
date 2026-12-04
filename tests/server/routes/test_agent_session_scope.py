@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
@@ -18,7 +19,7 @@ from fastapi import FastAPI
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import LEVEL_OWNER
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.routes import _agent_origin
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -36,6 +37,22 @@ def _set_factory(app: FastAPI, enabled: bool) -> None:
     app.state.feature_flags = resolve_feature_flags(
         {"OMNIGENT_FEATURES": "factory" if enabled else ""}
     )
+
+
+@dataclass(frozen=True)
+class _CallerFactoryOffFlags(FeatureFlags):
+    deployment_enabled: bool = True
+
+    def enabled(self, feature: Feature) -> bool:
+        return feature is not Feature.FACTORY and super().enabled(feature)
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        return self.enabled(feature)
+
+    def may_be_enabled(self, feature: Feature) -> bool:
+        if feature is Feature.FACTORY and not self.deployment_enabled:
+            return False
+        return super().may_be_enabled(feature)
 
 
 async def _project_id(client: httpx.AsyncClient, name: str) -> str:
@@ -81,13 +98,23 @@ def _listed(response: httpx.Response) -> set[str]:
     return {row["id"] for row in response.json()["data"]}
 
 
+@pytest.mark.parametrize("caller_factory", [True, False], ids=["static", "caller_off"])
 async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_unfiled_sessions(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    caller_factory: bool,
 ) -> None:
     _set_factory(multi_user_app, True)
+    if not caller_factory:
+        multi_user_app.state.feature_flags = _CallerFactoryOffFlags(
+            enabled_features=multi_user_app.state.feature_flags.enabled_features
+        )
+    flags = multi_user_app.state.feature_flags
+    assert flags.enabled(Feature.FACTORY) is caller_factory
+    assert flags.enabled_for(Feature.FACTORY, ALICE) is caller_factory
+    assert flags.may_be_enabled(Feature.FACTORY)
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
     agent = alice["agent"]
@@ -487,13 +514,20 @@ async def test_with_factory_on_an_unverified_agent_call_reaches_only_unfiled_ses
     assert not {alice["other_session"], alice["own_session"]} & seen
 
 
+@pytest.mark.parametrize("per_user", [False, True], ids=["static", "per_user"])
 async def test_with_factory_off_an_agent_reaches_what_its_person_does_and_no_scope_query_runs(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    per_user: bool,
 ) -> None:
     _set_factory(multi_user_app, False)
+    if per_user:
+        multi_user_app.state.feature_flags = _CallerFactoryOffFlags(
+            enabled_features=multi_user_app.state.feature_flags.enabled_features,
+            deployment_enabled=False,
+        )
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
 
