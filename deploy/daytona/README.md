@@ -171,9 +171,12 @@ workspace. The server pushes the idle timer back every 10 minutes
 (`OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S`) while the agent works and until
 the runner's idle timeout runs out (`runner.idle_timeout_s` in
 `sandbox.host_config`, one hour by default), so the value must be at
-least twice that interval: 20 minutes by default. A changed value applies
-to new sandboxes; `0` or unset keeps idle auto-stop disabled and also
-turns it off on running sandboxes at their next keepalive.
+least twice that interval: 20 minutes by default. New sandboxes use the
+configured value. Existing sandboxes keep their timer unless a slower
+keepalive cadence raises that minimum above an existing positive timer.
+The next keepalive then extends it to the new minimum. Setting
+`auto_stop_minutes` to `0` or leaving it unset disables idle auto-stop
+on running sandboxes at their next keepalive.
 
 `auto_delete_interval` makes Daytona delete a sandbox that has stayed
 stopped for that many minutes (`0` deletes on stop). It does not stop a

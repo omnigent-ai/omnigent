@@ -2011,6 +2011,8 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
         )
         token_ttl_s = MODAL_MANAGED_TOKEN_TTL_S
     elif provider == "daytona":
+        from omnigent.onboarding.sandboxes.daytona import minimum_auto_stop_minutes
+
         section = _parse_provider_section(raw, "daytona")
         if section is not None:
             _reject_unknown_keys(
@@ -2027,8 +2029,7 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
                 "sandbox.daytona",
             )
         auto_stop_minutes = _parse_provider_nonnegative_int(raw, "daytona", "auto_stop_minutes")
-        # The keepalive must land before the idle stop, or a working sandbox stops mid-run.
-        min_auto_stop_minutes = math.ceil(2 * resolve_managed_keepalive_interval_s("daytona") / 60)
+        min_auto_stop_minutes = minimum_auto_stop_minutes()
         if auto_stop_minutes and auto_stop_minutes < min_auto_stop_minutes:
             raise ValueError(
                 "server config 'sandbox.daytona.auto_stop_minutes' must be 0 (disabled) or at "

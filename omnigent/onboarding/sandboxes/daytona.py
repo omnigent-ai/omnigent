@@ -43,6 +43,7 @@ Platform notes that shape this launcher:
 
 from __future__ import annotations
 
+import math
 import os
 import time
 import uuid
@@ -58,6 +59,7 @@ from omnigent.onboarding.sandboxes.base import (
     SandboxGoneError,
     SandboxLauncher,
     host_image_wheel_install_command,
+    resolve_managed_keepalive_interval_s,
 )
 from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 
@@ -126,6 +128,11 @@ _AUTO_STOP_DISABLED: int = 0
 # teardown callers.
 _TERMINATE_CONFLICT_RETRIES: int = 3
 _TERMINATE_CONFLICT_BACKOFF_S: float = 2.0
+
+
+def minimum_auto_stop_minutes() -> int:
+    """Return twice the managed keepalive interval, rounded up to whole minutes."""
+    return math.ceil(2 * resolve_managed_keepalive_interval_s("daytona") / 60)
 
 
 def _ensure_sdk() -> None:
@@ -318,12 +325,13 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             self._client = daytona.Daytona()
         return self._client
 
-    def _resolve(self, sandbox_id: str) -> DaytonaSandbox:
+    def _resolve(self, sandbox_id: str, *, refresh: bool = False) -> DaytonaSandbox:
         """
         Return the cached handle for *sandbox_id*, looking it up on
         first use.
 
         :param sandbox_id: Daytona sandbox id (a UUID string).
+        :param refresh: Fetch the current provider settings even for a cached handle.
         :returns: The sandbox handle.
         :raises click.ClickException: When the SDK is not installed or
             the sandbox does not exist.
@@ -333,7 +341,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         # install hint rather than a raw ImportError.
         _ensure_sdk()
         handle = self._sandboxes.get(sandbox_id)
-        if handle is None:
+        if handle is None or refresh:
             import daytona
 
             try:
@@ -623,16 +631,21 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         """
         # _resolve runs first and owns the missing-SDK preflight, so the
         # function-local import below can only succeed.
-        handle = self._resolve(sandbox_id)
+        handle = self._resolve(sandbox_id, refresh=bool(self._auto_stop_minutes))
         import daytona
 
         if self._auto_stop_minutes:
             try:
                 handle.refresh_activity()
+                # A longer keepalive cadence can outgrow a previously safe timer.
+                interval = handle.auto_stop_interval
+                floor = min(self._auto_stop_minutes, minimum_auto_stop_minutes())
+                if interval is not None and 0 < interval < floor:
+                    handle.set_autostop_interval(floor)
             except daytona.DaytonaError as exc:
                 ui.console.print(
-                    f"  → warning: could not refresh activity on '{sandbox_id}' ({exc}); "
-                    f"the sandbox may stop after {self._auto_stop_minutes} idle minutes.",
+                    f"  → warning: could not keep sandbox '{sandbox_id}' alive ({exc}); "
+                    "the sandbox may stop before the next keepalive.",
                     style="omni.warning",
                     markup=False,
                 )
