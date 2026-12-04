@@ -34,8 +34,9 @@ A page can override any token in its own `:root` rule. Keep the contrast rules b
 | `--omni-font`, `--omni-ui-font-size` | Font family and base size (used by `.omni-page`) | not text |
 | `--omni-scheme` | `light` or `dark`; sets `color-scheme` for `.omni-page` | not text |
 
-Every text and surface pair in the table meets WCAG AA (4.5:1 for text, 3:1 for edges) in both
-schemes. Pairs outside it, such as muted text on an inset or hover surface, may fail.
+In the default palette, every text and surface pair in the table meets WCAG AA (4.5:1 for text, 3:1 for
+edges) in both schemes. Other built-in palettes use their own colours, and some pairs fall below AA in
+them, such as danger text or secondary text on a surface. Check the pair if a page relies on it.
 
 ## Components
 

@@ -15,7 +15,9 @@ import {
   SpaceFrame,
   buildSpaceFrameDocument,
   buildSpaceHostDocument,
+  currentSpaceTheme,
   selectionPopupPosition,
+  watchSpaceTheme,
 } from "./SpaceFrame";
 import type { Space, SpaceContent } from "../api/spaceApi";
 import {
@@ -23,7 +25,12 @@ import {
   SPACE_HELLO_MESSAGE_TYPE,
   SPACE_LEAVING_MESSAGE_TYPE,
 } from "../sdk/spaceProtocol";
-import { setOmnigentHostConfig, type SpaceFrameHostProps } from "@/lib/host";
+import {
+  setEmbedRoot,
+  setEmbedScopeRoot,
+  setOmnigentHostConfig,
+  type SpaceFrameHostProps,
+} from "@/lib/host";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import { SPACES_INFO } from "../ui/testUtils";
@@ -1480,5 +1487,33 @@ describe("SpaceFrame", () => {
         expect.stringContaining("702 weekly signups"),
       ]);
     });
+  });
+});
+
+describe("app theme in an embedded app", () => {
+  afterEach(() => {
+    setEmbedRoot(null);
+    setEmbedScopeRoot(null);
+    document.body.replaceChildren();
+  });
+
+  it("reads the values and the scheme from the embedded roots, and reports a later change there", async () => {
+    const scope = document.createElement("div");
+    const inner = document.createElement("div");
+    scope.append(inner);
+    document.body.append(scope);
+    setEmbedScopeRoot(scope);
+    setEmbedRoot(inner);
+    inner.style.setProperty("--background", "#0e0b19");
+
+    expect(currentSpaceTheme().colorScheme).toBe("light");
+    expect(currentSpaceTheme().tokens["--omni-bg"]).toBe("#0e0b19");
+
+    const schemes: string[] = [];
+    const stop = watchSpaceTheme(() => schemes.push(currentSpaceTheme().colorScheme));
+    inner.classList.add("dark");
+    await waitFor(() => expect(schemes).toEqual(["dark"]));
+    expect(currentSpaceTheme().colorScheme).toBe("dark");
+    stop();
   });
 });

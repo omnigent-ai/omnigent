@@ -25,7 +25,7 @@ import { useAutomationsEnabled, type Conversation } from "@/hooks/useConversatio
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/basePath";
-import { getOmnigentSpaceFrame } from "@/lib/host";
+import { getOmnigentSpaceFrame, getThemeRoots } from "@/lib/host";
 import { collectInboxItems, type InboxItem } from "@/lib/inbox";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { randomUUID } from "@/lib/randomUUID";
@@ -134,13 +134,34 @@ export function buildSpaceFrameDocument(html: string, bootstrapScript: string): 
   return `${doctype}<meta http-equiv="Content-Security-Policy" content="${policy}"><meta http-equiv="x-dns-prefetch-control" content="off"><style id="omni-kit">${SPACE_DESIGN_KIT_CSS}</style><style id="omni-theme"></style><script>${bootstrapScript}</script>\n${body}`;
 }
 
-/** The app's current look, read from its document. */
-function currentSpaceTheme(): SpaceTheme {
+/**
+ * The app's current look. An embedded app puts its theme on scoped roots rather than on the
+ * document, so the innermost root holds the values and the scheme may be on either root.
+ */
+export function currentSpaceTheme(): SpaceTheme {
+  const roots = getThemeRoots();
+  const root = roots[roots.length - 1] ?? document.documentElement;
+  // The document's own size is fixed for the layout grid; the app's text size lives on the body.
+  const text = root === document.documentElement ? document.body : root;
   return readSpaceTheme({
-    root: document.documentElement,
-    body: document.body,
+    root,
+    dark: roots.some((candidate) => candidate.classList.contains("dark")),
+    text,
     computed: (element) => getComputedStyle(element as Element),
   });
+}
+
+/** Calls `onChange` when a theme root or the document's own look changes. Returns a stop function. */
+export function watchSpaceTheme(onChange: () => void): () => void {
+  const observer = new MutationObserver(onChange);
+  const targets = new Set<Element>([document.documentElement, ...getThemeRoots()]);
+  for (const target of targets) {
+    observer.observe(target, {
+      attributes: true,
+      attributeFilter: ["class", "data-theme", "style"],
+    });
+  }
+  return () => observer.disconnect();
 }
 
 /**
@@ -418,14 +439,7 @@ export function SpaceFrame({
   latestRef.current = { app, content, onRevisionChanged, colorScheme, sessionId };
 
   // A change of the app's scheme or palette reaches the frame live, without reloading it.
-  useEffect(() => {
-    const observer = new MutationObserver(() => bridgeRef.current?.setTheme(currentSpaceTheme()));
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["class", "data-theme", "style"],
-    });
-    return () => observer.disconnect();
-  }, []);
+  useEffect(() => watchSpaceTheme(() => bridgeRef.current?.setTheme(currentSpaceTheme())), []);
   useEffect(() => {
     bridgeRef.current?.setTheme(currentSpaceTheme());
   }, [colorScheme]);

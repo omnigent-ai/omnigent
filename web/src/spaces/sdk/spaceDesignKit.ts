@@ -418,10 +418,15 @@ export const SPACE_KIT_CONTRAST_PAIRS: readonly {
   { text: "--omni-ring", background: "--omni-surface", minimum: 3 },
 ];
 
-/** The app's document as the host reads it. `computed` is `getComputedStyle`. */
+/**
+ * The app's theme as the host reads it. `root` holds the tokens' values (the innermost theme root),
+ * `dark` is the app's scheme, and `text` is the element the app's text inherits its size and font from.
+ * `computed` is `getComputedStyle`.
+ */
 export interface SpaceThemeSource {
-  root: { classList: { contains: (className: string) => boolean } };
-  body: unknown;
+  root: unknown;
+  dark: boolean;
+  text: unknown;
   computed: (element: unknown) => {
     getPropertyValue: (name: string) => string;
     fontSize: string;
@@ -435,15 +440,13 @@ export interface SpaceThemeSource {
  */
 export function readSpaceTheme(source: SpaceThemeSource): SpaceTheme {
   const rootStyle = source.computed(source.root);
+  const textStyle = source.computed(source.text);
   const tokens: Record<string, string> = {};
   for (const [token, appVariable] of Object.entries(SPACE_THEME_TOKEN_SOURCES)) {
     const value = rootStyle.getPropertyValue(appVariable).trim();
     if (value !== "") tokens[token] = value;
   }
-  tokens["--omni-font"] = source.computed(source.body).fontFamily.trim();
-  tokens["--omni-ui-font-size"] = rootStyle.fontSize.trim();
-  return {
-    colorScheme: source.root.classList.contains("dark") ? "dark" : "light",
-    tokens,
-  };
+  tokens["--omni-font"] = textStyle.fontFamily.trim();
+  tokens["--omni-ui-font-size"] = textStyle.fontSize.trim();
+  return { colorScheme: source.dark ? "dark" : "light", tokens };
 }

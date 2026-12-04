@@ -2530,6 +2530,18 @@ describe("space design theme", () => {
     expect(client.ui.colorScheme).toBe("light");
   });
 
+  it("keeps the scheme the host resolved at connect, even when the theme's root disagrees", async () => {
+    const { document, style } = themeDocument();
+    const runtime = loadRuntime({ document });
+    const { client } = await connected(runtime, {
+      ...CONTEXT,
+      colorScheme: "dark",
+      theme: { colorScheme: "light", tokens: { "--omni-bg": "#ffffff" } },
+    });
+    expect(client.ui.colorScheme).toBe("dark");
+    expect(style.textContent).toContain("--omni-scheme:light;");
+  });
+
   it("follows a theme change the host sends after connecting", async () => {
     const { document, style } = themeDocument();
     const runtime = loadRuntime({ document });

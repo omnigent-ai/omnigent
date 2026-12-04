@@ -138,7 +138,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   }
 
   // The token values sit in a stylesheet before the page's own styles, so a page's :root rule wins.
-  function applyTheme(theme) {
+  // A live change also updates client.ui.colorScheme; the connect-time scheme is the host's own.
+  function applyTheme(theme, changesScheme) {
     var scheme = theme.colorScheme === 'dark' ? 'dark' : 'light';
     var tokens = theme.tokens && typeof theme.tokens === 'object' ? theme.tokens : {};
     var declarations = '';
@@ -147,7 +148,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         declarations += name + ':' + tokens[name] + ';';
       }
     });
-    if (initContext !== null) {
+    if (changesScheme && initContext !== null) {
       initContext.colorScheme = scheme;
     }
     var style = typeof document !== 'undefined' && document.getElementById ? document.getElementById('omni-theme') : null;
@@ -165,7 +166,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       initContext = data.context;
       seeds = Array.isArray(data.context.cachedReads) ? data.context.cachedReads.slice() : [];
       if (data.context.theme) {
-        applyTheme(data.context.theme);
+        applyTheme(data.context.theme, false);
       }
       startPermissionGuards(initContext);
       var waiters = connectWaiters;
@@ -180,7 +181,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       return;
     }
     if (data.kind === 'event' && data.event === 'ui.theme' && data.theme && typeof data.theme === 'object') {
-      applyTheme(data.theme);
+      applyTheme(data.theme, true);
       return;
     }
     if (data.kind === 'event' && data.event === 'sessions.pendingInput' && Array.isArray(data.items)) {

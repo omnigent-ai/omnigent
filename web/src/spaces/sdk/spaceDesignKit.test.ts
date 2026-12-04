@@ -5,6 +5,15 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import {
+  composite,
+  contrastRatio,
+  parseColor,
+  type ParsedColor,
+  type Rgb,
+} from "@/lib/colorContrast";
+import { themePalettes, type ThemePalette } from "@/lib/themePalette";
+
+import {
   SPACE_DESIGN_KIT_CSS,
   SPACE_KIT_CONTRAST_PAIRS,
   SPACE_THEME_TOKEN_NAMES,
@@ -36,17 +45,24 @@ function declarationsOf(css: string, selector: string): [string, string][] {
   return declarations;
 }
 
+/** The selector the generated palette CSS uses for one palette and scheme. */
+function paletteSelector(palette: ThemePalette, mode: Mode): string {
+  if (palette === "omni") {
+    return mode === "light" ? ":root:not(.dark):not([data-theme])" : ".dark:not([data-theme])";
+  }
+  return mode === "light"
+    ? `:root:not(.dark)[data-theme="${palette}"]`
+    : `.dark[data-theme="${palette}"]`;
+}
+
 /**
- * The app's variables for one scheme, in cascade order: index.css `:root`, index.css `.dark` (dark
- * only), then the palette rules that override them.
+ * The app's variables for one palette and scheme, in cascade order: index.css `:root`, index.css
+ * `.dark` (dark only), then the palette rules that override them.
  */
-function appVariables(mode: Mode): Map<string, string> {
+function appVariables(palette: ThemePalette, mode: Mode): Map<string, string> {
   const layers: [string, string][] = [[APP_CSS, ":root"]];
   if (mode === "dark") layers.push([APP_CSS, ".dark"]);
-  layers.push([
-    PALETTE_CSS,
-    mode === "light" ? ":root:not(.dark):not([data-theme])" : ".dark:not([data-theme])",
-  ]);
+  layers.push([PALETTE_CSS, paletteSelector(palette, mode)]);
   const variables = new Map<string, string>();
   for (const [css, selector] of layers) {
     for (const [name, value] of declarationsOf(css, selector)) variables.set(name, value);
@@ -54,112 +70,92 @@ function appVariables(mode: Mode): Map<string, string> {
   return variables;
 }
 
-interface Rgba {
-  r: number;
-  g: number;
-  b: number;
-  a: number;
-}
-
-function resolveVariable(variables: Map<string, string>, name: string, depth = 0): Rgba {
+/** A variable's colour, following `var()` references within the same scheme. */
+function resolveVariable(variables: Map<string, string>, name: string, depth = 0): ParsedColor {
   const value = variables.get(name);
-  if (value === undefined) throw new Error(`${name} is not defined for this scheme`);
-  return parseColor(value, variables, depth + 1);
-}
-
-function parseColor(value: string, variables: Map<string, string>, depth: number): Rgba {
-  if (depth > 8) throw new Error(`variable cycle at ${value}`);
+  if (value === undefined) throw new Error(`${name} is not defined for this palette and scheme`);
   const reference = /^var\((--[\w-]+)\)$/.exec(value);
-  if (reference) return resolveVariable(variables, reference[1], depth);
-  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(value);
-  if (hex) {
-    const digits = hex[1].length === 3 ? [...hex[1]].map((c) => c + c).join("") : hex[1];
-    const [r, g, b] = [0, 2, 4].map((offset) => parseInt(digits.slice(offset, offset + 2), 16));
-    return { r: r / 255, g: g / 255, b: b / 255, a: 1 };
-  }
-  const rgb = /^rgba?\((.*)\)$/.exec(value);
-  if (rgb) {
-    const parts = rgb[1].split(/[\s,/]+/).filter(Boolean);
-    const channel = (part: string) =>
-      part.endsWith("%") ? parseFloat(part) / 100 : parseFloat(part) / 255;
-    const alpha =
-      parts[3] === undefined ? 1 : parseFloat(parts[3]) / (parts[3].endsWith("%") ? 100 : 1);
-    return { r: channel(parts[0]), g: channel(parts[1]), b: channel(parts[2]), a: alpha };
-  }
-  const oklch = /^oklch\((.*)\)$/.exec(value);
-  if (oklch) {
-    const [lightness, chroma, hue, alpha] = oklch[1]
-      .split(/[\s/]+/)
-      .filter(Boolean)
-      .map(parseFloat);
-    return { ...oklchToSrgb(lightness, chroma, hue), a: alpha ?? 1 };
-  }
-  throw new Error(`the contrast check cannot read ${value}`);
+  if (reference && depth < 8) return resolveVariable(variables, reference[1], depth + 1);
+  return parseColor(value);
 }
 
-// OKLCH to sRGB (Björn Ottosson's matrices), clipped to the gamut.
-function oklchToSrgb(lightness: number, chroma: number, hueDegrees: number) {
-  const hue = (hueDegrees * Math.PI) / 180;
-  const a = chroma * Math.cos(hue);
-  const b = chroma * Math.sin(hue);
-  const l = (lightness + 0.3963377774 * a + 0.2158037573 * b) ** 3;
-  const m = (lightness - 0.1055613458 * a - 0.0638541728 * b) ** 3;
-  const s = (lightness - 0.0894841775 * a - 1.291485548 * b) ** 3;
-  const encode = (linear: number) => {
-    const clipped = Math.min(Math.max(linear, 0), 1);
-    return clipped <= 0.0031308 ? 12.92 * clipped : 1.055 * clipped ** (1 / 2.4) - 0.055;
-  };
-  return {
-    r: encode(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
-    g: encode(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
-    b: encode(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s),
-    a: 1,
-  };
-}
-
-/** The colour as the screen shows it over an opaque background. */
-function over(foreground: Rgba, background: Rgba): Rgba {
-  const mix = (f: number, b: number) => f * foreground.a + b * (1 - foreground.a);
-  return {
-    r: mix(foreground.r, background.r),
-    g: mix(foreground.g, background.g),
-    b: mix(foreground.b, background.b),
-    a: 1,
-  };
-}
-
-function relativeLuminance(color: Rgba): number {
-  const linear = (channel: number) =>
-    channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-  return 0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b);
-}
-
-function contrastRatio(first: Rgba, second: Rgba): number {
-  const [light, dark] = [relativeLuminance(first), relativeLuminance(second)].sort((a, b) => b - a);
-  return (light + 0.05) / (dark + 0.05);
+/** The colour a text token paints on its background: its alpha composited over the opaque background. */
+function paintedOn(foreground: ParsedColor, background: Rgb): Rgb {
+  return composite(foreground, background);
 }
 
 function fakeSource(options: {
   dark: boolean;
   variables?: Record<string, string>;
-  fontFamily?: string;
-  fontSize?: string;
+  rootFontSize?: string;
+  textFontSize?: string;
+  textFontFamily?: string;
 }): SpaceThemeSource {
   const variables = options.variables ?? {};
-  const root = {
-    classList: { contains: (name: string) => (name === "dark" ? options.dark : false) },
-  };
-  const body = {};
+  const root = { name: "root" };
+  const text = { name: "text" };
   return {
     root,
-    body,
-    computed: (element) => ({
-      getPropertyValue: (name: string) => (element === root ? (variables[name] ?? "") : ""),
-      fontSize: element === root ? (options.fontSize ?? "14px") : "",
-      fontFamily: element === body ? (options.fontFamily ?? "system-ui, sans-serif") : "",
-    }),
+    dark: options.dark,
+    text,
+    computed: (element) => {
+      const isRoot = element === root;
+      const isText = element === text;
+      return {
+        getPropertyValue: (name: string) => (isRoot ? (variables[name] ?? "") : ""),
+        // The document keeps its own size for the layout grid; the app's text size is on the text element.
+        fontSize: isRoot
+          ? (options.rootFontSize ?? "16px")
+          : isText
+            ? (options.textFontSize ?? "14px")
+            : "",
+        fontFamily: isText ? (options.textFontFamily ?? "system-ui, sans-serif") : "",
+      };
+    },
   };
 }
+
+/**
+ * Pairs below their minimum in a built-in palette, keyed by `palette mode`. The kit uses the palette's
+ * own colours unchanged, so these stay below until the palette changes. The default palette has none.
+ */
+const KNOWN_BELOW_MINIMUM: Record<string, string[]> = {
+  "catppuccin light": ["--omni-text-muted on --omni-bg"],
+  "catppuccin dark": ["--omni-danger on --omni-surface"],
+  "dracula dark": [
+    "--omni-danger on --omni-bg",
+    "--omni-danger on --omni-surface",
+    "--omni-on-danger on --omni-danger",
+  ],
+  "gruvbox light": ["--omni-text-muted on --omni-bg"],
+  "gruvbox dark": [
+    "--omni-danger on --omni-bg",
+    "--omni-danger on --omni-surface",
+    "--omni-on-danger on --omni-danger",
+  ],
+  "solarized light": [
+    "--omni-danger on --omni-surface",
+    "--omni-text on --omni-bg",
+    "--omni-text on --omni-hover",
+    "--omni-text on --omni-surface",
+    "--omni-text on --omni-surface-inset",
+    "--omni-text-muted on --omni-surface",
+  ],
+  "solarized dark": [
+    "--omni-danger on --omni-bg",
+    "--omni-danger on --omni-surface",
+    "--omni-on-danger on --omni-danger",
+    "--omni-text on --omni-hover",
+    "--omni-text on --omni-surface",
+    "--omni-text on --omni-surface-inset",
+  ],
+  "nord light": ["--omni-danger on --omni-surface"],
+  "nord dark": [
+    "--omni-danger on --omni-bg",
+    "--omni-danger on --omni-surface",
+    "--omni-on-danger on --omni-danger",
+  ],
+};
 
 describe("readSpaceTheme", () => {
   it("takes each token from the app variable it names, in the scheme the page is in", () => {
@@ -171,8 +167,9 @@ describe("readSpaceTheme", () => {
           "--primary-cta": "#e8ecf0",
           "--radius": "0.5rem",
         },
-        fontFamily: "Inter, sans-serif",
-        fontSize: "14px",
+        textFontFamily: "Inter, sans-serif",
+        textFontSize: "14px",
+        rootFontSize: "16px",
       }),
     );
     expect(theme).toEqual({
@@ -186,6 +183,13 @@ describe("readSpaceTheme", () => {
         "--omni-ui-font-size": "14px",
       },
     });
+  });
+
+  it("reads the text size from the text element, not the document's fixed root size", () => {
+    const theme = readSpaceTheme(
+      fakeSource({ dark: false, rootFontSize: "16px", textFontSize: "13px" }),
+    );
+    expect(theme.tokens["--omni-ui-font-size"]).toBe("13px");
   });
 
   it("leaves out a token whose app variable is empty, so the kit's fallback applies", () => {
@@ -202,28 +206,39 @@ describe("design kit", () => {
     expect([...new Set(fallbacks)].sort()).toEqual([...SPACE_THEME_TOKEN_NAMES].sort());
   });
 
-  it("names only app variables that exist in both schemes", () => {
-    for (const mode of ["light", "dark"] as const) {
-      const variables = appVariables(mode);
-      for (const [token, appVariable] of Object.entries(SPACE_THEME_TOKEN_SOURCES)) {
-        expect(variables.has(appVariable), `${token} <- ${appVariable} in ${mode}`).toBe(true);
+  it.each(themePalettes)(
+    "names only app variables that exist in %s, in both schemes",
+    (palette) => {
+      for (const mode of ["light", "dark"] as const) {
+        const variables = appVariables(palette, mode);
+        for (const [token, appVariable] of Object.entries(SPACE_THEME_TOKEN_SOURCES)) {
+          expect(
+            variables.has(appVariable),
+            `${token} <- ${appVariable} in ${palette} ${mode}`,
+          ).toBe(true);
+        }
       }
-    }
-  });
+    },
+  );
 
-  it.each(["light", "dark"] as const)("meets the contrast each kit pair needs in %s", (mode) => {
-    const variables = appVariables(mode);
+  // The kit uses each palette's own colours, so some pairs fall below their minimum in other palettes.
+  // The check fails on a new shortfall and on an entry that no longer falls short.
+  it.each(
+    themePalettes.flatMap((palette) =>
+      (["light", "dark"] as const).map((mode) => [palette, mode] as const),
+    ),
+  )("meets the contrast each kit pair needs in %s %s", (palette, mode) => {
+    const variables = appVariables(palette, mode);
+    const below: string[] = [];
     for (const pair of SPACE_KIT_CONTRAST_PAIRS) {
-      const background = resolveVariable(variables, SPACE_THEME_TOKEN_SOURCES[pair.background]);
-      const text = over(
+      const background = resolveVariable(variables, SPACE_THEME_TOKEN_SOURCES[pair.background]).rgb;
+      const text = paintedOn(
         resolveVariable(variables, SPACE_THEME_TOKEN_SOURCES[pair.text]),
         background,
       );
-      const ratio = contrastRatio(text, background);
-      expect(
-        ratio,
-        `${pair.text} on ${pair.background} in ${mode} is ${ratio.toFixed(2)}`,
-      ).toBeGreaterThanOrEqual(pair.minimum);
+      if (contrastRatio(text, background) < pair.minimum)
+        below.push(`${pair.text} on ${pair.background}`);
     }
+    expect(below.sort()).toEqual((KNOWN_BELOW_MINIMUM[`${palette} ${mode}`] ?? []).slice().sort());
   });
 });
