@@ -24,6 +24,7 @@ from omnigent.factory import caller_asks, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.runtime import pending_elicitations
+from omnigent.server import needs_you
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -58,6 +59,17 @@ async def server(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterat
     app.state.factory.close()
 
 
+@pytest_asyncio.fixture
+async def gated_server(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator[Any]:
+    """The same app with Factory gated off, as it is by default."""
+    app, _provider = _app(db_uri, tmp_path, "")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        yield app, client
+    app.state.factory.close()
+
+
 def _session(db_uri: str, owner: str, title: str) -> str:
     """A session with no project, owned by *owner*."""
     session = SqlAlchemyConversationStore(db_uri).create_conversation(title=title)
@@ -80,6 +92,19 @@ def _approval(session_id: str, elicitation_id: str) -> None:
                 "message": "Claude wants to use **Bash**",
                 "content_preview": "Bash(rm -rf build)",
             },
+        },
+    )
+
+
+def _mirrored(parent: str, child: str, elicitation_id: str, params: dict[str, Any]) -> None:
+    """Index *child*'s prompt on *parent*, as an ancestor's stream carries it."""
+    pending_elicitations.record_publish(
+        parent,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": elicitation_id,
+            "method": "elicitation/create",
+            "params": {**params, "target_session_id": child},
         },
     )
 
@@ -297,6 +322,7 @@ async def test_approvals_come_before_questions_and_the_cap_reports_more(
     page = await _needs_you(client, ALICE)
     assert [item["kind"] for item in page["items"]] == ["approval", "approval", "blocked"]
     assert page["has_more"] is False
+    assert page["is_complete"] is True
     capped = await _needs_you(client, ALICE, limit=2)
     assert [item["kind"] for item in capped["items"]] == ["approval", "approval"]
     assert capped["has_more"] is True
@@ -344,9 +370,9 @@ async def test_a_factory_ask_past_the_scan_bound_is_left_out_and_marked_incomple
         )
     monkeypatch.setattr(caller_asks, "ASK_SCAN_MAX", 2)
 
-    assert "Answer the question on Older ask" not in _titles(await _needs_you(client, ALICE))
-    scan = caller_asks.caller_asks(factory, ALICE, [project])
-    assert scan.complete is False
+    page = await _needs_you(client, ALICE)
+    assert "Answer the question on Older ask" not in _titles(page)
+    assert page["is_complete"] is False
 
 
 async def test_nobody_else_sees_a_session_or_an_ask_routed_elsewhere(
@@ -357,3 +383,105 @@ async def test_nobody_else_sees_a_session_or_an_ask_routed_elsewhere(
     _approval(session_id, "elicit_alice_only")
     assert _titles(await _needs_you(client, CAROL)) == []
     assert _titles(await _needs_you(client, BOB)) == []
+
+
+async def test_a_mirrored_prompt_is_listed_once_against_the_child_that_holds_it(
+    server: Any, db_uri: str
+) -> None:
+    _, client = server
+    first, second = _session(db_uri, ALICE, "First task"), _session(db_uri, ALICE, "Second task")
+    titles = {first: "First task", second: "Second task"}
+    parent, child = sorted([first, second])
+    # The ancestor sorts first, so a first-wins read would link the prompt to it.
+    assert parent < child
+    _approval(child, "elicit_child")
+    _mirrored(
+        parent,
+        child,
+        "elicit_child",
+        {"mode": "form", "message": "Claude wants to use **Bash**"},
+    )
+    _mirrored(
+        parent,
+        child,
+        "elicit_child_question",
+        {
+            "mode": "form",
+            "message": "Claude has a question",
+            "ask_user_question": {"questions": [{"question": "Which branch?"}]},
+        },
+    )
+
+    page = await _needs_you(client, ALICE)
+
+    assert len(page["items"]) == 2
+    by_kind = {item["kind"]: item for item in page["items"]}
+    assert by_kind["approval"]["href"] == f"/approve/{child}/elicit_child"
+    assert by_kind["approval"]["refs"] == {"session_id": child, "elicitation_id": "elicit_child"}
+    assert by_kind["approval"]["where"] == titles[child]
+    assert by_kind["blocked"]["href"] == f"/c/{child}"
+    assert by_kind["blocked"]["refs"]["session_id"] == child
+
+
+async def test_a_factory_project_gated_off_is_read_as_a_feature_board(
+    gated_server: Any, db_uri: str
+) -> None:
+    """Factory on in its settings but gated off: the feature board reads its asks."""
+    _, client = gated_server
+    project_id = await _project(client, "Gated")
+    await _share(client, project_id, BOB)
+    configured = await client.patch(
+        f"/v1/projects/{project_id}",
+        json={"config": {"product_approvers": [BOB]}},
+        headers=_as(ALICE),
+    )
+    assert configured.status_code == 200, configured.text
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=ALICE, changes={"enabled": True}
+    )
+    store = ProjectTicketStore(db_uri)
+    ticket = store.create(
+        project_id,
+        CreateTicket(title="Gated", labels=[{"key": "kind", "value": "feature"}]),
+        TicketActor(BOB),
+    )
+    store.update(
+        project_id,
+        ticket["id"],
+        UpdateTicket(labels=[{"key": "kind", "value": "feature"}, {"key": "needs-human"}]),
+        TicketActor(ALICE, uuid.uuid4().hex, uuid.uuid4().hex),
+    )
+
+    bob = await _needs_you(client, BOB)
+
+    [item] = bob["items"]
+    assert item["title"] == "Review the sign-off on Gated"
+    assert item["project"] == {"id": project_id, "name": "Gated", "board": "board"}
+
+
+async def test_pending_sessions_are_looked_up_in_bounded_chunks(
+    server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, client = server
+    monkeypatch.setattr(needs_you, "SESSION_LOOKUP_CHUNK", 1)
+    for index in range(3):
+        _approval(_session(db_uri, ALICE, f"Task {index}"), f"elicit_{index}")
+
+    page = await _needs_you(client, ALICE)
+
+    assert len(page["items"]) == 3
+    assert page["is_complete"] is True
+
+
+async def test_a_read_past_the_pending_session_cap_says_it_is_incomplete(
+    server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, client = server
+    monkeypatch.setattr(needs_you, "PENDING_SESSIONS_MAX", 2)
+    for index in range(3):
+        _approval(_session(db_uri, ALICE, f"Task {index}"), f"elicit_{index}")
+
+    page = await _needs_you(client, ALICE)
+
+    assert len(page["items"]) == 2
+    assert page["is_complete"] is False

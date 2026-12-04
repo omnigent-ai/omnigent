@@ -16,9 +16,9 @@ each group, watched projects come first (none are watched yet), then the longest
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import quote
 
 from omnigent.entities import Project
@@ -53,9 +53,15 @@ NEEDS_YOU_LIMIT_MAX = 100
 TITLE_MAX_CHARS = 160
 WHERE_MAX_CHARS = 160
 SESSION_LABEL_MAX_CHARS = 80
+#: Most pending sessions one read checks. A read past it reports itself incomplete.
+PENDING_SESSIONS_MAX = 1000
+#: Session ids per store lookup, so no single query takes an unbounded id list.
+SESSION_LOOKUP_CHUNK = 200
 
 BOARD_FACTORY = "factory"
 BOARD_FEATURE = "board"
+
+_Value = TypeVar("_Value")
 
 
 @dataclass(frozen=True)
@@ -124,10 +130,13 @@ class NeedsYouInputs:
 
     :param user_id: The caller, or ``None`` on a server without auth.
     :param projects: The projects the caller owns or was shared, by id.
+    :param factory_running_ids: The projects where Factory runs now, by the same
+        predicate the server routes use. Every other project is on the feature board.
     """
 
     user_id: str | None
     projects: dict[str, Project]
+    factory_running_ids: frozenset[str]
     factory: FactoryRuntime | None
     ticket_store: ProjectTicketStore
     conversation_store: ConversationStore
@@ -146,8 +155,7 @@ class NeedsYouPage:
     """The sorted items, capped, and whether the list holds everything.
 
     :param has_more: Whether items past the cap were left out.
-    :param is_complete: False when a source's bound may have hidden an item. Not part of
-        the HTTP response.
+    :param is_complete: False when a source's bound may have hidden an item.
     """
 
     items: list[NeedsYouItem]
@@ -155,7 +163,11 @@ class NeedsYouPage:
     is_complete: bool
 
     def view(self) -> dict[str, Any]:
-        return {"items": [item.view() for item in self.items], "has_more": self.has_more}
+        return {
+            "items": [item.view() for item in self.items],
+            "has_more": self.has_more,
+            "is_complete": self.is_complete,
+        }
 
 
 def factory_configured(project: Project) -> bool:
@@ -163,14 +175,31 @@ def factory_configured(project: Project) -> bool:
     return factory_settings(project.config).get("enabled") is True
 
 
-def board_of(project: Project) -> str:
-    return BOARD_FACTORY if factory_configured(project) else BOARD_FEATURE
+def factory_running_ids(
+    projects: Mapping[str, Project], factory: FactoryRuntime | None
+) -> frozenset[str]:
+    """The projects where Factory runs now, by the server's own predicate.
+
+    Same test as the server's ``_factory_runs_for_project``: the deployment allows Factory,
+    and the project is active. A project whose settings say on, but which is gated off,
+    runs on the feature board.
+    """
+    if factory is None or not factory.may_be_enabled():
+        return frozenset()
+    return frozenset(
+        project_id
+        for project_id, project in projects.items()
+        if factory_configured(project) and factory.project_active(project)
+    )
 
 
-def _project_ref(project: Project | None) -> ProjectRef | None:
+def _project_ref(
+    project: Project | None, factory_running_ids: frozenset[str]
+) -> ProjectRef | None:
     if project is None:
         return None
-    return ProjectRef(project.id, project.name, board_of(project))
+    board = BOARD_FACTORY if project.id in factory_running_ids else BOARD_FEATURE
+    return ProjectRef(project.id, project.name, board)
 
 
 def _clip(text: str, limit: int) -> str:
@@ -201,12 +230,12 @@ def _ticket_href(project_id: str, ticket_id: str) -> str:
 def read_board_decisions(inputs: NeedsYouInputs) -> SourceRead:
     """Open asks routed to the caller on feature boards, as the Inbox lists them.
 
-    Factory projects are left out: their tickets carry Factory's routing, which this
-    read doesn't follow.
+    Projects where Factory runs are left out: their tickets carry Factory's routing, which
+    this read doesn't follow.
     """
-    factory_ids = [pid for pid, project in inputs.projects.items() if factory_configured(project)]
     listed = inputs.ticket_store.human_requests(
-        user_id=inputs.user_id, exclude_project_ids=factory_ids
+        user_id=inputs.user_id,
+        exclude_project_ids=sorted(inputs.factory_running_ids),
     )
     items = []
     for request in listed["data"]:
@@ -227,7 +256,7 @@ def read_board_decisions(inputs: NeedsYouInputs) -> SourceRead:
                 where=_where(project.name if project else None, request["title"]),
                 waiting_since=request["raised_at"],
                 href=_ticket_href(request["project_id"], request["ticket_id"]),
-                project=_project_ref(project),
+                project=_project_ref(project, inputs.factory_running_ids),
                 refs=refs,
             )
         )
@@ -238,8 +267,12 @@ def read_factory_decisions(inputs: NeedsYouInputs) -> SourceRead:
     """Open asks routed to the caller on Factory projects, from their newest tickets."""
     if inputs.factory is None or not inputs.factory.may_be_enabled():
         return SourceRead()
-    configured = [project for project in inputs.projects.values() if factory_configured(project)]
-    scan = caller_asks(inputs.factory, inputs.user_id, configured)
+    running = [
+        project
+        for project_id, project in inputs.projects.items()
+        if project_id in inputs.factory_running_ids
+    ]
+    scan = caller_asks(inputs.factory, inputs.user_id, running)
     items = []
     for found in scan.asks:
         ask = found.ask
@@ -255,7 +288,7 @@ def read_factory_decisions(inputs: NeedsYouInputs) -> SourceRead:
                 where=_where(found.project.name, ticket.title),
                 waiting_since=ask.raised_at if ask.raised_at is not None else ticket.updated_at,
                 href=_ticket_href(found.project.id, ticket.id),
-                project=_project_ref(found.project),
+                project=_project_ref(found.project, inputs.factory_running_ids),
                 refs=refs,
             )
         )
@@ -268,62 +301,100 @@ def _has_question_form(params: Mapping[str, Any]) -> bool:
     return isinstance(form, dict) and isinstance(form.get("questions"), list)
 
 
+def _params(event: Mapping[str, Any]) -> Mapping[str, Any]:
+    params = event.get("params")
+    return params if isinstance(params, dict) else {}
+
+
+def _holding_session(session_id: str, event: Mapping[str, Any]) -> str:
+    """The session that parks a prompt. A mirror on an ancestor names its child."""
+    params = event.get("params")
+    target = params.get("target_session_id") if isinstance(params, dict) else None
+    return target if isinstance(target, str) and target else session_id
+
+
+def _chunks(ids: Sequence[str]) -> Iterator[list[str]]:
+    for start in range(0, len(ids), SESSION_LOOKUP_CHUNK):
+        yield list(ids[start : start + SESSION_LOOKUP_CHUNK])
+
+
+def _looked_up(
+    ids: Sequence[str], read: Callable[[list[str]], Mapping[str, _Value]]
+) -> dict[str, _Value]:
+    """*read* over *ids* one bounded chunk at a time, merged."""
+    found: dict[str, _Value] = {}
+    for chunk in _chunks(ids):
+        found.update(read(chunk))
+    return found
+
+
 def read_session_prompts(inputs: NeedsYouInputs) -> SourceRead:
     """Approval prompts and questions the caller's own sessions are waiting on.
 
     Both come from the pending-elicitation index. A prompt with a question form blocks
-    the session until the caller replies; any other prompt is an approval.
+    its session until the caller replies; any other prompt is an approval. A mirror of a
+    child's prompt on an ancestor is listed once, against the child that holds it.
     """
-    session_ids = pending_session_ids()
-    if not session_ids:
-        return SourceRead()
-    owners = inputs.conversation_store.get_session_owners(session_ids, owner_only=True)
-    mine = sorted(sid for sid in session_ids if owners.get(sid) == inputs.session_viewer)
-    if not mine:
-        return SourceRead()
-    conversations = inputs.conversation_store.get_conversations(mine, label_keys=())
-    prompts = sorted(outstanding_for(mine), key=lambda prompt: (prompt[0], prompt[1]))
-    items: list[NeedsYouItem] = []
-    listed_prompts: set[str] = set()
+    pending = sorted(pending_session_ids())
+    complete = len(pending) <= PENDING_SESSIONS_MAX
+    prompts = outstanding_for(pending[:PENDING_SESSIONS_MAX])
+    if not prompts:
+        return SourceRead(complete=complete)
+    holders = sorted({_holding_session(session_id, event) for session_id, _, event, _ in prompts})
+    owners = _looked_up(
+        holders,
+        lambda ids: inputs.conversation_store.get_session_owners(ids, owner_only=True),
+    )
+    mine = [holder for holder in holders if owners.get(holder) == inputs.session_viewer]
+    conversations = _looked_up(
+        mine,
+        lambda ids: inputs.conversation_store.get_conversations(ids, label_keys=()),
+    )
+    earliest: dict[tuple[str, str], tuple[Mapping[str, Any], int]] = {}
     for session_id, elicitation_id, event, raised_at in prompts:
-        # An ancestor's mirror of a child's prompt shares its id; list it once.
-        if elicitation_id in listed_prompts:
-            continue
-        conversation = conversations.get(session_id)
+        holder = _holding_session(session_id, event)
+        conversation = conversations.get(holder)
         if conversation is None or conversation.archived:
             continue
-        listed_prompts.add(elicitation_id)
-        params = event.get("params") if isinstance(event.get("params"), dict) else {}
+        key = (holder, elicitation_id)
+        if key not in earliest or raised_at < earliest[key][1]:
+            earliest[key] = (event, raised_at)
+    items: list[NeedsYouItem] = []
+    for (holder, elicitation_id), (event, raised_at) in sorted(earliest.items()):
+        conversation = conversations[holder]
+        params = _params(event)
         project = inputs.projects.get(conversation.project_id or "")
+        project_ref = _project_ref(project, inputs.factory_running_ids)
         session_label = _clip(conversation.title or "", SESSION_LABEL_MAX_CHARS)
+        refs = {"session_id": holder, "elicitation_id": elicitation_id}
         if _has_question_form(params):
             items.append(
                 NeedsYouItem(
-                    id=f"{BLOCKED}:{session_id}:{elicitation_id}",
+                    id=f"{BLOCKED}:{holder}:{elicitation_id}",
                     kind=BLOCKED,
                     title=f"Reply to {session_label or 'a session'}",
                     where=_where(project.name if project else None, session_label),
                     waiting_since=raised_at,
-                    href=f"/c/{quote(session_id, safe='')}",
-                    project=_project_ref(project),
-                    refs={"session_id": session_id, "elicitation_id": elicitation_id},
+                    href=f"/c/{quote(holder, safe='')}",
+                    project=project_ref,
+                    refs=refs,
                 )
             )
             continue
         message = params.get("message") or params.get("content_preview") or "a tool call"
         items.append(
             NeedsYouItem(
-                id=f"{APPROVAL}:{session_id}:{elicitation_id}",
+                id=f"{APPROVAL}:{holder}:{elicitation_id}",
                 kind=APPROVAL,
                 title=f"Approve: {_clip(str(message).replace('**', ''), TITLE_MAX_CHARS - 9)}",
                 where=_where(project.name if project else None, session_label),
                 waiting_since=raised_at,
-                href=(f"/approve/{quote(session_id, safe='')}/{quote(elicitation_id, safe='')}"),
-                project=_project_ref(project),
-                refs={"session_id": session_id, "elicitation_id": elicitation_id},
+                href=f"/approve/{quote(holder, safe='')}/{quote(elicitation_id, safe='')}",
+                project=project_ref,
+                refs=refs,
             )
         )
-    return SourceRead(items)
+    return SourceRead(items, complete=complete)
 
 
 def read_reminders(inputs: NeedsYouInputs) -> SourceRead:
@@ -387,6 +458,7 @@ def read_needs_you(
     inputs = NeedsYouInputs(
         user_id=user_id,
         projects=projects,
+        factory_running_ids=factory_running_ids(projects, factory),
         factory=factory,
         ticket_store=ticket_store,
         conversation_store=conversation_store,

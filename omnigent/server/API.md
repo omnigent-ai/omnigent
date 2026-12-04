@@ -1791,13 +1791,15 @@ GET /v1/assistant/needs-you?limit=50
       "refs": {"ticket_id": "<ticket_id>", "session_id": "<session_id>"}
     }
   ],
-  "has_more": false
+  "has_more": false,
+  "is_complete": true
 }
 ```
 
 The caller's short list of things that need their action, built by fixed server rules
-with no model call. `limit` is 1 to 100 (default 50); `has_more` is true when items past
-the cap were left out. There are no cursors.
+with no model call. `limit` is 1 to 100 (default 50). `has_more` is true when items past
+the cap were left out. `is_complete` is false when a bounded read may have hidden an item,
+so a `true` list is the whole list. There are no cursors.
 
 - `kind`: `decision` (an open ask routed to the caller, on a feature board or a Factory
   project), `approval` (an approval prompt in a session the caller owns), `blocked` (a
@@ -1809,12 +1811,17 @@ the cap were left out. There are no cursors.
   `Approve: …` or `Reply to …`.
 - `href` is an in-app path only. `refs` carries only the ids that apply:
   `ticket_id`, `session_id`, `elicitation_id`.
+- A child session's prompt mirrored into an ancestor is listed once, against the child
+  that holds it, so `href` and `refs.session_id` point at the child.
 - An item leaves the list when its source is resolved: an ask answered or its label
   removed, a prompt approved or resolved, or a session archived.
 - Excluded: unread output, finished turns, a session with no pending question, and
   asks routed to someone else. Each person sees only their own items.
-- Factory asks come from each Factory project's newest 500 tickets. An ask on an older
-  ticket is not listed.
+- A project is a Factory project when the server runs Factory for it: the deployment allows
+  Factory and the project is active. Its asks come from its newest 500 tickets, across at
+  most 50 projects. Other projects, including ones with Factory on but gated off, are read
+  as feature boards. An ask on an older ticket is not listed, and `is_complete` is false.
+- At most 1000 pending sessions are checked per read; past that, `is_complete` is false.
 
 ---
 

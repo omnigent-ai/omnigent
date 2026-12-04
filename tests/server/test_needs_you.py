@@ -107,7 +107,7 @@ def test_an_incomplete_source_marks_the_whole_list_incomplete(
     assert page.is_complete is False
 
 
-def test_the_response_is_items_and_has_more_in_the_agreed_shape() -> None:
+def test_the_response_is_items_has_more_and_is_complete() -> None:
     item = NeedsYouItem(
         id="decision:p:t:7",
         kind=DECISION,
@@ -136,6 +136,7 @@ def test_the_response_is_items_and_has_more_in_the_agreed_shape() -> None:
             }
         ],
         "has_more": True,
+        "is_complete": False,
     }
 
 
