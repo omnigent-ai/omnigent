@@ -38,7 +38,13 @@ import {
 } from "@/lib/paneSplitLayout";
 import { paneCommandLabel, PANE_ZOOM_LABELS } from "@/shell/paneCommandTable";
 import { isAppPaneKey } from "@/shell/appPanes";
-import { domPaneFocus, focusInChatPane, type PaneFocus, paneUnderFocus } from "@/shell/paneFocus";
+import {
+  domPaneFocus,
+  focusInChatPane,
+  focusOnNothing,
+  type PaneFocus,
+  paneUnderFocus,
+} from "@/shell/paneFocus";
 import {
   movePaneCommand,
   moveSplitPane,
@@ -122,6 +128,12 @@ const CHAT_PANE_KEYS: ReadonlySet<PaneShortcutId> = new Set<PaneShortcutId>([
   "terminal.focusRight",
   "terminal.focusUp",
   "terminal.focusDown",
+]);
+
+// A lone chat, the only pane on screen, splits with these when no element has the keyboard.
+const LONE_CHAT_SPLIT_KEYS: ReadonlySet<PaneShortcutId> = new Set<PaneShortcutId>([
+  "terminal.splitRight",
+  "terminal.splitDown",
 ]);
 
 const DIRECTIONS: readonly TerminalPaneDirection[] = ["left", "right", "up", "down"];
@@ -274,11 +286,12 @@ export function useTerminalPaneHotkeys({
       const id = matchedPaneShortcut(event);
       if (id === undefined || isFocusInDialogOrMenu()) return;
       const { chatPane: chat, isSplit: splitNow } = latest.current;
-      const lent =
+      const chatHasKeyboard =
         chat !== null &&
-        CHAT_PANE_KEYS.has(id) &&
-        focusInChatPane(chat.sessionId) &&
-        !composerOwns(event)
+        (focusInChatPane(chat.sessionId) ||
+          (!splitNow && LONE_CHAT_SPLIT_KEYS.has(id) && focusOnNothing()));
+      const lent =
+        chat !== null && chatHasKeyboard && CHAT_PANE_KEYS.has(id) && !composerOwns(event)
           ? chat.key
           : null;
       const paneKey = focus.focusedPane() ?? lent;

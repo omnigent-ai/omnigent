@@ -282,11 +282,13 @@ def test_chat_keeps_a_split_on_screen_and_splits_from_its_composer(
     )
 
 
+@pytest.mark.parametrize("keyboard", ["composer", "transcript"])
 @pytest.mark.parametrize("chord", ["Meta+d", "Meta+Shift+d"])
 def test_a_lone_chat_splits_with_cmd_d(
-    page: Page, panes_session: tuple[str, str], chord: str
+    page: Page, panes_session: tuple[str, str], chord: str, keyboard: str
 ) -> None:
-    """In Chat, before any split, ⌘D and ⇧⌘D from the composer open a shell beside the chat."""
+    """In Chat, before any split, ⌘D and ⇧⌘D open a shell beside the chat: from the composer, and
+    after a click on the chat's transcript leaves no element with the keyboard."""
     base_url, session_id = panes_session
     _open(page, base_url, session_id, floating=True)
     _select_view(page, "chat")
@@ -297,7 +299,12 @@ def test_a_lone_chat_splits_with_cmd_d(
     expect(agent.get_by_test_id("terminal-view")).to_have_attribute(
         "data-state", "connected", timeout=60_000
     )
-    composer.focus()
+    if keyboard == "composer":
+        composer.focus()
+    else:
+        transcript = page.locator("[data-main-view] main[data-session-id]")
+        transcript.click(position={"x": 200, "y": 200})
+        expect(page.locator("body")).to_be_focused()
     page.keyboard.press(chord)
     panes = _main_panes(page)
     expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=60_000)
