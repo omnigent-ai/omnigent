@@ -25,6 +25,9 @@ let drops = 0;
 /** The latest drop of each owner's project, or of one of its tickets. */
 const droppedAt = new Map<string, number>();
 
+/** Fields that hold one value, where early text replaces the saved draft instead of joining it. */
+const SINGLE_VALUE_FIELDS: ReadonlySet<string> = new Set(["pullRequestUrl"]);
+
 /** What a draft is for: a ticket's comment, or a new ticket's title or description. */
 export type FactoryDraftField = "comment" | "title" | "description";
 
@@ -160,10 +163,12 @@ function settleEarlyText() {
       if (valueOf(target, true) === null) saveValue(target, text, true);
     } else if (text.trim() && kept.trim() !== text.trim()) {
       // Only the same text again is left out; any other is kept, even part of the saved draft.
-      // Neither is lost: a title is one line, so it joins with a space.
-      const joined = kept.trim()
-        ? `${kept.trimEnd()}${field === "title" ? " " : "\n\n"}${text}`
-        : text;
+      // Neither is lost: a title is one line, so it joins with a space. A field holding one
+      // value, such as a link, takes the newest instead.
+      const joined =
+        kept.trim() && !SINGLE_VALUE_FIELDS.has(field)
+          ? `${kept.trimEnd()}${field === "title" ? " " : "\n\n"}${text}`
+          : text;
       if (joined !== text) joinedEarly.set(target, { saved: kept, added: text, joined });
       save(target, joined, true);
     }

@@ -488,6 +488,20 @@ describe("Factory ticket drafts", () => {
     expect(early.comment.current[0]).toBe("Ann's draft\n\nTyped early");
   });
 
+  it("takes the newest early value for a field that holds one, such as a link, instead of joining", () => {
+    // The pull request link field, which the ticket's PR controls add to FactoryDraftField.
+    const link = "pullRequestUrl" as FactoryDraftField;
+    const saved = renderHook(() => useFactoryDraft("project-1", "ticket-1", link));
+    act(() => saved.result.current[1]("https://github.example.com/org/repo/pull/1"));
+    person.owner = "(signed out)";
+    person.known = false;
+    const early = renderHook(() => useFactoryDraft("project-1", "ticket-1", link));
+    act(() => early.result.current[1]("https://github.example.com/org/repo/pull/2"));
+    signInSettles("ann@example.com");
+    expect(early.result.current[0]).toBe("https://github.example.com/org/repo/pull/2");
+    expect(stored()).toHaveLength(1);
+  });
+
   it("keeps text typed while a known person's sign-in couldn't be checked for that person alone", () => {
     const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
     act(() => anns.result.current[1]("Ann's draft"));
@@ -583,6 +597,19 @@ describe("Factory ticket drafts that tell none from cleared", () => {
     expect(stored()).toHaveLength(1);
     act(() => editor.current[1](null));
     expect(editor.current[0]).toBeNull();
+    expect(stored()).toEqual([]);
+  });
+
+  it("keeps a value storage refuses in the form, without a stale copy coming back on reload", () => {
+    const editor = value();
+    act(() => editor.current[1]("First version"));
+    expect(stored()).toHaveLength(1);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Full", "QuotaExceededError");
+    });
+    act(() => editor.current[1]("A long pasted log"));
+    expect(editor.current[0]).toBe("A long pasted log");
+    // The older copy is gone, so a reload can't show it as the current draft.
     expect(stored()).toEqual([]);
   });
 
