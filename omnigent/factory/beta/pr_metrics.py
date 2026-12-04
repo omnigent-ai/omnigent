@@ -644,6 +644,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         page 1. The cursor holds only the last visible key and a physical skip count,
         bounded by the 2,000-document cap. A page may be empty with ``next_cursor``
         set: keep paging. Each request scans at most that skip plus one bounded page.
+        With a missing or damaged refresh marker and more than one page of rows,
+        page 1 is refused with HTTP 400 and ``invalid_input``. Viewers must wait for
+        an Editor to refresh before paging.
         """
 
         def read() -> dict[str, Any]:

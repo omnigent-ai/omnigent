@@ -1469,6 +1469,34 @@ async def test_merged_pr_get_does_not_mark_a_partial_rebuild_complete(
         assert len(first_page["items"]) == 1 and first_page["next_cursor"]
         assert first_page["refresh"]["complete"] is True
         generation_a = first_page["refresh"]["generation"]
+        interrupted_scans: list[bool] = []
+
+        def pause_rebuild(*_args: Any, **_kwargs: Any) -> Any:
+            raise BetaRateLimitError(
+                "Rebuild paused after its pending marker", retry_after_seconds=1
+            )
+
+        def rebuild_during_continuation(*args: Any, **kwargs: Any) -> Any:
+            page = original_list(*args, **kwargs)
+            assert args[1] == "merged_prs"
+            interrupted_scans.append(True)
+            with monkeypatch.context() as patch:
+                patch.setattr(pr_metrics, "derive", pause_rebuild)
+                with pytest.raises(BetaRateLimitError, match="Rebuild paused"):
+                    pr_metrics.refresh(runtime, entity)
+            pending = original_get(project, "merged_prs_refresh", "refresh")
+            assert pending.payload["complete"] is False
+            assert pending.payload["generation"] != generation_a
+            return page
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "list_docs", rebuild_during_continuation)
+            interrupted_response = await client.get(
+                url, params={"after": first_page["next_cursor"]}
+            )
+        assert interrupted_scans == [True]
+        assert interrupted_response.status_code == 400
+        assert interrupted_response.json()["error"]["code"] == "invalid_input"
         _session(runtime, project, URL + "9")
         completed = await asyncio.to_thread(pr_metrics.refresh, runtime, entity)
         assert completed["complete"] is True and completed["generation"] != generation_a
