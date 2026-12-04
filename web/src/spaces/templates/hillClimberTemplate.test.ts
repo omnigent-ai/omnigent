@@ -2476,11 +2476,14 @@ describe("hill climber revision", () => {
 });
 
 describe("hill climber page order and counts", () => {
-  it("tries the person's own idea before the agent's proposals", async () => {
+  it.each([
+    ["the climbing view", CLIMBING],
+    ["the plan step", PLANNED],
+  ])("tries the person's own idea before the agent's proposals in %s", async (_stage, climb) => {
     const { load, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
     await load({
-      climbs: { c1: CLIMBING },
+      climbs: { c1: climb },
       hypotheses: {
         h1: { climb_id: "c1", title: "Agent first", status: "proposed", source: "agent", order: 1 },
         h2: {
@@ -2582,29 +2585,6 @@ describe("hill climber plan step ideas", () => {
     );
     await waitFor(() => expect(document.body.textContent).toContain("Stream the JSON instead"));
     expect(document.querySelector("#hyp-new")).toHaveProperty("value", "");
-  });
-
-  it("lists the person's idea ahead of the agent's proposals in the plan step", async () => {
-    const { load, ready } = startClimber();
-    await waitFor(() => expect(ready()).toBe(true));
-    await load({
-      climbs: { c1: PLANNED },
-      hypotheses: {
-        h1: { climb_id: "c1", title: "Agent first", status: "proposed", source: "agent", order: 1 },
-        h2: {
-          climb_id: "c1",
-          title: "Your idea",
-          status: "proposed",
-          source: "user",
-          order: 1700000000000,
-        },
-      },
-    });
-    await waitFor(() => expect(document.body.textContent).toContain("Your idea"));
-    const planned = [...document.querySelectorAll('[data-omnigent-ref^="hypotheses/"]')].map(
-      (element) => element.getAttribute("data-omnigent-ref"),
-    );
-    expect(planned).toEqual(["hypotheses/h2", "hypotheses/h1"]);
   });
 
   it("keeps the person's ideas when the plan is revised, and says so in the revision action", () => {

@@ -19,6 +19,7 @@ from tests._helpers.polling import poll_until
 from tests.e2e_ui.spaces.test_space_hill_climber_evaluation import (
     _create_hill_climber,
     _rpc,
+    _set_stage,
     _shot,
     _space_frame,
 )
@@ -110,7 +111,9 @@ def _saved_user_idea(base: str, space_id: str, title: str) -> dict | None:
     )
 
 
-def test_plan_step_shows_ideas_and_takes_one_before_go(page: Page, spaces_server: str) -> None:
+def test_ideas_are_added_by_click_in_the_plan_step_and_the_climbing_view(
+    page: Page, spaces_server: str
+) -> None:
     base = spaces_server
     space_id = _create_hill_climber(page, base)
     _seed_climb(base, space_id, "planned")
@@ -147,20 +150,14 @@ def test_plan_step_shows_ideas_and_takes_one_before_go(page: Page, spaces_server
     expect(frame.get_by_text("Batch the run lookups", exact=True)).to_be_visible(timeout=_UI_MS)
     expect(frame.get_by_role("button", name="Go: start climbing")).to_be_visible(timeout=_UI_MS)
 
-
-def test_add_button_saves_an_idea_in_the_climbing_view(page: Page, spaces_server: str) -> None:
-    base = spaces_server
-    space_id = _create_hill_climber(page, base)
-    _seed_climb(base, space_id, "climbing")
-    page.goto(f"{base}/space/{space_id}")
-    frame = _space_frame(page)
-    expect(frame.get_by_placeholder(_IDEA_PLACEHOLDER)).to_be_visible(timeout=60_000)
-
-    frame.get_by_placeholder(_IDEA_PLACEHOLDER).fill("Stream the JSON instead")
+    # Once the person says go, the climbing view has the same idea field, and Add saves by click.
+    _set_stage(base, space_id, "climbing")
+    expect(frame.get_by_role("button", name="Go: start climbing")).to_have_count(0, timeout=_UI_MS)
+    frame.get_by_placeholder(_IDEA_PLACEHOLDER).fill("Cache the ACL checks")
     frame.get_by_role("button", name="Add", exact=True).click()
     poll_until(
-        lambda: _saved_user_idea(base, space_id, "Stream the JSON instead") is not None,
+        lambda: _saved_user_idea(base, space_id, "Cache the ACL checks") is not None,
         timeout_s=15.0,
     )
-    expect(frame.get_by_text("Stream the JSON instead", exact=True)).to_be_visible(timeout=_UI_MS)
+    expect(frame.get_by_text("Cache the ACL checks", exact=True)).to_be_visible(timeout=_UI_MS)
     expect(frame.get_by_placeholder(_IDEA_PLACEHOLDER)).to_have_value("")
