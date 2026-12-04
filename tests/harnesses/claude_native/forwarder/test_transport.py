@@ -905,3 +905,108 @@ async def test_fetch_session_snapshot_raises_diagnosable_error_on_html_body() ->
     message = str(excinfo.value)
     assert "conv_abc123" in message
     assert "text/html" in message
+
+
+def _batch_server(responses: list[int]) -> tuple[list[Any], Any]:
+    """A fake session-events route: arrays get the next queued status, singles get 202."""
+    received: list[Any] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        received.append(body)
+        if isinstance(body, list):
+            status = responses.pop(0) if responses else 202
+            if status != 202:
+                return httpx.Response(status, json={"error": {"code": "unavailable"}})
+            return httpx.Response(202, json=[{"queued": False, "item_id": f"i{n}"} for n in body])
+        return httpx.Response(202, json={"queued": False, "item_id": "single"})
+
+    return received, handle
+
+
+async def _forward(tmp_path: Path, handle: Any, uuids: list[str], **kwargs: Any) -> Any:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        return await forwarder._forward_available_items(
+            client=client,
+            session_id="conv_backlog",
+            bridge_dir=tmp_path / "bridge",
+            agent_name="claude-native-ui",
+            state=kwargs.pop("state", None)
+            or _assistant_items_state(tmp_path / "session.jsonl", *uuids),
+            retry_tracker=kwargs.pop("retry_tracker", None) or forwarder._PostRetryTracker(),
+            dedupe=kwargs.pop("dedupe", None) or forwarder._ForwardDedupeState(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_backlog_of_items_goes_out_as_one_request_in_order(tmp_path: Path) -> None:
+    uuids = [f"backlog-{n}" for n in range(12)]
+    received, handle = _batch_server([])
+    state = await _forward(tmp_path, handle, uuids)
+
+    [batch] = received
+    assert [event["data"]["source_id"] for event in batch] == [
+        f"{uuid}:0:message" for uuid in uuids
+    ]
+    assert set(state.seen_source_ids) >= {f"{uuid}:0:message" for uuid in uuids}
+    assert state.byte_offset == (tmp_path / "session.jsonl").stat().st_size
+
+
+@pytest.mark.asyncio
+async def test_a_few_items_still_post_one_by_one(tmp_path: Path) -> None:
+    received, handle = _batch_server([])
+    await _forward(tmp_path, handle, ["one", "two", "three"])
+    assert all(isinstance(body, dict) for body in received) and len(received) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_server_without_event_arrays_gets_singles_from_then_on(tmp_path: Path) -> None:
+    uuids = [f"old-{n}" for n in range(10)]
+    received, handle = _batch_server([422])
+    dedupe = forwarder._ForwardDedupeState()
+    await _forward(tmp_path, handle, uuids, dedupe=dedupe)
+    assert isinstance(received[0], list) and len(received) == 1 + len(uuids)
+    assert dedupe.item_batches.supported is False
+
+    received.clear()
+    more = tmp_path / "more"
+    more.mkdir()
+    await _forward(more, handle, [f"later-{n}" for n in range(10)], dedupe=dedupe)
+    assert all(isinstance(body, dict) for body in received) and len(received) == 10
+
+
+@pytest.mark.asyncio
+async def test_an_outage_costs_one_request_per_poll_and_then_the_batch_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uuids = [f"outage-{n}" for n in range(9)]
+    received, handle = _batch_server([503])
+    tracker = forwarder._PostRetryTracker(base_delay_s=5.0, max_delay_s=5.0)
+    state = _assistant_items_state(tmp_path / "session.jsonl", *uuids)
+
+    first = await _forward(tmp_path, handle, uuids, state=state, retry_tracker=tracker)
+    # One failed request, then the first item waits out its backoff: no single posts.
+    assert len(received) == 1 and isinstance(received[0], list)
+    assert first.byte_offset == 0 and not first.seen_source_ids
+
+    later = forwarder.time.monotonic() + 10
+    monkeypatch.setattr(forwarder.time, "monotonic", lambda: later)
+    second = await _forward(tmp_path, handle, uuids, state=first, retry_tracker=tracker)
+    assert len(received) == 2 and isinstance(received[1], list)
+    assert len(received[1]) == len(uuids)
+    assert set(second.seen_source_ids) >= {f"{uuid}:0:message" for uuid in uuids}
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_batch_is_retried_item_by_item_to_find_the_bad_one(
+    tmp_path: Path,
+) -> None:
+    uuids = [f"mixed-{n}" for n in range(8)]
+    received, handle = _batch_server([400])
+    await _forward(tmp_path, handle, uuids)
+    assert isinstance(received[0], list)
+    assert [body["data"]["source_id"] for body in received[1:]] == [
+        f"{uuid}:0:message" for uuid in uuids
+    ]

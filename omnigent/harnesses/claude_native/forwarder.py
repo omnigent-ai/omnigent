@@ -96,6 +96,11 @@ _INVOCATION_SETTINGS_FILE = "claude-settings.json"
 # Keep child-history requests below the server's 10 MiB API ceiling to bound
 # per-request latency and retry cost while still accommodating large events.
 MAX_SUBAGENT_EVENT_BATCH_BYTES = 5 * 1024 * 1024
+# A poll with at least this many ready main-session items is a backlog (after a server
+# restart or outage) and goes out as one request, so catching up costs one request per
+# poll rather than one per item. Ordinary polls carry a few items and post them singly.
+_ITEM_BATCH_MIN_ITEMS = 8
+_ITEM_BATCH_MAX_BYTES = MAX_SUBAGENT_EVENT_BATCH_BYTES
 # Keep preview batches small so live text does not monopolize the server.
 _MAX_DELTA_BATCH_EVENTS = 32
 _MAX_DELTA_BATCH_BYTES = 256 * 1024
@@ -977,6 +982,10 @@ class _ForwardDedupeState:
     # Session already logged as moved off this runner, so the notice is not
     # repeated for every item dropped afterwards.
     session_not_bound_logged_for: str | None = None
+    # Whether this server takes transcript items as one event array.
+    item_batches: _SessionEventBatchCapability = field(
+        default_factory=_SessionEventBatchCapability
+    )
 
 
 @dataclass(frozen=True)
@@ -2080,6 +2089,115 @@ def _encoded_subagent_batch(items: Sequence[_PendingSubagentItem]) -> bytes:
     return encode_session_event_batch(
         [_external_conversation_item_event(entry.item) for entry in items]
     )
+
+
+def _capped_item_event(item: ClaudeTranscriptItem) -> dict[str, object]:
+    """The event for one main-session item, its tool output capped before upload.
+
+    The server caps output after body validation; capping the mirror first lets a
+    large tool result reach that handler. The native transcript stays full.
+    """
+    if item.item_type == "function_call_output" and isinstance(
+        output := item.data.get("output"), str
+    ):
+        item = replace(item, data={**item.data, "output": cap_tool_output(output)})
+    return _external_conversation_item_event(item)
+
+
+def _leading_item_batch(
+    items: Sequence[ClaudeTranscriptItem],
+    *,
+    seen: set[str],
+    retry_tracker: _PostRetryTracker,
+    skip_user_messages: bool,
+) -> list[ClaudeTranscriptItem]:
+    """The ordinary items the per-item loop would post next, in order, within batch limits.
+
+    Stops at the first item the loop handles specially (a compaction summary, an
+    API-error record, or one waiting out a retry), so every later item keeps today's
+    order relative to it.
+    """
+    batch: list[ClaudeTranscriptItem] = []
+    taken: set[str] = set()
+    size = 2  # the array's brackets
+    for item in items:
+        if item.source_id in seen or item.source_id in taken:
+            continue
+        if skip_user_messages and item.item_type == "message" and item.data.get("role") == "user":
+            continue
+        if item.is_compact_summary or (
+            retry_tracker.retry_delay_s(f"item:{item.source_id}") is not None
+        ):
+            break
+        if normalize_failure_context(item.failure_context).get("native_api_error_message"):
+            break
+        encoded = len(encode_session_event_batch([_capped_item_event(item)])) - 1
+        if len(batch) >= MAX_SESSION_EVENT_BATCH_EVENTS or size + encoded > _ITEM_BATCH_MAX_BYTES:
+            break
+        batch.append(item)
+        taken.add(item.source_id)
+        size += encoded
+    return batch
+
+
+async def _post_item_batch(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    items: Sequence[ClaudeTranscriptItem],
+    capability: _SessionEventBatchCapability,
+    retry_tracker: _PostRetryTracker,
+) -> set[str]:
+    """Post *items* as one event array; returns the source IDs the server took.
+
+    Any other outcome returns an empty set so the per-item loop posts them as before:
+    a re-post is a no-op for items the server already committed (``source_id``). A
+    transient failure is recorded against the first item, so an outage still costs one
+    request per poll; a rejection is left for the per-item loop to pin on its item.
+    """
+    from omnigent.runtime import telemetry
+
+    if len(items) < _ITEM_BATCH_MIN_ITEMS or capability.supported is False:
+        return set()
+    try:
+        with (
+            telemetry.session_scope(session_id),
+            telemetry.span(
+                "claude_native.forward", attributes={"omnigent.item_count": len(items)}
+            ),
+        ):
+            response = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                content=encode_session_event_batch([_capped_item_event(item) for item in items]),
+                headers={"content-type": "application/json"},
+            )
+        response.raise_for_status()
+        acknowledgements = response.json()
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 422:
+            # Servers predating event arrays reject a list before applying entries.
+            capability.supported = False
+        elif not _is_permanent_http_error(exc):
+            retry_tracker.record_failure(f"item:{items[0].source_id}", exc, session_id=session_id)
+        return set()
+    except httpx.HTTPError as exc:
+        retry_tracker.record_failure(f"item:{items[0].source_id}", exc, session_id=session_id)
+        _logger.warning(
+            "Failed to forward %d Claude transcript items as one batch; session=%s",
+            len(items),
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        return set()
+    except ValueError:
+        return set()
+    if not isinstance(acknowledgements, list) or len(acknowledgements) != len(items):
+        return set()
+    capability.supported = True
+    for item in items:
+        _log_transcript_failure(session_id, item)
+    return {item.source_id for item in items}
 
 
 def _string_paths(value: object, path: tuple[str | int, ...] = ()) -> list[tuple[str | int, ...]]:
@@ -5402,6 +5520,24 @@ async def _forward_available_items(
     )
     if updated != state:
         await _write_forward_state_async(bridge_dir, updated)
+    # A backlog (for example after a server restart) goes out as one request. While an
+    # API-error context is active, items post one by one so it's cleared in order.
+    posted = (
+        await _post_item_batch(
+            client,
+            session_id=session_id,
+            items=_leading_item_batch(
+                items,
+                seen=seen,
+                retry_tracker=retry_tracker,
+                skip_user_messages=skip_user_messages,
+            ),
+            capability=dedupe.item_batches,
+            retry_tracker=retry_tracker,
+        )
+        if updated.api_error_context is None
+        else set()
+    )
     for item in items:
         if item.source_id in seen:
             continue
@@ -5505,11 +5641,12 @@ async def _forward_available_items(
         if retry_tracker.retry_delay_s(retry_key) is not None:
             return updated
         try:
-            await _post_external_conversation_item(
-                client,
-                session_id=session_id,
-                item=item,
-            )
+            if item.source_id not in posted:
+                await _post_external_conversation_item(
+                    client,
+                    session_id=session_id,
+                    item=item,
+                )
         except httpx.HTTPError as exc:
             decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
             if decision.exhausted:
@@ -5984,13 +6121,6 @@ async def _post_external_conversation_item(
     from omnigent.runtime import telemetry
 
     _log_transcript_failure(session_id, item)
-    item_data = item.data
-    # The server caps output after body validation; cap the mirror before upload
-    # so a large tool result can reach that handler. The native transcript stays full.
-    if item.item_type == "function_call_output" and isinstance(
-        output := item_data.get("output"), str
-    ):
-        item_data = {**item_data, "output": cap_tool_output(output)}
 
     # The forwarder is the decoupled response path (it tails Claude's
     # transcript and re-POSTs items under its own trace, not the request's).
@@ -6005,26 +6135,7 @@ async def _post_external_conversation_item(
         ),
     ):
         resp = await client.post(
-            f"/v1/sessions/{session_id}/events",
-            json={
-                "type": "external_conversation_item",
-                "data": {
-                    "item_type": item.item_type,
-                    "item_data": item_data,
-                    "response_id": item.response_id,
-                    # Server-side idempotency key: the forwarder retries a
-                    # timed-out POST it cannot know the disposition of, so
-                    # the server derives the item's id from this and treats
-                    # a re-post as a no-op instead of a duplicate.
-                    "source_id": item.source_id,
-                    **(
-                        {"subagent_return_id": item.subagent_return_id}
-                        if item.subagent_return_id is not None
-                        else {}
-                    ),
-                    **({"agent_message_candidate": True} if item.agent_message_candidate else {}),
-                },
-            },
+            f"/v1/sessions/{session_id}/events", json=_capped_item_event(item)
         )
         resp.raise_for_status()
 
