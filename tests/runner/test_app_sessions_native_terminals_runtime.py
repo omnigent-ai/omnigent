@@ -12,7 +12,7 @@ import shutil
 import sys
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -65,6 +65,25 @@ from tests.runner.helpers import NullServerClient, make_test_terminal_instance
 
 # Synthetic id of the session whose Codex bridge a rotated session shares.
 _ROTATED_BRIDGE_ID = "5f1c0a9e7b2d4c36a8e4d1f0b9a72c15"
+
+
+class _CodexThreadMetadataClient:
+    """A loaded native thread with an explicit authoritative directory."""
+
+    def __init__(self, thread_id: str, cwd: Path) -> None:
+        self.thread_id = thread_id
+        self.cwd = cwd
+        self.closed = False
+        self.reads = 0
+
+    async def request(self, method: str, params: dict[str, object]) -> dict[str, object]:
+        assert method == "thread/read"
+        assert params == {"threadId": self.thread_id, "includeTurns": False}
+        self.reads += 1
+        return {"result": {"thread": {"id": self.thread_id, "cwd": str(self.cwd)}}}
+
+    async def close(self) -> None:
+        self.closed = True
 
 
 @pytest.mark.asyncio
@@ -497,6 +516,7 @@ _FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "n
         "provider_profile",
         "codex_args_only",
         "app_server_version",
+        "metadata_outcome",
     ),
     [
         pytest.param(
@@ -508,6 +528,7 @@ _FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "n
             None,
             False,
             version if version is None else (0, 153, 1),
+            "current",
             id=f"{version}-{'cancel' if cancel_launch else 'launch'}-"
             f"{'envelope' if use_envelope else 'legacy'}",
         )
@@ -529,10 +550,20 @@ _FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "n
             "configured-workspace",
             False,
             (0, 153, 1),
+            "current",
             id="configured-provider",
         ),
         pytest.param(
-            (0, 154, 0), [], True, False, True, None, True, (0, 154, 0), id="configured-codex-args"
+            (0, 154, 0),
+            [],
+            True,
+            False,
+            True,
+            None,
+            True,
+            (0, 154, 0),
+            "current",
+            id="configured-codex-args",
         ),
         pytest.param(
             (0, 153, 1),
@@ -543,8 +574,24 @@ _FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "n
             None,
             False,
             (0, 154, 0),
+            "current",
             id="older-wrapper-newer-app-server",
         ),
+        *[
+            pytest.param(
+                (0, 154, 0),
+                [],
+                True,
+                False,
+                True,
+                None,
+                True,
+                (0, 154, 0),
+                outcome,
+                id=f"metadata-{outcome}",
+            )
+            for outcome in ("missing-rollout", "replaced-without-router")
+        ],
     ],
 )
 @pytest.mark.parametrize("rotated", [False, True], ids=["session-dir", "label-dir"])
@@ -560,6 +607,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     provider_profile: str | None,
     codex_args_only: bool,
     app_server_version: tuple[int, int, int] | None,
+    metadata_outcome: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
@@ -692,6 +740,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
+        trust_project = False
         # Known wrappers can differ; unknown versions retain the server's fallback.
         codex_cli_version = app_server_version
 
@@ -708,9 +757,20 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
 
         async def start(self) -> None:
             """:returns: None."""
-            assert list(self.codex_home.glob(f"sessions/**/rollout-*-{thread_id}.jsonl")), (
+            rollouts = list(self.codex_home.glob(f"sessions/**/rollout-*-{thread_id}.jsonl"))
+            assert rollouts, (
                 "Codex resume rollout must be synthesized in app-server CODEX_HOME "
                 "before app-server start"
+            )
+            expected_cwd = (
+                tmp_path / "workspace" / "nested" if codex_args_only else tmp_path / "workspace"
+            )
+            records = [json.loads(line) for line in rollouts[0].read_text().splitlines()]
+            assert records[0]["payload"]["cwd"] == str(expected_cwd)
+            assert all(
+                record["payload"]["cwd"] == str(expected_cwd)
+                for record in records
+                if record["type"] == "turn_context"
             )
             assert relay_ready, "MCP relay must precede app-server startup"
             self.started = True
@@ -772,13 +832,36 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         async def close(self) -> None:
             """:returns: None."""
 
-    class _RetainedClient:
-        closed = False
+    native_cwd = tmp_path / "workspace" / "selected-child"
+    retained_client = _CodexThreadMetadataClient(thread_id, tmp_path / "workspace")
+    replacement_server = _FakeCodexAppServer()
+    replacement_router, replacement_turn_router = object(), object()
+    live_replacement_routers: dict[str, object] = {}
+    current_metadata = retained_client.request
 
-        async def close(self) -> None:
-            self.closed = True
+    async def read_metadata(method: str, params: dict[str, object]) -> dict[str, object]:
+        if metadata_outcome == "missing-rollout":
+            raise codex_app_mod.CodexAppServerResponseError(
+                {"code": -32600, "message": "no rollout found for thread id fixture"}
+            )
+        if metadata_outcome == "replaced-without-router":
+            orchestration._AUTO_CODEX_APP_SERVERS[session_id] = replacement_server
+            live_replacement_routers.update(
+                subagent=replacement_router, turn=replacement_turn_router
+            )
+            codex_native_bridge.write_bridge_state(
+                bridge_dir,
+                codex_native_bridge.CodexNativeBridgeState(
+                    session_id=session_id,
+                    socket_path="ws://127.0.0.1:2",
+                    thread_id="thread_replacement",
+                    codex_home=str(app_server.codex_home),
+                    cwd=str(native_cwd),
+                ),
+            )
+        return await current_metadata(method, params)
 
-    retained_client = _RetainedClient()
+    retained_client.request = read_metadata
     launched_specs: list[Any] = []
 
     class _FakeResourceRegistry(SessionResourceRegistry):
@@ -808,7 +891,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             assert terminal_name == "codex"
             assert session_key == "main"
             assert resource_role == CODEX_NATIVE_TERMINAL_ROLE
-            assert not retained_client.closed
+            assert retained_client.closed is not retain_subscription
             assert effort_calls == [(thread_id, "high", None)], (
                 "settings controls must not see the bridge until resume effort is applied"
             )
@@ -837,6 +920,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     async def _fake_apply_effort(
         transport: str, loaded_thread_id: str, effort: str, **kwargs: Any
     ) -> None:
+        retained_client.cwd = native_cwd
         effort_calls.append(
             (loaded_thread_id, effort, codex_native_bridge.read_bridge_state(bridge_dir))
         )
@@ -860,6 +944,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         cwd: Path | None = None,
         model_provider: str | None = None,
         rollout_path: Path | None = None,
+        on_resumed: Callable[[Any], Awaitable[None]] | None = None,
     ) -> Any:
         """
         Record preloading of the known Codex thread.
@@ -876,6 +961,14 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         preload_calls.append((transport, loaded_thread_id, terminal_launch_args, model_provider))
         assert isinstance(cwd, Path)
         assert retain_client is retain_subscription
+        assert on_resumed is not None
+        try:
+            await on_resumed(retained_client)
+        except BaseException:
+            await retained_client.close()
+            raise
+        if not retain_client:
+            await retained_client.close()
         return retained_client if retain_client else None
 
     async def _fake_forward_known_thread(**kwargs: Any) -> None:
@@ -902,7 +995,9 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     wrapper_prefix = ["--", "MODE=test", "launcher", "--sandbox", "wrapper-only", "codex", "--"]
     wrapper_codex_args = ["-c", 'approvals_reviewer="auto_review"', "--no-alt-screen"]
     configured_args = (
-        list(_FULL_ACCESS_ARGS) if codex_args_only else [*wrapper_prefix, *wrapper_codex_args]
+        [*_FULL_ACCESS_ARGS, "-C", "nested"]
+        if codex_args_only
+        else [*wrapper_prefix, *wrapper_codex_args]
     )
     harness_override = {"args": configured_args} if codex_args_only else {"command": "env"}
     monkeypatch.setattr(
@@ -938,7 +1033,9 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             config={"harness": "codex-native", "model": "gpt-5-default"},
         ),
     )
-    subagent_router, turn_router = object(), object()
+    subagent_router, turn_router = (
+        (None, None) if metadata_outcome == "replaced-without-router" else (object(), object())
+    )
     monkeypatch.setattr(
         orchestration,
         "_start_subagent_router_for_native_session",
@@ -949,11 +1046,57 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         "_start_turn_router_for_native_session",
         lambda *args, **kwargs: turn_router,
     )
-    stop_subagent_router, stop_turn_router = AsyncMock(), AsyncMock()
+
+    async def shutdown_subagent(_session_id: str, owned_router: object = None) -> None:
+        if owned_router is None or live_replacement_routers.get("subagent") is owned_router:
+            live_replacement_routers.pop("subagent", None)
+
+    async def shutdown_turn(_session_id: str, owned_router: object = None) -> None:
+        if owned_router is None or live_replacement_routers.get("turn") is owned_router:
+            live_replacement_routers.pop("turn", None)
+
+    stop_subagent_router = AsyncMock(side_effect=shutdown_subagent)
+    stop_turn_router = AsyncMock(side_effect=shutdown_turn)
     monkeypatch.setattr(orchestration, "_shutdown_session_router_async", stop_subagent_router)
     monkeypatch.setattr(orchestration, "_shutdown_session_turn_router_async", stop_turn_router)
 
     try:
+        if metadata_outcome != "current":
+            error = (
+                codex_app_mod.CodexAppServerResponseError
+                if metadata_outcome == "missing-rollout"
+                else asyncio.CancelledError
+            )
+            with pytest.raises(error):
+                await _auto_create_codex_terminal(
+                    session_id,
+                    _FakeResourceRegistry(),
+                    lambda *_args: None,
+                    agent_spec=agent_spec,
+                    server_client=_SnapshotServerClient(),
+                    session_init=session_init,
+                    ensure_comment_relay=_ensure_relay,
+                )
+            assert len(preload_calls) == 1
+            assert retained_client.closed and app_server.closed
+            assert not forward_calls and not launched_specs
+            if metadata_outcome == "replaced-without-router":
+                assert orchestration._AUTO_CODEX_APP_SERVERS[session_id] is replacement_server
+                assert not replacement_server.closed
+                assert live_replacement_routers == {
+                    "subagent": replacement_router,
+                    "turn": replacement_turn_router,
+                }
+                stop_subagent_router.assert_not_awaited()
+                stop_turn_router.assert_not_awaited()
+                assert (
+                    codex_native_bridge.read_bridge_state(bridge_dir).thread_id
+                    == "thread_replacement"
+                )
+            else:
+                assert session_id not in orchestration._AUTO_CODEX_APP_SERVERS
+                assert codex_native_bridge.read_bridge_state(bridge_dir) is None
+            return
         if cancel_launch or plan_rejected:
             with pytest.raises(RuntimeError if plan_rejected else asyncio.CancelledError):
                 await _auto_create_codex_terminal(
@@ -965,7 +1108,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
                     session_init=session_init,
                     ensure_comment_relay=_ensure_relay,
                 )
-            assert retained_client.closed is retain_subscription
+            assert retained_client.closed
             assert app_server.closed
             assert not forward_calls
             assert session_id not in runner_app_mod._AUTO_CODEX_APP_SERVERS
@@ -1021,8 +1164,8 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     assert wrapper_probes == ([] if codex_args_only else [("env", *configured_args)])
     # Older TUIs still need permission flags; Codex 0.154+ rejects them.
     if codex_args_only:
-        expected_prefix = []
-        preload_config_args = _FULL_ACCESS_ARGS
+        expected_prefix = ["-C", "nested"]
+        preload_config_args = configured_args
     elif retain_subscription:
         expected_prefix = [*wrapper_prefix, "--no-alt-screen"]
         preload_config_args = wrapper_codex_args
@@ -1104,10 +1247,8 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     assert bridge_state is not None
     assert bridge_state.thread_id == thread_id
     assert bridge_state.socket_path == app_server.listen_url
-    # The bridge state must carry the session workspace: without it the
-    # Codex executor starts turns with the runner process's own cwd, so
-    # web-driven shell tools run from the wrong directory.
-    assert bridge_state.cwd == str(tmp_path / "workspace")
+    assert bridge_state.cwd == str(native_cwd)
+    assert retained_client.reads == 1
     # The harness spawned for this session finds that state: it reads the
     # directory its own spawn env names, derived from the same labels.
     spawn_env = await orchestration._resolve_native_spawn_env(
@@ -1263,6 +1404,7 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
+        trust_project = False
         codex_cli_version: tuple[int, int, int] | None = None
 
         def __init__(self) -> None:
@@ -1357,6 +1499,7 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
         cwd: Path | None = None,
         model_provider: str | None = None,
         rollout_path: Path | None = None,
+        on_resumed: Callable[[Any], Awaitable[None]] | None = None,
     ) -> None:
         """
         Record preloading of the cloned Codex thread.
@@ -1370,6 +1513,8 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
         )
         assert terminal_launch_args == []
         preload_calls.append((transport, loaded_thread_id))
+        assert on_resumed is not None and cwd is not None
+        await on_resumed(_CodexThreadMetadataClient(loaded_thread_id, cwd))
 
     async def _fake_forward_known_thread(**kwargs: Any) -> None:
         """
@@ -1571,6 +1716,7 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
+        trust_project = False
         codex_cli_version: tuple[int, int, int] | None = None
 
         def __init__(self) -> None:
@@ -1656,10 +1802,13 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
         cwd: Path | None = None,
         model_provider: str | None = None,
         rollout_path: Path | None = None,
+        on_resumed: Callable[[Any], Awaitable[None]] | None = None,
     ) -> None:
         """:param transport: App-server URL. :param loaded_thread_id: Resumed thread."""
         assert terminal_launch_args == []
         preload_calls.append((transport, loaded_thread_id))
+        assert on_resumed is not None and cwd is not None
+        await on_resumed(_CodexThreadMetadataClient(loaded_thread_id, cwd))
 
     async def _fake_forward_known_thread(**kwargs: Any) -> None:
         """:param kwargs: Forwarder keyword arguments. :returns: None."""
@@ -1819,6 +1968,7 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
+        trust_project = False
         codex_cli_version: tuple[int, int, int] | None = None
 
         def __init__(self) -> None:
@@ -2090,6 +2240,7 @@ async def test_auto_create_codex_terminal_fresh_launch_loads_relaunch_graph(
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
+        trust_project = False
         codex_cli_version: tuple[int, int, int] | None = None
 
         def __init__(self) -> None:
@@ -2344,6 +2495,7 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
         """Minimal app-server object."""
 
         codex_path = "/opt/codex/bin/codex"
+        trust_project = False
         codex_cli_version: tuple[int, int, int] | None = None
 
         def __init__(self) -> None:
@@ -4199,9 +4351,9 @@ async def test_codex_forwarder_auth_keeps_tunnel_pings_responsive(
     async def send_text(text: str) -> None:
         sent.append(text)
 
-    class Client:
-        async def close(self) -> None:
-            pass
+    class Client(_CodexThreadMetadataClient):
+        def __init__(self) -> None:
+            super().__init__("thread-test", tmp_path)
 
     client = Client()
     real_async_client = httpx.AsyncClient
@@ -4385,9 +4537,9 @@ async def test_codex_discover_thread_and_forward_marks_its_pane_for_replacement(
         if outcome == "cancelled":
             raise asyncio.CancelledError
 
-    class _Client:
-        async def close(self) -> None:
-            return None
+    class _Client(_CodexThreadMetadataClient):
+        def __init__(self) -> None:
+            super().__init__("019e96aa-abcd-7343-8d3b-6f914d60936b", tmp_path / "workspace")
 
     class _AppServer:
         async def close(self) -> None:
@@ -4414,8 +4566,10 @@ async def test_codex_discover_thread_and_forward_marks_its_pane_for_replacement(
             routing_summary="provider 'test' (model=gpt-test)",
             app_server=launched,  # type: ignore[arg-type]
         )
-        if outcome in ("raises", "cancelled"):
-            error = asyncio.CancelledError if outcome == "cancelled" else RuntimeError
+        if outcome in ("raises", "cancelled", "superseded"):
+            error = (
+                asyncio.CancelledError if outcome in ("cancelled", "superseded") else RuntimeError
+            )
             with pytest.raises(error):
                 await operation
         else:
@@ -4626,9 +4780,9 @@ async def test_codex_discover_thread_and_forward_waits_while_terminal_alive(
     async def _fake_supervise(**_kwargs: object) -> None:
         record_at_forwarding.append(codex_native_bridge.read_bridge_startup_error(tmp_path))
 
-    class _Client:
-        async def close(self) -> None:
-            return None
+    class _Client(_CodexThreadMetadataClient):
+        def __init__(self) -> None:
+            super().__init__(thread_id, tmp_path / "workspace")
 
     class _AppServer:
         async def close(self) -> None:
@@ -4766,9 +4920,9 @@ async def test_codex_discover_thread_and_forward_records_a_sign_in_prompt_before
     async def _fake_supervise(**_kwargs: object) -> None:
         record_at_forwarding.append(codex_native_bridge.read_bridge_startup_error(tmp_path))
 
-    class _Client:
-        async def close(self) -> None:
-            return None
+    class _Client(_CodexThreadMetadataClient):
+        def __init__(self) -> None:
+            super().__init__(thread_id, tmp_path / "workspace")
 
     class _AppServer:
         async def close(self) -> None:
@@ -4964,7 +5118,7 @@ async def test_codex_discover_thread_and_forward_hands_a_waiting_turn_over_at_th
                 codex_ws_url="ws://127.0.0.1:1",
                 codex_home=tmp_path / "codex-home",
                 workspace=str(tmp_path / "workspace"),
-                event_client=_ClosableStub(),  # type: ignore[arg-type]
+                event_client=_CodexThreadMetadataClient(thread_id, tmp_path / "workspace"),  # type: ignore[arg-type]
                 routing_summary="provider 'test' (model=gpt-test)",
                 app_server=app_server,  # type: ignore[arg-type]
                 terminal_instance=pane,  # type: ignore[arg-type]
@@ -5134,11 +5288,30 @@ async def test_codex_app_server_teardown_forgets_the_launch_bridge_dir(tmp_path:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("plan_rejected", [False, True])
+@pytest.mark.parametrize(
+    "plan_rejected,metadata_case",
+    [(True, "workspace")]
+    + [
+        (False, value)
+        for value in (
+            "workspace",
+            "descendant",
+            "stale-started-event",
+            "stale-resume-response",
+            "mismatched",
+            "missing",
+            "relative",
+            "read-error",
+            "cancelled",
+            "replaced",
+        )
+    ],
+)
 async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cwd(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     plan_rejected: bool,
+    metadata_case: str,
 ) -> None:
     """
     The fresh-session bridge state must carry the session workspace as ``cwd``.
@@ -5160,7 +5333,9 @@ async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cw
 
     thread_id = "019e96aa-abcd-7343-8d3b-6f914d60936b"
     workspace = tmp_path / "selected-workspace"
+    native_cwd = workspace if metadata_case == "workspace" else workspace / "nested"
     wait_calls: list[dict[str, object]] = []
+    metadata_reads: list[str] = []
     patch_requests: list[httpx.Request] = []
     real_async_client = httpx.AsyncClient
 
@@ -5196,12 +5371,82 @@ async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cw
         )
 
     class _Client:
+        async def request(self, method: str, params: dict[str, object]) -> dict[str, object]:
+            assert method == "thread/read"
+            assert params == {"threadId": thread_id, "includeTurns": False}
+            metadata_reads.append(method)
+            if metadata_case == "read-error":
+                raise OSError("fixture metadata read failed")
+            if metadata_case == "cancelled":
+                raise asyncio.CancelledError
+            if metadata_case == "replaced":
+                _AUTO_CODEX_APP_SERVERS[session_id] = _AppServer()
+                codex_native_bridge.write_bridge_state(
+                    tmp_path,
+                    codex_native_bridge.CodexNativeBridgeState(
+                        session_id=session_id,
+                        socket_path="ws://127.0.0.1:2",
+                        thread_id="thread_replacement",
+                        codex_home=str(codex_home),
+                        cwd=str(workspace),
+                    ),
+                )
+            thread = {"id": "thread_other" if metadata_case == "mismatched" else thread_id}
+            if metadata_case != "missing":
+                thread["cwd"] = "relative" if metadata_case == "relative" else str(native_cwd)
+            return {"result": {"thread": thread}}
+
         async def close(self) -> None:
             return None
 
     class _AppServer:
         async def close(self) -> None:
             return None
+
+    client = _Client()
+    if metadata_case in {"stale-started-event", "stale-resume-response"}:
+        from omnigent.harnesses.codex_native.app_server import CodexAppServerClient
+
+        client = CodexAppServerClient(ws_url="ws://127.0.0.1:1")
+        snapshot = {"id": thread_id, "cwd": str(workspace)}
+
+        class _Socket:
+            close_code = 1000
+            close_reason = ""
+
+            def __aiter__(self):
+                async def messages():
+                    yield json.dumps({"method": "thread/started", "params": {"thread": snapshot}})
+
+                return messages()
+
+            async def send(self, raw):
+                envelope = json.loads(raw)
+                method = envelope["method"]
+                assert method in {"thread/resume", "thread/read"}
+                if method == "thread/read":
+                    assert envelope["params"] == {"threadId": thread_id, "includeTurns": False}
+                    metadata_reads.append(method)
+                client._pending_requests[envelope["id"]].set_result(
+                    {
+                        "result": {
+                            "thread": (
+                                {"id": thread_id, "cwd": str(native_cwd)}
+                                if method == "thread/read"
+                                else snapshot
+                            )
+                        }
+                    }
+                )
+
+            async def close(self):
+                return None
+
+        client._ws = _Socket()
+        if metadata_case == "stale-started-event":
+            await client._reader_loop()
+        else:
+            await client.request("thread/resume", {"threadId": thread_id})
 
     monkeypatch.setattr(codex_native_forwarder, "wait_for_thread_started", _fake_wait)
     monkeypatch.setattr(codex_native_forwarder, "supervise_forwarder", _fake_supervise)
@@ -5211,11 +5456,21 @@ async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cw
 
     session_id = "9f1f7f7bd7f24f80a621d9a3ba3fbc10"
     codex_native_bridge.write_bridge_startup_timeout(tmp_path, 120.0)
-    _AUTO_CODEX_APP_SERVERS[session_id] = _AppServer()
+    owner = _AppServer()
+    _AUTO_CODEX_APP_SERVERS[session_id] = owner
+    expected_error = (
+        RuntimeError
+        if plan_rejected or metadata_case in {"mismatched", "missing", "relative"}
+        else OSError
+        if metadata_case == "read-error"
+        else asyncio.CancelledError
+        if metadata_case in {"cancelled", "replaced"}
+        else None
+    )
     try:
         with (
-            pytest.raises(RuntimeError, match="Could not enable Codex Plan mode")
-            if plan_rejected
+            pytest.raises(expected_error)
+            if expected_error is not None
             else contextlib.nullcontext()
         ):
             await _codex_discover_thread_and_forward(
@@ -5224,7 +5479,8 @@ async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cw
                 codex_ws_url="ws://127.0.0.1:1",
                 codex_home=tmp_path / "codex-home",
                 workspace=str(workspace),
-                event_client=_Client(),  # type: ignore[arg-type]
+                event_client=client,  # type: ignore[arg-type]
+                app_server=owner,  # type: ignore[arg-type]
                 routing_summary="provider 'test' (model=gpt-test)",
                 thread_start_timeout_seconds=120.0,
                 apply_plan_mode=_apply_plan_mode,
@@ -5241,6 +5497,24 @@ async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cw
         assert failure is not None and failure.code == "codex_plan_mode_failed"
         assert patch_requests == []
         return
+    if metadata_case in {
+        "mismatched",
+        "missing",
+        "relative",
+        "read-error",
+        "cancelled",
+        "replaced",
+    }:
+        state = codex_native_bridge.read_bridge_state(tmp_path)
+        if metadata_case == "replaced":
+            assert state is not None and state.thread_id == "thread_replacement"
+        else:
+            assert state is None
+        if metadata_case not in {"cancelled", "replaced"}:
+            failure = codex_native_bridge.read_bridge_startup_failure(tmp_path)
+            assert failure is not None and failure.code == "codex_thread_cwd_unavailable"
+        assert patch_requests == []
+        return
     assert len(patch_requests) == 1
     patch_request = patch_requests[0]
     assert patch_request.method == "PATCH"
@@ -5254,7 +5528,8 @@ async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cw
     assert state is not None
     assert state.session_id == session_id
     assert state.thread_id == thread_id
-    assert state.cwd == str(workspace)
+    assert state.cwd == str(native_cwd)
+    assert metadata_reads == ["thread/read"]
     assert wait_calls == [{"timeout": 120.0}]
     assert codex_native_bridge.read_bridge_startup_timeout(tmp_path) == 120.0
 
@@ -5534,6 +5809,7 @@ async def test_auto_create_codex_terminal_default_pin_requires_a_fresh_catalog(
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
+        trust_project = False
         codex_cli_version: tuple[int, int, int] | None = (0, 145, 0)
 
         def __init__(self) -> None:
@@ -5592,6 +5868,7 @@ async def test_auto_create_codex_terminal_default_pin_requires_a_fresh_catalog(
         cwd: Path | None = None,
         model_provider: str | None = None,
         rollout_path: Path | None = None,
+        on_resumed: Callable[[Any], Awaitable[None]] | None = None,
     ) -> None:
         """
         Accept preloading of the known Codex thread.
@@ -5600,7 +5877,8 @@ async def test_auto_create_codex_terminal_default_pin_requires_a_fresh_catalog(
         :param loaded_thread_id: Thread id passed to ``thread/resume``.
         :param terminal_launch_args: Pass-through args, unused.
         """
-        del transport, loaded_thread_id, terminal_launch_args
+        assert on_resumed is not None and cwd is not None
+        await on_resumed(_CodexThreadMetadataClient(loaded_thread_id, cwd))
 
     async def _fake_forward_known_thread(**kwargs: Any) -> None:
         """
@@ -5775,6 +6053,7 @@ async def test_auto_create_codex_terminal_accepts_gateway_spelled_override(
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
+        trust_project = False
         codex_cli_version: tuple[int, int, int] | None = (0, 145, 0)
 
         def __init__(self) -> None:
@@ -5833,9 +6112,11 @@ async def test_auto_create_codex_terminal_accepts_gateway_spelled_override(
         cwd: Path | None = None,
         model_provider: str | None = None,
         rollout_path: Path | None = None,
+        on_resumed: Callable[[Any], Awaitable[None]] | None = None,
     ) -> None:
         """Accept preloading of the known Codex thread."""
-        del transport, loaded_thread_id, terminal_launch_args
+        assert on_resumed is not None and cwd is not None
+        await on_resumed(_CodexThreadMetadataClient(loaded_thread_id, cwd))
 
     async def _fake_forward_known_thread(**kwargs: Any) -> None:
         """Accept the known-thread forwarder invocation."""

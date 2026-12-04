@@ -64,6 +64,7 @@ from omnigent.harnesses.codex_native.launch_args import (
     _write_private_config,
     absolute_codex_path,
     canonical_codex_launch_args,
+    codex_config_overrides,
     codex_config_profile,
     codex_workspace_roots,
     materialize_codex_config_profile,
@@ -150,6 +151,7 @@ _EFFORT_CONNECT_TIMEOUT_SECONDS = 2.0
 _EFFORT_SETTINGS_UPDATE_TIMEOUT_SECONDS = 2.0
 _EFFORT_CLOSE_TIMEOUT_SECONDS = 2.0
 _MODEL_PROVIDER_READ_TIMEOUT_SECONDS = 2.0
+_PROJECT_TRUST_UPDATE_TIMEOUT_SECONDS = 2.0
 # Model discovery is a best-effort side process whose callers fall back to a
 # cached or bundled catalog, so it keeps a short readiness budget.
 _CONNECT_TIMEOUT_SECONDS = 10.0
@@ -3979,6 +3981,169 @@ def _trust_codex_project(codex_home: Path, cwd: Path) -> None:
     config_path.write_text(tomlkit.dumps(document), encoding="utf-8")
 
 
+async def _read_codex_thread_cwd(client: CodexAppServerClient, thread_id: str) -> str:
+    """Read the requested native thread's directory before publishing its delivery bridge."""
+    response = await asyncio.wait_for(
+        client.request("thread/read", {"threadId": thread_id, "includeTurns": False}),
+        timeout=_MODEL_PROVIDER_READ_TIMEOUT_SECONDS,
+    )
+    result = response.get("result")
+    thread = result.get("thread") if isinstance(result, dict) else None
+    cwd = thread.get("cwd") if isinstance(thread, dict) else None
+    if (
+        not isinstance(thread, dict)
+        or thread.get("id") != thread_id
+        or not isinstance(cwd, str)
+        or not Path(cwd).is_absolute()
+    ):
+        raise RuntimeError("Codex did not confirm the requested thread's working directory")
+    return cwd
+
+
+def _codex_descendant_may_inherit_trust(
+    config: Mapping[str, object], workspace: Path, selected: Path
+) -> bool:
+    """Respect effective project policy before carrying workspace trust to a descendant."""
+    if config.get("profile") is not None:
+        return False
+    projects = config.get("projects")
+    if not isinstance(projects, Mapping):
+        return False
+    workspace_project = projects.get(str(workspace))
+    if (
+        not isinstance(workspace_project, Mapping)
+        or workspace_project.get("trust_level") != "trusted"
+    ):
+        return False
+    for path, project in projects.items():
+        if not isinstance(project, Mapping) or project.get("trust_level") != "untrusted":
+            continue
+        project_path = Path(str(path)).expanduser()
+        if not project_path.is_absolute():
+            return False
+        project_path = project_path.resolve()
+        if project_path.is_relative_to(workspace) and selected.is_relative_to(project_path):
+            return False
+    markers = config.get("project_root_markers")
+    if markers is None:
+        markers = [".git"]
+    if not isinstance(markers, list) or any(
+        not isinstance(marker, str) or not marker or Path(marker).name != marker
+        for marker in markers
+    ):
+        return False
+    project_markers = {".git", ".codex", *markers}
+    for directory in (selected, *selected.parents):
+        if directory == workspace:
+            break
+        if any(
+            (directory / marker).exists() or (directory / marker).is_symlink()
+            for marker in project_markers
+        ):
+            return False
+    selected_project = projects.get(str(selected))
+    if isinstance(selected_project, Mapping) and selected_project.get("trust_level") == "trusted":
+        return False
+    return True
+
+
+async def _inherit_codex_project_trust(
+    app_server: CodexNativeAppServer, workspace: Path, codex_args: Sequence[str]
+) -> bool:
+    """Version-check one native trust edit without retrying an unconfirmed write."""
+    client: CodexAppServerClient | None = None
+    try:
+        selected, _additional_roots = codex_workspace_roots(codex_args, workspace)
+        workspace, selected = workspace.resolve(), selected.resolve()
+        if (
+            selected == workspace
+            or not selected.is_relative_to(workspace)
+            or not selected.is_dir()
+        ):
+            return False
+        if app_server.config_profile is not None or codex_config_profile(codex_args) is not None:
+            return False
+        if (app_server.codex_home / ".omnigent-config-profile.toml").exists():
+            return False
+        for override in (*app_server.config_overrides, *codex_config_overrides(codex_args)):
+            key, separator, _value = override.partition("=")
+            if not separator:
+                return False
+            keys = tomlkit.parse(f"{key}=false")
+            if {"projects", "project_root_markers", "profile", "profiles"}.intersection(keys):
+                return False
+        client = (
+            CodexAppServerClient(ws_url=app_server.listen_url)
+            if app_server.listen_url is not None
+            else CodexAppServerClient(app_server.socket_path)
+        )
+        async with asyncio.timeout(_PROJECT_TRUST_UPDATE_TIMEOUT_SECONDS):
+            await client.connect()
+            response = await client.request(
+                "config/read", {"includeLayers": True, "cwd": str(selected)}
+            )
+            result = response.get("result")
+            config = result.get("config") if isinstance(result, dict) else None
+            layers = result.get("layers") if isinstance(result, dict) else None
+            if not isinstance(config, dict) or not isinstance(layers, list):
+                return False
+            if not _codex_descendant_may_inherit_trust(config, workspace, selected):
+                return False
+            config_path = app_server.codex_home / "config.toml"
+            versions: list[str] = []
+            for layer in layers:
+                if not isinstance(layer, dict) or not isinstance(layer.get("name"), dict):
+                    return False
+                name = layer["name"]
+                if name.get("type") != "user":
+                    continue
+                path, version = name.get("file"), layer.get("version")
+                if (
+                    not isinstance(path, str)
+                    or Path(path).resolve() != config_path.resolve()
+                    or not isinstance(version, str)
+                    or not version
+                    or name.get("profile") is not None
+                ):
+                    return False
+                versions.append(version)
+            if len(versions) != 1:
+                return False
+            await client.request(
+                "config/batchWrite",
+                {
+                    "filePath": str(config_path),
+                    "expectedVersion": versions[0],
+                    "reloadUserConfig": True,
+                    "edits": [
+                        {
+                            "keyPath": f"projects.{json.dumps(str(selected))}.trust_level",
+                            "value": "trusted",
+                            "mergeStrategy": "replace",
+                        }
+                    ],
+                },
+            )
+            return True
+    except (
+        OSError,
+        RuntimeError,
+        TimeoutError,
+        ValueError,
+        ConnectionClosed,
+        tomlkit.exceptions.TOMLKitError,
+    ) as error:
+        _logger.warning(
+            "Codex descendant trust inheritance was not confirmed (%s)",
+            type(error).__name__,
+        )
+        return False
+    finally:
+        if client is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(client.close(), timeout=_EFFORT_CLOSE_TIMEOUT_SECONDS)
+
+
 def _add_codex_writable_roots(codex_home: Path, roots: Sequence[str]) -> None:
     """
     Append ``--add-dir`` roots to the private config's workspace-write roots.
@@ -5483,6 +5648,7 @@ async def preload_codex_thread_for_resume(
     cwd: Path | None = None,
     model_provider: str | None = None,
     rollout_path: Path | None = None,
+    on_resumed: Callable[[CodexAppServerClient], Awaitable[None]] | None = None,
 ) -> CodexAppServerClient | None:
     """
     Load an existing Codex thread into a freshly started app-server.
@@ -5507,6 +5673,8 @@ async def preload_codex_thread_for_resume(
         because its effective provider differs, e.g. under a managed config, or
         because the thread's recorded provider is no longer configured.
         None surfaces that refusal.
+    :param on_resumed: Setup to complete on the loaded thread before its preload
+        connection is closed or transferred to the forwarder.
     :returns: The subscribed client when retained, otherwise None.
     :raises RuntimeError: If the app-server rejects the resume.
     """
@@ -5590,6 +5758,8 @@ async def preload_codex_thread_for_resume(
             await client.request(
                 "thread/resume", {**resume_params, "modelProvider": current_provider}
             )
+        if on_resumed is not None:
+            await on_resumed(client)
         if retain_client:
             retained = True
             return client

@@ -5225,33 +5225,13 @@ class _CodexTerminalCli:
     codex_cli_version: tuple[int, int, int] | None
 
 
-async def _resolve_codex_terminal_cli(
-    *,
-    workspace: str,
-    app_server: CodexNativeAppServer,
-    resume: bool,
-) -> _CodexTerminalCli:
-    """
-    Read the configured Codex TUI launch for a session workspace.
-
-    A configured wrapper can run a different Codex than the app-server, so a
-    resume probes the wrapper itself to decide which resume args it accepts.
-
-    :param workspace: Session workspace whose project config applies, e.g.
-        ``"/Users/me/repo"``.
-    :param app_server: App-server the TUI attaches to.
-    :param resume: ``True`` when the TUI resumes an existing thread.
-    :returns: The configured command, its args, and the TUI's Codex version.
-    """
+def _configured_codex_terminal_cli(workspace: str) -> _CodexTerminalCli:
+    """Snapshot the terminal command and native arguments from the session's config."""
     from omnigent.config import load_effective_config
     from omnigent.harness_startup_config import (
         resolve_harness_args,
         resolve_harness_config,
     )
-    from omnigent.harnesses.codex_native.app_server import (
-        codex_remote_resume_omits_permission_args,
-    )
-    from omnigent.inner.codex_executor import _codex_cli_version
 
     # Read project config from the session workspace; the runner's cwd may be gone.
     cfg = load_effective_config(workspace=workspace)
@@ -5266,31 +5246,119 @@ async def _resolve_codex_terminal_cli(
             command=None,
             wrapper_args=(),
             codex_args=configured_args,
-            codex_cli_version=app_server.codex_cli_version,
+            codex_cli_version=None,
         )
-    wrapper_end = len(configured_args)
-    if not resume:
+    return _CodexTerminalCli(
+        command=command, wrapper_args=configured_args, codex_args=(), codex_cli_version=None
+    )
+
+
+async def _resolve_codex_terminal_cli(
+    *,
+    workspace: str,
+    app_server: CodexNativeAppServer,
+    resume: bool,
+    configured_cli: _CodexTerminalCli | None = None,
+) -> _CodexTerminalCli:
+    """Resolve native compatibility while preserving this launch's selected arguments."""
+    from omnigent.harnesses.codex_native.app_server import (
+        codex_remote_resume_omits_permission_args,
+    )
+    from omnigent.inner.codex_executor import _codex_cli_version
+
+    terminal_cli = configured_cli or _configured_codex_terminal_cli(workspace)
+    if terminal_cli.command is None or not resume:
         codex_cli_version = app_server.codex_cli_version
     else:
-        codex_cli_version = await _codex_cli_version(command, *configured_args)
+        codex_cli_version = await _codex_cli_version(
+            terminal_cli.command, *terminal_cli.wrapper_args
+        )
         if codex_cli_version is None:
             codex_cli_version = app_server.codex_cli_version
             _logger.info(
                 "Codex resume: configured command %r reported no Codex version; "
                 "retaining the app-server-based compatibility fallback",
-                command,
+                terminal_cli.command,
             )
-        if codex_remote_resume_omits_permission_args(codex_cli_version):
-            # An outer launcher can have its own "--" and permission-like flags.
-            for index in range(1, len(configured_args)):
-                if configured_args[index - 1 : index + 1] == ("codex", "--"):
-                    wrapper_end = index + 1
-                    break
-    return _CodexTerminalCli(
-        command=command,
-        wrapper_args=configured_args[:wrapper_end],
-        codex_args=configured_args[wrapper_end:],
+    wrapper_end = len(terminal_cli.wrapper_args)
+    if (
+        terminal_cli.command is not None
+        and resume
+        and codex_remote_resume_omits_permission_args(codex_cli_version)
+    ):
+        # An outer launcher can have its own "--" and permission-like flags.
+        for index in range(1, len(terminal_cli.wrapper_args)):
+            if terminal_cli.wrapper_args[index - 1 : index + 1] == ("codex", "--"):
+                wrapper_end = index + 1
+                break
+    return dataclasses.replace(
+        terminal_cli,
+        wrapper_args=terminal_cli.wrapper_args[:wrapper_end],
+        codex_args=(*terminal_cli.wrapper_args[wrapper_end:], *terminal_cli.codex_args),
         codex_cli_version=codex_cli_version,
+    )
+
+
+def _codex_terminal_native_args(
+    terminal_cli: _CodexTerminalCli, codex_path: str | None, workspace: Path
+) -> tuple[str, ...] | None:
+    """Resolve native prefix arguments only for the host-selected executable."""
+    if terminal_cli.command is None:
+        return terminal_cli.codex_args
+    if codex_path is None:
+        return None
+    try:
+        command = terminal_cli.command
+        if not Path(command).is_absolute() and os.path.dirname(command):
+            command = str(workspace / command)
+        configured_cli = resolve_cli_binary(command)
+        native_cli = resolve_cli_binary(codex_path)
+        if configured_cli and native_cli and Path(configured_cli).samefile(native_cli):
+            return (*terminal_cli.wrapper_args, *terminal_cli.codex_args)
+    except OSError:
+        return None
+    return None
+
+
+async def _publish_codex_native_bridge(
+    *,
+    bridge_dir: Path,
+    state: CodexNativeBridgeState,
+    client: CodexAppServerClient,
+    app_server: CodexNativeAppServer | None = None,
+) -> None:
+    """Publish native directory metadata only for the owning app-server generation."""
+    from omnigent.harnesses.codex_native.app_server import _read_codex_thread_cwd
+    from omnigent.harnesses.codex_native.bridge import (
+        write_bridge_startup_error,
+        write_bridge_state,
+    )
+
+    def owns_launch() -> bool:
+        return app_server is None or _AUTO_CODEX_APP_SERVERS.get(state.session_id) is app_server
+
+    try:
+        cwd = await _read_codex_thread_cwd(client, state.thread_id)
+    except (OSError, RuntimeError, TimeoutError, ValueError):
+        if not owns_launch():
+            raise asyncio.CancelledError("Codex launch was replaced") from None
+        write_bridge_startup_error(
+            bridge_dir,
+            "Codex could not confirm this thread's working directory. "
+            "Your message was not delivered.",
+            code="codex_thread_cwd_unavailable",
+        )
+        raise
+    if not owns_launch():
+        raise asyncio.CancelledError("Codex launch was replaced")
+    write_bridge_state(bridge_dir, dataclasses.replace(state, cwd=cwd))
+    _logger.info(
+        "Codex native working directory bound to its delivery bridge",
+        extra=debug_event(
+            "codex_native_working_directory_bound",
+            session_id=state.session_id,
+            differs_from_workspace=state.cwd is not None and Path(cwd) != Path(state.cwd),
+        ),
     )
 
 
@@ -5311,6 +5379,7 @@ async def _launch_codex_native_tui(
     from omnigent.harnesses.codex_native.app_server import (
         _MIN_BYPASS_HOOK_TRUST_CODEX_VERSION,
         _format_codex_version,
+        _inherit_codex_project_trust,
         build_codex_remote_args,
         codex_terminal_env,
     )
@@ -5330,6 +5399,21 @@ async def _launch_codex_native_tui(
         terminal_cli = await _resolve_codex_terminal_cli(
             workspace=workspace, app_server=app_server, resume=thread_id is not None
         )
+    if app_server.trust_project:
+        trust_args = _codex_terminal_native_args(
+            terminal_cli, app_server.codex_path, Path(workspace)
+        )
+        if trust_args is not None and await _inherit_codex_project_trust(
+            app_server,
+            Path(workspace),
+            (*trust_args, *(launch_config.terminal_launch_args or ())),
+        ):
+            _logger.info(
+                "Codex selected workspace inherited its parent workspace's project trust",
+                extra=debug_event(
+                    "codex_descendant_project_trust_inherited", session_id=session_id
+                ),
+            )
     # A wrapper whose version probe failed keeps the app-server's hook-trust decision.
     hook_trust_version = terminal_cli.codex_cli_version or app_server.codex_cli_version
     codex_remote_args = build_codex_remote_args(
@@ -5618,7 +5702,6 @@ async def _auto_create_codex_terminal(
         read_bridge_state,
         socket_path_for_bridge_dir,
         write_bridge_startup_timeout,
-        write_bridge_state,
     )
     from omnigent.inner.codex_executor import codex_extended_catalog_env
 
@@ -5690,6 +5773,17 @@ async def _auto_create_codex_terminal(
     from omnigent.inner.codex_executor import _find_codex_cli
 
     _codex_cli_path = _find_codex_cli()
+    configured_terminal_cli = _configured_codex_terminal_cli(workspace)
+    native_prefix_args = _codex_terminal_native_args(
+        configured_terminal_cli, _codex_cli_path, Path(workspace)
+    )
+    from omnigent.harnesses.codex_native.launch_args import codex_workspace_roots
+
+    codex_resume_workspace = (
+        codex_workspace_roots([*native_prefix_args, *_codex_terminal_args], Path(workspace))[0]
+        if native_prefix_args is not None
+        else Path(workspace).resolve()
+    )
     _catalog_launch = None
     _fresh_codex_catalog: list[_JsonObject] | None = None
     try:
@@ -5889,7 +5983,7 @@ async def _auto_create_codex_terminal(
         )
 
         target_thread_id = _mint_codex_thread_id()
-        clone_workspace = Path(workspace).resolve()
+        clone_workspace = codex_resume_workspace
         try:
             cloned_rollout = _clone_codex_rollout(
                 source_session_id=launch_config.fork_source_id,
@@ -5980,7 +6074,7 @@ async def _auto_create_codex_terminal(
         )
 
         target_thread_id = _mint_codex_thread_id()
-        clone_workspace = Path(workspace).resolve()
+        clone_workspace = codex_resume_workspace
         try:
             built_rollout = await _ensure_local_codex_resume_rollout(
                 server_client,
@@ -6040,7 +6134,7 @@ async def _auto_create_codex_terminal(
             session_id=session_id,
             external_session_id=launch_config.external_session_id,
             codex_home=codex_home,
-            workspace=Path(workspace).resolve(),
+            workspace=codex_resume_workspace,
             model_provider=_session_meta_provider,
             codex_path=_codex_cli_path,
             terminal_launch_args=launch_config.terminal_launch_args,
@@ -6219,7 +6313,62 @@ async def _auto_create_codex_terminal(
         client_name="omnigent-codex-native-auto",
     )
     retained_resume_client: CodexAppServerClient | None = None
-    terminal_cli: _CodexTerminalCli | None = None
+    terminal_cli = dataclasses.replace(
+        configured_terminal_cli, codex_cli_version=app_server.codex_cli_version
+    )
+    resume_completed = False
+    apply_plan_mode = (
+        functools.partial(
+            _apply_codex_launch_plan_mode,
+            bridge_dir=bridge_dir,
+            codex_ws_url=codex_ws_url,
+            model=_codex_launch.model,
+            effort=launch_config.reasoning_effort,
+        )
+        if launch_config.plan_mode
+        else None
+    )
+
+    async def publish_resumed_bridge(client: CodexAppServerClient) -> None:
+        nonlocal resume_completed
+        resume_completed = True
+        thread_id = launch_config.external_session_id
+        assert thread_id is not None
+        if launch_config.reasoning_effort:
+            # A resumed thread runs the rollout's effort, not the config pin.
+            try:
+                await apply_codex_thread_effort(
+                    codex_ws_url,
+                    thread_id,
+                    launch_config.reasoning_effort,
+                    model=_codex_launch.model,
+                    bridge_dir=bridge_dir,
+                )
+            except Exception:  # a failed update must not sink the launch
+                _logger.warning(
+                    "codex-native: could not apply reasoning effort %r to resumed thread "
+                    "%s for session %s; the next web turn re-applies it",
+                    launch_config.reasoning_effort,
+                    thread_id,
+                    session_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+        if apply_plan_mode is not None:
+            await apply_plan_mode(thread_id)
+        await _publish_codex_native_bridge(
+            bridge_dir=bridge_dir,
+            state=CodexNativeBridgeState(
+                session_id=session_id,
+                socket_path=codex_ws_url,
+                thread_id=thread_id,
+                codex_home=str(codex_home),
+                cwd=workspace,
+            ),
+            client=client,
+            app_server=app_server,
+        )
+
     if launch_config.external_session_id is not None:
         from omnigent.harnesses.codex_native.main import _find_codex_rollout
 
@@ -6228,7 +6377,13 @@ async def _auto_create_codex_terminal(
                 _find_codex_rollout, codex_home, launch_config.external_session_id
             )
             terminal_cli = await _resolve_codex_terminal_cli(
-                workspace=workspace, app_server=app_server, resume=True
+                workspace=workspace,
+                app_server=app_server,
+                resume=True,
+                configured_cli=configured_terminal_cli,
+            )
+            native_args = _codex_terminal_native_args(
+                terminal_cli, app_server.codex_path, Path(workspace)
             )
             # The rollout was written above, so a missing one is codex still
             # indexing it or skipping a file it cannot read: retry, then reset.
@@ -6238,7 +6393,7 @@ async def _auto_create_codex_terminal(
                         codex_ws_url,
                         launch_config.external_session_id,
                         terminal_launch_args=[
-                            *terminal_cli.codex_args,
+                            *(native_args if native_args is not None else terminal_cli.codex_args),
                             *(launch_config.terminal_launch_args or ()),
                         ],
                         cwd=Path(workspace),
@@ -6251,24 +6406,36 @@ async def _auto_create_codex_terminal(
                             terminal_cli.codex_cli_version
                         ),
                         rollout_path=resume_rollout,
+                        on_resumed=publish_resumed_bridge,
                     )
                     break
                 except Exception as exc:
-                    if retry_delay_s is None or not is_missing_rollout_error(exc):
+                    if (
+                        resume_completed
+                        or retry_delay_s is None
+                        or not is_missing_rollout_error(exc)
+                    ):
                         raise
                     await asyncio.sleep(retry_delay_s)
             if retained_resume_client is not None:
                 event_client = retained_resume_client
         except BaseException as exc:
-            if not isinstance(exc, Exception) or not (
-                is_unreadable_thread_error(exc) or is_missing_rollout_error(exc)
+            if (
+                resume_completed
+                or not isinstance(exc, Exception)
+                or not (is_unreadable_thread_error(exc) or is_missing_rollout_error(exc))
             ):
                 # The app-server started above must not outlive a refused resume:
                 # without this close, every retry stacked another live codex
                 # process (and only the newest stayed tracked for teardown).
                 with contextlib.suppress(Exception):
                     await app_server.close()
-                _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+                if _AUTO_CODEX_APP_SERVERS.get(session_id) is app_server:
+                    _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+                if _codex_router is not None:
+                    await _shutdown_session_router_async(session_id, _codex_router)
+                if _codex_turn_router is not None:
+                    await _shutdown_session_turn_router_async(session_id, _codex_turn_router)
                 raise
             # Codex cannot load this thread's rollout, so no further retry can
             # resume it. Start a fresh thread on the same app-server instead of
@@ -6306,18 +6473,6 @@ async def _auto_create_codex_terminal(
             _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
             raise
 
-    apply_plan_mode = (
-        functools.partial(
-            _apply_codex_launch_plan_mode,
-            bridge_dir=bridge_dir,
-            codex_ws_url=codex_ws_url,
-            model=_codex_launch.model,
-            effort=launch_config.reasoning_effort,
-        )
-        if launch_config.plan_mode
-        else None
-    )
-
     # Register the Codex TUI as a streamable terminal resource attached to
     # the app-server started above (``--remote`` over its loopback ws
     # endpoint). Without this the session can have a working chat path
@@ -6338,43 +6493,6 @@ async def _auto_create_codex_terminal(
     # below: a raise here must still close them and drop the
     # ``_AUTO_CODEX_APP_SERVERS`` entry, or the failure leaks the app-server.
     try:
-        if launch_config.external_session_id is not None:
-            if launch_config.reasoning_effort:
-                # A resumed thread runs the rollout's effort, not the config pin.
-                try:
-                    await apply_codex_thread_effort(
-                        codex_ws_url,
-                        launch_config.external_session_id,
-                        launch_config.reasoning_effort,
-                        model=_codex_launch.model,
-                        bridge_dir=bridge_dir,
-                    )
-                except Exception:  # a failed update must not sink the launch
-                    _logger.warning(
-                        "codex-native: could not apply reasoning effort %r to resumed thread "
-                        "%s for session %s; the next web turn re-applies it",
-                        launch_config.reasoning_effort,
-                        launch_config.external_session_id,
-                        session_id,
-                        exc_info=True,
-                        extra={"session_id": session_id},
-                    )
-            if apply_plan_mode is not None:
-                # A resumed thread comes back in Default mode, like its effort.
-                await apply_plan_mode(launch_config.external_session_id)
-            # Publish after resume repair so live settings cannot interleave it.
-            write_bridge_state(
-                bridge_dir,
-                CodexNativeBridgeState(
-                    session_id=session_id,
-                    socket_path=codex_ws_url,
-                    thread_id=launch_config.external_session_id,
-                    codex_home=str(codex_home),
-                    # The session workspace: without it the executor falls back
-                    # to the runner process's own cwd when starting turns.
-                    cwd=workspace,
-                ),
-            )
         launched = await _launch_codex_native_tui(
             session_id,
             resource_registry,
@@ -6395,7 +6513,8 @@ async def _auto_create_codex_terminal(
             await event_client.close()
         with contextlib.suppress(Exception):
             await app_server.close()
-        _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+        if _AUTO_CODEX_APP_SERVERS.get(session_id) is app_server:
+            _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
         await _shutdown_session_router_async(session_id, _codex_router)
         await _shutdown_session_turn_router_async(session_id, _codex_turn_router)
         raise
@@ -6797,7 +6916,6 @@ async def _codex_discover_thread_and_forward(
         end_startup_pending,
         record_app_server_stopped,
         write_bridge_startup_error,
-        write_bridge_state,
     )
     from omnigent.harnesses.codex_native.diagnostics import collect_codex_startup_diagnostics
     from omnigent.harnesses.codex_native.forwarder import (
@@ -7033,17 +7151,17 @@ async def _codex_discover_thread_and_forward(
             clear_bridge_startup_error(bridge_dir)
         if apply_plan_mode is not None:
             await apply_plan_mode(thread_id)
-        write_bridge_state(
-            bridge_dir,
-            CodexNativeBridgeState(
+        await _publish_codex_native_bridge(
+            bridge_dir=bridge_dir,
+            state=CodexNativeBridgeState(
                 session_id=session_id,
                 socket_path=codex_ws_url,
                 thread_id=thread_id,
                 codex_home=str(codex_home),
-                # The session workspace: without it the executor falls back
-                # to the runner process's own cwd when starting turns.
                 cwd=workspace,
             ),
+            client=event_client,
+            app_server=app_server,
         )
         if startup_pending_recorded:
             # A still-starting record goes only once the state is up, so a turn held on it
