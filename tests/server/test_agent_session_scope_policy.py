@@ -334,7 +334,7 @@ def test_hosted_target_does_not_enumerate_runner_origins(policy):
 def test_factory_off_checks_read_nothing_and_a_filed_agents_list_reads_only_its_own_session(
     policy,
 ):
-    """With Factory off, a filed agent's list still stays in its project and unfiled sessions.
+    """With Factory off, a filed agent's list and creates stay in its project.
 
     Main's version of this test has the agent reach everything its person does with no read;
     this branch keeps the filed agent inside its project, which costs one read of its own session.
@@ -344,10 +344,18 @@ def test_factory_off_checks_read_nothing_and_a_filed_agents_list_reads_only_its_
     caller.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     for operation in ("read", "change", "own"):
         scope.require(caller, sessions["foreign"].id, operation)
-    assert scope.project_for_create(caller, None, "Q", True) == "Q"
     assert scope.hidden_ids(connection("person"), list(sessions.values())) == set()
     store.get_conversation.assert_not_called()
     store.list_conversations_by_runner_id.assert_not_called()
+
+    # A create in another project is refused; the check reads only the agent's own session.
+    with pytest.raises(OmnigentError, match="filed in"):
+        scope.project_for_create(caller, None, "Q", True)
+    assert scope.project_for_create(caller, None, "P", True) == "P"
+    assert {call.args[0] for call in store.get_conversation.call_args_list} == {
+        sessions["source"].id
+    }
+    store.get_conversation.reset_mock()
 
     hidden = scope.hidden_ids(caller, list(sessions.values()))
 
