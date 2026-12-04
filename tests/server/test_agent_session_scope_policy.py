@@ -66,21 +66,21 @@ def policy():
         (CLOSED_LABEL_KEY, SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY),
     )
 
-    def get(value, *, label_keys):
-        # An access decision's load also reads the Otto label, in the same query.
-        assert label_keys in {*projections, *map(with_assistant_label, projections)}
+    def get(value, *, label_keys=None):
+        # An access decision's load also reads the Otto label, in the same query. A load
+        # without a projection reads every label, as the real store does.
+        assert label_keys is None or label_keys in {
+            *projections,
+            *map(with_assistant_label, projections),
+        }
         row = next((row for row in sessions.values() if row.id == value), None)
-        return (
-            SimpleNamespace(
-                **{
-                    **vars(row),
-                    "labels": {
-                        key: value for key, value in row.labels.items() if key in label_keys
-                    },
-                }
-            )
-            if row
-            else None
+        if row is None or label_keys is None:
+            return row
+        return SimpleNamespace(
+            **{
+                **vars(row),
+                "labels": {key: value for key, value in row.labels.items() if key in label_keys},
+            }
         )
 
     def listed(runner, *, limit, label_keys):
@@ -331,15 +331,35 @@ def test_hosted_target_does_not_enumerate_runner_origins(policy):
     scope.require(connection("overflow"), sessions["overflow_0"].id, "own")
 
 
-def test_factory_off_never_reads_storage(policy):
+def test_factory_off_checks_read_nothing_and_a_filed_agents_list_reads_only_its_own_session(
+    policy,
+):
+    """With Factory off, a filed agent's list still stays in its project and unfiled sessions.
+
+    Main's version of this test has the agent reach everything its person does with no read;
+    this branch keeps the filed agent inside its project, which costs one read of its own session.
+    """
     scope, sessions, store, connection, _ = policy
     caller = connection("named")
     caller.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     for operation in ("read", "change", "own"):
         scope.require(caller, sessions["foreign"].id, operation)
     assert scope.project_for_create(caller, None, "Q", True) == "Q"
-    assert scope.hidden_ids(caller, list(sessions.values())) == set()
+    assert scope.hidden_ids(connection("person"), list(sessions.values())) == set()
     store.get_conversation.assert_not_called()
+    store.list_conversations_by_runner_id.assert_not_called()
+
+    hidden = scope.hidden_ids(caller, list(sessions.values()))
+
+    assert sessions["foreign"].id in hidden
+    assert (
+        not {sessions["peer"].id, sessions["unfiled"].id, sessions["started_foreign"].id} & hidden
+    )
+    # None of these sessions has a parent outside the agent's project, so the only row read
+    # is the agent's own calling session.
+    assert {call.args[0] for call in store.get_conversation.call_args_list} == {
+        sessions["source"].id
+    }
     store.list_conversations_by_runner_id.assert_not_called()
 
 

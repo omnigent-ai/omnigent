@@ -494,28 +494,45 @@ async def test_with_factory_on_an_unverified_agent_call_reaches_only_unfiled_ses
     assert not {alice["other_session"], alice["own_session"]} & seen
 
 
-async def test_with_factory_off_an_agent_reaches_what_its_person_does_and_no_scope_query_runs(
+async def test_with_factory_off_a_filed_agent_stays_in_its_project_and_its_person_runs_no_lookup(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """With Factory off, a filed agent still reaches only its project's and unfiled sessions.
+
+    Main's version of this test has the agent reach everything its person does; this branch
+    keeps a filed agent inside its project whether or not Factory is on.
+    """
     _set_factory(multi_user_app, False)
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
 
+    # Alice herself reaches every session, and no agent-scope lookup runs for her.
     def no_lookup(*_args: object) -> list[Any]:
-        raise AssertionError("the agent scope looked up sessions while Factory is off")
+        raise AssertionError("the agent scope looked up sessions for a person")
 
-    monkeypatch.setattr(AgentSessionScope, "_calling_sessions", no_lookup)
-    token_only = _token_only(alice["agent"])
-    for headers in (alice["agent"], token_only):
+    with monkeypatch.context() as patched:
+        patched.setattr(AgentSessionScope, "_calling_sessions", no_lookup)
         for suffix in ("", "/items"):
             path = f"/v1/sessions/{alice['other_session']}{suffix}"
-            response = await client.get(path, headers=headers)
-            assert response.status_code == 200, (path, response.text)
+            assert (await client.get(path, headers=_as_user(ALICE))).status_code == 200, path
+        seen_by_alice = _listed(await client.get(_LIST, headers=_as_user(ALICE)))
+    assert {alice["other_session"], alice["other_child"]} <= seen_by_alice
+
+    for headers in (alice["agent"], _token_only(alice["agent"])):
+        for session_id in (alice["other_session"], alice["other_child"]):
+            for suffix in ("", "/items"):
+                path = f"/v1/sessions/{session_id}{suffix}"
+                refused = await client.get(path, headers=headers)
+                assert refused.status_code == 404, (path, refused.text)
+        for session_id in (alice["own_session"], alice["unfiled"], alice["started"]):
+            response = await client.get(f"/v1/sessions/{session_id}", headers=headers)
+            assert response.status_code == 200, (session_id, response.text)
         seen = _listed(await client.get(_LIST, headers=headers))
-        assert {alice["other_session"], alice["other_child"]} <= seen
+        assert not {alice["other_session"], alice["other_child"]} & seen
+        assert {alice["own_session"], alice["unfiled"], alice["started"]} <= seen
 
 
 def test_every_route_naming_a_session_carries_the_scope(multi_user_app: FastAPI) -> None:
