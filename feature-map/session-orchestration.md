@@ -319,6 +319,13 @@ can supply their own provider through the existing launcher interface.
   tests/runner/test_app_sessions_native_events_options.py -k 'compact' --reruns 0`.
   These non-browser checks cover self-only dispatch, native turn settlement,
   SDK continuation, duplicate requests, unsupported harnesses, and teardown.
+- `self-compact` process coverage: `uv run --no-sync pytest
+  tests/e2e/test_claude_native_auto_compact_e2e.py -k self_compaction --reruns 0`
+  runs real Claude SDK and native Claude processes against a local Messages
+  provider. `uv run --no-sync pytest tests/e2e/test_codex_self_compaction_e2e.py
+  --reruns 0` covers native Codex against a local Responses provider, requiring
+  isolated system configuration. They verify queued MCP acknowledgements,
+  duplicate coalescing, deferred compaction, and a usable next-turn summary.
 
 For `created-by`, extend the creation journey below: open the worker and verify
 its header has no "Created by" label, and that its sidebar card names the manager
