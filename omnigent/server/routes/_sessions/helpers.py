@@ -8493,10 +8493,11 @@ async def _stop_session_via_runner_impl(
 
 @dataclass
 class _HostRunnerStopAttempt:
-    """Track frame handoff and explicit rejection across caller cancellation."""
+    """Track frame handoff, positive proof and rejection across caller cancellation."""
 
     dispatched: bool = False
     rejected: bool = False
+    confirmed_stopped: bool = False
 
 
 async def _stop_session_host_runner(
@@ -8606,6 +8607,8 @@ async def _stop_session_host_runner(
             return False
     finally:
         conn.pending_stops.pop(request_id, None)
+    if attempt is not None:
+        attempt.confirmed_stopped = result.get("status") == "stopped"
     if result.get("status") == "failed":
         if attempt is not None:
             attempt.rejected = True

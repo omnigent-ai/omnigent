@@ -5,12 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
 from pathlib import PureWindowsPath
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, Protocol, TypeVar, cast
 
 from sqlalchemy import (
     ColumnElement,
@@ -94,11 +94,13 @@ from omnigent.entities import (
     NewConversationItem,
     PagedList,
     SlashCommandData,
+    TerminalCommandData,
     parse_item_data,
 )
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
+from omnigent.runner_stop import RUNNER_STOP_FENCE_LABEL_KEY, RunnerStopFence
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_recovery import (
     RECOVERY_LABEL_PREFIX,
@@ -249,6 +251,7 @@ _SEARCH_CANDIDATE_WINDOW = 200
 # Ranked candidates one search reads. Bounds the total work when most matches
 # are unreadable; readable matches ranked below it are not returned.
 _SEARCH_MAX_CANDIDATES = 2_000
+_RunnerInputResult = TypeVar("_RunnerInputResult")
 
 # Escapes LIKE wildcards in a search query. ``/``, as SQLAlchemy's own
 # ``autoescape`` uses, sidesteps MySQL's backslash handling in string literals.
@@ -3049,6 +3052,174 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return set(rows)
 
+    @property
+    def supports_runner_stop_fences(self) -> bool:
+        """Adapters with public IDs must explicitly implement and opt in."""
+        return type(self) is SqlAlchemyConversationStore
+
+    def get_runner_stop_fence(self, conversation_id: str) -> RunnerStopFence | None:
+        with self._conv_session("get_runner_stop_fence") as session:
+            value = session.scalar(
+                select(SqlConversationLabel.value).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key == RUNNER_STOP_FENCE_LABEL_KEY,
+                )
+            )
+        return RunnerStopFence.from_json(value)
+
+    def replace_runner_stop_fence(
+        self,
+        conversation_id: str,
+        expected: RunnerStopFence | None,
+        replacement: RunnerStopFence | None,
+        *,
+        expected_runner_id: str,
+        settle_idle: bool = False,
+    ) -> bool:
+        if replacement is not None and replacement.runner_id != expected_runner_id:
+            raise ValueError("Stop fence runner must match its guarded binding")
+        if settle_idle and not (
+            (replacement is not None and replacement.confirmed)
+            or (replacement is None and expected is not None)
+        ):
+            raise ValueError("Idle settlement requires an acknowledged Stop generation")
+        if settle_idle and expected is not None and expected.runner_id != expected_runner_id:
+            return False
+        if (
+            replacement is not None
+            and replacement.confirmed
+            and (
+                expected is None
+                or (replacement.epoch, replacement.runner_id, replacement.stop_id)
+                != (expected.epoch, expected.runner_id, expected.stop_id)
+            )
+        ):
+            return False
+        if (
+            expected is not None
+            and expected.confirmed
+            and replacement is not None
+            and not replacement.confirmed
+            and (expected.epoch, expected.runner_id) == (replacement.epoch, replacement.runner_id)
+        ):
+            return False
+        encoded = replacement.to_json() if replacement is not None else None
+        if encoded is not None and len(encoded) > LABEL_VALUE_MAX_LEN:
+            raise ValueError("Runner Stop fence exceeds label storage limit")
+
+        def check_binding(meta_session: Session) -> bool:
+            meta = meta_session.get(
+                SqlConversationMetadata,
+                (current_workspace_id(), conversation_id),
+                with_for_update=True,
+            )
+            if meta is None or meta.runner_id != expected_runner_id:
+                return False
+            if settle_idle and meta.live_status not in {
+                None,
+                encode_session_live_status("idle"),
+                encode_session_live_status("running"),
+                encode_session_live_status("waiting"),
+            }:
+                return False
+
+            def exchange(session: Session) -> bool:
+                self._lock_conversation(session, conversation_id)
+                row = session.get(SqlConversation, (current_workspace_id(), conversation_id))
+                if row is None:
+                    return False
+                value = session.scalar(
+                    select(SqlConversationLabel.value).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key == RUNNER_STOP_FENCE_LABEL_KEY,
+                    )
+                )
+                actual = RunnerStopFence.from_json(value)
+                if (value is not None and actual is None) or actual != expected:
+                    return False
+                if encoded is None:
+                    session.execute(
+                        delete(SqlConversationLabel).where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id == conversation_id,
+                            SqlConversationLabel.key == RUNNER_STOP_FENCE_LABEL_KEY,
+                        )
+                    )
+                else:
+                    _upsert_prepared_labels(
+                        session,
+                        conversation_id,
+                        {RUNNER_STOP_FENCE_LABEL_KEY: encoded},
+                        now_epoch(),
+                    )
+                return True
+
+            changed = (
+                exchange(meta_session)
+                if self._conv_engine is self._engine
+                else run_write_transaction(
+                    self._conv_session_immediate, "replace_runner_stop_fence_input", exchange
+                )
+            )
+            if changed and settle_idle:
+                meta.live_status = encode_session_live_status("idle")
+            return changed
+
+        return run_write_transaction(
+            self._session_immediate, "replace_runner_stop_fence", check_binding
+        )
+
+    def invalidate_runner_stop_fence(self, conversation_id: str) -> bool:
+        def invalidate(session: Session) -> bool:
+            result = session.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key == RUNNER_STOP_FENCE_LABEL_KEY,
+                )
+            )
+            return cast(_RowCountResult, result).rowcount > 0
+
+        return self._run_runner_input_write(
+            conversation_id, "invalidate_runner_stop_fence", invalidate
+        )
+
+    def _run_runner_input_write(
+        self,
+        conversation_id: str,
+        operation: str,
+        write: Callable[[Session], _RunnerInputResult],
+    ) -> _RunnerInputResult:
+        """Order accepted inputs against Stop settlement across split databases."""
+
+        def locked(metadata: Session) -> _RunnerInputResult:
+            metadata.get(
+                SqlConversationMetadata,
+                (current_workspace_id(), conversation_id),
+                with_for_update=True,
+            )
+            if self._conv_engine is self._engine:
+                return write(metadata)
+            return run_write_transaction(self._conv_session_immediate, operation, write)
+
+        return run_write_transaction(self._session_immediate, operation, locked)
+
+    def _invalidate_runner_stop_binding(self, metadata: Session, conversation_id: str) -> None:
+        """The caller holds the metadata binding lock before acquiring the item lock."""
+        with self._profile_label_session(
+            metadata, operation="invalidate_runner_stop_binding"
+        ) as items:
+            self._lock_conversation(items, conversation_id)
+            items.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key == RUNNER_STOP_FENCE_LABEL_KEY,
+                )
+            )
+
     supports_session_recovery = True
 
     def get_session_interruption_time(self, conversation_id: str) -> int | None:
@@ -3582,10 +3753,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         interruption_notices: set[int] = set()
         for index, item in enumerate(items):
             if (
-                isinstance(item.data, MessageData)
-                and item.data.role == "user"
-                and (not item.data.is_meta or item.data.user_authored)
-            ) or (isinstance(item.data, SlashCommandData) and item.data.kind == "skill"):
+                (
+                    isinstance(item.data, MessageData)
+                    and item.data.role == "user"
+                    and (not item.data.is_meta or item.data.user_authored)
+                )
+                or (isinstance(item.data, SlashCommandData) and item.data.kind == "skill")
+                or (isinstance(item.data, TerminalCommandData) and item.data.kind == "input")
+            ):
                 input_candidates.add(index)
             if isinstance(item.data, MessageData) and not item.data.user_authored:
                 from omnigent.inner.executor import is_interruption_marker
@@ -3710,6 +3885,21 @@ class SqlAlchemyConversationStore(ConversationStore):
                 index in input_candidates and item.stable_id not in existing_by_id
                 for index, item in enumerate(items)
             )
+            if any(
+                index in input_candidates
+                and index not in interruption_notices
+                and item.stable_id not in existing_by_id
+                and not item._preserves_runner_stop_fence
+                for index, item in enumerate(items)
+            ):
+                # Admission and invalidation commit together, including with the gate off.
+                session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == workspace_id,
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key == RUNNER_STOP_FENCE_LABEL_KEY,
+                    )
+                )
             recovery = _read_session_recovery(session, conversation_id) if has_new_input else None
             append_rows = []
             seen_stable_ids: set[str] = set(existing_by_id)
@@ -3895,6 +4085,10 @@ class SqlAlchemyConversationStore(ConversationStore):
 
             return persisted
 
+        if input_candidates:
+            return self._run_runner_input_write(
+                conversation_id, "append_conversation_items", write
+            )
         return run_write_transaction(
             self._conv_session_immediate,
             "append_conversation_items",
@@ -5496,6 +5690,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
             result = cast(_RowCountResult, session.execute(stmt))
+            if result.rowcount == 1:
+                self._invalidate_runner_stop_binding(session, conversation_id)
             return result.rowcount == 1
 
         return run_write_transaction(self._session_immediate, "set_runner_id", write)
@@ -5778,7 +5974,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             meta = session.get(
                 SqlConversationMetadata,
                 (current_workspace_id(), conversation_id),
-                with_for_update=expected_binding is not None or expected_runner is not None,
+                with_for_update=True,
             )
             if meta is None:
                 raise ConversationNotFoundError(
@@ -5793,6 +5989,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ValueError("The session binding changed; retry the request")
             if expected_runner_id is None:
                 _bind_runner(meta, runner_id)
+                self._invalidate_runner_stop_binding(session, conversation_id)
             else:
                 # The old runner's background work is not the new runner's to report.
                 reset = (
@@ -5800,7 +5997,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     if runner_id != expected_runner_id
                     else {}
                 )
-                session.execute(
+                result = session.execute(
                     update(SqlConversationMetadata)
                     .where(
                         SqlConversationMetadata.workspace_id == current_workspace_id(),
@@ -5810,6 +6007,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .values(runner_id=runner_id, **reset)
                 )
                 session.refresh(meta)
+                if cast(_RowCountResult, result).rowcount == 1:
+                    self._invalidate_runner_stop_binding(session, conversation_id)
             return meta
 
         meta = run_write_transaction(self._session_immediate, "replace_runner_id", write)
@@ -5846,7 +6045,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             meta = session.get(
                 SqlConversationMetadata,
                 (current_workspace_id(), conversation_id),
-                with_for_update=expected_binding is not None or expected_runner is not None,
+                with_for_update=True,
             )
             if meta is None:
                 raise ConversationNotFoundError(
@@ -5860,6 +6059,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             if expected_runner is not None and meta.runner_id != expected_runner.runner_id:
                 raise ValueError("The session binding changed; retry the request")
             _bind_runner(meta, None)
+            self._invalidate_runner_stop_binding(session, conversation_id)
             return meta
 
         meta = run_write_transaction(self._session_immediate, "clear_runner_id", write)
@@ -5944,6 +6144,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             meta.git_branch = None
             if not keep_runner:
                 _bind_runner(meta, None)
+            self._invalidate_runner_stop_binding(session, conversation_id)
             return meta
 
         meta = run_write_transaction(self._session_immediate, "clear_host_binding", write)
@@ -6161,6 +6362,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     source.git_branch,
                 )
             _bind_runner(meta, runner_id)
+            self._invalidate_runner_stop_binding(session, conversation_id)
 
         run_write_transaction(self._session_immediate, "rotate_profiled_runner", write)
 
@@ -6252,6 +6454,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             if runner_id is not None:
                 _bind_runner(meta, runner_id)
                 meta.runner_last_seen = None
+            self._invalidate_runner_stop_binding(session, conversation_id)
             return previous
 
         return run_write_transaction(self._session_immediate, "bind_profiled_host", write)
@@ -6308,6 +6511,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             SqlConversationLabel.key.in_(PROFILE_LABEL_KEYS),
                         )
                     )
+            self._invalidate_runner_stop_binding(session, previous.session_id)
             return True
 
         return run_write_transaction(self._session_immediate, "rollback_profiled_host", write)
@@ -6353,6 +6557,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta.workspace = previous.workspace
                 meta.git_branch = previous.git_branch
             _bind_runner(meta, previous.runner_id)
+            self._invalidate_runner_stop_binding(session, previous.id)
             return True
 
         return run_write_transaction(self._session_immediate, "rollback_profiled_runner", write)
@@ -6492,6 +6697,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             binding_changed = meta.host_id != host_id or (
                 workspace is not None and meta.workspace != workspace
             )
+            if binding_changed:
+                self._invalidate_runner_stop_binding(session, conversation_id)
             meta.host_id = host_id
             if workspace is not None:
                 meta.workspace = workspace

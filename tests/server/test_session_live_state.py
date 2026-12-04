@@ -656,6 +656,23 @@ def test_unconfigured_module_is_a_no_op() -> None:
     session_live_state.clear_runner_liveness("runner_a")
 
 
+def test_required_write_surfaces_its_error_while_display_writes_remain_best_effort(
+    recording_store: _RecordingStore,
+) -> None:
+    def fail() -> None:
+        raise RuntimeError("required store write failed")
+
+    submit_required = getattr(session_live_state, "submit_required", None)
+    assert callable(submit_required), "Required lifecycle writes need an error-preserving queue"
+    with pytest.raises(RuntimeError, match="required store write failed"):
+        submit_required("required_stop_settlement", fail).result(timeout=10)
+
+    assert session_live_state.submit("display_state", fail).result(timeout=10) is None
+    assert (
+        submit_required("required_queue_still_works", lambda: "done").result(timeout=10) == "done"
+    )
+
+
 def test_write_runs_in_callers_workspace_scope(recording_store: _RecordingStore) -> None:
     """The store write inherits the caller's ``workspace_scope``.
 

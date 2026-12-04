@@ -33,16 +33,25 @@ from pathlib import Path
 import httpx
 import pytest
 import yaml
+from sqlalchemy import select
 
+from omnigent.db.db_models import SqlConversationLabel
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 from omnigent.process_logging import PROCESS_LOG_FILE_ENV_VAR
+from omnigent.server.routes.sessions import RUNNER_DISCONNECT_GRACE_S
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.compat import apply_runner_env, compat_runner_cwd, runner_executable
+from tests._helpers.host import isolated_host
+from tests._helpers.live_server import isolated_local_server
+from tests._helpers.polling import poll_until
 from tests.e2e.conftest import (
     POLL_INTERVAL_S,
     configure_mock_llm,
+    get_mock_requests,
     lookup_agent_id,
     poll_session_until_terminal,
+    release_mock_gate,
     send_user_message_to_session,
     upload_agent,
 )
@@ -1517,6 +1526,132 @@ def _wait_for_runner_status(
             return
         time.sleep(POLL_INTERVAL_S)
     raise AssertionError(f"Runner {runner_id} did not reach online={online} within {timeout}s")
+
+
+@pytest.mark.timeout(240)
+def test_confirmed_stop_fence_crosses_real_server_host_and_runner(
+    tmp_path: Path, mock_llm_server_url: str
+) -> None:
+    """A real mid-turn host ACK must persist proof before Stop reports success."""
+    epoch = "00000000-0000-4000-8000-000000000001"
+    marker = f"STOP_FENCE_TRANSPORT_{uuid.uuid4().hex}"
+    configure_mock_llm(mock_llm_server_url, [{"text": "unfinished", "block": True}], match=marker)
+    config_path = tmp_path / "stop-fence-server.yaml"
+    config_path.write_text(yaml.safe_dump({"runner_stop_fence_epoch": epoch}))
+    trace_path = tmp_path / "stop-fence-events.jsonl"
+    bootstrap = (
+        "import json, logging\n"
+        "class StopProofTrace(logging.Handler):\n"
+        "    def emit(self, record):\n"
+        "        if getattr(record, 'event_name', None) != 'runner_stop_fence':\n"
+        "            return\n"
+        "        allowed = {'outcome', 'operation', 'error_type', 'runner_id', "
+        "'stop_generation_id', 'epoch_fingerprint'}\n"
+        "        event = {'session_id': getattr(record, 'session_id', None), "
+        "'created': record.created, 'attributes': {key: value for key, value in "
+        "record.attributes.items() if key in allowed}}\n"
+        f"        with open({str(trace_path)!r}, 'a') as output:\n"
+        "            output.write(json.dumps(event) + '\\n')\n"
+        "logging.getLogger('omnigent.server.runner_stop_fences').addHandler(StopProofTrace())\n"
+        "from omnigent.cli import main\nmain()\n"
+    )
+    server_root = tmp_path / "server"
+    held = False
+    try:
+        with (
+            isolated_local_server(
+                server_root, bootstrap=bootstrap, env={"OMNIGENT_CONFIG": str(config_path)}
+            ) as base_url,
+            httpx.Client(base_url=base_url, trust_env=False, timeout=60) as client,
+            isolated_host(
+                tmp_path / "host",
+                base_url,
+                env={"OPENAI_BASE_URL": f"{mock_llm_server_url}/v1", "OPENAI_API_KEY": "mock-key"},
+                ready=lambda host: host.wait_online(client),
+            ) as host,
+        ):
+            name = upload_agent(client, _write_smoke_agent_yaml(tmp_path))
+            created = client.post("/v1/sessions", json={"agent_id": lookup_agent_id(client, name)})
+            created.raise_for_status()
+            session_id = created.json()["id"]
+            launched = client.post(
+                f"/v1/hosts/{host.host_id}/runners",
+                json={"session_id": session_id, "workspace": str(tmp_path)},
+            )
+            launched.raise_for_status()
+            runner_id = launched.json()["runner_id"]
+            _wait_for_runner_status(client, runner_id, online=True)
+            client.patch(
+                f"/v1/sessions/{session_id}", json={"runner_id": runner_id}
+            ).raise_for_status()
+            sent = client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "message",
+                    "data": {"role": "user", "content": [{"type": "input_text", "text": marker}]},
+                },
+            )
+            assert sent.status_code == 202, sent.text
+            poll_until(
+                lambda: (
+                    any(
+                        marker in json.dumps(req) for req in get_mock_requests(mock_llm_server_url)
+                    )
+                    and httpx.get(f"{mock_llm_server_url}/gate/pending", trust_env=False).json()[
+                        "pending"
+                    ]
+                    and client.get(f"/v1/sessions/{session_id}").json()["status"] == "running"
+                ),
+                timeout_s=60,
+            )
+            held = True
+            stopped = client.post(
+                f"/v1/sessions/{session_id}/events", json={"type": "stop_session"}
+            )
+            assert stopped.status_code == 202, stopped.text
+            returned_at = time.time()
+            observations = (
+                [
+                    json.loads(line)
+                    for line in trace_path.read_text().splitlines()
+                    if json.loads(line)["session_id"] == session_id
+                ]
+                if trace_path.exists()
+                else []
+            )
+            store = SqlAlchemyConversationStore(f"sqlite:///{server_root / 'chat.db'}")
+            with store._conv_session("verify_real_stop_acknowledgement") as db:
+                raw = db.scalar(
+                    select(SqlConversationLabel.value).where(
+                        SqlConversationLabel.conversation_id == session_id,
+                        SqlConversationLabel.key == "omnigent.recovery.runner_stop_fence_v1",
+                    )
+                )
+            outcomes = [event["attributes"].get("outcome") for event in observations]
+            assert raw is not None, f"Stop ACK must persist proof before HTTP 202: {outcomes}"
+            proof = json.loads(raw)
+            assert (
+                proof["confirmed"] is True
+                and proof["runner_id"] == runner_id
+                and proof["epoch"] == epoch
+            )
+            assert any(
+                event["attributes"].get("outcome") == "confirmed"
+                and event["created"] <= returned_at
+                for event in observations
+            ), outcomes
+            _wait_for_runner_status(client, runner_id, online=False)
+            deadline = time.monotonic() + RUNNER_DISCONNECT_GRACE_S + 2
+            while time.monotonic() < deadline:
+                snapshot = client.get(f"/v1/sessions/{session_id}").json()
+                assert snapshot["status"] == "idle" and not snapshot.get("last_task_error"), (
+                    snapshot
+                )
+                time.sleep(POLL_INTERVAL_S)
+            assert host.proc.poll() is None
+    finally:
+        if held:
+            release_mock_gate(mock_llm_server_url)
 
 
 def _kill_launched_runner(

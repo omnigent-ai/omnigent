@@ -1246,6 +1246,7 @@ def register_core_routes(
             host_id=requested_host_id,
             sandbox_profiles=profile_catalog,
             held_runner_id=held_runner_id,
+            runner_stop_fences=getattr(request.app.state, "runner_stop_fences", None),
         )
         _start_managed_launch_task(
             session_id,
@@ -5372,6 +5373,7 @@ def register_core_routes(
                 host_store=getattr(request.app.state, "host_store", None),
                 sandbox_config=getattr(request.app.state, "sandbox_config", None),
                 host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
+                runner_stop_fences=getattr(request.app.state, "runner_stop_fences", None),
                 after_turn=normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
                 == lifecycle_id,
             )

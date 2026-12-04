@@ -33,6 +33,7 @@ lands.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import io
 import json
@@ -400,6 +401,18 @@ async def tunnel_three_layer_stack(
         server_client=NullServerClient(),  # type: ignore[arg-type]
     )
 
+    fixture_configuration = getattr(request, "param", False)
+    with_host_store = (
+        fixture_configuration.get("with_host_store", False)
+        if isinstance(fixture_configuration, dict)
+        else bool(fixture_configuration)
+    )
+    server_configuration = (
+        fixture_configuration.get("server_config")
+        if isinstance(fixture_configuration, dict)
+        else None
+    )
+
     # Build the Omnigent server. ``create_app`` constructs the
     # ``TunnelRegistry`` + ``RunnerRouter`` synchronously (before
     # lifespan) and threads ``runner_router`` into every router as a
@@ -414,8 +427,9 @@ async def tunnel_three_layer_stack(
         conversation_store=conv_store,
         artifact_store=artifact_store,
         agent_cache=agent_cache,
-        host_store=HostStore(db_uri) if getattr(request, "param", False) else None,
-        host_session_recovery=getattr(request, "param", False) == "recovery",
+        host_store=HostStore(db_uri) if with_host_store else None,
+        host_session_recovery=fixture_configuration == "recovery",
+        server_config=server_configuration,
     )
     set_runner_router(ap_app.state.runner_router)
 
@@ -2490,6 +2504,14 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
     monkeypatch: pytest.MonkeyPatch,
     scenario: str,
 ) -> None:
+    await _run_runner_host_offline_scenario(tunnel_three_layer_stack, monkeypatch, scenario)
+
+
+async def _run_runner_host_offline_scenario(
+    tunnel_three_layer_stack: _TunnelStack,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
     """A mid-turn session whose host went offline waits for it instead of failing.
 
     A sleeping laptop takes its runner along and resumes the turn on wake, so
@@ -2512,6 +2534,10 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
     from omnigent.server.routes._sessions.common import _RelayHandle
     from tests._helpers.polling import poll_until_async
 
+    remote_http_stop = scenario == "remote_stop_http_before_hold_snapshot"
+    remote_stop_order: list[str] = []
+    if remote_http_stop:
+        scenario = "remote_idle_during_hold"
     remove_relay = scenario.startswith("relay_cleanup_")
     unreadable_snapshot = scenario == "snapshot_unreadable"
     batched_snapshot = scenario == "batched_snapshot"
@@ -2660,12 +2686,126 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
     communicator = await _connect_runner_tunnel(ap_app, runner_id)
     await _send_hello_and_wait(communicator, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
     sessions_module._session_status_cache[session_id] = "running"
+    if remote_http_stop:
+        store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="original-response",
+                    stable_id="d" * 32,
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": "original work"}]
+                    ),
+                )
+            ],
+        )
+        sessions_module._session_active_response_cache[session_id] = "original-response"
     snapshot_calls: list[tuple[Any, tuple[Any, ...]]] = []
     submit_live_state = session_live_state.submit
+    snapshot_tasks: list[asyncio.Task[None]] = []
+    snapshot_stop_ready = asyncio.Event()
+    snapshot_stop_errors: list[BaseException] = []
+
+    async def stop_http_then_snapshot(fn: Any, args: Any, kwargs: Any, result: Any) -> None:
+        from omnigent.runtime import get_runner_client, set_runner_client
+        from omnigent.server.host_registry import HostRegistry
+
+        try:
+            assert host_checks and host_row[0] is True
+            remote_stop_order.append("snapshot_queued_after_offline_host")
+            # Flush B's earlier writes before A sees the already-disconnected runner.
+            await asyncio.wrap_future(
+                submit_live_state("drain_drop_before_remote_stop", lambda: None)
+            )
+            before = store.get_conversation(session_id)
+            assert before is not None and before.runner_id == runner_id
+            assert sessions_module._session_status_cache[session_id] == "running"
+            assert (
+                sessions_module._session_active_response_cache[session_id] == "original-response"
+            )
+            assert ap_app.state.tunnel_registry.get(runner_id) is None
+            old_status = sessions_module._session_status_cache.pop(session_id)
+            old_response = sessions_module._session_active_response_cache.pop(session_id)
+            assert session_id not in sessions_module._intentional_stop_sessions
+            old_fallback = get_runner_client()
+            set_runner_client(None)
+            replica_a_registry = HostRegistry()
+            replica_a_host = replica_a_registry.register(
+                host_id,
+                AsyncMock(),
+                HostHelloFrame(
+                    version="0.1.0-test", frame_protocol_version=1, name="stop-owner-host"
+                ),
+                owner=None,
+            )
+
+            async def acknowledge_host_stop() -> None:
+                payload = await replica_a_host.outbound_queue.get()
+                assert payload is not None
+                frame = decode_host_frame(payload.data)
+                assert isinstance(frame, HostStopRunnerFrame)
+                assert frame.runner_id == runner_id
+                remote_stop_order.append("host_stop_frame_received")
+                replica_a_host.pending_stops.pop(frame.request_id).set_result(
+                    {"status": "stopped"}
+                )
+
+            peer = asyncio.create_task(acknowledge_host_stop())
+            try:
+                with monkeypatch.context() as replica_a:
+                    replica_a.setattr(ap_app.state, "host_registry", replica_a_registry)
+                    remote_stop_order.append("stop_http_requested")
+                    stopped = await asyncio.wait_for(
+                        tunnel_three_layer_stack.ap_client.post(
+                            f"/v1/sessions/{session_id}/events",
+                            json={"type": "stop_session", "data": {}},
+                        ),
+                        timeout=budget(10.0),
+                    )
+                    assert stopped.status_code == 202, stopped.text
+                    await asyncio.wait_for(peer, timeout=budget(2.0))
+                    remote_stop_order.append("stop_http_202")
+                    await asyncio.wrap_future(
+                        submit_live_state("drain_acknowledged_http_stop", lambda: None)
+                    )
+                    settled = store.get_conversation(session_id)
+                    assert settled is not None and settled.runner_id == runner_id
+                    assert settled.live_status == "idle"
+                    assert settled.next_position == before.next_position
+                    assert sessions_module._intentional_stop_sessions.get(session_id) == runner_id
+                    remote_stop_order.append("durable_idle_confirmed")
+            finally:
+                peer.cancel()
+                await asyncio.gather(peer, return_exceptions=True)
+                set_runner_client(old_fallback)
+                # Restore only B's existing local view, with no new accepted input.
+                sessions_module._intentional_stop_sessions.pop(session_id, None)
+                sessions_module._session_status_cache[session_id] = old_status
+                sessions_module._session_active_response_cache[session_id] = old_response
+            observed = await asyncio.wrap_future(
+                submit_live_state("runner_host_hold_snapshot", fn, *args, **kwargs)
+            )
+            assert observed[session_id].runner_id == runner_id
+            assert observed[session_id].live_status == "idle"
+            remote_stop_order.append("snapshot_read_idle")
+            result.set_result(observed)
+        except BaseException as exc:
+            snapshot_stop_errors.append(exc)
+            if not result.done():
+                result.set_exception(exc)
+        finally:
+            snapshot_stop_ready.set()
 
     def record_snapshot(description: str, fn: Any, *args: Any, **kwargs: Any) -> Any:
         if description == "runner_host_hold_snapshot":
             snapshot_calls.append((fn, args))
+            if remote_http_stop:
+                result: concurrent.futures.Future[Any] = concurrent.futures.Future()
+                snapshot_tasks.append(
+                    asyncio.create_task(stop_http_then_snapshot(fn, args, kwargs, result))
+                )
+                return result
             if unreadable_snapshot:
 
                 def fail_snapshot(*_args: Any) -> None:
@@ -2713,6 +2853,18 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
     try:
         await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
         await communicator.wait(timeout=budget(2.0))
+        if remote_http_stop:
+            await asyncio.wait_for(snapshot_stop_ready.wait(), timeout=budget(15.0))
+            if snapshot_stop_errors:
+                raise snapshot_stop_errors[0]
+            assert remote_stop_order == [
+                "snapshot_queued_after_offline_host",
+                "stop_http_requested",
+                "host_stop_frame_received",
+                "stop_http_202",
+                "durable_idle_confirmed",
+                "snapshot_read_idle",
+            ]
         if scenario == "host_online":
             await asyncio.wait_for(_failed(), timeout=budget(5.0))
             return
@@ -2788,7 +2940,7 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
                 )
                 assert error is None
             else:
-                assert refreshed.live_status == terminal_status
+                assert refreshed.live_status == terminal_status, remote_stop_order
                 assert session_id not in sessions_module._session_status_cache
                 assert (error or {}).get("code") == (
                     "native_turn_error" if terminal_status == "failed" else None
@@ -3224,3 +3376,19 @@ async def test_root_reconnect_requires_host_opt_in_before_suppressing_legacy_rec
                 session_id, recovery, replace(recovery, phase=phase)
             )
             assert not await probe(_RUNNER_ID, session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_isolated_session_status_cache")
+@pytest.mark.parametrize(
+    "tunnel_three_layer_stack",
+    [{"server_config": {"runner_stop_fence_epoch": "00000000-0000-4000-8000-000000000001"}}],
+    indirect=True,
+)
+async def test_confirmed_stop_before_hold_snapshot_keeps_idle(
+    tunnel_three_layer_stack: _TunnelStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _run_runner_host_offline_scenario(
+        tunnel_three_layer_stack, monkeypatch, "remote_stop_http_before_hold_snapshot"
+    )

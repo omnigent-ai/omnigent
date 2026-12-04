@@ -977,7 +977,8 @@ def test_recovery_state_shares_input_transaction_and_workspace_scope(
 
     from omnigent.db.db_models import workspace_scope
     from omnigent.entities import MessageData, NewConversationItem
-    from omnigent.session_recovery import SessionRecovery
+    from omnigent.runner_stop import RUNNER_STOP_FENCE_LABEL_KEY
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX, SessionRecovery
 
     conv = store.create_conversation(
         host_id="a" * 32,
@@ -1001,10 +1002,15 @@ def test_recovery_state_shares_input_transaction_and_workspace_scope(
         assert store.get_session_recovery(conv.id) is None
         assert not store.replace_session_recovery(conv.id, None, intent)
     statements: list[tuple[str, Any]] = []
+    label_transactions: list[tuple[Any, Any]] = []
+    input_transactions: list[tuple[Any, Any]] = []
 
     def capture(_conn, _cursor, statement, parameters, _context, _many):
         if "FROM conversation_labels" in statement:
             statements.append((statement, parameters))
+            label_transactions.append((_conn, _conn.get_transaction()))
+        if statement.lstrip().upper().startswith("INSERT INTO CONVERSATION_ITEMS ("):
+            input_transactions.append((_conn, _conn.get_transaction()))
 
     event.listen(store._conv_engine, "before_cursor_execute", capture)
     try:
@@ -1022,7 +1028,23 @@ def test_recovery_state_shares_input_transaction_and_workspace_scope(
         )
     finally:
         event.remove(store._conv_engine, "before_cursor_execute", capture)
-    assert len(statements) == 2  # Recovery read and cancellation delete.
+    recovery_keys = {RECOVERY_LABEL_PREFIX + field.name for field in fields(SessionRecovery)}
+    recovery_statements = [
+        (statement, parameters)
+        for statement, parameters in statements
+        if set(parameters[2:]) == recovery_keys
+    ]
+    stop_statements = [
+        (statement, parameters)
+        for statement, parameters in statements
+        if tuple(parameters[2:]) == (RUNNER_STOP_FENCE_LABEL_KEY,)
+    ]
+    assert len(recovery_statements) == 2
+    assert {statement.split()[0] for statement, _ in recovery_statements} == {"SELECT", "DELETE"}
+    assert len(stop_statements) == 1 and stop_statements[0][0].startswith("DELETE")
+    assert len(statements) == len(recovery_statements) + len(stop_statements)
+    assert len(input_transactions) == 1 and input_transactions[0][1] is not None
+    assert all(transaction == input_transactions[0] for transaction in label_transactions)
     with store._conv_engine.connect() as connection:
         for statement, parameters in statements:
             plan = " ".join(
@@ -1032,7 +1054,10 @@ def test_recovery_state_shares_input_transaction_and_workspace_scope(
                 )
             )
             assert "(workspace_id=? AND conversation_id=? AND key=?)" in plan, plan
+            assert parameters[:2] == (0, bytes.fromhex(conv.id))
+        for _, parameters in recovery_statements:
             assert len(parameters) == 2 + len(fields(SessionRecovery))
+        assert len(stop_statements[0][1]) == 3
     assert store.get_session_recovery(conv.id) is None
     assert not store.replace_session_recovery(
         conv.id, None, intent, expected_conversation=snapshot

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from unittest.mock import AsyncMock
 
 import click
 import pytest
@@ -21,6 +22,7 @@ from omnigent.server.managed_hosts import (
     stop_archived_session_sandbox,
 )
 from omnigent.server.routes._sessions import orchestration
+from omnigent.server.runner_stop_fences import RunnerStopFences
 from omnigent.server.scheduled.schedule import continued_sandbox_host_id
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
@@ -350,7 +352,7 @@ def no_undo_grace(monkeypatch):
 
 
 async def test_a_session_archived_while_provisioning_stops_once_its_host_binds(
-    db_uri, no_undo_grace
+    db_uri, no_undo_grace, monkeypatch
 ):
     host_store = HostStore(db_uri)
     conversations = SqlAlchemyConversationStore(db_uri)
@@ -358,12 +360,16 @@ async def test_a_session_archived_while_provisioning_stops_once_its_host_binds(
     # The archive's own teardown already ran and found no host on the row.
     conv = conversations.create_conversation()
     conversations.update_conversation(conv.id, archived=True)
+    fences = RunnerStopFences(conversations, "00000000-0000-4000-8000-000000000001")
+    archive_stop = AsyncMock(wraps=orchestration._archive_stop)
+    monkeypatch.setattr(orchestration, "_archive_stop", archive_stop)
 
-    await _launch_for(conversations, host_store, fake, conv.id)
+    await _launch_for(conversations, host_store, fake, conv.id, runner_stop_fences=fences)
 
     bound = conversations.get_conversation(conv.id)
     assert bound.host_id is not None
     await orchestration._pending_archive_stops[conv.id]
+    assert archive_stop.call_args.kwargs["runner_stop_fences"] is fences
     assert fake.stopped == [host_store.get_host(bound.host_id).sandbox_id]
     assert fake.terminated == []
 

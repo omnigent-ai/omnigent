@@ -403,6 +403,7 @@ from omnigent.server.routes._sessions.helpers import (
     reconcile_orphaned_running_status,
 )
 from omnigent.server.runner_session_init import RunnerSessionInitializer
+from omnigent.server.runner_stop_fences import invalidate_accepted_runner_input
 from omnigent.server.sandbox_profile_launch import (
     default_profile_for_unrecorded_host,
     prepare_profile,
@@ -503,6 +504,7 @@ from omnigent.util.tmux_compat import MIN_TMUX_VERSION_HINT
 if TYPE_CHECKING:
     from omnigent.entities.workflow import Workflow
     from omnigent.server.host_session_recovery import HostSessionRecoverer
+    from omnigent.server.runner_stop_fences import RunnerStopFences
 
 
 def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -> str:
@@ -899,6 +901,7 @@ async def _stop_host_runner_intentionally(
     conversation_store: ConversationStore,
     *,
     host_session_recoverer: HostSessionRecoverer | None = None,
+    runner_stop_fences: RunnerStopFences | None = None,
 ) -> bool:
     """Carry stop intent to the active sessions sharing the terminated runner.
 
@@ -968,6 +971,17 @@ async def _stop_host_runner_intentionally(
                 if related is not None:
                     await asyncio.to_thread(host_session_recoverer.stop_recovery, related)
 
+        armed = {}
+        owners = {}
+        if runner_stop_fences is not None:
+            for related_id in stop_targets:
+                handle = _runner_relay_tasks.get(related_id)
+                owners[related_id] = (
+                    handle,
+                    handle.running_event_count if handle is not None else 0,
+                    _session_active_response_cache.get(related_id),
+                )
+                armed[related_id] = await runner_stop_fences.arm(related_id, runner_id)
         acknowledged = False
         attempt = _HostRunnerStopAttempt()
         try:
@@ -989,10 +1003,44 @@ async def _stop_host_runner_intentionally(
                             handle.intentional_stop_turn_ended = True
                         else:
                             _intentional_stop_sessions.pop(related_id, None)
-        if acknowledged:
-            # Native forwarders can publish activity after the relay closes.
-            # The host acknowledgement confirms those publishers have exited.
+
+        async def settle_acked_targets() -> None:
+            # Late native activity can outlive a relay; Stop's ACK settles its targets.
             for related_id in stop_targets:
+                pending = armed.get(related_id)
+                if pending is not None and runner_stop_fences is not None:
+                    if not attempt.confirmed_stopped:
+                        continue
+                    handle = _runner_relay_tasks.get(related_id)
+                    old_handle, old_count, old_response = owners[related_id]
+                    # Ending the stopped turn can clear its response without admitting new work.
+                    if (
+                        _session_status_cache.get(related_id, statuses[related_id]) == "failed"
+                        or _session_active_response_cache.get(related_id)
+                        not in (None, old_response)
+                        or (
+                            handle is not None
+                            and (
+                                handle is not old_handle or handle.running_event_count != old_count
+                            )
+                        )
+                    ):
+                        await runner_stop_fences.invalidate_accepted_input(related_id)
+                        continue
+                    settled = await runner_stop_fences.acknowledge(related_id, pending)
+                    handle = _runner_relay_tasks.get(related_id)
+                    if (
+                        settled
+                        and _session_status_cache.get(related_id) != "failed"
+                        and _session_active_response_cache.get(related_id) in (None, old_response)
+                        and (
+                            handle is None
+                            or (handle is old_handle and handle.running_event_count == old_count)
+                        )
+                    ):
+                        session_live_state.forget_live_status(related_id)
+                        _publish_status(related_id, "idle", persist_live_status=False)
+                    continue
                 if (
                     _session_status_cache.get(related_id, statuses[related_id])
                     not in _MID_TURN_STATUSES
@@ -1013,6 +1061,35 @@ async def _stop_host_runner_intentionally(
                 if settled and (handle is None or handle.runner_id == runner_id):
                     session_live_state.forget_live_status(related_id)
                     _publish_status(related_id, "idle", persist_live_status=False)
+
+        if acknowledged:
+            if (
+                runner_stop_fences is None
+                or not attempt.confirmed_stopped
+                or not any(fence is not None for fence in armed.values())
+            ):
+                await settle_acked_targets()
+            else:
+                settlement = asyncio.create_task(settle_acked_targets())
+                cancellation: asyncio.CancelledError | None = None
+                try:
+                    while not settlement.done():
+                        try:
+                            await asyncio.shield(settlement)
+                        except asyncio.CancelledError as error:
+                            cancellation = cancellation or error
+                finally:
+                    if cancellation is not None:
+                        if not settlement.cancelled():
+                            settlement_error = settlement.exception()
+                            if settlement_error is not None:
+                                runner_stop_fences._unavailable(
+                                    "acknowledge_batch_after_cancellation",
+                                    settlement_error,
+                                    session_id,
+                                )
+                        raise cancellation
+                await settlement
         return acknowledged
 
 
@@ -1026,6 +1103,7 @@ async def _archive_stop(
     host_store: HostStore | None = None,
     sandbox_config: ManagedSandboxDeployment | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
+    runner_stop_fences: RunnerStopFences | None = None,
 ) -> None:
     """
     Stop an archived session and tear down its host-launched runner.
@@ -1131,6 +1209,7 @@ async def _archive_stop(
                     host_registry,
                     conversation_store,
                     host_session_recoverer=host_session_recoverer,
+                    runner_stop_fences=runner_stop_fences,
                 )
         except Exception:  # noqa: BLE001
             _logger.debug(
@@ -1226,6 +1305,7 @@ def _spawn_archive_stop(
     host_store: HostStore | None = None,
     sandbox_config: ManagedSandboxDeployment | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
+    runner_stop_fences: RunnerStopFences | None = None,
     after_turn: bool = False,
 ) -> None:
     """
@@ -1285,6 +1365,7 @@ def _spawn_archive_stop(
             host_store=host_store,
             sandbox_config=sandbox_config,
             host_session_recoverer=host_session_recoverer,
+            runner_stop_fences=runner_stop_fences,
         )
 
     task = asyncio.create_task(_stop_after_grace())
@@ -3799,6 +3880,8 @@ async def _persist_external_conversation_item_unlocked(
     # back deduplicated and its queue entries are unheld.
     try:
         skipped_new_items = _build_skipped_native_items(session_id, conv, skipped_pending)
+        for skipped_item in skipped_new_items:
+            skipped_item._preserves_runner_stop_fence = True
         batch = [*skipped_new_items, item, *claude_subagent_completion_markers(item)]
         pending_background_title = prepare_background_session_title(
             coordinator=background_title_coordinator,
@@ -5398,6 +5481,7 @@ async def _run_managed_launch(
     held_runner_id: str | None = None,
     adopt_default_profile: bool = False,
     keyed_wake: bool | None = None,
+    runner_stop_fences: RunnerStopFences | None = None,
 ) -> None:
     """
     Provision a managed sandbox for a session in the background.
@@ -5591,6 +5675,7 @@ async def _run_managed_launch(
             sandbox_profiles=sandbox_profiles,
             sandbox_profile=profile,
             held_runner_id=held_runner_id,
+            runner_stop_fences=runner_stop_fences,
         )
 
 
@@ -5608,6 +5693,7 @@ async def _stop_if_archived_while_provisioning(
     host_store: HostStore,
     host_registry: HostRegistry | None,
     sandbox_config: ManagedSandboxDeployment,
+    runner_stop_fences: RunnerStopFences | None = None,
 ) -> None:
     """
     Schedule the deferred archive teardown once a create's launch binds an archived session.
@@ -5646,6 +5732,7 @@ async def _stop_if_archived_while_provisioning(
         host_registry,
         host_store=host_store,
         sandbox_config=sandbox_config,
+        runner_stop_fences=runner_stop_fences,
         after_turn=await _turn_may_be_running(session_id, row, conversation_store),
     )
 
@@ -5689,6 +5776,7 @@ async def _bind_and_launch_managed_runner(
     sandbox_profiles: Any = None,
     sandbox_profile: dict[str, Any] | None = None,
     held_runner_id: str | None = None,
+    runner_stop_fences: RunnerStopFences | None = None,
 ) -> None:
     """
     Bind a provisioned managed host to its session and launch a runner.
@@ -5882,6 +5970,7 @@ async def _bind_and_launch_managed_runner(
                 host_store=host_store,
                 host_registry=host_registry,
                 sandbox_config=sandbox_config,
+                runner_stop_fences=runner_stop_fences,
             )
     except asyncio.CancelledError:
         cancelled = True
@@ -9607,6 +9696,8 @@ async def _dispatch_session_event_to_runner_impl(
         # Codex /side follow-up: drive the child on its own Codex thread via the
         # parent's runner/bridge; do not persist AP-side (the forwarder mirrors
         # the child thread echo, staying the single writer).
+        if conv.parent_conversation_id is not None:
+            await invalidate_accepted_runner_input(conversation_store, session_id)
         side_result = await _forward_codex_side_chat_turn(conv, body, runner_client)
         if side_result is not None:
             return side_result
@@ -9727,6 +9818,7 @@ async def _dispatch_session_event_to_runner_impl(
             conversation_store, session_id
         ):
             return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
+        await invalidate_accepted_runner_input(conversation_store, session_id)
         pending_id: str | None = (
             pending_inputs.record(
                 session_id,
